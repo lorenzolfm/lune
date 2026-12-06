@@ -1337,6 +1337,7 @@ impl Chain {
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
+            | Offer::Forward
             | Offer::FileIssue(_)
             | Offer::Log(_)
             | Offer::Unread(..)
@@ -1663,6 +1664,7 @@ enum Offer<'t> {
     Brief(Briefed),
     Shortcut(Shortcut),
     Ask,
+    Forward,
     FileIssue(Repository),
     Log(LogCommand),
     Unread(ProjectId, ViewId),
@@ -2129,6 +2131,7 @@ impl Context {
                 Machine::Remote(destination) => Offer::ForgetMachine(destination),
                 Machine::Local => return None,
             },
+            Action::Forward => Offer::Forward,
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
             Action::OpenPull => {
                 self.worktree_row()?;
@@ -2759,6 +2762,7 @@ pub enum Done {
     SleepView(Machine, ViewId),
     WakeView(Machine, ViewId),
     Log(LogCommand),
+    Forward,
     Quit,
 }
 
@@ -3420,6 +3424,7 @@ impl InteractiveMenu {
             }
             Offer::Brief(briefed) => InteractiveDid::Closed(Done::Brief(briefed)),
             Offer::Ask => InteractiveDid::Closed(Done::Ask(Box::new(context.clone()))),
+            Offer::Forward => InteractiveDid::Closed(Done::Forward),
             Offer::FileIssue(repository) => InteractiveDid::Closed(Done::Issue(repository)),
             Offer::Log(command) => InteractiveDid::Closed(Done::Log(command)),
             Offer::Unread(project, view) => {
@@ -6129,10 +6134,10 @@ mod tests {
     }
 
     #[test]
-    fn the_first_group_has_all_fifteen_domains_and_backspace_goes_back_to_it() {
+    fn the_first_group_has_all_sixteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
-            text(&menu.lines(31, 17, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 18, SpinnerFrame::REST).0),
             [
                 "─ lune ──────────── lune/main ─",
                 " t  Terminal ▸",
@@ -6145,6 +6150,7 @@ mod tests {
                 " c  Agent ▸",
                 " b  Brief ▸",
                 " m  Machine ▸",
+                " f  Forward",
                 " g  Git ▸",
                 " v  Voice ▸",
                 " l  Layout ▸",
@@ -8091,7 +8097,7 @@ mod tests {
         let menu = InteractiveMenu::new(id(), view_row(), PICKED);
         let boxed = |inner: &str| format!("{}│{inner:<24}│", "z".repeat(24));
         assert_eq!(
-            floated(drawing(&menu), 50, 19),
+            floated(drawing(&menu), 50, 20),
             [
                 "z".repeat(50),
                 format!("{}┌─ lune ───── lune/main ─┐", "z".repeat(24)),
@@ -8105,6 +8111,7 @@ mod tests {
                 boxed(" c  Agent ▸"),
                 boxed(" b  Brief ▸"),
                 boxed(" m  Machine ▸"),
+                boxed(" f  Forward"),
                 boxed(" g  Git ▸"),
                 boxed(" v  Voice ▸"),
                 boxed(" l  Layout ▸"),

@@ -2376,6 +2376,7 @@ pub enum Asked {
     Shortcut(Shortcut),
     Brief(Brief),
     Ask(Box<Context>),
+    Forward,
     Issue(Repository),
     Ssh(Destination),
     Forget(Destination),
@@ -5198,6 +5199,7 @@ impl SidebarState {
             tallies,
             machine,
             hardware,
+            forwards: Vec::new(),
             project,
             worktree,
             view,
@@ -7859,6 +7861,7 @@ impl SidebarState {
             Done::Act(on, act) => self.close(on, act),
             Done::Brief(briefed) => self.brief(briefed),
             Done::Ask(context) => Asked::Ask(context),
+            Done::Forward => Asked::Forward,
             Done::Issue(repository) => Asked::Issue(repository),
             Done::Ssh(destination) => Asked::Ssh(destination),
             Done::Forget(destination) => Asked::Forget(destination),
@@ -12342,6 +12345,7 @@ mod tests {
             sayings: Vec::new(),
             projects: Some(projects_of(sessions)),
             id: 0,
+            forwards: Vec::new(),
         }
     }
 

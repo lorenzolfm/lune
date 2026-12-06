@@ -7370,7 +7370,7 @@ mod tests {
             names,
             [
                 "Terminal", "Worktree", "Project", "Ship", "Review", "Ask", "Issue", "Agent",
-                "Brief", "Machine", "Git", "Voice", "Layout", "Log", "Quit",
+                "Brief", "Machine", "Forward", "Git", "Voice", "Layout", "Log", "Quit",
             ]
         );
         assert!(
@@ -7384,9 +7384,14 @@ mod tests {
             shown[5]
         );
         assert!(
-            shown[14].ends_with("Space q"),
+            shown[10].ends_with("Space f"),
+            "Forward is a direct leaf: {}",
+            shown[10]
+        );
+        assert!(
+            shown[15].ends_with("Space q"),
             "Quit is a direct leaf: {}",
-            shown[14]
+            shown[15]
         );
 
         typed(&mut picker, "fix");

@@ -330,6 +330,11 @@ fn wake_bridge(wake: &wakes::Sender<()>) {
 }
 
 impl Bridges {
+    #[must_use]
+    pub fn has_destination(&self, destination: &Destination) -> bool {
+        locked(&self.0).contains_key(destination)
+    }
+
     pub async fn to(&self, destination: &Destination) -> Option<Bridging> {
         let (mut kept, held) = {
             let bridges = locked(&self.0);
@@ -670,6 +675,7 @@ pub fn follow(
     sweep: Duration,
     folder: PathBuf,
     bridges: Arc<Bridges>,
+    forwards: Arc<crate::forwards::Forwards>,
 ) -> io::Result<()> {
     let file = match state::path(FILE) {
         Ok(file) => file,
@@ -702,6 +708,8 @@ pub fn follow(
             if core.send(Command::Hosts(named.clone())).is_err() {
                 return false;
             }
+            let kept: HashSet<Destination> = named.far().cloned().collect();
+            forwards.retain_destinations(&kept);
             watched.retain(|(destination, _)| named.far().any(|far| far == destination));
             told = named;
         }

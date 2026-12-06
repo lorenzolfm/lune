@@ -50,25 +50,28 @@ use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
-    ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, ControlFlowRequest,
-    FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest, HardwareRequest,
-    HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse, IssueRepositoriesRequest,
-    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
-    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
-    ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
+    ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, CloseForwardRequest,
+    CloseForwardResponse, ControlFlowRequest, FileIssueRequest, FileIssueResponse,
+    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest,
+    HoldSizeResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
+    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
+    ListListeningPortsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, OpenForwardRequest,
+    OpenForwardResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
     PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
     ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
     SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
 use crate::folder::{self, Folder, LOCK, Refusal};
+use crate::forwards::{self, CloseTarget, Forwards, OpenError, OpenSpec};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
@@ -88,7 +91,7 @@ use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agy, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
-    github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
+    github, keeps, log, machine, owns, pi, ports, printed, program, projects, release, remote,
     repositories, skills, state, tailnet, topics, watch, work,
 };
 
@@ -291,10 +294,12 @@ pub async fn serve(
     };
     let watchers = Arc::new(Watchers::default());
     let owns = Arc::new(AtomicBool::new(false));
+    let has_forwards = Arc::new(AtomicBool::new(false));
     follow(&core, claim.folder(), folders.clone())?;
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
+        has_forwards.clone(),
         bound.clone(),
         end,
     )));
@@ -321,9 +326,21 @@ pub async fn serve(
         .send(layouts::Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("layouts stopped before attaching flows"))?;
     let bridges = Arc::new(Bridges::default());
+    let forwards = Arc::new(Forwards::new(
+        Arc::clone(&bridges),
+        core.clone(),
+        has_forwards,
+    ));
     let folder = claim.folder().to_owned();
     let standing = watchers.standing.subscribe();
-    remote::follow(core.clone(), standing, SWEEP, folder, Arc::clone(&bridges))?;
+    remote::follow(
+        core.clone(),
+        standing,
+        SWEEP,
+        folder,
+        Arc::clone(&bridges),
+        Arc::clone(&forwards),
+    )?;
     topics::follow(
         core.clone(),
         watchers.shown.subscribe(),
@@ -351,6 +368,7 @@ pub async fn serve(
         ask_sessions,
         hardware: Arc::default(),
         cloning: Arc::default(),
+        forwards,
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -596,6 +614,7 @@ fn signal_end(end: oneshot::Sender<()>) {
 async fn stand(
     watchers: Arc<Watchers>,
     owns: Arc<AtomicBool>,
+    has_forwards: Arc<AtomicBool>,
     bound: Bound,
     end: oneshot::Sender<()>,
 ) {
@@ -633,7 +652,10 @@ async fn stand(
         watchers
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
-        let kept = standing != Standing::Idle || daemons || streams;
+        let kept = standing != Standing::Idle
+            || daemons
+            || streams
+            || has_forwards.load(Ordering::Relaxed);
         if alone
             .saw(!kept, Instant::now())
             .is_some_and(|for_| for_ >= ALONE)
@@ -742,6 +764,7 @@ struct Host {
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<hardware::Gauge>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+    forwards: Arc<Forwards>,
 }
 
 struct CloningGuard {
@@ -2115,6 +2138,146 @@ impl Daemon for Host {
         let used = blocking(move || gauge.read()).await??;
         Ok(Response::new(used.to_api()))
     }
+
+    async fn list_listening_ports(
+        &self,
+        request: Request<ListListeningPortsRequest>,
+    ) -> Result<Response<ListListeningPortsResponse>, Status> {
+        let ListListeningPortsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_listening_ports(ListListeningPortsRequest { on: None })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let (tx, rx) = oneshot::channel();
+        let sent = blocking(move || {
+            layouts
+                .send(layouts::Command::RunningTerminals { answer: tx })
+                .is_ok()
+        })
+        .await?;
+        if !sent {
+            return Err(layouts::Stopped.into());
+        }
+        let terminals = rx.await.map_err(|_| layouts::Stopped)?;
+        let scanned = blocking(move || ports::scan_terminals(&terminals)).await?;
+        let ports = scanned.iter().map(ports::DetectedPort::to_api).collect();
+        Ok(Response::new(ListListeningPortsResponse { ports }))
+    }
+
+    async fn open_forward(
+        &self,
+        request: Request<OpenForwardRequest>,
+    ) -> Result<Response<OpenForwardResponse>, Status> {
+        use lune_protocol::forwards::{BindAddress, Port, RemoteHost};
+        let req = request.into_inner();
+        let destination: Destination = req
+            .destination
+            .parse()
+            .map_err(|why: String| Status::invalid_argument(why))?;
+        let remote_port = Port::of_api(req.remote_port).map_err(Status::invalid_argument)?;
+        let remote_host = match req.remote_host {
+            Some(host) => RemoteHost::parse(&host).map_err(Status::invalid_argument)?,
+            None => RemoteHost::localhost(),
+        };
+        let local_port = req
+            .local_port
+            .map(Port::of_api)
+            .transpose()
+            .map_err(Status::invalid_argument)?;
+        let explicit_bind = req.bind_address.is_some();
+        let bind_address = match req.bind_address {
+            Some(addr) => BindAddress::parse(&addr).map_err(Status::invalid_argument)?,
+            None => BindAddress::localhost(),
+        };
+        let terminal = req
+            .terminal
+            .as_ref()
+            .map(TerminalKey::of)
+            .transpose()
+            .map_err(Status::invalid_argument)?;
+        let spec = OpenSpec {
+            destination,
+            remote_host,
+            remote_port,
+            local_port,
+            bind_address,
+            explicit_bind,
+            process_name: req.process_name,
+            terminal,
+        };
+        let (entry, already_open) =
+            self.forwards
+                .open(spec)
+                .await
+                .map_err(|error| match error {
+                    OpenError::UnknownDestination(_) => {
+                        Status::failed_precondition(error.to_string())
+                    }
+                    OpenError::TooManyForwards => Status::resource_exhausted(error.to_string()),
+                    OpenError::BindFailed(why) => Status::failed_precondition(why),
+                })?;
+        Ok(Response::new(OpenForwardResponse {
+            forward: Some(entry.to_api()),
+            already_open,
+        }))
+    }
+
+    async fn close_forward(
+        &self,
+        request: Request<CloseForwardRequest>,
+    ) -> Result<Response<CloseForwardResponse>, Status> {
+        use crate::api::close_forward_request::Target;
+        use lune_protocol::forwards::Port;
+        let target = match request.into_inner().target {
+            Some(Target::Id(id)) => CloseTarget::Id(id),
+            Some(Target::ByPort(by_port)) => {
+                let destination = by_port
+                    .destination
+                    .map(|raw| raw.parse::<Destination>())
+                    .transpose()
+                    .map_err(Status::invalid_argument)?;
+                let port = Port::of_api(by_port.port).map_err(Status::invalid_argument)?;
+                CloseTarget::ByPort { destination, port }
+            }
+            Some(Target::All(all)) => {
+                let destination = all
+                    .destination
+                    .map(|raw| raw.parse::<Destination>())
+                    .transpose()
+                    .map_err(Status::invalid_argument)?;
+                CloseTarget::All { destination }
+            }
+            None => return Err(Status::invalid_argument("close_forward target is required")),
+        };
+        let closed = self.forwards.close(&target);
+        Ok(Response::new(CloseForwardResponse { closed }))
+    }
+
+    async fn list_forwards(
+        &self,
+        request: Request<ListForwardsRequest>,
+    ) -> Result<Response<ListForwardsResponse>, Status> {
+        let destination = request
+            .into_inner()
+            .destination
+            .map(|raw| raw.parse::<Destination>())
+            .transpose()
+            .map_err(Status::invalid_argument)?;
+        let forwards = self.forwards.list(destination.as_ref());
+        Ok(Response::new(ListForwardsResponse { forwards }))
+    }
+
+    type TunnelStream = Counted<Result<TunnelFromServer, Status>>;
+
+    async fn tunnel(
+        &self,
+        request: Request<Streaming<TunnelFromClient>>,
+    ) -> Result<Response<Self::TunnelStream>, Status> {
+        let stream = forwards::serve_tunnel(request.into_inner());
+        Ok(Response::new(self.counted(stream)))
+    }
 }
 
 fn kept_image(
@@ -3082,17 +3245,23 @@ mod tests {
 
     #[test]
     fn a_watch_timeout_answers_unchanged_only_after_the_core_parked_it() {
-        let host_with = |core| {
+        let host_with = |core: std::sync::mpsc::SyncSender<super::Command>| {
             let (layouts, _laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
+            let bridges = Arc::default();
+            let forwards = Arc::new(crate::forwards::Forwards::new(
+                Arc::clone(&bridges),
+                core.clone(),
+                Arc::default(),
+            ));
             Host {
                 started: SystemTime::now(),
                 machine: None,
                 folders: crate::transcripts::Folders::default(),
                 core,
                 watchers: Arc::default(),
-                bridges: Arc::default(),
+                bridges,
                 layouts,
                 flows,
                 listings: Arc::default(),
@@ -3100,6 +3269,7 @@ mod tests {
                 ask_sessions: Arc::new(SessionModes::in_memory()),
                 hardware: Arc::default(),
                 cloning: Arc::default(),
+                forwards,
             }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3440,13 +3610,19 @@ mod tests {
         let (core, _core_rx) = mpsc::sync_channel(1);
         let (layouts, _layouts_rx) = mpsc::sync_channel(1);
         let (flows, _flows_rx) = mpsc::sync_channel(1);
+        let bridges = Arc::default();
+        let forwards = Arc::new(crate::forwards::Forwards::new(
+            Arc::clone(&bridges),
+            core.clone(),
+            Arc::default(),
+        ));
         let host = Host {
             started: SystemTime::now(),
             machine: None,
             folders: crate::transcripts::Folders::default(),
             core,
             watchers: Arc::default(),
-            bridges: Arc::default(),
+            bridges,
             layouts,
             flows,
             listings: Arc::default(),
@@ -3454,6 +3630,7 @@ mod tests {
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
             cloning: Arc::default(),
+            forwards,
         };
         let far = || {
             Some(On {

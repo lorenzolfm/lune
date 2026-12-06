@@ -73,6 +73,7 @@ use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::flash;
 use crate::folds::{self, Folds};
+use crate::forwards::{self, AfterOpen, ForwardsModal};
 use crate::hardware;
 use crate::home::{self, Home, HomeId};
 use crate::images::{self, Went};
@@ -291,6 +292,18 @@ pub enum Event {
     Hardware {
         on: Machine,
         used: Result<luned::hardware::Use, String>,
+    },
+    ListeningPorts {
+        on: Destination,
+        ports: Result<Vec<luned::api::ListeningPort>, String>,
+    },
+    ForwardOpened {
+        opened: Result<luned::api::OpenForwardResponse, String>,
+        then: AfterOpen,
+    },
+    ForwardClosed {
+        destination: Destination,
+        closed: Result<u32, String>,
     },
     Rebased {
         menu: MenuId,
@@ -980,6 +993,7 @@ impl Pane {
                     | Over::Ask(_)
                     | Over::Issue(_)
                     | Over::Picker(_)
+                    | Over::Forwards(_)
                     | Over::Dictation(..),
                 ),
                 _,
@@ -995,6 +1009,7 @@ impl Pane {
                     | Over::Ask(_)
                     | Over::Issue(_)
                     | Over::Picker(_)
+                    | Over::Forwards(_)
                     | Over::Dictation(..),
                 ),
                 _,
@@ -1010,6 +1025,7 @@ enum Over {
     Ask(Ask),
     Issue(Issue),
     Picker(Box<Picker>),
+    Forwards(ForwardsModal),
     Dictation(Dictation, Where),
 }
 
@@ -1714,6 +1730,16 @@ enum Effect {
     Ssh(Destination),
     Forget(Destination),
     BrowseLink(pull::PageLink),
+    BrowseUrl(String),
+    FetchPorts(Destination),
+    OpenForward {
+        request: luned::api::OpenForwardRequest,
+        then: AfterOpen,
+    },
+    CloseForward {
+        destination: Destination,
+        id: u64,
+    },
     KeepWidth,
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
@@ -1842,6 +1868,7 @@ pub struct App {
     tabs_synced: Option<SyncedTabs>,
     luned: Option<RuntimeFolder>,
     configured_remotes: HashSet<Destination>,
+    active_forwards: Vec<luned::api::ActiveForward>,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -2753,6 +2780,83 @@ impl Runner {
                     app.notice_at(Level::Error, why, now);
                 }
             }
+            Effect::BrowseUrl(url) => {
+                if let Err(why) = self.browser.open_url(&url, &self.events, now.steady) {
+                    app.notice_at(Level::Error, why, now);
+                }
+            }
+            Effect::FetchPorts(on) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::ListeningPorts {
+                                on,
+                                ports: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = forwards::fetch_ports(luned, on.clone(), &self.events) {
+                    app.apply_at(
+                        Event::ListeningPorts {
+                            on,
+                            ports: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::OpenForward { request, then } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::ForwardOpened {
+                                opened: Err(why),
+                                then,
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = forwards::open_forward(luned, request, then, &self.events) {
+                    app.apply_at(
+                        Event::ForwardOpened {
+                            opened: Err(busy.to_string()),
+                            then,
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::CloseForward { destination, id } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::ForwardClosed {
+                                destination,
+                                closed: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = forwards::close_forward(luned, &destination, id, &self.events) {
+                    app.apply_at(
+                        Event::ForwardClosed {
+                            destination,
+                            closed: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
             Effect::KeepWidth => {
                 if let Err(why) = app.width.keep() {
                     app.notice_at(
@@ -3400,6 +3504,7 @@ impl App {
             tabs_synced: None,
             luned,
             configured_remotes: HashSet::new(),
+            active_forwards: Vec::new(),
             sidebar,
             frame,
             width,
@@ -3814,7 +3919,13 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::Ssh(_) | Effect::Forget(_) | Effect::BrowseLink(_) => {
+            Effect::Ssh(_)
+            | Effect::Forget(_)
+            | Effect::BrowseLink(_)
+            | Effect::BrowseUrl(_)
+            | Effect::FetchPorts(_)
+            | Effect::OpenForward { .. }
+            | Effect::CloseForward { .. } => {
                 self.notice_at(Level::Error, why, now);
             }
             Effect::CancelBrief(number) => self.effects.cancel_brief(number),
@@ -4500,6 +4611,14 @@ impl App {
                     self.effects.retire_remotes = Some(configured.clone());
                 }
                 self.configured_remotes = configured;
+                self.active_forwards.clone_from(&host.forwards);
+                let remotes = self.watched_remote_destinations();
+                if let Some(Over::Forwards(modal)) = &mut self.over {
+                    modal.update_active(self.active_forwards.clone());
+                    if !modal.update_remotes(remotes) {
+                        self.give(self.pane.side(), None, now.system);
+                    }
+                }
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
                 self.check_flow_transitions();
@@ -4527,7 +4646,7 @@ impl App {
                     changed = true;
                 }
                 changed
-                    || matches!(self.over, Some(Over::Picker(_)))
+                    || matches!(self.over, Some(Over::Picker(_) | Over::Forwards(_)))
                     || self.chrome_changed(now.system)
             }
             Event::Daemon(Err(why)) => self.sidebar.lost(why),
@@ -4661,6 +4780,53 @@ impl App {
                 true
             }
             Event::Hardware { on, used } => self.hardware.heard(&on, used, now.steady),
+            Event::ListeningPorts { on, ports } => {
+                if let Some(Over::Forwards(modal)) = &mut self.over {
+                    modal.heard_ports(&on, ports);
+                    true
+                } else {
+                    false
+                }
+            }
+            Event::ForwardOpened { opened, then } => {
+                match opened {
+                    Ok(response) => {
+                        if let Some((url, note)) = forwards::opened_notice(&response) {
+                            self.sidebar.notify(Level::Info, note);
+                            match then {
+                                AfterOpen::OpenBrowser => {
+                                    self.queue_effect(Effect::BrowseUrl(url));
+                                }
+                                AfterOpen::YankUrl => self.yank(Some(url)),
+                                AfterOpen::NotifyOnly => {}
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        self.sidebar.notify(Level::Error, format!("forward: {why}"));
+                    }
+                }
+                true
+            }
+            Event::ForwardClosed {
+                destination,
+                closed,
+            } => {
+                match closed {
+                    Ok(0) => {}
+                    Ok(1) => self
+                        .sidebar
+                        .notify(Level::Info, format!("closed forward on {destination}")),
+                    Ok(n) => self
+                        .sidebar
+                        .notify(Level::Info, format!("closed {n} forwards on {destination}")),
+                    Err(why) => {
+                        self.sidebar
+                            .notify(Level::Error, format!("close forward: {why}"));
+                    }
+                }
+                true
+            }
             Event::Rebased { menu, rebased } => {
                 let asked = self.sidebar.rebased(menu, rebased);
                 self.follow(asked, now);
@@ -4922,6 +5088,7 @@ impl App {
                 | Over::Ask(_)
                 | Over::Issue(_)
                 | Over::Picker(_)
+                | Over::Forwards(_)
                 | Over::Dictation(..),
             ) => Reported::Unfocused,
         }
@@ -5066,13 +5233,22 @@ impl App {
                 collapsed: self.pane.collapsed(),
             }
         };
-        self.sidebar.status_bar(
+        let mut snapshot = self.sidebar.status_bar(
             &target,
             self.last_usage.as_ref(),
             self.hardware.used(target.machine()),
             focus,
             wall,
-        )
+        );
+        if let Machine::Remote(destination) = target.machine() {
+            snapshot.forwards = self
+                .active_forwards
+                .iter()
+                .filter(|fwd| fwd.destination == destination.as_str())
+                .filter_map(|fwd| u16::try_from(fwd.local_port).ok())
+                .collect();
+        }
+        snapshot
     }
 
     fn sidebar_changed(&self) -> bool {
@@ -5400,7 +5576,7 @@ impl App {
                     picker.paste(&text);
                     true
                 }
-                Some(Over::Brief(_) | Over::Dictation(..)) => false,
+                Some(Over::Brief(_) | Over::Forwards(_) | Over::Dictation(..)) => false,
                 None => {
                     let left = self.sidebar.leave_floating_waiting().left();
                     assert!(
@@ -5508,6 +5684,11 @@ impl App {
                 Some(Over::Picker(picker)) => {
                     let did = picker.key(key);
                     self.picked(did, now);
+                    return true;
+                }
+                Some(Over::Forwards(modal)) => {
+                    let keyed = modal.key(key);
+                    self.forwarded(keyed, now.system);
                     return true;
                 }
                 Some(Over::Brief(briefing)) => {
@@ -6358,6 +6539,99 @@ impl App {
         dirty
     }
 
+    fn watched_remote_destinations(&self) -> Vec<Destination> {
+        let mut remotes: Vec<Destination> = self
+            .sidebar
+            .reaches()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(machine, _)| match machine {
+                Machine::Remote(destination) => Some(destination),
+                Machine::Local => None,
+            })
+            .collect();
+        if remotes.is_empty() && !self.configured_remotes.is_empty() {
+            remotes = self.configured_remotes.iter().cloned().collect();
+            remotes.sort();
+        }
+        remotes
+    }
+
+    fn open_forwards(&mut self, wall: SystemTime) {
+        if !forwards::fits(self.layout().right) {
+            self.sidebar.notify(
+                Level::Info,
+                "forwards: the views have too little room to show it".to_owned(),
+            );
+            return;
+        }
+        let remotes = self.watched_remote_destinations();
+        let target = self.right_target();
+        let initial = target.machine().destination().cloned().or_else(|| {
+            self.sidebar
+                .whereabouts()
+                .and_then(|here| here.on().destination().cloned())
+        });
+        let focused_terminal = match &target {
+            RightTarget::Worktree {
+                focused: Some(crate::viewed::FocusedView::Terminal { key, .. }),
+                ..
+            } => *key,
+            _ => None,
+        };
+        let focused_worktree = self.status_bar_snapshot(wall).worktree.map(|wt| wt.name);
+        let Some(modal) = ForwardsModal::open(
+            remotes,
+            initial.as_ref(),
+            focused_terminal,
+            focused_worktree,
+            self.active_forwards.clone(),
+        ) else {
+            self.sidebar.notify(
+                Level::Info,
+                "no remote machine is watched (use Machine › Add… first)".to_owned(),
+            );
+            return;
+        };
+        let fetch = modal.destination().clone();
+        self.give(self.pane.side(), Some(Over::Forwards(modal)), wall);
+        self.queue_effect(Effect::FetchPorts(fetch));
+    }
+
+    fn forwarded(&mut self, keyed: forwards::Keyed, wall: SystemTime) {
+        match keyed {
+            forwards::Keyed::Nothing => {}
+            forwards::Keyed::Close => {
+                self.give(self.pane.side(), None, wall);
+            }
+            forwards::Keyed::FetchPorts(destination) => {
+                self.queue_effect(Effect::FetchPorts(destination));
+            }
+            forwards::Keyed::OpenForward {
+                request,
+                then,
+                close_modal,
+            } => {
+                if close_modal {
+                    self.give(self.pane.side(), None, wall);
+                }
+                self.queue_effect(Effect::OpenForward { request, then });
+            }
+            forwards::Keyed::CloseForward { destination, id } => {
+                self.queue_effect(Effect::CloseForward { destination, id });
+            }
+            forwards::Keyed::OpenUrl { url, close_modal } => {
+                if close_modal {
+                    self.give(self.pane.side(), None, wall);
+                }
+                self.queue_effect(Effect::BrowseUrl(url));
+            }
+            forwards::Keyed::YankUrl(url) => {
+                self.yank(Some(url));
+            }
+        }
+    }
+
     fn log_command(&mut self, command: LogCommand, wall: SystemTime) {
         match command {
             LogCommand::Open if log_window::fits(self.layout().right) => {
@@ -6569,7 +6843,9 @@ impl App {
                 }
                 return;
             }
-            Some(Over::Issue(_) | Over::Picker(_) | Over::Dictation(..)) => return,
+            Some(Over::Issue(_) | Over::Picker(_) | Over::Forwards(_) | Over::Dictation(..)) => {
+                return;
+            }
             Some(Over::Brief(briefing)) => {
                 if down && briefing.clicked() {
                     self.give(self.pane.side(), None, now.system);
@@ -7162,6 +7438,7 @@ impl App {
                 let ask = Ask::new(number, &context, &self.dir);
                 self.give(self.pane.side(), Some(Over::Ask(ask)), wall);
             }
+            Asked::Forward => self.open_forwards(wall),
             Asked::Issue(repository) => {
                 let number = self.next_issue();
                 let picked = self.sidebar.kept_harness();
@@ -8784,7 +9061,13 @@ impl App {
                     self.effects.cancel_ask(turn);
                 }
             }
-            Some(Over::Brief(_) | Over::Issue(_) | Over::Picker(_) | Over::Dictation(..))
+            Some(
+                Over::Brief(_)
+                | Over::Issue(_)
+                | Over::Picker(_)
+                | Over::Forwards(_)
+                | Over::Dictation(..),
+            )
             | None => {}
         }
     }
@@ -9243,6 +9526,10 @@ impl App {
                 let (drawn, picker_cadence) = picker.draw(buffer, right, now.system);
                 cadence.merge(picker_cadence);
                 drawn
+            }
+            Some(Over::Forwards(modal)) => {
+                cadence.merge(modal.draw(buffer, right, now.system));
+                Drawn::Nothing
             }
             Some(Over::Dictation(dictation, under)) => {
                 match under {

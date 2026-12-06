@@ -1,0 +1,441 @@
+use std::path::Path;
+use std::process::{Command as Process, ExitCode, Stdio};
+
+use clap::Subcommand;
+use lune_protocol::forwards::{BindAddress, ForwardSpec, Port, RemoteHost, format_forward_url};
+use luned::api::close_forward_request::{All, ByPort, Target};
+use luned::api::remote::Reached;
+use luned::api::{
+    ActiveForward, CloseForwardRequest, ListForwardsRequest, ListListeningPortsRequest,
+    ListeningPort, On, OpenForwardRequest,
+};
+use luned::log::causes;
+use luned::{Destination, LocalWatch, Shared};
+
+use crate::daemon;
+use crate::desktop;
+
+const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+#[derive(Subcommand)]
+pub enum Action {
+    #[command(
+        about = "Forward a port from a watched remote machine to this machine, print its local \
+                 URL, and open it in the browser. Omit MACHINE when only one remote machine is \
+                 watched"
+    )]
+    Open {
+        #[arg(
+            value_name = "ARG",
+            num_args = 1..=2,
+            help = "`<PORT>` (when one remote machine is watched) or `<MACHINE> <PORT>`. PORT \
+                    may be `3000`, `8080:3000`, `host:3000`, or `http://localhost:3000`"
+        )]
+        args: Vec<String>,
+        #[arg(
+            short = 'p',
+            long,
+            value_name = "PORT",
+            help = "Local port to bind (defaults to the remote port, falling back to a free port)"
+        )]
+        port: Option<Port>,
+        #[arg(
+            short = 'b',
+            long,
+            value_name = "ADDRESS",
+            help = "Local address to bind (defaults to 127.0.0.1; `*` binds all interfaces)"
+        )]
+        bind: Option<String>,
+        #[arg(
+            long,
+            value_name = "HOST",
+            help = "Remote target host to connect to on the remote machine (defaults to 127.0.0.1)"
+        )]
+        host: Option<String>,
+        #[arg(long, help = "Print the local URL without opening the browser")]
+        url_only: bool,
+    },
+    #[command(about = "List active port forwards managed by luned")]
+    Ls {
+        #[arg(
+            short = 'm',
+            long,
+            value_name = "MACHINE",
+            help = "Show only forwards for this remote machine"
+        )]
+        machine: Option<Destination>,
+    },
+    #[command(about = "List listening TCP ports detected inside remote terminals")]
+    Ports {
+        #[arg(
+            value_name = "MACHINE",
+            help = "Remote machine to inspect (defaults to all reached remote machines)"
+        )]
+        machine: Option<Destination>,
+    },
+    #[command(about = "Stop one or all active port forwards")]
+    Close {
+        #[arg(
+            value_name = "PORT_OR_ALL",
+            help = "A local or remote port number, or `all`"
+        )]
+        target: String,
+        #[arg(
+            short = 'm',
+            long,
+            value_name = "MACHINE",
+            help = "Limit closing to this remote machine"
+        )]
+        machine: Option<Destination>,
+    },
+}
+
+pub fn run(action: &Action, folder: &Path) -> ExitCode {
+    let tasks = luned::tasks::shared();
+    let daemon = match tasks.block_on(daemon::running(folder)) {
+        Ok(daemon) => daemon,
+        Err(unreached) => {
+            eprintln!("lune: {unreached}");
+            return unreached.exit_code();
+        }
+    };
+    let result = match action {
+        Action::Open {
+            args,
+            port,
+            bind,
+            host,
+            url_only,
+        } => tasks.block_on(open(
+            daemon,
+            args,
+            *port,
+            bind.as_deref(),
+            host.as_deref(),
+            *url_only,
+        )),
+        Action::Ls { machine } => tasks.block_on(list(daemon, machine.as_ref())),
+        Action::Ports { machine } => tasks.block_on(ports(daemon, machine.as_ref())),
+        Action::Close { target, machine } => {
+            tasks.block_on(close(daemon, target, machine.as_ref()))
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("lune: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn open(
+    daemon: Shared,
+    args: &[String],
+    port_override: Option<Port>,
+    bind: Option<&str>,
+    host_override: Option<&str>,
+    url_only: bool,
+) -> Result<(), String> {
+    let (destination, raw_target) = match args {
+        [only] => (sole_remote(&daemon).await?, only.as_str()),
+        [machine, target] => {
+            let dest: Destination = machine.parse()?;
+            (dest, target.as_str())
+        }
+        _ => return Err("usage: lune forward open [machine] <port>".to_owned()),
+    };
+    let spec = ForwardSpec::parse(raw_target)?;
+    let local_port = port_override.or(spec.local_port);
+    let bind_address = bind.map(BindAddress::parse).transpose()?;
+    let remote_host = match host_override {
+        Some(host) => RemoteHost::parse(host)?,
+        None => spec.remote_host.clone(),
+    };
+    let request = OpenForwardRequest {
+        destination: destination.as_str().to_owned(),
+        remote_port: spec.remote_port.to_api(),
+        remote_host: Some(remote_host.as_str().to_owned()),
+        local_port: local_port.map(Port::to_api),
+        bind_address: bind_address.map(|addr| addr.to_string()),
+        process_name: None,
+        terminal: None,
+    };
+    let response = daemon
+        .open_forward(luned::ANSWER, request)
+        .await
+        .map_err(|error| causes(&error))?;
+    let forward = response
+        .forward
+        .ok_or_else(|| "luned returned no forward details".to_owned())?;
+    let bound =
+        BindAddress::parse(&forward.bind_address).unwrap_or_else(|_| BindAddress::localhost());
+    let bound_port = Port::of_api(forward.local_port)?;
+    let url = spec.format_url(bound, bound_port);
+    println!("{url}");
+    if response.already_open {
+        eprintln!(
+            "lune: already forwarded {destination}:{} -> {}:{}",
+            forward.remote_port, forward.bind_address, forward.local_port
+        );
+    }
+    if !url_only {
+        if desktop::elsewhere() {
+            eprintln!("lune: running over ssh; open {url} on your local machine");
+        } else if let Err(why) = launch_browser(&url) {
+            eprintln!("lune: {why}");
+        }
+    }
+    Ok(())
+}
+
+async fn list(daemon: Shared, machine: Option<&Destination>) -> Result<(), String> {
+    let response = daemon
+        .list_forwards(
+            luned::ANSWER,
+            ListForwardsRequest {
+                destination: machine.map(|dest| dest.as_str().to_owned()),
+            },
+        )
+        .await
+        .map_err(|error| causes(&error))?;
+    if response.forwards.is_empty() {
+        println!("no active forwards");
+        return Ok(());
+    }
+    for forward in &response.forwards {
+        println!("{}", format_active_row(forward));
+    }
+    Ok(())
+}
+
+async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), String> {
+    let destinations = match machine {
+        Some(dest) => vec![dest.clone()],
+        None => reached_remotes(&daemon).await?,
+    };
+    if destinations.is_empty() {
+        println!("no reached remote machines");
+        return Ok(());
+    }
+    let active = daemon
+        .list_forwards(luned::ANSWER, ListForwardsRequest { destination: None })
+        .await
+        .map_err(|error| causes(&error))?
+        .forwards;
+    let mut printed_any = false;
+    for destination in destinations {
+        let response = daemon
+            .list_listening_ports(
+                luned::ANSWER,
+                ListListeningPortsRequest {
+                    on: Some(On {
+                        destination: destination.as_str().to_owned(),
+                    }),
+                },
+            )
+            .await
+            .map_err(|error| format!("{destination}: {}", causes(&error)))?;
+        for port in &response.ports {
+            printed_any = true;
+            let forwarded = active.iter().find(|fwd| {
+                fwd.destination == destination.as_str() && fwd.remote_port == port.port
+            });
+            println!("{}", format_port_row(&destination, port, forwarded));
+        }
+    }
+    if !printed_any {
+        println!("no listening ports found");
+    }
+    Ok(())
+}
+
+async fn close(daemon: Shared, target: &str, machine: Option<&Destination>) -> Result<(), String> {
+    let destination = machine.map(|dest| dest.as_str().to_owned());
+    let target = if target.eq_ignore_ascii_case("all") {
+        Target::All(All { destination })
+    } else {
+        let port: Port = target.parse()?;
+        Target::ByPort(ByPort {
+            destination,
+            port: port.to_api(),
+        })
+    };
+    let response = daemon
+        .close_forward(
+            luned::ANSWER,
+            CloseForwardRequest {
+                target: Some(target),
+            },
+        )
+        .await
+        .map_err(|error| causes(&error))?;
+    match response.closed {
+        0 => Err("no matching active forward".to_owned()),
+        1 => {
+            println!("closed 1 forward");
+            Ok(())
+        }
+        n => {
+            println!("closed {n} forwards");
+            Ok(())
+        }
+    }
+}
+
+async fn sole_remote(daemon: &Shared) -> Result<Destination, String> {
+    let remotes = remote_destinations(daemon).await?;
+    match remotes.as_slice() {
+        [] => Err("no remote machine is watched (run `lune ssh <host>` first)".to_owned()),
+        [only] => Ok(only.clone()),
+        many => {
+            let names: Vec<&str> = many.iter().map(Destination::as_str).collect();
+            Err(format!(
+                "multiple remote machines are watched ({}); name one: `lune forward open <machine> <port>`",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+async fn remote_destinations(daemon: &Shared) -> Result<Vec<Destination>, String> {
+    let host = daemon
+        .snapshot(luned::ANSWER, LocalWatch::Client)
+        .await
+        .map_err(|error| causes(&error))?
+        .into_host();
+    Ok(host
+        .remotes
+        .into_iter()
+        .filter(|remote| !matches!(remote.reached, Some(Reached::Here(()))))
+        .filter_map(|remote| remote.destination.parse::<Destination>().ok())
+        .collect())
+}
+
+async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
+    let host = daemon
+        .snapshot(luned::ANSWER, LocalWatch::Client)
+        .await
+        .map_err(|error| causes(&error))?
+        .into_host();
+    Ok(host
+        .remotes
+        .into_iter()
+        .filter(|remote| matches!(remote.reached, Some(Reached::Host(_))))
+        .filter_map(|remote| remote.destination.parse::<Destination>().ok())
+        .collect())
+}
+
+fn format_active_row(forward: &ActiveForward) -> String {
+    let url = format_forward_url(
+        &forward.bind_address,
+        u16::try_from(forward.local_port).unwrap_or(0),
+    );
+    let target = if forward.remote_host == "127.0.0.1" {
+        format!(":{}", forward.remote_port)
+    } else {
+        format!("{}:{}", forward.remote_host, forward.remote_port)
+    };
+    match forward.process_name.as_deref() {
+        Some(proc_name) if !proc_name.is_empty() => {
+            format!("{}  {url} -> {target}  ({proc_name})", forward.destination)
+        }
+        _ => format!("{}  {url} -> {target}", forward.destination),
+    }
+}
+
+fn format_port_row(
+    destination: &Destination,
+    port: &ListeningPort,
+    forwarded: Option<&ActiveForward>,
+) -> String {
+    let where_in = match (
+        port.project_name.as_deref(),
+        port.worktree_name.as_deref(),
+        port.terminal_name.as_deref(),
+    ) {
+        (Some(project), Some(worktree), Some(term)) => format!("{project}/{worktree} ({term})"),
+        (Some(project), Some(worktree), None) => format!("{project}/{worktree}"),
+        (Some(project), None, _) => project.to_owned(),
+        _ => String::new(),
+    };
+    let proc_name = if port.process_name.is_empty() {
+        "-"
+    } else {
+        port.process_name.as_str()
+    };
+    let status = match forwarded {
+        Some(fwd) => format!(
+            "  ⇄ {}",
+            format_forward_url(
+                &fwd.bind_address,
+                u16::try_from(fwd.local_port).unwrap_or(0)
+            )
+        ),
+        None => String::new(),
+    };
+    if where_in.is_empty() {
+        format!("{destination}  :{:<5}  {proc_name}{status}", port.port)
+    } else {
+        format!(
+            "{destination}  :{:<5}  {proc_name:<12}  {where_in}{status}",
+            port.port
+        )
+    }
+}
+
+fn launch_browser(url: &str) -> Result<(), String> {
+    let status = Process::new(OPENER)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("{OPENER}: {error}"))?;
+    drop(status);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_active_and_listening_rows() {
+        let fwd = ActiveForward {
+            id: 1,
+            destination: "vps".to_owned(),
+            bind_address: "127.0.0.1".to_owned(),
+            local_port: 3000,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 3000,
+            process_name: Some("node".to_owned()),
+            terminal: None,
+        };
+        assert_eq!(
+            format_active_row(&fwd),
+            "vps  http://localhost:3000 -> :3000  (node)"
+        );
+
+        let port = ListeningPort {
+            port: 3000,
+            bind_address: "127.0.0.1".to_owned(),
+            pid: 42,
+            process_name: "node".to_owned(),
+            terminal: None,
+            project_name: Some("app".to_owned()),
+            worktree_name: Some("main".to_owned()),
+            terminal_name: None,
+        };
+        let dest: Destination = "vps".parse().unwrap();
+        let line = format_port_row(&dest, &port, Some(&fwd));
+        assert!(line.contains("vps"));
+        assert!(line.contains(":3000"));
+        assert!(line.contains("app/main"));
+        assert!(line.contains("http://localhost:3000"));
+    }
+}

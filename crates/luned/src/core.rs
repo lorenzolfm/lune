@@ -292,6 +292,7 @@ pub enum Command {
     },
     Flows(BTreeMap<WorktreeId, api::FlowSummary>),
     AttachFlows(SyncSender<crate::flows::Command>),
+    Forwards(Vec<api::ActiveForward>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +322,7 @@ impl Local {
         remotes: Vec<api::Remote>,
         unread_hosts: Option<u32>,
         machine: Option<MachineId>,
+        forwards: Vec<api::ActiveForward>,
     ) -> api::Host {
         api::Host {
             id: MachineId::told(machine),
@@ -337,6 +339,7 @@ impl Local {
             projects: Some(api::Projects {
                 held: Some(self.projects.clone()),
             }),
+            forwards,
         }
     }
 
@@ -363,6 +366,7 @@ pub struct AllSnapshot {
     version: HostVersion,
     local: Arc<Local>,
     remotes: Remotes,
+    forwards: Arc<Vec<api::ActiveForward>>,
 }
 
 impl AllSnapshot {
@@ -374,8 +378,13 @@ impl AllSnapshot {
     #[must_use]
     pub fn to_api(&self, machine: Option<MachineId>) -> api::Host {
         let (remotes, unread_hosts) = self.remotes.to_api();
-        self.local
-            .to_api(self.version.to_api(), remotes, Some(unread_hosts), machine)
+        self.local.to_api(
+            self.version.to_api(),
+            remotes,
+            Some(unread_hosts),
+            machine,
+            (*self.forwards).clone(),
+        )
     }
 }
 
@@ -403,8 +412,13 @@ impl LocalSnapshot {
 
     #[must_use]
     pub fn to_legacy_api(&self, machine: Option<MachineId>) -> api::Host {
-        self.local
-            .to_api(self.version.to_legacy_api(), Vec::new(), None, machine)
+        self.local.to_api(
+            self.version.to_legacy_api(),
+            Vec::new(),
+            None,
+            machine,
+            Vec::new(),
+        )
     }
 }
 
@@ -757,6 +771,7 @@ struct Known {
     sayings: Sayings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
+    forwards: Arc<Vec<api::ActiveForward>>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
 }
@@ -808,6 +823,7 @@ impl Known {
             sayings: Sayings::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
+            forwards: Arc::new(Vec::new()),
             told_revision: None,
             told_sessions: BTreeMap::new(),
         };
@@ -1056,6 +1072,13 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.told_revision = None;
                 known.told_sessions.clear();
                 known.notify_flows();
+                continue;
+            }
+            Command::Forwards(now) => {
+                if *known.forwards != now {
+                    known.forwards = Arc::new(now);
+                    known.publish_remotes();
+                }
                 continue;
             }
         }
@@ -1718,6 +1741,7 @@ impl Known {
             version: self.versions.all(),
             local: Arc::clone(&self.local),
             remotes: self.remotes.snapshot(),
+            forwards: Arc::clone(&self.forwards),
         }
     }
 

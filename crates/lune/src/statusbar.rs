@@ -271,6 +271,7 @@ pub struct Snapshot {
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
     pub hardware: Option<Use>,
+    pub forwards: Vec<u16>,
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
@@ -378,6 +379,10 @@ impl FitTier {
 
     const fn show_hardware(self) -> bool {
         (self as u8) <= (Self::NoResets as u8)
+    }
+
+    const fn show_forwards(self) -> bool {
+        (self as u8) <= (Self::NoProject as u8)
     }
 }
 
@@ -673,6 +678,9 @@ fn build(
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(forwards) = build_forwards(snapshot, policy) {
+        push_segment(&mut right, forwards);
+    }
     if let Some(hardware) = build_hardware(snapshot, policy) {
         push_segment(&mut right, hardware);
     }
@@ -1033,6 +1041,20 @@ fn build_view(
     Some(ViewRendered { spans, age_since })
 }
 
+fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
+    if !policy.tier().show_forwards() || snapshot.forwards.is_empty() {
+        return None;
+    }
+    let label = match snapshot.forwards.as_slice() {
+        [only] => format!("⇄ :{only}"),
+        many => format!("⇄ {}", many.len()),
+    };
+    Some(vec![Span::styled(
+        label,
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )])
+}
+
 fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
     if !policy.tier().show_hardware() {
         return None;
@@ -1359,6 +1381,7 @@ mod tests {
             tallies: CollapsedTallies::default(),
             machine: None,
             hardware: None,
+            forwards: Vec::new(),
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::BLUE,
@@ -1662,6 +1685,7 @@ mod tests {
             },
             machine: Some("vps".to_owned()),
             hardware: None,
+            forwards: Vec::new(),
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::MAUVE,
@@ -2080,5 +2104,31 @@ mod tests {
             let col = u16::try_from(rendered[..start].width()).unwrap();
             assert_eq!(buffer[(col, 0)].style().fg, Some(colour), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn active_forwards_render_single_port_or_count_badge() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 80, 1);
+
+        let one = Snapshot {
+            machine: Some("vps".to_owned()),
+            forwards: vec![3000],
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &one, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("⇄ :3000"), "{row}");
+
+        let many = Snapshot {
+            machine: Some("vps".to_owned()),
+            forwards: vec![3000, 5173],
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &many, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("⇄ 2"), "{row}");
     }
 }

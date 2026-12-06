@@ -28,7 +28,8 @@ compile_error!("luned reads processes on Linux and macOS, and on nothing else ye
 #[cfg(target_os = "macos")]
 pub use os::{ActiveState, ProcessState, ProcessStateError, StartTime, state};
 pub use os::{
-    Domain, cwd, environ, meta, open_files, parent, same_root, signalled, start, started,
+    Domain, ListeningSocket, children, cwd, environ, listening_tcp_by_pid, meta, open_files,
+    parent, process_comm, same_root, signalled, start, started,
 };
 
 pub const OPEN_FILES_MAX: usize = 4096;

@@ -24,6 +24,8 @@ mod due;
 mod flash;
 mod flow;
 mod folds;
+mod forward_cli;
+mod forwards;
 mod fuzzy;
 mod handoff;
 mod hardware;
@@ -333,7 +335,9 @@ mod tests {
                 continue;
             };
             for flag in said.split_whitespace().skip(2).filter_map(long) {
-                if !lists(command, flag) {
+                let on_command =
+                    lists(command, flag) || listed(command).any(|sub| lists(sub, flag));
+                if !on_command {
                     unlisted.push(format!("lune {verb} --{flag}"));
                 }
             }
@@ -343,7 +347,9 @@ mod tests {
                 continue;
             };
             let mut commands = std::iter::once(&cli).chain(listed(&cli));
-            if !commands.any(|command| lists(command, flag)) {
+            if !commands
+                .any(|command| lists(command, flag) || listed(command).any(|sub| lists(sub, flag)))
+            {
                 unlisted.push(format!("--{flag}"));
             }
         }

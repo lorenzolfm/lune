@@ -49,6 +49,7 @@ lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune ssh <destination>
+lune forward <open|ls|ports|close> ...
 lune say [--now] [<text>]
 lune say --stop
 lune resume [--rules] [--reload] [--terminal <id>]
@@ -89,6 +90,14 @@ lune info
   the machine to lune's hosts file, and says how the first ssh to it went.
   luned's ssh asks nothing, so a machine whose host key ssh has yet to know is
   reached once the user has run `ssh` to it themselves. Tell them so.
+- `forward` manages remote-to-local TCP port forwards over luned's ssh bridge:
+  `lune forward open [machine] <port>` forwards a remote port to localhost (preferring
+  the same port and falling back to a free one), prints the local URL, and opens it
+  in the browser (`--url-only` skips the browser, `--port` pins the local port,
+  `--bind` sets the local bind address); `lune forward ls` lists active forwards;
+  `lune forward ports [machine]` lists listening TCP ports detected inside remote
+  terminals; `lune forward close <port|all>` stops forwards. In the TUI, `Forward`
+  (`f`) opens the unified ports and forwards picker.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with

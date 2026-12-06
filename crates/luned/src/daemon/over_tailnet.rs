@@ -10,17 +10,20 @@ use crate::api::change_projects_request::Change;
 use crate::api::daemon_server::Daemon;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
-    ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, FileIssueRequest,
-    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest,
-    InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
-    KeepImageRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-    ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    MakeWorktreeRequest, PasteRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, StartFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+    ChangeProjectsResponse, CloneRepositoryRequest, CloseForwardRequest, CloseForwardResponse,
+    ControlFlowRequest, FileIssueRequest, FlowStateResponse, FramesRequest, HardwareRequest,
+    HardwareResponse, HoldSizeRequest, InfoResponse, IssueRepositoriesRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
+    ListGithubRepositoriesRequest, ListListeningPortsRequest, ListListeningPortsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
+    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest,
+    OpenForwardRequest, OpenForwardResponse, PasteRequest, PruneRequest, PrunesRequest,
+    ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
+    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, WaitingRequest,
+    WaitingResponse,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -113,6 +116,7 @@ impl Daemon for OverTailnet {
     type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
     type RebaseStream = <Host as Daemon>::RebaseStream;
     type ShowStream = <Host as Daemon>::ShowStream;
+    type TunnelStream = <Host as Daemon>::TunnelStream;
 
     async fn answer(&self, request: Request<AnswerRequest>) -> Result<Response<()>, Status> {
         Daemon::answer(&*self.0, request).await
@@ -385,6 +389,41 @@ impl Daemon for OverTailnet {
     ) -> Result<Response<HardwareResponse>, Status> {
         Err(unserved("Hardware").into())
     }
+
+    async fn list_listening_ports(
+        &self,
+        _: Request<ListListeningPortsRequest>,
+    ) -> Result<Response<ListListeningPortsResponse>, Status> {
+        Err(unserved("ListListeningPorts").into())
+    }
+
+    async fn open_forward(
+        &self,
+        _: Request<OpenForwardRequest>,
+    ) -> Result<Response<OpenForwardResponse>, Status> {
+        Err(unserved("OpenForward").into())
+    }
+
+    async fn close_forward(
+        &self,
+        _: Request<CloseForwardRequest>,
+    ) -> Result<Response<CloseForwardResponse>, Status> {
+        Err(unserved("CloseForward").into())
+    }
+
+    async fn list_forwards(
+        &self,
+        _: Request<ListForwardsRequest>,
+    ) -> Result<Response<ListForwardsResponse>, Status> {
+        Err(unserved("ListForwards").into())
+    }
+
+    async fn tunnel(
+        &self,
+        _: Request<Streaming<TunnelFromClient>>,
+    ) -> Result<Response<Self::TunnelStream>, Status> {
+        Err(unserved("Tunnel").into())
+    }
 }
 
 #[cfg(test)]
@@ -556,13 +595,19 @@ mod tests {
             let (layouts, laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
+            let bridges = Arc::default();
+            let forwards = Arc::new(crate::forwards::Forwards::new(
+                Arc::clone(&bridges),
+                core.clone(),
+                Arc::default(),
+            ));
             let host = Host {
                 started: SystemTime::now(),
                 machine: None,
                 folders: crate::transcripts::Folders::default(),
                 core,
                 watchers: Arc::default(),
-                bridges: Arc::default(),
+                bridges,
                 layouts,
                 flows,
                 listings: Arc::default(),
@@ -570,6 +615,7 @@ mod tests {
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
                 cloning: Arc::default(),
+                forwards,
             };
             let incoming = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
             let served =
@@ -929,6 +975,7 @@ mod tests {
             type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
             type RebaseStream = <Host as Daemon>::RebaseStream;
             type ShowStream = <Host as Daemon>::ShowStream;
+            type TunnelStream = <Host as Daemon>::TunnelStream;
 
             async fn frames(
                 &self,
@@ -1170,6 +1217,36 @@ mod tests {
             ) -> Result<Response<HardwareResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn list_listening_ports(
+                &self,
+                _: Request<api::ListListeningPortsRequest>,
+            ) -> Result<Response<api::ListListeningPortsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn open_forward(
+                &self,
+                _: Request<api::OpenForwardRequest>,
+            ) -> Result<Response<api::OpenForwardResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn close_forward(
+                &self,
+                _: Request<api::CloseForwardRequest>,
+            ) -> Result<Response<api::CloseForwardResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_forwards(
+                &self,
+                _: Request<api::ListForwardsRequest>,
+            ) -> Result<Response<api::ListForwardsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn tunnel(
+                &self,
+                _: Request<Streaming<api::TunnelFromClient>>,
+            ) -> Result<Response<Self::TunnelStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
         }
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1208,6 +1285,11 @@ mod tests {
                 let (core, _questions) = mpsc::sync_channel(1);
                 let (layouts, _laid) = mpsc::sync_channel(1);
                 let (flows, _flows) = mpsc::sync_channel(1);
+                let forwards = Arc::new(crate::forwards::Forwards::new(
+                    Arc::clone(&bridges),
+                    core.clone(),
+                    Arc::default(),
+                ));
                 Host {
                     started: SystemTime::now(),
                     machine: None,
@@ -1222,6 +1304,7 @@ mod tests {
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                     hardware: Arc::default(),
                     cloning: Arc::default(),
+                    forwards,
                 }
             };
 

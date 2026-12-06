@@ -36,6 +36,14 @@ impl Browser {
         self.open_with(Command::new(OPENER), &link.url(), events, now)
     }
 
+    pub fn open_url(&mut self, url: &str, events: &Events, now: Instant) -> Result<(), String> {
+        if desktop::elsewhere() {
+            let why = "lune runs over ssh, far from your browser: `y` copies the URL";
+            return Err(why.to_owned());
+        }
+        self.open_with(Command::new(OPENER), url, events, now)
+    }
+
     fn open_with(
         &mut self,
         opener: Command,

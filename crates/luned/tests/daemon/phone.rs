@@ -1428,6 +1428,43 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn list_listening_ports(
+            &self,
+            _: Request<api::ListListeningPortsRequest>,
+        ) -> Result<Response<api::ListListeningPortsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn open_forward(
+            &self,
+            _: Request<api::OpenForwardRequest>,
+        ) -> Result<Response<api::OpenForwardResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn close_forward(
+            &self,
+            _: Request<api::CloseForwardRequest>,
+        ) -> Result<Response<api::CloseForwardResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn list_forwards(
+            &self,
+            _: Request<api::ListForwardsRequest>,
+        ) -> Result<Response<api::ListForwardsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type TunnelStream = tokio_stream::Empty<Result<api::TunnelFromServer, Status>>;
+
+        async fn tunnel(
+            &self,
+            _: Request<Streaming<api::TunnelFromClient>>,
+        ) -> Result<Response<Self::TunnelStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         type AskStream = tokio_stream::Empty<Result<AskResponse, Status>>;
 
         async fn ask(&self, _: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {

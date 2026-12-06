@@ -72,9 +72,10 @@ the which-key command menu from the sidebar, a view, the review view, the diff
 panel or the log window. In the sidebar, `za` (or `h`/`l`) folds and unfolds
 rows, and `?` lists every key. `Super k` opens the two-step command palette —
 both share the same domain-first commands (`Terminal`, `Worktree`, `Project`,
-`Ship`, `Review`, `Ask`, `Issue`, `Agent`, `Brief`, `Machine`, `Git`, `Voice`,
-`Layout`, `Log`, `Quit`). `Super j` and `Super o` jump directly to worktrees and
-projects, `Space c s` switches agents and `Space l c` collapses the sidebar.
+`Ship`, `Review`, `Ask`, `Issue`, `Agent`, `Brief`, `Machine`, `Forward`, `Git`,
+`Voice`, `Layout`, `Log`, `Quit`). `Super j` and `Super o` jump directly to
+worktrees and projects, `Space c s` switches agents and `Space l c` collapses
+the sidebar.
 
 Notices pop up as toasts in the top-right corner of the views. Info fades after
 3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or

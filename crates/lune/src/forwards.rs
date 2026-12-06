@@ -1,0 +1,889 @@
+use std::path::Path;
+use std::time::SystemTime;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use lune_domain::mux::TerminalKey;
+use lune_protocol::forwards::{ForwardSpec, Port, format_forward_url};
+use luned::Destination;
+use luned::api::close_forward_request::Target;
+use luned::api::{
+    ActiveForward, CloseForwardRequest, ListeningPort, OpenForwardRequest, OpenForwardResponse,
+};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use crate::cadence::Cadence;
+use crate::host::{Event, Events};
+use crate::jobs;
+use crate::machines::Machine;
+use crate::menu::{self, Hint};
+use crate::moonlight;
+use crate::reach::{self, Luned};
+use crate::sidebar::{ACCENT, ERROR, LIT, SpinnerFrame};
+
+const WIDTH_MAX: u16 = 86;
+
+const WIDTH_MIN: u16 = 40;
+
+const HEIGHT_MAX: u16 = 22;
+
+const HEIGHT_MIN: u16 = 9;
+
+const MARGIN: u16 = 1;
+
+const INPUT_BYTES_MAX: usize = 128;
+
+const _: () = {
+    assert!(WIDTH_MIN <= WIDTH_MAX);
+    assert!(HEIGHT_MIN <= HEIGHT_MAX);
+    assert!(INPUT_BYTES_MAX > 0);
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterOpen {
+    OpenBrowser,
+    YankUrl,
+    NotifyOnly,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Keyed {
+    Nothing,
+    Close,
+    FetchPorts(Destination),
+    OpenForward {
+        request: OpenForwardRequest,
+        then: AfterOpen,
+        close_modal: bool,
+    },
+    CloseForward {
+        destination: Destination,
+        id: u64,
+    },
+    OpenUrl {
+        url: String,
+        close_modal: bool,
+    },
+    YankUrl(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PortsState {
+    Loading,
+    Loaded(Vec<ListeningPort>),
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+enum Row {
+    Manual {
+        spec: ForwardSpec,
+        label: String,
+    },
+    Active {
+        forward: ActiveForward,
+        detail: String,
+    },
+    Listening {
+        port: ListeningPort,
+        detail: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct ForwardsModal {
+    remotes: Vec<Destination>,
+    selected_remote: usize,
+    focused_terminal: Option<TerminalKey>,
+    focused_worktree: Option<String>,
+    ports: PortsState,
+    active: Vec<ActiveForward>,
+    input: String,
+    cursor: usize,
+}
+
+#[must_use]
+pub fn fits(over: Rect) -> bool {
+    over.width >= WIDTH_MIN && over.height >= HEIGHT_MIN + 2 * MARGIN
+}
+
+impl ForwardsModal {
+    #[must_use]
+    pub fn open(
+        remotes: Vec<Destination>,
+        initial: Option<&Destination>,
+        focused_terminal: Option<TerminalKey>,
+        focused_worktree: Option<String>,
+        active: Vec<ActiveForward>,
+    ) -> Option<Self> {
+        if remotes.is_empty() {
+            return None;
+        }
+        let selected_remote = initial
+            .and_then(|dest| remotes.iter().position(|remote| remote == dest))
+            .unwrap_or(0);
+        Some(Self {
+            remotes,
+            selected_remote,
+            focused_terminal,
+            focused_worktree,
+            ports: PortsState::Loading,
+            active,
+            input: String::new(),
+            cursor: 0,
+        })
+    }
+
+    #[must_use]
+    pub fn destination(&self) -> &Destination {
+        &self.remotes[self.selected_remote]
+    }
+
+    pub fn update_active(&mut self, active: Vec<ActiveForward>) {
+        self.active = active;
+        self.clamp_cursor();
+    }
+
+    pub fn update_remotes(&mut self, remotes: Vec<Destination>) -> bool {
+        if remotes.is_empty() {
+            return false;
+        }
+        let current = self.destination().clone();
+        self.remotes = remotes;
+        self.selected_remote = self
+            .remotes
+            .iter()
+            .position(|dest| *dest == current)
+            .unwrap_or(0);
+        true
+    }
+
+    pub fn heard_ports(
+        &mut self,
+        destination: &Destination,
+        ports: Result<Vec<ListeningPort>, String>,
+    ) {
+        if self.destination() != destination {
+            return;
+        }
+        self.ports = match ports {
+            Ok(list) => PortsState::Loaded(list),
+            Err(why) => PortsState::Failed(why),
+        };
+        self.clamp_cursor();
+    }
+
+    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
+        if key.kind == KeyEventKind::Release {
+            return Keyed::Nothing;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let empty_input = self.input.is_empty();
+        match key.code {
+            KeyCode::Esc => return Keyed::Close,
+            KeyCode::Char('q') if empty_input && !ctrl => return Keyed::Close,
+            KeyCode::Tab if self.remotes.len() > 1 => {
+                self.selected_remote = (self.selected_remote + 1) % self.remotes.len();
+                self.ports = PortsState::Loading;
+                self.cursor = 0;
+                return Keyed::FetchPorts(self.destination().clone());
+            }
+            KeyCode::BackTab if self.remotes.len() > 1 => {
+                self.selected_remote = if self.selected_remote == 0 {
+                    self.remotes.len() - 1
+                } else {
+                    self.selected_remote - 1
+                };
+                self.ports = PortsState::Loading;
+                self.cursor = 0;
+                return Keyed::FetchPorts(self.destination().clone());
+            }
+            KeyCode::Down => {
+                self.step(1);
+                return Keyed::Nothing;
+            }
+            KeyCode::Up => {
+                self.step(-1);
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.step(1);
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.step(-1);
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('j') if empty_input && !ctrl => {
+                self.step(1);
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('k') if empty_input && !ctrl => {
+                self.step(-1);
+                return Keyed::Nothing;
+            }
+            KeyCode::Enter => return self.activate(AfterOpen::OpenBrowser, true),
+            KeyCode::Char(' ') if empty_input && !ctrl => return self.toggle_selected(),
+            KeyCode::Char('f') if ctrl => return self.toggle_selected(),
+            KeyCode::Char('y') if empty_input || ctrl => {
+                return self.activate(AfterOpen::YankUrl, false);
+            }
+            KeyCode::Char('d') if empty_input || ctrl => return self.close_selected(),
+            KeyCode::Char('r') if empty_input || ctrl => {
+                self.ports = PortsState::Loading;
+                return Keyed::FetchPorts(self.destination().clone());
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+                self.cursor = 0;
+                return Keyed::Nothing;
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.input.clear();
+                self.cursor = 0;
+                return Keyed::Nothing;
+            }
+            KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
+                if self.input.len() + ch.len_utf8() <= INPUT_BYTES_MAX {
+                    self.input.push(ch);
+                    self.cursor = 0;
+                }
+                return Keyed::Nothing;
+            }
+            _ => {}
+        }
+        Keyed::Nothing
+    }
+
+    fn step(&mut self, delta: isize) {
+        let len = self.rows().len();
+        if len == 0 {
+            self.cursor = 0;
+            return;
+        }
+        let next = self.cursor.cast_signed() + delta;
+        self.cursor = next.clamp(0, len.cast_signed() - 1).cast_unsigned();
+    }
+
+    fn clamp_cursor(&mut self) {
+        let len = self.rows().len();
+        if len == 0 {
+            self.cursor = 0;
+        } else if self.cursor >= len {
+            self.cursor = len - 1;
+        }
+    }
+
+    fn activate(&self, then: AfterOpen, close_modal: bool) -> Keyed {
+        let rows = self.rows();
+        let Some(row) = rows.get(self.cursor) else {
+            return Keyed::Nothing;
+        };
+        match row {
+            Row::Active { forward, .. } => {
+                let url = format_forward_url(
+                    &forward.bind_address,
+                    u16::try_from(forward.local_port).unwrap_or(0),
+                );
+                match then {
+                    AfterOpen::OpenBrowser => Keyed::OpenUrl { url, close_modal },
+                    AfterOpen::YankUrl => Keyed::YankUrl(url),
+                    AfterOpen::NotifyOnly => Keyed::Nothing,
+                }
+            }
+            Row::Listening { port, .. } => Keyed::OpenForward {
+                request: OpenForwardRequest {
+                    destination: self.destination().as_str().to_owned(),
+                    remote_port: port.port,
+                    remote_host: None,
+                    local_port: None,
+                    bind_address: None,
+                    process_name: (!port.process_name.is_empty())
+                        .then(|| port.process_name.clone()),
+                    terminal: port.terminal,
+                },
+                then,
+                close_modal,
+            },
+            Row::Manual { spec, .. } => Keyed::OpenForward {
+                request: OpenForwardRequest {
+                    destination: self.destination().as_str().to_owned(),
+                    remote_port: spec.remote_port.to_api(),
+                    remote_host: Some(spec.remote_host.as_str().to_owned()),
+                    local_port: spec.local_port.map(Port::to_api),
+                    bind_address: None,
+                    process_name: None,
+                    terminal: None,
+                },
+                then,
+                close_modal,
+            },
+        }
+    }
+
+    fn toggle_selected(&self) -> Keyed {
+        let rows = self.rows();
+        let Some(row) = rows.get(self.cursor) else {
+            return Keyed::Nothing;
+        };
+        match row {
+            Row::Active { forward, .. } => Keyed::CloseForward {
+                destination: self.destination().clone(),
+                id: forward.id,
+            },
+            Row::Listening { .. } | Row::Manual { .. } => {
+                self.activate(AfterOpen::NotifyOnly, false)
+            }
+        }
+    }
+
+    fn close_selected(&self) -> Keyed {
+        let rows = self.rows();
+        let Some(Row::Active { forward, .. }) = rows.get(self.cursor) else {
+            return Keyed::Nothing;
+        };
+        Keyed::CloseForward {
+            destination: self.destination().clone(),
+            id: forward.id,
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let dest = self.destination().as_str();
+        let query = self.input.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+
+        let detected = match &self.ports {
+            PortsState::Loaded(list) => list.as_slice(),
+            PortsState::Loading | PortsState::Failed(_) => &[],
+        };
+
+        let active_here: Vec<&ActiveForward> = self
+            .active
+            .iter()
+            .filter(|fwd| fwd.destination == dest)
+            .collect();
+
+        if !query.is_empty()
+            && let Ok(spec) = ForwardSpec::parse(&self.input)
+        {
+            let already_listed = active_here
+                .iter()
+                .any(|fwd| fwd.remote_port == spec.remote_port.to_api())
+                || detected
+                    .iter()
+                    .any(|port| port.port == spec.remote_port.to_api());
+            if !already_listed || spec.local_port.is_some() {
+                let label = match spec.local_port {
+                    Some(local) => format!(
+                        "Forward localhost:{local} → {}:{}",
+                        spec.remote_host, spec.remote_port
+                    ),
+                    None => format!("Forward {}:{}", spec.remote_host, spec.remote_port),
+                };
+                out.push(Row::Manual { spec, label });
+            }
+        }
+
+        for fwd in &active_here {
+            let matched_port = detected.iter().find(|port| port.port == fwd.remote_port);
+            let detail = match matched_port {
+                Some(port) => port_detail(port),
+                None => fwd.process_name.clone().unwrap_or_default(),
+            };
+            if matches_query(
+                &query,
+                &[
+                    &fwd.local_port.to_string(),
+                    &fwd.remote_port.to_string(),
+                    &fwd.remote_host,
+                    &detail,
+                ],
+            ) {
+                out.push(Row::Active {
+                    forward: (*fwd).clone(),
+                    detail,
+                });
+            }
+        }
+
+        let mut listening: Vec<&ListeningPort> = detected
+            .iter()
+            .filter(|port| !active_here.iter().any(|fwd| fwd.remote_port == port.port))
+            .collect();
+        listening.sort_by_key(|port| {
+            let same_terminal = self
+                .focused_terminal
+                .is_some_and(|focused| port.terminal.is_some_and(|t| t.id == focused.id.get()));
+            let same_worktree = self
+                .focused_worktree
+                .as_deref()
+                .is_some_and(|wt| port.worktree_name.as_deref() == Some(wt));
+            (!same_terminal, !same_worktree, port.port)
+        });
+        for port in listening {
+            let detail = port_detail(port);
+            if matches_query(
+                &query,
+                &[&port.port.to_string(), &port.process_name, &detail],
+            ) {
+                out.push(Row::Listening {
+                    port: (*port).clone(),
+                    detail,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn draw(&mut self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+        if !fits(over) {
+            return Cadence::default();
+        }
+        let width = over.width.saturating_sub(2 * MARGIN).min(WIDTH_MAX);
+        let height = over.height.saturating_sub(2 * MARGIN).min(HEIGHT_MAX);
+        let x = over.x + (over.width.saturating_sub(width)) / 2;
+        let y = over.y + (over.height.saturating_sub(height)) / 2;
+        let box_rect = Rect::new(x, y, width, height);
+
+        let bg = Style::new().bg(moonlight::SURFACE).fg(moonlight::TEXT);
+        buffer.set_style(box_rect, bg);
+        for row in box_rect.y..box_rect.y + box_rect.height {
+            for col in box_rect.x..box_rect.x + box_rect.width {
+                if let Some(cell) = buffer.cell_mut((col, row)) {
+                    cell.set_symbol(" ").set_style(bg);
+                }
+            }
+        }
+        draw_border(buffer, box_rect);
+
+        let inner_x = box_rect.x + 2;
+        let inner_w = usize::from(box_rect.width.saturating_sub(4));
+        let mut cadence = Cadence::default();
+
+        let title = if self.remotes.len() > 1 {
+            format!(
+                " Forwards — {} ({}/{}) ",
+                self.destination(),
+                self.selected_remote + 1,
+                self.remotes.len()
+            )
+        } else {
+            format!(" Forwards — {} ", self.destination())
+        };
+        buffer.set_stringn(
+            box_rect.x + 2,
+            box_rect.y,
+            &title,
+            inner_w,
+            Style::new()
+                .bg(moonlight::SURFACE)
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        );
+
+        let input_y = box_rect.y + 1;
+        let prompt = if self.input.is_empty() {
+            Line::from(vec![
+                Span::styled("> ", Style::new().fg(ACCENT)),
+                Span::styled(
+                    "filter or type port (e.g. 3000, 8080:3000)",
+                    Style::new().fg(moonlight::MUTE),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("> ", Style::new().fg(ACCENT)),
+                Span::styled(self.input.as_str(), Style::new().fg(moonlight::TEXT)),
+            ])
+        };
+        buffer.set_line(
+            inner_x,
+            input_y,
+            &prompt,
+            u16::try_from(inner_w).unwrap_or(0),
+        );
+
+        let sep_y = box_rect.y + 2;
+        for col in box_rect.x + 1..box_rect.x + box_rect.width - 1 {
+            if let Some(cell) = buffer.cell_mut((col, sep_y)) {
+                cell.set_symbol("─")
+                    .set_style(Style::new().bg(moonlight::SURFACE).fg(moonlight::LIFTED));
+            }
+        }
+
+        let list_top = box_rect.y + 3;
+        let footer_y = box_rect.y + box_rect.height - 2;
+        let list_rows = usize::from(footer_y.saturating_sub(list_top));
+
+        let rows = self.rows();
+        self.clamp_cursor();
+        if rows.is_empty() {
+            let empty_line = match &self.ports {
+                PortsState::Loading => {
+                    cadence.spin();
+                    let spin = SpinnerFrame::at(wall).glyph();
+                    Line::from(Span::styled(
+                        format!("{spin} scanning listening ports on {}…", self.destination()),
+                        Style::new().fg(moonlight::MUTE),
+                    ))
+                }
+                PortsState::Failed(why) => Line::from(Span::styled(
+                    format!("could not read ports: {why} (type a port number above to forward)"),
+                    Style::new().fg(ERROR),
+                )),
+                PortsState::Loaded(_) => Line::from(Span::styled(
+                    "no listening ports detected — type a port number above (e.g. 3000)",
+                    Style::new().fg(moonlight::MUTE),
+                )),
+            };
+            buffer.set_line(
+                inner_x,
+                list_top,
+                &empty_line,
+                u16::try_from(inner_w).unwrap_or(0),
+            );
+        } else if list_rows > 0 {
+            let offset = if self.cursor >= list_rows {
+                self.cursor + 1 - list_rows
+            } else {
+                0
+            };
+            for (idx, row) in rows.iter().enumerate().skip(offset).take(list_rows) {
+                let row_y = list_top + u16::try_from(idx - offset).unwrap_or(0);
+                let selected = idx == self.cursor;
+                if selected {
+                    let highlight = Rect::new(box_rect.x + 1, row_y, box_rect.width - 2, 1);
+                    buffer.set_style(highlight, Style::new().bg(LIT));
+                }
+                let line = render_row(row, selected);
+                buffer.set_line(inner_x, row_y, &line, u16::try_from(inner_w).unwrap_or(0));
+            }
+        }
+
+        let mut hints: Vec<(Hint, &str)> = vec![
+            (Hint::Enter, "open"),
+            (Hint::Char(' '), "toggle"),
+            (Hint::Char('y'), "yank"),
+            (Hint::Char('d'), "close"),
+            (Hint::Char('r'), "refresh"),
+        ];
+        if self.remotes.len() > 1 {
+            hints.push((Hint::Tab, "machine"));
+        }
+        hints.push((Hint::Esc, "close"));
+        let footer = menu::keys_line(inner_w, &hints);
+        let footer_w = footer.width().min(inner_w);
+        buffer.set_line(
+            inner_x,
+            footer_y,
+            &footer,
+            u16::try_from(footer_w).unwrap_or(0),
+        );
+        cadence
+    }
+}
+
+fn draw_border(buffer: &mut Buffer, rect: Rect) {
+    let style = Style::new().bg(moonlight::SURFACE).fg(moonlight::LIFTED);
+    let right = rect.x + rect.width - 1;
+    let bottom = rect.y + rect.height - 1;
+    for col in rect.x + 1..right {
+        if let Some(cell) = buffer.cell_mut((col, rect.y)) {
+            cell.set_symbol("─").set_style(style);
+        }
+        if let Some(cell) = buffer.cell_mut((col, bottom)) {
+            cell.set_symbol("─").set_style(style);
+        }
+    }
+    for row in rect.y + 1..bottom {
+        if let Some(cell) = buffer.cell_mut((rect.x, row)) {
+            cell.set_symbol("│").set_style(style);
+        }
+        if let Some(cell) = buffer.cell_mut((right, row)) {
+            cell.set_symbol("│").set_style(style);
+        }
+    }
+    for ((col, row), ch) in [
+        ((rect.x, rect.y), "╭"),
+        ((right, rect.y), "╮"),
+        ((rect.x, bottom), "╰"),
+        ((right, bottom), "╯"),
+    ] {
+        if let Some(cell) = buffer.cell_mut((col, row)) {
+            cell.set_symbol(ch).set_style(style);
+        }
+    }
+}
+
+fn render_row(row: &Row, selected: bool) -> Line<'static> {
+    let base = if selected {
+        Style::new().bg(LIT).fg(moonlight::TEXT)
+    } else {
+        Style::new().bg(moonlight::SURFACE).fg(moonlight::TEXT)
+    };
+    let mute = base.fg(moonlight::MUTE);
+    let accent = base.fg(ACCENT).add_modifier(Modifier::BOLD);
+    match row {
+        Row::Manual { label, .. } => Line::from(vec![
+            Span::styled("+ ", accent),
+            Span::styled(label.clone(), base),
+        ]),
+        Row::Active { forward, detail } => {
+            let local = format!("localhost:{}", forward.local_port);
+            let remote = if forward.remote_host == "127.0.0.1" {
+                format!(":{}", forward.remote_port)
+            } else {
+                format!("{}:{}", forward.remote_host, forward.remote_port)
+            };
+            let mut spans = vec![
+                Span::styled("⇄ ", accent),
+                Span::styled(local, base.add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" → {remote}"), mute),
+            ];
+            if !detail.is_empty() {
+                spans.push(Span::styled(format!("  {detail}"), mute));
+            }
+            Line::from(spans)
+        }
+        Row::Listening { port, detail } => {
+            let mut spans = vec![
+                Span::styled("  ", base),
+                Span::styled(format!(":{:<5}", port.port), base),
+            ];
+            if !detail.is_empty() {
+                spans.push(Span::styled(format!("  {detail}"), mute));
+            }
+            Line::from(spans)
+        }
+    }
+}
+
+fn port_detail(port: &ListeningPort) -> String {
+    let mut parts = Vec::new();
+    if !port.process_name.is_empty() {
+        parts.push(port.process_name.clone());
+    }
+    match (
+        port.project_name.as_deref(),
+        port.worktree_name.as_deref(),
+        port.terminal_name.as_deref(),
+    ) {
+        (Some(project), Some(worktree), Some(term)) => {
+            parts.push(format!("{project}/{worktree} ({term})"));
+        }
+        (Some(project), Some(worktree), None) => parts.push(format!("{project}/{worktree}")),
+        (Some(project), None, _) => parts.push(project.to_owned()),
+        _ => {}
+    }
+    parts.join(" · ")
+}
+
+fn matches_query(query: &str, fields: &[&str]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    fields
+        .iter()
+        .any(|field| field.to_ascii_lowercase().contains(query))
+}
+
+pub fn fetch_ports(folder: &Path, on: Destination, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let folder = folder.to_owned();
+    let asked = on.clone();
+    slot.run_due(
+        events,
+        move |ports| Event::ListeningPorts { on: asked, ports },
+        move |due| {
+            let machine = Machine::Remote(on);
+            due.pay(
+                Luned::at(&folder, &machine, reach::ANSWER)
+                    .and_then(|mut luned| luned.listening_ports()),
+            );
+        },
+    );
+    Ok(())
+}
+
+pub fn open_forward(
+    folder: &Path,
+    request: OpenForwardRequest,
+    then: AfterOpen,
+    events: &Events,
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let folder = folder.to_owned();
+    slot.run_due(
+        events,
+        move |opened| Event::ForwardOpened { opened, then },
+        move |due| {
+            due.pay(
+                Luned::at(&folder, &Machine::Local, reach::ANSWER)
+                    .and_then(|mut luned| luned.open_forward(request)),
+            );
+        },
+    );
+    Ok(())
+}
+
+pub fn close_forward(
+    folder: &Path,
+    destination: &Destination,
+    id: u64,
+    events: &Events,
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let folder = folder.to_owned();
+    let asked = destination.clone();
+    slot.run_due(
+        events,
+        move |closed| Event::ForwardClosed {
+            destination: asked,
+            closed,
+        },
+        move |due| {
+            let request = CloseForwardRequest {
+                target: Some(Target::Id(id)),
+            };
+            due.pay(
+                Luned::at(&folder, &Machine::Local, reach::ANSWER)
+                    .and_then(|mut luned| luned.close_forward(request)),
+            );
+        },
+    );
+    Ok(())
+}
+
+#[must_use]
+pub fn opened_notice(response: &OpenForwardResponse) -> Option<(String, String)> {
+    let forward = response.forward.as_ref()?;
+    let url = format_forward_url(
+        &forward.bind_address,
+        u16::try_from(forward.local_port).unwrap_or(0),
+    );
+    let note = if response.already_open {
+        format!(
+            "already forwarding {}:{} → {url}",
+            forward.destination, forward.remote_port
+        )
+    } else {
+        format!(
+            "forwarding {}:{} → {url}",
+            forward.destination, forward.remote_port
+        )
+    };
+    Some((url, note))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dest(name: &str) -> Destination {
+        name.parse().unwrap()
+    }
+
+    fn key_char(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn modal_orders_active_then_focused_terminal_ports_and_handles_keys() {
+        let mut modal = ForwardsModal::open(
+            vec![dest("vps"), dest("box")],
+            Some(&dest("vps")),
+            None,
+            Some("feat".to_owned()),
+            vec![ActiveForward {
+                id: 7,
+                destination: "vps".to_owned(),
+                bind_address: "127.0.0.1".to_owned(),
+                local_port: 3000,
+                remote_host: "127.0.0.1".to_owned(),
+                remote_port: 3000,
+                process_name: Some("node".to_owned()),
+                terminal: None,
+            }],
+        )
+        .unwrap();
+        modal.heard_ports(
+            &dest("vps"),
+            Ok(vec![
+                ListeningPort {
+                    port: 5432,
+                    bind_address: "127.0.0.1".to_owned(),
+                    pid: 10,
+                    process_name: "postgres".to_owned(),
+                    terminal: None,
+                    project_name: Some("db".to_owned()),
+                    worktree_name: Some("main".to_owned()),
+                    terminal_name: None,
+                },
+                ListeningPort {
+                    port: 5173,
+                    bind_address: "127.0.0.1".to_owned(),
+                    pid: 11,
+                    process_name: "vite".to_owned(),
+                    terminal: None,
+                    project_name: Some("web".to_owned()),
+                    worktree_name: Some("feat".to_owned()),
+                    terminal_name: None,
+                },
+            ]),
+        );
+
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Keyed::OpenUrl {
+                url: "http://localhost:3000".to_owned(),
+                close_modal: true,
+            }
+        );
+        assert_eq!(
+            modal.key(&key_char(' ')),
+            Keyed::CloseForward {
+                destination: dest("vps"),
+                id: 7,
+            }
+        );
+        assert_eq!(modal.key(&key_char('j')), Keyed::Nothing);
+        let opened = modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            opened,
+            Keyed::OpenForward {
+                request: OpenForwardRequest {
+                    remote_port: 5173,
+                    ..
+                },
+                then: AfterOpen::OpenBrowser,
+                close_modal: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn typing_manual_port_creates_manual_forward_row() {
+        let mut modal =
+            ForwardsModal::open(vec![dest("vps")], None, None, None, Vec::new()).unwrap();
+        modal.heard_ports(&dest("vps"), Ok(Vec::new()));
+        for ch in "8080:3000".chars() {
+            assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
+        }
+        let keyed = modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            keyed,
+            Keyed::OpenForward {
+                request: OpenForwardRequest {
+                    local_port: Some(8080),
+                    remote_port: 3000,
+                    ..
+                },
+                then: AfterOpen::OpenBrowser,
+                close_modal: true,
+            }
+        ));
+    }
+}

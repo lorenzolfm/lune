@@ -3984,3 +3984,142 @@ fn rev_parse_verify(dir: &Path, what: &str) -> Option<String> {
         .success()
         .then(|| String::from_utf8(said.stdout).unwrap().trim().to_owned())
 }
+
+#[test]
+fn port_forwarding_proxies_tcp_over_the_bridge_and_updates_host_forwards() {
+    use std::net::Ipv4Addr;
+
+    use luned::api::close_forward_request::Target;
+    use luned::api::{
+        CloseForwardRequest, ListForwardsRequest, ListListeningPortsRequest, OpenForwardRequest,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 256];
+                    if let Ok(read) = stream.read(&mut buf).await
+                        && read > 0
+                    {
+                        let _ = stream.write_all(&buf[..read]).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+
+        let listed_ports = daemon
+            .list_listening_ports(ListListeningPortsRequest {
+                on: Some(On {
+                    destination: "far".to_owned(),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(listed_ports.ports.len() <= lune_protocol::forwards::LISTENING_PORTS_MAX);
+
+        let opened = daemon
+            .open_forward(OpenForwardRequest {
+                destination: "far".to_owned(),
+                remote_port: u32::from(echo_port),
+                remote_host: None,
+                local_port: None,
+                bind_address: None,
+                process_name: Some("echo".to_owned()),
+                terminal: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!opened.already_open);
+        let forward = opened.forward.expect("forward returned");
+        assert_eq!(forward.destination, "far");
+        assert_eq!(forward.remote_port, u32::from(echo_port));
+        let local_port = u16::try_from(forward.local_port).unwrap();
+        assert_ne!(local_port, echo_port);
+
+        let again = daemon
+            .open_forward(OpenForwardRequest {
+                destination: "far".to_owned(),
+                remote_port: u32::from(echo_port),
+                remote_host: None,
+                local_port: None,
+                bind_address: None,
+                process_name: None,
+                terminal: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(again.already_open);
+        assert_eq!(again.forward.unwrap().id, forward.id);
+
+        let listed = daemon
+            .list_forwards(ListForwardsRequest { destination: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.forwards.len(), 1);
+        assert_eq!(listed.forwards[0].id, forward.id);
+
+        let host = daemon
+            .watch(api::WatchRequest {
+                after: None,
+                kept: None,
+                shown: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(host.forwards.len(), 1);
+        assert_eq!(host.forwards[0].local_port, u32::from(local_port));
+
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port))
+            .await
+            .unwrap();
+        client.write_all(b"ping through lune").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"ping through lune");
+
+        let closed = daemon
+            .close_forward(CloseForwardRequest {
+                target: Some(Target::Id(forward.id)),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(closed.closed, 1);
+
+        let listed = daemon
+            .list_forwards(ListForwardsRequest { destination: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.forwards.len(), 0);
+
+        echo_task.abort();
+    });
+}

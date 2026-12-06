@@ -219,6 +219,18 @@ pub enum Command {
         view: ViewId,
         answer: oneshot::Sender<bool>,
     },
+    RunningTerminals {
+        answer: oneshot::Sender<Vec<RunningTerminal>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningTerminal {
+    pub key: TerminalKey,
+    pub root_pid: u32,
+    pub project_name: Option<String>,
+    pub worktree_name: Option<String>,
+    pub terminal_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1562,6 +1574,9 @@ impl Layouts {
             }
             Command::StepRunning { view, answer } => {
                 let _ = answer.send(self.step_running(view));
+            }
+            Command::RunningTerminals { answer } => {
+                let _ = answer.send(self.running_terminals());
             }
             Command::Rooted { root, listed } => {
                 let rooted = Change::Rooted {
@@ -3008,6 +3023,62 @@ impl Layouts {
             env,
         };
         self.spawned_runs(terminal, &cwd, runs, inner)
+    }
+
+    fn running_terminals(&self) -> Vec<RunningTerminal> {
+        #[derive(Default)]
+        struct Labels {
+            project: Option<String>,
+            worktree: Option<String>,
+            terminal: Option<String>,
+        }
+        let mut by_key: BTreeMap<TerminalKey, Labels> = BTreeMap::new();
+        if let Some(projects) = self.store.projects() {
+            for (terminal_view, known) in &self.known {
+                let Some((worktree, held)) = projects.holding_terminal(terminal_view.view()) else {
+                    continue;
+                };
+                let (project_name, worktree_name) = match projects.find(worktree.id()) {
+                    Some((project, found)) => {
+                        let worktree_label = found
+                            .renamed()
+                            .map(|name| name.as_str().to_owned())
+                            .or_else(|| {
+                                project.folder(found.id()).map(|dir| dir.last().to_owned())
+                            });
+                        (Some(project.name().as_str().to_owned()), worktree_label)
+                    }
+                    None => (
+                        None,
+                        worktree.renamed().map(|name| name.as_str().to_owned()),
+                    ),
+                };
+                let terminal_name = held.name().map(|name| name.as_str().to_owned());
+                by_key.insert(
+                    known.key,
+                    Labels {
+                        project: project_name,
+                        worktree: worktree_name,
+                        terminal: terminal_name,
+                    },
+                );
+            }
+        }
+        let mut out = Vec::new();
+        for (&key, listed) in &self.listed {
+            let Is::Running { root, .. } = &listed.is else {
+                continue;
+            };
+            let labels = by_key.remove(&key).unwrap_or_default();
+            out.push(RunningTerminal {
+                key,
+                root_pid: root.get(),
+                project_name: labels.project,
+                worktree_name: labels.worktree,
+                terminal_name: labels.terminal,
+            });
+        }
+        out
     }
 
     fn step_running(&self, view: ViewId) -> bool {

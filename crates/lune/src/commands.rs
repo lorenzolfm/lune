@@ -25,6 +25,7 @@ use crate::agreed::{self, Agreed};
 use crate::bridge;
 use crate::daemon::{self, Unreached};
 use crate::flow;
+use crate::forward_cli;
 use crate::handoff;
 use crate::machines::{self, Added};
 use crate::prune;
@@ -364,6 +365,15 @@ pub enum Command {
         )]
         terminal: Option<NonZeroU32>,
     },
+    #[command(
+        about = "Forward remote TCP ports to this machine through luned's ssh bridge, list \
+                 detected remote listening ports, or manage active forwards. Exits 5 where no \
+                 luned runs"
+    )]
+    Forward {
+        #[command(subcommand)]
+        action: forward_cli::Action,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -476,6 +486,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             },
             folder,
         ),
+        Command::Forward { action } => forward_cli::run(action, folder),
     }
 }
 

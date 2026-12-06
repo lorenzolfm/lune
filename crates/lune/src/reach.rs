@@ -11,10 +11,11 @@ use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
-    AskResponse, ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest,
-    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
-    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
+    AskResponse, CloseForwardRequest, ControlFlowRequest, FlowControl, FlowSummary,
+    HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse,
+    ListeningPort, On, OpenForwardRequest, OpenForwardResponse, StartFlowRequest,
     TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
@@ -143,6 +144,29 @@ impl Luned {
         let said =
             self.ask(|daemon, patience| async move { daemon.hardware(patience, request).await })?;
         Use::parse_api(&said).map_err(|why| told_by(self.on.destination(), &why))
+    }
+
+    pub fn listening_ports(&mut self) -> Result<Vec<ListeningPort>, String> {
+        let request = ListListeningPortsRequest {
+            on: self.asked_on(),
+        };
+        let said = self.ask(|daemon, patience| async move {
+            daemon.list_listening_ports(patience, request).await
+        })?;
+        Ok(said.ports)
+    }
+
+    pub fn open_forward(
+        &mut self,
+        request: OpenForwardRequest,
+    ) -> Result<OpenForwardResponse, String> {
+        self.ask(|daemon, patience| async move { daemon.open_forward(patience, request).await })
+    }
+
+    pub fn close_forward(&mut self, request: CloseForwardRequest) -> Result<u32, String> {
+        let said = self
+            .ask(|daemon, patience| async move { daemon.close_forward(patience, request).await })?;
+        Ok(said.closed)
     }
 
     pub fn skills(&mut self, dir: &Dir, harness: Harness) -> Result<Vec<Skill>, String> {
