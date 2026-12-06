@@ -58,7 +58,9 @@ const SETTLE_READ_PAUSE: Duration = Duration::from_millis(100);
 
 const SAID_CHARS_MAX: usize = 1 << 20;
 
-const _: () = assert!(WAITS_ON_YOU != FAILED && FAILED != LIMIT && LIMIT != WAITS_ON_YOU);
+const _: () = assert!(WAITS_ON_YOU != FAILED);
+const _: () = assert!(FAILED != LIMIT);
+const _: () = assert!(LIMIT != WAITS_ON_YOU);
 const _: () = assert!(WAITS_ON_YOU > daemon::NONE_RUNS);
 const _: () = assert!(TIMEOUT_SECS_MIN > 0);
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
@@ -233,11 +235,15 @@ impl Turn {
         self.worked = true;
     }
 
-    const fn read(self, verdict: &Verdict) -> Read {
+    fn read(self, verdict: &Verdict) -> Read {
         match (verdict, self.worked, self.began) {
+            (Verdict::Going, _, _) => unreachable!("a turn that goes on is not read"),
             (Verdict::Answered, true, _) => Read::Settled,
-            (_, true, _) | (_, false, Began::Typed) => Read::Past,
-            (_, false, Began::Waited) => Read::Last,
+            (Verdict::Answered, false, Began::Waited) => Read::Last,
+            (Verdict::Answered, false, Began::Typed) => {
+                unreachable!("a typed turn answers only once it worked")
+            }
+            (Verdict::WaitsOnYou(_) | Verdict::Failed(_), _, _) => Read::Past,
         }
     }
 
@@ -364,10 +370,15 @@ fn read_stdin() -> Result<String, String> {
     if stdin.is_terminal() {
         return Err("give the brief as a word, or on stdin".to_owned());
     }
-    let limit = BRIEF_BYTES_MAX as u64 + 1;
+    let limit = u64::try_from(BRIEF_BYTES_MAX).expect("the brief's limit is a u64") + 1;
     let mut read = Vec::new();
     let got = stdin.take(limit).read_to_end(&mut read);
     got.map_err(|error| format!("stdin does not read: {error}"))?;
+    if read.len() > BRIEF_BYTES_MAX {
+        return Err(format!(
+            "the brief on stdin is over the {BRIEF_BYTES_MAX} bytes lune types"
+        ));
+    }
     String::from_utf8(read).map_err(|_| "the brief on stdin is not UTF-8".to_owned())
 }
 
@@ -394,8 +405,7 @@ fn asked_anew(
     let view = worktrees::opened_beside(folder, worktree, Opens::Command(argv))
         .map_err(|why| format!("no view opened for {}: {why}", harness.program()))?;
     let within = READY.min(until.saturating_duration_since(Instant::now()));
-    let agent = tasks.block_on(ready_in(daemon, worktree, view, harness, within))?;
-    let key = keyed(&agent).ok_or("luned lists the agent in no terminal it can read")?;
+    let (agent, key) = tasks.block_on(ready_in(daemon, worktree, view, harness, within))?;
     eprintln!(
         "lune: {} opened in terminal {}, beside this one",
         harness.program(),
@@ -425,7 +435,7 @@ async fn waited_on(daemon: &Shared, to: NonZeroU32) -> Result<(Asked, Began), Un
     let harness = harness_of(&agent, to)?;
     let key = keyed(&agent).ok_or("luned lists the agent in no terminal it can read")?;
     let session = session_of(&agent);
-    let from = length_of(session.as_ref());
+    let from = length_of(session.as_ref())?;
     let asked = Asked {
         harness,
         key,
@@ -435,10 +445,13 @@ async fn waited_on(daemon: &Shared, to: NonZeroU32) -> Result<(Asked, Began), Un
     Ok((asked, Began::Waited))
 }
 
-fn length_of(session: Option<&SessionId>) -> u64 {
-    let path = session.and_then(transcript_of);
-    let metadata = path.and_then(|path| fs::metadata(path).ok());
-    metadata.map_or(0, |metadata| metadata.len())
+fn length_of(session: Option<&SessionId>) -> Result<u64, String> {
+    let Some(path) = session.and_then(transcript_of) else {
+        return Ok(0);
+    };
+    let metadata = fs::metadata(&path);
+    let metadata = metadata.map_err(|error| format!("{} is unread: {error}", path.display()))?;
+    Ok(metadata.len())
 }
 
 fn harness_of(agent: &api::Agent, to: NonZeroU32) -> Result<AskHarness, String> {
@@ -513,7 +526,7 @@ async fn ready_in(
     view: ViewId,
     harness: AskHarness,
     within: Duration,
-) -> Result<api::Agent, Untyped> {
+) -> Result<(api::Agent, TerminalKey), Untyped> {
     let program = harness.program();
     let until = Instant::now() + within;
     let mut watching = daemon
@@ -566,7 +579,7 @@ async fn ready_in(
             | AgentStatus::Stopped
             | AgentStatus::Done { .. }
             | AgentStatus::Other(_)
-            | AgentStatus::Unreported => return Ok(agent.clone()),
+            | AgentStatus::Unreported => return Ok((agent.clone(), key)),
             AgentStatus::Blocked { .. } | AgentStatus::Working => {}
             AgentStatus::Error { message } => {
                 let said = message.map_or_else(String::new, |it| format!(": {}", it.as_str()));
@@ -596,8 +609,12 @@ async fn typed(
     text: &str,
 ) -> Result<(Asked, Began), Untyped> {
     assert!(!text.trim().is_empty(), "lune types no blank brief");
+    assert!(
+        text.len() <= luned::ANSWER_BYTES_MAX,
+        "lune types no brief over what luned takes"
+    );
     let session = session_of(agent);
-    let from = length_of(session.as_ref());
+    let from = length_of(session.as_ref())?;
     let id = key.id;
     for _ in 0..TYPINGS_MAX {
         let terminal = Some(api::TerminalKey::from(key));
@@ -643,7 +660,7 @@ async fn typed(
             Err(Unasked::Asked(status)) if status.code() == Code::FailedPrecondition => {
                 let why = status.message();
                 return Err(Untyped::Refused(format!(
-                    "terminal {id} was not typed into: {why}"
+                    "terminal {id} refused the brief: {why}"
                 )));
             }
             Err(error) => {
@@ -666,6 +683,7 @@ async fn turn_end(
     until: Instant,
 ) -> Result<Ended, String> {
     let starting = Instant::now() + STARTING;
+    let mut found = Found::default();
     let mut watching = daemon
         .watching(luned::ANSWER, LocalWatch::Client)
         .map_err(|unsent| unsent.to_string())?;
@@ -691,7 +709,7 @@ async fn turn_end(
             .map_err(|error| format!("luned's host is unread: {error}"))?
             .host;
         let seen = seen_in(&host, asked.key)?;
-        if !turn.started() && answered_past(&host, asked) {
+        if !turn.started() && answered_past(&host, asked, &mut found) {
             turn.worked();
         }
         match turn.saw(seen) {
@@ -707,8 +725,8 @@ async fn turn_end(
     ))
 }
 
-fn answered_past(host: &api::Host, asked: &Asked) -> bool {
-    let transcript = asked.transcript(agent_of(host, asked.key));
+fn answered_past(host: &api::Host, asked: &Asked, found: &mut Found) -> bool {
+    let transcript = asked.transcript(agent_of(host, asked.key), found);
     transcript.is_some_and(|transcript| matches!(transcript.said(), Ok(Some(_))))
 }
 
@@ -746,8 +764,32 @@ struct Transcript {
     from: u64,
 }
 
+#[derive(Default)]
+struct Found {
+    known: Option<(SessionId, PathBuf)>,
+}
+
+impl Found {
+    fn path(&mut self, session: &SessionId) -> Option<PathBuf> {
+        if let Some((known, path)) = &self.known
+            && known == session
+        {
+            return Some(path.clone());
+        }
+        let path = transcript_of(session)?;
+        self.known = Some((session.clone(), path.clone()));
+        Some(path)
+    }
+}
+
 impl Asked {
-    fn transcript(&self, agent: Option<&api::Agent>) -> Option<Transcript> {
+    fn transcript(&self, agent: Option<&api::Agent>, found: &mut Found) -> Option<Transcript> {
+        if self.from > 0 {
+            assert!(
+                self.session.is_some(),
+                "an ask reads past an offset only in a session it knew"
+            );
+        }
         let session = agent
             .and_then(session_of)
             .or_else(|| self.session.clone())?;
@@ -756,7 +798,7 @@ impl Asked {
         } else {
             0
         };
-        let path = transcript_of(&session)?;
+        let path = found.path(&session)?;
         Some(Transcript { path, from })
     }
 }
@@ -767,33 +809,47 @@ impl Transcript {
             .map_err(|error| format!("{} is unread: {error}", self.path.display()))
     }
 
-    fn settled(&self) -> bool {
+    fn settled(&self) -> Result<bool, String> {
         for _ in 0..SETTLE_READS_MAX {
-            match transcripts::claude_turn_ended_after(&self.path, self.from) {
-                Ok(true) => return true,
-                Ok(false) => thread::sleep(SETTLE_READ_PAUSE),
-                Err(_) => return false,
+            let ended = transcripts::claude_turn_ended_after(&self.path, self.from);
+            let ended =
+                ended.map_err(|error| format!("{} is unread: {error}", self.path.display()))?;
+            if ended {
+                return Ok(true);
             }
+            thread::sleep(SETTLE_READ_PAUSE);
         }
-        false
+        Ok(false)
     }
 }
 
 fn said_in(daemon: &Shared, asked: &Asked, read: Read) -> Option<String> {
     let tasks = luned::tasks::shared();
-    let listed = tasks.block_on(daemon.list_agents(luned::ANSWER)).ok();
+    let listed = match tasks.block_on(daemon.list_agents(luned::ANSWER)) {
+        Ok(listed) => Some(listed),
+        Err(error) => {
+            eprintln!(
+                "lune: luned did not list its agents, so the answer is read in the session the \
+                 ask began in: {}",
+                error.said(None)
+            );
+            None
+        }
+    };
     let agent = listed.as_ref().and_then(|listed| {
         let mut agents = listed.agents.iter();
         agents.find(|agent| keyed(agent) == Some(asked.key))
     });
-    let mut transcript = asked.transcript(agent)?;
+    let mut transcript = asked.transcript(agent, &mut Found::default())?;
     match read {
-        Read::Settled => {
-            if !transcript.settled() {
+        Read::Settled => match transcript.settled() {
+            Ok(true) => {}
+            Ok(false) => {
                 let path = transcript.path.display();
                 eprintln!("lune: {path} holds no end of the turn yet, so its answer may be cut");
             }
-        }
+            Err(why) => eprintln!("lune: {why}, so the answer may be cut"),
+        },
         Read::Past => {}
         Read::Last => transcript.from = 0,
     }
@@ -996,5 +1052,7 @@ mod tests {
         assert_eq!(unstarted.read(&Verdict::Failed(String::new())), Read::Past);
         let waited = Turn::new(Began::Waited);
         assert_eq!(waited.read(&Verdict::Answered), Read::Last);
+        let gone = Verdict::Failed("no agent runs in its terminal any more".to_owned());
+        assert_eq!(waited.read(&gone), Read::Past);
     }
 }

@@ -352,6 +352,32 @@ fn a_text_answer_is_refused_while_the_screen_shows_choices() {
 }
 
 #[test]
+fn pasted_words_are_not_entered_into_choices_the_paste_raised() {
+    let menu = Menu::new();
+    let raised = Shown {
+        first: PROMPT,
+        presses: 5,
+        then: MENU,
+        presses_then: 1,
+    };
+    let terminal = menu.opened(&raised);
+    let waiting = menu.shown(&terminal, "What next?");
+    let refused = menu
+        .answer(&terminal, waiting.shown, text("hello"))
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(
+        refused.message(),
+        "the words were pasted and left unsent: the screen showed choices when Enter was to \
+         be pressed"
+    );
+    let raised = menu.shown(&terminal, "Esc to cancel");
+    menu.answer(&terminal, raised.shown, answer_request::Answer::Escape(()))
+        .unwrap();
+    assert_eq!(menu.pressed(), "68 65 6c 6c 6f 1b");
+}
+
+#[test]
 fn escape_is_pressed_alone() {
     let menu = Menu::new();
     let terminal = menu.opened(&Shown::still(MENU, 1));
