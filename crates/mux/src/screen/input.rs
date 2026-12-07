@@ -60,7 +60,8 @@ impl Screen {
         let mut bytes = Vec::new();
         encoders
             .keys
-            .set_options_from_terminal(self.answering.terminal());
+            .set_options_from_terminal(self.answering.terminal())
+            .set_macos_option_as_alt(key::OptionAsAlt::True);
         encoders.keys.encode_to_vec(&encoders.key, &mut bytes)?;
         Ok(bytes)
     }
@@ -216,10 +217,18 @@ mod tests {
             b"a"
         );
         assert_eq!(typed(&mut screen, Key::A, Mods::CTRL, None, 'a'), b"\x01");
+        assert_eq!(
+            typed(&mut screen, Key::R, Mods::ALT, Some("r"), 'r'),
+            b"\x1br"
+        );
         assert_eq!(answered(&mut screen, b"\x1b[>1u"), b"");
         assert_eq!(
             typed(&mut screen, Key::A, Mods::CTRL, None, 'a'),
             b"\x1b[97;5u"
+        );
+        assert_eq!(
+            typed(&mut screen, Key::R, Mods::ALT, Some("r"), 'r'),
+            b"\x1b[114;3u"
         );
     }
 

@@ -1380,9 +1380,6 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     let capture = dir.path.join("captured.hex");
     let capture_draft = dir.path.join("captured.hex.draft");
     let capture_script = owned.host.bin().join("capture-keys");
-    // GNU `stty raw` leaves `IEXTEN` enabled; on macOS XNU still interprets
-    // `VLNEXT` (Ctrl v, 0x16) under `IEXTEN` even with `-icanon`, so pass
-    // `-iexten` explicitly and arm via file markers rather than echoed text.
     script(
         &capture_script,
         &format!(
