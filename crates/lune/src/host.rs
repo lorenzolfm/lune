@@ -14986,7 +14986,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn collapsed_flash_restores_collapse_on_leave_and_picker_and_session_entry_never_panics() {
+    fn opening_flash_from_session_focuses_sidebar_and_keeps_it_open() {
         let (mut terminal, _written) = test_terminal(100, 20);
         let (mut app, _inbox, _state) = test_app(100, 20);
         let now = Moment::now();
@@ -14998,7 +14998,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now.system,
         );
 
-        // Entering flash from SplitSide::Session focuses sidebar cleanly without panicking.
         app.give(SplitSide::Session, None, now.system);
         app.open_flash(now.system);
         assert_eq!(app.sidebar.holding(), Holding::Flash);
@@ -15012,8 +15011,20 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.sidebar.holding(), Holding::Nothing);
+    }
 
-        // Clicking the right pane / calling leave during collapsed flash collapses back.
+    #[test]
+    fn leaving_collapsed_flash_restores_collapsed_sidebar() {
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+
         app.give(SplitSide::Collapsed, None, now.system);
         app.open_flash(now.system);
         assert!(!app.pane.collapsed());
@@ -15023,8 +15034,22 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "leave collapses back after collapsed flash"
         );
         assert_eq!(app.sidebar.holding(), Holding::Nothing);
+    }
 
-        // Opening a picker during collapsed flash collapses back once the picker closes.
+    #[test]
+    fn closing_picker_opened_during_collapsed_flash_restores_collapsed_sidebar() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+
+        app.give(SplitSide::Collapsed, None, now.system);
         app.open_flash(now.system);
         assert!(!app.pane.collapsed());
         app.open_picker(List::Worktrees, now.system);
