@@ -31,11 +31,13 @@ use crate::worktree::{cloned_as_wt, git, worktree_added};
 
 pub const UNSHOWN: &str = "No worktree to show yet.";
 
-pub const SPLIT: &str = "\x1b[97;3uto";
+pub const NORMAL: &str = "\x1b[32;5u";
+
+pub const SPLIT: &str = "\x1b[32;5u to";
 
 const NO_BUS: &str = "no notifications:";
 
-const DISMISS_NOTICE: &str = "\x1b[97;3unx";
+const DISMISS_NOTICE: &str = "\x1b[32;5u nxi";
 
 const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
 
@@ -164,7 +166,12 @@ impl Window {
         eventually("lune draws its sidebar", || {
             window.shows("☾ lune").then_some(())
         });
-        window.past_the_session_bus(DISMISS_NOTICE);
+        let dismissing = if window.shows("☾ INSERT") {
+            DISMISS_NOTICE
+        } else {
+            "x"
+        };
+        window.past_the_session_bus(dismissing);
         window
     }
 
@@ -568,7 +575,7 @@ fn a_new_worktree_on_a_view_in_a_folder_of_a_project_shows_that_folder_in_the_pr
     });
     window.send(CD_FEAT);
     window.seated("work/feat");
-    window.send("\x1b[97;3uwnfeat\r");
+    window.send("\x1b[32;5u wnfeat\r");
     eventually("lune shows feat", || shown(&owned, &feat));
     let projects = projects_of(&owned);
     let folders: Vec<(&str, Vec<&str>)> = projects
@@ -754,7 +761,11 @@ fn q_in_the_sidebar_quits_lune_and_its_terminal_runs_on_for_the_next_one() {
     eventually("the terminal runs what was typed", || {
         window.shows("before-42").then_some(())
     });
-    window.send("\x01q");
+    window.send("\x1b[32;5u\x1b[104;5u");
+    eventually("Ctrl h reaches the sidebar", || {
+        window.shows("? keys").then_some(())
+    });
+    window.send("q");
     let status = window.lune.ended("q ends lune");
     assert_eq!(status.code(), Some(0), "{}", window.screen().join("\n"));
     let log = log_of(&owned.host);
@@ -1005,7 +1016,7 @@ fn super_shift_t_in_lune_revives_a_closed_view() {
         window.cursor().is_some().then_some(())
     });
 
-    window.send("\x1b[97;3u");
+    window.send("\x1b[32;5u ");
     eventually("menu opens over the view", || {
         (window.shows("t  Terminal ▸") && window.shows("w  Worktree ▸")).then_some(())
     });

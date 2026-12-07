@@ -557,10 +557,10 @@ mod tests {
     #[test]
     fn each_key_the_lune_skill_names_is_a_key_of_lune() {
         assert_eq!(unbound(SKILL), Vec::<String>::new());
-        let stale = "Press `Alt Z`, `q q q`, `Alt a`, `Tab`, `m a`, or a pasted \
+        let stale = "Press `Alt Z`, `q q q`, `Alt a`, `Space`, `Ctrl Space`, `Ctrl g`, `Ctrl w`, `Tab`, `m a`, or a pasted \
                      link's `w`, past `-` and `~`.\n";
         let why = "a chord and a path lune binds to nothing";
-        assert_eq!(unbound(stale), ["Alt Z", "q q q"], "{why}");
+        assert_eq!(unbound(stale), ["Alt Z", "q q q", "Alt a"], "{why}");
     }
 
     #[test]

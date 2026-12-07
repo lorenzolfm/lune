@@ -173,15 +173,29 @@ struct Layout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusedKind {
+    Terminal(ViewId),
+    AwaitingTerminal,
+    AwaitingNonTerminal,
+    Welcome,
+    Review { searching: bool },
+    Sleeping,
+    Unlaid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitingFor {
     Focus(AskNumber),
+    NonTerminal(AskNumber),
     Step { ask: AskNumber, step: NonZeroU64 },
 }
 
 impl WaitingFor {
     fn ask(self) -> AskNumber {
         match self {
-            WaitingFor::Focus(ask) | WaitingFor::Step { ask, .. } => ask,
+            WaitingFor::Focus(ask)
+            | WaitingFor::NonTerminal(ask)
+            | WaitingFor::Step { ask, .. } => ask,
         }
     }
 }
@@ -428,6 +442,34 @@ impl Layout {
 
     fn review_needs_load(&self) -> bool {
         self.reviews.values().any(ReviewPane::is_loading)
+    }
+
+    fn review_searching(&self) -> bool {
+        matches!(self.focused_kind(), FocusedKind::Review { searching: true })
+    }
+
+    fn focused_kind(&self) -> FocusedKind {
+        match self.awaiting {
+            Some(WaitingFor::NonTerminal(_)) => return FocusedKind::AwaitingNonTerminal,
+            Some(WaitingFor::Focus(_) | WaitingFor::Step { .. }) => {
+                return FocusedKind::AwaitingTerminal;
+            }
+            None => {}
+        }
+        let Some(view) = self.laid().and_then(Laid::focused) else {
+            return FocusedKind::Unlaid;
+        };
+        match &view.found {
+            Found::Key { .. } | Found::Lost | Found::Looking => FocusedKind::Terminal(view.id),
+            Found::Sleeping { .. } => FocusedKind::Sleeping,
+            Found::Welcome => FocusedKind::Welcome,
+            Found::Review => FocusedKind::Review {
+                searching: self
+                    .reviews
+                    .get(&view.id)
+                    .is_some_and(ReviewPane::is_searching),
+            },
+        }
     }
 
     fn closes(&mut self, key: &KeyEvent, input: u64) -> Option<ViewId> {
@@ -1721,10 +1763,19 @@ impl Viewed {
         self.layout.review_needs_load()
     }
 
+    pub fn review_searching(&self) -> bool {
+        self.layout.review_searching()
+    }
+
     #[must_use]
     pub fn focused_sleeping(&self) -> Option<ViewId> {
         let view = self.layout.laid()?.focused()?;
         matches!(view.found, Found::Sleeping { .. }).then_some(view.id)
+    }
+
+    #[must_use]
+    pub fn focused_kind(&self) -> FocusedKind {
+        self.layout.focused_kind()
     }
 
     #[must_use]
@@ -1899,6 +1950,9 @@ impl Viewed {
     }
 
     fn reach(&self) -> Result<Reach, String> {
+        let Some(folder) = self.folder.as_ref() else {
+            return Err(NO_LUNED.to_owned());
+        };
         let destination = match self.at() {
             Where::Here { runs_in } => {
                 let socket = luned::mux::own::server::socket();
@@ -1906,9 +1960,6 @@ impl Viewed {
                 return Ok(Reach::Mux { socket, runs_in });
             }
             Where::On(destination) => destination,
-        };
-        let Some(folder) = self.folder.as_ref() else {
-            return Err(NO_LUNED.to_owned());
         };
         match folder::open(folder.as_path()) {
             Ok(Some(luned)) => Ok(Reach::On { luned, destination }),
@@ -1987,20 +2038,25 @@ impl Viewed {
     }
 
     fn ask_focus(&mut self, asked: FocusAsked) {
-        let step = match &asked {
-            FocusAsked::Step { step, .. } => Some(*step),
+        enum WaitKind {
+            Focus,
+            NonTerminal,
+            Step(NonZeroU64),
+        }
+        let wait_kind = match &asked {
+            FocusAsked::Step { step, .. } => WaitKind::Step(*step),
+            FocusAsked::Welcome | FocusAsked::Review => WaitKind::NonTerminal,
             FocusAsked::Go(_)
             | FocusAsked::Open { .. }
-            | FocusAsked::Welcome
-            | FocusAsked::Review
             | FocusAsked::Close(_)
-            | FocusAsked::Focus(_) => None,
+            | FocusAsked::Focus(_) => WaitKind::Focus,
         };
         if let Some(show) = self.show.active_mut() {
             let ask = show.ask_focus(asked);
-            let waiting = match step {
-                Some(step) => WaitingFor::Step { ask, step },
-                None => WaitingFor::Focus(ask),
+            let waiting = match wait_kind {
+                WaitKind::Focus => WaitingFor::Focus(ask),
+                WaitKind::NonTerminal => WaitingFor::NonTerminal(ask),
+                WaitKind::Step(step) => WaitingFor::Step { ask, step },
             };
             self.layout.await_focus(waiting, Instant::now());
         }
@@ -2246,6 +2302,22 @@ impl Viewed {
         if self.layout.phone_controlled().is_none() {
             self.type_focused(typed::Event::Focus(api::Focus { focused }));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_unsent_keys(&mut self) -> Vec<api::Key> {
+        self.layout
+            .take_unsent(Some(()), Instant::now())
+            .map(|((), _, events)| {
+                events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        typed::Event::Key(key) => Some(key),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, at: Spot, width: u16) -> Option<WorktreeId> {

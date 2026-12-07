@@ -7,11 +7,13 @@ use crate::dictation;
 
 pub type Chord = (KeyCode, KeyModifiers);
 
-pub const SWAP: Chord = (KeyCode::Char('a'), KeyModifiers::CONTROL);
+pub const NORMAL: Chord = (KeyCode::Char(' '), KeyModifiers::CONTROL);
 
-pub const COLLAPSE: Chord = (KeyCode::Char('q'), KeyModifiers::CONTROL);
+pub const LOCK: Chord = (KeyCode::Char('g'), KeyModifiers::CONTROL);
 
-pub const MENU: Chord = (KeyCode::Char('a'), KeyModifiers::ALT);
+pub const LEADER: Chord = (KeyCode::Char(' '), KeyModifiers::NONE);
+
+pub const WINDOW: Chord = (KeyCode::Char('w'), KeyModifiers::CONTROL);
 
 pub const PALETTE: Chord = (KeyCode::Char('k'), KeyModifiers::SUPER);
 
@@ -28,8 +30,6 @@ pub const RIGHT: Chord = (KeyCode::Char('l'), KeyModifiers::CONTROL);
 pub const GROW: Chord = (KeyCode::Char('='), KeyModifiers::ALT);
 
 pub const SHRINK: Chord = (KeyCode::Char('-'), KeyModifiers::ALT);
-
-pub const AGENTS: Chord = (KeyCode::Char('b'), KeyModifiers::CONTROL);
 
 pub const PROJECTS: Chord = (KeyCode::Char('o'), KeyModifiers::SUPER);
 
@@ -212,38 +212,35 @@ pub enum Shortcut {
     Shrink,
 }
 
-impl Shortcut {
-    #[must_use]
-    pub const fn chord(self) -> Chord {
-        match self {
-            Shortcut::Revive => REVIVE,
-            Shortcut::Worktrees => WORKTREES,
-            Shortcut::Projects => PROJECTS,
-            Shortcut::Agents => AGENTS,
-            Shortcut::ReadAloud => aloud::KEY,
-            Shortcut::StopAloud => aloud::STOPS,
-            Shortcut::Collapse => COLLAPSE,
-            Shortcut::Swap => SWAP,
-            Shortcut::Grow => GROW,
-            Shortcut::Shrink => SHRINK,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChordScope {
+    Anywhere,
+    Unlocked,
+    Normal,
+    Insert,
+    InsertAndLocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChordSpec {
+    pub chord: Chord,
+    pub scope: ChordScope,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     Leaf {
         domain: Domain,
-        chord: Option<Chord>,
+        chord: Option<ChordSpec>,
     },
     Sub {
         domain: Domain,
         key: char,
-        chord: Option<Chord>,
+        chord: Option<ChordSpec>,
     },
     Sidebar(Command),
     Pasted(char),
-    Global(Chord),
+    Scoped(ChordSpec),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +346,9 @@ actions! {
     ViewDown,
     ViewUp,
     ViewRight,
+    WindowMove,
+    NormalMode,
+    LockMode,
     Menu,
     Palette,
     Dictate,
@@ -483,6 +483,7 @@ const fn sub_chord(
     domain: Domain,
     key: char,
     chord: Chord,
+    scope: ChordScope,
     name: &'static str,
     keywords: &'static [&'static str],
 ) -> Spec {
@@ -492,7 +493,7 @@ const fn sub_chord(
         Placement::Sub {
             domain,
             key,
-            chord: Some(chord),
+            chord: Some(ChordSpec { chord, scope }),
         },
     )
 }
@@ -508,8 +509,17 @@ const fn leaf(domain: Domain, name: &'static str, keywords: &'static [&'static s
     )
 }
 
-const fn global(name: &'static str, keywords: &'static [&'static str], chord: Chord) -> Spec {
-    spec(name, keywords, Placement::Global(chord))
+const fn scoped(
+    name: &'static str,
+    keywords: &'static [&'static str],
+    chord: Chord,
+    scope: ChordScope,
+) -> Spec {
+    spec(
+        name,
+        keywords,
+        Placement::Scoped(ChordSpec { chord, scope }),
+    )
 }
 
 impl Action {
@@ -538,6 +548,7 @@ impl Action {
                 Domain::Terminal,
                 'u',
                 REVIVE,
+                ChordScope::Anywhere,
                 "Revive",
                 &["closed", "reopen", "undo", "last"],
             ),
@@ -554,6 +565,7 @@ impl Action {
                 Domain::Worktree,
                 's',
                 WORKTREES,
+                ChordScope::Anywhere,
                 "Switch",
                 &["finder", "jump", "pick"],
             ),
@@ -600,6 +612,7 @@ impl Action {
                 Domain::Project,
                 'o',
                 PROJECTS,
+                ChordScope::Anywhere,
                 "Open",
                 &["finder", "folder", "directory", "repository", "new", "add"],
             ),
@@ -744,13 +757,7 @@ impl Action {
                 "Wake",
                 &["resume", "unhibernate", "start"],
             ),
-            Action::Agents => sub_chord(
-                Domain::Agent,
-                's',
-                AGENTS,
-                "Switch",
-                &["finder", "jump", "claude"],
-            ),
+            Action::Agents => sub(Domain::Agent, 's', "Switch", &["finder", "jump", "claude"]),
             Action::SearchSkills => sub(
                 Domain::Agent,
                 '/',
@@ -814,6 +821,7 @@ impl Action {
                 Domain::Voice,
                 'r',
                 aloud::KEY,
+                ChordScope::Unlocked,
                 "Read aloud",
                 &["speak", "pause", "tts"],
             ),
@@ -821,6 +829,7 @@ impl Action {
                 Domain::Voice,
                 's',
                 aloud::STOPS,
+                ChordScope::Normal,
                 "Stop reading",
                 &["speak", "silence", "tts"],
             ),
@@ -831,25 +840,21 @@ impl Action {
                 &["arrange", "terminals"],
             ),
             Action::ShowPanes => sub(Domain::Layout, 'p', "Show as panes", &["arrange", "split"]),
-            Action::Collapse => sub_chord(
+            Action::Collapse => sub(Domain::Layout, 'c', "Collapse sidebar", &["hide", "fold"]),
+            Action::Swap => sub(Domain::Layout, 's', "Swap focus", &["sidebar", "switch"]),
+            Action::Grow => sub_chord(
                 Domain::Layout,
-                'c',
-                COLLAPSE,
-                "Collapse sidebar",
-                &["hide", "fold"],
+                '+',
+                GROW,
+                ChordScope::Normal,
+                "Grow",
+                &["resize", "bigger"],
             ),
-            Action::Swap => sub_chord(
-                Domain::Layout,
-                's',
-                SWAP,
-                "Swap focus",
-                &["sidebar", "switch"],
-            ),
-            Action::Grow => sub_chord(Domain::Layout, '+', GROW, "Grow", &["resize", "bigger"]),
             Action::Shrink => sub_chord(
                 Domain::Layout,
                 '-',
                 SHRINK,
+                ChordScope::Normal,
                 "Shrink",
                 &["resize", "smaller"],
             ),
@@ -908,17 +913,56 @@ impl Action {
                 &["flow", "automate", "pipeline"],
                 Placement::Pasted(Pasted::Ship.key()),
             ),
-            Action::ViewLeft => global(
+            Action::ViewLeft => scoped(
                 "Focus left, previous worktree, or sidebar",
                 &["move", "pane"],
                 LEFT,
+                ChordScope::Normal,
             ),
-            Action::ViewDown => global("Focus below", &["move", "pane"], DOWN),
-            Action::ViewUp => global("Focus above", &["move", "pane"], UP),
-            Action::ViewRight => global("Focus right, or next worktree", &["move", "pane"], RIGHT),
-            Action::Menu => global("Commands menu", &["which-key", "actions"], MENU),
-            Action::Palette => global("Command palette", &["actions", "run"], PALETTE),
-            Action::Dictate => global("Hold to dictate", &["voice", "speech"], dictation::KEY),
+            Action::ViewDown => scoped("Focus below", &["move", "pane"], DOWN, ChordScope::Normal),
+            Action::ViewUp => scoped("Focus above", &["move", "pane"], UP, ChordScope::Normal),
+            Action::ViewRight => scoped(
+                "Focus right, or next worktree",
+                &["move", "pane"],
+                RIGHT,
+                ChordScope::Normal,
+            ),
+            Action::WindowMove => scoped(
+                "Window move prefix",
+                &["pane", "focus", "navigate"],
+                WINDOW,
+                ChordScope::Normal,
+            ),
+            Action::NormalMode => scoped(
+                "Normal mode",
+                &["leave", "insert", "escape"],
+                NORMAL,
+                ChordScope::Insert,
+            ),
+            Action::LockMode => scoped(
+                "Lock or unlock view",
+                &["toggle", "vim", "pass"],
+                LOCK,
+                ChordScope::InsertAndLocked,
+            ),
+            Action::Menu => scoped(
+                "Commands menu",
+                &["which-key", "actions", "leader"],
+                LEADER,
+                ChordScope::Normal,
+            ),
+            Action::Palette => scoped(
+                "Command palette",
+                &["actions", "run"],
+                PALETTE,
+                ChordScope::Anywhere,
+            ),
+            Action::Dictate => scoped(
+                "Hold to dictate",
+                &["voice", "speech"],
+                dictation::KEY,
+                ChordScope::Unlocked,
+            ),
         }
     }
 
@@ -936,7 +980,7 @@ impl Action {
     pub const fn domain(self) -> Option<Domain> {
         match self.placement() {
             Placement::Leaf { domain, .. } | Placement::Sub { domain, .. } => Some(domain),
-            Placement::Sidebar(_) | Placement::Pasted(_) | Placement::Global(_) => None,
+            Placement::Sidebar(_) | Placement::Pasted(_) | Placement::Scoped(_) => None,
         }
     }
 
@@ -978,16 +1022,24 @@ impl Action {
             Placement::Leaf { .. }
             | Placement::Sidebar(_)
             | Placement::Pasted(_)
-            | Placement::Global(_) => None,
+            | Placement::Scoped(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn chord_spec(self) -> Option<ChordSpec> {
+        match self.placement() {
+            Placement::Leaf { chord, .. } | Placement::Sub { chord, .. } => chord,
+            Placement::Scoped(spec) => Some(spec),
+            Placement::Sidebar(_) | Placement::Pasted(_) => None,
         }
     }
 
     #[must_use]
     pub const fn chord(self) -> Option<Chord> {
-        match self.placement() {
-            Placement::Leaf { chord, .. } | Placement::Sub { chord, .. } => chord,
-            Placement::Global(chord) => Some(chord),
-            Placement::Sidebar(_) | Placement::Pasted(_) => None,
+        match self.chord_spec() {
+            Some(spec) => Some(spec.chord),
+            None => None,
         }
     }
 
@@ -1036,14 +1088,15 @@ impl Action {
                 Placement::Leaf { .. }
                 | Placement::Sub { .. }
                 | Placement::Sidebar(_)
-                | Placement::Global(_) => None,
+                | Placement::Scoped(_) => None,
             })
     }
 
     pub fn anywhere() -> impl Iterator<Item = (Action, Chord)> {
-        Action::ALL
-            .into_iter()
-            .filter_map(|action| Some((action, action.chord()?)))
+        Action::ALL.into_iter().filter_map(|action| {
+            let spec = action.chord_spec()?;
+            matches!(spec.scope, ChordScope::Anywhere).then_some((action, spec.chord))
+        })
     }
 }
 
@@ -1193,29 +1246,27 @@ const _: () = {
         if let Placement::Pasted(key) = action.placement() {
             assert!(pasted_key(key), "a pasted action uses a Pasted key");
         }
-        if let Some(shortcut) = action.shortcut() {
-            let Some(chord) = action.chord() else {
-                panic!("every shortcut action lists its chord");
-            };
+        if action.shortcut().is_none() && action.domain().is_some() {
             assert!(
-                chord_eq(chord, shortcut.chord()),
-                "action shortcut matches its listed chord"
-            );
-        } else if action.domain().is_some() {
-            assert!(
-                action.chord().is_none(),
+                action.chord_spec().is_none(),
                 "every domain action with a chord has a Shortcut variant"
             );
         }
-        if let Some(chord) = action.chord() {
+        if let Some(ChordSpec { chord, scope }) = action.chord_spec() {
             assert!(
                 chord_code_supported(chord.0),
-                "every global chord uses a KeyCode variant compared by chord_eq"
+                "every scoped chord uses a KeyCode variant compared by chord_eq"
             );
+            if matches!(scope, ChordScope::Anywhere) {
+                assert!(
+                    chord.1.contains(KeyModifiers::SUPER),
+                    "every Anywhere chord requires the Super modifier"
+                );
+            }
             let mut b = a + 1;
             while b < Action::ALL.len() {
                 if let Some(other) = Action::ALL[b].chord() {
-                    assert!(!chord_eq(chord, other), "global chords are unique");
+                    assert!(!chord_eq(chord, other), "chords are unique");
                 }
                 b += 1;
             }

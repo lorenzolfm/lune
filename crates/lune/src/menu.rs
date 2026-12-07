@@ -23,7 +23,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{self, Action, Command, Domain, Pasted, Placement, REVIEW, Shortcut};
+use crate::actions::{
+    self, Action, ChordScope, Command, Domain, Pasted, Placement, REVIEW, Shortcut,
+};
 use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
@@ -195,7 +197,7 @@ pub(crate) const MOVES: [(Label, &str); 12] = [
     (Label::code(KeyCode::Enter), "Go to the row"),
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
-    (Label::code(KeyCode::Esc), "Back to the terminal"),
+    (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -2191,6 +2193,9 @@ impl Context {
             | Action::ViewDown
             | Action::ViewUp
             | Action::ViewRight
+            | Action::WindowMove
+            | Action::NormalMode
+            | Action::LockMode
             | Action::Menu
             | Action::Palette
             | Action::Dictate => return None,
@@ -2353,7 +2358,7 @@ pub fn spelled(action: Action, origin: Origin) -> String {
     {
         return key.to_string();
     }
-    let (code, modifiers) = actions::MENU;
+    let (code, modifiers) = actions::LEADER;
     let menu = Label::Key(code, modifiers);
     let sidebar_menu = Label::char(SIDEBAR_MENU);
     match (action.placement(), origin) {
@@ -2369,7 +2374,7 @@ pub fn spelled(action: Action, origin: Origin) -> String {
         (Placement::Sub { domain, key, .. }, Origin::Views) => {
             format!("{menu} {} {key}", domain.key())
         }
-        (Placement::Global((code, modifiers)), _) => Label::Key(code, modifiers).to_string(),
+        (Placement::Scoped(spec), _) => Label::Key(spec.chord.0, spec.chord.1).to_string(),
     }
 }
 
@@ -2383,7 +2388,7 @@ pub fn spelled_leaf(domain: Domain, action: Action, origin: Origin) -> String {
     {
         return key.to_string();
     }
-    let (code, modifiers) = actions::MENU;
+    let (code, modifiers) = actions::LEADER;
     let menu = Label::Key(code, modifiers);
     let sidebar_menu = Label::char(SIDEBAR_MENU);
     match origin {
@@ -5146,8 +5151,70 @@ impl KeysRow {
     }
 }
 
+const fn mode_chord_covered(action: Action) -> bool {
+    matches!(
+        action,
+        Action::NormalMode
+            | Action::LockMode
+            | Action::WindowMove
+            | Action::ViewLeft
+            | Action::ViewDown
+            | Action::ViewUp
+            | Action::ViewRight
+            | Action::Menu
+            | Action::Grow
+            | Action::Shrink
+            | Action::ReadAloud
+            | Action::StopAloud
+            | Action::Dictate
+    )
+}
+
+const _: () = {
+    assert!(matches!(
+        actions::LEFT,
+        (KeyCode::Char('h'), KeyModifiers::CONTROL)
+    ));
+    assert!(matches!(
+        actions::DOWN,
+        (KeyCode::Char('j'), KeyModifiers::CONTROL)
+    ));
+    assert!(matches!(
+        actions::UP,
+        (KeyCode::Char('k'), KeyModifiers::CONTROL)
+    ));
+    assert!(matches!(
+        actions::RIGHT,
+        (KeyCode::Char('l'), KeyModifiers::CONTROL)
+    ));
+    let mut index = 0;
+    while index < Action::ALL.len() {
+        let action = Action::ALL[index];
+        match action.chord_spec() {
+            Some(spec) => match spec.scope {
+                ChordScope::Anywhere => assert!(
+                    !mode_chord_covered(action),
+                    "Anywhere chords belong only in the Anywhere section"
+                ),
+                ChordScope::Unlocked
+                | ChordScope::Normal
+                | ChordScope::Insert
+                | ChordScope::InsertAndLocked => assert!(
+                    mode_chord_covered(action),
+                    "every mode-scoped chord appears in the Modes section of AllKeys"
+                ),
+            },
+            None => assert!(
+                !mode_chord_covered(action),
+                "only chorded actions appear in the Modes section of AllKeys"
+            ),
+        }
+        index += 1;
+    }
+};
+
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 5] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 6] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -5155,6 +5222,34 @@ impl AllKeys {
             };
             keys.iter().map(row).collect()
         };
+        let chord_row = |(code, modifiers): actions::Chord, does: &str| KeysRow {
+            keys: Label::Key(code, modifiers).to_string(),
+            does: does.to_owned(),
+        };
+        let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
+        let modes = vec![
+            chord_row(actions::NORMAL, "Insert to Normal"),
+            chord_row(actions::LOCK, "Insert / Locked (per view)"),
+            KeysRow {
+                keys: "i / a / Enter".to_owned(),
+                does: "Normal on view to Insert (or Locked)".to_owned(),
+            },
+            KeysRow {
+                keys: format!("{window_prefix} h/j/k/l"),
+                does: "Move views or sidebar (Normal)".to_owned(),
+            },
+            KeysRow {
+                keys: "Ctrl h/j/k/l".to_owned(),
+                does: "Move views or sidebar (Normal)".to_owned(),
+            },
+            chord_row(actions::LEADER, "Commands menu (views, diff, log)"),
+            chord_row(actions::GROW, "Layout: Grow (Normal)"),
+            chord_row(actions::SHRINK, "Layout: Shrink (Normal)"),
+            chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
+            chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
+            chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
+            chord_row(crate::images::KEY, "Paste image (Insert)"),
+        ];
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: command.key().to_string(),
             does: command.name().to_owned(),
@@ -5186,6 +5281,7 @@ impl AllKeys {
             }
         });
         [
+            ("Modes", modes),
             ("Move", named(&MOVES)),
             ("Sidebar", sidebar.collect()),
             ("Commands", commands),

@@ -194,10 +194,79 @@ pub struct FlowInfo {
     pub stage_skill: Option<FlowLabel>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Normal,
+    Insert,
+    Locked,
+}
+
+impl Mode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Insert => "INSERT",
+            Mode::Locked => "LOCKED",
+        }
+    }
+
+    #[must_use]
+    const fn style(self) -> Style {
+        let fg = match self {
+            Mode::Normal => ACCENT,
+            Mode::Insert => moonlight::GREEN,
+            Mode::Locked => moonlight::PEACH,
+        };
+        Style::new().fg(fg).add_modifier(Modifier::BOLD)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarFocus {
+    Sidebar,
+    View { mode: Mode, collapsed: bool },
+}
+
+impl Default for BarFocus {
+    fn default() -> Self {
+        Self::View {
+            mode: Mode::Normal,
+            collapsed: false,
+        }
+    }
+}
+
+impl BarFocus {
+    #[must_use]
+    pub const fn mode(self) -> Mode {
+        match self {
+            Self::Sidebar => Mode::Normal,
+            Self::View { mode, .. } => mode,
+        }
+    }
+
+    #[must_use]
+    pub const fn sidebar_focused(self) -> bool {
+        matches!(self, Self::Sidebar)
+    }
+
+    #[must_use]
+    pub const fn sidebar_collapsed(self) -> bool {
+        matches!(
+            self,
+            Self::View {
+                collapsed: true,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub sidebar_focused: bool,
-    pub sidebar_collapsed: bool,
+    pub focus: BarFocus,
     pub away: bool,
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
@@ -643,7 +712,7 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
 fn luneta_style(snapshot: &Snapshot) -> Style {
     if snapshot.away {
         Style::new().fg(ERROR).add_modifier(Modifier::BOLD)
-    } else if snapshot.sidebar_focused {
+    } else if snapshot.focus.sidebar_focused() {
         Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
     } else {
         Style::new().fg(ACCENT)
@@ -651,8 +720,13 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
 }
 
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(MOON, luneta_style(snapshot))];
-    if !policy.tier().show_tallies() || !snapshot.sidebar_collapsed {
+    let mode = snapshot.focus.mode();
+    let mut spans = vec![
+        Span::styled(MOON, luneta_style(snapshot)),
+        Span::raw(" "),
+        Span::styled(mode.label(), mode.style()),
+    ];
+    if !policy.tier().show_tallies() || !snapshot.focus.sidebar_collapsed() {
         return spans;
     }
     let CollapsedTallies {
@@ -1277,8 +1351,10 @@ mod tests {
         )
         .unwrap();
         Snapshot {
-            sidebar_focused: false,
-            sidebar_collapsed: false,
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: false,
+            },
             away: false,
             tallies: CollapsedTallies::default(),
             machine: None,
@@ -1329,12 +1405,12 @@ mod tests {
     fn full_status_bar_renders_all_segments_rule_colors_and_link_spots() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let snapshot = full_snapshot(wall);
-        let area = Rect::new(0, 0, 140, 1);
+        let area = Rect::new(0, 0, 148, 1);
         let mut buffer = Buffer::empty(area);
 
         let (spots, cadence) = draw(&mut buffer, area, &snapshot, SpinnerFrame::F2, wall);
         let rendered = row_text(&buffer, area);
-        assert!(rendered.contains("☾ › "), "{rendered}");
+        assert!(rendered.contains("☾ INSERT › "), "{rendered}");
         assert!(rendered.contains("Opus 4.7 · high"), "{rendered}");
         assert!(
             rendered.contains(" › lune › statusbar !⇡ +12 -3 !334✓ #1018 › "),
@@ -1574,8 +1650,10 @@ mod tests {
         )
         .unwrap();
         let snapshot = Snapshot {
-            sidebar_focused: false,
-            sidebar_collapsed: true,
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: true,
+            },
             away: false,
             tallies: CollapsedTallies {
                 waiting: 2,
@@ -1612,7 +1690,7 @@ mod tests {
         let (_, cadence) = draw(&mut buffer, area, &snapshot, SpinnerFrame::F5, wall);
         let rendered = row_text(&buffer, area);
         assert!(
-            rendered.contains("☾ ●2 •1 ⠋3 › vps:lune › main (feat)"),
+            rendered.contains("☾ INSERT ●2 •1 ⠋3 › vps:lune › main (feat)"),
             "{rendered}"
         );
         assert!(rendered.contains("5h 62% 1h30m"), "{rendered}");
@@ -1954,7 +2032,7 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &with_age, SpinnerFrame::F2, wall);
         let row = row_text(&buffer, area);
-        assert!(row.contains("☾ › ⠹ 3m › ⏸ 1/2 review"), "{row}");
+        assert!(row.contains("☾ NORMAL › ⠹ 3m › ⏸ 1/2 review"), "{row}");
 
         let without_age = Snapshot {
             view: Some(ViewInfo {
@@ -1972,6 +2050,35 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &without_age, SpinnerFrame::F2, wall);
         let row = row_text(&buffer, area);
-        assert!(row.contains("☾ › ⠹ › ⏸ 1/2 review"), "{row}");
+        assert!(row.contains("☾ NORMAL › ⠹ › ⏸ 1/2 review"), "{row}");
+    }
+
+    #[test]
+    fn mode_marker_renders_normal_insert_and_locked_with_distinct_colors() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 40, 1);
+        for (mode, label, colour) in [
+            (Mode::Normal, "NORMAL", ACCENT),
+            (Mode::Insert, "INSERT", moonlight::GREEN),
+            (Mode::Locked, "LOCKED", moonlight::PEACH),
+        ] {
+            let snapshot = Snapshot {
+                focus: BarFocus::View {
+                    mode,
+                    collapsed: false,
+                },
+                ..Snapshot::default()
+            };
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let rendered = row_text(&buffer, area);
+            assert!(
+                rendered.contains(&format!("☾ {label}")),
+                "{mode:?}: {rendered}"
+            );
+            let start = rendered.find(label).expect("mode label rendered");
+            let col = u16::try_from(rendered[..start].width()).unwrap();
+            assert_eq!(buffer[(col, 0)].style().fg, Some(colour), "{mode:?}");
+        }
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
 use lune_domain::rows::{self, Project, Worktree};
 
 use luned::Destination;
@@ -25,6 +25,13 @@ enum Holding {
     #[default]
     Unread,
     Read(Vec<Project>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalPresence {
+    Present,
+    Absent,
+    Unknown,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -96,6 +103,28 @@ impl Projected {
             let found = project.worktrees().iter().find(|it| it.id == worktree)?;
             Some((project, found))
         })
+    }
+
+    #[must_use]
+    pub fn terminal_presence(
+        &self,
+        on: &Machine,
+        worktree: WorktreeId,
+        view: ViewId,
+    ) -> TerminalPresence {
+        let Some(Holding::Read(projects)) = self.held_on(on) else {
+            return TerminalPresence::Unknown;
+        };
+        let present = projects
+            .iter()
+            .flat_map(Project::worktrees)
+            .find(|it| it.id == worktree)
+            .is_some_and(|it| it.terminal(view).is_some());
+        if present {
+            TerminalPresence::Present
+        } else {
+            TerminalPresence::Absent
+        }
     }
 
     #[must_use]
