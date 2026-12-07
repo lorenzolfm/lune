@@ -97,8 +97,8 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder, RightTarget,
-    Room, Seat, SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
+    self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder,
+    RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Speech, Spoken};
@@ -106,7 +106,7 @@ use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
 use crate::toasts;
-use crate::viewed::{self, Across, CursorStyle, Heeded, Viewed};
+use crate::viewed::{self, Across, CursorStyle, DrawnTile, Heeded, Viewed};
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
@@ -689,13 +689,6 @@ impl<'a> Holder<'a> {
             ) => Reported::Unfocused,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum FlashReturn {
-    #[default]
-    Keep,
-    Collapse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1622,7 +1615,6 @@ pub struct App {
     luned: Option<RuntimeFolder>,
     configured_remotes: HashSet<Destination>,
     sidebar: Sidebar,
-    flash_return: FlashReturn,
     frame: Rect,
     width: Width,
     held: Held,
@@ -3126,7 +3118,6 @@ impl App {
             luned,
             configured_remotes: HashSet::new(),
             sidebar,
-            flash_return: FlashReturn::Keep,
             frame,
             width,
             held: Held::Nothing,
@@ -5152,7 +5143,6 @@ impl App {
     fn chord(&mut self, chord: Chord, now: SystemTime) -> bool {
         if chord == MENU {
             self.let_go_chrome();
-            self.flash_return = FlashReturn::Keep;
             if matches!(self.holder(), Holder::Sidebar(_)) {
                 if self.sidebar.holding() == Holding::Menu {
                     self.sidebar.close_menu();
@@ -5957,9 +5947,6 @@ impl App {
             return;
         }
         let asked = self.sidebar.mouse(mouse, now.system);
-        if self.sidebar.holding() != Holding::Flash {
-            self.flash_return = FlashReturn::Keep;
-        }
         self.follow(asked, now);
     }
 
@@ -6147,24 +6134,31 @@ impl App {
             }
             Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
             Asked::Go { on, place } => {
-                let restore = mem::take(&mut self.flash_return);
+                self.go(&on, &place, wall);
+                self.leave(wall);
+            }
+            Asked::Flash => self.open_flash(wall),
+            Asked::FlashGo { on, place, restore } => {
                 self.go(&on, &place, wall);
                 match restore {
                     FlashReturn::Collapse => self.give(SplitSide::Collapsed, None, wall),
                     FlashReturn::Keep => self.leave(wall),
                 }
             }
-            Asked::Flash => self.open_flash(wall),
-            Asked::FocusTile { on, worktree, view } => {
-                let restore = mem::take(&mut self.flash_return);
+            Asked::FocusTile {
+                on,
+                worktree,
+                view,
+                restore,
+            } => {
                 self.go_worktree(&on, worktree, Some(view), wall);
                 match restore {
                     FlashReturn::Collapse => self.give(SplitSide::Collapsed, None, wall),
                     FlashReturn::Keep => self.leave(wall),
                 }
             }
-            Asked::FlashSelected | Asked::FlashEnded => {
-                if mem::take(&mut self.flash_return) == FlashReturn::Collapse {
+            Asked::FlashSelected(restore) | Asked::FlashEnded(restore) => {
+                if restore == FlashReturn::Collapse {
                     self.give(SplitSide::Collapsed, None, wall);
                 }
             }
@@ -8027,7 +8021,6 @@ impl App {
     }
 
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
-        self.flash_return = FlashReturn::Keep;
         self.pane.set_side(side);
         let previous = mem::replace(&mut self.over, over);
         self.cancel_over(previous);
@@ -8057,20 +8050,21 @@ impl App {
 
     fn open_flash(&mut self, wall: SystemTime) {
         let was_collapsed = self.pane.collapsed();
-        if was_collapsed {
+        let return_on_end = if was_collapsed {
             self.give(SplitSide::Sidebar, None, wall);
-        }
+            FlashReturn::Collapse
+        } else {
+            FlashReturn::Keep
+        };
         let views = self.layout().views;
         let tiles = self.right_flash_tiles(views);
-        if self.sidebar.open_flash(&tiles) {
-            self.flash_return = if was_collapsed {
-                FlashReturn::Collapse
-            } else {
-                FlashReturn::Keep
-            };
+        if self.sidebar.open_flash(&tiles, return_on_end) {
+            assert_eq!(self.sidebar.holding(), Holding::Flash);
+            assert_eq!(self.sidebar.flash_return(), Some(return_on_end));
             self.tell();
         } else if was_collapsed {
             self.give(SplitSide::Collapsed, None, wall);
+            assert!(self.pane.collapsed());
         }
     }
 
@@ -8090,12 +8084,26 @@ impl App {
             .collect()
     }
 
-    fn sync_flash_tiles(&mut self, views: Rect) {
-        if self.sidebar.flash().is_none() {
-            return;
-        }
-        let tiles = self.right_flash_tiles(views);
-        self.sidebar.sync_flash(&tiles);
+    fn sync_flash_tiles(&mut self, views: Rect) -> Option<(Machine, Rect, Vec<DrawnTile>)> {
+        self.sidebar.flash()?;
+        let Some(Right::Worktree(shown)) = self.pane.right() else {
+            self.sidebar.sync_flash(&[]);
+            return None;
+        };
+        let machine = shown.machine().clone();
+        let worktree = shown.worktree();
+        let (tile_views, drawn) = shown.drawn_tiles(views);
+        let right_tiles: Vec<flash::RightTile> = drawn
+            .iter()
+            .map(|tile| flash::RightTile {
+                machine: machine.clone(),
+                worktree,
+                view: tile.view,
+                title: tile.title.clone(),
+            })
+            .collect();
+        self.sidebar.sync_flash(&right_tiles);
+        Some((machine, tile_views, drawn))
     }
 
     fn leave(&mut self, wall: SystemTime) {
@@ -8319,11 +8327,7 @@ impl App {
             "the app's layout matches the frame it paints"
         );
         let layout = self.layout();
-        self.sync_flash_tiles(layout.views);
-        assert!(
-            self.flash_return == FlashReturn::Keep || self.sidebar.holding() == Holding::Flash,
-            "flash collapse restore is only armed while flash holds the sidebar"
-        );
+        let flash_tiles = self.sync_flash_tiles(layout.views);
         let (top_clean, bar) = attached::Clean::of_frame(frame).trim_bottom(layout.bar.height);
         assert_eq!(
             bar, layout.bar,
@@ -8389,17 +8393,17 @@ impl App {
         self.ribbons.set_pending(overlays);
         let buffer = frame.buffer_mut();
         if let Some(session) = self.sidebar.flash()
-            && let Some(Right::Worktree(shown)) = self.pane.right()
+            && let Some((machine, tile_views, tiles)) = flash_tiles
         {
-            let (tile_views, tiles) = shown.drawn_tiles(views);
-            let machine = shown.machine();
             for tile in tiles {
                 let id = flash::TargetId::View(machine.clone(), tile.view);
                 if let Some(badge) = session.label_of(&id) {
                     flash::draw_tile_badge(
                         buffer,
-                        tile_views,
-                        tile.outer,
+                        flash::TileBadgeArea {
+                            views: tile_views,
+                            outer: tile.outer,
+                        },
                         &tile.title,
                         badge,
                         tile.focused,
@@ -14930,5 +14934,35 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "lowercase jump collapses the sidebar back after flash"
         );
         assert!(matches!(app.holder(), Holder::Terminal));
+    }
+
+    #[test]
+    fn pasting_a_link_during_collapsed_flash_exits_flash_without_panicking() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.give(SplitSide::Collapsed, None, now.system);
+        assert!(app.pane.collapsed());
+
+        app.open_flash(now.system);
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+        assert_eq!(app.sidebar.flash_return(), Some(FlashReturn::Collapse));
+
+        app.handle_at(
+            Event::Input(Input::Paste(
+                "https://github.com/owner/repo/pull/42".to_owned(),
+            )),
+            now,
+        );
+        assert_ne!(app.sidebar.holding(), Holding::Flash);
+        assert_eq!(app.sidebar.flash_return(), None);
+        terminal.draw(|frame| app.paint(frame)).unwrap();
     }
 }

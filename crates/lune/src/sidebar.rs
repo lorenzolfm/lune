@@ -15,7 +15,7 @@ use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowMode, FlowStatus};
 use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Used, ViewId};
+use lune_domain::projects::{self, Argv, Dir, LAYOUT_VIEWS_MAX, Opens, ProjectId, Used, ViewId};
 use lune_domain::projects::{Arranged, ProjectName, WorktreeId};
 use lune_domain::rows::{self, FlowRow, Told};
 use lune_protocol::agent_status::AgentStatus;
@@ -178,6 +178,11 @@ const MARK: usize = 1;
 const LABEL: usize = 3 + MARK + 1 + icons::WIDTH + 1;
 
 const WORKTREE: usize = 4;
+
+const _: () = assert!(
+    INDENT.len() + 1 + MARK == flash::GUTTER_WIDTH,
+    "view row flash badge replaces indent, dot, and mark without shifting columns"
+);
 
 const PROJECT: usize = 3;
 
@@ -2089,6 +2094,13 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlashReturn {
+    #[default]
+    Keep,
+    Collapse,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Nothing,
@@ -2118,13 +2130,19 @@ pub enum Asked {
         place: Place,
     },
     Flash,
+    FlashGo {
+        on: Machine,
+        place: Place,
+        restore: FlashReturn,
+    },
     FocusTile {
         on: Machine,
         worktree: WorktreeId,
         view: ViewId,
+        restore: FlashReturn,
     },
-    FlashSelected,
-    FlashEnded,
+    FlashSelected(FlashReturn),
+    FlashEnded(FlashReturn),
     Take,
     Copy(PageLink),
     CopyText(Excerpt),
@@ -2358,21 +2376,26 @@ mod menu_mode {
     use std::time::Instant;
 
     use super::{
-        AllKeys, ChordWait, Closable, InteractiveMenu, Lead, Menu, MenuId, Movable, Pending,
-        Placed, Search, Taken, WaitingMenu,
+        AllKeys, ChordWait, Closable, FlashReturn, InteractiveMenu, Lead, Menu, MenuId, Movable,
+        Pending, Placed, Search, Taken, WaitingMenu,
     };
 
     pub(super) struct ActiveFlash {
         pub(super) session: crate::flash::Session,
         pub(super) tiles: Vec<crate::flash::RightTile>,
+        pub(super) return_on_end: FlashReturn,
         pub(super) initialized: bool,
     }
 
     impl ActiveFlash {
-        pub(super) fn empty(tiles: Vec<crate::flash::RightTile>) -> Self {
+        pub(super) fn empty(
+            tiles: Vec<crate::flash::RightTile>,
+            return_on_end: FlashReturn,
+        ) -> Self {
             ActiveFlash {
                 session: crate::flash::Session::empty(),
                 tiles,
+                return_on_end,
                 initialized: false,
             }
         }
@@ -4003,8 +4026,8 @@ impl Sidebar {
         self.edit(|state| state.open_menu_for(context));
     }
 
-    pub fn open_flash(&mut self, tiles: &[flash::RightTile]) -> bool {
-        self.edit(|state| state.open_flash(tiles))
+    pub fn open_flash(&mut self, tiles: &[flash::RightTile], return_on_end: FlashReturn) -> bool {
+        self.edit(|state| state.open_flash(tiles, return_on_end))
     }
 
     pub fn sync_flash(&mut self, tiles: &[flash::RightTile]) {
@@ -4014,6 +4037,11 @@ impl Sidebar {
     #[must_use]
     pub fn flash(&self) -> Option<&flash::Session> {
         self.state().flash()
+    }
+
+    #[must_use]
+    pub fn flash_return(&self) -> Option<FlashReturn> {
+        self.state().flash_return()
     }
 
     #[must_use]
@@ -6171,7 +6199,7 @@ impl SidebarState {
             }
             Mode::Flash(_) => {
                 clear(self);
-                self.flash_key(key, now.system)
+                self.flash_key(key)
             }
             Mode::Pending(Pending::AllKeys(_)) => {
                 clear(self);
@@ -8239,24 +8267,40 @@ impl SidebarState {
         self.modes.flash().map(|active| &active.session)
     }
 
-    fn open_flash(&mut self, tiles: &[flash::RightTile]) -> bool {
-        self.modes
-            .enter(NonMenu::Flash(Box::new(ActiveFlash::empty(tiles.to_vec()))));
+    fn flash_return(&self) -> Option<FlashReturn> {
+        self.modes.flash().map(|active| active.return_on_end)
+    }
+
+    fn open_flash(&mut self, tiles: &[flash::RightTile], return_on_end: FlashReturn) -> bool {
+        self.modes.enter(NonMenu::Flash(Box::new(ActiveFlash::empty(
+            tiles.to_vec(),
+            return_on_end,
+        ))));
         self.relayout();
         if self.flash().is_none_or(flash::Session::is_empty) {
             self.end_mode();
             self.relayout();
             return false;
         }
+        assert_eq!(self.flash_return(), Some(return_on_end));
         true
     }
 
     fn sync_flash(&mut self, tiles: &[flash::RightTile]) {
+        if self.modes.flash().is_none() {
+            return;
+        }
+        let targets = self.flash_targets(tiles);
         let Some(active) = self.modes.flash_mut() else {
             return;
         };
         active.tiles = tiles.to_vec();
-        self.refresh_flash();
+        if active.initialized {
+            active.session.sync(targets);
+        } else {
+            active.session = flash::Session::open(targets);
+            active.initialized = true;
+        }
     }
 
     fn close_flash(&mut self) -> bool {
@@ -8282,6 +8326,10 @@ impl SidebarState {
     }
 
     fn flash_targets(&self, tiles: &[flash::RightTile]) -> Vec<flash::Target> {
+        assert!(
+            tiles.len() <= LAYOUT_VIEWS_MAX,
+            "right-side flash tiles stay within layout view bound"
+        );
         let mut targets = Vec::new();
         let mut seen_views: HashSet<(Machine, ViewId)> = HashSet::new();
         if let Viewport::Expanded { laid, .. } = &self.viewport {
@@ -8290,6 +8338,10 @@ impl SidebarState {
                 .lit_index()
                 .map_or(laid.top, |at| self.rows.line_of(at));
             for placed in self.rows.placed() {
+                assert!(
+                    placed.at < ROWS_MAX,
+                    "row index stays below ROWS_MAX so flash tie bands never overlap"
+                );
                 if !shown.contains(&placed.first) {
                     continue;
                 }
@@ -8338,7 +8390,7 @@ impl SidebarState {
             }
         }
         for (tile_index, tile) in tiles.iter().enumerate() {
-            if seen_views.contains(&(tile.machine.clone(), tile.view)) {
+            if !seen_views.insert((tile.machine.clone(), tile.view)) {
                 continue;
             }
             targets.push(flash::Target {
@@ -8356,27 +8408,33 @@ impl SidebarState {
         targets
     }
 
-    fn flash_key(&mut self, key: &KeyEvent, wall: SystemTime) -> Asked {
+    fn flash_key(&mut self, key: &KeyEvent) -> Asked {
         let Some(active) = self.modes.flash_mut() else {
             return Asked::Nothing;
         };
+        let restore = active.return_on_end;
         match active.session.key(key) {
             flash::Outcome::Stay => Asked::Nothing,
             flash::Outcome::Cancel => {
                 self.end_mode();
-                Asked::FlashEnded
+                Asked::FlashEnded(restore)
             }
             flash::Outcome::Land { target, mode } => {
                 self.end_mode();
                 self.light_flash_target(&target);
                 match (mode, target) {
                     (flash::LandMode::Open, flash::LandTarget::Sidebar { on, place }) => {
-                        self.go_to(on, place, wall)
+                        Asked::FlashGo { on, place, restore }
                     }
                     (flash::LandMode::Open, flash::LandTarget::Tile { on, worktree, view }) => {
-                        Asked::FocusTile { on, worktree, view }
+                        Asked::FocusTile {
+                            on,
+                            worktree,
+                            view,
+                            restore,
+                        }
                     }
-                    (flash::LandMode::Select, _) => Asked::FlashSelected,
+                    (flash::LandMode::Select, _) => Asked::FlashSelected(restore),
                 }
             }
         }
@@ -9018,11 +9076,14 @@ impl SidebarState {
                     Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => None,
                 };
                 match id {
-                    Some(id) => RowFlash {
-                        badge: session.label_of(&id),
-                        hits: session.hits_of(&id),
-                        dimmed: !session.is_matched(&id),
-                    },
+                    Some(id) => {
+                        let lookup = session.row_lookup(&id);
+                        RowFlash {
+                            badge: lookup.badge,
+                            hits: lookup.hits.collect(),
+                            dimmed: !lookup.matched,
+                        }
+                    }
                     None => RowFlash {
                         badge: None,
                         hits: Vec::new(),
@@ -9528,11 +9589,13 @@ impl SidebarState {
             lines.push(query(&prompt, width));
         }
         if room < 3 || !self.has_keys() {
+            assert!(lines.len() <= room.min(3));
             return (lines, Spots::default());
         }
         let (keys, spots) = flash_hint_line(width);
         let at = lines.len();
         lines.push(keys);
+        assert!(lines.len() <= room.min(3));
         (lines, spots.down(at))
     }
 
@@ -9796,13 +9859,13 @@ fn flash_hint_line(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
         &[("Esc", " Close", true)],
         &[("Esc", "", true)],
     ];
-    let sep = " · ";
+    let separator = " · ";
     let measure = |items: &[(&str, &str, bool)]| -> usize {
         items
             .iter()
             .enumerate()
-            .map(|(at, (key, desc, _))| {
-                (if at > 0 { sep.width() } else { 0 }) + key.width() + desc.width()
+            .map(|(at, (key, description, _))| {
+                (if at > 0 { separator.width() } else { 0 }) + key.width() + description.width()
             })
             .sum()
     };
@@ -9810,22 +9873,24 @@ fn flash_hint_line(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
         .into_iter()
         .find(|items| measure(items) <= room)
         .unwrap_or(candidates[3]);
+    assert_ne!(chosen, []);
     let mut spans = vec![Span::raw(" ")];
     let mut spots = Spots::default();
     let mut column = 1usize;
-    for (at, (key, desc, clickable)) in chosen.iter().enumerate() {
+    for (at, (key, description, clickable)) in chosen.iter().enumerate() {
         if at > 0 {
-            spans.push(Span::styled(sep, dim));
-            column += sep.width();
+            spans.push(Span::styled(separator, dim));
+            column += separator.width();
         }
         let start = column;
         spans.push(Span::styled((*key).to_owned(), accent));
         column += key.width();
-        if !desc.is_empty() {
-            spans.push(Span::styled((*desc).to_owned(), dim));
-            column += desc.width();
+        if !description.is_empty() {
+            spans.push(Span::styled((*description).to_owned(), dim));
+            column += description.width();
         }
         if *clickable {
+            assert!(start < column);
             spots.add(0, start..column, esc_event);
         }
     }
@@ -10739,13 +10804,13 @@ fn row_lines(
             } else {
                 style
             };
-            let active_hits = flash.map_or(hits.as_slice(), |f| f.hits.as_slice());
+            let active_hits = flash.map_or(hits.as_slice(), |flash| flash.hits.as_slice());
             let (shown, wide) = lit(name, room, Keep::Start, active_hits, style);
             let mut cuts: Vec<CutAt> = cut_at(0, WORKTREE, name, room).into_iter().collect();
             let taken = WORKTREE + wide + gone.width() + held + status.width() + reserve + 1;
             let gap = width.saturating_sub(taken);
             let mut spans = vec![margin(*here)];
-            if let Some(badge) = flash.and_then(|f| f.badge) {
+            if let Some(badge) = flash.and_then(|flash| flash.badge) {
                 spans.extend(flash::gutter_spans(badge));
             } else {
                 spans.push(Span::raw(" "));
@@ -10755,6 +10820,11 @@ fn row_lines(
                 ));
                 spans.push(Span::raw(" "));
             }
+            let prefix_width: usize = spans.iter().map(Span::width).sum();
+            assert_eq!(
+                prefix_width, WORKTREE,
+                "worktree row prefix matches WORKTREE column"
+            );
             spans.extend(shown);
             spans.push(Span::styled(gone, Style::new().fg(ERROR)));
             let mut numbers = Vec::new();
@@ -10812,26 +10882,26 @@ fn row_lines(
             let look = Look::of(mark, *unread);
             let label_style = look.label();
             let mut spans = vec![margin(*here)];
-            if let Some(badge) = flash.and_then(|f| f.badge) {
+            let mut spinner_visible = false;
+            if let Some(badge) = flash.and_then(|flash| flash.badge) {
                 spans.extend(flash::gutter_spans(badge));
             } else {
                 spans.push(Span::raw(INDENT));
                 spans.push(if dotted { dot() } else { Span::raw(" ") });
-            }
-            let mut spinner_visible = false;
-            match mark {
-                Some(mark) => {
-                    let column: usize = spans.iter().map(Span::width).sum();
-                    spinner_visible = *mark == Mark::Busy && column < width;
-                    let (glyph, style) = mark.glyph(spinner_frame);
-                    let style = if *mark == Mark::Idle {
-                        look.label()
-                    } else {
-                        style
-                    };
-                    spans.push(Span::styled(glyph, style));
+                match mark {
+                    Some(mark) => {
+                        let column: usize = spans.iter().map(Span::width).sum();
+                        spinner_visible = *mark == Mark::Busy && column < width;
+                        let (glyph, style) = mark.glyph(spinner_frame);
+                        let style = if *mark == Mark::Idle {
+                            look.label()
+                        } else {
+                            style
+                        };
+                        spans.push(Span::styled(glyph, style));
+                    }
+                    None => spans.push(Span::raw(" ".repeat(MARK))),
                 }
-                None => spans.push(Span::raw(" ".repeat(MARK))),
             }
             spans.push(Span::raw(" "));
             match icon {
@@ -10839,8 +10909,10 @@ fn row_lines(
                 None => spans.push(Span::raw(" ".repeat(icons::WIDTH))),
             }
             spans.push(Span::raw(" "));
+            let prefix_width: usize = spans.iter().map(Span::width).sum();
+            assert_eq!(prefix_width, LABEL, "view row prefix matches LABEL column");
             let room = width.saturating_sub(LABEL + reserve + 1);
-            let active_hits = flash.map_or(hits.as_slice(), |f| f.hits.as_slice());
+            let active_hits = flash.map_or(hits.as_slice(), |flash| flash.hits.as_slice());
             let (shown, wide) = lit(label, room, Keep::Start, active_hits, label_style);
             let cuts: Vec<CutAt> = cut_at(0, LABEL, label, room).into_iter().collect();
             let gap = width.saturating_sub(LABEL + wide + age.width() + 1);
@@ -10895,7 +10967,7 @@ fn row_lines(
             }
         }
     };
-    if flash.is_some_and(|f| f.dimmed) {
+    if flash.is_some_and(|flash| flash.dimmed) {
         for line in &mut built.lines {
             for span in &mut line.spans {
                 span.style = span.style.add_modifier(Modifier::DIM);
@@ -24195,12 +24267,12 @@ mod tests {
         });
 
         assert_eq!(sidebar.key(&char('s'), now), Asked::Flash);
-        assert!(sidebar.open_flash(&[]));
+        assert!(sidebar.open_flash(&[], FlashReturn::Keep));
         assert_eq!(sidebar.holding(), Holding::Flash);
 
         let claude_id = flash::TargetId::View(Machine::Local, view_id_in(1, 1));
         let fish_id = flash::TargetId::View(Machine::Local, view_id_in(1, 2));
-        let docs_wt_id = flash::TargetId::Worktree(Machine::Local, docs_worktree);
+        let docs_worktree_id = flash::TargetId::Worktree(Machine::Local, docs_worktree);
         let docs_view_id = flash::TargetId::View(Machine::Local, docs_view);
 
         let session = sidebar.flash().expect("flash session is active");
@@ -24209,7 +24281,7 @@ mod tests {
         };
         assert!(session.label_of(&claude_id).is_some());
         assert!(
-            session.label_of(&docs_wt_id).is_some(),
+            session.label_of(&docs_worktree_id).is_some(),
             "visible folded worktree row itself gets a label"
         );
         assert!(
@@ -24232,14 +24304,17 @@ mod tests {
             KeyCode::Char(fish_key.to_ascii_uppercase()),
             KeyModifiers::SHIFT,
         );
-        assert_eq!(sidebar.key(&upper, now), Asked::FlashSelected);
+        assert_eq!(
+            sidebar.key(&upper, now),
+            Asked::FlashSelected(FlashReturn::Keep)
+        );
         assert_eq!(sidebar.holding(), Holding::Nothing);
         assert!(
             matches!(sidebar.lit_spot(), Some(Spot::Local(Place::View(place))) if place.view() == ViewKey::of(terminal_key(1, 2))),
             "uppercase label moves sidebar selection without opening"
         );
 
-        assert!(sidebar.open_flash(&[]));
+        assert!(sidebar.open_flash(&[], FlashReturn::Keep));
         let session = sidebar.flash().expect("flash reopened");
         let Some(flash::Badge::One(claude_key)) = session.label_of(&claude_id) else {
             panic!("claude row gets a single-letter label");
@@ -24247,13 +24322,49 @@ mod tests {
         assert!(
             matches!(
                 sidebar.key(&char(claude_key), now),
-                Asked::Go {
+                Asked::FlashGo {
                     on: Machine::Local,
                     place: Place::View(place),
+                    restore: FlashReturn::Keep,
                 } if place.view() == ViewKey::of(terminal_key(1, 1))
             ),
             "lowercase label opens the view like Enter"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
+    }
+
+    #[test]
+    fn flash_view_row_badge_keeps_label_column_aligned() {
+        let now = moment(160_000);
+        let main = session("lune", 1, vec![view(1, 0, "/w/lune", "claude")]);
+        let mut sidebar = fresh();
+        sidebar.hear(host(vec![main], Vec::new()));
+        sidebar.place(Rect::new(0, 0, 34, 14));
+        sidebar.focus(Keys::Sidebar, now.system);
+
+        let before = drawn(&mut sidebar, true, 34, 14);
+        let label_column_before = (0..14)
+            .find_map(|y| {
+                let line: String = (0..34)
+                    .map(|x| before.cell((x, y)).unwrap().symbol())
+                    .collect();
+                line.find("claude")
+            })
+            .expect("claude row drawn before flash");
+
+        assert!(sidebar.open_flash(&[], FlashReturn::Keep));
+        let after = drawn(&mut sidebar, true, 34, 14);
+        let label_column_after = (0..14)
+            .find_map(|y| {
+                let line: String = (0..34)
+                    .map(|x| after.cell((x, y)).unwrap().symbol())
+                    .collect();
+                line.find("claude")
+            })
+            .expect("claude row drawn during flash");
+        assert_eq!(
+            label_column_after, label_column_before,
+            "flash badge on a view row preserves the LABEL column without shifting right"
+        );
     }
 }

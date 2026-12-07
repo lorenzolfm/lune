@@ -761,11 +761,13 @@ impl Layout {
             return (Rect::default(), Vec::new());
         }
         let bar_height = area.height.min(TAB_BAR_ROWS);
+        assert!(bar_height <= area.height);
         let views = Rect {
             y: area.y + bar_height,
             height: area.height - bar_height,
             ..area
         };
+        assert_eq!(views.bottom(), area.bottom());
         let Some(laid) = self.laid() else {
             return (views, Vec::new());
         };
