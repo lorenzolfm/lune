@@ -756,9 +756,9 @@ impl Layout {
         self.laid().map_or_default(Laid::drawn)
     }
 
-    fn drawn_tiles(&self, area: Rect) -> (Rect, Vec<DrawnTile>) {
+    fn drawn_tiles(&self, area: Rect) -> (Rect, DrawnTiles) {
         if area.is_empty() {
-            return (Rect::default(), Vec::new());
+            return (Rect::default(), DrawnTiles::empty());
         }
         let bar_height = area.height.min(TAB_BAR_ROWS);
         assert!(bar_height <= area.height);
@@ -769,7 +769,7 @@ impl Layout {
         };
         assert_eq!(views.bottom(), area.bottom());
         let Some(laid) = self.laid() else {
-            return (views, Vec::new());
+            return (views, DrawnTiles::empty());
         };
         let focused = self.focused();
         let tiles: Vec<DrawnTile> = match laid.shows() {
@@ -794,11 +794,7 @@ impl Layout {
                 .collect(),
             Some(Shows::Tabs) | None => Vec::new(),
         };
-        assert!(
-            tiles.len() <= LAYOUT_VIEWS_MAX,
-            "drawn tiles stay within layout view bound"
-        );
-        (views, tiles)
+        (views, DrawnTiles::new(tiles))
     }
 
     fn focused_screen(&self) -> Option<(Rect, TerminalKey, &Screen)> {
@@ -1194,6 +1190,37 @@ pub struct DrawnTile {
     pub title: String,
     pub outer: Rect,
     pub focused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawnTiles(Vec<DrawnTile>);
+
+impl DrawnTiles {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    fn new(tiles: Vec<DrawnTile>) -> Self {
+        assert!(
+            tiles.len() <= LAYOUT_VIEWS_MAX,
+            "drawn tiles stay within layout view bound"
+        );
+        Self(tiles)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, DrawnTile> {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for DrawnTiles {
+    type Item = DrawnTile;
+    type IntoIter = std::vec::IntoIter<DrawnTile>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2252,7 +2279,7 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn drawn_tiles(&self, area: Rect) -> (Rect, Vec<DrawnTile>) {
+    pub fn drawn_tiles(&self, area: Rect) -> (Rect, DrawnTiles) {
         self.layout.drawn_tiles(area)
     }
 

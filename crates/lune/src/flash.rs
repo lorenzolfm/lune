@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lune_domain::projects::{ViewId, WorktreeId};
+use lune_domain::projects::{LAYOUT_VIEWS_MAX, ViewId, WorktreeId};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -12,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::fuzzy::SingleLine;
 use crate::machines::Machine;
 use crate::moonlight;
-use crate::sidebar::Place;
+use crate::sidebar::{ViewPlace, WorktreePlace};
 
 pub const KEY: char = 's';
 pub const TARGETS_MAX: usize = 512;
@@ -23,9 +24,74 @@ pub const GUTTER_WIDTH: usize = 3;
 const ALPHABET_LEN: usize = 26;
 const ALPHABET_MASK: u32 = (1u32 << ALPHABET_LEN) - 1;
 
-const ALPHABET: [char; ALPHABET_LEN] = [
-    'a', 's', 'd', 'f', 'j', 'k', 'l', 'g', 'h', 'w', 'e', 'r', 'u', 'i', 'o', 'q', 't', 'y', 'p',
-    'z', 'x', 'c', 'v', 'b', 'n', 'm',
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Letter(u8);
+
+impl Letter {
+    const fn from_const(c: char) -> Self {
+        assert!(c.is_ascii_lowercase());
+        Self((c as u8) - b'a')
+    }
+
+    #[must_use]
+    pub const fn from_ascii(c: char) -> Option<Self> {
+        let lower = c.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() {
+            Some(Self((lower as u8) - b'a'))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    #[must_use]
+    pub const fn bit(self) -> u32 {
+        1u32 << self.0
+    }
+
+    #[must_use]
+    pub const fn as_char(self) -> char {
+        (b'a' + self.0) as char
+    }
+}
+
+impl fmt::Display for Letter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_char())
+    }
+}
+
+const ALPHABET: [Letter; ALPHABET_LEN] = [
+    Letter::from_const('a'),
+    Letter::from_const('s'),
+    Letter::from_const('d'),
+    Letter::from_const('f'),
+    Letter::from_const('j'),
+    Letter::from_const('k'),
+    Letter::from_const('l'),
+    Letter::from_const('g'),
+    Letter::from_const('h'),
+    Letter::from_const('w'),
+    Letter::from_const('e'),
+    Letter::from_const('r'),
+    Letter::from_const('u'),
+    Letter::from_const('i'),
+    Letter::from_const('o'),
+    Letter::from_const('q'),
+    Letter::from_const('t'),
+    Letter::from_const('y'),
+    Letter::from_const('p'),
+    Letter::from_const('z'),
+    Letter::from_const('x'),
+    Letter::from_const('c'),
+    Letter::from_const('v'),
+    Letter::from_const('b'),
+    Letter::from_const('n'),
+    Letter::from_const('m'),
 ];
 
 const _: () = {
@@ -36,9 +102,7 @@ const _: () = {
     let mut seen = 0u32;
     let mut index = 0;
     while index < ALPHABET_LEN {
-        let letter = ALPHABET[index];
-        assert!(letter.is_ascii_lowercase());
-        let bit = 1u32 << ((letter as u32) - ('a' as u32));
+        let bit = ALPHABET[index].bit();
         assert!(seen & bit == 0);
         seen |= bit;
         index += 1;
@@ -54,15 +118,32 @@ pub enum TargetId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LandTarget {
-    Sidebar {
+    Worktree {
         on: Machine,
-        place: Place,
+        place: WorktreePlace,
+    },
+    SidebarView {
+        on: Machine,
+        place: ViewPlace,
+        view: ViewId,
     },
     Tile {
         on: Machine,
         worktree: WorktreeId,
         view: ViewId,
     },
+}
+
+impl LandTarget {
+    #[must_use]
+    pub fn id(&self) -> TargetId {
+        match self {
+            LandTarget::Worktree { on, place } => TargetId::Worktree(on.clone(), place.worktree),
+            LandTarget::SidebarView { on, view, .. } | LandTarget::Tile { on, view, .. } => {
+                TargetId::View(on.clone(), *view)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,23 +154,94 @@ pub struct RightTile {
     pub title: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RightTiles(Vec<RightTile>);
+
+impl RightTiles {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn try_from_vec(tiles: Vec<RightTile>) -> Result<Self, usize> {
+        if tiles.len() > LAYOUT_VIEWS_MAX {
+            return Err(tiles.len());
+        }
+        Ok(Self(tiles))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[RightTile] {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TieOrder {
+    Below(usize),
+    Above(usize),
+    Tile(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    pub id: TargetId,
     pub name: String,
     pub distance: usize,
-    pub tie: usize,
+    pub tie: TieOrder,
     pub land: LandTarget,
+}
+
+impl Target {
+    #[must_use]
+    pub fn id(&self) -> TargetId {
+        self.land.id()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TargetList {
+    targets: Vec<Target>,
+    seen: HashSet<TargetId>,
+}
+
+impl TargetList {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, target: Target) -> bool {
+        if !self.seen.insert(target.id()) {
+            return false;
+        }
+        self.targets.push(target);
+        true
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    fn into_normalized(mut self) -> Vec<Target> {
+        self.targets
+            .sort_by_key(|target| (target.distance, target.tie));
+        if self.targets.len() > TARGETS_MAX {
+            self.targets.truncate(TARGETS_MAX);
+        }
+        assert!(self.targets.len() <= TARGETS_MAX);
+        self.targets
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Label {
-    One(char),
-    Two(char, char),
+    One(Letter),
+    Two(Letter, Letter),
 }
 
 impl Label {
-    const fn first(self) -> char {
+    const fn first(self) -> Letter {
         match self {
             Label::One(first) | Label::Two(first, _) => first,
         }
@@ -98,16 +250,47 @@ impl Label {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
-    One(char),
-    Two(char, char),
-    Second { first: char, second: char },
+    One(Letter),
+    Two(Letter, Letter),
+    Second { first: Letter, second: Letter },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowLookup {
-    pub badge: Option<Badge>,
-    pub hits: Range<usize>,
-    pub matched: bool,
+impl Badge {
+    const fn from_label(label: Label) -> Self {
+        match label {
+            Label::One(first) => Badge::One(first),
+            Label::Two(first, second) => Badge::Two(first, second),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchSpan {
+    pub start: usize,
+    pub len: usize,
+}
+
+impl MatchSpan {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    pub fn range(self) -> Range<usize> {
+        self.start..self.start + self.len
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowLookup {
+    Dimmed,
+    Matched {
+        badge: Option<Badge>,
+        hits: MatchSpan,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +305,19 @@ pub enum LandMode {
     Select,
 }
 
+impl LandMode {
+    const fn from_shifted(shifted: bool) -> Self {
+        if shifted { Self::Select } else { Self::Open }
+    }
+
+    const fn or_shifted(self, shifted: bool) -> Self {
+        match (self, shifted) {
+            (Self::Select, _) | (_, true) => Self::Select,
+            (Self::Open, false) => Self::Open,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Stay,
@@ -130,37 +326,26 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct View {
-    pub typed: String,
-    pub lead: Option<char>,
-    pub labels: Vec<(TargetId, Badge)>,
+pub enum ViewStage {
+    Typing {
+        labels: Vec<(TargetId, Label)>,
+    },
+    Prefix {
+        lead: Letter,
+        labels: Vec<(TargetId, Letter)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Stage {
-    Typing {
-        typed: SingleLine<TYPED_BYTES_MAX>,
-    },
-    Prefix {
-        typed: SingleLine<TYPED_BYTES_MAX>,
-        lead: char,
-        select_only: bool,
-    },
+pub struct View {
+    pub typed: String,
+    pub stage: ViewStage,
 }
 
-impl Stage {
-    fn typed(&self) -> &str {
-        match self {
-            Stage::Typing { typed } | Stage::Prefix { typed, .. } => typed.as_str(),
-        }
-    }
-
-    fn lead(&self) -> Option<char> {
-        match self {
-            Stage::Typing { .. } => None,
-            Stage::Prefix { lead, .. } => Some(*lead),
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prefix {
+    lead: Letter,
+    mode: LandMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +353,7 @@ enum MatchState {
     Hidden,
     Matched {
         label: Option<Label>,
-        hits: Range<usize>,
+        hits: MatchSpan,
     },
 }
 
@@ -187,30 +372,24 @@ struct LabelSplit {
 #[derive(Clone, Debug)]
 pub struct Session {
     entries: Vec<Entry>,
-    stage: Stage,
+    typed: SingleLine<TYPED_BYTES_MAX>,
+    prefix: Option<Prefix>,
 }
 
 impl Session {
     #[must_use]
-    pub fn empty() -> Self {
-        Session {
+    pub fn open(targets: TargetList) -> Self {
+        let mut session = Session {
             entries: Vec::new(),
-            stage: Stage::Typing {
-                typed: SingleLine::new(),
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn open(targets: Vec<Target>) -> Self {
-        let mut session = Session::empty();
-        let targets = normalize_targets(targets);
-        session.replace_normalized_targets(targets, false);
+            typed: SingleLine::new(),
+            prefix: None,
+        };
+        session.replace_normalized_targets(targets.into_normalized(), false);
         session
     }
 
-    pub fn sync(&mut self, targets: Vec<Target>) {
-        let targets = normalize_targets(targets);
+    pub fn sync(&mut self, targets: TargetList) {
+        let targets = targets.into_normalized();
         if self.entries.len() == targets.len()
             && self
                 .entries
@@ -224,11 +403,6 @@ impl Session {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[must_use]
     pub fn total_count(&self) -> usize {
         self.entries.len()
     }
@@ -238,7 +412,7 @@ impl Session {
         let matched = self
             .entries
             .iter()
-            .filter(|entry| self.entry_active(entry))
+            .filter(|entry| matches!(self.entry_lookup(entry), RowLookup::Matched { .. }))
             .count();
         assert!(matched <= self.entries.len());
         matched
@@ -246,72 +420,81 @@ impl Session {
 
     #[must_use]
     pub fn typed(&self) -> &str {
-        self.stage.typed()
+        self.typed.as_str()
     }
 
     #[must_use]
-    pub fn lead(&self) -> Option<char> {
-        self.stage.lead()
+    pub fn lead(&self) -> Option<Letter> {
+        self.prefix.map(|prefix| prefix.lead)
     }
 
     #[must_use]
     pub fn label_of(&self, id: &TargetId) -> Option<Badge> {
-        let entry = self.entries.iter().find(|entry| entry.target.id == *id)?;
-        self.badge_of(entry)
+        match self.row_lookup(id) {
+            RowLookup::Matched { badge, .. } => badge,
+            RowLookup::Dimmed => None,
+        }
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn is_matched(&self, id: &TargetId) -> bool {
-        self.row_lookup(id).matched
+        matches!(self.row_lookup(id), RowLookup::Matched { .. })
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn hits_of(&self, id: &TargetId) -> Vec<usize> {
-        self.row_lookup(id).hits.collect()
-    }
-
-    #[must_use]
-    pub fn row_lookup(&self, id: &TargetId) -> RowLookup {
-        let Some(entry) = self.entries.iter().find(|entry| entry.target.id == *id) else {
-            return RowLookup {
-                badge: None,
-                hits: 0..0,
-                matched: false,
-            };
-        };
-        let matched = self.entry_active(entry);
-        let hits = if matched {
-            match &entry.state {
-                MatchState::Matched { hits, .. } => hits.clone(),
-                MatchState::Hidden => 0..0,
-            }
-        } else {
-            0..0
-        };
-        RowLookup {
-            badge: self.badge_of(entry),
-            hits,
-            matched,
+        match self.row_lookup(id) {
+            RowLookup::Matched { hits, .. } => hits.range().collect(),
+            RowLookup::Dimmed => Vec::new(),
         }
     }
 
     #[must_use]
+    pub fn row_lookup(&self, id: &TargetId) -> RowLookup {
+        let Some(entry) = self.entries.iter().find(|entry| entry.target.id() == *id) else {
+            return RowLookup::Dimmed;
+        };
+        self.entry_lookup(entry)
+    }
+
+    #[must_use]
     pub fn view(&self) -> View {
-        let labels: Vec<(TargetId, Badge)> = self
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                self.badge_of(entry)
-                    .map(|badge| (entry.target.id.clone(), badge))
-            })
-            .collect();
-        assert!(labels.len() <= self.entries.len());
+        let stage = match self.prefix {
+            None => {
+                let labels: Vec<(TargetId, Label)> = self
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry.state {
+                        MatchState::Matched {
+                            label: Some(label), ..
+                        } => Some((entry.target.id(), label)),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(labels.len() <= self.entries.len());
+                ViewStage::Typing { labels }
+            }
+            Some(Prefix { lead, .. }) => {
+                let labels: Vec<(TargetId, Letter)> = self
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry.state {
+                        MatchState::Matched {
+                            label: Some(Label::Two(first, second)),
+                            ..
+                        } if first == lead => Some((entry.target.id(), second)),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(labels.len() <= self.entries.len());
+                ViewStage::Prefix { lead, labels }
+            }
+        };
         View {
-            typed: self.typed().to_owned(),
-            lead: self.lead(),
-            labels,
+            typed: self.typed.as_str().to_owned(),
+            stage,
         }
     }
 
@@ -337,161 +520,123 @@ impl Session {
         }
     }
 
-    fn badge_of(&self, entry: &Entry) -> Option<Badge> {
-        let MatchState::Matched {
-            label: Some(label), ..
-        } = &entry.state
-        else {
-            return None;
-        };
-        match (&self.stage, *label) {
-            (Stage::Typing { .. }, Label::One(first)) => Some(Badge::One(first)),
-            (Stage::Typing { .. }, Label::Two(first, second)) => Some(Badge::Two(first, second)),
-            (Stage::Prefix { lead, .. }, Label::Two(first, second)) if first == *lead => {
-                Some(Badge::Second { first, second })
-            }
-            (Stage::Prefix { .. }, _) => None,
-        }
-    }
-
-    fn entry_active(&self, entry: &Entry) -> bool {
-        match (&self.stage, &entry.state) {
-            (Stage::Typing { .. }, MatchState::Matched { .. }) => true,
+    fn entry_lookup(&self, entry: &Entry) -> RowLookup {
+        match (self.prefix, &entry.state) {
+            (None, MatchState::Matched { label, hits }) => RowLookup::Matched {
+                badge: label.map(Badge::from_label),
+                hits: *hits,
+            },
             (
-                Stage::Prefix { lead, .. },
+                Some(Prefix { lead, .. }),
                 MatchState::Matched {
-                    label: Some(Label::Two(first, _)),
-                    ..
+                    label: Some(Label::Two(first, second)),
+                    hits,
                 },
-            ) => *first == *lead,
-            (Stage::Typing { .. }, MatchState::Hidden) | (Stage::Prefix { .. }, _) => false,
+            ) if *first == lead => RowLookup::Matched {
+                badge: Some(Badge::Second {
+                    first: *first,
+                    second: *second,
+                }),
+                hits: *hits,
+            },
+            (None, MatchState::Hidden) | (Some(_), _) => RowLookup::Dimmed,
         }
     }
 
     fn backspace(&mut self) -> Outcome {
-        match &mut self.stage {
-            Stage::Prefix { typed, lead, .. } => {
-                assert!(lead.is_ascii_lowercase());
-                let typed = typed.clone();
-                self.stage = Stage::Typing { typed };
-                Outcome::Stay
-            }
-            Stage::Typing { typed } => {
-                if !typed.pop() {
-                    return Outcome::Cancel;
-                }
-                let preserve = !typed.is_empty();
-                self.recompute(preserve);
-                Outcome::Stay
-            }
+        if self.prefix.take().is_some() {
+            return Outcome::Stay;
         }
+        if !self.typed.pop() {
+            return Outcome::Cancel;
+        }
+        let preserve = !self.typed.is_empty();
+        self.recompute(preserve);
+        Outcome::Stay
     }
 
     fn enter(&self) -> Outcome {
-        match self.stage {
-            Stage::Prefix { .. } => Outcome::Stay,
-            Stage::Typing { .. } => {
-                let Some(entry) = self
-                    .entries
-                    .iter()
-                    .find(|entry| matches!(entry.state, MatchState::Matched { .. }))
-                else {
-                    return Outcome::Stay;
-                };
-                Outcome::Land {
-                    target: entry.target.land.clone(),
-                    mode: LandMode::Open,
-                }
-            }
+        if self.prefix.is_some() {
+            return Outcome::Stay;
+        }
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| matches!(entry.state, MatchState::Matched { .. }))
+        else {
+            return Outcome::Stay;
+        };
+        Outcome::Land {
+            target: entry.target.land.clone(),
+            mode: LandMode::Open,
         }
     }
 
     fn typed_char(&mut self, letter: char, modifiers: KeyModifiers) -> Outcome {
         let shifted = letter.is_ascii_uppercase() || modifiers.contains(KeyModifiers::SHIFT);
-        match &mut self.stage {
-            Stage::Prefix {
-                lead, select_only, ..
-            } => {
-                assert!(lead.is_ascii_lowercase());
-                if !letter.is_ascii_alphabetic() {
-                    return Outcome::Stay;
-                }
-                let lower = letter.to_ascii_lowercase();
-                let target_lead = *lead;
-                let mode = if *select_only || shifted {
-                    LandMode::Select
-                } else {
-                    LandMode::Open
-                };
-                let found = self.entries.iter().find(|entry| {
-                    matches!(
-                        entry.state,
-                        MatchState::Matched {
-                            label: Some(Label::Two(first, second)),
-                            ..
-                        } if first == target_lead && second == lower
-                    )
-                });
-                match found {
-                    Some(entry) => Outcome::Land {
-                        target: entry.target.land.clone(),
-                        mode,
-                    },
-                    None => Outcome::Stay,
-                }
-            }
-            Stage::Typing { typed } => {
-                if letter.is_ascii_alphabetic() {
-                    let lower = letter.to_ascii_lowercase();
-                    if let Some(entry) = self.entries.iter().find(|entry| {
-                        matches!(
-                            entry.state,
-                            MatchState::Matched {
-                                label: Some(Label::One(label_char)),
-                                ..
-                            } if label_char == lower
-                        )
-                    }) {
-                        let mode = if shifted {
-                            LandMode::Select
-                        } else {
-                            LandMode::Open
-                        };
-                        return Outcome::Land {
-                            target: entry.target.land.clone(),
-                            mode,
-                        };
-                    }
-                    let has_prefix = self.entries.iter().any(|entry| {
-                        matches!(
-                            entry.state,
-                            MatchState::Matched {
-                                label: Some(Label::Two(first, _)),
-                                ..
-                            } if first == lower
-                        )
-                    });
-                    if has_prefix {
-                        assert!(lower.is_ascii_lowercase());
-                        let typed = typed.clone();
-                        self.stage = Stage::Prefix {
-                            typed,
-                            lead: lower,
-                            select_only: shifted,
-                        };
-                        return Outcome::Stay;
-                    }
-                    if typed.push(lower) {
-                        self.recompute(true);
-                    }
-                    return Outcome::Stay;
-                }
-                if typed.push(letter) {
-                    self.recompute(true);
-                }
-                Outcome::Stay
-            }
+        if let Some(prefix) = self.prefix {
+            let Some(second_key) = Letter::from_ascii(letter) else {
+                return Outcome::Stay;
+            };
+            let mode = prefix.mode.or_shifted(shifted);
+            let found = self.entries.iter().find(|entry| {
+                matches!(
+                    entry.state,
+                    MatchState::Matched {
+                        label: Some(Label::Two(first, second)),
+                        ..
+                    } if first == prefix.lead && second == second_key
+                )
+            });
+            return match found {
+                Some(entry) => Outcome::Land {
+                    target: entry.target.land.clone(),
+                    mode,
+                },
+                None => Outcome::Stay,
+            };
         }
+
+        if let Some(key_letter) = Letter::from_ascii(letter) {
+            if let Some(entry) = self.entries.iter().find(|entry| {
+                matches!(
+                    entry.state,
+                    MatchState::Matched {
+                        label: Some(Label::One(label_letter)),
+                        ..
+                    } if label_letter == key_letter
+                )
+            }) {
+                return Outcome::Land {
+                    target: entry.target.land.clone(),
+                    mode: LandMode::from_shifted(shifted),
+                };
+            }
+            let has_prefix = self.entries.iter().any(|entry| {
+                matches!(
+                    entry.state,
+                    MatchState::Matched {
+                        label: Some(Label::Two(first, _)),
+                        ..
+                    } if first == key_letter
+                )
+            });
+            if has_prefix {
+                self.prefix = Some(Prefix {
+                    lead: key_letter,
+                    mode: LandMode::from_shifted(shifted),
+                });
+                return Outcome::Stay;
+            }
+            if self.typed.push(key_letter.as_char()) {
+                self.recompute(true);
+            }
+            return Outcome::Stay;
+        }
+        if self.typed.push(letter) {
+            self.recompute(true);
+        }
+        Outcome::Stay
     }
 
     fn preserved_labels(&self, preserve: bool) -> Vec<(TargetId, Label)> {
@@ -504,7 +649,7 @@ impl Session {
             .filter_map(|entry| match entry.state {
                 MatchState::Matched {
                     label: Some(label), ..
-                } => Some((entry.target.id.clone(), label)),
+                } => Some((entry.target.id(), label)),
                 _ => None,
             })
             .collect();
@@ -528,49 +673,26 @@ impl Session {
                 state: MatchState::Hidden,
             })
             .collect();
-        self.assign_with_previous(&previous);
-        self.validate_stage();
+        self.rebuild_labels(&previous);
     }
 
     fn recompute(&mut self, preserve: bool) {
         let previous = self.preserved_labels(preserve);
-        self.assign_with_previous(&previous);
-        self.validate_stage();
+        self.rebuild_labels(&previous);
     }
 
-    fn validate_stage(&mut self) {
-        if let Stage::Prefix { typed, lead, .. } = &self.stage {
-            let lead = *lead;
-            assert!(lead.is_ascii_lowercase());
-            let still_present = self.entries.iter().any(|entry| {
-                matches!(
-                    entry.state,
-                    MatchState::Matched {
-                        label: Some(Label::Two(first, _)),
-                        ..
-                    } if first == lead
-                )
-            });
-            if !still_present {
-                let typed = typed.clone();
-                self.stage = Stage::Typing { typed };
-            }
-        }
-    }
-
-    fn assign_with_previous(&mut self, previous: &[(TargetId, Label)]) {
+    fn rebuild_labels(&mut self, previous: &[(TargetId, Label)]) {
         assert!(self.entries.len() <= TARGETS_MAX);
         assert!(previous.len() <= TARGETS_MAX);
-        let typed = self.stage.typed().to_owned();
         let mut matched_indices: Vec<usize> = Vec::with_capacity(self.entries.len());
         let mut excluded = 0u32;
         for (index, entry) in self.entries.iter_mut().enumerate() {
-            match prefix_match(&entry.target.name, &typed) {
-                Some((hits, next_char)) => {
+            match prefix_match(&entry.target.name, &self.typed) {
+                Some((hits, next_letter)) => {
                     entry.state = MatchState::Matched { label: None, hits };
                     matched_indices.push(index);
-                    if let Some(next_char) = next_char {
-                        excluded |= letter_bit(next_char);
+                    if let Some(next_letter) = next_letter {
+                        excluded |= next_letter.bit();
                     }
                 }
                 None => {
@@ -578,10 +700,10 @@ impl Session {
                 }
             }
         }
-        let mut available = ['\0'; ALPHABET_LEN];
+        let mut available = [ALPHABET[0]; ALPHABET_LEN];
         let mut available_len = 0usize;
         for letter in ALPHABET {
-            if excluded & letter_bit(letter) == 0 {
+            if excluded & letter.bit() == 0 {
                 available[available_len] = letter;
                 available_len += 1;
             }
@@ -590,6 +712,7 @@ impl Session {
         let available = &available[..available_len];
         let count = matched_indices.len();
         if count == 0 || available.is_empty() {
+            self.reconcile_prefix();
             self.assert_label_invariants(excluded);
             return;
         }
@@ -613,12 +736,12 @@ impl Session {
                 if rank >= split.single_count {
                     break;
                 }
-                let id = &self.entries[entry_index].target.id;
-                if let Some(&Label::One(letter)) = previous_by_id.get(id)
+                let id = self.entries[entry_index].target.id();
+                if let Some(&Label::One(letter)) = previous_by_id.get(&id)
                     && available.contains(&letter)
-                    && used_single_mask & letter_bit(letter) == 0
+                    && used_single_mask & letter.bit() == 0
                 {
-                    used_single_mask |= letter_bit(letter);
+                    used_single_mask |= letter.bit();
                     assigned_labels[rank] = Some(Label::One(letter));
                     single_taken += 1;
                 }
@@ -635,14 +758,14 @@ impl Session {
                 continue;
             }
             while next_available < available.len()
-                && used_single_mask & letter_bit(available[next_available]) != 0
+                && used_single_mask & available[next_available].bit() != 0
             {
                 next_available += 1;
             }
             if next_available < available.len() {
                 let letter = available[next_available];
                 next_available += 1;
-                used_single_mask |= letter_bit(letter);
+                used_single_mask |= letter.bit();
                 *slot = Some(Label::One(letter));
             } else {
                 break;
@@ -652,13 +775,13 @@ impl Session {
         if split.prefix_count > 0 {
             let mut used_prefix_mask = 0u32;
             let mut prefix_slot_used = [0u32; ALPHABET_LEN];
-            let mut prefixes = ['\0'; ALPHABET_LEN];
+            let mut prefixes = [ALPHABET[0]; ALPHABET_LEN];
             let mut prefixes_len = 0usize;
             for &letter in available {
-                if used_single_mask & letter_bit(letter) == 0 && prefixes_len < split.prefix_count {
+                if used_single_mask & letter.bit() == 0 && prefixes_len < split.prefix_count {
                     prefixes[prefixes_len] = letter;
                     prefixes_len += 1;
-                    used_prefix_mask |= letter_bit(letter);
+                    used_prefix_mask |= letter.bit();
                 }
             }
             assert_eq!(
@@ -676,13 +799,13 @@ impl Session {
                 for (rank, &entry_index) in
                     matched_indices.iter().enumerate().skip(split.single_count)
                 {
-                    let id = &self.entries[entry_index].target.id;
-                    if let Some(&Label::Two(first, second)) = previous_by_id.get(id)
+                    let id = self.entries[entry_index].target.id();
+                    if let Some(&Label::Two(first, second)) = previous_by_id.get(&id)
                         && let Some(prefix_index) =
                             prefixes.iter().position(|&prefix| prefix == first)
-                        && prefix_slot_used[prefix_index] & letter_bit(second) == 0
+                        && prefix_slot_used[prefix_index] & second.bit() == 0
                     {
-                        prefix_slot_used[prefix_index] |= letter_bit(second);
+                        prefix_slot_used[prefix_index] |= second.bit();
                         assigned_labels[rank] = Some(Label::Two(first, second));
                     }
                 }
@@ -696,7 +819,7 @@ impl Session {
                 }
                 while prefix_index < prefixes.len() {
                     while second_index < ALPHABET_LEN
-                        && prefix_slot_used[prefix_index] & letter_bit(ALPHABET[second_index]) != 0
+                        && prefix_slot_used[prefix_index] & ALPHABET[second_index].bit() != 0
                     {
                         second_index += 1;
                     }
@@ -709,7 +832,7 @@ impl Session {
                 if prefix_index < prefixes.len() {
                     let first = prefixes[prefix_index];
                     let second = ALPHABET[second_index];
-                    prefix_slot_used[prefix_index] |= letter_bit(second);
+                    prefix_slot_used[prefix_index] |= second.bit();
                     second_index += 1;
                     *slot = Some(Label::Two(first, second));
                 } else {
@@ -728,7 +851,25 @@ impl Session {
             }
         }
 
+        self.reconcile_prefix();
         self.assert_label_invariants(excluded);
+    }
+
+    fn reconcile_prefix(&mut self) {
+        if let Some(Prefix { lead, .. }) = self.prefix {
+            let still_present = self.entries.iter().any(|entry| {
+                matches!(
+                    entry.state,
+                    MatchState::Matched {
+                        label: Some(Label::Two(first, _)),
+                        ..
+                    } if first == lead
+                )
+            });
+            if !still_present {
+                self.prefix = None;
+            }
+        }
     }
 
     fn assert_label_invariants(&self, excluded: u32) {
@@ -737,72 +878,46 @@ impl Session {
         let mut prefix_mask = 0u32;
         let mut two_masks = [0u32; ALPHABET_LEN];
         for entry in &self.entries {
-            let MatchState::Matched { label, hits } = &entry.state else {
-                continue;
-            };
-            assert!(hits.start <= hits.end);
-            let Some(label) = *label else {
+            let MatchState::Matched {
+                label: Some(label), ..
+            } = entry.state
+            else {
                 continue;
             };
             let first = label.first();
-            assert!(first.is_ascii_lowercase());
             assert_eq!(
-                excluded & letter_bit(first),
+                excluded & first.bit(),
                 0,
                 "flash label never collides with a continuation letter"
             );
             match label {
                 Label::One(letter) => {
-                    assert!(letter.is_ascii_lowercase());
-                    let bit = letter_bit(letter);
+                    let bit = letter.bit();
                     assert_eq!(single_mask & bit, 0, "single flash labels are unique");
                     single_mask |= bit;
                 }
                 Label::Two(first, second) => {
-                    assert!(first.is_ascii_lowercase());
-                    assert!(second.is_ascii_lowercase());
-                    let first_bit = letter_bit(first);
-                    let letter_index = usize::from((first as u8) - b'a');
-                    let second_bit = letter_bit(second);
+                    let first_bit = first.bit();
+                    let second_bit = second.bit();
                     assert_eq!(
-                        two_masks[letter_index] & second_bit,
+                        two_masks[first.index()] & second_bit,
                         0,
                         "two-letter labels are unique"
                     );
-                    two_masks[letter_index] |= second_bit;
+                    two_masks[first.index()] |= second_bit;
                     prefix_mask |= first_bit;
                 }
             }
         }
         assert_eq!(single_mask & prefix_mask, 0, "flash labels are prefix-free");
+        if let Some(Prefix { lead, .. }) = self.prefix {
+            assert_ne!(
+                prefix_mask & lead.bit(),
+                0,
+                "active prefix always has at least one matching two-letter label"
+            );
+        }
     }
-}
-
-fn normalize_targets(mut targets: Vec<Target>) -> Vec<Target> {
-    targets.sort_by_key(|target| (target.distance, target.tie));
-    if targets.len() > TARGETS_MAX {
-        targets.truncate(TARGETS_MAX);
-    }
-    assert!(targets.len() <= TARGETS_MAX);
-    let mut seen_ids: HashSet<&TargetId> = HashSet::with_capacity(targets.len());
-    for target in &targets {
-        assert!(
-            seen_ids.insert(&target.id),
-            "flash targets have unique target ids"
-        );
-    }
-    targets
-}
-
-fn letter_bit(letter: char) -> u32 {
-    let lower = letter.to_ascii_lowercase();
-    let bit = if lower.is_ascii_lowercase() {
-        1u32 << ((lower as u32) - ('a' as u32))
-    } else {
-        0
-    };
-    assert_eq!(bit & !ALPHABET_MASK, 0);
-    bit
 }
 
 fn label_split(target_count: usize, available_count: usize) -> LabelSplit {
@@ -826,8 +941,10 @@ fn label_split(target_count: usize, available_count: usize) -> LabelSplit {
     }
 }
 
-fn prefix_match(name: &str, typed: &str) -> Option<(Range<usize>, Option<char>)> {
-    assert!(typed.len() <= TYPED_BYTES_MAX);
+fn prefix_match(
+    name: &str,
+    typed: &SingleLine<TYPED_BYTES_MAX>,
+) -> Option<(MatchSpan, Option<Letter>)> {
     let leading_whitespace = name
         .chars()
         .take(TARGET_NAME_CHARS_MAX)
@@ -835,24 +952,22 @@ fn prefix_match(name: &str, typed: &str) -> Option<(Range<usize>, Option<char>)>
         .count();
     let mut name_chars = name.chars().skip(leading_whitespace);
     let mut matched = 0usize;
-    for typed_char in typed.chars() {
+    for typed_char in typed.as_str().chars() {
         let name_char = name_chars.next()?;
         if !chars_eq_ignore_case(name_char, typed_char) {
             return None;
         }
         matched += 1;
     }
-    let next = name_chars
-        .next()
-        .map(|character| character.to_ascii_lowercase())
-        .filter(char::is_ascii_lowercase);
+    let next = name_chars.next().and_then(Letter::from_ascii);
     let hits = if matched == 0 {
-        0..0
+        MatchSpan::EMPTY
     } else {
-        leading_whitespace..leading_whitespace + matched
+        MatchSpan {
+            start: leading_whitespace,
+            len: matched,
+        }
     };
-    assert!(hits.start <= hits.end);
-    assert_eq!(hits.len(), matched);
     Some((hits, next))
 }
 
@@ -882,7 +997,6 @@ pub fn gutter_spans(badge: Badge) -> Vec<Span<'static>> {
     let active = badge_style();
     let spans = match badge {
         Badge::One(first) => {
-            assert!(first.is_ascii_lowercase());
             vec![
                 Span::raw(" "),
                 Span::styled(first.to_string(), active),
@@ -890,16 +1004,12 @@ pub fn gutter_spans(badge: Badge) -> Vec<Span<'static>> {
             ]
         }
         Badge::Two(first, second) => {
-            assert!(first.is_ascii_lowercase());
-            assert!(second.is_ascii_lowercase());
             vec![
                 Span::styled(format!("{first}{second}"), active),
                 Span::raw(" "),
             ]
         }
         Badge::Second { first, second } => {
-            assert!(first.is_ascii_lowercase());
-            assert!(second.is_ascii_lowercase());
             vec![
                 Span::styled(first.to_string(), prefix_done_style()),
                 Span::styled(second.to_string(), active),
@@ -953,17 +1063,12 @@ pub fn draw_tile_badge(
         };
         match badge {
             Badge::One(first) => {
-                assert!(first.is_ascii_lowercase());
                 put(&format!(" {first} "), active);
             }
             Badge::Two(first, second) => {
-                assert!(first.is_ascii_lowercase());
-                assert!(second.is_ascii_lowercase());
                 put(&format!(" {first}{second} "), active);
             }
             Badge::Second { first, second } => {
-                assert!(first.is_ascii_lowercase());
-                assert!(second.is_ascii_lowercase());
                 put(&format!(" {first}"), prefix_done_style());
                 put(&format!("{second} "), active);
             }
@@ -985,19 +1090,31 @@ pub fn draw_tile_badge(
 mod tests {
     use super::*;
 
-    fn worktree_target(id: u64, name: &str, distance: usize, tie: usize) -> Target {
+    fn letter(c: char) -> Letter {
+        Letter::from_ascii(c).unwrap()
+    }
+
+    fn tile_target(id: u64, name: &str, distance: usize, tie: usize) -> Target {
         let worktree = WorktreeId::of(id).unwrap();
+        let view = ViewId::of(id).unwrap();
         Target {
-            id: TargetId::Worktree(Machine::Local, worktree),
             name: name.to_owned(),
             distance,
-            tie,
+            tie: TieOrder::Below(tie),
             land: LandTarget::Tile {
                 on: Machine::Local,
                 worktree,
-                view: ViewId::of(id).unwrap(),
+                view,
             },
         }
+    }
+
+    fn list(targets: Vec<Target>) -> TargetList {
+        let mut list = TargetList::new();
+        for target in targets {
+            assert!(list.push(target), "test targets have unique ids");
+        }
+        list
     }
 
     fn key(letter: char) -> KeyEvent {
@@ -1009,18 +1126,51 @@ mod tests {
     }
 
     #[test]
+    fn letter_parses_only_ascii_letters() {
+        assert_eq!(Letter::from_ascii('a').map(Letter::as_char), Some('a'));
+        assert_eq!(Letter::from_ascii('Z').map(Letter::as_char), Some('z'));
+        assert_eq!(Letter::from_ascii('\0'), None);
+        assert_eq!(Letter::from_ascii('1'), None);
+        assert_eq!(Letter::from_ascii('😀'), None);
+    }
+
+    #[test]
+    fn target_list_rejects_duplicate_ids_without_panicking() {
+        let first = tile_target(1, "claude", 0, 0);
+        let duplicate = tile_target(1, "duplicate", 5, 1);
+        let mut targets = TargetList::new();
+        assert!(targets.push(first.clone()));
+        assert!(!targets.push(duplicate));
+        let session = Session::open(targets);
+        assert_eq!(session.total_count(), 1);
+        assert!(session.is_matched(&first.id()));
+    }
+
+    #[test]
     fn labels_use_home_row_first_and_skip_continuation_letters() {
         let targets = vec![
-            worktree_target(1, "main", 0, 0),
-            worktree_target(2, "claude", 1, 1),
-            worktree_target(3, "fish", 1, 2),
-            worktree_target(4, "shell", 2, 3),
+            tile_target(1, "main", 0, 0),
+            tile_target(2, "claude", 1, 1),
+            tile_target(3, "fish", 1, 2),
+            tile_target(4, "shell", 2, 3),
         ];
-        let session = Session::open(targets.clone());
-        assert_eq!(session.label_of(&targets[0].id), Some(Badge::One('a')));
-        assert_eq!(session.label_of(&targets[1].id), Some(Badge::One('d')));
-        assert_eq!(session.label_of(&targets[2].id), Some(Badge::One('j')));
-        assert_eq!(session.label_of(&targets[3].id), Some(Badge::One('k')));
+        let session = Session::open(list(targets.clone()));
+        assert_eq!(
+            session.label_of(&targets[0].id()),
+            Some(Badge::One(letter('a')))
+        );
+        assert_eq!(
+            session.label_of(&targets[1].id()),
+            Some(Badge::One(letter('d')))
+        );
+        assert_eq!(
+            session.label_of(&targets[2].id()),
+            Some(Badge::One(letter('j')))
+        );
+        assert_eq!(
+            session.label_of(&targets[3].id()),
+            Some(Badge::One(letter('k')))
+        );
     }
 
     #[test]
@@ -1028,7 +1178,7 @@ mod tests {
         let targets: Vec<Target> = (1..=32u64)
             .map(|id| {
                 let distance = usize::try_from(id.abs_diff(16)).unwrap();
-                worktree_target(
+                tile_target(
                     id,
                     &format!("0row-{id}"),
                     distance,
@@ -1036,16 +1186,16 @@ mod tests {
                 )
             })
             .collect();
-        let session = Session::open(targets.clone());
+        let session = Session::open(list(targets.clone()));
         let near = &targets[15];
-        assert!(matches!(session.label_of(&near.id), Some(Badge::One(_))));
+        assert!(matches!(session.label_of(&near.id()), Some(Badge::One(_))));
         let singles = targets
             .iter()
-            .filter(|target| matches!(session.label_of(&target.id), Some(Badge::One(_))))
+            .filter(|target| matches!(session.label_of(&target.id()), Some(Badge::One(_))))
             .count();
         let doubles = targets
             .iter()
-            .filter(|target| matches!(session.label_of(&target.id), Some(Badge::Two(_, _))))
+            .filter(|target| matches!(session.label_of(&target.id()), Some(Badge::Two(_, _))))
             .count();
         assert_eq!(singles, 25);
         assert_eq!(doubles, 7);
@@ -1056,7 +1206,7 @@ mod tests {
         let total = u64::try_from(TARGETS_MAX + 5).unwrap();
         let mut targets: Vec<Target> = (1..=total)
             .map(|id| {
-                worktree_target(
+                tile_target(
                     id,
                     &format!("0row-{id}"),
                     100 + usize::try_from(id).unwrap(),
@@ -1064,12 +1214,12 @@ mod tests {
                 )
             })
             .collect();
-        let nearest = worktree_target(total + 1, "0tile", 0, 0);
+        let nearest = tile_target(total + 1, "0tile", 0, 0);
         targets.push(nearest.clone());
-        let session = Session::open(targets);
+        let session = Session::open(list(targets));
         assert_eq!(session.total_count(), TARGETS_MAX);
         assert!(
-            matches!(session.label_of(&nearest.id), Some(Badge::One(_))),
+            matches!(session.label_of(&nearest.id()), Some(Badge::One(_))),
             "distance-0 target appended past TARGETS_MAX survives sorting before truncation"
         );
     }
@@ -1077,45 +1227,60 @@ mod tests {
     #[test]
     fn typing_a_name_narrows_and_skips_next_continuation_letter() {
         let targets = vec![
-            worktree_target(1, "claude", 0, 0),
-            worktree_target(2, "clean", 1, 1),
-            worktree_target(3, "fish", 2, 2),
+            tile_target(1, "claude", 0, 0),
+            tile_target(2, "clean", 1, 1),
+            tile_target(3, "fish", 2, 2),
         ];
-        let mut session = Session::open(targets.clone());
-        assert_eq!(session.label_of(&targets[0].id), Some(Badge::One('a')));
-        assert_eq!(session.label_of(&targets[1].id), Some(Badge::One('s')));
-        assert_eq!(session.label_of(&targets[2].id), Some(Badge::One('d')));
+        let mut session = Session::open(list(targets.clone()));
+        assert_eq!(
+            session.label_of(&targets[0].id()),
+            Some(Badge::One(letter('a')))
+        );
+        assert_eq!(
+            session.label_of(&targets[1].id()),
+            Some(Badge::One(letter('s')))
+        );
+        assert_eq!(
+            session.label_of(&targets[2].id()),
+            Some(Badge::One(letter('d')))
+        );
 
         assert_eq!(session.key(&key('c')), Outcome::Stay);
         assert_eq!(session.typed(), "c");
         assert_eq!(session.matched_count(), 2);
-        assert!(!session.is_matched(&targets[2].id));
-        assert_eq!(session.label_of(&targets[0].id), Some(Badge::One('a')));
-        assert_eq!(session.label_of(&targets[1].id), Some(Badge::One('s')));
-        assert_eq!(session.hits_of(&targets[0].id), vec![0]);
+        assert!(!session.is_matched(&targets[2].id()));
+        assert_eq!(
+            session.label_of(&targets[0].id()),
+            Some(Badge::One(letter('a')))
+        );
+        assert_eq!(
+            session.label_of(&targets[1].id()),
+            Some(Badge::One(letter('s')))
+        );
+        assert_eq!(session.hits_of(&targets[0].id()), vec![0]);
 
         assert_eq!(session.key(&key('l')), Outcome::Stay);
         assert_eq!(session.typed(), "cl");
         assert_ne!(
-            session.label_of(&targets[0].id),
-            Some(Badge::One('a')),
+            session.label_of(&targets[0].id()),
+            Some(Badge::One(letter('a'))),
             "'a' continues claude so it must be skipped"
         );
         assert_ne!(
-            session.label_of(&targets[1].id),
-            Some(Badge::One('e')),
+            session.label_of(&targets[1].id()),
+            Some(Badge::One(letter('e'))),
             "'e' continues clean so it must be skipped"
         );
-        assert_eq!(session.label_of(&targets[1].id), Some(Badge::One('s')));
+        assert_eq!(
+            session.label_of(&targets[1].id()),
+            Some(Badge::One(letter('s')))
+        );
     }
 
     #[test]
     fn lowercase_opens_and_uppercase_selects() {
-        let targets = vec![
-            worktree_target(1, "main", 0, 0),
-            worktree_target(2, "claude", 1, 1),
-        ];
-        let mut open_session = Session::open(targets.clone());
+        let targets = vec![tile_target(1, "main", 0, 0), tile_target(2, "claude", 1, 1)];
+        let mut open_session = Session::open(list(targets.clone()));
         assert_eq!(
             open_session.key(&key('a')),
             Outcome::Land {
@@ -1124,7 +1289,7 @@ mod tests {
             }
         );
 
-        let mut select_session = Session::open(targets.clone());
+        let mut select_session = Session::open(list(targets.clone()));
         assert_eq!(
             select_session.key(&shifted_key('S')),
             Outcome::Land {
@@ -1137,19 +1302,19 @@ mod tests {
     #[test]
     fn two_letter_label_prefix_and_backspace_work() {
         let targets: Vec<Target> = (1..=30u64)
-            .map(|id| worktree_target(id, &format!("0row-{id}"), usize::try_from(id).unwrap(), 0))
+            .map(|id| tile_target(id, &format!("0row-{id}"), usize::try_from(id).unwrap(), 0))
             .collect();
-        let mut session = Session::open(targets.clone());
-        let Some(Badge::Two(first, second)) = session.label_of(&targets[25].id) else {
+        let mut session = Session::open(list(targets.clone()));
+        let Some(Badge::Two(first, second)) = session.label_of(&targets[25].id()) else {
             panic!("26th target must get a two-letter label");
         };
-        assert_eq!(session.key(&key(first)), Outcome::Stay);
+        assert_eq!(session.key(&key(first.as_char())), Outcome::Stay);
         assert_eq!(session.lead(), Some(first));
         assert_eq!(
-            session.label_of(&targets[25].id),
+            session.label_of(&targets[25].id()),
             Some(Badge::Second { first, second })
         );
-        assert_eq!(session.label_of(&targets[0].id), None);
+        assert_eq!(session.label_of(&targets[0].id()), None);
 
         assert_eq!(
             session.key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
@@ -1157,16 +1322,16 @@ mod tests {
         );
         assert_eq!(session.lead(), None);
         assert_eq!(
-            session.label_of(&targets[25].id),
+            session.label_of(&targets[25].id()),
             Some(Badge::Two(first, second))
         );
 
         assert_eq!(
-            session.key(&shifted_key(first.to_ascii_uppercase())),
+            session.key(&shifted_key(first.as_char().to_ascii_uppercase())),
             Outcome::Stay
         );
         assert_eq!(
-            session.key(&key(second)),
+            session.key(&key(second.as_char())),
             Outcome::Land {
                 target: targets[25].land.clone(),
                 mode: LandMode::Select,
@@ -1177,29 +1342,29 @@ mod tests {
     #[test]
     fn labels_stay_identical_across_unchanged_reopens_and_syncs() {
         let targets = vec![
-            worktree_target(1, "main", 0, 0),
-            worktree_target(2, "claude", 1, 1),
-            worktree_target(3, "fish", 2, 2),
+            tile_target(1, "main", 0, 0),
+            tile_target(2, "claude", 1, 1),
+            tile_target(3, "fish", 2, 2),
         ];
-        let first = Session::open(targets.clone());
-        let second = Session::open(targets.clone());
+        let first = Session::open(list(targets.clone()));
+        let second = Session::open(list(targets.clone()));
         assert_eq!(first.view(), second.view());
 
         let mut synced = first.clone();
-        synced.sync(targets);
+        synced.sync(list(targets));
         assert_eq!(first.view(), synced.view());
     }
 
     #[test]
     fn backspace_on_empty_and_esc_cancel() {
-        let targets = vec![worktree_target(1, "main", 0, 0)];
-        let mut session = Session::open(targets.clone());
+        let targets = vec![tile_target(1, "main", 0, 0)];
+        let mut session = Session::open(list(targets.clone()));
         assert_eq!(
             session.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             Outcome::Cancel
         );
 
-        let mut session = Session::open(targets);
+        let mut session = Session::open(list(targets));
         assert_eq!(
             session.key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
             Outcome::Cancel
@@ -1208,11 +1373,8 @@ mod tests {
 
     #[test]
     fn enter_lands_on_nearest_matching_target() {
-        let targets = vec![
-            worktree_target(1, "main", 0, 0),
-            worktree_target(2, "claude", 1, 1),
-        ];
-        let mut session = Session::open(targets.clone());
+        let targets = vec![tile_target(1, "main", 0, 0), tile_target(2, "claude", 1, 1)];
+        let mut session = Session::open(list(targets.clone()));
         assert_eq!(session.key(&key('c')), Outcome::Stay);
         assert_eq!(
             session.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -1232,7 +1394,7 @@ mod tests {
             &mut buffer,
             TileBadgeArea { views, outer },
             "claude",
-            Badge::One('a'),
+            Badge::One(letter('a')),
             true,
         );
         let top: String = (0..20)
@@ -1253,7 +1415,7 @@ mod tests {
                 outer: Rect::new(u16::MAX, 0, 3, 1),
             },
             "claude",
-            Badge::One('a'),
+            Badge::One(letter('a')),
             false,
         );
         draw_tile_badge(
@@ -1263,7 +1425,7 @@ mod tests {
                 outer: Rect::new(12, 0, 10, 5),
             },
             "claude",
-            Badge::One('a'),
+            Badge::One(letter('a')),
             false,
         );
     }
