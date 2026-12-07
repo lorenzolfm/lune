@@ -71,6 +71,7 @@ use crate::copied::{self, Clip, Copies, Excerpt};
 use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
+use crate::flash;
 use crate::folds::{self, Folds};
 use crate::hardware;
 use crate::home::{self, Home, HomeId};
@@ -96,8 +97,8 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder, RightTarget,
-    Room, Seat, SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
+    self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder,
+    RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Speech, Spoken};
@@ -105,7 +106,7 @@ use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
 use crate::toasts;
-use crate::viewed::{self, Across, CursorStyle, Heeded, Viewed};
+use crate::viewed::{self, Across, CursorStyle, DrawnTiles, Heeded, Viewed};
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
@@ -660,7 +661,11 @@ impl<'a> Holder<'a> {
                 PanelOverlay::None,
             ) => Holder::Terminal,
             (
-                Holding::Chord | Holding::Search | Holding::Reorder | Holding::Menu,
+                Holding::Chord
+                | Holding::Search
+                | Holding::Flash
+                | Holding::Reorder
+                | Holding::Menu,
                 SplitSide::Session | SplitSide::Collapsed,
                 _,
             ) => unreachable!("the sidebar's own modes end as its keys go"),
@@ -4073,6 +4078,7 @@ impl App {
                     } else {
                         false
                     };
+                let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
                 dirty
             }
@@ -4855,7 +4861,11 @@ impl App {
     #[must_use]
     fn settle(&mut self) -> bool {
         self.ask_picker();
-        let dirty = self.sync_aloud() | self.sync_tabs();
+        let tabs_changed = self.sync_tabs();
+        if tabs_changed {
+            let _ = self.sync_flash_tiles(self.layout().views);
+        }
+        let dirty = self.sync_aloud() | tabs_changed;
         self.tell();
         dirty
     }
@@ -5095,7 +5105,12 @@ impl App {
         let aim = aim.unwrap_or_default();
         let (listing, palette) = (self.sidebar.listing(), self.palette());
         let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
-        self.give(self.pane.side(), Some(Over::Picker(picker)), now);
+        let side = if self.sidebar.flash_return() == Some(FlashReturn::Collapse) {
+            SplitSide::Collapsed
+        } else {
+            self.pane.side()
+        };
+        self.give(side, Some(Over::Picker(picker)), now);
     }
 
     fn swap_focus(&mut self, now: SystemTime) {
@@ -5109,7 +5124,7 @@ impl App {
             if on_terminal {
                 SplitSide::Sidebar
             } else {
-                SplitSide::Session
+                self.flash_leave_side()
             },
             None,
             now,
@@ -5469,6 +5484,7 @@ impl App {
             Holder::Sidebar(
                 Holding::Chord
                 | Holding::Search
+                | Holding::Flash
                 | Holding::Reorder
                 | Holding::Menu
                 | Holding::Afloat
@@ -5508,6 +5524,7 @@ impl App {
             );
             self.shown_number_dropped = number;
         }
+        let _ = self.sync_flash_tiles(self.layout().views);
     }
 
     fn home_pressed(&self) -> bool {
@@ -6130,6 +6147,31 @@ impl App {
             Asked::Go { on, place } => {
                 self.go(&on, &place, wall);
                 self.leave(wall);
+            }
+            Asked::Flash => self.open_flash(wall),
+            Asked::FlashGo { on, place, restore } => {
+                self.go(&on, &place, wall);
+                match restore {
+                    FlashReturn::Collapse => self.give(SplitSide::Collapsed, None, wall),
+                    FlashReturn::Keep => self.leave(wall),
+                }
+            }
+            Asked::FocusTile {
+                on,
+                worktree,
+                view,
+                restore,
+            } => {
+                self.go_worktree(&on, worktree, Some(view), wall);
+                match restore {
+                    FlashReturn::Collapse => self.give(SplitSide::Collapsed, None, wall),
+                    FlashReturn::Keep => self.leave(wall),
+                }
+            }
+            Asked::FlashEnded(restore) => {
+                if restore == FlashReturn::Collapse {
+                    self.give(SplitSide::Collapsed, None, wall);
+                }
             }
             Asked::Close { on, act, ticket } => self.project_act(on, act, ticket),
             Asked::Open {
@@ -7589,6 +7631,7 @@ impl App {
         self.seat(now);
         self.record_usage(now);
         let _ = self.sync_tabs();
+        let _ = self.sync_flash_tiles(self.layout().views);
     }
 
     fn shown(&mut self) -> &mut Viewed {
@@ -7887,6 +7930,7 @@ impl App {
                 Holding::Nothing
                 | Holding::Chord
                 | Holding::Search
+                | Holding::Flash
                 | Holding::Reorder
                 | Holding::Menu
                 | Holding::Press,
@@ -8016,6 +8060,80 @@ impl App {
         self.tell();
     }
 
+    fn open_flash(&mut self, wall: SystemTime) {
+        if self.overlay() != PanelOverlay::None || self.sidebar.pressed() {
+            return;
+        }
+        let previous_side = self.pane.side();
+        let return_on_end = if previous_side == SplitSide::Collapsed {
+            FlashReturn::Collapse
+        } else {
+            FlashReturn::Keep
+        };
+        if previous_side != SplitSide::Sidebar || self.over.is_some() {
+            self.give(SplitSide::Sidebar, None, wall);
+        }
+        let views = self.layout().views;
+        let tiles = self.right_flash_tiles(views);
+        if self.sidebar.open_flash(&tiles, return_on_end) {
+            assert_eq!(self.sidebar.holding(), Holding::Flash);
+            assert_eq!(self.sidebar.flash_return(), Some(return_on_end));
+            self.tell();
+        } else if previous_side != SplitSide::Sidebar {
+            self.give(previous_side, None, wall);
+        }
+    }
+
+    fn flash_leave_side(&self) -> SplitSide {
+        if self.sidebar.flash_return() == Some(FlashReturn::Collapse) {
+            SplitSide::Collapsed
+        } else {
+            self.pane.side().session()
+        }
+    }
+
+    fn right_flash_tiles(&self, views: Rect) -> flash::RightTiles {
+        let Some(Right::Worktree(shown)) = self.pane.right() else {
+            return flash::RightTiles::empty();
+        };
+        let (_, drawn) = shown.drawn_tiles(views);
+        let right_tiles: Vec<flash::RightTile> = drawn
+            .into_iter()
+            .map(|tile| flash::RightTile {
+                machine: shown.machine().clone(),
+                worktree: shown.worktree(),
+                view: tile.view,
+                title: tile.title,
+            })
+            .collect();
+        flash::RightTiles::try_from_vec(right_tiles)
+            .expect("drawn tiles stay within layout view bound")
+    }
+
+    fn sync_flash_tiles(&mut self, views: Rect) -> Option<(Machine, Rect, DrawnTiles)> {
+        self.sidebar.flash()?;
+        let Some(Right::Worktree(shown)) = self.pane.right() else {
+            self.sidebar.sync_flash(&flash::RightTiles::empty());
+            return None;
+        };
+        let machine = shown.machine().clone();
+        let worktree = shown.worktree();
+        let (tile_views, drawn) = shown.drawn_tiles(views);
+        let right_tiles: Vec<flash::RightTile> = drawn
+            .iter()
+            .map(|tile| flash::RightTile {
+                machine: machine.clone(),
+                worktree,
+                view: tile.view,
+                title: tile.title.clone(),
+            })
+            .collect();
+        let right_tiles = flash::RightTiles::try_from_vec(right_tiles)
+            .expect("drawn tiles stay within layout view bound");
+        self.sidebar.sync_flash(&right_tiles);
+        Some((machine, tile_views, drawn))
+    }
+
     fn leave(&mut self, wall: SystemTime) {
         let leaves = match self.holder() {
             Holder::Sidebar(_)
@@ -8027,7 +8145,8 @@ impl App {
             | Holder::DiffPanel(Beneath::Terminal) => false,
         };
         if leaves {
-            self.give(self.pane.side().session(), None, wall);
+            let next = self.flash_leave_side();
+            self.give(next, None, wall);
         }
     }
 
@@ -8237,6 +8356,7 @@ impl App {
             "the app's layout matches the frame it paints"
         );
         let layout = self.layout();
+        let flash_tiles = self.sync_flash_tiles(layout.views);
         let (top_clean, bar) = attached::Clean::of_frame(frame).trim_bottom(layout.bar.height);
         assert_eq!(
             bar, layout.bar,
@@ -8301,6 +8421,25 @@ impl App {
         };
         self.ribbons.set_pending(overlays);
         let buffer = frame.buffer_mut();
+        if let Some(session) = self.sidebar.flash()
+            && let Some((machine, tile_views, tiles)) = flash_tiles
+        {
+            for tile in tiles {
+                let id = flash::TargetId::View(machine.clone(), tile.view);
+                if let Some(badge) = session.label_of(&id) {
+                    flash::draw_tile_badge(
+                        buffer,
+                        flash::TileBadgeArea {
+                            views: tile_views,
+                            outer: tile.outer,
+                        },
+                        &tile.title,
+                        badge,
+                        tile.focused,
+                    );
+                }
+            }
+        }
         if let Some(open) = &mut self.diff_panel {
             open.panel.draw(buffer, diff_area);
         }
@@ -14645,6 +14784,365 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.sidebar.view(),
             sidebar_focused,
             "auto-closing log on resize restores sidebar focus"
+        );
+    }
+
+    #[test]
+    fn flash_labels_tiled_views_on_right_and_focuses_tile_when_jumped() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: worktree.get(),
+                size: Some(show_request::Size {
+                    columns: 80,
+                    rows: 22,
+                }),
+                views: vec![
+                    show_response::View {
+                        id: 1,
+                        rect: Some(show_response::Rect {
+                            column: 0,
+                            row: 0,
+                            columns: 40,
+                            rows: 22,
+                        }),
+                        found: Some(show_response::view::Found::Welcome(())),
+                        phone_size: None,
+                    },
+                    show_response::View {
+                        id: 2,
+                        rect: Some(show_response::Rect {
+                            column: 40,
+                            row: 0,
+                            columns: 40,
+                            rows: 22,
+                        }),
+                        found: Some(show_response::view::Found::Welcome(())),
+                        phone_size: None,
+                    },
+                ],
+                shown: Some(show_response::laid::Shown::Tiled(1)),
+                version: None,
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+
+        let tile_one = flash::TargetId::View(Machine::Local, ViewId::of(1).unwrap());
+        let tile_two = flash::TargetId::View(Machine::Local, ViewId::of(2).unwrap());
+        let Some(flash::Badge::One(two_key)) = app.sidebar.flash().unwrap().label_of(&tile_two)
+        else {
+            panic!("second right-side tile gets a single-letter label");
+        };
+        assert!(app.sidebar.flash().unwrap().label_of(&tile_one).is_some());
+
+        let buffer = painted_buffer(&mut app, 120, 24, now);
+        let views_rect = app.layout().views;
+        let has_yellow_badge = (views_rect.left()..views_rect.right()).any(|x| {
+            (views_rect.top()..views_rect.bottom())
+                .any(|y| buffer.cell((x, y)).unwrap().bg == crate::moonlight::YELLOW)
+        });
+        assert!(has_yellow_badge, "right-side tiles paint flash badges");
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(two_key.as_char()),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+        assert!(matches!(app.holder(), Holder::Terminal));
+    }
+
+    #[test]
+    fn collapsed_sidebar_expands_during_flash_and_collapses_after() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.give(SplitSide::Collapsed, None, now.system);
+        assert!(app.pane.collapsed());
+
+        app.open_flash(now.system);
+        assert!(!app.pane.collapsed(), "flash expands a collapsed sidebar");
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+        terminal.draw(|frame| app.paint(frame)).unwrap();
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.pane.collapsed(), "Esc collapses the sidebar back");
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+
+        app.open_flash(now.system);
+        assert!(!app.pane.collapsed());
+        let flash::ViewStage::Typing { labels } = app.sidebar.flash().unwrap().view().stage else {
+            panic!("flash starts in typing stage");
+        };
+        let flash::Label::One(key_char) = labels.first().expect("at least one flash label").1
+        else {
+            panic!("first target gets a single-letter label");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(key_char.as_char().to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert!(
+            app.pane.collapsed(),
+            "uppercase select collapses the sidebar back after flash"
+        );
+
+        app.open_flash(now.system);
+        assert!(!app.pane.collapsed());
+        let flash::ViewStage::Typing { labels } = app.sidebar.flash().unwrap().view().stage else {
+            panic!("flash starts in typing stage");
+        };
+        let flash::Label::One(key_char) = labels.first().expect("at least one flash label").1
+        else {
+            panic!("first target gets a single-letter label");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(key_char.as_char()),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.pane.collapsed(),
+            "lowercase jump collapses the sidebar back after flash"
+        );
+        assert!(matches!(app.holder(), Holder::Terminal));
+    }
+
+    #[test]
+    fn pasting_a_link_during_collapsed_flash_exits_flash_without_panicking() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.give(SplitSide::Collapsed, None, now.system);
+        assert!(app.pane.collapsed());
+
+        app.open_flash(now.system);
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+        assert_eq!(app.sidebar.flash_return(), Some(FlashReturn::Collapse));
+
+        app.handle_at(
+            Event::Input(Input::Paste(
+                "https://github.com/owner/repo/pull/42".to_owned(),
+            )),
+            now,
+        );
+        assert_ne!(app.sidebar.holding(), Holding::Flash);
+        assert_eq!(app.sidebar.flash_return(), None);
+        terminal.draw(|frame| app.paint(frame)).unwrap();
+    }
+
+    #[test]
+    fn opening_flash_from_session_focuses_sidebar_and_keeps_it_open() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+
+        app.give(SplitSide::Session, None, now.system);
+        app.open_flash(now.system);
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.sidebar.flash_return(), Some(FlashReturn::Keep));
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+    }
+
+    #[test]
+    fn leaving_collapsed_flash_restores_collapsed_sidebar() {
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+
+        app.give(SplitSide::Collapsed, None, now.system);
+        app.open_flash(now.system);
+        assert!(!app.pane.collapsed());
+        app.leave(now.system);
+        assert!(
+            app.pane.collapsed(),
+            "leave collapses back after collapsed flash"
+        );
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+    }
+
+    #[test]
+    fn closing_picker_opened_during_collapsed_flash_restores_collapsed_sidebar() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+
+        app.give(SplitSide::Collapsed, None, now.system);
+        app.open_flash(now.system);
+        assert!(!app.pane.collapsed());
+        app.open_picker(List::Worktrees, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.pane.collapsed(),
+            "closing picker opened during collapsed flash restores collapse"
+        );
+    }
+
+    #[test]
+    fn event_shown_syncs_flash_tiles_before_paint() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+
+        app.give(SplitSide::Sidebar, None, now.system);
+        app.open_flash(now.system);
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+
+        let tile_one = flash::TargetId::View(Machine::Local, ViewId::of(98).unwrap());
+        let tile_two = flash::TargetId::View(Machine::Local, ViewId::of(99).unwrap());
+        assert!(app.sidebar.flash().unwrap().label_of(&tile_one).is_none());
+        assert!(app.sidebar.flash().unwrap().label_of(&tile_two).is_none());
+
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: worktree.get(),
+                size: Some(show_request::Size {
+                    columns: 80,
+                    rows: 22,
+                }),
+                views: vec![
+                    show_response::View {
+                        id: 98,
+                        rect: Some(show_response::Rect {
+                            column: 0,
+                            row: 0,
+                            columns: 40,
+                            rows: 22,
+                        }),
+                        found: Some(show_response::view::Found::Welcome(())),
+                        phone_size: None,
+                    },
+                    show_response::View {
+                        id: 99,
+                        rect: Some(show_response::Rect {
+                            column: 40,
+                            row: 0,
+                            columns: 40,
+                            rows: 22,
+                        }),
+                        found: Some(show_response::view::Found::Welcome(())),
+                        phone_size: None,
+                    },
+                ],
+                shown: Some(show_response::laid::Shown::Tiled(98)),
+                version: None,
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert!(
+            app.sidebar.flash().unwrap().label_of(&tile_one).is_some()
+                && app.sidebar.flash().unwrap().label_of(&tile_two).is_some(),
+            "Event::Shown syncs flash tiles immediately without waiting for paint"
+        );
+
+        let other_worktree = WorktreeId::of(200).unwrap();
+        app.go_worktree(&Machine::Local, other_worktree, None, now.system);
+        assert!(
+            app.sidebar.flash().unwrap().label_of(&tile_one).is_none()
+                && app.sidebar.flash().unwrap().label_of(&tile_two).is_none(),
+            "go_worktree clears stale flash tiles immediately without waiting for paint"
         );
     }
 }

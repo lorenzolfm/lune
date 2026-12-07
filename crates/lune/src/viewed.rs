@@ -756,6 +756,47 @@ impl Layout {
         self.laid().map_or_default(Laid::drawn)
     }
 
+    fn drawn_tiles(&self, area: Rect) -> (Rect, DrawnTiles) {
+        if area.is_empty() {
+            return (Rect::default(), DrawnTiles::empty());
+        }
+        let bar_height = area.height.min(TAB_BAR_ROWS);
+        assert!(bar_height <= area.height);
+        let views = Rect {
+            y: area.y + bar_height,
+            height: area.height - bar_height,
+            ..area
+        };
+        assert_eq!(views.bottom(), area.bottom());
+        let Some(laid) = self.laid() else {
+            return (views, DrawnTiles::empty());
+        };
+        let focused = self.focused();
+        let tiles: Vec<DrawnTile> = match laid.shows() {
+            Some(Shows::Tiled) => laid
+                .in_order()
+                .map(|view| DrawnTile {
+                    view: view.id,
+                    title: self.view_title(view),
+                    outer: view_rect(views, view.rect),
+                    focused: Some(view.id) == focused,
+                })
+                .collect(),
+            Some(Shows::Full) => laid
+                .focused_at()
+                .map(|(view, placed)| DrawnTile {
+                    view: view.id,
+                    title: self.view_title(view),
+                    outer: view_rect(views, placed),
+                    focused: true,
+                })
+                .into_iter()
+                .collect(),
+            Some(Shows::Tabs) | None => Vec::new(),
+        };
+        (views, DrawnTiles::new(tiles))
+    }
+
     fn focused_screen(&self) -> Option<(Rect, TerminalKey, &Screen)> {
         let (_, placed) = self.laid()?.focused_at()?;
         let inner = screen_rect(view_rect(Rect::default(), placed));
@@ -1140,6 +1181,45 @@ impl Layout {
         screen
             .and_then(Screen::cursor)
             .map_or(CursorStyle::User, CursorStyle::of)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawnTile {
+    pub view: ViewId,
+    pub title: String,
+    pub outer: Rect,
+    pub focused: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawnTiles(Vec<DrawnTile>);
+
+impl DrawnTiles {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    fn new(tiles: Vec<DrawnTile>) -> Self {
+        assert!(
+            tiles.len() <= LAYOUT_VIEWS_MAX,
+            "drawn tiles stay within layout view bound"
+        );
+        Self(tiles)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, DrawnTile> {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for DrawnTiles {
+    type Item = DrawnTile;
+    type IntoIter = std::vec::IntoIter<DrawnTile>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
     }
 }
 
@@ -2196,6 +2276,11 @@ impl Viewed {
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
     ) -> (Option<Position>, Vec<RibbonOverlay>) {
         self.layout.draw(clean, hover, kitty_cell_px)
+    }
+
+    #[must_use]
+    pub fn drawn_tiles(&self, area: Rect) -> (Rect, DrawnTiles) {
+        self.layout.drawn_tiles(area)
     }
 
     #[must_use]
