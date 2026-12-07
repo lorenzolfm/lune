@@ -4861,7 +4861,11 @@ impl App {
     #[must_use]
     fn settle(&mut self) -> bool {
         self.ask_picker();
-        let dirty = self.sync_aloud() | self.sync_tabs();
+        let tabs_changed = self.sync_tabs();
+        if tabs_changed {
+            let _ = self.sync_flash_tiles(self.layout().views);
+        }
+        let dirty = self.sync_aloud() | tabs_changed;
         self.tell();
         dirty
     }
@@ -7627,6 +7631,7 @@ impl App {
         self.seat(now);
         self.record_usage(now);
         let _ = self.sync_tabs();
+        let _ = self.sync_flash_tiles(self.layout().views);
     }
 
     fn shown(&mut self) -> &mut Viewed {
@@ -15105,6 +15110,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.sidebar.flash().unwrap().label_of(&tile_one).is_some()
                 && app.sidebar.flash().unwrap().label_of(&tile_two).is_some(),
             "Event::Shown syncs flash tiles immediately without waiting for paint"
+        );
+
+        let other_worktree = WorktreeId::of(200).unwrap();
+        app.go_worktree(&Machine::Local, other_worktree, None, now.system);
+        assert!(
+            app.sidebar.flash().unwrap().label_of(&tile_one).is_none()
+                && app.sidebar.flash().unwrap().label_of(&tile_two).is_none(),
+            "go_worktree clears stale flash tiles immediately without waiting for paint"
         );
     }
 }

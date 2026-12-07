@@ -8413,10 +8413,19 @@ impl SidebarState {
                         label,
                         ..
                     } => {
+                        let tile_index = tiles
+                            .as_slice()
+                            .iter()
+                            .position(|tile| &tile.machine == machine && tile.view == *view_id);
+                        let (view_distance, view_tie) = match tile_index {
+                            Some(_) if distance == 0 => (0, tie),
+                            Some(tile_index) => (0, flash::TieOrder::Tile(tile_index)),
+                            None => (distance, tie),
+                        };
                         let _ = targets.push(flash::Target {
                             name: label.clone(),
-                            distance,
-                            tie,
+                            distance: view_distance,
+                            tie: view_tie,
                             land: flash::LandTarget::SidebarView {
                                 on: machine.clone(),
                                 place: place.clone(),
@@ -24445,5 +24454,37 @@ mod tests {
             "flash does not open while viewport is collapsed"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
+    }
+
+    #[test]
+    fn visible_right_tile_far_from_cursor_keeps_single_letter_priority() {
+        let now = moment(160_000);
+        let views: Vec<View> = (1..=30)
+            .map(|id| view(id, 0, "/w/lune", &format!("0row-{id}")))
+            .collect();
+        let main = session("lune", 1, views);
+        let mut sidebar = fresh();
+        sidebar.hear(host(vec![main], Vec::new()));
+        sidebar.place(Rect::new(0, 0, 34, 40));
+        sidebar.focus(Keys::Sidebar, now.system);
+
+        let far_view = view_id_in(1, 30);
+        let tiles = flash::RightTiles::try_from_vec(vec![flash::RightTile {
+            machine: Machine::Local,
+            worktree: tab_of(1, 0),
+            view: far_view,
+            title: "0row-30".to_owned(),
+        }])
+        .unwrap();
+        assert!(sidebar.open_flash(&tiles, FlashReturn::Keep));
+
+        let far_id = flash::TargetId::View(Machine::Local, far_view);
+        assert!(
+            matches!(
+                sidebar.flash().unwrap().label_of(&far_id),
+                Some(flash::Badge::One(_))
+            ),
+            "right-pane tile visible far down a tall sidebar still gets single-letter priority"
+        );
     }
 }

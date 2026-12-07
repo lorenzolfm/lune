@@ -1073,6 +1073,7 @@ pub fn draw_tile_badge(
                 put(&format!("{second} "), active);
             }
         }
+        let title = crate::attached::printable(title);
         if !title.is_empty() {
             let named = if focused {
                 Style::new()
@@ -1427,6 +1428,30 @@ mod tests {
             "claude",
             Badge::One(letter('a')),
             false,
+        );
+    }
+
+    #[test]
+    fn draw_tile_badge_strips_control_characters_from_title() {
+        let views = Rect::new(0, 0, 20, 4);
+        let outer = Rect::new(0, 0, 20, 4);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 4));
+        for x in 0..20 {
+            buffer.cell_mut((x, 0)).unwrap().set_symbol("─");
+        }
+        draw_tile_badge(
+            &mut buffer,
+            TileBadgeArea { views, outer },
+            "\x1b\r\n",
+            Badge::One(letter('a')),
+            false,
+        );
+        let top: String = (0..10)
+            .map(|x| buffer.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert_eq!(
+            top, "─ a ──────",
+            "control-only title paints no trailing padding"
         );
     }
 }
