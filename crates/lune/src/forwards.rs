@@ -1,19 +1,15 @@
-use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{
-    BindAddress, FORWARDS_MAX, ForwardSpec, LISTENING_PORTS_MAX, Port, RemoteHost,
-};
+use lune_protocol::forwards::{FORWARDS_MAX, ForwardSpec, LISTENING_PORTS_MAX, UrlPath, UrlScheme};
 use luned::Destination;
-use luned::api::close_forward_request::Target;
-use luned::api::{ActiveForward, CloseForwardRequest, OpenForwardRequest, OpenForwardResponse};
-use luned::forwards::ForwardEntry;
+use luned::api::ActiveForward;
+use luned::forwards::{CloseTarget, ForwardEntry, OpenSpec, OpenedForward};
 use luned::log;
-use luned::ports::ParsedListeningPort;
+use luned::ports::ListeningPort;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -48,11 +44,34 @@ const _: () = {
     assert!(INPUT_BYTES_MAX > 0);
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AfterOpen {
+    OpenBrowser {
+        scheme: UrlScheme,
+        path: Option<UrlPath>,
+    },
+    YankUrl {
+        scheme: UrlScheme,
+        path: Option<UrlPath>,
+    },
+    NotifyOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivateKind {
     OpenBrowser,
     YankUrl,
     NotifyOnly,
+}
+
+impl ActivateKind {
+    fn into_after_open(self, scheme: UrlScheme, path: Option<UrlPath>) -> AfterOpen {
+        match self {
+            Self::OpenBrowser => AfterOpen::OpenBrowser { scheme, path },
+            Self::YankUrl => AfterOpen::YankUrl { scheme, path },
+            Self::NotifyOnly => AfterOpen::NotifyOnly,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,7 +80,7 @@ pub enum Keyed {
     Close,
     FetchPorts(Destination),
     OpenForward {
-        request: OpenForwardRequest,
+        spec: OpenSpec,
         then: AfterOpen,
         close_modal: bool,
     },
@@ -154,7 +173,7 @@ impl SelectedRemotes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PortsState {
     Loading,
-    Loaded(Vec<ParsedListeningPort>),
+    Loaded(Vec<ListeningPort>),
     Failed(String),
 }
 
@@ -169,7 +188,7 @@ enum Row {
         detail: String,
     },
     Listening {
-        port: ParsedListeningPort,
+        port: ListeningPort,
         detail: String,
     },
 }
@@ -268,7 +287,7 @@ impl ForwardsModal {
     pub fn heard_ports(
         &mut self,
         destination: &Destination,
-        ports: Result<Vec<ParsedListeningPort>, String>,
+        ports: Result<Vec<ListeningPort>, String>,
     ) {
         if self.destination() != destination {
             return;
@@ -329,11 +348,11 @@ impl ForwardsModal {
                 self.step_up();
                 return Keyed::Nothing;
             }
-            KeyCode::Enter => return self.activate(AfterOpen::OpenBrowser, true),
+            KeyCode::Enter => return self.activate(ActivateKind::OpenBrowser, true),
             KeyCode::Char(' ') if empty_input && !ctrl => return self.toggle_selected(),
             KeyCode::Char('f') if ctrl => return self.toggle_selected(),
             KeyCode::Char('y') if empty_input || ctrl => {
-                return self.activate(AfterOpen::YankUrl, false);
+                return self.activate(ActivateKind::YankUrl, false);
             }
             KeyCode::Char('d') if empty_input || ctrl => return self.close_selected(),
             KeyCode::Char('r') if empty_input || ctrl => {
@@ -394,51 +413,48 @@ impl ForwardsModal {
         }
     }
 
-    fn activate(&self, then: AfterOpen, close_modal: bool) -> Keyed {
+    fn activate(&self, kind: ActivateKind, close_modal: bool) -> Keyed {
         let rows = self.rows();
         let Some(row) = rows.get(self.cursor) else {
             return Keyed::Nothing;
         };
-        self.activate_row(row, then, close_modal)
+        self.activate_row(row, kind, close_modal)
     }
 
-    fn activate_row(&self, row: &Row, then: AfterOpen, close_modal: bool) -> Keyed {
+    fn activate_row(&self, row: &Row, kind: ActivateKind, close_modal: bool) -> Keyed {
         match row {
             Row::Active { forward, .. } => {
                 let url = forward.url();
-                match then {
-                    AfterOpen::OpenBrowser => Keyed::OpenUrl { url, close_modal },
-                    AfterOpen::YankUrl => Keyed::YankUrl(url),
-                    AfterOpen::NotifyOnly => Keyed::Nothing,
+                match kind {
+                    ActivateKind::OpenBrowser => Keyed::OpenUrl { url, close_modal },
+                    ActivateKind::YankUrl => Keyed::YankUrl(url),
+                    ActivateKind::NotifyOnly => Keyed::Nothing,
                 }
             }
-            Row::Listening { port, .. } => {
-                let remote_host = listening_remote_host(port.bind_address);
-                Keyed::OpenForward {
-                    request: OpenForwardRequest {
-                        destination: self.destination().as_str().to_owned(),
-                        remote_port: port.port.to_api(),
-                        remote_host: Some(remote_host.as_str().to_owned()),
-                        local_port: None,
-                        bind_address: None,
-                        process_name: port.process_name.clone(),
-                        terminal: port.terminal.map(Into::into),
-                    },
-                    then,
-                    close_modal,
-                }
-            }
+            Row::Listening { port, .. } => Keyed::OpenForward {
+                spec: OpenSpec {
+                    destination: self.destination().clone(),
+                    remote_host: port.bind_address.remote_host(),
+                    remote_port: port.port,
+                    local_port: None,
+                    bind_address: None,
+                    process_name: port.process_name.clone(),
+                    terminal: Some(port.terminal),
+                },
+                then: kind.into_after_open(UrlScheme::Http, None),
+                close_modal,
+            },
             Row::Manual { spec, .. } => Keyed::OpenForward {
-                request: OpenForwardRequest {
-                    destination: self.destination().as_str().to_owned(),
-                    remote_port: spec.remote_port.to_api(),
-                    remote_host: Some(spec.remote_host.as_str().to_owned()),
-                    local_port: spec.local_port.map(Port::to_api),
+                spec: OpenSpec {
+                    destination: self.destination().clone(),
+                    remote_host: spec.remote_host.clone(),
+                    remote_port: spec.remote_port,
+                    local_port: spec.local_port,
                     bind_address: None,
                     process_name: None,
                     terminal: None,
                 },
-                then,
+                then: kind.into_after_open(spec.scheme, spec.path.clone()),
                 close_modal,
             },
         }
@@ -455,7 +471,7 @@ impl ForwardsModal {
                 id: forward.id,
             },
             Row::Listening { .. } | Row::Manual { .. } => {
-                self.activate_row(row, AfterOpen::NotifyOnly, false)
+                self.activate_row(row, ActivateKind::NotifyOnly, false)
             }
         }
     }
@@ -497,16 +513,13 @@ impl ForwardsModal {
             let already_listed = active_here.iter().any(|forward| {
                 forward.remote_port == spec.remote_port && forward.remote_host == spec.remote_host
             }) || detected.iter().any(|port| {
-                port.port == spec.remote_port
-                    && listening_remote_host(port.bind_address) == spec.remote_host
+                port.port == spec.remote_port && port.bind_address.remote_host() == spec.remote_host
             });
             if !already_listed || spec.local_port.is_some() {
+                let endpoint = spec.remote_host.format_endpoint(spec.remote_port);
                 let label = match spec.local_port {
-                    Some(local) => format!(
-                        "Forward localhost:{local} → {}:{}",
-                        spec.remote_host, spec.remote_port
-                    ),
-                    None => format!("Forward {}:{}", spec.remote_host, spec.remote_port),
+                    Some(local) => format!("Forward localhost:{local} → {endpoint}"),
+                    None => format!("Forward {endpoint}"),
                 };
                 rows.push(Row::Manual { spec, label });
             }
@@ -515,18 +528,22 @@ impl ForwardsModal {
         for forward in &active_here {
             let matched_port = detected.iter().find(|port| {
                 port.port == forward.remote_port
-                    && listening_remote_host(port.bind_address) == forward.remote_host
+                    && port.bind_address.remote_host() == forward.remote_host
             });
             let detail = match matched_port {
                 Some(port) => port_detail(port),
-                None => forward.process_name.clone().unwrap_or_default(),
+                None => forward
+                    .process_name
+                    .as_ref()
+                    .map_or_else(String::new, |label| label.as_str().to_owned()),
             };
+            let remote_host = forward.remote_host.to_string();
             if matches_query(
                 &query,
                 &[
                     &forward.local_port.to_string(),
                     &forward.remote_port.to_string(),
-                    forward.remote_host.as_str(),
+                    &remote_host,
                     &detail,
                 ],
             ) {
@@ -537,28 +554,30 @@ impl ForwardsModal {
             }
         }
 
-        let mut listening: Vec<&ParsedListeningPort> = detected
+        let mut listening: Vec<&ListeningPort> = detected
             .iter()
             .filter(|port| {
-                let target_host = listening_remote_host(port.bind_address);
+                let target_host = port.bind_address.remote_host();
                 !active_here.iter().any(|forward| {
                     forward.remote_port == port.port && forward.remote_host == target_host
                 })
             })
             .collect();
         listening.sort_by_key(|port| {
-            let same_terminal = self
-                .focused_terminal
-                .is_some_and(|focused| port.terminal == Some(focused));
-            let same_worktree = self
-                .focused_worktree
-                .as_deref()
-                .is_some_and(|worktree| port.worktree_name.as_deref() == Some(worktree));
+            let same_terminal = self.focused_terminal == Some(port.terminal);
+            let same_worktree = self.focused_worktree.as_deref().is_some_and(|worktree| {
+                port.worktree_name
+                    .as_ref()
+                    .is_some_and(|name| name.as_str() == worktree)
+            });
             (!same_terminal, !same_worktree, port.port)
         });
         for port in listening {
             let detail = port_detail(port);
-            let process_name = port.process_name.as_deref().unwrap_or("");
+            let process_name = port
+                .process_name
+                .as_ref()
+                .map_or("", |label| label.as_str());
             if matches_query(&query, &[&port.port.to_string(), process_name, &detail]) {
                 rows.push(Row::Listening {
                     port: (*port).clone(),
@@ -787,20 +806,10 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
     }
 }
 
-fn listening_remote_host(bind_address: BindAddress) -> RemoteHost {
-    match bind_address.ip() {
-        IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => RemoteHost::localhost(),
-        IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
-            RemoteHost::parse("::1").expect("::1 is a valid remote host")
-        }
-        ip => RemoteHost::parse(&ip.to_string()).expect("formatted IP is a valid remote host"),
-    }
-}
-
-fn port_detail(port: &ParsedListeningPort) -> String {
+fn port_detail(port: &ListeningPort) -> String {
     let mut parts = Vec::new();
-    if let Some(process_name) = port.process_name.as_deref() {
-        parts.push(process_name.to_owned());
+    if let Some(process_name) = port.process_name.as_ref() {
+        parts.push(process_name.as_str().to_owned());
     }
     if let Some(location) = port.location_label() {
         parts.push(location);
@@ -837,7 +846,7 @@ pub fn fetch_ports(folder: &Path, on: Destination, events: &Events) -> Result<()
 
 pub fn open_forward(
     folder: &Path,
-    request: OpenForwardRequest,
+    spec: OpenSpec,
     then: AfterOpen,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
@@ -849,7 +858,7 @@ pub fn open_forward(
         move |due| {
             due.pay(
                 Luned::at(&folder, &Machine::Local, reach::ANSWER)
-                    .and_then(|mut luned| luned.open_forward(request)),
+                    .and_then(|mut luned| luned.open_forward(&spec)),
             );
         },
     );
@@ -872,26 +881,29 @@ pub fn close_forward(
             closed,
         },
         move |due| {
-            let request = CloseForwardRequest {
-                target: Some(Target::Id(id.get())),
-            };
+            let target = CloseTarget::Id(id);
             due.pay(
                 Luned::at(&folder, &Machine::Local, reach::ANSWER)
-                    .and_then(|mut luned| luned.close_forward(request)),
+                    .and_then(|mut luned| luned.close_forward(&target)),
             );
         },
     );
     Ok(())
 }
 
-pub fn opened_notice(response: &OpenForwardResponse) -> Result<(String, String), String> {
-    let raw = response
-        .forward
-        .as_ref()
-        .ok_or_else(|| "luned returned no forward details".to_owned())?;
-    let forward = ForwardEntry::parse_api(raw)?;
-    let url = forward.url();
-    let note = if response.already_open {
+#[must_use]
+pub fn opened_notice(opened: &OpenedForward, then: &AfterOpen) -> (String, String) {
+    let (scheme, path) = match then {
+        AfterOpen::OpenBrowser { scheme, path } | AfterOpen::YankUrl { scheme, path } => {
+            (*scheme, path.as_ref())
+        }
+        AfterOpen::NotifyOnly => (UrlScheme::Http, None),
+    };
+    let forward = &opened.entry;
+    let url = forward
+        .bind_address
+        .format_url(forward.local_port, scheme, path);
+    let note = if opened.already_open {
         format!(
             "already forwarding {}:{} → {url}",
             forward.destination, forward.remote_port
@@ -902,17 +914,28 @@ pub fn opened_notice(response: &OpenForwardResponse) -> Result<(String, String),
             forward.destination, forward.remote_port
         )
     };
-    Ok((url, note))
+    (url, note)
 }
 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
 
+    use lune_domain::mux::OwnMade;
+    use lune_protocol::forwards::{BindAddress, Port, RemoteHost, SafeLabel};
+    use luned::api::OpenForwardResponse;
+
     use super::*;
 
     fn destination(name: &str) -> Destination {
         name.parse().unwrap()
+    }
+
+    fn terminal_key(id: u32) -> TerminalKey {
+        TerminalKey {
+            id: NonZeroU32::new(id).unwrap(),
+            made: OwnMade::from_nanos(1),
+        }
     }
 
     fn key_char(ch: char) -> KeyEvent {
@@ -933,7 +956,7 @@ mod tests {
                 local_port: Port::new(3000).unwrap(),
                 remote_host: RemoteHost::localhost(),
                 remote_port: Port::new(3000).unwrap(),
-                process_name: Some("node".to_owned()),
+                process_name: SafeLabel::clean("node"),
                 terminal: None,
             }],
         )
@@ -941,24 +964,24 @@ mod tests {
         modal.heard_ports(
             &destination("vps"),
             Ok(vec![
-                ParsedListeningPort {
+                ListeningPort {
                     port: Port::new(5432).unwrap(),
                     bind_address: BindAddress::localhost(),
                     pid: NonZeroU32::new(10).unwrap(),
-                    process_name: Some("postgres".to_owned()),
-                    terminal: None,
-                    project_name: Some("db".to_owned()),
-                    worktree_name: Some("main".to_owned()),
+                    process_name: SafeLabel::clean("postgres"),
+                    terminal: terminal_key(1),
+                    project_name: SafeLabel::clean("db"),
+                    worktree_name: SafeLabel::clean("main"),
                     terminal_name: None,
                 },
-                ParsedListeningPort {
+                ListeningPort {
                     port: Port::new(5173).unwrap(),
                     bind_address: BindAddress::localhost(),
                     pid: NonZeroU32::new(11).unwrap(),
-                    process_name: Some("vite".to_owned()),
-                    terminal: None,
-                    project_name: Some("web".to_owned()),
-                    worktree_name: Some("feat".to_owned()),
+                    process_name: SafeLabel::clean("vite"),
+                    terminal: terminal_key(2),
+                    project_name: SafeLabel::clean("web"),
+                    worktree_name: SafeLabel::clean("feat"),
                     terminal_name: None,
                 },
             ]),
@@ -983,13 +1006,16 @@ mod tests {
         assert!(matches!(
             opened,
             Keyed::OpenForward {
-                request: OpenForwardRequest {
-                    remote_port: 5173,
+                spec: OpenSpec {
+                    remote_port,
                     ..
                 },
-                then: AfterOpen::OpenBrowser,
+                then: AfterOpen::OpenBrowser {
+                    scheme: UrlScheme::Http,
+                    path: None,
+                },
                 close_modal: true,
-            }
+            } if remote_port.get() == 5173
         ));
     }
 
@@ -1005,12 +1031,12 @@ mod tests {
         .unwrap();
         modal.heard_ports(
             &destination("vps"),
-            Ok(vec![ParsedListeningPort {
+            Ok(vec![ListeningPort {
                 port: Port::new(3000).unwrap(),
                 bind_address: BindAddress::localhost(),
                 pid: NonZeroU32::new(10).unwrap(),
-                process_name: Some("node".to_owned()),
-                terminal: None,
+                process_name: SafeLabel::clean("node"),
+                terminal: terminal_key(1),
                 project_name: None,
                 worktree_name: None,
                 terminal_name: None,
@@ -1034,16 +1060,16 @@ mod tests {
     }
 
     #[test]
-    fn opened_notice_rejects_missing_or_invalid_forward() {
+    fn opened_forward_rejects_missing_or_invalid_forward_and_notice_preserves_scheme_and_path() {
         assert!(
-            opened_notice(&OpenForwardResponse {
+            OpenedForward::parse_api(&OpenForwardResponse {
                 forward: None,
                 already_open: false,
             })
             .is_err()
         );
         assert!(
-            opened_notice(&OpenForwardResponse {
+            OpenedForward::parse_api(&OpenForwardResponse {
                 forward: Some(ActiveForward {
                     id: 0,
                     destination: "vps".to_owned(),
@@ -1058,6 +1084,34 @@ mod tests {
             })
             .is_err()
         );
+
+        let mut modal =
+            ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
+        modal.heard_ports(&destination("vps"), Ok(Vec::new()));
+        for ch in "https://localhost:3000/app?tab=1".chars() {
+            assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
+        }
+        let Keyed::OpenForward { spec, then, .. } =
+            modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected OpenForward");
+        };
+        let opened = OpenedForward {
+            entry: ForwardEntry {
+                id: NonZeroU64::new(1).unwrap(),
+                destination: spec.destination,
+                bind_address: BindAddress::localhost(),
+                local_port: Port::new(4000).unwrap(),
+                remote_host: spec.remote_host,
+                remote_port: spec.remote_port,
+                process_name: None,
+                terminal: None,
+            },
+            already_open: false,
+        };
+        let (url, note) = opened_notice(&opened, &then);
+        assert_eq!(url, "https://localhost:4000/app?tab=1");
+        assert!(note.contains("https://localhost:4000/app?tab=1"));
     }
 
     #[test]
@@ -1072,14 +1126,17 @@ mod tests {
         assert!(matches!(
             keyed,
             Keyed::OpenForward {
-                request: OpenForwardRequest {
-                    local_port: Some(8080),
-                    remote_port: 3000,
+                spec: OpenSpec {
+                    local_port: Some(local),
+                    remote_port,
                     ..
                 },
-                then: AfterOpen::OpenBrowser,
+                then: AfterOpen::OpenBrowser {
+                    scheme: UrlScheme::Http,
+                    path: None,
+                },
                 close_modal: true,
-            }
+            } if local.get() == 8080 && remote_port.get() == 3000
         ));
     }
 
@@ -1090,22 +1147,22 @@ mod tests {
         modal.heard_ports(
             &destination("vps"),
             Ok(vec![
-                ParsedListeningPort {
+                ListeningPort {
                     port: Port::new(5173).unwrap(),
                     bind_address: "::1".parse().unwrap(),
                     pid: NonZeroU32::new(10).unwrap(),
-                    process_name: Some("vite".to_owned()),
-                    terminal: None,
+                    process_name: SafeLabel::clean("vite"),
+                    terminal: terminal_key(1),
                     project_name: None,
                     worktree_name: None,
                     terminal_name: None,
                 },
-                ParsedListeningPort {
+                ListeningPort {
                     port: Port::new(8080).unwrap(),
                     bind_address: "10.0.0.5".parse().unwrap(),
                     pid: NonZeroU32::new(11).unwrap(),
-                    process_name: Some("api".to_owned()),
-                    terminal: None,
+                    process_name: SafeLabel::clean("api"),
+                    terminal: terminal_key(2),
                     project_name: None,
                     worktree_name: None,
                     terminal_name: None,
@@ -1117,13 +1174,13 @@ mod tests {
         assert!(matches!(
             ipv6,
             Keyed::OpenForward {
-                request: OpenForwardRequest {
-                    remote_port: 5173,
-                    remote_host: Some(ref host),
+                spec: OpenSpec {
+                    remote_port,
+                    ref remote_host,
                     ..
                 },
                 ..
-            } if host == "::1"
+            } if remote_port.get() == 5173 && *remote_host == RemoteHost::parse("::1").unwrap()
         ));
 
         assert_eq!(modal.key(&key_char('j')), Keyed::Nothing);
@@ -1131,13 +1188,13 @@ mod tests {
         assert!(matches!(
             iface,
             Keyed::OpenForward {
-                request: OpenForwardRequest {
-                    remote_port: 8080,
-                    remote_host: Some(ref host),
+                spec: OpenSpec {
+                    remote_port,
+                    ref remote_host,
                     ..
                 },
                 ..
-            } if host == "10.0.0.5"
+            } if remote_port.get() == 8080 && *remote_host == RemoteHost::parse("10.0.0.5").unwrap()
         ));
 
         for ch in "10.0.0.2:5173".chars() {
@@ -1147,14 +1204,14 @@ mod tests {
         assert!(matches!(
             manual,
             Keyed::OpenForward {
-                request: OpenForwardRequest {
-                    remote_port: 5173,
-                    remote_host: Some(ref host),
+                spec: OpenSpec {
+                    remote_port,
+                    ref remote_host,
                     local_port: None,
                     ..
                 },
                 ..
-            } if host == "10.0.0.2"
+            } if remote_port.get() == 5173 && *remote_host == RemoteHost::parse("10.0.0.2").unwrap()
         ));
     }
 }

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
 use std::str::FromStr;
 
@@ -96,35 +96,30 @@ impl fmt::Display for Port {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RemoteHost(String);
+pub struct HostName(String);
 
-impl RemoteHost {
-    #[must_use]
-    pub fn localhost() -> Self {
-        Self(REMOTE_HOST_DEFAULT.to_owned())
-    }
-
+impl HostName {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let trimmed = trimmed
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(trimmed);
         if trimmed.is_empty() {
             return Err("remote host cannot be empty".to_owned());
         }
         if trimmed.len() > REMOTE_HOST_BYTES_MAX {
             return Err(format!("remote host exceeds {REMOTE_HOST_BYTES_MAX} bytes"));
         }
-        if trimmed
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/')
-        {
+        if trimmed.starts_with('.') || trimmed.contains("..") {
+            return Err(format!("remote host {raw:?} is not a valid hostname"));
+        }
+        let valid_chars = trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'));
+        if !valid_chars {
             return Err(format!("remote host {raw:?} has invalid characters"));
         }
-        assert_ne!(trimmed, "");
-        assert!(trimmed.len() <= REMOTE_HOST_BYTES_MAX);
-        Ok(Self(trimmed.to_owned()))
+        let normalized = trimmed.to_ascii_lowercase();
+        assert_ne!(normalized, "");
+        assert!(normalized.len() <= REMOTE_HOST_BYTES_MAX);
+        Ok(Self(normalized))
     }
 
     #[must_use]
@@ -132,6 +127,73 @@ impl RemoteHost {
         assert_ne!(self.0, "");
         assert!(self.0.len() <= REMOTE_HOST_BYTES_MAX);
         &self.0
+    }
+}
+
+impl fmt::Display for HostName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RemoteHost {
+    Ip(IpAddr),
+    Name(HostName),
+}
+
+impl RemoteHost {
+    #[must_use]
+    pub const fn localhost() -> Self {
+        Self::Ip(BIND_DEFAULT)
+    }
+
+    #[must_use]
+    pub const fn of_ip(ip: IpAddr) -> Self {
+        Self::Ip(ip)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("remote host cannot be empty".to_owned());
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let inner = rest
+                .strip_suffix(']')
+                .ok_or_else(|| format!("missing closing bracket in remote host {raw:?}"))?;
+            let ip: Ipv6Addr = inner
+                .parse()
+                .map_err(|_| format!("bracketed remote host {raw:?} is not an IPv6 address"))?;
+            return Ok(Self::Ip(IpAddr::V6(ip)));
+        }
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return Ok(Self::Ip(ip));
+        }
+        HostName::parse(trimmed).map(Self::Name)
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> String {
+        self.to_string()
+    }
+
+    #[must_use]
+    pub fn format_endpoint(&self, port: Port) -> String {
+        match self {
+            Self::Ip(IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+            Self::Ip(IpAddr::V4(ip)) => format!("{ip}:{port}"),
+            Self::Name(name) => format!("{name}:{port}"),
+        }
+    }
+
+    #[must_use]
+    pub fn format_remote_label(&self, port: Port) -> String {
+        if *self == Self::localhost() {
+            format!(":{port}")
+        } else {
+            self.format_endpoint(port)
+        }
     }
 }
 
@@ -145,7 +207,10 @@ impl FromStr for RemoteHost {
 
 impl fmt::Display for RemoteHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Name(name) => name.fmt(f),
+        }
     }
 }
 
@@ -200,8 +265,25 @@ impl BindAddress {
     }
 
     #[must_use]
+    pub const fn remote_host(self) -> RemoteHost {
+        match self.0 {
+            IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => RemoteHost::localhost(),
+            IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
+                RemoteHost::of_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+            }
+            ip => RemoteHost::of_ip(ip),
+        }
+    }
+
+    #[must_use]
     pub fn url(self, port: Port) -> String {
-        format!("http://{}:{port}", self.display_host())
+        self.format_url(port, UrlScheme::Http, None)
+    }
+
+    #[must_use]
+    pub fn format_url(self, port: Port, scheme: UrlScheme, path: Option<&UrlPath>) -> String {
+        let path = path.map_or("", UrlPath::as_str);
+        format!("{scheme}://{}:{port}{path}", self.display_host())
     }
 }
 
@@ -367,12 +449,7 @@ impl ForwardSpec {
 
     #[must_use]
     pub fn format_url(&self, bind: BindAddress, local_port: Port) -> String {
-        let path = self.path.as_ref().map_or("", UrlPath::as_str);
-        format!(
-            "{}://{}:{local_port}{path}",
-            self.scheme,
-            bind.display_host()
-        )
+        bind.format_url(local_port, self.scheme, self.path.as_ref())
     }
 }
 
@@ -384,7 +461,10 @@ fn parse_host_port(authority: &str) -> Result<(RemoteHost, Port), String> {
         let port_text = tail
             .strip_prefix(':')
             .ok_or_else(|| format!("URL {authority:?} must include a port"))?;
-        return Ok((RemoteHost::parse(host)?, port_text.parse()?));
+        let ip: Ipv6Addr = host
+            .parse()
+            .map_err(|_| format!("bracketed URL host {authority:?} is not an IPv6 address"))?;
+        return Ok((RemoteHost::of_ip(IpAddr::V6(ip)), port_text.parse()?));
     }
     let (host, port_text) = authority
         .rsplit_once(':')
@@ -392,20 +472,38 @@ fn parse_host_port(authority: &str) -> Result<(RemoteHost, Port), String> {
     Ok((RemoteHost::parse(host)?, port_text.parse()?))
 }
 
-#[must_use]
-pub fn clean_process_name(raw: &str) -> Option<String> {
-    let mut cleaned = String::new();
-    for ch in raw.trim().chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
-        if ch.is_control() {
-            continue;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SafeLabel(String);
+
+impl SafeLabel {
+    #[must_use]
+    pub fn clean(raw: &str) -> Option<Self> {
+        let mut cleaned = String::new();
+        for ch in raw.trim().chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
+            if ch.is_control() {
+                continue;
+            }
+            if cleaned.len() + ch.len_utf8() > PROCESS_NAME_BYTES_MAX {
+                break;
+            }
+            cleaned.push(ch);
         }
-        if cleaned.len() + ch.len_utf8() > PROCESS_NAME_BYTES_MAX {
-            break;
-        }
-        cleaned.push(ch);
+        assert!(cleaned.len() <= PROCESS_NAME_BYTES_MAX);
+        (!cleaned.is_empty()).then_some(Self(cleaned))
     }
-    assert!(cleaned.len() <= PROCESS_NAME_BYTES_MAX);
-    (!cleaned.is_empty()).then_some(cleaned)
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        assert_ne!(self.0, "");
+        assert!(self.0.len() <= PROCESS_NAME_BYTES_MAX);
+        &self.0
+    }
+}
+
+impl fmt::Display for SafeLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[cfg(test)]
@@ -416,27 +514,38 @@ mod tests {
     fn parses_plain_port_local_mapping_host_port_and_urls() {
         let plain = ForwardSpec::parse("3000").unwrap();
         assert_eq!(plain.local_port, None);
-        assert_eq!(plain.remote_host.as_str(), "127.0.0.1");
+        assert_eq!(plain.remote_host, RemoteHost::localhost());
         assert_eq!(plain.remote_port.get(), 3000);
 
         let mapped = ForwardSpec::parse("8080:3000").unwrap();
         assert_eq!(mapped.local_port.map(Port::get), Some(8080));
-        assert_eq!(mapped.remote_host.as_str(), "127.0.0.1");
+        assert_eq!(mapped.remote_host, RemoteHost::localhost());
         assert_eq!(mapped.remote_port.get(), 3000);
 
-        let host_port = ForwardSpec::parse("localhost:5173").unwrap();
+        let host_port = ForwardSpec::parse("LOCALHOST:5173").unwrap();
         assert_eq!(host_port.local_port, None);
-        assert_eq!(host_port.remote_host.as_str(), "localhost");
+        assert_eq!(host_port.remote_host.to_string(), "localhost");
         assert_eq!(host_port.remote_port.get(), 5173);
+
+        let ipv6 = ForwardSpec::parse("8080:[::1]:5173").unwrap();
+        assert_eq!(ipv6.local_port.map(Port::get), Some(8080));
+        assert_eq!(
+            ipv6.remote_host,
+            RemoteHost::of_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(
+            ipv6.remote_host.format_remote_label(ipv6.remote_port),
+            "[::1]:5173"
+        );
 
         let full = ForwardSpec::parse("9000:10.0.0.2:8000").unwrap();
         assert_eq!(full.local_port.map(Port::get), Some(9000));
-        assert_eq!(full.remote_host.as_str(), "10.0.0.2");
+        assert_eq!(full.remote_host.to_string(), "10.0.0.2");
         assert_eq!(full.remote_port.get(), 8000);
 
         let url = ForwardSpec::parse("https://localhost:3000/app?tab=1").unwrap();
         assert_eq!(url.local_port, None);
-        assert_eq!(url.remote_host.as_str(), "localhost");
+        assert_eq!(url.remote_host.to_string(), "localhost");
         assert_eq!(url.remote_port.get(), 3000);
         assert_eq!(
             url.format_url(BindAddress::localhost(), Port::new(4000).unwrap()),
@@ -449,7 +558,9 @@ mod tests {
         assert!(ForwardSpec::parse("").is_err());
         assert!(ForwardSpec::parse("0").is_err());
         assert!(ForwardSpec::parse("70000").is_err());
+        assert!(ForwardSpec::parse("foo:bar:3000").is_err());
         assert!(ForwardSpec::parse("http://localhost/no-port").is_err());
+        assert!(ForwardSpec::parse("http://[localhost]:3000").is_err());
         assert!(ForwardSpec::parse("ftp://localhost:21").is_err());
         assert!(ForwardSpec::parse("http://localhost:3000/has space").is_err());
         assert!(ForwardSpec::parse("http://localhost:3000/has\nnewline").is_err());
@@ -458,12 +569,33 @@ mod tests {
             "a".repeat(URL_PATH_BYTES_MAX + 1)
         );
         assert!(ForwardSpec::parse(&huge_path).is_err());
+        assert!(RemoteHost::parse("foo:bar").is_err());
+        assert!(RemoteHost::parse("[[127.0.0.1]]").is_err());
+        assert!(RemoteHost::parse("host?evil=1").is_err());
+        assert!(RemoteHost::parse("user@host").is_err());
+        assert!(RemoteHost::parse("[127.0.0.1]").is_err());
+        assert_eq!(
+            RemoteHost::parse("0:0:0:0:0:0:0:1").unwrap(),
+            RemoteHost::parse("::1").unwrap()
+        );
+        assert_eq!(
+            RemoteHost::parse("LOCALHOST").unwrap(),
+            RemoteHost::parse("localhost").unwrap()
+        );
         assert!(BindAddress::parse("").is_err());
         assert!(BindAddress::parse("   ").is_err());
         assert!(BindAddress::parse("not-an-ip").is_err());
         assert_eq!(
             BindAddress::parse("*").unwrap().ip(),
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            BindAddress::parse("::").unwrap().remote_host(),
+            RemoteHost::of_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(
+            BindAddress::parse("10.0.0.5").unwrap().remote_host(),
+            RemoteHost::parse("10.0.0.5").unwrap()
         );
     }
 
@@ -474,13 +606,19 @@ mod tests {
             BindAddress::localhost()
         );
         assert_eq!(
-            "10.0.0.2".parse::<RemoteHost>().unwrap().as_str(),
+            "10.0.0.2".parse::<RemoteHost>().unwrap().to_string(),
             "10.0.0.2"
         );
         assert!(UrlPath::parse("no-leading-slash").is_err());
         assert_eq!(UrlPath::parse("/app?x=1").unwrap().as_str(), "/app?x=1");
 
         let control_flood = format!("{}node", "\x01".repeat(PROCESS_NAME_SCAN_CHARS_MAX + 10));
-        assert_eq!(clean_process_name(&control_flood), None);
+        assert_eq!(SafeLabel::clean(&control_flood), None);
+        assert_eq!(
+            SafeLabel::clean("  node\x1b[31m  ")
+                .as_ref()
+                .map(SafeLabel::as_str),
+            Some("node[31m")
+        );
     }
 }

@@ -25,6 +25,7 @@ use lune_domain::projects::{
 use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, ViewId};
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
 use lune_protocol::env::MuxEnv;
+use lune_protocol::forwards::SafeLabel;
 use lune_protocol::program_resume::{
     ReportedAt, ResumeArgv, ResumeCwdSource, ResumeRecord, ShellKind, TerminalResumes,
     escape_for_display,
@@ -227,10 +228,10 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningTerminal {
     pub key: TerminalKey,
-    pub root_pid: u32,
-    pub project_name: Option<String>,
-    pub worktree_name: Option<String>,
-    pub terminal_name: Option<String>,
+    pub root_pid: crate::process::AgentPid,
+    pub project_name: Option<SafeLabel>,
+    pub worktree_name: Option<SafeLabel>,
+    pub terminal_name: Option<SafeLabel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3028,9 +3029,9 @@ impl Layouts {
     fn running_terminals(&self) -> Vec<RunningTerminal> {
         #[derive(Default)]
         struct Labels {
-            project: Option<String>,
-            worktree: Option<String>,
-            terminal: Option<String>,
+            project: Option<SafeLabel>,
+            worktree: Option<SafeLabel>,
+            terminal: Option<SafeLabel>,
         }
         let mut by_key: BTreeMap<TerminalKey, Labels> = BTreeMap::new();
         if let Some(projects) = self.store.projects() {
@@ -3042,18 +3043,22 @@ impl Layouts {
                     Some((project, found)) => {
                         let worktree_label = found
                             .renamed()
-                            .map(|name| name.as_str().to_owned())
+                            .and_then(|name| SafeLabel::clean(name.as_str()))
                             .or_else(|| {
-                                project.folder(found.id()).map(|dir| dir.last().to_owned())
+                                project
+                                    .folder(found.id())
+                                    .and_then(|dir| SafeLabel::clean(dir.last()))
                             });
-                        (Some(project.name().as_str().to_owned()), worktree_label)
+                        (SafeLabel::clean(project.name().as_str()), worktree_label)
                     }
                     None => (
                         None,
-                        worktree.renamed().map(|name| name.as_str().to_owned()),
+                        worktree
+                            .renamed()
+                            .and_then(|name| SafeLabel::clean(name.as_str())),
                     ),
                 };
-                let terminal_name = held.name().map(|name| name.as_str().to_owned());
+                let terminal_name = held.name().and_then(|name| SafeLabel::clean(name.as_str()));
                 by_key.insert(
                     known.key,
                     Labels {
@@ -3075,7 +3080,7 @@ impl Layouts {
             let labels = by_key.remove(&key).unwrap_or_default();
             out.push(RunningTerminal {
                 key,
-                root_pid: root.get(),
+                root_pid: *root,
                 project_name: labels.project,
                 worktree_name: labels.worktree,
                 terminal_name: labels.terminal,

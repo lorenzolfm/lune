@@ -112,6 +112,11 @@ impl AgentPid {
     pub const fn get(self) -> u32 {
         self.0.get()
     }
+
+    #[must_use]
+    pub const fn non_zero(self) -> NonZeroU32 {
+        self.0
+    }
 }
 
 impl fmt::Display for AgentPid {

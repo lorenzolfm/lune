@@ -11,9 +11,8 @@ use std::time::Duration;
 
 use lune_domain::mux::TerminalKey;
 use lune_protocol::forwards::{
-    BindAddress, FORWARDS_MAX, Port, REMOTE_HOST_DEFAULT, RemoteHost, TUNNEL_CHUNK_BYTES,
+    BindAddress, FORWARDS_MAX, Port, RemoteHost, SafeLabel, TUNNEL_CHUNK_BYTES,
     TUNNEL_CONNECTIONS_MAX, TUNNEL_PENDING_FRAMES_MAX, TUNNEL_WINDOW_REFILL_FRAMES,
-    clean_process_name,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,7 +26,8 @@ use tonic::Status;
 use crate::api::tunnel_from_client::Frame as ClientFrame;
 use crate::api::tunnel_from_server::Frame as ServerFrame;
 use crate::api::{
-    ActiveForward, TunnelFromClient, TunnelFromServer, tunnel_from_client, tunnel_from_server,
+    ActiveForward, OpenForwardRequest, OpenForwardResponse, TunnelFromClient, TunnelFromServer,
+    tunnel_from_client, tunnel_from_server,
 };
 use crate::core::{Command as CoreCommand, ForwardsSnapshot};
 use crate::log;
@@ -38,18 +38,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 
-const CONNECTION_CHANNEL_FRAMES_MAX: usize = TUNNEL_PENDING_FRAMES_MAX + 2;
+const CONNECTION_CHANNEL_FRAMES_MAX: usize = TUNNEL_PENDING_FRAMES_MAX + 1;
 
 const TUNNEL_OUTGOING_FRAMES_MAX: usize = TUNNEL_PENDING_FRAMES_MAX * 2;
 
-const TUNNEL_CONTROL_FRAMES_MAX: usize = TUNNEL_CONNECTIONS_MAX * 2;
+const TUNNEL_CONTROL_FRAMES_MAX: usize = TUNNEL_CONNECTIONS_MAX * 3;
 
 const _: () = {
     assert!(!CONNECT_TIMEOUT.is_zero());
     assert!(OPEN_TIMEOUT.as_millis() > CONNECT_TIMEOUT.as_millis());
-    assert!(CONNECTION_CHANNEL_FRAMES_MAX >= TUNNEL_PENDING_FRAMES_MAX + 2);
+    assert!(CONNECTION_CHANNEL_FRAMES_MAX > TUNNEL_PENDING_FRAMES_MAX);
     assert!(TUNNEL_OUTGOING_FRAMES_MAX >= TUNNEL_PENDING_FRAMES_MAX);
-    assert!(TUNNEL_CONTROL_FRAMES_MAX >= TUNNEL_CONNECTIONS_MAX);
+    assert!(TUNNEL_CONTROL_FRAMES_MAX >= TUNNEL_CONNECTIONS_MAX * 2);
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +59,54 @@ pub struct OpenSpec {
     pub remote_port: Port,
     pub local_port: Option<Port>,
     pub bind_address: Option<BindAddress>,
-    pub process_name: Option<String>,
+    pub process_name: Option<SafeLabel>,
     pub terminal: Option<TerminalKey>,
+}
+
+impl OpenSpec {
+    #[must_use]
+    pub fn to_api(&self) -> OpenForwardRequest {
+        OpenForwardRequest {
+            destination: self.destination.as_str().to_owned(),
+            remote_port: self.remote_port.to_api(),
+            remote_host: Some(self.remote_host.to_api()),
+            local_port: self.local_port.map(Port::to_api),
+            bind_address: self.bind_address.map(|addr| addr.to_string()),
+            process_name: self
+                .process_name
+                .as_ref()
+                .map(|label| label.as_str().to_owned()),
+            terminal: self.terminal.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedForward {
+    pub entry: ForwardEntry,
+    pub already_open: bool,
+}
+
+impl OpenedForward {
+    pub fn parse_api(raw: &OpenForwardResponse) -> Result<Self, String> {
+        let forward = raw
+            .forward
+            .as_ref()
+            .ok_or_else(|| "luned returned no forward details".to_owned())?;
+        let entry = ForwardEntry::parse_api(forward)?;
+        Ok(Self {
+            entry,
+            already_open: raw.already_open,
+        })
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> OpenForwardResponse {
+        OpenForwardResponse {
+            forward: Some(self.entry.to_api()),
+            already_open: self.already_open,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +121,26 @@ pub enum CloseTarget {
     },
 }
 
+impl CloseTarget {
+    #[must_use]
+    pub fn to_api(&self) -> crate::api::CloseForwardRequest {
+        use crate::api::close_forward_request::{All, ByPort, Target};
+        let target = match self {
+            CloseTarget::Id(id) => Target::Id(id.get()),
+            CloseTarget::ByPort { destination, port } => Target::ByPort(ByPort {
+                destination: destination.as_ref().map(|dest| dest.as_str().to_owned()),
+                port: port.to_api(),
+            }),
+            CloseTarget::All { destination } => Target::All(All {
+                destination: destination.as_ref().map(|dest| dest.as_str().to_owned()),
+            }),
+        };
+        crate::api::CloseForwardRequest {
+            target: Some(target),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardEntry {
     pub id: NonZeroU64,
@@ -83,7 +149,7 @@ pub struct ForwardEntry {
     pub local_port: Port,
     pub remote_host: RemoteHost,
     pub remote_port: Port,
-    pub process_name: Option<String>,
+    pub process_name: Option<SafeLabel>,
     pub terminal: Option<TerminalKey>,
 }
 
@@ -95,7 +161,7 @@ impl ForwardEntry {
         let local_port = Port::of_api(raw.local_port)?;
         let remote_host = RemoteHost::parse(&raw.remote_host)?;
         let remote_port = Port::of_api(raw.remote_port)?;
-        let process_name = raw.process_name.as_deref().and_then(clean_process_name);
+        let process_name = raw.process_name.as_deref().and_then(SafeLabel::clean);
         let terminal = raw.terminal.as_ref().map(TerminalKey::of).transpose()?;
         Ok(Self {
             id,
@@ -116,9 +182,12 @@ impl ForwardEntry {
             destination: self.destination.as_str().to_owned(),
             bind_address: self.bind_address.to_string(),
             local_port: self.local_port.to_api(),
-            remote_host: self.remote_host.as_str().to_owned(),
+            remote_host: self.remote_host.to_api(),
             remote_port: self.remote_port.to_api(),
-            process_name: self.process_name.clone(),
+            process_name: self
+                .process_name
+                .as_ref()
+                .map(|label| label.as_str().to_owned()),
             terminal: self.terminal.map(Into::into),
         }
     }
@@ -130,11 +199,7 @@ impl ForwardEntry {
 
     #[must_use]
     pub fn remote_label(&self) -> String {
-        if self.remote_host.as_str() == REMOTE_HOST_DEFAULT {
-            format!(":{}", self.remote_port)
-        } else {
-            format!("{}:{}", self.remote_host, self.remote_port)
-        }
+        self.remote_host.format_remote_label(self.remote_port)
     }
 }
 
@@ -316,15 +381,15 @@ impl<T> TunnelSender<T> {
         )
     }
 
-    async fn send(&self, frame: T) -> Result<(), ()> {
+    async fn send_data(&self, frame: T) -> Result<(), ()> {
         self.data.send(frame).await.map_err(|_| ())
     }
 
-    async fn send_close(&self, frame: T) -> Result<(), ()> {
+    async fn send_control(&self, frame: T) -> Result<(), ()> {
         self.control.send(frame).await.map_err(|_| ())
     }
 
-    fn try_send_close(&self, frame: T) -> Result<(), ControlSendError> {
+    fn try_send_control(&self, frame: T) -> Result<(), ControlSendError> {
         self.control.try_send(frame).map_err(|error| match error {
             TrySendError::Full(_) => ControlSendError::Full,
             TrySendError::Closed(_) => ControlSendError::Closed,
@@ -415,7 +480,8 @@ impl SendWindow {
 }
 
 struct ActiveClientHandles {
-    from_remote: mpsc::Receiver<ConnectionInput>,
+    from_remote: mpsc::Receiver<ClientInput>,
+    remote_abort: oneshot::Receiver<()>,
     send_window: Arc<SendWindow>,
 }
 
@@ -424,7 +490,12 @@ enum ClientConnection {
         opened: oneshot::Sender<Result<ActiveClientHandles, String>>,
     },
     Open {
-        input: mpsc::Sender<ConnectionInput>,
+        input: mpsc::Sender<ClientInput>,
+        remote_abort: oneshot::Sender<()>,
+        send_window: Arc<SendWindow>,
+    },
+    RemoteHalfClosed {
+        remote_abort: oneshot::Sender<()>,
         send_window: Arc<SendWindow>,
     },
 }
@@ -435,31 +506,67 @@ impl ClientConnection {
             ClientConnection::Opening { opened } => {
                 drop(opened.send(Err(error.unwrap_or_else(|| "connection closed".to_owned()))));
             }
-            ClientConnection::Open { input, .. } => {
-                if let Err(TrySendError::Full(_)) = input.try_send(ConnectionInput::Close) {
-                    log::say("tunnel client connection channel full while closing");
+            ClientConnection::Open {
+                input,
+                remote_abort,
+                ..
+            } => {
+                drop(input);
+                if error.is_some() {
+                    let _ = remote_abort.send(());
+                }
+            }
+            ClientConnection::RemoteHalfClosed { remote_abort, .. } => {
+                if error.is_some() {
+                    let _ = remote_abort.send(());
                 }
             }
         }
     }
 }
 
-enum ConnectionInput {
+enum ClientInput {
     Data(TunnelChunk),
     HalfClose,
-    Close,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientWriterEnd {
+    RemoteHalfClosed,
     RemoteClosed,
     LocalWriteFailed,
 }
 
+enum ClientWriterTask {
+    Running(AbortOnDrop<ClientWriterEnd>),
+    Finished,
+}
+
+impl ClientWriterTask {
+    async fn finished(&mut self) -> Result<ClientWriterEnd, JoinError> {
+        match self {
+            Self::Running(handle) => {
+                let result = handle.await;
+                *self = Self::Finished;
+                result
+            }
+            Self::Finished => std::future::pending().await,
+        }
+    }
+
+    async fn drain(self) -> Option<Result<ClientWriterEnd, JoinError>> {
+        match self {
+            Self::Running(handle) => Some(handle.await),
+            Self::Finished => None,
+        }
+    }
+}
+
 enum ClientReadLoopEnd {
-    WriterFinished,
-    LocalHalfClosed,
+    Done,
     AbortWriter,
+    DrainWriter,
+    LocalHalfClosed,
 }
 
 enum ParsedServerFrame {
@@ -648,22 +755,46 @@ fn parse_client_frame(message: TunnelFromClient) -> Result<ParsedClientFrame, Fr
     }
 }
 
+struct DestinationForwards {
+    forwards: Vec<RunningForward>,
+    tunnel: Option<Arc<TunnelHandle>>,
+}
+
 #[derive(Default)]
 struct State {
     next_id: u64,
     revision: u64,
-    forwards: Vec<RunningForward>,
-    tunnels: HashMap<Destination, Arc<TunnelHandle>>,
+    by_destination: HashMap<Destination, DestinationForwards>,
 }
 
 impl State {
+    fn total_forwards(&self) -> usize {
+        let count: usize = self
+            .by_destination
+            .values()
+            .map(|slot| {
+                assert!(!slot.forwards.is_empty());
+                slot.forwards.len()
+            })
+            .sum();
+        assert!(count <= FORWARDS_MAX);
+        count
+    }
+
+    fn iter_entries(&self) -> impl Iterator<Item = &ForwardEntry> {
+        self.by_destination
+            .values()
+            .flat_map(|slot| slot.forwards.iter().map(|running| &running.entry))
+    }
+
     fn find_matching(&self, spec: &OpenSpec) -> Option<&ForwardEntry> {
-        self.forwards
+        self.by_destination
+            .get(&spec.destination)?
+            .forwards
             .iter()
             .map(|running| &running.entry)
             .find(|entry| {
-                entry.destination == spec.destination
-                    && entry.remote_host == spec.remote_host
+                entry.remote_host == spec.remote_host
                     && entry.remote_port == spec.remote_port
                     && spec.local_port.is_none_or(|port| port == entry.local_port)
                     && spec
@@ -673,21 +804,28 @@ impl State {
     }
 
     fn allocate_id(&mut self) -> NonZeroU64 {
-        assert!(self.forwards.len() < FORWARDS_MAX);
+        assert!(self.total_forwards() < FORWARDS_MAX);
         let mut allocated = None;
         for _ in 0..=FORWARDS_MAX {
             self.next_id = self.next_id.wrapping_add(1).max(1);
             let candidate = NonZeroU64::new(self.next_id).expect("next_id is clamped to >= 1");
-            if self
-                .forwards
-                .iter()
-                .all(|running| running.entry.id != candidate)
-            {
+            if self.iter_entries().all(|entry| entry.id != candidate) {
                 allocated = Some(candidate);
                 break;
             }
         }
         allocated.expect("at most FORWARDS_MAX forward ids are in use")
+    }
+
+    fn retain_forwards(&mut self, mut keep: impl FnMut(&ForwardEntry) -> bool) -> usize {
+        let before = self.total_forwards();
+        self.by_destination.retain(|_, slot| {
+            slot.forwards.retain(|running| keep(&running.entry));
+            !slot.forwards.is_empty()
+        });
+        let after = self.total_forwards();
+        assert!(after <= before);
+        before - after
     }
 }
 
@@ -695,6 +833,7 @@ pub struct Forwards {
     bridges: Arc<Bridges>,
     core: SyncSender<CoreCommand>,
     active: Arc<AtomicBool>,
+    open_gate: tokio::sync::Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -709,21 +848,25 @@ impl Forwards {
             bridges,
             core,
             active,
+            open_gate: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
         }
     }
 
-    pub async fn open(self: &Arc<Self>, spec: OpenSpec) -> Result<(ForwardEntry, bool), OpenError> {
+    pub async fn open(self: &Arc<Self>, spec: OpenSpec) -> Result<OpenedForward, OpenError> {
+        let _opening = self.open_gate.lock().await;
         if !self.bridges.has_destination(&spec.destination) {
             return Err(OpenError::UnknownDestination(spec.destination));
         }
         {
             let state = locked(&self.state);
-            assert!(state.forwards.len() <= FORWARDS_MAX);
             if let Some(existing) = state.find_matching(&spec) {
-                return Ok((existing.clone(), true));
+                return Ok(OpenedForward {
+                    entry: existing.clone(),
+                    already_open: true,
+                });
             }
-            if state.forwards.len() >= FORWARDS_MAX {
+            if state.total_forwards() >= FORWARDS_MAX {
                 return Err(OpenError::TooManyForwards);
             }
         }
@@ -739,18 +882,19 @@ impl Forwards {
 
         let (entry, snapshot) = {
             let mut state = locked(&self.state);
-            assert!(state.forwards.len() <= FORWARDS_MAX);
             if !self.bridges.has_destination(&spec.destination) {
                 return Err(OpenError::UnknownDestination(spec.destination));
             }
             if let Some(existing) = state.find_matching(&spec) {
-                return Ok((existing.clone(), true));
+                return Ok(OpenedForward {
+                    entry: existing.clone(),
+                    already_open: true,
+                });
             }
-            if state.forwards.len() >= FORWARDS_MAX {
+            if state.total_forwards() >= FORWARDS_MAX {
                 return Err(OpenError::TooManyForwards);
             }
             let id = state.allocate_id();
-            let process_name = spec.process_name.as_deref().and_then(clean_process_name);
             let entry = ForwardEntry {
                 id,
                 destination: spec.destination.clone(),
@@ -758,7 +902,7 @@ impl Forwards {
                 local_port,
                 remote_host: spec.remote_host.clone(),
                 remote_port: spec.remote_port,
-                process_name,
+                process_name: spec.process_name,
                 terminal: spec.terminal,
             };
             let manager = Arc::clone(self);
@@ -773,30 +917,34 @@ impl Forwards {
                 remote_host,
                 remote_port,
             )));
-            state.forwards.push(RunningForward {
-                entry: entry.clone(),
-                _task: task,
-            });
-            assert!(state.forwards.len() <= FORWARDS_MAX);
+            state
+                .by_destination
+                .entry(entry.destination.clone())
+                .or_insert_with(|| DestinationForwards {
+                    forwards: Vec::new(),
+                    tunnel: None,
+                })
+                .forwards
+                .push(RunningForward {
+                    entry: entry.clone(),
+                    _task: task,
+                });
+            assert!(state.total_forwards() <= FORWARDS_MAX);
             let snapshot = self.commit_locked(&mut state);
             (entry, snapshot)
         };
         self.publish(snapshot);
-        Ok((entry, false))
+        Ok(OpenedForward {
+            entry,
+            already_open: false,
+        })
     }
 
     #[must_use]
     pub fn close(&self, target: &CloseTarget) -> u32 {
         let (closed, snapshot) = {
             let mut state = locked(&self.state);
-            let before = state.forwards.len();
-            assert!(before <= FORWARDS_MAX);
-            state
-                .forwards
-                .retain(|running| !matches_close_target(&running.entry, target));
-            assert!(state.forwards.len() <= before);
-            let closed = before - state.forwards.len();
-            prune_unused_tunnels(&mut state);
+            let closed = state.retain_forwards(|entry| !matches_close_target(entry, target));
             let snapshot = (closed > 0).then(|| self.commit_locked(&mut state));
             (
                 u32::try_from(closed).expect("closed count is bounded by FORWARDS_MAX"),
@@ -812,15 +960,11 @@ impl Forwards {
     fn remove_exited(&self, id: NonZeroU64) {
         let snapshot = {
             let mut state = locked(&self.state);
-            let before = state.forwards.len();
-            assert!(before <= FORWARDS_MAX);
-            state.forwards.retain(|running| running.entry.id != id);
-            assert!(state.forwards.len() <= before);
-            assert!(state.forwards.len() + 1 >= before);
-            if state.forwards.len() == before {
+            let removed = state.retain_forwards(|entry| entry.id != id);
+            assert!(removed <= 1);
+            if removed == 0 {
                 return;
             }
-            prune_unused_tunnels(&mut state);
             self.commit_locked(&mut state)
         };
         self.publish(snapshot);
@@ -829,15 +973,13 @@ impl Forwards {
     pub fn retain_destinations(&self, destinations: &HashSet<Destination>) {
         let snapshot = {
             let mut state = locked(&self.state);
-            let before = state.forwards.len();
+            let before = state.total_forwards();
             state
-                .forwards
-                .retain(|running| destinations.contains(&running.entry.destination));
-            state
-                .tunnels
+                .by_destination
                 .retain(|destination, _| destinations.contains(destination));
-            assert!(state.forwards.len() <= before);
-            (state.forwards.len() != before).then(|| self.commit_locked(&mut state))
+            let after = state.total_forwards();
+            assert!(after <= before);
+            (after != before).then(|| self.commit_locked(&mut state))
         };
         if let Some(snapshot) = snapshot {
             self.publish(snapshot);
@@ -845,15 +987,18 @@ impl Forwards {
     }
 
     #[must_use]
-    pub fn list(&self, destination: Option<&Destination>) -> Vec<ActiveForward> {
+    pub fn list(&self, destination: Option<&Destination>) -> Vec<ForwardEntry> {
         let state = locked(&self.state);
-        assert!(state.forwards.len() <= FORWARDS_MAX);
-        let listed: Vec<ActiveForward> = state
-            .forwards
-            .iter()
-            .filter(|running| destination.is_none_or(|wanted| running.entry.destination == *wanted))
-            .map(|running| running.entry.to_api())
-            .collect();
+        let mut listed: Vec<ForwardEntry> = match destination {
+            Some(wanted) => state
+                .by_destination
+                .get(wanted)
+                .into_iter()
+                .flat_map(|slot| slot.forwards.iter().map(|running| running.entry.clone()))
+                .collect(),
+            None => state.iter_entries().cloned().collect(),
+        };
+        listed.sort_by_key(|entry| entry.id);
         assert!(listed.len() <= FORWARDS_MAX);
         listed
     }
@@ -864,7 +1009,7 @@ impl Forwards {
             .checked_add(1)
             .expect("forwards revision never overflows u64");
         self.active
-            .store(!state.forwards.is_empty(), Ordering::Release);
+            .store(!state.by_destination.is_empty(), Ordering::Release);
         ForwardsSnapshot {
             revision: state.revision,
             forwards: snapshot_locked(state),
@@ -882,7 +1027,10 @@ impl Forwards {
         self: &Arc<Self>,
         destination: &Destination,
     ) -> Result<Arc<TunnelHandle>, String> {
-        if let Some(existing) = locked(&self.state).tunnels.get(destination).cloned()
+        if let Some(existing) = locked(&self.state)
+            .by_destination
+            .get(destination)
+            .and_then(|slot| slot.tunnel.clone())
             && !existing.is_closed()
         {
             return Ok(existing);
@@ -905,12 +1053,16 @@ impl Forwards {
         let incoming = response.into_inner();
         let connections = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
         let reader_connections = Arc::clone(&connections);
         let reader_closed = Arc::clone(&closed);
         let reader_to_remote = to_remote.clone();
         let manager = Arc::clone(self);
         let reader_destination = destination.clone();
         let reader = AbortOnDrop::new(tokio::spawn(async move {
+            if ready_rx.await.is_err() {
+                return;
+            }
             drive_client_tunnel(
                 &reader_destination,
                 incoming,
@@ -919,7 +1071,7 @@ impl Forwards {
             )
             .await;
             reader_closed.store(true, Ordering::Release);
-            manager.drop_closed_tunnel(&reader_destination);
+            manager.drop_closed_tunnel(&reader_destination, &reader_closed);
         }));
         let handle = Arc::new(TunnelHandle {
             to_remote,
@@ -930,34 +1082,33 @@ impl Forwards {
             _permit: permit,
         });
         let mut state = locked(&self.state);
-        if let Some(existing) = state.tunnels.get(destination).cloned()
-            && !existing.is_closed()
-        {
-            return Ok(existing);
-        }
-        if !state
-            .forwards
-            .iter()
-            .any(|running| running.entry.destination == *destination)
-        {
+        let Some(slot) = state.by_destination.get_mut(destination) else {
             return Err(format!(
                 "{destination}: forward closed before tunnel opened"
             ));
+        };
+        if let Some(existing) = slot.tunnel.as_ref()
+            && !existing.is_closed()
+        {
+            return Ok(Arc::clone(existing));
         }
-        state
-            .tunnels
-            .insert(destination.clone(), Arc::clone(&handle));
-        assert!(state.tunnels.len() <= FORWARDS_MAX);
-        assert!(!handle.is_closed());
+        if handle.is_closed() {
+            return Err(format!("{destination}: tunnel stream closed before ready"));
+        }
+        slot.tunnel = Some(Arc::clone(&handle));
+        let _ = ready_tx.send(());
         Ok(handle)
     }
 
-    fn drop_closed_tunnel(&self, destination: &Destination) {
+    fn drop_closed_tunnel(&self, destination: &Destination, closed: &Arc<AtomicBool>) {
         let mut state = locked(&self.state);
-        if let Some(handle) = state.tunnels.get(destination)
-            && handle.is_closed()
+        if let Some(slot) = state.by_destination.get_mut(destination)
+            && slot
+                .tunnel
+                .as_ref()
+                .is_some_and(|handle| Arc::ptr_eq(&handle.closed, closed))
         {
-            state.tunnels.remove(destination);
+            slot.tunnel = None;
         }
     }
 }
@@ -978,25 +1129,11 @@ fn matches_close_target(entry: &ForwardEntry, target: &CloseTarget) -> bool {
     }
 }
 
-fn snapshot_locked(state: &State) -> Vec<ActiveForward> {
-    assert!(state.forwards.len() <= FORWARDS_MAX);
-    state
-        .forwards
-        .iter()
-        .map(|running| running.entry.to_api())
-        .collect()
-}
-
-fn prune_unused_tunnels(state: &mut State) {
-    let active: HashSet<Destination> = state
-        .forwards
-        .iter()
-        .map(|running| running.entry.destination.clone())
-        .collect();
-    state
-        .tunnels
-        .retain(|destination, _| active.contains(destination));
-    assert!(state.tunnels.len() <= active.len());
+fn snapshot_locked(state: &State) -> Vec<ForwardEntry> {
+    let mut entries: Vec<ForwardEntry> = state.iter_entries().cloned().collect();
+    entries.sort_by_key(|entry| entry.id);
+    assert!(entries.len() <= FORWARDS_MAX);
+    entries
 }
 
 async fn bind_local(
@@ -1136,7 +1273,7 @@ impl Drop for ClientConnectionGuard {
             && removed.is_some()
             && let Err(ControlSendError::Full) = self
                 .to_remote
-                .try_send_close(client_close(self.connection_id))
+                .try_send_control(client_close(self.connection_id))
         {
             log::say(&format!(
                 "tunnel client control queue full while closing connection {}",
@@ -1200,16 +1337,17 @@ async fn proxy_local_connection(
     let open_frame = TunnelFromClient {
         frame: Some(ClientFrame::Open(tunnel_from_client::Open {
             conn_id: connection_id.get(),
-            host: remote_host.as_str().to_owned(),
+            host: remote_host.to_api(),
             port: remote_port.to_api(),
         })),
     };
-    if tunnel.to_remote.send(open_frame).await.is_err() {
+    if tunnel.to_remote.send_control(open_frame).await.is_err() {
         guard.mark_closed();
         return Err("tunnel stream closed before open".to_owned());
     }
     let ActiveClientHandles {
         mut from_remote,
+        mut remote_abort,
         send_window,
     } = match timeout(OPEN_TIMEOUT, opened_rx).await {
         Ok(Ok(Ok(handles))) => handles,
@@ -1233,7 +1371,7 @@ async fn proxy_local_connection(
     let to_remote = tunnel.to_remote.clone();
     let to_remote_for_writer = tunnel.to_remote.clone();
     let writer_context = format!("{destination}:{remote_port} writer");
-    let mut write_task = AbortOnDrop::new(tokio::spawn(async move {
+    let mut write_task = ClientWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move {
         let mut consumed_frames: usize = 0;
         let end = loop {
             assert!(consumed_frames < TUNNEL_WINDOW_REFILL_FRAMES);
@@ -1241,7 +1379,7 @@ async fn proxy_local_connection(
                 break ClientWriterEnd::RemoteClosed;
             };
             match input {
-                ConnectionInput::Data(chunk) => {
+                ClientInput::Data(chunk) => {
                     if tcp_write.write_all(&chunk.into_bytes()).await.is_err() {
                         break ClientWriterEnd::LocalWriteFailed;
                     }
@@ -1249,7 +1387,7 @@ async fn proxy_local_connection(
                     if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
                         let credit = WindowCredit::from_consumed(consumed_frames);
                         if to_remote_for_writer
-                            .send(client_window_update(connection_id, credit))
+                            .send_data(client_window_update(connection_id, credit))
                             .await
                             .is_err()
                         {
@@ -1258,25 +1396,37 @@ async fn proxy_local_connection(
                         consumed_frames = 0;
                     }
                 }
-                ConnectionInput::HalfClose => {
+                ClientInput::HalfClose => {
                     if tcp_write.shutdown().await.is_err() {
                         break ClientWriterEnd::LocalWriteFailed;
                     }
+                    break ClientWriterEnd::RemoteHalfClosed;
                 }
-                ConnectionInput::Close => break ClientWriterEnd::RemoteClosed,
             }
         };
         drop(tcp_write.shutdown().await);
         end
-    }));
+    })));
 
     let mut buffer = vec![0_u8; TUNNEL_CHUNK_BYTES];
     let loop_end = loop {
         let permit = tokio::select! {
-            joined = &mut write_task => {
-                finish_client_writer(&writer_context, joined, &to_remote, connection_id).await;
+            aborted = &mut remote_abort => {
                 guard.mark_closed();
-                break ClientReadLoopEnd::WriterFinished;
+                break if aborted.is_ok() {
+                    ClientReadLoopEnd::AbortWriter
+                } else {
+                    ClientReadLoopEnd::DrainWriter
+                };
+            }
+            joined = write_task.finished() => {
+                match finish_client_writer(&writer_context, joined, &to_remote, connection_id).await {
+                    ClientWriterOutcome::KeepReading => continue,
+                    ClientWriterOutcome::Done => {
+                        guard.mark_closed();
+                        break ClientReadLoopEnd::Done;
+                    }
+                }
             }
             acquired = send_window.acquire() => {
                 let Ok(permit) = acquired else {
@@ -1286,17 +1436,30 @@ async fn proxy_local_connection(
             }
         };
         tokio::select! {
-            joined = &mut write_task => {
+            aborted = &mut remote_abort => {
                 drop(permit);
-                finish_client_writer(&writer_context, joined, &to_remote, connection_id).await;
                 guard.mark_closed();
-                break ClientReadLoopEnd::WriterFinished;
+                break if aborted.is_ok() {
+                    ClientReadLoopEnd::AbortWriter
+                } else {
+                    ClientReadLoopEnd::DrainWriter
+                };
+            }
+            joined = write_task.finished() => {
+                drop(permit);
+                match finish_client_writer(&writer_context, joined, &to_remote, connection_id).await {
+                    ClientWriterOutcome::KeepReading => {}
+                    ClientWriterOutcome::Done => {
+                        guard.mark_closed();
+                        break ClientReadLoopEnd::Done;
+                    }
+                }
             }
             result = tcp_read.read(&mut buffer) => {
                 match result {
                     Ok(0) => {
                         drop(permit);
-                        if to_remote.send(client_half_close(connection_id)).await.is_err() {
+                        if to_remote.send_data(client_half_close(connection_id)).await.is_err() {
                             guard.mark_closed();
                             break ClientReadLoopEnd::AbortWriter;
                         }
@@ -1312,14 +1475,14 @@ async fn proxy_local_connection(
                             })),
                         };
                         send_window.consume(permit);
-                        if to_remote.send(frame).await.is_err() {
+                        if to_remote.send_data(frame).await.is_err() {
                             guard.mark_closed();
                             break ClientReadLoopEnd::AbortWriter;
                         }
                     }
                     Err(_) => {
                         drop(permit);
-                        let _ = to_remote.send_close(client_close(connection_id)).await;
+                        let _ = to_remote.send_control(client_close(connection_id)).await;
                         guard.mark_closed();
                         break ClientReadLoopEnd::AbortWriter;
                     }
@@ -1328,17 +1491,25 @@ async fn proxy_local_connection(
         }
     };
     match loop_end {
-        ClientReadLoopEnd::WriterFinished => {}
+        ClientReadLoopEnd::Done => {}
         ClientReadLoopEnd::AbortWriter => {
             drop(write_task);
         }
-        ClientReadLoopEnd::LocalHalfClosed => {
-            finish_client_writer(&writer_context, write_task.await, &to_remote, connection_id)
-                .await;
+        ClientReadLoopEnd::DrainWriter | ClientReadLoopEnd::LocalHalfClosed => {
+            if let Some(joined) = write_task.drain().await {
+                let _ =
+                    finish_client_writer(&writer_context, joined, &to_remote, connection_id).await;
+            }
             guard.mark_closed();
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientWriterOutcome {
+    KeepReading,
+    Done,
 }
 
 async fn finish_client_writer(
@@ -1346,10 +1517,14 @@ async fn finish_client_writer(
     joined: Result<ClientWriterEnd, JoinError>,
     to_remote: &TunnelSender<TunnelFromClient>,
     connection_id: ConnectionId,
-) {
-    let end = check_client_writer_join(context, joined);
-    if end == ClientWriterEnd::LocalWriteFailed {
-        let _ = to_remote.send_close(client_close(connection_id)).await;
+) -> ClientWriterOutcome {
+    match check_client_writer_join(context, joined) {
+        ClientWriterEnd::RemoteHalfClosed => ClientWriterOutcome::KeepReading,
+        ClientWriterEnd::RemoteClosed => ClientWriterOutcome::Done,
+        ClientWriterEnd::LocalWriteFailed => {
+            let _ = to_remote.send_control(client_close(connection_id)).await;
+            ClientWriterOutcome::Done
+        }
     }
 }
 
@@ -1402,7 +1577,7 @@ async fn drive_client_tunnel<S>(
                         "{destination}: closing unexpected Opened for tunnel connection {connection_id}"
                     ));
                     if matches!(
-                        to_remote.try_send_close(client_close(connection_id)),
+                        to_remote.try_send_control(client_close(connection_id)),
                         Err(ControlSendError::Full)
                     ) {
                         break;
@@ -1412,11 +1587,13 @@ async fn drive_client_tunnel<S>(
                 match existing {
                     ClientConnection::Opening { opened } => {
                         let (input_tx, input_rx) = mpsc::channel(CONNECTION_CHANNEL_FRAMES_MAX);
+                        let (abort_tx, abort_rx) = oneshot::channel();
                         let send_window = Arc::new(SendWindow::new());
                         guard.insert(
                             connection_id,
                             ClientConnection::Open {
                                 input: input_tx,
+                                remote_abort: abort_tx,
                                 send_window: Arc::clone(&send_window),
                             },
                         );
@@ -1425,6 +1602,7 @@ async fn drive_client_tunnel<S>(
                         if opened
                             .send(Ok(ActiveClientHandles {
                                 from_remote: input_rx,
+                                remote_abort: abort_rx,
                                 send_window,
                             }))
                             .is_err()
@@ -1432,20 +1610,20 @@ async fn drive_client_tunnel<S>(
                                 &connections,
                                 &to_remote,
                                 connection_id,
-                                None,
+                                Some("client dropped before Opened".to_owned()),
                             )
                         {
                             break;
                         }
                     }
-                    ClientConnection::Open { .. } => {
+                    ClientConnection::Open { .. } | ClientConnection::RemoteHalfClosed { .. } => {
                         drop(guard);
                         log::say(&format!(
                             "{destination}: closing tunnel connection {connection_id} after duplicate Opened"
                         ));
                         existing.close(Some("duplicate Opened frame".to_owned()));
                         if matches!(
-                            to_remote.try_send_close(client_close(connection_id)),
+                            to_remote.try_send_control(client_close(connection_id)),
                             Err(ControlSendError::Full)
                         ) {
                             break;
@@ -1462,25 +1640,30 @@ async fn drive_client_tunnel<S>(
                     assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
                     match guard.get(&connection_id) {
                         Some(ClientConnection::Open { input, .. }) => Ok(Some(input.clone())),
-                        Some(ClientConnection::Opening { .. }) => Err(()),
+                        Some(ClientConnection::Opening { .. }) => {
+                            Err("received data before Opened")
+                        }
+                        Some(ClientConnection::RemoteHalfClosed { .. }) => {
+                            Err("received data after HalfClose")
+                        }
                         None => Ok(None),
                     }
                 };
                 match target {
-                    Err(()) => {
+                    Err(reason) => {
                         log::say(&format!(
-                            "{destination}: closing tunnel connection {connection_id} after Data before Opened"
+                            "{destination}: closing tunnel connection {connection_id}: {reason}"
                         ));
                         if !close_client_connection_nonblocking(
                             &connections,
                             &to_remote,
                             connection_id,
-                            Some("received data before Opened".to_owned()),
+                            Some(reason.to_owned()),
                         ) {
                             break;
                         }
                     }
-                    Ok(Some(sender)) => match sender.try_send(ConnectionInput::Data(payload)) {
+                    Ok(Some(sender)) => match sender.try_send(ClientInput::Data(payload)) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
                             log::say(&format!(
@@ -1500,7 +1683,7 @@ async fn drive_client_tunnel<S>(
                                 &connections,
                                 &to_remote,
                                 connection_id,
-                                None,
+                                Some("local connection writer closed".to_owned()),
                             ) {
                                 break;
                             }
@@ -1510,43 +1693,54 @@ async fn drive_client_tunnel<S>(
                 }
             }
             ParsedServerFrame::HalfClose(connection_id) => {
-                let target = {
-                    let guard = locked(&connections);
+                let transition = {
+                    let mut guard = locked(&connections);
                     assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
-                    match guard.get(&connection_id) {
-                        Some(ClientConnection::Open { input, .. }) => Ok(Some(input.clone())),
-                        Some(ClientConnection::Opening { .. }) => Err(()),
-                        None => Ok(None),
-                    }
-                };
-                match target {
-                    Err(()) => {
-                        log::say(&format!(
-                            "{destination}: closing tunnel connection {connection_id} after HalfClose before Opened"
-                        ));
-                        if !close_client_connection_nonblocking(
-                            &connections,
-                            &to_remote,
-                            connection_id,
-                            Some("received half-close before Opened".to_owned()),
-                        ) {
-                            break;
-                        }
-                    }
-                    Ok(Some(sender)) => {
-                        if sender.try_send(ConnectionInput::HalfClose).is_err() {
-                            let kept = close_client_connection_nonblocking(
-                                &connections,
-                                &to_remote,
-                                connection_id,
-                                None,
-                            );
-                            if !kept {
-                                break;
+                    match guard.remove(&connection_id) {
+                        Some(ClientConnection::Open {
+                            input,
+                            remote_abort,
+                            send_window,
+                        }) => {
+                            if input.try_send(ClientInput::HalfClose).is_ok() {
+                                guard.insert(
+                                    connection_id,
+                                    ClientConnection::RemoteHalfClosed {
+                                        remote_abort,
+                                        send_window,
+                                    },
+                                );
+                                Ok(())
+                            } else {
+                                drop(input);
+                                let _ = remote_abort.send(());
+                                Err("tunnel receive queue rejected HalfClose")
                             }
                         }
+                        Some(opening @ ClientConnection::Opening { .. }) => {
+                            opening.close(Some("received half-close before Opened".to_owned()));
+                            Err("received half-close before Opened")
+                        }
+                        Some(half_closed @ ClientConnection::RemoteHalfClosed { .. }) => {
+                            half_closed.close(Some("received duplicate HalfClose".to_owned()));
+                            Err("received duplicate HalfClose")
+                        }
+                        None => Ok(()),
                     }
-                    Ok(None) => {}
+                };
+                if let Err(reason) = transition {
+                    log::say(&format!(
+                        "{destination}: closing tunnel connection {connection_id}: {reason}"
+                    ));
+                    if matches!(
+                        to_remote.try_send_control(client_close(connection_id)),
+                        Err(ControlSendError::Full)
+                    ) {
+                        log::say(&format!(
+                            "tunnel client control queue full while closing connection {connection_id}; resetting tunnel"
+                        ));
+                        break;
+                    }
                 }
             }
             ParsedServerFrame::Close {
@@ -1559,7 +1753,7 @@ async fn drive_client_tunnel<S>(
                     guard.remove(&connection_id)
                 };
                 if let Some(connection) = removed {
-                    connection.close(error.or_else(|| Some("remote closed connection".to_owned())));
+                    connection.close(error);
                 }
             }
             ParsedServerFrame::WindowUpdate {
@@ -1570,9 +1764,10 @@ async fn drive_client_tunnel<S>(
                     let guard = locked(&connections);
                     assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
                     match guard.get(&connection_id) {
-                        Some(ClientConnection::Open { send_window, .. }) => {
-                            Ok(Some(Arc::clone(send_window)))
-                        }
+                        Some(
+                            ClientConnection::Open { send_window, .. }
+                            | ClientConnection::RemoteHalfClosed { send_window, .. },
+                        ) => Ok(Some(Arc::clone(send_window))),
                         Some(ClientConnection::Opening { .. }) => Err(()),
                         None => Ok(None),
                     }
@@ -1629,7 +1824,7 @@ fn close_client_connection_nonblocking(
     if let Some(connection) = locked(connections).remove(&connection_id) {
         connection.close(error);
         if matches!(
-            to_remote.try_send_close(client_close(connection_id)),
+            to_remote.try_send_control(client_close(connection_id)),
             Err(ControlSendError::Full)
         ) {
             log::say(&format!(
@@ -1650,10 +1845,36 @@ where
     outgoing
 }
 
-struct ServerConnection {
-    to_tcp: mpsc::Sender<ServerConnectionInput>,
-    send_window: Arc<SendWindow>,
-    task: AbortOnDrop<()>,
+enum ServerConnection {
+    Opening {
+        _dial_task: AbortOnDrop<()>,
+    },
+    Open {
+        to_tcp: mpsc::Sender<ServerConnectionInput>,
+        send_window: Arc<SendWindow>,
+        task: AbortOnDrop<()>,
+    },
+    ClientHalfClosed {
+        send_window: Arc<SendWindow>,
+        task: AbortOnDrop<()>,
+    },
+}
+
+impl ServerConnection {
+    fn is_finished(&self) -> bool {
+        match self {
+            ServerConnection::Opening { .. } => false,
+            ServerConnection::Open { task, .. }
+            | ServerConnection::ClientHalfClosed { task, .. } => task.is_finished(),
+        }
+    }
+}
+
+struct DialOutcome {
+    connection_id: ConnectionId,
+    host: RemoteHost,
+    port: Port,
+    result: Result<TcpStream, String>,
 }
 
 enum ServerConnectionInput {
@@ -1668,6 +1889,42 @@ enum ServerWriterEnd {
     TcpWriteFailed,
 }
 
+enum ServerWriterTask {
+    Running(AbortOnDrop<ServerWriterEnd>),
+    Finished,
+}
+
+impl ServerWriterTask {
+    async fn finished(&mut self) -> Result<ServerWriterEnd, JoinError> {
+        match self {
+            Self::Running(handle) => {
+                let result = handle.await;
+                *self = Self::Finished;
+                result
+            }
+            Self::Finished => std::future::pending().await,
+        }
+    }
+
+    async fn drain(self) -> Option<Result<ServerWriterEnd, JoinError>> {
+        match self {
+            Self::Running(handle) => Some(handle.await),
+            Self::Finished => None,
+        }
+    }
+
+    fn abort(&mut self) {
+        *self = Self::Finished;
+    }
+}
+
+async fn connect_remote(host: &RemoteHost, port: Port) -> std::io::Result<TcpStream> {
+    match host {
+        RemoteHost::Ip(ip) => TcpStream::connect(SocketAddr::new(*ip, port.get())).await,
+        RemoteHost::Name(name) => TcpStream::connect((name.as_str(), port.get())).await,
+    }
+}
+
 async fn run_server_tunnel<S>(
     mut incoming: S,
     to_client: TunnelSender<Result<TunnelFromServer, Status>>,
@@ -1675,163 +1932,291 @@ async fn run_server_tunnel<S>(
     S: Stream<Item = Result<TunnelFromClient, Status>> + Unpin,
 {
     let mut connections: HashMap<ConnectionId, ServerConnection> = HashMap::new();
-    while let Some(item) = incoming.next().await {
+    let (dial_tx, mut dial_rx) = mpsc::channel::<DialOutcome>(TUNNEL_CONNECTIONS_MAX);
+    loop {
         assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
-        let message = match item {
-            Ok(message) => message,
-            Err(status) => {
-                log::say(&format!("tunnel server stream error: {status}"));
-                break;
-            }
-        };
-        let frame = match parse_client_frame(message) {
-            Ok(frame) => frame,
-            Err(error) => {
-                log::say(&format!("tunnel server invalid frame: {}", error.reason));
-                if let Some(connection_id) = error.connection_id {
-                    connections.remove(&connection_id);
-                    if !send_server_close_nonblocking(&to_client, connection_id, Some(error.reason))
-                    {
-                        break;
-                    }
-                }
-                continue;
-            }
-        };
-        match frame {
-            ParsedClientFrame::Open {
-                connection_id,
-                host,
-                port,
-            } => {
-                connections.retain(|_, connection| !connection.task.is_finished());
-                if connections.contains_key(&connection_id) {
-                    log::say(&format!(
-                        "tunnel server closing duplicate Open for connection {connection_id}"
-                    ));
-                    connections.remove(&connection_id);
-                    if !send_server_close_nonblocking(
-                        &to_client,
-                        connection_id,
-                        Some("duplicate Open for active connection".to_owned()),
-                    ) {
-                        break;
-                    }
-                    continue;
-                }
-                if connections.len() >= TUNNEL_CONNECTIONS_MAX {
-                    if !send_server_close_nonblocking(
-                        &to_client,
-                        connection_id,
-                        Some(format!(
-                            "too many concurrent tunnel connections ({TUNNEL_CONNECTIONS_MAX})"
-                        )),
-                    ) {
-                        break;
-                    }
-                    continue;
-                }
-                let (to_tcp, from_client) = mpsc::channel(CONNECTION_CHANNEL_FRAMES_MAX);
-                let send_window = Arc::new(SendWindow::new());
-                let task = AbortOnDrop::new(tokio::spawn(run_server_connection(
-                    connection_id,
-                    host,
-                    port,
-                    from_client,
-                    to_client.clone(),
-                    Arc::clone(&send_window),
-                )));
-                connections.insert(
-                    connection_id,
-                    ServerConnection {
-                        to_tcp,
-                        send_window,
-                        task,
-                    },
-                );
-                assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
-            }
-            ParsedClientFrame::Data {
-                connection_id,
-                payload,
-            } => {
-                if let Some(connection) = connections.get(&connection_id) {
-                    match connection
-                        .to_tcp
-                        .try_send(ServerConnectionInput::Data(payload))
-                    {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            connections.remove(&connection_id);
-                            if !send_server_close_nonblocking(
-                                &to_client,
-                                connection_id,
-                                Some("tunnel receive window overflow".to_owned()),
-                            ) {
-                                break;
-                            }
-                        }
-                        Err(TrySendError::Closed(_)) => {
-                            let finished = connection.task.is_finished();
-                            connections.remove(&connection_id);
-                            if !finished
-                                && !send_server_close_nonblocking(
-                                    &to_client,
-                                    connection_id,
-                                    Some("tunnel connection write half closed".to_owned()),
-                                )
-                            {
-                                break;
-                            }
-                        }
-                    }
+        tokio::select! {
+            biased;
+            Some(dial) = dial_rx.recv() => {
+                if !handle_dial_outcome(dial, &mut connections, &to_client) {
+                    break;
                 }
             }
-            ParsedClientFrame::HalfClose(connection_id) => {
-                let Some(connection) = connections.get(&connection_id) else {
-                    continue;
+            item = incoming.next() => {
+                let Some(item) = item else {
+                    break;
                 };
-                if connection
-                    .to_tcp
-                    .try_send(ServerConnectionInput::HalfClose)
-                    .is_err()
-                {
-                    let finished = connection.task.is_finished();
-                    connections.remove(&connection_id);
-                    if !finished {
-                        let kept = send_server_close_nonblocking(
-                            &to_client,
-                            connection_id,
-                            Some("tunnel connection write half closed".to_owned()),
-                        );
-                        if !kept {
-                            break;
-                        }
-                    }
-                }
-            }
-            ParsedClientFrame::Close(connection_id) => {
-                connections.remove(&connection_id);
-            }
-            ParsedClientFrame::WindowUpdate {
-                connection_id,
-                frames,
-            } => {
-                if let Some(connection) = connections.get(&connection_id)
-                    && let Err(reason) = connection.send_window.grant(frames)
-                {
-                    log::say(&format!(
-                        "tunnel server closing connection {connection_id}: {reason}"
-                    ));
-                    connections.remove(&connection_id);
-                    if !send_server_close_nonblocking(&to_client, connection_id, Some(reason)) {
-                        break;
-                    }
+                if !handle_client_item(item, &mut connections, &to_client, &dial_tx) {
+                    break;
                 }
             }
         }
     }
     connections.clear();
+}
+
+#[must_use]
+fn handle_dial_outcome(
+    dial: DialOutcome,
+    connections: &mut HashMap<ConnectionId, ServerConnection>,
+    to_client: &TunnelSender<Result<TunnelFromServer, Status>>,
+) -> bool {
+    let DialOutcome {
+        connection_id,
+        host,
+        port,
+        result,
+    } = dial;
+    if !matches!(
+        connections.get(&connection_id),
+        Some(ServerConnection::Opening { .. })
+    ) {
+        return true;
+    }
+    let stream = match result {
+        Ok(stream) => stream,
+        Err(why) => {
+            connections.remove(&connection_id);
+            return send_server_close_nonblocking(to_client, connection_id, Some(why));
+        }
+    };
+    if let Err(error) = stream.set_nodelay(true) {
+        log::say(&format!(
+            "tunnel server {}: set_nodelay: {error}",
+            host.format_endpoint(port)
+        ));
+    }
+    let opened = TunnelFromServer {
+        frame: Some(ServerFrame::Opened(tunnel_from_server::Opened {
+            conn_id: connection_id.get(),
+        })),
+    };
+    if let Err(error) = to_client.try_send_control(Ok(opened)) {
+        connections.remove(&connection_id);
+        if error == ControlSendError::Full {
+            log::say(&format!(
+                "tunnel server control queue full while opening connection {connection_id}; resetting tunnel"
+            ));
+        }
+        return false;
+    }
+    let (to_tcp, from_client) = mpsc::channel(CONNECTION_CHANNEL_FRAMES_MAX);
+    let send_window = Arc::new(SendWindow::new());
+    let task = AbortOnDrop::new(tokio::spawn(run_server_open_connection(
+        connection_id,
+        host,
+        port,
+        stream,
+        from_client,
+        to_client.clone(),
+        Arc::clone(&send_window),
+    )));
+    connections.insert(
+        connection_id,
+        ServerConnection::Open {
+            to_tcp,
+            send_window,
+            task,
+        },
+    );
+    assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
+    true
+}
+
+#[must_use]
+fn handle_client_item(
+    item: Result<TunnelFromClient, Status>,
+    connections: &mut HashMap<ConnectionId, ServerConnection>,
+    to_client: &TunnelSender<Result<TunnelFromServer, Status>>,
+    dial_tx: &mpsc::Sender<DialOutcome>,
+) -> bool {
+    let message = match item {
+        Ok(message) => message,
+        Err(status) => {
+            log::say(&format!("tunnel server stream error: {status}"));
+            return false;
+        }
+    };
+    let frame = match parse_client_frame(message) {
+        Ok(frame) => frame,
+        Err(error) => {
+            log::say(&format!("tunnel server invalid frame: {}", error.reason));
+            if let Some(connection_id) = error.connection_id {
+                connections.remove(&connection_id);
+                if !send_server_close_nonblocking(to_client, connection_id, Some(error.reason)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    match frame {
+        ParsedClientFrame::Open {
+            connection_id,
+            host,
+            port,
+        } => {
+            connections.retain(|_, connection| !connection.is_finished());
+            if connections.contains_key(&connection_id) {
+                log::say(&format!(
+                    "tunnel server closing duplicate Open for connection {connection_id}"
+                ));
+                connections.remove(&connection_id);
+                return send_server_close_nonblocking(
+                    to_client,
+                    connection_id,
+                    Some("duplicate Open for active connection".to_owned()),
+                );
+            }
+            if connections.len() >= TUNNEL_CONNECTIONS_MAX {
+                return send_server_close_nonblocking(
+                    to_client,
+                    connection_id,
+                    Some(format!(
+                        "too many concurrent tunnel connections ({TUNNEL_CONNECTIONS_MAX})"
+                    )),
+                );
+            }
+            let dial_tx = dial_tx.clone();
+            let dial_task = AbortOnDrop::new(tokio::spawn(async move {
+                let connected = timeout(CONNECT_TIMEOUT, connect_remote(&host, port)).await;
+                let result = match connected {
+                    Ok(Ok(stream)) => Ok(stream),
+                    Ok(Err(error)) => Err(format!("{}: {error}", host.format_endpoint(port))),
+                    Err(_) => Err(format!(
+                        "{}: connection timed out",
+                        host.format_endpoint(port)
+                    )),
+                };
+                let _ = dial_tx
+                    .send(DialOutcome {
+                        connection_id,
+                        host,
+                        port,
+                        result,
+                    })
+                    .await;
+            }));
+            connections.insert(
+                connection_id,
+                ServerConnection::Opening {
+                    _dial_task: dial_task,
+                },
+            );
+            assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
+        }
+        ParsedClientFrame::Data {
+            connection_id,
+            payload,
+        } => match connections.get(&connection_id) {
+            Some(ServerConnection::Open { to_tcp, task, .. }) => {
+                match to_tcp.try_send(ServerConnectionInput::Data(payload)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        connections.remove(&connection_id);
+                        return send_server_close_nonblocking(
+                            to_client,
+                            connection_id,
+                            Some("tunnel receive window overflow".to_owned()),
+                        );
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        let finished = task.is_finished();
+                        connections.remove(&connection_id);
+                        if !finished {
+                            return send_server_close_nonblocking(
+                                to_client,
+                                connection_id,
+                                Some("tunnel connection write half closed".to_owned()),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(ServerConnection::Opening { .. }) => {
+                connections.remove(&connection_id);
+                return send_server_close_nonblocking(
+                    to_client,
+                    connection_id,
+                    Some("received data before Opened".to_owned()),
+                );
+            }
+            Some(ServerConnection::ClientHalfClosed { .. }) => {
+                connections.remove(&connection_id);
+                return send_server_close_nonblocking(
+                    to_client,
+                    connection_id,
+                    Some("received data after HalfClose".to_owned()),
+                );
+            }
+            None => {}
+        },
+        ParsedClientFrame::HalfClose(connection_id) => match connections.remove(&connection_id) {
+            Some(ServerConnection::Open {
+                to_tcp,
+                send_window,
+                task,
+            }) => {
+                if to_tcp.try_send(ServerConnectionInput::HalfClose).is_ok() {
+                    connections.insert(
+                        connection_id,
+                        ServerConnection::ClientHalfClosed { send_window, task },
+                    );
+                } else if !task.is_finished() {
+                    return send_server_close_nonblocking(
+                        to_client,
+                        connection_id,
+                        Some("tunnel connection write half closed".to_owned()),
+                    );
+                }
+            }
+            Some(ServerConnection::Opening { .. }) => {
+                return send_server_close_nonblocking(
+                    to_client,
+                    connection_id,
+                    Some("received half-close before Opened".to_owned()),
+                );
+            }
+            Some(ServerConnection::ClientHalfClosed { .. }) => {
+                return send_server_close_nonblocking(
+                    to_client,
+                    connection_id,
+                    Some("received duplicate HalfClose".to_owned()),
+                );
+            }
+            None => {}
+        },
+        ParsedClientFrame::Close(connection_id) => {
+            connections.remove(&connection_id);
+        }
+        ParsedClientFrame::WindowUpdate {
+            connection_id,
+            frames,
+        } => match connections.get(&connection_id) {
+            Some(
+                ServerConnection::Open { send_window, .. }
+                | ServerConnection::ClientHalfClosed { send_window, .. },
+            ) => {
+                if let Err(reason) = send_window.grant(frames) {
+                    log::say(&format!(
+                        "tunnel server closing connection {connection_id}: {reason}"
+                    ));
+                    connections.remove(&connection_id);
+                    return send_server_close_nonblocking(to_client, connection_id, Some(reason));
+                }
+            }
+            Some(ServerConnection::Opening { .. }) => {
+                connections.remove(&connection_id);
+                return send_server_close_nonblocking(
+                    to_client,
+                    connection_id,
+                    Some("received window update before Opened".to_owned()),
+                );
+            }
+            None => {}
+        },
+    }
+    true
 }
 
 #[must_use]
@@ -1841,7 +2226,7 @@ fn send_server_close_nonblocking(
     error: Option<String>,
 ) -> bool {
     if matches!(
-        to_client.try_send_close(Ok(server_close(connection_id, error))),
+        to_client.try_send_control(Ok(server_close(connection_id, error))),
         Err(ControlSendError::Full)
     ) {
         log::say(&format!(
@@ -1852,57 +2237,19 @@ fn send_server_close_nonblocking(
     true
 }
 
-async fn run_server_connection(
+async fn run_server_open_connection(
     connection_id: ConnectionId,
     host: RemoteHost,
     port: Port,
+    stream: TcpStream,
     mut from_client: mpsc::Receiver<ServerConnectionInput>,
     to_client: TunnelSender<Result<TunnelFromServer, Status>>,
     send_window: Arc<SendWindow>,
 ) {
-    let connected = timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((host.as_str(), port.get())),
-    )
-    .await;
-    let stream = match connected {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            let _ = to_client
-                .send_close(Ok(server_close(
-                    connection_id,
-                    Some(format!("{host}:{port}: {error}")),
-                )))
-                .await;
-            return;
-        }
-        Err(_) => {
-            let _ = to_client
-                .send_close(Ok(server_close(
-                    connection_id,
-                    Some(format!("{host}:{port}: connection timed out")),
-                )))
-                .await;
-            return;
-        }
-    };
-    if let Err(error) = stream.set_nodelay(true) {
-        log::say(&format!(
-            "tunnel server {host}:{port}: set_nodelay: {error}"
-        ));
-    }
-    let opened = TunnelFromServer {
-        frame: Some(ServerFrame::Opened(tunnel_from_server::Opened {
-            conn_id: connection_id.get(),
-        })),
-    };
-    if to_client.send(Ok(opened)).await.is_err() {
-        return;
-    }
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let to_client_for_writer = to_client.clone();
-    let writer_context = format!("tunnel server {host}:{port} writer");
-    let mut writer = Some(AbortOnDrop::new(tokio::spawn(async move {
+    let writer_context = format!("tunnel server {} writer", host.format_endpoint(port));
+    let mut writer = ServerWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move {
         let mut consumed_frames: usize = 0;
         let end = loop {
             assert!(consumed_frames < TUNNEL_WINDOW_REFILL_FRAMES);
@@ -1918,7 +2265,7 @@ async fn run_server_connection(
                     if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
                         let credit = WindowCredit::from_consumed(consumed_frames);
                         if to_client_for_writer
-                            .send(Ok(server_window_update(connection_id, credit)))
+                            .send_data(Ok(server_window_update(connection_id, credit)))
                             .await
                             .is_err()
                         {
@@ -1940,8 +2287,7 @@ async fn run_server_connection(
     let mut sent_close = false;
     loop {
         let permit = tokio::select! {
-            joined = async { writer.as_mut().expect("guarded by is_some").await }, if writer.is_some() => {
-                writer = None;
+            joined = writer.finished() => {
                 match finish_server_writer(
                     &writer_context,
                     joined,
@@ -1961,16 +2307,15 @@ async fn run_server_connection(
             }
             acquired = send_window.acquire() => {
                 let Ok(permit) = acquired else {
-                    drop(writer.take());
+                    writer.abort();
                     break;
                 };
                 permit
             }
         };
         tokio::select! {
-            joined = async { writer.as_mut().expect("guarded by is_some").await }, if writer.is_some() => {
+            joined = writer.finished() => {
                 drop(permit);
-                writer = None;
                 match finish_server_writer(
                     &writer_context,
                     joined,
@@ -1992,8 +2337,8 @@ async fn run_server_connection(
                 match result {
                     Ok(0) => {
                         drop(permit);
-                        if to_client.send(Ok(server_half_close(connection_id))).await.is_err() {
-                            drop(writer.take());
+                        if to_client.send_data(Ok(server_half_close(connection_id))).await.is_err() {
+                            writer.abort();
                             sent_close = true;
                         }
                         break;
@@ -2008,8 +2353,8 @@ async fn run_server_connection(
                             })),
                         };
                         send_window.consume(permit);
-                        if to_client.send(Ok(frame)).await.is_err() {
-                            drop(writer.take());
+                        if to_client.send_data(Ok(frame)).await.is_err() {
+                            writer.abort();
                             sent_close = true;
                             break;
                         }
@@ -2017,12 +2362,12 @@ async fn run_server_connection(
                     Err(error) => {
                         drop(permit);
                         let _ = to_client
-                            .send_close(Ok(server_close(
+                            .send_control(Ok(server_close(
                                 connection_id,
                                 Some(error.to_string()),
                             )))
                             .await;
-                        drop(writer.take());
+                        writer.abort();
                         sent_close = true;
                         break;
                     }
@@ -2030,10 +2375,10 @@ async fn run_server_connection(
             }
         }
     }
-    if let Some(writer) = writer
+    if let Some(joined) = writer.drain().await
         && finish_server_writer(
             &writer_context,
-            writer.await,
+            joined,
             &to_client,
             connection_id,
             &host,
@@ -2045,7 +2390,9 @@ async fn run_server_connection(
         sent_close = true;
     }
     if !sent_close {
-        let _ = to_client.send(Ok(server_close(connection_id, None))).await;
+        let _ = to_client
+            .send_data(Ok(server_close(connection_id, None)))
+            .await;
     }
 }
 
@@ -2068,9 +2415,9 @@ async fn finish_server_writer(
         ServerWriterEnd::ClientClosed => ServerWriterOutcome::CloseSent,
         ServerWriterEnd::TcpWriteFailed => {
             let _ = to_client
-                .send_close(Ok(server_close(
+                .send_control(Ok(server_close(
                     connection_id,
-                    Some(format!("{host}:{port}: write failed")),
+                    Some(format!("{}: write failed", host.format_endpoint(port))),
                 )))
                 .await;
             ServerWriterOutcome::CloseSent
@@ -2364,9 +2711,9 @@ mod tests {
     async fn prioritized_stream_drains_control_close_ahead_of_saturated_data_queue() {
         let (sender, mut stream) = TunnelSender::<u32>::channel();
         for n in 0..TUNNEL_OUTGOING_FRAMES_MAX {
-            sender.send(u32::try_from(n).unwrap()).await.unwrap();
+            sender.send_data(u32::try_from(n).unwrap()).await.unwrap();
         }
-        assert_eq!(sender.try_send_close(999_999), Ok(()));
+        assert_eq!(sender.try_send_control(999_999), Ok(()));
         assert_eq!(stream.next().await, Some(999_999));
         assert_eq!(stream.next().await, Some(0));
     }
@@ -2495,7 +2842,10 @@ mod tests {
         let _bridge = crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
         let forwards = Arc::new(Forwards::new(bridges, core_tx, Arc::clone(&active)));
 
-        let (entry, already_open) = forwards
+        let OpenedForward {
+            entry,
+            already_open,
+        } = forwards
             .open(OpenSpec {
                 destination: destination.clone(),
                 remote_host: RemoteHost::localhost(),
@@ -2719,7 +3069,7 @@ mod tests {
         let _bridge = crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
         let forwards = Arc::new(Forwards::new(bridges, core_tx, Arc::clone(&active)));
 
-        let (entry, _) = forwards
+        let OpenedForward { entry, .. } = forwards
             .open(OpenSpec {
                 destination,
                 remote_host: RemoteHost::localhost(),
@@ -2808,5 +3158,163 @@ mod tests {
                 .is_some_and(|message| message.contains("write failed")),
             "expected write failure close error"
         );
+    }
+
+    #[tokio::test]
+    async fn server_tunnel_rejects_data_and_duplicate_half_close_after_half_close() {
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let _acceptor = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((stream, _)) = backend.accept().await {
+                kept.push(stream);
+            }
+        });
+
+        let (client_tx, client_rx) = mpsc::channel::<Result<TunnelFromClient, Status>>(16);
+        let mut server_stream = serve_tunnel(ReceiverStream::new(client_rx));
+
+        for (conn_id, trailing_frame) in [
+            (
+                1_u64,
+                TunnelFromClient {
+                    frame: Some(ClientFrame::Data(tunnel_from_client::Data {
+                        conn_id: 1,
+                        payload: b"illegal".to_vec(),
+                    })),
+                },
+            ),
+            (2_u64, client_half_close(ConnectionId::of_api(2).unwrap())),
+        ] {
+            client_tx
+                .send(Ok(TunnelFromClient {
+                    frame: Some(ClientFrame::Open(tunnel_from_client::Open {
+                        conn_id,
+                        host: "127.0.0.1".to_owned(),
+                        port: u32::from(port),
+                    })),
+                }))
+                .await
+                .unwrap();
+            let opened = server_stream.next().await.unwrap().unwrap();
+            assert!(matches!(opened.frame, Some(ServerFrame::Opened(_))));
+
+            let id = ConnectionId::of_api(conn_id).unwrap();
+            client_tx.send(Ok(client_half_close(id))).await.unwrap();
+            client_tx.send(Ok(trailing_frame)).await.unwrap();
+
+            let closed = server_stream.next().await.unwrap().unwrap();
+            assert!(matches!(
+                closed.frame,
+                Some(ServerFrame::Close(tunnel_from_server::Close {
+                    conn_id: closed_id,
+                    error: Some(_),
+                })) if closed_id == conn_id
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_client_tunnel_rejects_data_and_duplicate_half_close_after_half_close() {
+        for trailing in [
+            TunnelFromServer {
+                frame: Some(ServerFrame::Data(tunnel_from_server::Data {
+                    conn_id: 1,
+                    payload: b"late".to_vec(),
+                })),
+            },
+            server_half_close(ConnectionId::of_api(1).unwrap()),
+        ] {
+            let (server_tx, server_rx) = mpsc::channel::<Result<TunnelFromServer, Status>>(8);
+            let (to_remote, mut outgoing) = TunnelSender::<TunnelFromClient>::channel();
+            let connections = Arc::new(Mutex::new(HashMap::new()));
+            let conn1 = ConnectionId::of_api(1).unwrap();
+            let (opened_tx, opened_rx) = oneshot::channel();
+            locked(&connections).insert(conn1, ClientConnection::Opening { opened: opened_tx });
+
+            let destination: Destination = "vps".parse().unwrap();
+            let driver = tokio::spawn(async move {
+                drive_client_tunnel(
+                    &destination,
+                    ReceiverStream::new(server_rx),
+                    connections,
+                    to_remote,
+                )
+                .await;
+            });
+
+            server_tx
+                .send(Ok(TunnelFromServer {
+                    frame: Some(ServerFrame::Opened(tunnel_from_server::Opened {
+                        conn_id: 1,
+                    })),
+                }))
+                .await
+                .unwrap();
+            let _handles = opened_rx.await.unwrap().unwrap();
+            server_tx.send(Ok(server_half_close(conn1))).await.unwrap();
+            server_tx.send(Ok(trailing)).await.unwrap();
+
+            let sent = outgoing.next().await.unwrap();
+            assert!(matches!(
+                sent.frame,
+                Some(ClientFrame::Close(tunnel_from_client::Close { conn_id: 1 }))
+            ));
+            drop(server_tx);
+            driver.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_open_with_explicit_local_port_is_idempotent_and_retaining_blocks_removed_destination()
+     {
+        let (core_tx, _core_rx) = std::sync::mpsc::sync_channel(16);
+        let active = Arc::new(AtomicBool::new(false));
+        let bridges = Arc::new(Bridges::default());
+        let destination: Destination = "vps".parse().unwrap();
+        let _bridge = crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
+        let forwards = Arc::new(Forwards::new(
+            Arc::clone(&bridges),
+            core_tx,
+            Arc::clone(&active),
+        ));
+
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let explicit_port = Port::new(probe.local_addr().unwrap().port()).unwrap();
+        drop(probe);
+
+        let spec = OpenSpec {
+            destination: destination.clone(),
+            remote_host: RemoteHost::localhost(),
+            remote_port: Port::new(3000).unwrap(),
+            local_port: Some(explicit_port),
+            bind_address: None,
+            process_name: None,
+            terminal: None,
+        };
+        let (first, second) = tokio::join!(forwards.open(spec.clone()), forwards.open(spec));
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.entry.id, second.entry.id);
+        assert_ne!(first.already_open, second.already_open);
+
+        let empty = HashSet::new();
+        bridges.retain_destinations(&empty);
+        forwards.retain_destinations(&empty);
+        assert!(!active.load(Ordering::Acquire));
+        assert!(matches!(
+            forwards
+                .open(OpenSpec {
+                    destination,
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(3001).unwrap(),
+                    local_port: None,
+                    bind_address: None,
+                    process_name: None,
+                    terminal: None,
+                })
+                .await,
+            Err(OpenError::UnknownDestination(_))
+        ));
     }
 }

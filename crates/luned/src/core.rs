@@ -298,7 +298,7 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardsSnapshot {
     pub revision: u64,
-    pub forwards: Vec<api::ActiveForward>,
+    pub forwards: Vec<crate::forwards::ForwardEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,7 +372,7 @@ pub struct AllSnapshot {
     version: HostVersion,
     local: Arc<Local>,
     remotes: Remotes,
-    forwards: Arc<Vec<api::ActiveForward>>,
+    forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
 }
 
 impl AllSnapshot {
@@ -384,12 +384,17 @@ impl AllSnapshot {
     #[must_use]
     pub fn to_api(&self, machine: Option<MachineId>) -> api::Host {
         let (remotes, unread_hosts) = self.remotes.to_api();
+        let forwards = self
+            .forwards
+            .iter()
+            .map(crate::forwards::ForwardEntry::to_api)
+            .collect();
         self.local.to_api(
             self.version.to_api(),
             remotes,
             Some(unread_hosts),
             machine,
-            (*self.forwards).clone(),
+            forwards,
         )
     }
 }
@@ -777,7 +782,7 @@ struct Known {
     sayings: Sayings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
-    forwards: Arc<Vec<api::ActiveForward>>,
+    forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
     forwards_revision: u64,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
@@ -3721,13 +3726,13 @@ mod tests {
             projects: wake(),
         })
         .unwrap();
-        let entry = api::ActiveForward {
-            id: 1,
-            destination: "vps".to_owned(),
-            bind_address: "127.0.0.1".to_owned(),
-            local_port: 3000,
-            remote_host: "127.0.0.1".to_owned(),
-            remote_port: 3000,
+        let entry = crate::forwards::ForwardEntry {
+            id: std::num::NonZeroU64::new(1).unwrap(),
+            destination: "vps".parse().unwrap(),
+            bind_address: lune_protocol::forwards::BindAddress::localhost(),
+            local_port: lune_protocol::forwards::Port::new(3000).unwrap(),
+            remote_host: lune_protocol::forwards::RemoteHost::localhost(),
+            remote_port: lune_protocol::forwards::Port::new(3000).unwrap(),
             process_name: None,
             terminal: None,
         };

@@ -295,10 +295,10 @@ pub enum Event {
     },
     ListeningPorts {
         on: Destination,
-        ports: Result<Vec<luned::ports::ParsedListeningPort>, String>,
+        ports: Result<Vec<luned::ports::ListeningPort>, String>,
     },
     ForwardOpened {
-        opened: Result<luned::api::OpenForwardResponse, String>,
+        opened: Result<luned::forwards::OpenedForward, String>,
         then: AfterOpen,
     },
     ForwardClosed {
@@ -1733,7 +1733,7 @@ enum Effect {
     BrowseUrl(String),
     FetchPorts(Destination),
     OpenForward {
-        request: luned::api::OpenForwardRequest,
+        spec: luned::forwards::OpenSpec,
         then: AfterOpen,
     },
     CloseForward {
@@ -2809,7 +2809,7 @@ impl Runner {
                     );
                 }
             }
-            Effect::OpenForward { request, then } => {
+            Effect::OpenForward { spec, then } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned,
                     Err(why) => {
@@ -2823,7 +2823,7 @@ impl Runner {
                         return Ok(());
                     }
                 };
-                if let Err(busy) = forwards::open_forward(luned, request, then, &self.events) {
+                if let Err(busy) = forwards::open_forward(luned, spec, then.clone(), &self.events) {
                     app.apply_at(
                         Event::ForwardOpened {
                             opened: Err(busy.to_string()),
@@ -4802,14 +4802,15 @@ impl App {
                 }
             }
             Event::ForwardOpened { opened, then } => {
-                match opened.and_then(|response| forwards::opened_notice(&response)) {
-                    Ok((url, note)) => {
+                match opened {
+                    Ok(opened) => {
+                        let (url, note) = forwards::opened_notice(&opened, &then);
                         self.sidebar.notify(Level::Info, note);
                         match then {
-                            AfterOpen::OpenBrowser => {
+                            AfterOpen::OpenBrowser { .. } => {
                                 self.queue_effect(Effect::BrowseUrl(url));
                             }
-                            AfterOpen::YankUrl => self.yank(Some(url)),
+                            AfterOpen::YankUrl { .. } => self.yank(Some(url)),
                             AfterOpen::NotifyOnly => {}
                         }
                     }
@@ -6622,14 +6623,14 @@ impl App {
                 self.queue_effect(Effect::FetchPorts(destination));
             }
             forwards::Keyed::OpenForward {
-                request,
+                spec,
                 then,
                 close_modal,
             } => {
                 if close_modal {
                     self.give(self.pane.side(), None, wall);
                 }
-                self.queue_effect(Effect::OpenForward { request, then });
+                self.queue_effect(Effect::OpenForward { spec, then });
             }
             forwards::Keyed::CloseForward { destination, id } => {
                 self.queue_effect(Effect::CloseForward { destination, id });

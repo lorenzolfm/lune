@@ -335,6 +335,10 @@ impl Bridges {
         locked(&self.0).contains_key(destination)
     }
 
+    pub fn retain_destinations(&self, kept: &HashSet<Destination>) {
+        locked(&self.0).retain(|destination, _| kept.contains(destination));
+    }
+
     pub async fn to(&self, destination: &Destination) -> Option<Bridging> {
         let (mut kept, held) = {
             let bridges = locked(&self.0);
@@ -709,8 +713,9 @@ pub fn follow(
                 return false;
             }
             let kept: HashSet<Destination> = named.far().cloned().collect();
+            bridges.retain_destinations(&kept);
             forwards.retain_destinations(&kept);
-            watched.retain(|(destination, _)| named.far().any(|far| far == destination));
+            watched.retain(|(destination, _)| kept.contains(destination));
             told = named;
         }
         for destination in told.far() {

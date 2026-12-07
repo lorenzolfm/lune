@@ -2160,7 +2160,7 @@ impl Daemon for Host {
         }
         let terminals = answer_rx.await.map_err(|_| layouts::Stopped)?;
         let scanned = blocking(move || ports::scan_terminals(&terminals)).await?;
-        let ports = scanned.iter().map(ports::DetectedPort::to_api).collect();
+        let ports = scanned.iter().map(ports::ListeningPort::to_api).collect();
         Ok(Response::new(ListListeningPortsResponse { ports }))
     }
 
@@ -2168,7 +2168,7 @@ impl Daemon for Host {
         &self,
         request: Request<OpenForwardRequest>,
     ) -> Result<Response<OpenForwardResponse>, Status> {
-        use lune_protocol::forwards::{BindAddress, Port, RemoteHost, clean_process_name};
+        use lune_protocol::forwards::{BindAddress, Port, RemoteHost, SafeLabel};
         let open_request = request.into_inner();
         let destination: Destination = open_request
             .destination
@@ -2194,7 +2194,7 @@ impl Daemon for Host {
         let process_name = open_request
             .process_name
             .as_deref()
-            .and_then(clean_process_name);
+            .and_then(SafeLabel::clean);
         let terminal = open_request
             .terminal
             .as_ref()
@@ -2210,21 +2210,16 @@ impl Daemon for Host {
             process_name,
             terminal,
         };
-        let (entry, already_open) =
-            self.forwards
-                .open(spec)
-                .await
-                .map_err(|error| match error {
-                    OpenError::UnknownDestination(_) => {
-                        Status::failed_precondition(error.to_string())
-                    }
-                    OpenError::TooManyForwards => Status::resource_exhausted(error.to_string()),
-                    OpenError::BindFailed(why) => Status::failed_precondition(why),
-                })?;
-        Ok(Response::new(OpenForwardResponse {
-            forward: Some(entry.to_api()),
-            already_open,
-        }))
+        let opened = self
+            .forwards
+            .open(spec)
+            .await
+            .map_err(|error| match error {
+                OpenError::UnknownDestination(_) => Status::failed_precondition(error.to_string()),
+                OpenError::TooManyForwards => Status::resource_exhausted(error.to_string()),
+                OpenError::BindFailed(why) => Status::failed_precondition(why),
+            })?;
+        Ok(Response::new(opened.to_api()))
     }
 
     async fn close_forward(
@@ -2274,7 +2269,12 @@ impl Daemon for Host {
             .map(|raw| raw.parse::<Destination>())
             .transpose()
             .map_err(Status::invalid_argument)?;
-        let forwards = self.forwards.list(destination.as_ref());
+        let forwards = self
+            .forwards
+            .list(destination.as_ref())
+            .iter()
+            .map(forwards::ForwardEntry::to_api)
+            .collect();
         Ok(Response::new(ListForwardsResponse { forwards }))
     }
 

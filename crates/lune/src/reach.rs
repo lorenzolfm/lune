@@ -11,19 +11,20 @@ use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
-    AskResponse, CloseForwardRequest, ControlFlowRequest, FlowControl, FlowSummary,
-    HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
+    AskResponse, ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest,
+    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
     ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On,
-    OpenForwardRequest, OpenForwardResponse, StartFlowRequest, TranscriptEndsResponse,
+    StartFlowRequest, TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
+use luned::forwards::{CloseTarget, OpenSpec, OpenedForward};
 use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::{self, Filed, Filing, Remote, Unfiled};
 use luned::links::{Pasted, Progress, Ready, Unready};
-use luned::ports::ParsedListeningPort;
+use luned::ports::ListeningPort;
 use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
 use luned::prunes::{self, Deleting, Plan, Pruned, Unpruned};
@@ -146,25 +147,25 @@ impl Luned {
         Use::parse_api(&said).map_err(|why| told_by(self.on.destination(), &why))
     }
 
-    pub fn listening_ports(&mut self) -> Result<Vec<ParsedListeningPort>, String> {
+    pub fn listening_ports(&mut self) -> Result<Vec<ListeningPort>, String> {
         let request = ListListeningPortsRequest {
             on: self.asked_on(),
         };
         let said = self.ask(|daemon, patience| async move {
             daemon.list_listening_ports(patience, request).await
         })?;
-        ParsedListeningPort::parse_list(&said.ports)
-            .map_err(|why| told_by(self.on.destination(), &why))
+        ListeningPort::parse_list(&said.ports).map_err(|why| told_by(self.on.destination(), &why))
     }
 
-    pub fn open_forward(
-        &mut self,
-        request: OpenForwardRequest,
-    ) -> Result<OpenForwardResponse, String> {
-        self.ask(|daemon, patience| async move { daemon.open_forward(patience, request).await })
+    pub fn open_forward(&mut self, spec: &OpenSpec) -> Result<OpenedForward, String> {
+        let request = spec.to_api();
+        let said = self
+            .ask(|daemon, patience| async move { daemon.open_forward(patience, request).await })?;
+        OpenedForward::parse_api(&said).map_err(|why| told_by(self.on.destination(), &why))
     }
 
-    pub fn close_forward(&mut self, request: CloseForwardRequest) -> Result<u32, String> {
+    pub fn close_forward(&mut self, target: &CloseTarget) -> Result<u32, String> {
+        let request = target.to_api();
         let said = self
             .ask(|daemon, patience| async move { daemon.close_forward(patience, request).await })?;
         Ok(said.closed)
