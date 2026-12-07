@@ -8,6 +8,7 @@ import "google/protobuf/timestamp.proto";
 service Mux {
   rpc Dump(DumpRequest) returns (DumpResponse);
   rpc Look(LookRequest) returns (Looked);
+  rpc ReadRows(ReadRowsRequest) returns (ReadRowsResponse);
   rpc Press(PressRequest) returns (PressResponse);
   rpc List(ListRequest) returns (Listing);
   rpc Watch(WatchRequest) returns (stream Watched);
@@ -119,6 +120,19 @@ message LookRequest {
 message Looked {
   string text = 1;
   uint64 shown = 2;
+}
+
+message ReadRowsRequest {
+  TerminalKey terminal = 1;
+  uint32 from = 2;
+  uint32 count = 3;
+}
+
+message ReadRowsResponse {
+  Size size = 1;
+  uint32 scrollback = 2;
+  uint32 from = 3;
+  repeated Line lines = 4;
 }
 
 message PressRequest {

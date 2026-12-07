@@ -21,6 +21,8 @@ pub const SHOWN_MAX: usize = 1024;
 
 pub const PRESSED_MAX: usize = 64;
 
+pub const READ_ROWS_MAX: u32 = lune_protocol::MUX_READ_ROWS_MAX;
+
 pub const ENV_VARS_MAX: usize = lune_protocol::MUX_ENV_VARS_MAX;
 
 pub const ENV_NAME_BYTES_MAX: usize = lune_protocol::MUX_ENV_NAME_BYTES_MAX;
@@ -310,6 +312,36 @@ impl Dumped {
                 Err(refused(field, "is not one of SCREEN or TEXT"))
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRows {
+    pub terminal: TerminalKey,
+    pub from: u32,
+    pub count: u32,
+}
+
+impl ReadRows {
+    pub fn parse(request: api::ReadRowsRequest) -> Result<ReadRows, Status> {
+        let api::ReadRowsRequest {
+            terminal,
+            from,
+            count,
+        } = request;
+        let terminal = TerminalKey::parse("terminal", terminal)?;
+        if count == 0 {
+            return Err(refused("count", "is 0"));
+        }
+        if count > READ_ROWS_MAX {
+            return Err(refused("count", format_args!("is over {READ_ROWS_MAX}")));
+        }
+        assert!((1..=READ_ROWS_MAX).contains(&count), "{count} rows");
+        Ok(ReadRows {
+            terminal,
+            from,
+            count,
+        })
     }
 }
 

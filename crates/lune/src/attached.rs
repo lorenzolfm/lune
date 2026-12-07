@@ -306,6 +306,8 @@ pub(crate) struct Screen {
     lines: Vec<Row>,
     cursor: Option<Cursor>,
     tracks_mouse: bool,
+    scrolled_back: u32,
+    scrollback: u32,
 }
 
 impl Screen {
@@ -321,7 +323,14 @@ impl Screen {
         self.tracks_mouse
     }
 
-    #[cfg(test)]
+    pub(crate) fn scrolled_back(&self) -> u32 {
+        self.scrolled_back
+    }
+
+    pub(crate) fn scrollback(&self) -> u32 {
+        self.scrollback
+    }
+
     pub(crate) fn lines(&self) -> &[Row] {
         &self.lines
     }
@@ -336,6 +345,8 @@ impl Screen {
             rows,
             cursor,
             tracks_mouse,
+            scrolled_back,
+            scrollback,
         } = frame.into_parts();
         match rows {
             Rows::Whole(lines) => {
@@ -343,6 +354,8 @@ impl Screen {
                     && previous.size == size
                     && previous.cursor == cursor
                     && previous.tracks_mouse == tracks_mouse
+                    && previous.scrolled_back == scrolled_back
+                    && previous.scrollback == scrollback
                     && previous.lines.len() == lines.len()
                     && previous
                         .lines
@@ -358,6 +371,8 @@ impl Screen {
                     lines,
                     cursor,
                     tracks_mouse,
+                    scrolled_back,
+                    scrollback,
                 };
                 let was = screens.insert(terminal, screen).map(|old| old.size);
                 Ok(if was == Some(size) {
@@ -375,12 +390,17 @@ impl Screen {
                     let (had, sides) = (sides(screen.size), sides(size));
                     return Err(format!("a frame of {sides} changes the rows of {had}"));
                 }
-                let mut changed = screen.cursor != cursor || screen.tracks_mouse != tracks_mouse;
+                let mut changed = screen.cursor != cursor
+                    || screen.tracks_mouse != tracks_mouse
+                    || screen.scrolled_back != scrolled_back
+                    || screen.scrollback != scrollback;
                 for (index, line) in rows {
                     changed |= screen.lines[usize::from(index)].replace_if_changed(line);
                 }
                 screen.cursor = cursor;
                 screen.tracks_mouse = tracks_mouse;
+                screen.scrolled_back = scrolled_back;
+                screen.scrollback = scrollback;
                 Ok(if changed {
                     Applied::Kept
                 } else {
@@ -806,21 +826,11 @@ pub(crate) fn text(screen: &Screen, selection: Selection) -> String {
         } else {
             u16::MAX
         };
-        let mut said = String::new();
-        let mut column: u16 = 0;
-        for glyph in line.glyphs() {
-            let end = column + glyph.shows.columns() - 1;
-            if end >= from && column <= to {
-                match &glyph.shows {
-                    Shows::Blank => said.push(' '),
-                    Shows::Narrow(grapheme) | Shows::Wide(grapheme) => {
-                        said.push_str(grapheme.as_str());
-                    }
-                }
-            }
-            column = end + 1;
-        }
-        rows.push(said.trim_end().to_owned());
+        rows.push(crate::visual::slice_row_text(
+            line.glyphs().iter().map(|glyph| &glyph.shows),
+            from,
+            to,
+        ));
     }
     rows.join("\n")
 }
@@ -1317,6 +1327,8 @@ mod tests {
             lines: rows,
             cursor: None,
             tracks_mouse: false,
+            scrolled_back: 0,
+            scrollback: 0,
         };
         let selection = |from, to| Selection { from, to };
         assert_eq!(text(&screen, selection(spot(0, 1), spot(1, 0))), "b日\nc");
@@ -1345,6 +1357,8 @@ mod tests {
             lines: lines.collect(),
             cursor: None,
             tracks_mouse: false,
+            scrolled_back: 0,
+            scrollback: 0,
         }
     }
 
@@ -1464,6 +1478,8 @@ mod tests {
                 lines,
                 cursor: None,
                 tracks_mouse: false,
+                scrolled_back: 0,
+                scrollback: 0,
             }
         };
         let ends_wide = screen(
@@ -1551,6 +1567,8 @@ mod tests {
             lines: rows,
             cursor: None,
             tracks_mouse: false,
+            scrolled_back: 0,
+            scrollback: 0,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
         draw_screen(&mut buffer, Rect::new(1, 0, 5, 1), &screen, None, None);
@@ -1615,6 +1633,8 @@ mod tests {
             lines: vec![line(glyphs)],
             cursor: None,
             tracks_mouse: false,
+            scrolled_back: 0,
+            scrollback: 0,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
         buffer[(0, 0)].set_symbol("!");
@@ -1709,6 +1729,8 @@ mod tests {
             lines: vec![row],
             cursor: None,
             tracks_mouse: false,
+            scrolled_back: 0,
+            scrollback: 0,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
         draw_screen(&mut buffer, Rect::new(0, 0, 4, 1), &screen, None, None);

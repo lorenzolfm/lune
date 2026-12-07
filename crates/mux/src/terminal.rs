@@ -13,8 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use libghostty_vt::Error;
 use libghostty_vt::key::{Action, Key, Mods};
+use lune_protocol::MUX_READ_ROWS_BYTES_MAX;
 use lune_protocol::clipboard::ClipboardText;
 use lune_protocol::shell::Doing;
+use prost::Message as _;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use tokio::sync::mpsc::{self, error::TryRecvError, error::TrySendError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot, watch};
@@ -252,6 +254,11 @@ pub enum ToTerminal {
     Input(ClientId, Input),
     Dump(Dumped, oneshot::Sender<Result<api::DumpResponse, Status>>),
     Look(oneshot::Sender<Result<Looked, Status>>),
+    ReadRows {
+        from: u32,
+        count: u32,
+        answer: oneshot::Sender<Result<api::ReadRowsResponse, Status>>,
+    },
     Press(u64, Vec<Input>, oneshot::Sender<Result<(), Status>>),
 }
 
@@ -1232,6 +1239,13 @@ impl Thread {
                 let failed = |error| Status::internal(format!("the look failed: {error}"));
                 let _ = answer.send(self.screen.looked().map_err(failed));
             }
+            ToTerminal::ReadRows {
+                from,
+                count,
+                answer,
+            } => {
+                let _ = answer.send(self.read_rows(from, count));
+            }
             ToTerminal::Press(shown, inputs, answer) => {
                 let pressed = match self.want()? {
                     Held::Still => self.press(shown, inputs),
@@ -1243,6 +1257,36 @@ impl Thread {
             }
         }
         Ok(())
+    }
+
+    fn read_rows(&self, from: u32, count: u32) -> Result<api::ReadRowsResponse, Status> {
+        let failed = |error: Error| Status::internal(format!("reading rows failed: {error}"));
+        let scrollback = u32::try_from(self.screen.scrollback())
+            .map_err(|_| Status::internal("scrollback exceeds u32"))?;
+        let from_index = usize::try_from(from).unwrap_or(usize::MAX);
+        let count_index = usize::try_from(count).unwrap_or(usize::MAX);
+        let raw_lines = self
+            .screen
+            .read_rows(from_index, count_index)
+            .map_err(failed)?;
+        let mut lines = Vec::with_capacity(raw_lines.len());
+        let mut bytes: usize = 0;
+        for line in &raw_lines {
+            let wire = frame::line_said(line);
+            let wire_len = wire.encoded_len();
+            if !lines.is_empty() && bytes.saturating_add(wire_len) > MUX_READ_ROWS_BYTES_MAX {
+                break;
+            }
+            bytes = bytes.saturating_add(wire_len);
+            lines.push(wire);
+        }
+        assert!(lines.len() <= raw_lines.len());
+        Ok(api::ReadRowsResponse {
+            size: Some(self.screen.size().said()),
+            scrollback,
+            from,
+            lines,
+        })
     }
 
     fn press(&mut self, shown: u64, inputs: Vec<Input>) -> Result<(), Status> {

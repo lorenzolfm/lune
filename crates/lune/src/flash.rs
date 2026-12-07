@@ -241,7 +241,8 @@ pub enum Label {
 }
 
 impl Label {
-    const fn first(self) -> Letter {
+    #[must_use]
+    pub const fn first(self) -> Letter {
         match self {
             Label::One(first) | Label::Two(first, _) => first,
         }
@@ -256,7 +257,8 @@ pub enum Badge {
 }
 
 impl Badge {
-    const fn from_label(label: Label) -> Self {
+    #[must_use]
+    pub const fn from_label(label: Label) -> Self {
         match label {
             Label::One(first) => Badge::One(first),
             Label::Two(first, second) => Badge::Two(first, second),
@@ -700,146 +702,23 @@ impl Session {
                 }
             }
         }
-        let mut available = [ALPHABET[0]; ALPHABET_LEN];
-        let mut available_len = 0usize;
-        for letter in ALPHABET {
-            if excluded & letter.bit() == 0 {
-                available[available_len] = letter;
-                available_len += 1;
-            }
-        }
-        assert!(available_len <= ALPHABET_LEN);
-        let available = &available[..available_len];
         let count = matched_indices.len();
-        if count == 0 || available.is_empty() {
-            self.reconcile_prefix();
-            self.assert_label_invariants(excluded);
-            return;
-        }
-        let split = label_split(count, available.len());
-        assert_eq!(
-            split.single_count + split.prefix_count,
-            available.len().min(count),
-            "single and prefix slots partition the used alphabet letters"
-        );
-
         let previous_by_id: HashMap<&TargetId, Label> = previous
             .iter()
             .map(|(previous_id, previous_label)| (previous_id, *previous_label))
             .collect();
-        let mut used_single_mask = 0u32;
-        let mut assigned_labels: Vec<Option<Label>> = vec![None; count];
-
-        if !previous_by_id.is_empty() {
-            let mut single_taken = 0usize;
-            for (rank, &entry_index) in matched_indices.iter().enumerate() {
-                if rank >= split.single_count {
-                    break;
-                }
-                let id = self.entries[entry_index].target.id();
-                if let Some(&Label::One(letter)) = previous_by_id.get(&id)
-                    && available.contains(&letter)
-                    && used_single_mask & letter.bit() == 0
-                {
-                    used_single_mask |= letter.bit();
-                    assigned_labels[rank] = Some(Label::One(letter));
-                    single_taken += 1;
-                }
-            }
-            assert!(
-                single_taken <= split.single_count,
-                "preserved single labels stay within single budget"
-            );
-        }
-
-        let mut next_available = 0usize;
-        for slot in assigned_labels.iter_mut().take(split.single_count) {
-            if slot.is_some() {
-                continue;
-            }
-            while next_available < available.len()
-                && used_single_mask & available[next_available].bit() != 0
-            {
-                next_available += 1;
-            }
-            if next_available < available.len() {
-                let letter = available[next_available];
-                next_available += 1;
-                used_single_mask |= letter.bit();
-                *slot = Some(Label::One(letter));
-            } else {
-                break;
-            }
-        }
-
-        if split.prefix_count > 0 {
-            let mut used_prefix_mask = 0u32;
-            let mut prefix_slot_used = [0u32; ALPHABET_LEN];
-            let mut prefixes = [ALPHABET[0]; ALPHABET_LEN];
-            let mut prefixes_len = 0usize;
-            for &letter in available {
-                if used_single_mask & letter.bit() == 0 && prefixes_len < split.prefix_count {
-                    prefixes[prefixes_len] = letter;
-                    prefixes_len += 1;
-                    used_prefix_mask |= letter.bit();
-                }
-            }
-            assert_eq!(
-                prefixes_len, split.prefix_count,
-                "remaining available letters cover the prefix budget"
-            );
-            let prefixes = &prefixes[..prefixes_len];
-            assert_eq!(
-                used_single_mask & used_prefix_mask,
-                0,
-                "single-letter labels and two-letter prefixes are disjoint"
-            );
-
-            if !previous_by_id.is_empty() {
-                for (rank, &entry_index) in
-                    matched_indices.iter().enumerate().skip(split.single_count)
-                {
+        let preserved: Vec<Option<Label>> = if previous_by_id.is_empty() {
+            Vec::new()
+        } else {
+            matched_indices
+                .iter()
+                .map(|&entry_index| {
                     let id = self.entries[entry_index].target.id();
-                    if let Some(&Label::Two(first, second)) = previous_by_id.get(&id)
-                        && let Some(prefix_index) =
-                            prefixes.iter().position(|&prefix| prefix == first)
-                        && prefix_slot_used[prefix_index] & second.bit() == 0
-                    {
-                        prefix_slot_used[prefix_index] |= second.bit();
-                        assigned_labels[rank] = Some(Label::Two(first, second));
-                    }
-                }
-            }
-
-            let mut prefix_index = 0usize;
-            let mut second_index = 0usize;
-            for slot in assigned_labels.iter_mut().skip(split.single_count) {
-                if slot.is_some() {
-                    continue;
-                }
-                while prefix_index < prefixes.len() {
-                    while second_index < ALPHABET_LEN
-                        && prefix_slot_used[prefix_index] & ALPHABET[second_index].bit() != 0
-                    {
-                        second_index += 1;
-                    }
-                    if second_index < ALPHABET_LEN {
-                        break;
-                    }
-                    prefix_index += 1;
-                    second_index = 0;
-                }
-                if prefix_index < prefixes.len() {
-                    let first = prefixes[prefix_index];
-                    let second = ALPHABET[second_index];
-                    prefix_slot_used[prefix_index] |= second.bit();
-                    second_index += 1;
-                    *slot = Some(Label::Two(first, second));
-                } else {
-                    break;
-                }
-            }
-        }
+                    previous_by_id.get(&id).copied()
+                })
+                .collect()
+        };
+        let assigned_labels = assign_labels(count, excluded, &preserved);
 
         assert_eq!(matched_indices.len(), assigned_labels.len());
         for (&entry_index, label) in matched_indices.iter().zip(assigned_labels) {
@@ -918,6 +797,180 @@ impl Session {
             );
         }
     }
+}
+
+#[must_use]
+pub(crate) fn assign_labels(
+    count: usize,
+    excluded: u32,
+    preserved: &[Option<Label>],
+) -> Vec<Option<Label>> {
+    assert!(count <= TARGETS_MAX);
+    assert!(
+        preserved.is_empty() || preserved.len() == count,
+        "preserved labels either match target count or are empty"
+    );
+    let mut available = [ALPHABET[0]; ALPHABET_LEN];
+    let mut available_len = 0usize;
+    for letter in ALPHABET {
+        if excluded & letter.bit() == 0 {
+            available[available_len] = letter;
+            available_len += 1;
+        }
+    }
+    assert!(available_len <= ALPHABET_LEN);
+    let available = &available[..available_len];
+    let mut assigned_labels = vec![None; count];
+    if count == 0 || available.is_empty() {
+        return assigned_labels;
+    }
+    let split = label_split(count, available.len());
+    assert_eq!(
+        split.single_count + split.prefix_count,
+        available.len().min(count),
+        "single and prefix slots partition the used alphabet letters"
+    );
+
+    let mut used_single_mask = 0u32;
+    if !preserved.is_empty() {
+        let mut single_taken = 0usize;
+        for (rank, previous_label) in preserved.iter().enumerate().take(split.single_count) {
+            if let Some(Label::One(letter)) = previous_label
+                && available.contains(letter)
+                && used_single_mask & letter.bit() == 0
+            {
+                used_single_mask |= letter.bit();
+                assigned_labels[rank] = Some(Label::One(*letter));
+                single_taken += 1;
+            }
+        }
+        assert!(
+            single_taken <= split.single_count,
+            "preserved single labels stay within single budget"
+        );
+    }
+
+    let mut next_available = 0usize;
+    for slot in assigned_labels.iter_mut().take(split.single_count) {
+        if slot.is_some() {
+            continue;
+        }
+        while next_available < available.len()
+            && used_single_mask & available[next_available].bit() != 0
+        {
+            next_available += 1;
+        }
+        if next_available < available.len() {
+            let letter = available[next_available];
+            next_available += 1;
+            used_single_mask |= letter.bit();
+            *slot = Some(Label::One(letter));
+        } else {
+            break;
+        }
+    }
+
+    if split.prefix_count > 0 {
+        let mut used_prefix_mask = 0u32;
+        let mut prefix_slot_used = [0u32; ALPHABET_LEN];
+        let mut prefixes = [ALPHABET[0]; ALPHABET_LEN];
+        let mut prefixes_len = 0usize;
+        for &letter in available {
+            if used_single_mask & letter.bit() == 0 && prefixes_len < split.prefix_count {
+                prefixes[prefixes_len] = letter;
+                prefixes_len += 1;
+                used_prefix_mask |= letter.bit();
+            }
+        }
+        assert_eq!(
+            prefixes_len, split.prefix_count,
+            "remaining available letters cover the prefix budget"
+        );
+        let prefixes = &prefixes[..prefixes_len];
+        assert_eq!(
+            used_single_mask & used_prefix_mask,
+            0,
+            "single-letter labels and two-letter prefixes are disjoint"
+        );
+
+        if !preserved.is_empty() {
+            for (rank, previous_label) in preserved.iter().enumerate().skip(split.single_count) {
+                if let Some(Label::Two(first, second)) = previous_label
+                    && let Some(prefix_index) = prefixes.iter().position(|prefix| prefix == first)
+                    && prefix_slot_used[prefix_index] & second.bit() == 0
+                {
+                    prefix_slot_used[prefix_index] |= second.bit();
+                    assigned_labels[rank] = Some(Label::Two(*first, *second));
+                }
+            }
+        }
+
+        let mut prefix_index = 0usize;
+        let mut second_index = 0usize;
+        for slot in assigned_labels.iter_mut().skip(split.single_count) {
+            if slot.is_some() {
+                continue;
+            }
+            while prefix_index < prefixes.len() {
+                while second_index < ALPHABET_LEN
+                    && prefix_slot_used[prefix_index] & ALPHABET[second_index].bit() != 0
+                {
+                    second_index += 1;
+                }
+                if second_index < ALPHABET_LEN {
+                    break;
+                }
+                prefix_index += 1;
+                second_index = 0;
+            }
+            if prefix_index < prefixes.len() {
+                let first = prefixes[prefix_index];
+                let second = ALPHABET[second_index];
+                prefix_slot_used[prefix_index] |= second.bit();
+                second_index += 1;
+                *slot = Some(Label::Two(first, second));
+            } else {
+                break;
+            }
+        }
+    }
+
+    assert_assigned_label_invariants(&assigned_labels, excluded);
+    assigned_labels
+}
+
+fn assert_assigned_label_invariants(labels: &[Option<Label>], excluded: u32) {
+    assert!(labels.len() <= TARGETS_MAX);
+    let mut single_mask = 0u32;
+    let mut prefix_mask = 0u32;
+    let mut two_masks = [0u32; ALPHABET_LEN];
+    for label in labels.iter().flatten() {
+        let first = label.first();
+        assert_eq!(
+            excluded & first.bit(),
+            0,
+            "flash label never collides with a continuation letter"
+        );
+        match *label {
+            Label::One(letter) => {
+                let bit = letter.bit();
+                assert_eq!(single_mask & bit, 0, "single flash labels are unique");
+                single_mask |= bit;
+            }
+            Label::Two(first, second) => {
+                let first_bit = first.bit();
+                let second_bit = second.bit();
+                assert_eq!(
+                    two_masks[first.index()] & second_bit,
+                    0,
+                    "two-letter labels are unique"
+                );
+                two_masks[first.index()] |= second_bit;
+                prefix_mask |= first_bit;
+            }
+        }
+    }
+    assert_eq!(single_mask & prefix_mask, 0, "flash labels are prefix-free");
 }
 
 fn label_split(target_count: usize, available_count: usize) -> LabelSplit {

@@ -312,12 +312,58 @@ impl Copied {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowsRead {
+    pub size: Size,
+    pub scrollback: u32,
+    pub from: u32,
+    pub lines: Vec<Line>,
+}
+
+impl RowsRead {
+    pub fn heard(response: api::ReadRowsResponse) -> Result<RowsRead, String> {
+        let size = size_heard("read rows", response.size)?;
+        let max = usize::try_from(lune_protocol::MUX_READ_ROWS_MAX)
+            .expect("MUX_READ_ROWS_MAX fits in usize");
+        if response.lines.len() > max {
+            return Err(format!(
+                "read rows returned {} lines, over the limit of {max}",
+                response.lines.len()
+            ));
+        }
+        let total_rows = u64::from(response.scrollback) + u64::from(size.rows.get());
+        if !response.lines.is_empty() {
+            let end = u64::from(response.from) + (response.lines.len() as u64);
+            if end > total_rows {
+                return Err(format!(
+                    "read rows returned {}..{end}, past {total_rows} total rows",
+                    response.from
+                ));
+            }
+        }
+        let lines = response
+            .lines
+            .into_iter()
+            .map(|line| Line::heard(Some(line), size.columns))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(lines.len() <= max);
+        Ok(RowsRead {
+            size,
+            scrollback: response.scrollback,
+            from: response.from,
+            lines,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parts {
     pub terminal: TerminalKey,
     pub size: Size,
     pub rows: Rows,
     pub cursor: Option<Cursor>,
     pub tracks_mouse: bool,
+    pub scrolled_back: u32,
+    pub scrollback: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +373,8 @@ pub struct Frame {
     rows: Rows,
     cursor: Option<Cursor>,
     tracks_mouse: bool,
+    scrolled_back: u32,
+    scrollback: u32,
 }
 
 impl Frame {
@@ -382,7 +430,30 @@ impl Frame {
             rows,
             cursor,
             tracks_mouse,
+            scrolled_back: 0,
+            scrollback: 0,
         })
+    }
+
+    pub fn with_scrollback(mut self, scrolled_back: u32, scrollback: u32) -> Result<Frame, String> {
+        if scrolled_back > scrollback {
+            return Err(format!(
+                "a frame is {scrolled_back} lines back of the {scrollback} it keeps"
+            ));
+        }
+        self.scrolled_back = scrolled_back;
+        self.scrollback = scrollback;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn scrolled_back(&self) -> u32 {
+        self.scrolled_back
+    }
+
+    #[must_use]
+    pub fn scrollback(&self) -> u32 {
+        self.scrollback
     }
 
     #[must_use]
@@ -408,6 +479,8 @@ impl Frame {
             rows: self.rows,
             cursor: self.cursor,
             tracks_mouse: self.tracks_mouse,
+            scrolled_back: self.scrolled_back,
+            scrollback: self.scrollback,
         }
     }
 
@@ -479,6 +552,8 @@ impl Frame {
             rows,
             cursor,
             tracks_mouse: frame.mouse_tracking,
+            scrolled_back: frame.scrolled_back,
+            scrollback: frame.scrollback,
         })
     }
 }

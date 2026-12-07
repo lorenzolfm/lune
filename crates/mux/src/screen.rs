@@ -613,6 +613,25 @@ impl Screen {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    pub fn read_rows(&self, from: usize, count: usize) -> Result<Vec<Line>, Error> {
+        let scrollback = self.scrollback();
+        let (columns, rows) = self.size.get();
+        let total = scrollback.saturating_add(usize::from(rows));
+        if from >= total || count == 0 {
+            return Ok(Vec::new());
+        }
+        let end = from.saturating_add(count).min(total);
+        let expected = end - from;
+        let terminal = self.answering.terminal();
+        let mut lines = Vec::with_capacity(expected);
+        for row_index in from..end {
+            let y = u32::try_from(row_index).map_err(|_| Error::InvalidValue)?;
+            lines.push(read_row(terminal, columns, y)?);
+        }
+        assert_eq!(lines.len(), expected);
+        Ok(lines)
+    }
+
     pub fn looked(&self) -> Result<Looked, Error> {
         let terminal = self.answering.terminal();
         let mut formatter = shown_only(terminal)?;
@@ -809,6 +828,125 @@ fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
     Ok(style)
 }
 
+fn classify_cell(
+    wide: CellWide,
+    text: String,
+    column: usize,
+    column_count: usize,
+    spacer_owed: &mut bool,
+    padded: &mut bool,
+) -> CellGlyph {
+    assert_eq!(
+        *spacer_owed,
+        wide == CellWide::SpacerTail,
+        "{wide:?} in column {column}"
+    );
+    *spacer_owed = wide == CellWide::Wide;
+    match wide {
+        CellWide::Narrow => match Grapheme::sanitized(text) {
+            None => CellGlyph::One(Glyph::Blank),
+            Some(grapheme) => CellGlyph::One(Glyph::Narrow(grapheme)),
+        },
+        CellWide::Wide => {
+            assert!(!text.is_empty(), "a wide cell that shows nothing");
+            match Grapheme::sanitized(text) {
+                None => CellGlyph::TwoBlanks,
+                Some(grapheme) => CellGlyph::One(Glyph::Wide(grapheme)),
+            }
+        }
+        CellWide::SpacerTail => {
+            assert!(text.is_empty(), "a spacer that shows {text:?}");
+            CellGlyph::None
+        }
+        CellWide::SpacerHead => {
+            assert_eq!(column + 1, column_count, "padding in column {column}");
+            assert!(text.is_empty(), "padding that shows {text:?}");
+            *padded = true;
+            CellGlyph::None
+        }
+    }
+}
+
+fn finish_line(
+    kept: Vec<Cell>,
+    column: usize,
+    column_count: usize,
+    wraps: bool,
+    padded: bool,
+) -> Line {
+    assert_eq!(column, column_count);
+    assert!(
+        wraps || !padded,
+        "a wide glyph wraps early only out of a row that wraps"
+    );
+    let ending = match (padded, wraps) {
+        (true, _) => Ending::WrapsWide,
+        (false, true) => Ending::Wraps,
+        (false, false) => Ending::Here,
+    };
+    assert_eq!(
+        kept.iter().map(|cell| cell.glyph.columns()).sum::<usize>()
+            + usize::from(ending == Ending::WrapsWide),
+        column_count,
+    );
+    Line {
+        cells: kept,
+        ending,
+    }
+}
+
+fn read_row(terminal: &Terminal<'_, '_>, columns: u16, y: u32) -> Result<Line, Error> {
+    let column_count = usize::from(columns);
+    let mut kept = Vec::with_capacity(column_count);
+    let mut spacer_owed = false;
+    let mut padded = false;
+    let mut wraps = false;
+    let mut stack_buf = ['\0'; 16];
+    for x in 0..columns {
+        let grid_ref = terminal.grid_ref(Point::Screen(Coordinate { x, y }))?;
+        if x == 0 {
+            wraps = grid_ref.row()?.is_wrapped()?;
+        }
+        let wide = grid_ref.cell()?.wide()?;
+        let text = match grid_ref.graphemes(&mut stack_buf) {
+            Ok(0) => String::new(),
+            Ok(len) => stack_buf[..len].iter().collect(),
+            Err(Error::OutOfSpace { required }) => {
+                let mut heap_buf = vec!['\0'; required];
+                let len = grid_ref.graphemes(&mut heap_buf)?;
+                heap_buf[..len].iter().collect()
+            }
+            Err(error) => return Err(error),
+        };
+        let glyph = classify_cell(
+            wide,
+            text,
+            usize::from(x),
+            column_count,
+            &mut spacer_owed,
+            &mut padded,
+        );
+        match glyph {
+            CellGlyph::None => {}
+            CellGlyph::One(glyph) => kept.push(Cell {
+                glyph,
+                style: Style::default(),
+            }),
+            CellGlyph::TwoBlanks => {
+                kept.push(Cell {
+                    glyph: Glyph::Blank,
+                    style: Style::default(),
+                });
+                kept.push(Cell {
+                    glyph: Glyph::Blank,
+                    style: Style::default(),
+                });
+            }
+        }
+    }
+    Ok(finish_line(kept, column_count, column_count, wraps, padded))
+}
+
 fn line(
     cells: &mut CellIteration<'static, '_>,
     column_count: usize,
@@ -823,35 +961,14 @@ fn line(
         let mut text = String::new();
         cell.graphemes_utf8(&mut text)?;
         let wide = cell.raw_cell()?.wide()?;
-        assert_eq!(
-            spacer_owed,
-            wide == CellWide::SpacerTail,
-            "{wide:?} in column {column}"
+        let glyph = classify_cell(
+            wide,
+            text,
+            column,
+            column_count,
+            &mut spacer_owed,
+            &mut padded,
         );
-        spacer_owed = wide == CellWide::Wide;
-        let glyph = match wide {
-            CellWide::Narrow => match Grapheme::sanitized(text) {
-                None => CellGlyph::One(Glyph::Blank),
-                Some(grapheme) => CellGlyph::One(Glyph::Narrow(grapheme)),
-            },
-            CellWide::Wide => {
-                assert!(!text.is_empty(), "a wide cell that shows nothing");
-                match Grapheme::sanitized(text) {
-                    None => CellGlyph::TwoBlanks,
-                    Some(grapheme) => CellGlyph::One(Glyph::Wide(grapheme)),
-                }
-            }
-            CellWide::SpacerTail => {
-                assert!(text.is_empty(), "a spacer that shows {text:?}");
-                CellGlyph::None
-            }
-            CellWide::SpacerHead => {
-                assert_eq!(column + 1, column_count, "padding in column {column}");
-                assert!(text.is_empty(), "padding that shows {text:?}");
-                padded = true;
-                CellGlyph::None
-            }
-        };
         match glyph {
             CellGlyph::None => {}
             CellGlyph::One(glyph) => {
@@ -872,25 +989,7 @@ fn line(
         }
         column += 1;
     }
-    assert_eq!(column, column_count);
-    assert!(
-        wraps || !padded,
-        "a wide glyph wraps early only out of a row that wraps"
-    );
-    let ending = match (padded, wraps) {
-        (true, _) => Ending::WrapsWide,
-        (false, true) => Ending::Wraps,
-        (false, false) => Ending::Here,
-    };
-    assert_eq!(
-        kept.iter().map(|cell| cell.glyph.columns()).sum::<usize>()
-            + usize::from(ending == Ending::WrapsWide),
-        column_count,
-    );
-    Ok(Line {
-        cells: kept,
-        ending,
-    })
+    Ok(finish_line(kept, column, column_count, wraps, padded))
 }
 
 #[cfg(test)]
@@ -1811,5 +1910,68 @@ mod tests {
         assert!(cells.iter().any(|cell| cell.glyph == wide("👍")));
         let wire = crate::frame::line_said(&drawn.view().lines()[0]);
         assert_eq!(wire.glyphs.len(), cells.len());
+    }
+
+    #[test]
+    fn read_rows_matches_drawn_and_scrolled_across_scrollback_and_wide_glyphs() {
+        let mut screen = scrolling(8, 3);
+        let payload = concat!(
+            "line01\r\n",
+            "a中b👍c\r\n",
+            "1234567中\r\n",
+            "line04\r\n",
+            "line05\r\n",
+            "line06\r\n",
+            "bottom"
+        );
+        assert_eq!(answered(&mut screen, payload.as_bytes()), b"");
+        let scrollback = screen.scrollback();
+        assert!(scrollback >= 4, "scrollback has {scrollback} rows");
+        let total = scrollback + 3;
+        let all = screen.read_rows(0, total).unwrap();
+        assert_eq!(all.len(), total);
+
+        let drawn = screen.drawn().unwrap().view().lines().to_vec();
+        for (offset, expected) in drawn.iter().enumerate() {
+            let actual = &all[scrollback + offset];
+            assert_eq!(actual.ending(), expected.ending());
+            let actual_glyphs: Vec<&Glyph> = actual.cells().iter().map(|c| &c.glyph).collect();
+            let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
+            assert_eq!(actual_glyphs, expected_glyphs);
+        }
+
+        let scrolled = screen.scrolled(scrollback).unwrap().lines().to_vec();
+        for (offset, expected) in scrolled.iter().enumerate() {
+            let actual = &all[offset];
+            assert_eq!(actual.ending(), expected.ending());
+            let actual_glyphs: Vec<&Glyph> = actual.cells().iter().map(|c| &c.glyph).collect();
+            let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
+            assert_eq!(actual_glyphs, expected_glyphs);
+        }
+
+        assert_eq!(screen.read_rows(total, 5).unwrap(), []);
+        assert_eq!(screen.read_rows(total - 2, 10).unwrap().len(), 2);
+        assert_eq!(screen.read_rows(0, 0).unwrap(), []);
+    }
+
+    #[test]
+    fn read_rows_works_on_alternate_screen() {
+        let mut screen = scrolling(10, 3);
+        assert_eq!(
+            answered(
+                &mut screen,
+                b"p1\r\np2\r\np3\r\np4\r\np5\x1b[?1049halt1\r\nalt2"
+            ),
+            b""
+        );
+        assert_eq!(screen.scrollback(), 0);
+        let rows = screen.read_rows(0, 10).unwrap();
+        assert_eq!(rows.len(), 3);
+        let drawn = screen.drawn().unwrap().view().lines().to_vec();
+        for (actual, expected) in rows.iter().zip(&drawn) {
+            let actual_glyphs: Vec<&Glyph> = actual.cells().iter().map(|c| &c.glyph).collect();
+            let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
+            assert_eq!(actual_glyphs, expected_glyphs);
+        }
     }
 }

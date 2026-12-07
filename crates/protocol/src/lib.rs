@@ -99,6 +99,10 @@ pub const MUX_ENV_NAME_BYTES_MAX: usize = 128;
 
 pub const MUX_ENV_VALUE_BYTES_MAX: usize = 16 * 1024;
 
+pub const MUX_READ_ROWS_MAX: u32 = 512;
+
+pub const MUX_READ_ROWS_BYTES_MAX: usize = 8 * 1024 * 1024;
+
 pub const RPC_MESSAGE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 pub const LISTING_CHILDREN_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -138,6 +142,9 @@ const _: () = assert!(MUX_ENV_VALUE_BYTES_MAX > 0);
 const _: () = assert!(
     MUX_ENV_VARS_MAX * (MUX_ENV_NAME_BYTES_MAX + MUX_ENV_VALUE_BYTES_MAX) < RPC_MESSAGE_BYTES_MAX
 );
+const _: () = assert!(MUX_READ_ROWS_MAX > 0);
+const _: () = assert!(MUX_READ_ROWS_BYTES_MAX > 0);
+const _: () = assert!(MUX_READ_ROWS_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
 
 #[allow(
     clippy::allow_attributes,

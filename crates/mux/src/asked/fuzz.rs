@@ -11,8 +11,8 @@ use prost::Message as _;
 
 use crate::api;
 use crate::asked::{
-    self, Dumped, Input, Launch, Opens, PRESSED_MAX, Press, SHOWN_MAX, SIDE_MAX, Size, Tag,
-    TerminalKey, ViewerHeard,
+    self, Dumped, Input, Launch, Opens, PRESSED_MAX, Press, READ_ROWS_MAX, ReadRows, SHOWN_MAX,
+    SIDE_MAX, Size, Tag, TerminalKey, ViewerHeard,
 };
 use crate::serve::MESSAGE_BYTES_MAX;
 
@@ -109,6 +109,16 @@ fn corpus() -> Vec<Vec<u8>> {
     let decoded_look = api::LookRequest::decode(look_bytes.as_slice()).unwrap();
     assert!(TerminalKey::parse("terminal", decoded_look.terminal).is_ok());
     push_checked(look_bytes);
+
+    let read_rows_bytes = api::ReadRowsRequest {
+        terminal: Some(valid_key()),
+        from: 0,
+        count: 64,
+    }
+    .encode_to_vec();
+    let decoded_read_rows = api::ReadRowsRequest::decode(read_rows_bytes.as_slice()).unwrap();
+    assert!(ReadRows::parse(decoded_read_rows).is_ok());
+    push_checked(read_rows_bytes);
 
     let press_bytes = api::PressRequest {
         terminal: Some(valid_key()),
@@ -385,6 +395,20 @@ fn fuzz_all_requests(seed: u64, iteration: usize, bytes: &[u8]) {
         };
         if let Ok(request) = api::LookRequest::decode(bytes) {
             let _ = TerminalKey::parse("terminal", request.terminal);
+        }
+    }
+    {
+        let _guard = SeedGuard {
+            suite: SUITE_NAME,
+            seed,
+            iteration,
+            target: "ReadRowsRequest",
+            bytes,
+        };
+        if let Ok(request) = api::ReadRowsRequest::decode(bytes)
+            && let Ok(read) = ReadRows::parse(request)
+        {
+            assert!((1..=READ_ROWS_MAX).contains(&read.count));
         }
     }
     {

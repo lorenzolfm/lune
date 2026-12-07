@@ -31,7 +31,7 @@ use tonic::{Code, Response, Status, Streaming};
 use tower::service_fn;
 
 use super::api::{self, mux_client::MuxClient};
-use super::frames::{colours, size_heard};
+use super::frames::{RowsRead, colours, size_heard};
 use super::in_no_terminal;
 use crate::changes::Unchanged;
 use crate::client::Within;
@@ -1238,6 +1238,38 @@ impl Terminals {
 
     pub fn text(&self, key: TerminalKey) -> Result<String, Failure> {
         Ok(Self::dump(key, api::Dumped::Text)?.text)
+    }
+
+    pub fn read_rows(&self, key: TerminalKey, from: u32, count: u32) -> Result<RowsRead, Failure> {
+        let request = api::ReadRowsRequest {
+            terminal: Some(key.said()),
+            from,
+            count,
+        };
+        let asked =
+            server_blocking()?.ask(|mut client| async move { client.read_rows(request).await });
+        let response = asked.map_err(|status| refused(&status))?;
+        RowsRead::heard(response).map_err(Failure::Own)
+    }
+
+    pub fn read_rows_at(
+        socket: &Path,
+        key: TerminalKey,
+        from: u32,
+        count: u32,
+    ) -> Result<RowsRead, Failure> {
+        let request = api::ReadRowsRequest {
+            terminal: Some(key.said()),
+            from,
+            count,
+        };
+        let server = tasks::shared()
+            .block_on(Server::here_at(socket))?
+            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
+        let response = server
+            .ask(|mut client| async move { client.read_rows(request).await })
+            .map_err(|status| refused(&status))?;
+        RowsRead::heard(response).map_err(Failure::Own)
     }
 
     fn dump(key: TerminalKey, dumped: api::Dumped) -> Result<api::DumpResponse, Failure> {

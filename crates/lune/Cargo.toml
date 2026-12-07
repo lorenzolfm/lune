@@ -52,9 +52,11 @@ ksni = { version = "0.3.8", default-features = false, features = ["tokio"] }
 zbus = { version = "6.2.1", default-features = false, features = ["proxy", "tokio"] }
 
 [dev-dependencies]
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 lune-waits = { path = "../waits" }
 rustix = { version = "1.1.4", features = ["net", "pty"] }
 tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }
 
 [lints]
 workspace = true

@@ -69,6 +69,7 @@ mod terminate;
 mod toasts;
 mod tray;
 mod viewed;
+pub mod visual;
 mod voice;
 mod voiced;
 mod watch;
