@@ -16,7 +16,7 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::api::{self, mux_server};
-use crate::asked::{self, Dumped, Opens, Press, Size, TerminalKey, ViewerHeard};
+use crate::asked::{self, Dumped, Opens, Press, ReadRows, Size, TerminalKey, ViewerHeard};
 use crate::folder::Claim;
 use crate::id::ClientId;
 use crate::leader::GRACE;
@@ -69,6 +69,30 @@ impl mux_server::Mux for Service {
         handle.send(ToTerminal::Look(answer)).await;
         let Looked { text, shown } = answered.await.map_err(|_| ended(key))??;
         Ok(Response::new(api::Looked { text, shown }))
+    }
+
+    async fn read_rows(
+        &self,
+        request: Request<api::ReadRowsRequest>,
+    ) -> Answer<api::ReadRowsResponse> {
+        let ReadRows {
+            terminal,
+            from,
+            count,
+            expected_epoch,
+        } = ReadRows::parse(request.into_inner())?;
+        let handle = self.mux.terminal(terminal)?;
+        let (answer, answered) = oneshot::channel();
+        handle
+            .send(ToTerminal::ReadRows {
+                from,
+                count,
+                expected_epoch,
+                answer,
+            })
+            .await;
+        let read = answered.await.map_err(|_| ended(terminal))??;
+        Ok(Response::new(read))
     }
 
     async fn press(&self, request: Request<api::PressRequest>) -> Answer<api::PressResponse> {

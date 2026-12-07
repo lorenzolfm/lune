@@ -25,7 +25,7 @@ use lune_protocol::{
 use prost::Message as _;
 
 use super::api;
-use super::frames::{Frame, Line, Rows, SIDE_MAX, Shows, size_heard};
+use super::frames::{Frame, Line, Rows, RowsRead, SIDE_MAX, Shows, size_heard};
 use super::server::{Heard, Is, Shown, heard, tags_of, terminals};
 use super::viewer::{ViewerEvent, to_viewer_heard};
 use crate::release;
@@ -410,6 +410,35 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
     assert_eq!(decoded_looked.shown, 12);
     push_checked(looked_bytes);
 
+    let read_rows_bytes = api::ReadRowsResponse {
+        size: Some(api::Size {
+            columns: 2,
+            rows: 1,
+        }),
+        scrollback: 5,
+        from: 0,
+        lines: vec![api::Line {
+            glyphs: vec![
+                api::Glyph {
+                    shows: Some(api::glyph::Shows::Narrow(api::Narrow {
+                        grapheme: "a".to_owned(),
+                    })),
+                    style: None,
+                },
+                api::Glyph {
+                    shows: Some(api::glyph::Shows::Blank(api::Blank {})),
+                    style: None,
+                },
+            ],
+            ending: api::Ending::Here.into(),
+        }],
+        epoch: 1,
+    }
+    .encode_to_vec();
+    let decoded_read_rows = api::ReadRowsResponse::decode(read_rows_bytes.as_slice()).unwrap();
+    assert!(RowsRead::heard(decoded_read_rows).is_ok());
+    push_checked(read_rows_bytes);
+
     let info_bytes = api::InfoResponse {
         version: "0.3.0".to_owned(),
         built: Some(1_793_301_121),
@@ -464,6 +493,8 @@ fn assert_frame_bounds(frame: &Frame, wire_len: usize) {
     let (columns, rows) = frame.size().get();
     assert!((1..=SIDE_MAX).contains(&columns));
     assert!((1..=SIDE_MAX).contains(&rows));
+    assert!(frame.scrolled_back() <= frame.scrollback());
+    assert!(frame.scrollback().checked_add(u32::from(rows)).is_some());
     match frame.rows() {
         Rows::Whole(lines) => {
             assert_eq!(lines.len(), usize::from(rows));
@@ -618,6 +649,29 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
         if let Ok(response) = api::Looked::decode(bytes) {
             assert!(response.text.len() <= wire_len);
             let _ = Shown::of(response.shown);
+        }
+    }
+    {
+        let _guard = SeedGuard {
+            suite: SUITE_NAME,
+            seed,
+            iteration,
+            target: "ReadRowsResponse",
+            bytes,
+        };
+        if let Ok(response) = api::ReadRowsResponse::decode(bytes)
+            && let Ok(read) = RowsRead::heard(response)
+        {
+            let (columns, rows) = read.size().get();
+            assert!((1..=SIDE_MAX).contains(&columns));
+            assert!((1..=SIDE_MAX).contains(&rows));
+            assert!(read.scrollback() <= lune_protocol::MUX_SCROLLBACK_ROWS_MAX);
+            assert!(
+                read.lines().len() <= usize::try_from(lune_protocol::MUX_READ_ROWS_MAX).unwrap()
+            );
+            for line in read.lines() {
+                assert_line_bounds(line, read.size().columns.get(), wire_len);
+            }
         }
     }
     {

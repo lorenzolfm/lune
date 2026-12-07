@@ -781,6 +781,112 @@ fn a_viewer_back_at_the_bottom_sees_what_was_written_while_it_looked_back() {
 }
 
 #[test]
+fn read_rows_returns_scrollback_and_active_rows_and_validates_count() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let key = new_terminal(
+            &mut mux,
+            script(THIRTY_LINES, api::Ends::Holds),
+            b"t",
+            size(20, 5),
+        )
+        .await;
+        let mut viewer = Viewer::new(&mut mux).await;
+        viewer.show(&[key]).await;
+        viewer.until_row(key.id, "line30").await;
+
+        let missing_from = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: None,
+                count: 10,
+                expected_epoch: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_from.code(), tonic::Code::InvalidArgument);
+
+        let bad_zero = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: Some(0),
+                count: 0,
+                expected_epoch: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_zero.code(), tonic::Code::InvalidArgument);
+
+        let bad_over = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: Some(0),
+                count: lune_protocol::MUX_READ_ROWS_MAX + 1,
+                expected_epoch: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_over.code(), tonic::Code::InvalidArgument);
+
+        let response = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: Some(0),
+                count: 100,
+                expected_epoch: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.from, 0);
+        assert!(response.scrollback >= 25);
+        assert!(response.epoch > 0);
+        assert_eq!(
+            response.lines.len(),
+            usize::try_from(response.scrollback).unwrap() + 5
+        );
+
+        let matching_epoch = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: Some(0),
+                count: 10,
+                expected_epoch: Some(response.epoch),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(matching_epoch.epoch, response.epoch);
+
+        let stale_epoch = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: Some(0),
+                count: 10,
+                expected_epoch: Some(response.epoch.wrapping_add(1)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stale_epoch.code(), tonic::Code::Aborted);
+        let row_text = |line: &api::Line| {
+            let mut text = String::new();
+            for glyph in &line.glyphs {
+                match glyph.shows.as_ref().unwrap() {
+                    api::glyph::Shows::Blank(_) => text.push(' '),
+                    api::glyph::Shows::Narrow(n) => text.push_str(&n.grapheme),
+                    api::glyph::Shows::Wide(w) => text.push_str(&w.grapheme),
+                }
+            }
+            text.trim_end().to_owned()
+        };
+        assert_eq!(row_text(&response.lines[0]), "line1");
+        assert_eq!(row_text(&response.lines[9]), "line10");
+        assert_eq!(row_text(&response.lines[29]), "line30");
+    });
+}
+
+#[test]
 fn rapid_title_changes_before_exit_still_list_the_last_title() {
     run(async {
         let server = Server::start().await;

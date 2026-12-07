@@ -7,7 +7,9 @@ use crossterm::event::{
 };
 use lune_domain::mux::TerminalKey;
 use luned::mux::own::api;
-use luned::mux::own::frames::{self, Cursor, Ending, Frame, Line, Parts, Rows, Shows, Side, Size};
+use luned::mux::own::frames::{
+    self, Cursor, Ending, Frame, Line, Parts, Rows, Scrollback, Shows, Side, Size,
+};
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -205,6 +207,10 @@ impl Row {
         &self.glyphs
     }
 
+    pub(crate) fn columns(&self) -> Side {
+        self.columns
+    }
+
     fn wraps(&self) -> bool {
         self.ending != Ending::Here
     }
@@ -306,6 +312,7 @@ pub(crate) struct Screen {
     lines: Vec<Row>,
     cursor: Option<Cursor>,
     tracks_mouse: bool,
+    scrollback: Scrollback,
 }
 
 impl Screen {
@@ -321,7 +328,10 @@ impl Screen {
         self.tracks_mouse
     }
 
-    #[cfg(test)]
+    pub(crate) fn scrollback_state(&self) -> Scrollback {
+        self.scrollback
+    }
+
     pub(crate) fn lines(&self) -> &[Row] {
         &self.lines
     }
@@ -336,6 +346,7 @@ impl Screen {
             rows,
             cursor,
             tracks_mouse,
+            scrollback,
         } = frame.into_parts();
         match rows {
             Rows::Whole(lines) => {
@@ -343,6 +354,7 @@ impl Screen {
                     && previous.size == size
                     && previous.cursor == cursor
                     && previous.tracks_mouse == tracks_mouse
+                    && previous.scrollback == scrollback
                     && previous.lines.len() == lines.len()
                     && previous
                         .lines
@@ -358,6 +370,7 @@ impl Screen {
                     lines,
                     cursor,
                     tracks_mouse,
+                    scrollback,
                 };
                 let was = screens.insert(terminal, screen).map(|old| old.size);
                 Ok(if was == Some(size) {
@@ -375,12 +388,15 @@ impl Screen {
                     let (had, sides) = (sides(screen.size), sides(size));
                     return Err(format!("a frame of {sides} changes the rows of {had}"));
                 }
-                let mut changed = screen.cursor != cursor || screen.tracks_mouse != tracks_mouse;
+                let mut changed = screen.cursor != cursor
+                    || screen.tracks_mouse != tracks_mouse
+                    || screen.scrollback != scrollback;
                 for (index, line) in rows {
                     changed |= screen.lines[usize::from(index)].replace_if_changed(line);
                 }
                 screen.cursor = cursor;
                 screen.tracks_mouse = tracks_mouse;
+                screen.scrollback = scrollback;
                 Ok(if changed {
                     Applied::Kept
                 } else {
@@ -800,27 +816,19 @@ pub(crate) fn text(screen: &Screen, selection: Selection) -> String {
         let Some(line) = screen.lines.get(usize::from(row)) else {
             break;
         };
-        let from = if row == first.row { first.column } else { 0 };
-        let to = if row == last.row {
-            last.column
-        } else {
-            u16::MAX
+        let span = match (row == first.row, row == last.row) {
+            (true, true) => crate::visual::ColumnSpan::Between(
+                crate::visual::ColumnRange::new(first.column, last.column)
+                    .expect("selection ends are ordered"),
+            ),
+            (true, false) => crate::visual::ColumnSpan::From(first.column),
+            (false, true) => crate::visual::ColumnSpan::To(last.column),
+            (false, false) => crate::visual::ColumnSpan::Full,
         };
-        let mut said = String::new();
-        let mut column: u16 = 0;
-        for glyph in line.glyphs() {
-            let end = column + glyph.shows.columns() - 1;
-            if end >= from && column <= to {
-                match &glyph.shows {
-                    Shows::Blank => said.push(' '),
-                    Shows::Narrow(grapheme) | Shows::Wide(grapheme) => {
-                        said.push_str(grapheme.as_str());
-                    }
-                }
-            }
-            column = end + 1;
-        }
-        rows.push(said.trim_end().to_owned());
+        rows.push(crate::visual::slice_shows_text(
+            line.glyphs().iter().map(|glyph| &glyph.shows),
+            span,
+        ));
     }
     rows.join("\n")
 }
@@ -1317,6 +1325,7 @@ mod tests {
             lines: rows,
             cursor: None,
             tracks_mouse: false,
+            scrollback: Scrollback::ZERO,
         };
         let selection = |from, to| Selection { from, to };
         assert_eq!(text(&screen, selection(spot(0, 1), spot(1, 0))), "b日\nc");
@@ -1345,6 +1354,7 @@ mod tests {
             lines: lines.collect(),
             cursor: None,
             tracks_mouse: false,
+            scrollback: Scrollback::ZERO,
         }
     }
 
@@ -1464,6 +1474,7 @@ mod tests {
                 lines,
                 cursor: None,
                 tracks_mouse: false,
+                scrollback: Scrollback::ZERO,
             }
         };
         let ends_wide = screen(
@@ -1551,6 +1562,7 @@ mod tests {
             lines: rows,
             cursor: None,
             tracks_mouse: false,
+            scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
         draw_screen(&mut buffer, Rect::new(1, 0, 5, 1), &screen, None, None);
@@ -1615,6 +1627,7 @@ mod tests {
             lines: vec![line(glyphs)],
             cursor: None,
             tracks_mouse: false,
+            scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
         buffer[(0, 0)].set_symbol("!");
@@ -1709,6 +1722,7 @@ mod tests {
             lines: vec![row],
             cursor: None,
             tracks_mouse: false,
+            scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
         draw_screen(&mut buffer, Rect::new(0, 0, 4, 1), &screen, None, None);

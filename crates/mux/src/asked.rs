@@ -5,6 +5,7 @@ use std::path::Path;
 
 use libghostty_vt::key::{self as keys, Mods};
 use libghostty_vt::mouse;
+use lune_protocol::ReadRowsCount;
 use lune_protocol::env::{EnvListError, EnvVarError, MuxEnv};
 use lune_protocol::made::Made;
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
@@ -20,6 +21,8 @@ pub const SIDE_MAX: u16 = 1000;
 pub const SHOWN_MAX: usize = 1024;
 
 pub const PRESSED_MAX: usize = 64;
+
+pub const READ_ROWS_MAX: u32 = lune_protocol::MUX_READ_ROWS_MAX;
 
 pub const ENV_VARS_MAX: usize = lune_protocol::MUX_ENV_VARS_MAX;
 
@@ -310,6 +313,38 @@ impl Dumped {
                 Err(refused(field, "is not one of SCREEN or TEXT"))
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRows {
+    pub terminal: TerminalKey,
+    pub from: u32,
+    pub count: ReadRowsCount,
+    pub expected_epoch: Option<u64>,
+}
+
+impl ReadRows {
+    pub fn parse(request: api::ReadRowsRequest) -> Result<ReadRows, Status> {
+        let api::ReadRowsRequest {
+            terminal,
+            from,
+            count,
+            expected_epoch,
+        } = request;
+        let terminal = TerminalKey::parse("terminal", terminal)?;
+        let from = present("from", from)?;
+        if count == 0 {
+            return Err(refused("count", "is 0"));
+        }
+        let count = ReadRowsCount::new(count)
+            .ok_or_else(|| refused("count", format_args!("is over {READ_ROWS_MAX}")))?;
+        Ok(ReadRows {
+            terminal,
+            from,
+            count,
+            expected_epoch,
+        })
     }
 }
 

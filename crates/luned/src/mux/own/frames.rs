@@ -311,6 +311,129 @@ impl Copied {
     }
 }
 
+const _: () = assert!(
+    lune_protocol::MUX_SCROLLBACK_ROWS_MAX
+        .checked_add(SIDE_MAX as u32)
+        .is_some()
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scrollback {
+    kept: u32,
+    back: u32,
+}
+
+impl Scrollback {
+    pub const ZERO: Self = Self { kept: 0, back: 0 };
+
+    #[must_use]
+    pub const fn new(kept: u32, back: u32) -> Option<Self> {
+        if kept > lune_protocol::MUX_SCROLLBACK_ROWS_MAX || back > kept {
+            return None;
+        }
+        Some(Self { kept, back })
+    }
+
+    #[must_use]
+    pub const fn kept(self) -> u32 {
+        self.kept
+    }
+
+    #[must_use]
+    pub const fn back(self) -> u32 {
+        self.back
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowsRead {
+    size: Size,
+    scrollback: u32,
+    from: u32,
+    lines: Vec<Line>,
+    epoch: u64,
+}
+
+impl RowsRead {
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    #[must_use]
+    pub const fn scrollback(&self) -> u32 {
+        self.scrollback
+    }
+
+    #[must_use]
+    pub const fn total_rows(&self) -> u32 {
+        self.scrollback + (self.size.rows.get() as u32)
+    }
+
+    #[must_use]
+    pub const fn from(&self) -> u32 {
+        self.from
+    }
+
+    #[must_use]
+    pub fn lines(&self) -> &[Line] {
+        &self.lines
+    }
+
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[must_use]
+    pub fn into_lines(self) -> Vec<Line> {
+        self.lines
+    }
+
+    pub fn heard(response: api::ReadRowsResponse) -> Result<RowsRead, String> {
+        let size = size_heard("read rows", response.size)?;
+        let max = usize::try_from(lune_protocol::MUX_READ_ROWS_MAX)
+            .expect("MUX_READ_ROWS_MAX fits in usize");
+        if response.lines.len() > max {
+            return Err(format!(
+                "read rows returned {} lines, over the limit of {max}",
+                response.lines.len()
+            ));
+        }
+        if response.scrollback > lune_protocol::MUX_SCROLLBACK_ROWS_MAX {
+            return Err(format!(
+                "read rows scrollback {} exceeds {}",
+                response.scrollback,
+                lune_protocol::MUX_SCROLLBACK_ROWS_MAX
+            ));
+        }
+        let total_rows = response.scrollback + u32::from(size.rows.get());
+        if !response.lines.is_empty() {
+            let line_count = u64::try_from(response.lines.len()).expect("lines len fits in u64");
+            let end = u64::from(response.from) + line_count;
+            if end > u64::from(total_rows) {
+                return Err(format!(
+                    "read rows returned {}..{end}, past {total_rows} total rows",
+                    response.from
+                ));
+            }
+        }
+        let lines = response
+            .lines
+            .into_iter()
+            .map(|line| Line::heard(Some(line), size.columns))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(lines.len() <= max);
+        Ok(RowsRead {
+            size,
+            scrollback: response.scrollback,
+            from: response.from,
+            lines,
+            epoch: response.epoch,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parts {
     pub terminal: TerminalKey,
@@ -318,6 +441,7 @@ pub struct Parts {
     pub rows: Rows,
     pub cursor: Option<Cursor>,
     pub tracks_mouse: bool,
+    pub scrollback: Scrollback,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +451,7 @@ pub struct Frame {
     rows: Rows,
     cursor: Option<Cursor>,
     tracks_mouse: bool,
+    scrollback: Scrollback,
 }
 
 impl Frame {
@@ -382,7 +507,29 @@ impl Frame {
             rows,
             cursor,
             tracks_mouse,
+            scrollback: Scrollback::ZERO,
         })
+    }
+
+    #[must_use]
+    pub const fn with_scrollback(mut self, scrollback: Scrollback) -> Frame {
+        self.scrollback = scrollback;
+        self
+    }
+
+    #[must_use]
+    pub const fn scrollback_state(&self) -> Scrollback {
+        self.scrollback
+    }
+
+    #[must_use]
+    pub const fn scrolled_back(&self) -> u32 {
+        self.scrollback.back()
+    }
+
+    #[must_use]
+    pub const fn scrollback(&self) -> u32 {
+        self.scrollback.kept()
     }
 
     #[must_use]
@@ -408,6 +555,7 @@ impl Frame {
             rows: self.rows,
             cursor: self.cursor,
             tracks_mouse: self.tracks_mouse,
+            scrollback: self.scrollback,
         }
     }
 
@@ -430,6 +578,13 @@ impl Frame {
                 frame.scrolled_back, frame.scrollback
             ));
         }
+        let Some(scrollback) = Scrollback::new(frame.scrollback, frame.scrolled_back) else {
+            return Err(format!(
+                "a frame's {} scrollback lines exceed {}",
+                frame.scrollback,
+                lune_protocol::MUX_SCROLLBACK_ROWS_MAX
+            ));
+        };
         let rows = match frame.rows.ok_or("a frame has no rows")? {
             api::frame::Rows::Whole(api::Whole { lines }) => {
                 if lines.len() != usize::from(size.rows.get()) {
@@ -479,6 +634,7 @@ impl Frame {
             rows,
             cursor,
             tracks_mouse: frame.mouse_tracking,
+            scrollback,
         })
     }
 }

@@ -31,7 +31,7 @@ use tonic::{Code, Response, Status, Streaming};
 use tower::service_fn;
 
 use super::api::{self, mux_client::MuxClient};
-use super::frames::{colours, size_heard};
+use super::frames::{RowsRead, colours, size_heard};
 use super::in_no_terminal;
 use crate::changes::Unchanged;
 use crate::client::Within;
@@ -739,6 +739,12 @@ pub struct Looked {
     pub shown: Shown,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowsOutcome {
+    Read(RowsRead),
+    Changed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pressed {
     Done,
@@ -1240,6 +1246,70 @@ impl Terminals {
         Ok(Self::dump(key, api::Dumped::Text)?.text)
     }
 
+    pub fn made_at(
+        socket: &Path,
+        cwd: &Dir,
+        runs: Runs<'_>,
+        tag: Tag,
+        size: Size,
+    ) -> Result<TerminalKey, Failure> {
+        let opens = opens(cwd, runs);
+        let (columns, rows) = size.get();
+        let request = api::NewTerminalRequest {
+            opens: Some(opens),
+            tag: tag.into_bytes(),
+            size: Some(api::Size {
+                columns: columns.into(),
+                rows: rows.into(),
+            }),
+        };
+        let server = tasks::shared()
+            .block_on(Server::here_at(socket))?
+            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
+        let made = server
+            .ask(|mut client| async move { client.new_terminal(request).await })
+            .map_err(|status| refused(&status))?;
+        TerminalKey::read(made.terminal).map_err(Failure::Unread)
+    }
+
+    pub fn read_rows(
+        &self,
+        key: TerminalKey,
+        from: u32,
+        count: lune_protocol::ReadRowsCount,
+        expected_epoch: Option<u64>,
+    ) -> Result<RowsOutcome, Failure> {
+        let server = server_blocking()?;
+        read_rows_with(&server, key, from, count, expected_epoch)
+    }
+
+    pub fn read_rows_at(
+        socket: &Path,
+        key: TerminalKey,
+        from: u32,
+        count: lune_protocol::ReadRowsCount,
+        expected_epoch: Option<u64>,
+    ) -> Result<RowsOutcome, Failure> {
+        let server = tasks::shared()
+            .block_on(Server::here_at(socket))?
+            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
+        read_rows_with(&server, key, from, count, expected_epoch)
+    }
+
+    pub fn closed_at(socket: &Path, key: TerminalKey) -> Result<(), Failure> {
+        let server = tasks::shared()
+            .block_on(Server::here_at(socket))?
+            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
+        let request = api::CloseTerminalRequest {
+            terminal: Some(key.said()),
+        };
+        match server.ask(|mut client| async move { client.close_terminal(request).await }) {
+            Ok(_) => Ok(()),
+            Err(status) if status.code() == Code::NotFound => Ok(()),
+            Err(status) => Err(refused(&status)),
+        }
+    }
+
     fn dump(key: TerminalKey, dumped: api::Dumped) -> Result<api::DumpResponse, Failure> {
         let request = api::DumpRequest {
             dumped: dumped.into(),
@@ -1310,6 +1380,43 @@ impl Terminals {
             }
         }
     }
+}
+
+fn read_rows_with(
+    server: &Server,
+    key: TerminalKey,
+    from: u32,
+    count: lune_protocol::ReadRowsCount,
+    expected_epoch: Option<u64>,
+) -> Result<RowsOutcome, Failure> {
+    let request = api::ReadRowsRequest {
+        terminal: Some(key.said()),
+        from: Some(from),
+        count: count.get(),
+        expected_epoch,
+    };
+    let response = match server.ask(|mut client| async move { client.read_rows(request).await }) {
+        Ok(response) => response,
+        Err(status) if status.code() == Code::Aborted => return Ok(RowsOutcome::Changed),
+        Err(status) => return Err(refused(&status)),
+    };
+    let read = RowsRead::heard(response).map_err(Failure::Own)?;
+    if read.from() != from {
+        return Err(Failure::Unread(format!(
+            "read rows started at {}, expected {from}",
+            read.from()
+        )));
+    }
+    let count_max = count.as_usize();
+    if read.lines().len() > count_max {
+        return Err(Failure::Unread(format!(
+            "read rows returned {} lines, more than the {count} requested",
+            read.lines().len()
+        )));
+    }
+    assert_eq!(read.from(), from);
+    assert!(read.lines().len() <= count_max);
+    Ok(RowsOutcome::Read(read))
 }
 
 pub(super) fn tags_of(listed: Vec<api::Terminal>) -> Result<Vec<(Tag, TerminalKey)>, Failure> {
