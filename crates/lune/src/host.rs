@@ -180,7 +180,7 @@ pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
 const UNSHOWN: [&str; 2] = [
     "No worktree to show yet.",
-    "Super k or m w o on a project's row opens one.",
+    "Super k or Space w o on a project's row opens one.",
 ];
 
 const ASKED_TO_QUIT: &str = "asked to quit";

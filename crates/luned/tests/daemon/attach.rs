@@ -462,7 +462,7 @@ fn a_view_opened_from_the_sidebar_or_its_menu_takes_the_keys() {
     as_panes(&owned, &mut window, &dir.path);
     let mut before = tops(&window);
     for (keys, count) in [
-        (format!("{SIDEBAR}mto"), 2),
+        (format!("{SIDEBAR} to"), 2),
         (format!("{SIDEBAR}{MENU}to"), 3),
     ] {
         window.send(&keys);
@@ -491,7 +491,7 @@ fn a_view_opened_from_the_sidebar_or_its_menu_takes_the_keys() {
         );
         before = drawn;
     }
-    window.send(&format!("{SIDEBAR}mth"));
+    window.send(&format!("{SIDEBAR} th"));
     eventually("a welcome view is drawn", || {
         (tops(&window).len() == 4 && window.shows(WELCOMES)).then_some(())
     });
@@ -530,8 +530,8 @@ fn a_worktree_opened_or_made_while_lune_shows_none_takes_the_keys() {
     window.send(TYPED);
     window.spot_of(PRINTED);
     unshow(&mut window);
-    window.send("mwo");
-    eventually("m w o lists main", || {
+    window.send(" wo");
+    eventually("Space w o lists main", || {
         window.shows("not open").then_some(())
     });
     window.send("\r");
@@ -559,7 +559,7 @@ fn a_menu_opened_while_a_project_is_made_keeps_the_keys() {
     eventually("the typed folder is listed", || {
         window.shows(" new project ").then_some(())
     });
-    window.send(&format!("\r{SIDEBAR}mt"));
+    window.send(&format!("\r{SIDEBAR} t"));
     eventually("lune shows the new project's worktree", || {
         shown(&owned, &other.path)
     });

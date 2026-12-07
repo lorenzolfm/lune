@@ -51,11 +51,13 @@ use crate::sweep::Join;
 
 pub const ALL_KEYS: char = '?';
 const ALL_KEYS_DOES: &str = "All keys";
+pub const SIDEBAR_MENU: char = ' ';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Label {
     Key(KeyCode, KeyModifiers),
     Two(char, char),
+    Chord(char, char),
 }
 
 impl Label {
@@ -70,7 +72,7 @@ impl Label {
     fn pressed(self) -> Option<KeyEvent> {
         match self {
             Label::Key(code, modifiers) => Some(KeyEvent::new(code, modifiers)),
-            Label::Two(..) => None,
+            Label::Two(..) | Label::Chord(..) => None,
         }
     }
 }
@@ -78,7 +80,9 @@ impl Label {
 impl std::fmt::Display for Label {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (code, modifiers) = match *self {
-            Label::Two(first, second) => return write!(f, "{first} {second}"),
+            Label::Two(first, second) | Label::Chord(first, second) => {
+                return write!(f, "{first} {second}");
+            }
             Label::Key(code, modifiers) => (code, modifiers),
         };
         let held = [
@@ -106,15 +110,15 @@ impl std::fmt::Display for Label {
 
 pub(crate) const MOVES: [(Label, &str); 12] = [
     (Label::Two('j', 'k'), "Next row, row before"),
-    (Label::Two('g', 'g'), "First row"),
-    (Label::Two('d', 'd'), "Close the view or worktree"),
+    (Label::Chord('g', 'g'), "First row"),
+    (Label::Chord('d', 'd'), "Close the view or worktree"),
     (Label::char('G'), "Last row"),
     (Label::char(flash::KEY), "Flash jump"),
     (Label::Two('h', 'l'), "Fold, unfold"),
-    (Label::char(' '), "Fold or unfold"),
+    (Label::Chord('z', 'a'), "Fold or unfold"),
     (Label::Two('J', 'K'), "Move what v holds"),
     (Label::code(KeyCode::Enter), "Go to the row"),
-    (Label::char('m'), "Commands"),
+    (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
     (Label::code(KeyCode::Esc), "Back to the terminal"),
 ];
@@ -182,8 +186,8 @@ impl Top {
             'K' => Some(Top::Shift(-1)),
             'h' => Some(Top::Fold(Some(true))),
             'l' => Some(Top::Fold(Some(false))),
-            ' ' => Some(Top::Fold(None)),
-            'm' => Some(Top::Menu),
+            'z' => Some(Top::Fold(None)),
+            SIDEBAR_MENU => Some(Top::Menu),
             ALL_KEYS => Some(Top::AllKeys),
             _ => None,
         }
@@ -2131,13 +2135,16 @@ pub fn spelled(action: Action, origin: Origin) -> String {
     }
     let (code, modifiers) = actions::MENU;
     let menu = Label::Key(code, modifiers);
+    let sidebar_menu = Label::char(SIDEBAR_MENU);
     match (action.placement(), origin) {
         (Placement::Sidebar(command), _) => command.key().to_string(),
         (Placement::Pasted(key), _) => key.to_string(),
-        (Placement::Leaf { domain, .. }, Origin::Sidebar) => format!("m {}", domain.key()),
+        (Placement::Leaf { domain, .. }, Origin::Sidebar) => {
+            format!("{sidebar_menu} {}", domain.key())
+        }
         (Placement::Leaf { domain, .. }, Origin::Views) => format!("{menu} {}", domain.key()),
         (Placement::Sub { domain, key, .. }, Origin::Sidebar) => {
-            format!("m {} {key}", domain.key())
+            format!("{sidebar_menu} {} {key}", domain.key())
         }
         (Placement::Sub { domain, key, .. }, Origin::Views) => {
             format!("{menu} {} {key}", domain.key())
@@ -2158,8 +2165,9 @@ pub fn spelled_leaf(domain: Domain, action: Action, origin: Origin) -> String {
     }
     let (code, modifiers) = actions::MENU;
     let menu = Label::Key(code, modifiers);
+    let sidebar_menu = Label::char(SIDEBAR_MENU);
     match origin {
-        Origin::Sidebar => format!("m {}", domain.key()),
+        Origin::Sidebar => format!("{sidebar_menu} {}", domain.key()),
         Origin::Views => format!("{menu} {}", domain.key()),
     }
 }
@@ -4767,11 +4775,12 @@ fn title(keys: &Keys) -> String {
 
 pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     const ITEMS: [(char, &str, &str, &str); 3] = [
-        ('m', "m", " commands", " cmd"),
+        (SIDEBAR_MENU, "Space", " commands", " cmd"),
         ('/', "/", " search", " find"),
         (ALL_KEYS, "?", " keys", " keys"),
     ];
     const {
+        assert!(SIDEBAR_MENU == ' ');
         assert!(ALL_KEYS == '?');
     }
     let room = width.saturating_sub(1);
@@ -5637,6 +5646,7 @@ mod tests {
             .flat_map(|(label, _)| match *label {
                 Label::Key(KeyCode::Char(c), _) => vec![c],
                 Label::Two(first, second) => vec![first, second],
+                Label::Chord(lead, _) => vec![lead],
                 Label::Key(..) => Vec::new(),
             })
             .collect();
@@ -5825,18 +5835,23 @@ mod tests {
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
         assert_eq!(
-            sidebar_hint(31).0.to_string(),
-            " m commands · / search · ? keys"
+            sidebar_hint(35).0.to_string(),
+            " Space commands · / search · ? keys"
         );
-        assert_eq!(sidebar_hint(24).0.to_string(), " m cmd · / find · ? keys");
-        assert_eq!(sidebar_hint(12).0.to_string(), " m · / · ?");
+        assert_eq!(
+            sidebar_hint(31).0.to_string(),
+            " Space cmd · / find · ? keys"
+        );
+        assert_eq!(sidebar_hint(16).0.to_string(), " Space · / · ?");
         let (_, narrow_spots) = sidebar_hint(4);
         assert!(
             narrow_spots
                 .at(ratatui::layout::Position::new(4, 0))
                 .is_none()
         );
-        assert_eq!(Top::of('m'), Some(Top::Menu));
+        assert_eq!(Top::of(' '), Some(Top::Menu));
+        assert_eq!(Top::of('z'), Some(Top::Fold(None)));
+        assert_eq!(Top::of('m'), None);
         assert_eq!(Top::of('/'), Some(Top::Command(Command::Search)));
         assert_eq!(Top::of('u'), Some(Top::Command(Command::Unread)));
         assert_eq!(Top::of('n'), Some(Top::Command(Command::NeedsYou)));
@@ -7561,7 +7576,7 @@ mod tests {
         assert_eq!(
             (plan_menu.session(), plan_menu.scope()),
             (&plans.0, plans.1),
-            "m t d d says yes with the key again"
+            "Space t d d says yes with the key again"
         );
         let (menu, wants) = stays(asking(Begun::Chord).key(&char('d')));
         assert_eq!(
