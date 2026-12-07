@@ -594,16 +594,22 @@ fn stepped(chord: Chord) -> Option<Direction> {
 }
 
 fn window_direction(key: &KeyEvent) -> Option<Direction> {
+    assert_ne!(
+        key.kind,
+        KeyEventKind::Release,
+        "release keys are filtered before window_direction"
+    );
     let bare_or_ctrl = key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL;
-    if !bare_or_ctrl {
-        return None;
-    }
-    match key.code {
-        KeyCode::Char('h') | KeyCode::Left => Some(Direction::Left),
-        KeyCode::Char('j') | KeyCode::Down => Some(Direction::Down),
-        KeyCode::Char('k') | KeyCode::Up => Some(Direction::Up),
-        KeyCode::Char('l') | KeyCode::Right => Some(Direction::Right),
-        _ => None,
+    if bare_or_ctrl {
+        match key.code {
+            KeyCode::Char('h') | KeyCode::Left => Some(Direction::Left),
+            KeyCode::Char('j') | KeyCode::Down => Some(Direction::Down),
+            KeyCode::Char('k') | KeyCode::Up => Some(Direction::Up),
+            KeyCode::Char('l') | KeyCode::Right => Some(Direction::Right),
+            _ => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -614,23 +620,63 @@ fn resized(chord: Chord) -> Option<Growth> {
     (chord == SHRINK).then_some(Growth::Shrink)
 }
 
-fn is_super_chord(chord: Chord) -> bool {
-    let matched = List::opened_by(chord).is_some() || revives(chord);
-    if matched {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuperChord {
+    Picker(List),
+    Revive,
+}
+
+fn super_chord(chord: Chord) -> Option<SuperChord> {
+    let action = if let Some(list) = List::opened_by(chord) {
+        Some(SuperChord::Picker(list))
+    } else if revives(chord) {
+        Some(SuperChord::Revive)
+    } else {
+        None
+    };
+    if action.is_some() {
         assert!(
             chord.1.contains(KeyModifiers::SUPER),
             "every super chord requires the Super modifier"
         );
     }
-    matched
+    action
 }
 
-fn is_normal_chord(chord: Chord) -> bool {
-    is_super_chord(chord)
-        || chord == WINDOW
-        || stepped(chord).is_some()
-        || resized(chord).is_some()
-        || aloud::stops(chord)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormalChord {
+    StopAloud,
+    Super(SuperChord),
+    Window,
+    Step(Direction),
+    Resize(Growth),
+}
+
+fn normal_chord(chord: Chord) -> Option<NormalChord> {
+    if aloud::stops(chord) {
+        return Some(NormalChord::StopAloud);
+    }
+    if let Some(action) = super_chord(chord) {
+        return Some(NormalChord::Super(action));
+    }
+    if chord == WINDOW {
+        return Some(NormalChord::Window);
+    }
+    if let Some(direction) = stepped(chord) {
+        return Some(NormalChord::Step(direction));
+    }
+    if let Some(change) = resized(chord) {
+        return Some(NormalChord::Resize(change));
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockToggle {
+    Locked,
+    Unlocked,
+    NoTerminal,
+    Full,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4205,6 +4251,9 @@ impl App {
                     };
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
+                if self.mode() != statusbar::Mode::Normal {
+                    self.window_move = WindowMove::Idle;
+                }
                 dirty
             }
             Event::Seen {
@@ -4665,6 +4714,13 @@ impl App {
         }
         dirty |= self.leave_gone_making(now.system);
         dirty |= self.settle();
+        if self.mode() != statusbar::Mode::Normal {
+            assert_eq!(
+                self.window_move,
+                WindowMove::Idle,
+                "window move is never pending outside normal mode"
+            );
+        }
         if dirty {
             self.pacing.mark_dirty();
         }
@@ -4704,12 +4760,14 @@ impl App {
             | SplitSide::Session(ViewMode::Normal)
             | SplitSide::Collapsed(ViewMode::Normal) => statusbar::Mode::Normal,
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
-                if !self.right_takes_insert() {
-                    statusbar::Mode::Normal
-                } else if self.is_focused_view_locked() {
-                    statusbar::Mode::Locked
+                if self.right_takes_insert() {
+                    if self.is_focused_view_locked() {
+                        statusbar::Mode::Locked
+                    } else {
+                        statusbar::Mode::Insert
+                    }
                 } else {
-                    statusbar::Mode::Insert
+                    statusbar::Mode::Normal
                 }
             }
         }
@@ -4741,9 +4799,14 @@ impl App {
     }
 
     fn prune_locked(&mut self) {
+        assert!(
+            self.locked.len() <= LOCKED_VIEWS_MAX,
+            "locked views never exceed LOCKED_VIEWS_MAX"
+        );
         if self.locked.is_empty() {
             return;
         }
+        let before = self.locked.len();
         let current = self.focused_terminal_view();
         self.locked.retain(|locked| {
             if current.as_ref() == Some(locked) {
@@ -4756,21 +4819,49 @@ impl App {
                 .holding(&locked.on, locked.worktree)
                 .is_some_and(|(_, worktree)| worktree.terminal(locked.view).is_some())
         });
+        assert!(
+            self.locked.len() <= before,
+            "pruning locked views never adds entries"
+        );
     }
 
-    fn toggle_lock(&mut self) -> bool {
+    fn toggle_lock(&mut self) -> LockToggle {
+        assert!(
+            self.locked.len() <= LOCKED_VIEWS_MAX,
+            "locked views never exceed LOCKED_VIEWS_MAX"
+        );
         let Some(view) = self.focused_terminal_view() else {
-            return false;
+            return LockToggle::NoTerminal;
         };
-        if !self.locked.remove(&view) {
-            if self.locked.len() == LOCKED_VIEWS_MAX {
-                self.prune_locked();
-            }
-            if self.locked.len() < LOCKED_VIEWS_MAX {
-                self.locked.insert(view);
-            }
+        if self.locked.remove(&view) {
+            assert!(
+                !self.locked.contains(&view),
+                "removed view is no longer locked"
+            );
+            return LockToggle::Unlocked;
         }
-        true
+        if self.locked.len() == LOCKED_VIEWS_MAX {
+            self.prune_locked();
+        }
+        if self.locked.len() < LOCKED_VIEWS_MAX {
+            let inserted = self.locked.insert(view.clone());
+            assert!(inserted, "unlocked view was not already in locked set");
+            assert!(
+                self.locked.len() <= LOCKED_VIEWS_MAX,
+                "locked views stay within LOCKED_VIEWS_MAX"
+            );
+            assert!(
+                self.locked.contains(&view),
+                "inserted view is present in locked set"
+            );
+            LockToggle::Locked
+        } else {
+            self.sidebar.notify(
+                Level::Warn,
+                "locked view limit reached; unlock one first".to_owned(),
+            );
+            LockToggle::Full
+        }
     }
 
     fn status_bar_snapshot(&self, wall: SystemTime) -> statusbar::Snapshot {
@@ -4997,7 +5088,7 @@ impl App {
         }
         self.queue_effect(Effect::RaiseWindow(self.title.clone()));
         self.go(&key.on, &Place::View(place), now);
-        self.leave(now);
+        self.enter_insert(now);
         true
     }
 
@@ -5018,7 +5109,7 @@ impl App {
         };
         self.queue_effect(Effect::RaiseWindow(self.title.clone()));
         self.go(&going.on, &place, now);
-        self.leave(now);
+        self.enter_insert(now);
         true
     }
 
@@ -5138,10 +5229,15 @@ impl App {
                         {
                             self.paste_beside_making(&text, now) | left
                         }
-                        Holder::Terminal(ViewMode::Insert) => self.paste(&text) | left,
-                        Holder::Terminal(ViewMode::Normal)
-                        | Holder::Log(_)
-                        | Holder::DiffPanel(_) => left,
+                        Holder::Terminal(_)
+                            if matches!(
+                                self.mode(),
+                                statusbar::Mode::Insert | statusbar::Mode::Locked
+                            ) =>
+                        {
+                            self.paste(&text) | left
+                        }
+                        Holder::Terminal(_) | Holder::Log(_) | Holder::DiffPanel(_) => left,
                         Holder::Box(_) => unreachable!("a box takes the paste"),
                     }
                 }
@@ -5179,28 +5275,7 @@ impl App {
         }
         let chord = (key.code, key.modifiers);
         if self.mode() == statusbar::Mode::Locked && !self.sidebar.pressed() {
-            assert_eq!(
-                self.window_move,
-                WindowMove::Idle,
-                "window move is never pending in locked mode"
-            );
-            if chord == LOCK {
-                if key.kind == KeyEventKind::Repeat {
-                    return false;
-                }
-                let toggled = self.toggle_lock();
-                assert!(toggled, "locked mode always has a focused terminal view");
-                return true;
-            }
-            if is_super_chord(chord) {
-                if key.kind == KeyEventKind::Repeat && revives(chord) {
-                    return false;
-                }
-                let ran = self.run_super_chord(chord, now.system);
-                assert!(ran, "is_super_chord agrees with run_super_chord");
-                return true;
-            }
-            return self.key_to_session(key, now.system);
+            return self.key_locked(key, chord, now.system, false);
         }
         if chord == dictation::KEY {
             if key.kind == KeyEventKind::Repeat {
@@ -5214,6 +5289,7 @@ impl App {
             if key.kind == KeyEventKind::Repeat {
                 return false;
             }
+            self.window_move = WindowMove::Idle;
             return self.read_aloud();
         }
         match &mut self.over {
@@ -5265,12 +5341,13 @@ impl App {
                 }
                 if self.pane.side() == SplitSide::Sidebar
                     && !menu::bare(key)
-                    && !is_normal_chord(chord)
+                    && normal_chord(chord).is_none()
                 {
                     return false;
                 }
                 let left = self.sidebar.leave_floating_waiting();
                 assert!(left.left(), "a waiting floating menu was left");
+                self.window_move = WindowMove::Idle;
                 dirty = true;
             }
             Some(Floating::Menu(_)) => {
@@ -5280,43 +5357,23 @@ impl App {
             }
             None => {}
         }
-        if self.mode() == statusbar::Mode::Insert && !self.sidebar.pressed() {
+        if !self.sidebar.pressed() {
+            match self.mode() {
+                statusbar::Mode::Locked => {
+                    return self.key_locked(key, chord, now.system, dirty);
+                }
+                statusbar::Mode::Insert => {
+                    return self.key_insert(key, chord, now.system, dirty);
+                }
+                statusbar::Mode::Normal => {}
+            }
+        }
+        if !self.sidebar.pressed() {
             assert_eq!(
-                self.window_move,
-                WindowMove::Idle,
-                "window move is never pending in insert mode"
+                self.mode(),
+                statusbar::Mode::Normal,
+                "only Normal mode reaches normal-key dispatch"
             );
-            if chord == NORMAL {
-                if key.kind == KeyEventKind::Repeat {
-                    return false;
-                }
-                self.enter_normal(now.system);
-                return true;
-            }
-            if chord == LOCK {
-                if key.kind == KeyEventKind::Repeat {
-                    return false;
-                }
-                if self.toggle_lock() {
-                    return true;
-                }
-            }
-            if is_super_chord(chord) {
-                if key.kind == KeyEventKind::Repeat && revives(chord) {
-                    return false;
-                }
-                let ran = self.run_super_chord(chord, now.system);
-                assert!(ran, "is_super_chord agrees with run_super_chord");
-                return true;
-            }
-            if chord == images::KEY {
-                match self.key_for_image(key) {
-                    ImageKey::Handled => return dirty,
-                    ImageKey::Refused => return true,
-                    ImageKey::Unhandled => {}
-                }
-            }
-            return self.key_to_session(key, now.system) | dirty;
         }
         if self.window_move == WindowMove::Pending {
             if matches!(key.code, KeyCode::Modifier(_)) {
@@ -5328,16 +5385,13 @@ impl App {
             }
             return true;
         }
-        if aloud::stops(chord) {
-            return self.stop_aloud() | dirty;
-        }
-        if is_super_chord(chord) {
-            if key.kind == KeyEventKind::Repeat && revives(chord) {
-                return false;
+        let parsed_chord = normal_chord(chord);
+        match parsed_chord {
+            Some(NormalChord::StopAloud) => return self.stop_aloud() | dirty,
+            Some(NormalChord::Super(action)) => {
+                return self.run_super_chord(action, key.kind, now.system) | dirty;
             }
-            let ran = self.run_super_chord(chord, now.system);
-            assert!(ran, "is_super_chord agrees with run_super_chord");
-            return true;
+            Some(NormalChord::Window | NormalChord::Step(_) | NormalChord::Resize(_)) | None => {}
         }
         let review_searching = matches!(self.holder(), Holder::Terminal(_))
             && !self.sidebar.pressed()
@@ -5350,20 +5404,26 @@ impl App {
             Holder::Sidebar(Holding::Search | Holding::Flash | Holding::Menu | Holding::Press)
         );
         if !sidebar_typing {
-            if chord == WINDOW {
-                if key.kind == KeyEventKind::Repeat {
-                    return false;
+            match parsed_chord {
+                Some(NormalChord::Window) => {
+                    if key.kind == KeyEventKind::Repeat {
+                        return false;
+                    }
+                    self.window_move = WindowMove::Pending;
+                    return true;
                 }
-                self.window_move = WindowMove::Pending;
-                return true;
-            }
-            if let Some(direction) = stepped(chord) {
-                self.step(direction, now.system);
-                return true;
-            }
-            if let Some(change) = resized(chord) {
-                self.resize_view(change, now.system);
-                return true;
+                Some(NormalChord::Step(direction)) => {
+                    self.step(direction, now.system);
+                    return true;
+                }
+                Some(NormalChord::Resize(change)) => {
+                    self.resize_view(change, now.system);
+                    return true;
+                }
+                Some(NormalChord::StopAloud | NormalChord::Super(_)) => {
+                    unreachable!("StopAloud and Super chords were handled above");
+                }
+                None => {}
             }
         }
         match self.holder() {
@@ -5430,7 +5490,7 @@ impl App {
                 if key.modifiers.is_empty() {
                     match key.code {
                         KeyCode::Char('i' | 'a') | KeyCode::Enter => {
-                            self.leave(now.system);
+                            self.enter_insert(now.system);
                             return true;
                         }
                         KeyCode::Char(flash::KEY) => {
@@ -5446,22 +5506,118 @@ impl App {
         }
     }
 
+    #[must_use]
+    fn key_locked(&mut self, key: &KeyEvent, chord: Chord, now: SystemTime, dirty: bool) -> bool {
+        assert_eq!(
+            self.mode(),
+            statusbar::Mode::Locked,
+            "key_locked only runs in locked mode"
+        );
+        assert_eq!(
+            self.window_move,
+            WindowMove::Idle,
+            "window move is never pending in locked mode"
+        );
+        if chord == LOCK {
+            if key.kind == KeyEventKind::Repeat {
+                return dirty;
+            }
+            let toggled = self.toggle_lock();
+            assert_eq!(
+                toggled,
+                LockToggle::Unlocked,
+                "locked mode always unlocks its focused terminal view"
+            );
+            return true;
+        }
+        if let Some(action) = super_chord(chord) {
+            return self.run_super_chord(action, key.kind, now) | dirty;
+        }
+        self.key_to_session(key, now) | dirty
+    }
+
+    #[must_use]
+    fn key_insert(&mut self, key: &KeyEvent, chord: Chord, now: SystemTime, dirty: bool) -> bool {
+        assert_eq!(
+            self.mode(),
+            statusbar::Mode::Insert,
+            "key_insert only runs in insert mode"
+        );
+        assert_eq!(
+            self.window_move,
+            WindowMove::Idle,
+            "window move is never pending in insert mode"
+        );
+        if chord == NORMAL {
+            if key.kind == KeyEventKind::Repeat {
+                return dirty;
+            }
+            self.enter_normal(now);
+            return true;
+        }
+        if chord == LOCK {
+            if key.kind == KeyEventKind::Repeat {
+                return dirty;
+            }
+            match self.toggle_lock() {
+                LockToggle::Locked | LockToggle::Full => return true,
+                LockToggle::Unlocked => {
+                    unreachable!("insert mode cannot have a locked focused view")
+                }
+                LockToggle::NoTerminal => {}
+            }
+        }
+        if let Some(action) = super_chord(chord) {
+            return self.run_super_chord(action, key.kind, now) | dirty;
+        }
+        if chord == images::KEY {
+            match self.key_for_image(key) {
+                ImageKey::Handled => return dirty,
+                ImageKey::Refused => return true,
+                ImageKey::Unhandled => {}
+            }
+        }
+        self.key_to_session(key, now) | dirty
+    }
+
     fn open_floating_menu(&mut self) {
+        assert!(
+            self.over.is_none(),
+            "no box is open when floating menu opens"
+        );
         self.window_move = WindowMove::Idle;
         self.let_go_chrome();
         self.sidebar.float_menu(self.context());
+        assert!(
+            matches!(self.sidebar.floating(), Some(Floating::Menu(_))),
+            "open_floating_menu opens a floating menu"
+        );
     }
 
-    fn run_super_chord(&mut self, chord: Chord, now: SystemTime) -> bool {
-        if let Some(list) = List::opened_by(chord) {
-            self.open_picker(list, now);
-            return true;
+    #[must_use]
+    fn run_super_chord(&mut self, action: SuperChord, kind: KeyEventKind, now: SystemTime) -> bool {
+        assert_ne!(
+            kind,
+            KeyEventKind::Release,
+            "release keys never reach run_super_chord"
+        );
+        match action {
+            SuperChord::Picker(list) => {
+                self.open_picker(list, now);
+                assert!(
+                    matches!(self.over, Some(Over::Picker(_))),
+                    "opening a picker sets Over::Picker"
+                );
+                true
+            }
+            SuperChord::Revive => {
+                if kind == KeyEventKind::Repeat {
+                    return false;
+                }
+                self.revive_view();
+                true
+            }
         }
-        if revives(chord) {
-            self.revive_view();
-            return true;
-        }
-        false
     }
 
     fn open_picker(&mut self, list: List, now: SystemTime) {
@@ -5698,6 +5854,7 @@ impl App {
     }
 
     fn go_home(&mut self, on: &Machine, project: ProjectId, now: SystemTime) {
+        self.window_move = WindowMove::Idle;
         let key = home::Key {
             on: on.clone(),
             project,
@@ -6257,13 +6414,13 @@ impl App {
             match self.pane.right() {
                 Some(Right::Home(_)) => {
                     if !self.select_home(mouse, now.system) && down {
-                        self.leave(now.system);
+                        self.enter_insert(now.system);
                     }
                     return;
                 }
                 Some(Right::Making(_)) => {
                     if down {
-                        self.leave(now.system);
+                        self.enter_insert(now.system);
                     }
                     return;
                 }
@@ -6275,7 +6432,7 @@ impl App {
                         MouseEventKind::Down(_) => {
                             self.held = Held::Session;
                             self.last_press = LastPress::Session;
-                            self.leave(now.system);
+                            self.enter_insert(now.system);
                         }
                         MouseEventKind::Up(_) => self.held = Held::Nothing,
                         _ => {}
@@ -6377,7 +6534,7 @@ impl App {
                 own.select_from(at);
                 self.held = Held::WorktreeSelecting;
                 self.last_press = LastPress::Session;
-                self.leave(now);
+                self.enter_insert(now);
                 true
             }
             (MouseEventKind::Down(_), _) => {
@@ -6418,7 +6575,7 @@ impl App {
             ask::Mouse::Ignored => false,
             ask::Mouse::Started => {
                 self.last_press = LastPress::Session;
-                self.leave(now);
+                self.enter_insert(now);
                 true
             }
             ask::Mouse::Active => true,
@@ -6493,7 +6650,7 @@ impl App {
             Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
             Asked::Go { on, place } => {
                 self.go(&on, &place, wall);
-                self.leave(wall);
+                self.enter_insert(wall);
             }
             Asked::Flash => self.open_flash(wall),
             Asked::FlashGo { on, place, restore } => {
@@ -6502,7 +6659,7 @@ impl App {
                     FlashReturn::Collapse => {
                         self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
                     }
-                    FlashReturn::Keep => self.leave(wall),
+                    FlashReturn::Keep => self.enter_insert(wall),
                 }
             }
             Asked::FocusTile {
@@ -6516,7 +6673,7 @@ impl App {
                     FlashReturn::Collapse => {
                         self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
                     }
-                    FlashReturn::Keep => self.leave(wall),
+                    FlashReturn::Keep => self.enter_insert(wall),
                 }
             }
             Asked::FlashEnded(restore) => {
@@ -6582,11 +6739,11 @@ impl App {
                     project,
                     branch,
                 });
-                self.leave(wall);
+                self.enter_insert(wall);
             }
             Asked::NewWorktreeAt { on, folder, branch } => {
                 self.make_worktree(MakeWorktree::BranchedAt { on, folder, branch });
-                self.leave(wall);
+                self.enter_insert(wall);
             }
             Asked::Rename { on, rename } => {
                 self.rename(&on, rename);
@@ -6641,7 +6798,7 @@ impl App {
             } => {
                 if let Some(place) = go {
                     self.go(&on, &place, wall);
-                    self.leave(wall);
+                    self.enter_insert(wall);
                 }
                 self.start_flow(on, worktree, mode, harness, prompt);
             }
@@ -7052,6 +7209,7 @@ impl App {
     }
 
     fn open_diff_panel(&mut self, on: Machine, worktree: WorktreeId, wall: SystemTime) {
+        self.window_move = WindowMove::Idle;
         self.diff_panel = None;
         let (label, folder) = match self.projected.holding(&on, worktree) {
             Some((_, worktree_row)) => {
@@ -7111,6 +7269,7 @@ impl App {
     }
 
     fn close_diff_panel(&mut self, wall: SystemTime) {
+        self.window_move = WindowMove::Idle;
         if self.diff_panel.take().is_some() {
             self.queue_effect(Effect::WatchDiffPanel(PanelWatch::Unwatch));
             let overlay = self.overlay();
@@ -7965,6 +8124,7 @@ impl App {
         terminal: Option<ViewId>,
         now: SystemTime,
     ) {
+        self.window_move = WindowMove::Idle;
         let shown = if let Some(right) = self.viewed_mut() {
             right.go(on, worktree)
         } else {
@@ -8245,7 +8405,7 @@ impl App {
         assert!(self.pane.right().is_some(), "lune shows the view it opened");
         match opener {
             Opener::Holds => {
-                self.leave(now);
+                self.enter_insert(now);
                 let afloat = matches!(self.holder(), Holder::Sidebar(Holding::Afloat));
                 assert!(
                     !afloat,
@@ -8346,6 +8506,7 @@ impl App {
     }
 
     fn sync_overlay_focus(&mut self, wall: SystemTime) {
+        self.window_move = WindowMove::Idle;
         let overlay = self.overlay();
         self.sidebar
             .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
@@ -8500,8 +8661,8 @@ impl App {
         Some((machine, tile_views, drawn))
     }
 
-    fn leave(&mut self, wall: SystemTime) {
-        let leaves = match self.holder() {
+    fn enter_insert(&mut self, wall: SystemTime) {
+        let enters = match self.holder() {
             Holder::Sidebar(_)
             | Holder::Terminal(ViewMode::Normal)
             | Holder::Log(Beneath::Sidebar)
@@ -8511,7 +8672,7 @@ impl App {
             | Holder::Log(Beneath::Terminal)
             | Holder::DiffPanel(Beneath::Terminal) => false,
         };
-        if leaves {
+        if enters {
             let next = self.flash_leave_side(ViewMode::Insert);
             self.give(next, None, wall);
         }
@@ -8520,6 +8681,16 @@ impl App {
     fn enter_normal(&mut self, wall: SystemTime) {
         let next = self.flash_leave_side(ViewMode::Normal);
         self.give(next, None, wall);
+        assert_eq!(
+            self.mode(),
+            statusbar::Mode::Normal,
+            "enter_normal leaves App in Normal mode"
+        );
+        assert_eq!(
+            self.window_move,
+            WindowMove::Idle,
+            "enter_normal clears pending window move"
+        );
     }
 
     #[must_use]
@@ -15232,7 +15403,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.step(Direction::Left, now.system);
         assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Sidebar)));
 
-        app.leave(now.system);
+        app.enter_insert(now.system);
         assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Terminal)));
     }
 
@@ -15556,7 +15727,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Collapsed(ViewMode::Insert), None, now.system);
         app.open_flash(now.system);
         assert!(!app.pane.collapsed());
-        app.leave(now.system);
+        app.enter_insert(now.system);
         assert!(
             app.pane.collapsed(),
             "leave collapses back after collapsed flash"
@@ -15946,7 +16117,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.leave(now.system);
+        app.enter_insert(now.system);
         assert_eq!(
             app.mode(),
             statusbar::Mode::Locked,
@@ -16192,6 +16363,215 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             matches!(app.sidebar.floating(), Some(Floating::Menu(_))),
             "Space opens the which-key tree from the diff panel"
+        );
+    }
+
+    #[test]
+    fn window_move_clears_across_async_mode_changes_and_aloud_chord() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+
+        let welcome_laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: 100,
+                size: Some(show_request::Size {
+                    columns: 40,
+                    rows: 22,
+                }),
+                views: vec![show_response::View {
+                    id: 1,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 40,
+                        rows: 22,
+                    }),
+                    found: Some(show_response::view::Found::Welcome(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(1)),
+                version: None,
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: welcome_laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        assert_eq!(app.window_move, WindowMove::Pending);
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(2, 22)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(app.window_move, WindowMove::Idle);
+        let _ = app.shown().take_unsent_keys();
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.shown().take_unsent_keys().len(), 1);
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        assert_eq!(app.window_move, WindowMove::Pending);
+        app.handle_at(Event::Input(Input::Resize(10, 5)), now);
+        assert!(app.log.is_none());
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(app.window_move, WindowMove::Idle);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.shown().take_unsent_keys().len(), 1);
+
+        app.handle_at(Event::Input(Input::Resize(120, 24)), now);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        assert_eq!(app.window_move, WindowMove::Pending);
+        press_key(&mut app, &mut terminal, aloud::KEY.0, aloud::KEY.1, now);
+        assert_eq!(
+            app.window_move,
+            WindowMove::Idle,
+            "Alt u cancels pending Ctrl w instead of leaving it armed"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Normal),
+            "h after Alt u does not move focus"
+        );
+    }
+
+    #[test]
+    fn dismissing_waiting_floating_menu_over_locked_view_routes_key_to_locked_mode() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(swept_host())), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        let swept = app.context();
+
+        press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Locked);
+        let _ = app.shown().take_unsent_keys();
+
+        float_sweep(&mut app, &swept);
+        press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
+        assert!(app.sidebar.floating().is_none());
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Locked,
+            "Ctrl h after dismissing waiting menu stays in Locked"
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Insert),
+            "Ctrl h does not step to sidebar from Locked"
+        );
+        assert_eq!(
+            app.shown().take_unsent_keys().len(),
+            1,
+            "Ctrl h reaches the locked terminal after dismissing waiting menu"
+        );
+
+        float_sweep(&mut app, &swept);
+        press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
+        assert!(app.sidebar.floating().is_none());
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Insert,
+            "Ctrl g after dismissing waiting menu unlocks the locked view"
+        );
+    }
+
+    #[test]
+    fn toggle_lock_warns_when_locked_views_limit_is_full() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+
+        let remote: Destination = "remote.example".parse().unwrap();
+        for index in 1..=LOCKED_VIEWS_MAX {
+            let id = u64::try_from(index).unwrap();
+            app.locked.insert(LockedView {
+                on: Machine::Remote(remote.clone()),
+                worktree,
+                view: ViewId::of(id).unwrap(),
+            });
+        }
+        assert_eq!(app.locked.len(), LOCKED_VIEWS_MAX);
+
+        press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(app.locked.len(), LOCKED_VIEWS_MAX);
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("locked view limit reached; unlock one first")
         );
     }
 }

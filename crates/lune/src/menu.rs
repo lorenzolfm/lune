@@ -5148,6 +5148,62 @@ impl KeysRow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChordGroup {
+    Modes,
+    Anywhere,
+}
+
+const fn chord_group(action: Action) -> Option<ChordGroup> {
+    match action {
+        Action::NormalMode
+        | Action::LockMode
+        | Action::Menu
+        | Action::ViewLeft
+        | Action::ViewDown
+        | Action::ViewUp
+        | Action::ViewRight
+        | Action::Grow
+        | Action::Shrink
+        | Action::StopAloud => Some(ChordGroup::Modes),
+        Action::ReviveTerminal
+        | Action::Worktrees
+        | Action::Projects
+        | Action::ReadAloud
+        | Action::Palette
+        | Action::Dictate => Some(ChordGroup::Anywhere),
+        _ => None,
+    }
+}
+
+const _: () = {
+    assert!(matches!(
+        actions::LEFT,
+        (KeyCode::Char('h'), KeyModifiers::CONTROL)
+    ));
+    assert!(matches!(
+        actions::DOWN,
+        (KeyCode::Char('j'), KeyModifiers::CONTROL)
+    ));
+    assert!(matches!(
+        actions::UP,
+        (KeyCode::Char('k'), KeyModifiers::CONTROL)
+    ));
+    assert!(matches!(
+        actions::RIGHT,
+        (KeyCode::Char('l'), KeyModifiers::CONTROL)
+    ));
+    let mut index = 0;
+    while index < Action::ALL.len() {
+        let action = Action::ALL[index];
+        assert!(
+            action.chord().is_some() == chord_group(action).is_some(),
+            "every chorded action is classified into Modes or Anywhere in AllKeys"
+        );
+        index += 1;
+    }
+};
+
 impl AllKeys {
     fn groups() -> [(&'static str, Vec<KeysRow>); 6] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
@@ -5161,6 +5217,7 @@ impl AllKeys {
             keys: Label::Key(code, modifiers).to_string(),
             does: does.to_owned(),
         };
+        let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
         let modes = vec![
             chord_row(actions::NORMAL, "Insert to Normal"),
             chord_row(actions::LOCK, "Insert / Locked (per view)"),
@@ -5169,7 +5226,7 @@ impl AllKeys {
                 does: "Normal on view to Insert (or Locked)".to_owned(),
             },
             KeysRow {
-                keys: "Ctrl w h/j/k/l".to_owned(),
+                keys: format!("{window_prefix} h/j/k/l"),
                 does: "Move views or sidebar (Normal)".to_owned(),
             },
             KeysRow {
@@ -5203,21 +5260,7 @@ impl AllKeys {
         commands.extend(named(&MENU_MOVES));
         let pasted = Action::pasted().map(|(action, key)| KeysRow::of(action, key.to_string()));
         let anywhere = Action::anywhere()
-            .filter(|(action, _)| {
-                !matches!(
-                    action,
-                    Action::NormalMode
-                        | Action::LockMode
-                        | Action::Menu
-                        | Action::ViewLeft
-                        | Action::ViewDown
-                        | Action::ViewUp
-                        | Action::ViewRight
-                        | Action::Grow
-                        | Action::Shrink
-                        | Action::StopAloud
-                )
-            })
+            .filter(|(action, _)| chord_group(*action) == Some(ChordGroup::Anywhere))
             .map(|(action, (code, modifiers))| {
                 let does = match action.domain() {
                     Some(domain) => format!("{}: {}", domain.name(), action.name()),
