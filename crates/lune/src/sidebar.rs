@@ -8707,7 +8707,10 @@ impl SidebarState {
                             },
                         });
                     }
-                    Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => {}
+                    Row::Machine { .. }
+                    | Row::Project { .. }
+                    | Row::Sleeping { .. }
+                    | Row::Making { .. } => {}
                 }
             }
         }
@@ -9416,7 +9419,10 @@ impl SidebarState {
                     Row::View {
                         machine, view_id, ..
                     } => Some(flash::TargetId::View(machine.clone(), *view_id)),
-                    Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => None,
+                    Row::Machine { .. }
+                    | Row::Project { .. }
+                    | Row::Sleeping { .. }
+                    | Row::Making { .. } => None,
                 };
                 match id {
                     Some(id) => session.row_lookup(&id),

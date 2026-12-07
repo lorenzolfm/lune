@@ -1981,6 +1981,8 @@ pub(crate) mod tests {
                     ran: None,
                     resumes: None,
                     statuses: Some(statuses.clone()),
+                    viewers: 0,
+                    last_input_at: None,
                 })),
                 statuses: Some(statuses),
                 ..api::Terminal::default()

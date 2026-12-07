@@ -2001,7 +2001,10 @@ impl Layouts {
             return Err(format!("no layout holds view {pane}"));
         };
         let worktree = worktree_ref.id();
-        let exited_full = self.layout(worktree)?.full().is_some_and(|full| full != pane);
+        let exited_full = self
+            .layout(worktree)?
+            .full()
+            .is_some_and(|full| full != pane);
         self.relaid(Relaid::Focus { view: pane })?;
         for client in self.clients.values_mut() {
             if let ClientPlace::Showing {
@@ -3263,7 +3266,10 @@ impl Layouts {
         let (worktree, _) = self.clients[&client]
             .showing()
             .expect("a showing client focuses");
-        let exited_full = self.layout(worktree)?.full().is_some_and(|full| full != view);
+        let exited_full = self
+            .layout(worktree)?
+            .full()
+            .is_some_and(|full| full != view);
         self.relaid(Relaid::Focus { view })?;
         let ClientPlace::Showing { focus, .. } = &mut self.client(client).place else {
             unreachable!("a showing client focuses");
@@ -5403,8 +5409,8 @@ impl Layouts {
             asleep,
             then,
         } = putting;
-        let still_active = matches!(self.holding(terminal), Holding::Held)
-            && !self.awaiting.closes(terminal);
+        let still_active =
+            matches!(self.holding(terminal), Holding::Held) && !self.awaiting.closes(terminal);
         if !still_active {
             if let Err(why) = slept {
                 self.troubles.say(format!(
@@ -8516,7 +8522,10 @@ mod tests {
             topic: None,
             since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
         };
-        layouts.sleep_store.insert(first.view(), asleep.clone()).unwrap();
+        layouts
+            .sleep_store
+            .insert(first.view(), asleep.clone())
+            .unwrap();
 
         // Focusing the sibling pane in a tiled layout must not wake the manually-slept pane.
         layouts.focus(client, second.view()).unwrap();

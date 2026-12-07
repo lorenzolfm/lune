@@ -1529,7 +1529,7 @@ pub enum Focus {
         view: Box<ViewRow>,
     },
     Sleeping {
-        project_dir: Directory,
+        project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
     },
@@ -1783,7 +1783,7 @@ impl Context {
     #[must_use]
     pub fn of_sleeping(
         machine: Machine,
-        project_dir: Directory,
+        project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
         origin: Origin,

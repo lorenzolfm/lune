@@ -417,9 +417,7 @@ fn found_of(terminal: &api::Terminal) -> Result<Found, String> {
                         Some(topic)
                     }
                 };
-                let since = sleeping
-                    .since
-                    .ok_or("sleeping: missing timestamp")?;
+                let since = sleeping.since.ok_or("sleeping: missing timestamp")?;
                 let since = ReportedAt::of_timestamp(since)
                     .map_err(|_| "sleeping: bad timestamp")?
                     .system_time();
