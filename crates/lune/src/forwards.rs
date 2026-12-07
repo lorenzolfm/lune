@@ -4,7 +4,10 @@ use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{FORWARDS_MAX, ForwardSpec, LISTENING_PORTS_MAX, UrlPath, UrlScheme};
+use lune_protocol::forwards::{
+    BindAddress, FORWARDS_MAX, ForwardId, ForwardSpec, ForwardUrl, LISTENING_PORTS_MAX, UrlPath,
+    UrlScheme,
+};
 use luned::Destination;
 use luned::api::ActiveForward;
 use luned::forwards::{CloseTarget, ForwardEntry, OpenSpec, OpenedForward};
@@ -44,32 +47,43 @@ const _: () = {
     assert!(INPUT_BYTES_MAX > 0);
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AfterOpen {
-    OpenBrowser {
-        scheme: UrlScheme,
-        path: Option<UrlPath>,
-    },
-    YankUrl {
-        scheme: UrlScheme,
-        path: Option<UrlPath>,
-    },
-    NotifyOnly,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FetchToken(NonZeroU64);
+
+impl FetchToken {
+    fn next(counter: &mut u64) -> Self {
+        *counter = counter
+            .checked_add(1)
+            .expect("ports fetch token never overflows u64");
+        Self(NonZeroU64::new(*counter).expect("incremented token is non-zero"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActivateKind {
+pub enum AfterOpenAction {
     OpenBrowser,
     YankUrl,
     NotifyOnly,
 }
 
-impl ActivateKind {
-    fn into_after_open(self, scheme: UrlScheme, path: Option<UrlPath>) -> AfterOpen {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AfterOpen {
+    pub action: AfterOpenAction,
+    pub scheme: UrlScheme,
+    pub path: Option<UrlPath>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveAction {
+    OpenBrowser,
+    YankUrl,
+}
+
+impl ActiveAction {
+    const fn after_open_action(self) -> AfterOpenAction {
         match self {
-            Self::OpenBrowser => AfterOpen::OpenBrowser { scheme, path },
-            Self::YankUrl => AfterOpen::YankUrl { scheme, path },
-            Self::NotifyOnly => AfterOpen::NotifyOnly,
+            Self::OpenBrowser => AfterOpenAction::OpenBrowser,
+            Self::YankUrl => AfterOpenAction::YankUrl,
         }
     }
 }
@@ -78,7 +92,10 @@ impl ActivateKind {
 pub enum Keyed {
     Nothing,
     Close,
-    FetchPorts(Destination),
+    FetchPorts {
+        destination: Destination,
+        token: FetchToken,
+    },
     OpenForward {
         spec: OpenSpec,
         then: AfterOpen,
@@ -86,22 +103,28 @@ pub enum Keyed {
     },
     CloseForward {
         destination: Destination,
-        id: NonZeroU64,
+        id: ForwardId,
     },
-    OpenUrl {
-        url: String,
-        close_modal: bool,
-    },
-    YankUrl(String),
+    OpenUrl(ForwardUrl),
+    YankUrl(ForwardUrl),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemotesUpdate {
     Kept,
-    Switched(Destination),
+    Switched {
+        destination: Destination,
+        token: FetchToken,
+    },
     Empty,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectedReplace {
+    Kept,
+    Switched(Destination),
+    Empty,
+}
 #[derive(Debug)]
 struct SelectedRemotes {
     items: Vec<Destination>,
@@ -152,9 +175,9 @@ impl SelectedRemotes {
         assert!(self.selected < self.items.len());
     }
 
-    fn replace(&mut self, items: Vec<Destination>) -> RemotesUpdate {
+    fn replace(&mut self, items: Vec<Destination>) -> SelectedReplace {
         if items.is_empty() {
-            return RemotesUpdate::Empty;
+            return SelectedReplace::Empty;
         }
         let previous = self.current().clone();
         self.items = items;
@@ -165,18 +188,18 @@ impl SelectedRemotes {
         {
             self.selected = index;
             assert!(self.selected < self.items.len());
-            RemotesUpdate::Kept
+            SelectedReplace::Kept
         } else {
             self.selected = 0;
             assert!(self.selected < self.items.len());
-            RemotesUpdate::Switched(self.current().clone())
+            SelectedReplace::Switched(self.current().clone())
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PortsState {
-    Loading,
+    Loading(FetchToken),
     Loaded(Vec<ListeningPort>),
     Failed(String),
 }
@@ -203,6 +226,7 @@ pub struct ForwardsModal {
     focused_terminal: Option<TerminalKey>,
     focused_worktree: Option<String>,
     ports: PortsState,
+    next_fetch: u64,
     active: Vec<ForwardEntry>,
     input: String,
     cursor: usize,
@@ -253,18 +277,30 @@ impl ForwardsModal {
         focused_terminal: Option<TerminalKey>,
         focused_worktree: Option<String>,
         active: Vec<ForwardEntry>,
-    ) -> Option<Self> {
+    ) -> Option<(Self, FetchToken)> {
         assert!(active.len() <= FORWARDS_MAX);
         let remotes = SelectedRemotes::new(remotes, initial)?;
-        Some(Self {
-            remotes,
-            focused_terminal,
-            focused_worktree,
-            ports: PortsState::Loading,
-            active,
-            input: String::new(),
-            cursor: 0,
-        })
+        let mut next_fetch = 0;
+        let token = FetchToken::next(&mut next_fetch);
+        Some((
+            Self {
+                remotes,
+                focused_terminal,
+                focused_worktree,
+                ports: PortsState::Loading(token),
+                next_fetch,
+                active,
+                input: String::new(),
+                cursor: 0,
+            },
+            token,
+        ))
+    }
+
+    fn begin_fetch(&mut self) -> FetchToken {
+        let token = FetchToken::next(&mut self.next_fetch);
+        self.ports = PortsState::Loading(token);
+        token
     }
 
     #[must_use]
@@ -280,20 +316,27 @@ impl ForwardsModal {
     }
 
     pub fn update_remotes(&mut self, remotes: Vec<Destination>) -> RemotesUpdate {
-        let update = self.remotes.replace(remotes);
-        if matches!(update, RemotesUpdate::Switched(_)) {
-            self.ports = PortsState::Loading;
-            self.cursor = 0;
+        match self.remotes.replace(remotes) {
+            SelectedReplace::Kept => RemotesUpdate::Kept,
+            SelectedReplace::Switched(destination) => {
+                let token = self.begin_fetch();
+                self.cursor = 0;
+                RemotesUpdate::Switched { destination, token }
+            }
+            SelectedReplace::Empty => RemotesUpdate::Empty,
         }
-        update
     }
 
     pub fn heard_ports(
         &mut self,
         destination: &Destination,
+        token: FetchToken,
         ports: Result<Vec<ListeningPort>, String>,
     ) {
         if self.destination() != destination {
+            return;
+        }
+        if !matches!(self.ports, PortsState::Loading(expected) if expected == token) {
             return;
         }
         self.ports = match ports {
@@ -320,15 +363,21 @@ impl ForwardsModal {
             KeyCode::Char('c') if ctrl => return Keyed::Close,
             KeyCode::Tab if self.remotes.len() > 1 => {
                 self.remotes.next();
-                self.ports = PortsState::Loading;
+                let token = self.begin_fetch();
                 self.cursor = 0;
-                return Keyed::FetchPorts(self.destination().clone());
+                return Keyed::FetchPorts {
+                    destination: self.destination().clone(),
+                    token,
+                };
             }
             KeyCode::BackTab if self.remotes.len() > 1 => {
                 self.remotes.prev();
-                self.ports = PortsState::Loading;
+                let token = self.begin_fetch();
                 self.cursor = 0;
-                return Keyed::FetchPorts(self.destination().clone());
+                return Keyed::FetchPorts {
+                    destination: self.destination().clone(),
+                    token,
+                };
             }
             KeyCode::Down => {
                 self.step_down();
@@ -346,15 +395,18 @@ impl ForwardsModal {
                 self.step_up();
                 return Keyed::Nothing;
             }
-            KeyCode::Enter => return self.activate(ActivateKind::OpenBrowser, true),
+            KeyCode::Enter => return self.activate(ActiveAction::OpenBrowser, true),
             KeyCode::Char('f') if ctrl => return self.toggle_selected(),
             KeyCode::Char('y') if ctrl => {
-                return self.activate(ActivateKind::YankUrl, false);
+                return self.activate(ActiveAction::YankUrl, false);
             }
             KeyCode::Char('d') if ctrl => return self.close_selected(),
             KeyCode::Char('r') if ctrl => {
-                self.ports = PortsState::Loading;
-                return Keyed::FetchPorts(self.destination().clone());
+                let token = self.begin_fetch();
+                return Keyed::FetchPorts {
+                    destination: self.destination().clone(),
+                    token,
+                };
             }
             KeyCode::Backspace => {
                 self.input.pop();
@@ -411,50 +463,70 @@ impl ForwardsModal {
         assert!(self.cursor < row_count);
     }
 
-    fn activate(&self, kind: ActivateKind, close_modal: bool) -> Keyed {
+    fn activate(&self, action: ActiveAction, close_modal: bool) -> Keyed {
         let rows = self.rows();
         let Some(row) = rows.get(self.cursor) else {
             return Keyed::Nothing;
         };
-        self.activate_row(row, kind, close_modal)
-    }
-
-    fn activate_row(&self, row: &Row, kind: ActivateKind, close_modal: bool) -> Keyed {
         match row {
             Row::Active { forward, .. } => {
                 let url = forward.url();
-                match kind {
-                    ActivateKind::OpenBrowser => Keyed::OpenUrl { url, close_modal },
-                    ActivateKind::YankUrl => Keyed::YankUrl(url),
-                    ActivateKind::NotifyOnly => Keyed::Nothing,
+                match action {
+                    ActiveAction::OpenBrowser => Keyed::OpenUrl(url),
+                    ActiveAction::YankUrl => Keyed::YankUrl(url),
                 }
             }
-            Row::Listening { port, .. } => Keyed::OpenForward {
-                spec: OpenSpec {
-                    destination: self.destination().clone(),
-                    remote_host: port.bind_address.remote_host(),
-                    remote_port: port.port,
-                    local_port: None,
-                    bind_address: None,
-                    process_name: port.process_name.clone(),
-                    terminal: Some(port.terminal),
-                },
-                then: kind.into_after_open(UrlScheme::Http, None),
-                close_modal,
+            Row::Listening { port, .. } => {
+                self.open_listening(port, action.after_open_action(), close_modal)
+            }
+            Row::Manual { spec, .. } => {
+                self.open_manual(spec, action.after_open_action(), close_modal)
+            }
+        }
+    }
+
+    fn open_listening(
+        &self,
+        port: &ListeningPort,
+        action: AfterOpenAction,
+        close_modal: bool,
+    ) -> Keyed {
+        Keyed::OpenForward {
+            spec: OpenSpec {
+                destination: self.destination().clone(),
+                remote_host: port.bind_address.remote_host(),
+                remote_port: port.port,
+                local_port: None,
+                bind_address: BindAddress::localhost(),
+                process_name: port.process_name.clone(),
+                terminal: Some(port.terminal),
             },
-            Row::Manual { spec, .. } => Keyed::OpenForward {
-                spec: OpenSpec {
-                    destination: self.destination().clone(),
-                    remote_host: spec.remote_host.clone(),
-                    remote_port: spec.remote_port,
-                    local_port: spec.local_port,
-                    bind_address: None,
-                    process_name: None,
-                    terminal: None,
-                },
-                then: kind.into_after_open(spec.scheme, spec.path.clone()),
-                close_modal,
+            then: AfterOpen {
+                action,
+                scheme: UrlScheme::Http,
+                path: None,
             },
+            close_modal,
+        }
+    }
+
+    fn open_manual(&self, spec: &ForwardSpec, action: AfterOpenAction, close_modal: bool) -> Keyed {
+        Keyed::OpenForward {
+            spec: OpenSpec {
+                destination: self.destination().clone(),
+                remote_host: spec.remote_host.clone(),
+                remote_port: spec.remote_port,
+                local_port: spec.local_port,
+                bind_address: BindAddress::localhost(),
+                process_name: None,
+                terminal: None,
+            },
+            then: AfterOpen {
+                action,
+                scheme: spec.scheme,
+                path: spec.path.clone(),
+            },
+            close_modal,
         }
     }
 
@@ -468,9 +540,10 @@ impl ForwardsModal {
                 destination: self.destination().clone(),
                 id: forward.id,
             },
-            Row::Listening { .. } | Row::Manual { .. } => {
-                self.activate_row(row, ActivateKind::NotifyOnly, false)
+            Row::Listening { port, .. } => {
+                self.open_listening(port, AfterOpenAction::NotifyOnly, false)
             }
+            Row::Manual { spec, .. } => self.open_manual(spec, AfterOpenAction::NotifyOnly, false),
         }
     }
 
@@ -496,7 +569,7 @@ impl ForwardsModal {
                 assert!(list.len() <= LISTENING_PORTS_MAX);
                 list.as_slice()
             }
-            PortsState::Loading | PortsState::Failed(_) => &[],
+            PortsState::Loading(_) | PortsState::Failed(_) => &[],
         };
 
         let active_here: Vec<&ForwardEntry> = self
@@ -673,7 +746,7 @@ impl ForwardsModal {
         self.clamp_cursor_to(rows.len());
         if rows.is_empty() {
             let empty_line = match &self.ports {
-                PortsState::Loading => {
+                PortsState::Loading(_) => {
                     cadence.spin();
                     let spin = SpinnerFrame::at(wall).glyph();
                     Line::from(Span::styled(
@@ -829,13 +902,22 @@ fn matches_query(query: &str, fields: &[&str]) -> bool {
         .any(|field| field.to_ascii_lowercase().contains(query))
 }
 
-pub fn fetch_ports(folder: &Path, on: Destination, events: &Events) -> Result<(), jobs::Busy> {
+pub fn fetch_ports(
+    folder: &Path,
+    on: Destination,
+    token: FetchToken,
+    events: &Events,
+) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
     let folder = folder.to_owned();
     let asked = on.clone();
     slot.run_due(
         events,
-        move |ports| Event::ListeningPorts { on: asked, ports },
+        move |ports| Event::ListeningPorts {
+            on: asked,
+            token,
+            ports,
+        },
         move |due| {
             let machine = Machine::Remote(on);
             due.pay(
@@ -871,7 +953,7 @@ pub fn open_forward(
 pub fn close_forward(
     folder: &Path,
     destination: &Destination,
-    id: NonZeroU64,
+    id: ForwardId,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
@@ -895,17 +977,11 @@ pub fn close_forward(
 }
 
 #[must_use]
-pub fn opened_notice(opened: &OpenedForward, then: &AfterOpen) -> (String, String) {
-    let (scheme, path) = match then {
-        AfterOpen::OpenBrowser { scheme, path } | AfterOpen::YankUrl { scheme, path } => {
-            (*scheme, path.as_ref())
-        }
-        AfterOpen::NotifyOnly => (UrlScheme::Http, None),
-    };
+pub fn opened_notice(opened: &OpenedForward, then: &AfterOpen) -> (ForwardUrl, String) {
     let forward = &opened.entry;
     let url = forward
         .bind_address
-        .format_url(forward.local_port, scheme, path);
+        .format_url(forward.local_port, then.scheme, then.path.as_ref());
     let note = if opened.already_open {
         format!(
             "already forwarding {}:{} → {url}",
@@ -927,6 +1003,7 @@ mod tests {
     use lune_domain::mux::OwnMade;
     use lune_protocol::forwards::{BindAddress, Port, RemoteHost, SafeLabel};
     use luned::api::OpenForwardResponse;
+    use luned::ports::AgentPid;
 
     use super::*;
 
@@ -947,13 +1024,13 @@ mod tests {
 
     #[test]
     fn modal_orders_active_then_focused_terminal_ports_and_handles_keys() {
-        let mut modal = ForwardsModal::open(
+        let (mut modal, initial_token) = ForwardsModal::open(
             vec![destination("vps"), destination("box")],
             Some(&destination("vps")),
             None,
             Some("feat".to_owned()),
             vec![ForwardEntry {
-                id: NonZeroU64::new(7).unwrap(),
+                id: ForwardId::new(7).unwrap(),
                 destination: destination("vps"),
                 bind_address: BindAddress::localhost(),
                 local_port: Port::new(3000).unwrap(),
@@ -966,11 +1043,12 @@ mod tests {
         .unwrap();
         modal.heard_ports(
             &destination("vps"),
+            initial_token,
             Ok(vec![
                 ListeningPort {
                     port: Port::new(5432).unwrap(),
                     bind_address: BindAddress::localhost(),
-                    pid: NonZeroU32::new(10).unwrap(),
+                    pid: AgentPid::new(10).unwrap(),
                     process_name: SafeLabel::clean("postgres"),
                     terminal: terminal_key(1),
                     project_name: SafeLabel::clean("db"),
@@ -980,7 +1058,7 @@ mod tests {
                 ListeningPort {
                     port: Port::new(5173).unwrap(),
                     bind_address: BindAddress::localhost(),
-                    pid: NonZeroU32::new(11).unwrap(),
+                    pid: AgentPid::new(11).unwrap(),
                     process_name: SafeLabel::clean("vite"),
                     terminal: terminal_key(2),
                     project_name: SafeLabel::clean("web"),
@@ -992,16 +1070,13 @@ mod tests {
 
         assert_eq!(
             modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Keyed::OpenUrl {
-                url: "http://localhost:3000".to_owned(),
-                close_modal: true,
-            }
+            Keyed::OpenUrl(BindAddress::localhost().url(Port::new(3000).unwrap()))
         );
         assert_eq!(
             modal.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
             Keyed::CloseForward {
                 destination: destination("vps"),
-                id: NonZeroU64::new(7).unwrap(),
+                id: ForwardId::new(7).unwrap(),
             }
         );
         assert_eq!(
@@ -1016,7 +1091,8 @@ mod tests {
                     remote_port,
                     ..
                 },
-                then: AfterOpen::OpenBrowser {
+                then: AfterOpen {
+                    action: AfterOpenAction::OpenBrowser,
                     scheme: UrlScheme::Http,
                     path: None,
                 },
@@ -1026,8 +1102,8 @@ mod tests {
     }
 
     #[test]
-    fn switching_remote_on_removal_resets_ports_and_requests_refetch() {
-        let mut modal = ForwardsModal::open(
+    fn switching_remote_and_refresh_ignore_stale_port_fetches() {
+        let (mut modal, token1) = ForwardsModal::open(
             vec![destination("vps"), destination("box")],
             Some(&destination("vps")),
             None,
@@ -1035,12 +1111,26 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
+        let Keyed::FetchPorts {
+            destination: refreshed_on,
+            token: token2,
+        } = modal.key(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        else {
+            panic!("expected FetchPorts on Ctrl+r");
+        };
+        assert_eq!(refreshed_on, destination("vps"));
+        assert_ne!(token1, token2);
+
+        modal.heard_ports(&destination("vps"), token1, Err("stale timeout".to_owned()));
+        assert!(matches!(modal.ports, PortsState::Loading(t) if t == token2));
+
         modal.heard_ports(
             &destination("vps"),
+            token2,
             Ok(vec![ListeningPort {
                 port: Port::new(3000).unwrap(),
                 bind_address: BindAddress::localhost(),
-                pid: NonZeroU32::new(10).unwrap(),
+                pid: AgentPid::new(10).unwrap(),
                 process_name: SafeLabel::clean("node"),
                 terminal: terminal_key(1),
                 project_name: None,
@@ -1050,12 +1140,18 @@ mod tests {
         );
         assert_eq!(modal.rows().len(), 1);
 
-        assert_eq!(
+        modal.heard_ports(&destination("vps"), token1, Ok(Vec::new()));
+        assert_eq!(modal.rows().len(), 1);
+
+        assert!(matches!(
             modal.update_remotes(vec![destination("box")]),
-            RemotesUpdate::Switched(destination("box"))
-        );
+            RemotesUpdate::Switched {
+                destination: switched,
+                token: token3,
+            } if switched == destination("box") && token3 != token2
+        ));
         assert_eq!(modal.destination(), &destination("box"));
-        assert!(matches!(modal.ports, PortsState::Loading));
+        assert!(matches!(modal.ports, PortsState::Loading(_)));
         assert_eq!(modal.rows().len(), 0);
 
         assert_eq!(
@@ -1091,20 +1187,21 @@ mod tests {
             .is_err()
         );
 
-        let mut modal =
+        let (mut modal, token) =
             ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
-        modal.heard_ports(&destination("vps"), Ok(Vec::new()));
+        modal.heard_ports(&destination("vps"), token, Ok(Vec::new()));
         for ch in "https://localhost:3000/app?tab=1".chars() {
             assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
         }
         let Keyed::OpenForward { spec, then, .. } =
-            modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            modal.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL))
         else {
-            panic!("expected OpenForward");
+            panic!("expected OpenForward on Ctrl+f");
         };
+        assert_eq!(then.action, AfterOpenAction::NotifyOnly);
         let opened = OpenedForward {
             entry: ForwardEntry {
-                id: NonZeroU64::new(1).unwrap(),
+                id: ForwardId::new(1).unwrap(),
                 destination: spec.destination,
                 bind_address: BindAddress::localhost(),
                 local_port: Port::new(4000).unwrap(),
@@ -1116,15 +1213,15 @@ mod tests {
             already_open: false,
         };
         let (url, note) = opened_notice(&opened, &then);
-        assert_eq!(url, "https://localhost:4000/app?tab=1");
+        assert_eq!(url.as_str(), "https://localhost:4000/app?tab=1");
         assert!(note.contains("https://localhost:4000/app?tab=1"));
     }
 
     #[test]
     fn typing_manual_port_creates_manual_forward_row() {
-        let mut modal =
+        let (mut modal, token) =
             ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
-        modal.heard_ports(&destination("vps"), Ok(Vec::new()));
+        modal.heard_ports(&destination("vps"), token, Ok(Vec::new()));
         for ch in "8080:3000".chars() {
             assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
         }
@@ -1137,7 +1234,8 @@ mod tests {
                     remote_port,
                     ..
                 },
-                then: AfterOpen::OpenBrowser {
+                then: AfterOpen {
+                    action: AfterOpenAction::OpenBrowser,
                     scheme: UrlScheme::Http,
                     path: None,
                 },
@@ -1148,15 +1246,16 @@ mod tests {
 
     #[test]
     fn listening_row_uses_detected_bind_address_and_manual_row_allows_other_host() {
-        let mut modal =
+        let (mut modal, token) =
             ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
         modal.heard_ports(
             &destination("vps"),
+            token,
             Ok(vec![
                 ListeningPort {
                     port: Port::new(5173).unwrap(),
                     bind_address: "::1".parse().unwrap(),
-                    pid: NonZeroU32::new(10).unwrap(),
+                    pid: AgentPid::new(10).unwrap(),
                     process_name: SafeLabel::clean("vite"),
                     terminal: terminal_key(1),
                     project_name: None,
@@ -1166,7 +1265,7 @@ mod tests {
                 ListeningPort {
                     port: Port::new(8080).unwrap(),
                     bind_address: "10.0.0.5".parse().unwrap(),
-                    pid: NonZeroU32::new(11).unwrap(),
+                    pid: AgentPid::new(11).unwrap(),
                     process_name: SafeLabel::clean("api"),
                     terminal: terminal_key(2),
                     project_name: None,
@@ -1226,13 +1325,13 @@ mod tests {
 
     #[test]
     fn plain_letters_filter_instead_of_closing_or_triggering_actions() {
-        let mut modal = ForwardsModal::open(
+        let (mut modal, token) = ForwardsModal::open(
             vec![destination("vps")],
             Some(&destination("vps")),
             None,
             None,
             vec![ForwardEntry {
-                id: NonZeroU64::new(7).unwrap(),
+                id: ForwardId::new(7).unwrap(),
                 destination: destination("vps"),
                 bind_address: BindAddress::localhost(),
                 local_port: Port::new(3000).unwrap(),
@@ -1245,10 +1344,11 @@ mod tests {
         .unwrap();
         modal.heard_ports(
             &destination("vps"),
+            token,
             Ok(vec![ListeningPort {
                 port: Port::new(6379).unwrap(),
                 bind_address: BindAddress::localhost(),
-                pid: NonZeroU32::new(10).unwrap(),
+                pid: AgentPid::new(10).unwrap(),
                 process_name: SafeLabel::clean("redis"),
                 terminal: terminal_key(1),
                 project_name: None,
@@ -1287,16 +1387,16 @@ mod tests {
             modal.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
             Keyed::CloseForward {
                 destination: destination("vps"),
-                id: NonZeroU64::new(7).unwrap(),
+                id: ForwardId::new(7).unwrap(),
             }
         );
         assert_eq!(
             modal.key(&KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            Keyed::YankUrl("http://localhost:3000".to_owned())
+            Keyed::YankUrl(BindAddress::localhost().url(Port::new(3000).unwrap()))
         );
-        assert_eq!(
+        assert!(matches!(
             modal.key(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
-            Keyed::FetchPorts(destination("vps"))
-        );
+            Keyed::FetchPorts { destination: ref d, .. } if *d == destination("vps")
+        ));
     }
 }

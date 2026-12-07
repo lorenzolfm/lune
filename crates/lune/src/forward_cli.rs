@@ -3,7 +3,9 @@ use std::process::{Command as Process, ExitCode, Stdio};
 use std::str::FromStr;
 
 use clap::Subcommand;
-use lune_protocol::forwards::{BindAddress, FORWARDS_MAX, ForwardSpec, Port, RemoteHost};
+use lune_protocol::forwards::{
+    BindAddress, FORWARDS_MAX, ForwardSpec, ForwardUrl, Port, RemoteHost,
+};
 use luned::api::remote::Reached;
 use luned::api::{ListForwardsRequest, ListListeningPortsRequest, On};
 use luned::forwards::{CloseTarget, ForwardEntry, OpenSpec, OpenedForward};
@@ -131,16 +133,63 @@ impl OpenTargetArg {
     }
 }
 
+enum ParsedAction<'a> {
+    Open {
+        target: OpenTargetArg,
+        port: Option<Port>,
+        bind: Option<BindAddress>,
+        host: Option<&'a RemoteHost>,
+        url_only: bool,
+    },
+    Ls {
+        machine: Option<&'a Destination>,
+    },
+    Ports {
+        machine: Option<&'a Destination>,
+    },
+    Close {
+        target: CloseTargetArg,
+        machine: Option<&'a Destination>,
+    },
+}
+
+impl<'a> ParsedAction<'a> {
+    fn parse(action: &'a Action) -> Result<Self, String> {
+        match action {
+            Action::Open {
+                args,
+                port,
+                bind,
+                host,
+                url_only,
+            } => Ok(Self::Open {
+                target: OpenTargetArg::parse(args)?,
+                port: *port,
+                bind: *bind,
+                host: host.as_ref(),
+                url_only: *url_only,
+            }),
+            Action::Ls { machine } => Ok(Self::Ls {
+                machine: machine.as_ref(),
+            }),
+            Action::Ports { machine } => Ok(Self::Ports {
+                machine: machine.as_ref(),
+            }),
+            Action::Close { target, machine } => Ok(Self::Close {
+                target: *target,
+                machine: machine.as_ref(),
+            }),
+        }
+    }
+}
+
 pub fn run(action: &Action, folder: &Path) -> ExitCode {
-    let parsed_open = match action {
-        Action::Open { args, .. } => match OpenTargetArg::parse(args) {
-            Ok(parsed) => Some(parsed),
-            Err(why) => {
-                eprintln!("lune: {why}");
-                return ExitCode::FAILURE;
-            }
-        },
-        Action::Ls { .. } | Action::Ports { .. } | Action::Close { .. } => None,
+    let parsed = match ParsedAction::parse(action) {
+        Ok(parsed) => parsed,
+        Err(why) => {
+            eprintln!("lune: {why}");
+            return ExitCode::FAILURE;
+        }
     };
     let tasks = luned::tasks::shared();
     let daemon = match tasks.block_on(daemon::running(folder)) {
@@ -150,22 +199,17 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             return unreached.exit_code();
         }
     };
-    let result = match action {
-        Action::Open {
+    let result = match parsed {
+        ParsedAction::Open {
+            target,
             port,
             bind,
             host,
             url_only,
-            ..
-        } => {
-            let target = parsed_open.expect("parsed above for Action::Open");
-            tasks.block_on(open(daemon, target, *port, *bind, host.as_ref(), *url_only))
-        }
-        Action::Ls { machine } => tasks.block_on(list(daemon, machine.as_ref())),
-        Action::Ports { machine } => tasks.block_on(ports(daemon, machine.as_ref())),
-        Action::Close { target, machine } => {
-            tasks.block_on(close(daemon, *target, machine.as_ref()))
-        }
+        } => tasks.block_on(open(daemon, target, port, bind, host, url_only)),
+        ParsedAction::Ls { machine } => tasks.block_on(list(daemon, machine)),
+        ParsedAction::Ports { machine } => tasks.block_on(ports(daemon, machine)),
+        ParsedAction::Close { target, machine } => tasks.block_on(close(daemon, target, machine)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -197,7 +241,7 @@ async fn open(
         remote_host,
         remote_port: spec.remote_port,
         local_port,
-        bind_address,
+        bind_address: bind_address.unwrap_or_else(BindAddress::localhost),
         process_name: None,
         terminal: None,
     }
@@ -432,10 +476,9 @@ fn format_port_row(
     }
 }
 
-fn launch_browser(url: &str) -> Result<(), String> {
-    assert_ne!(url, "");
+fn launch_browser(url: &ForwardUrl) -> Result<(), String> {
     let child = Process::new(OPENER)
-        .arg(url)
+        .arg(url.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -447,10 +490,11 @@ fn launch_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU32, NonZeroU64};
+    use std::num::NonZeroU32;
 
     use lune_domain::mux::{OwnMade, TerminalKey};
-    use lune_protocol::forwards::SafeLabel;
+    use lune_protocol::forwards::{ForwardId, SafeLabel};
+    use luned::ports::AgentPid;
 
     use super::*;
 
@@ -472,7 +516,7 @@ mod tests {
 
         let destination: Destination = "vps".parse().unwrap();
         let forward = ForwardEntry {
-            id: NonZeroU64::new(1).unwrap(),
+            id: ForwardId::new(1).unwrap(),
             destination: destination.clone(),
             bind_address: BindAddress::localhost(),
             local_port: Port::new(3000).unwrap(),
@@ -489,7 +533,7 @@ mod tests {
         let port = ListeningPort {
             port: Port::new(3000).unwrap(),
             bind_address: BindAddress::localhost(),
-            pid: NonZeroU32::new(42).unwrap(),
+            pid: AgentPid::new(42).unwrap(),
             process_name: SafeLabel::clean("node"),
             terminal: TerminalKey {
                 id: NonZeroU32::new(7).unwrap(),

@@ -295,10 +295,51 @@ pub enum Command {
     Forwards(ForwardsSnapshot),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ForwardsRevision(std::num::NonZeroU64);
+
+impl ForwardsRevision {
+    #[must_use]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match std::num::NonZeroU64::new(raw) {
+            Some(revision) => Some(Self(revision)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub fn next(previous: Option<Self>) -> Self {
+        let next = previous
+            .map_or(0, |revision| revision.0.get())
+            .checked_add(1)
+            .expect("forwards revision never overflows u64");
+        Self(std::num::NonZeroU64::new(next).expect("incremented revision is non-zero"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardsSnapshot {
-    pub revision: u64,
-    pub forwards: Vec<crate::forwards::ForwardEntry>,
+    revision: ForwardsRevision,
+    forwards: Vec<crate::forwards::ForwardEntry>,
+}
+
+impl ForwardsSnapshot {
+    #[must_use]
+    pub fn new(revision: ForwardsRevision, forwards: Vec<crate::forwards::ForwardEntry>) -> Self {
+        assert!(forwards.len() <= lune_protocol::forwards::FORWARDS_MAX);
+        Self { revision, forwards }
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> ForwardsRevision {
+        self.revision
+    }
+
+    #[must_use]
+    pub fn into_forwards(self) -> Vec<crate::forwards::ForwardEntry> {
+        assert!(self.forwards.len() <= lune_protocol::forwards::FORWARDS_MAX);
+        self.forwards
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -783,7 +824,7 @@ struct Known {
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
     forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
-    forwards_revision: u64,
+    forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
 }
@@ -836,7 +877,7 @@ impl Known {
             flows: BTreeMap::new(),
             flows_sink: None,
             forwards: Arc::new(Vec::new()),
-            forwards_revision: 0,
+            forwards_revision: None,
             told_revision: None,
             told_sessions: BTreeMap::new(),
         };
@@ -1088,12 +1129,14 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 continue;
             }
             Command::Forwards(now) => {
-                assert!(now.revision > 0);
-                assert!(now.forwards.len() <= lune_protocol::forwards::FORWARDS_MAX);
-                if now.revision > known.forwards_revision {
-                    known.forwards_revision = now.revision;
-                    if *known.forwards != now.forwards {
-                        known.forwards = Arc::new(now.forwards);
+                if known
+                    .forwards_revision
+                    .is_none_or(|seen| now.revision() > seen)
+                {
+                    known.forwards_revision = Some(now.revision());
+                    let forwards = now.into_forwards();
+                    if *known.forwards != forwards {
+                        known.forwards = Arc::new(forwards);
                         known.publish_remotes();
                     }
                 }
@@ -3728,7 +3771,7 @@ mod tests {
         })
         .unwrap();
         let entry = crate::forwards::ForwardEntry {
-            id: std::num::NonZeroU64::new(1).unwrap(),
+            id: lune_protocol::forwards::ForwardId::new(1).unwrap(),
             destination: "vps".parse().unwrap(),
             bind_address: lune_protocol::forwards::BindAddress::localhost(),
             local_port: lune_protocol::forwards::Port::new(3000).unwrap(),
@@ -3737,15 +3780,15 @@ mod tests {
             process_name: None,
             terminal: None,
         };
-        core.send(Command::Forwards(ForwardsSnapshot {
-            revision: 2,
-            forwards: Vec::new(),
-        }))
+        core.send(Command::Forwards(ForwardsSnapshot::new(
+            ForwardsRevision::new(2).unwrap(),
+            Vec::new(),
+        )))
         .unwrap();
-        core.send(Command::Forwards(ForwardsSnapshot {
-            revision: 1,
-            forwards: vec![entry.clone()],
-        }))
+        core.send(Command::Forwards(ForwardsSnapshot::new(
+            ForwardsRevision::new(1).unwrap(),
+            vec![entry.clone()],
+        )))
         .unwrap();
         let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         assert_eq!(
@@ -3754,10 +3797,10 @@ mod tests {
             "stale revision 1 must not overwrite revision 2"
         );
 
-        core.send(Command::Forwards(ForwardsSnapshot {
-            revision: 3,
-            forwards: vec![entry],
-        }))
+        core.send(Command::Forwards(ForwardsSnapshot::new(
+            ForwardsRevision::new(3).unwrap(),
+            vec![entry],
+        )))
         .unwrap();
         let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         assert_eq!(host.forwards.len(), 1);

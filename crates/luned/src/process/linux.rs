@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lune_protocol::forwards::Port;
 
+use super::AgentPid;
+
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -472,11 +474,8 @@ pub struct ListeningSocket {
 }
 
 #[must_use]
-pub fn children(pid: u32) -> Vec<u32> {
-    if pid <= 1 {
-        return Vec::new();
-    }
-    let Ok(tasks) = fs::read_dir(proc(pid, "task")) else {
+pub fn children(pid: AgentPid) -> Vec<AgentPid> {
+    let Ok(tasks) = fs::read_dir(proc(pid.get(), "task")) else {
         return Vec::new();
     };
     let mut found = Vec::new();
@@ -487,8 +486,7 @@ pub fn children(pid: u32) -> Vec<u32> {
         for child in listed
             .split_ascii_whitespace()
             .take(CHILD_TOKENS_MAX)
-            .filter_map(|child| child.parse::<u32>().ok())
-            .filter(|child| *child > 1)
+            .filter_map(|child| child.parse::<u32>().ok().and_then(AgentPid::new))
         {
             if found.len() == PROCESS_CHILDREN_MAX {
                 assert!(found.len() <= PROCESS_CHILDREN_MAX);
@@ -504,7 +502,7 @@ pub fn children(pid: u32) -> Vec<u32> {
 }
 
 #[must_use]
-pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> {
+pub fn listening_tcp_by_pid(pids: &[AgentPid]) -> HashMap<AgentPid, Vec<ListeningSocket>> {
     assert!(pids.len() <= crate::ports::SCAN_PIDS_MAX);
     let mut inodes = HashMap::new();
     read_proc_net_tcp(Path::new("/proc/net/tcp"), false, &mut inodes);
@@ -512,12 +510,9 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
     if inodes.is_empty() {
         return HashMap::new();
     }
-    let mut detected: HashMap<u32, Vec<ListeningSocket>> = HashMap::new();
+    let mut detected: HashMap<AgentPid, Vec<ListeningSocket>> = HashMap::new();
     for &pid in pids {
-        if pid <= 1 {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(proc(pid, "fd")) else {
+        let Ok(entries) = fs::read_dir(proc(pid.get(), "fd")) else {
             continue;
         };
         let mut sockets = Vec::new();
@@ -553,11 +548,8 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
 }
 
 #[must_use]
-pub fn process_comm(pid: u32) -> Option<String> {
-    if pid <= 1 {
-        return None;
-    }
-    let comm = fs::read_to_string(proc(pid, "comm")).ok()?;
+pub fn process_comm(pid: AgentPid) -> Option<String> {
+    let comm = fs::read_to_string(proc(pid.get(), "comm")).ok()?;
     let trimmed = comm.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

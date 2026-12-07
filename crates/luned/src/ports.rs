@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
-use std::num::NonZeroU32;
 
 use lune_domain::mux::TerminalKey;
 use lune_protocol::forwards::{BindAddress, LISTENING_PORTS_MAX, Port, SafeLabel};
 
 use crate::api;
 use crate::layouts::RunningTerminal;
-use crate::process::{self, AgentPid, ListeningSocket};
+use crate::log;
+pub use crate::process::AgentPid;
+use crate::process::{self, ListeningSocket};
 
 const PROCESSES_PER_TERMINAL_MAX: usize = 512;
 
@@ -25,7 +26,7 @@ const _: () = {
 pub struct ListeningPort {
     pub port: Port,
     pub bind_address: BindAddress,
-    pub pid: NonZeroU32,
+    pub pid: AgentPid,
     pub process_name: Option<SafeLabel>,
     pub terminal: TerminalKey,
     pub project_name: Option<SafeLabel>,
@@ -64,16 +65,32 @@ impl ListeningPort {
         let port = Port::of_api(raw.port)?;
         let bind_address = BindAddress::parse(&raw.bind_address)?;
         let pid =
-            NonZeroU32::new(raw.pid).ok_or_else(|| "listening port pid cannot be 0".to_owned())?;
-        let process_name = raw.process_name.as_deref().and_then(SafeLabel::clean);
+            AgentPid::new(raw.pid).ok_or_else(|| "listening port pid must be > 1".to_owned())?;
+        let process_name = raw
+            .process_name
+            .as_deref()
+            .map(SafeLabel::parse)
+            .transpose()?;
         let terminal = raw
             .terminal
             .as_ref()
             .ok_or_else(|| "listening port is missing its terminal".to_owned())
             .and_then(TerminalKey::of)?;
-        let project_name = raw.project_name.as_deref().and_then(SafeLabel::clean);
-        let worktree_name = raw.worktree_name.as_deref().and_then(SafeLabel::clean);
-        let terminal_name = raw.terminal_name.as_deref().and_then(SafeLabel::clean);
+        let project_name = raw
+            .project_name
+            .as_deref()
+            .map(SafeLabel::parse)
+            .transpose()?;
+        let worktree_name = raw
+            .worktree_name
+            .as_deref()
+            .map(SafeLabel::parse)
+            .transpose()?;
+        let terminal_name = raw
+            .terminal_name
+            .as_deref()
+            .map(SafeLabel::parse)
+            .transpose()?;
         Ok(Self {
             port,
             bind_address,
@@ -87,6 +104,12 @@ impl ListeningPort {
     }
 
     pub fn parse_list(raw: &[api::ListeningPort]) -> Result<Vec<Self>, String> {
+        if raw.len() > LISTENING_PORTS_MAX {
+            log::say(&format!(
+                "ports: truncated {} listening ports to {LISTENING_PORTS_MAX}",
+                raw.len()
+            ));
+        }
         let parsed: Vec<Self> = raw
             .iter()
             .take(LISTENING_PORTS_MAX)
@@ -124,7 +147,7 @@ pub fn scan_terminals(terminals: &[RunningTerminal]) -> Vec<ListeningPort> {
     }
     let scan_count = terminals.len().min(TERMINALS_SCAN_MAX);
     let mut terminal_pids: Vec<(&RunningTerminal, Vec<AgentPid>)> = Vec::with_capacity(scan_count);
-    let mut all_pids = Vec::new();
+    let mut all_pids: Vec<AgentPid> = Vec::new();
     let mut seen_all = HashSet::new();
     for terminal in terminals.iter().take(TERMINALS_SCAN_MAX) {
         let pids = descendant_pids(terminal.root_pid);
@@ -134,7 +157,7 @@ pub fn scan_terminals(terminals: &[RunningTerminal]) -> Vec<ListeningPort> {
                 break;
             }
             if seen_all.insert(pid) {
-                all_pids.push(pid.get());
+                all_pids.push(pid);
             }
         }
         terminal_pids.push((terminal, pids));
@@ -156,13 +179,10 @@ fn descendant_pids(root: AgentPid) -> Vec<AgentPid> {
         assert!(pids.len() <= PROCESSES_PER_TERMINAL_MAX);
         let pid = pids[index];
         index += 1;
-        for child in process::children(pid.get()) {
+        for child in process::children(pid) {
             if pids.len() == PROCESSES_PER_TERMINAL_MAX {
                 return pids;
             }
-            let Some(child) = AgentPid::new(child) else {
-                continue;
-            };
             if !pids.contains(&child) {
                 pids.push(child);
             }
@@ -174,24 +194,24 @@ fn descendant_pids(root: AgentPid) -> Vec<AgentPid> {
 
 fn collect_ports(
     terminal_pids: &[(&RunningTerminal, Vec<AgentPid>)],
-    by_pid: &std::collections::HashMap<u32, Vec<ListeningSocket>>,
-    mut comm_of: impl FnMut(u32) -> Option<String>,
+    by_pid: &std::collections::HashMap<AgentPid, Vec<ListeningSocket>>,
+    mut comm_of: impl FnMut(AgentPid) -> Option<String>,
 ) -> Vec<ListeningPort> {
     assert!(terminal_pids.len() <= TERMINALS_SCAN_MAX);
     let mut dedup: BTreeMap<(Port, TerminalKey), ListeningPort> = BTreeMap::new();
     for (terminal, pids) in terminal_pids {
         assert!(pids.len() <= PROCESSES_PER_TERMINAL_MAX);
         for &pid in pids {
-            let Some(sockets) = by_pid.get(&pid.get()) else {
+            let Some(sockets) = by_pid.get(&pid) else {
                 continue;
             };
-            let process_name = comm_of(pid.get()).and_then(|raw| SafeLabel::clean(&raw));
+            let process_name = comm_of(pid).and_then(|raw| SafeLabel::clean(&raw));
             for socket in sockets {
                 let key = (socket.port, terminal.key);
                 let entry = ListeningPort {
                     port: socket.port,
                     bind_address: BindAddress::of(socket.addr),
-                    pid: pid.non_zero(),
+                    pid,
                     process_name: process_name.clone(),
                     terminal: terminal.key,
                     project_name: terminal.project_name.clone(),
@@ -274,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn listening_port_rejects_invalid_fields_and_cleans_labels() {
+    fn listening_port_rejects_invalid_fields_and_unclean_labels() {
         let key = TerminalKey {
             id: NonZeroU32::new(7).unwrap(),
             made: OwnMade::from_nanos(1),
@@ -283,19 +303,19 @@ mod tests {
             port: 3000,
             bind_address: "127.0.0.1".to_owned(),
             pid: 42,
-            process_name: Some(String::new()),
+            process_name: Some("node".to_owned()),
             terminal: Some(key.into()),
-            project_name: Some("  app\x1b[31m  ".to_owned()),
+            project_name: Some("app".to_owned()),
             worktree_name: None,
             terminal_name: Some("dev".to_owned()),
         };
         let parsed = ListeningPort::parse_api(&base).unwrap();
-        assert_eq!(parsed.process_name, None);
+        assert_eq!(parsed.pid.get(), 42);
         assert_eq!(
-            parsed.project_name.as_ref().map(SafeLabel::as_str),
-            Some("app[31m")
+            parsed.process_name.as_ref().map(SafeLabel::as_str),
+            Some("node")
         );
-        assert_eq!(parsed.location_label().as_deref(), Some("app[31m (dev)"));
+        assert_eq!(parsed.location_label().as_deref(), Some("app (dev)"));
 
         assert!(
             ListeningPort::parse_api(&api::ListeningPort {
@@ -307,6 +327,27 @@ mod tests {
         assert!(
             ListeningPort::parse_api(&api::ListeningPort {
                 pid: 0,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            ListeningPort::parse_api(&api::ListeningPort {
+                pid: 1,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            ListeningPort::parse_api(&api::ListeningPort {
+                process_name: Some(String::new()),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            ListeningPort::parse_api(&api::ListeningPort {
+                project_name: Some("  app\x1b[31m  ".to_owned()),
                 ..base.clone()
             })
             .is_err()

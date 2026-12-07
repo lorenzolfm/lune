@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 
 use lune_protocol::forwards::Port;
+
+use super::AgentPid;
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -842,11 +844,8 @@ pub struct ListeningSocket {
 }
 
 #[must_use]
-pub fn children(pid: u32) -> Vec<u32> {
-    if pid <= 1 {
-        return Vec::new();
-    }
-    let Ok(native) = libc::c_int::try_from(pid) else {
+pub fn children(pid: AgentPid) -> Vec<AgentPid> {
+    let Ok(native) = libc::c_int::try_from(pid.get()) else {
         return Vec::new();
     };
     let mut pids: Vec<libc::pid_t> = vec![0; PROCESS_CHILDREN_MAX];
@@ -864,21 +863,17 @@ pub fn children(pid: u32) -> Vec<u32> {
         "proc_listchildpids returned {count} > {PROCESS_CHILDREN_MAX}"
     );
     pids.truncate(count);
-    let found: Vec<u32> = pids
+    let found: Vec<AgentPid> = pids
         .into_iter()
-        .filter_map(|child| u32::try_from(child).ok())
-        .filter(|child| *child > 1)
+        .filter_map(|child| u32::try_from(child).ok().and_then(AgentPid::new))
         .collect();
     assert!(found.len() <= PROCESS_CHILDREN_MAX);
     found
 }
 
 #[must_use]
-pub fn process_comm(pid: u32) -> Option<String> {
-    if pid <= 1 {
-        return None;
-    }
-    let bsd = bsd_info(pid)?;
+pub fn process_comm(pid: AgentPid) -> Option<String> {
+    let bsd = bsd_info(pid.get())?;
     let name_bytes: Vec<u8> = bsd
         .pbi_comm
         .iter()
@@ -890,7 +885,7 @@ pub fn process_comm(pid: u32) -> Option<String> {
 }
 
 #[must_use]
-pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> {
+pub fn listening_tcp_by_pid(pids: &[AgentPid]) -> HashMap<AgentPid, Vec<ListeningSocket>> {
     assert!(pids.len() <= crate::ports::SCAN_PIDS_MAX);
     let limit = u64::try_from(LSOF_STDOUT_BYTES_MAX).expect("2 MiB fits u64");
     let mut detected = HashMap::new();
@@ -909,7 +904,7 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
             .arg(&joined);
         let (status, stdout) = match crate::program::run_prefix(&mut command, LSOF_TIMEOUT, limit) {
             Ok((crate::program::Ran::Ended { status, stdout, .. }, _)) => (status, stdout),
-            Ok((crate::program::Ran::TimedOut, _)) => {
+            Ok((crate::program::Ran::Stuck, _)) => {
                 crate::log::say(&format!(
                     "ports: lsof timed out after {}s",
                     LSOF_TIMEOUT.as_secs()
@@ -944,12 +939,12 @@ enum IpFamily {
     V6,
 }
 
-fn parse_lsof_listening(text: &str, detected: &mut HashMap<u32, Vec<ListeningSocket>>) {
-    let mut current_pid: Option<u32> = None;
+fn parse_lsof_listening(text: &str, detected: &mut HashMap<AgentPid, Vec<ListeningSocket>>) {
+    let mut current_pid: Option<AgentPid> = None;
     let mut current_family: Option<IpFamily> = None;
     for line in text.lines().take(LSOF_LINES_MAX) {
         if let Some(rest) = line.strip_prefix('p') {
-            current_pid = rest.trim().parse::<u32>().ok();
+            current_pid = rest.trim().parse::<u32>().ok().and_then(AgentPid::new);
             current_family = None;
         } else if line.starts_with('f') {
             current_family = None;
@@ -976,9 +971,9 @@ fn parse_lsof_addr(raw: &str, family: Option<IpFamily>) -> Option<ListeningSocke
     let (host, port_text) = raw.rsplit_once(':')?;
     let port: Port = port_text.parse().ok()?;
     let addr = if host == "*" {
-        match family {
-            Some(IpFamily::V6) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            Some(IpFamily::V4) | None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        match family? {
+            IpFamily::V6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpFamily::V4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         }
     } else {
         let stripped = host
@@ -1056,6 +1051,10 @@ mod tests {
     #[test]
     fn parse_lsof_listening_distinguishes_ipv4_and_ipv6_wildcards() {
         let sample = "\
+p1
+f9
+tIPv4
+n*:9999
 p1234
 f10
 tIPv6
@@ -1069,10 +1068,15 @@ n[::1]:5173
 f13
 tIPv4
 n127.0.0.2:9000
+f14
+n*:7777
 ";
         let mut detected = HashMap::new();
         parse_lsof_listening(sample, &mut detected);
-        let sockets = detected.get(&1234).expect("parsed sockets for pid 1234");
+        assert_eq!(detected.len(), 1);
+        let sockets = detected
+            .get(&AgentPid::new(1234).unwrap())
+            .expect("parsed sockets for pid 1234");
         assert_eq!(
             sockets,
             &[

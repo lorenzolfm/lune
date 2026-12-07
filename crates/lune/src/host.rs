@@ -73,7 +73,7 @@ use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::flash;
 use crate::folds::{self, Folds};
-use crate::forwards::{self, AfterOpen, ForwardsModal};
+use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
 use crate::hardware;
 use crate::home::{self, Home, HomeId};
 use crate::images::{self, Went};
@@ -295,6 +295,7 @@ pub enum Event {
     },
     ListeningPorts {
         on: Destination,
+        token: FetchToken,
         ports: Result<Vec<luned::ports::ListeningPort>, String>,
     },
     ForwardOpened {
@@ -1730,15 +1731,18 @@ enum Effect {
     Ssh(Destination),
     Forget(Destination),
     BrowseLink(pull::PageLink),
-    BrowseUrl(String),
-    FetchPorts(Destination),
+    BrowseUrl(lune_protocol::forwards::ForwardUrl),
+    FetchPorts {
+        on: Destination,
+        token: FetchToken,
+    },
     OpenForward {
         spec: luned::forwards::OpenSpec,
         then: AfterOpen,
     },
     CloseForward {
         destination: Destination,
-        id: NonZeroU64,
+        id: luned::forwards::ForwardId,
     },
     KeepWidth,
     RaiseWindow(Option<String>),
@@ -2781,17 +2785,18 @@ impl Runner {
                 }
             }
             Effect::BrowseUrl(url) => {
-                if let Err(why) = self.browser.open_url(&url, &self.events, now.steady) {
+                if let Err(why) = self.browser.open_forward(&url, &self.events, now.steady) {
                     app.notice_at(Level::Error, why, now);
                 }
             }
-            Effect::FetchPorts(on) => {
+            Effect::FetchPorts { on, token } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned,
                     Err(why) => {
                         app.apply_at(
                             Event::ListeningPorts {
                                 on,
+                                token,
                                 ports: Err(why),
                             },
                             now,
@@ -2799,10 +2804,11 @@ impl Runner {
                         return Ok(());
                     }
                 };
-                if let Err(busy) = forwards::fetch_ports(luned, on.clone(), &self.events) {
+                if let Err(busy) = forwards::fetch_ports(luned, on.clone(), token, &self.events) {
                     app.apply_at(
                         Event::ListeningPorts {
                             on,
+                            token,
                             ports: Err(busy.to_string()),
                         },
                         now,
@@ -3923,7 +3929,7 @@ impl App {
             | Effect::Forget(_)
             | Effect::BrowseLink(_)
             | Effect::BrowseUrl(_)
-            | Effect::FetchPorts(_)
+            | Effect::FetchPorts { .. }
             | Effect::OpenForward { .. }
             | Effect::CloseForward { .. } => {
                 self.notice_at(Level::Error, why, now);
@@ -4619,8 +4625,8 @@ impl App {
                     modal.update_active(self.active_forwards.clone());
                     match modal.update_remotes(remotes) {
                         forwards::RemotesUpdate::Kept => {}
-                        forwards::RemotesUpdate::Switched(destination) => {
-                            refetch_ports = Some(destination);
+                        forwards::RemotesUpdate::Switched { destination, token } => {
+                            refetch_ports = Some((destination, token));
                         }
                         forwards::RemotesUpdate::Empty => {
                             close_modal = true;
@@ -4629,8 +4635,8 @@ impl App {
                 }
                 if close_modal {
                     self.give(self.pane.side(), None, now.system);
-                } else if let Some(destination) = refetch_ports {
-                    self.queue_effect(Effect::FetchPorts(destination));
+                } else if let Some((on, token)) = refetch_ports {
+                    self.queue_effect(Effect::FetchPorts { on, token });
                 }
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
@@ -4793,9 +4799,9 @@ impl App {
                 true
             }
             Event::Hardware { on, used } => self.hardware.heard(&on, used, now.steady),
-            Event::ListeningPorts { on, ports } => {
+            Event::ListeningPorts { on, token, ports } => {
                 if let Some(Over::Forwards(modal)) = &mut self.over {
-                    modal.heard_ports(&on, ports);
+                    modal.heard_ports(&on, token, ports);
                     true
                 } else {
                     false
@@ -4806,12 +4812,12 @@ impl App {
                     Ok(opened) => {
                         let (url, note) = forwards::opened_notice(&opened, &then);
                         self.sidebar.notify(Level::Info, note);
-                        match then {
-                            AfterOpen::OpenBrowser { .. } => {
+                        match then.action {
+                            AfterOpenAction::OpenBrowser => {
                                 self.queue_effect(Effect::BrowseUrl(url));
                             }
-                            AfterOpen::YankUrl { .. } => self.yank(Some(url)),
-                            AfterOpen::NotifyOnly => {}
+                            AfterOpenAction::YankUrl => self.yank(Some(url.as_str().to_owned())),
+                            AfterOpenAction::NotifyOnly => {}
                         }
                     }
                     Err(why) => {
@@ -6596,7 +6602,7 @@ impl App {
             .status_bar_snapshot(wall)
             .worktree
             .map(|worktree| worktree.name);
-        let Some(modal) = ForwardsModal::open(
+        let Some((modal, token)) = ForwardsModal::open(
             remotes,
             initial.as_ref(),
             focused_terminal,
@@ -6609,9 +6615,9 @@ impl App {
             );
             return;
         };
-        let fetch = modal.destination().clone();
+        let on = modal.destination().clone();
         self.give(self.pane.side(), Some(Over::Forwards(modal)), wall);
-        self.queue_effect(Effect::FetchPorts(fetch));
+        self.queue_effect(Effect::FetchPorts { on, token });
     }
 
     fn forwarded(&mut self, keyed: forwards::Keyed, wall: SystemTime) {
@@ -6620,8 +6626,11 @@ impl App {
             forwards::Keyed::Close => {
                 self.give(self.pane.side(), None, wall);
             }
-            forwards::Keyed::FetchPorts(destination) => {
-                self.queue_effect(Effect::FetchPorts(destination));
+            forwards::Keyed::FetchPorts { destination, token } => {
+                self.queue_effect(Effect::FetchPorts {
+                    on: destination,
+                    token,
+                });
             }
             forwards::Keyed::OpenForward {
                 spec,
@@ -6636,14 +6645,12 @@ impl App {
             forwards::Keyed::CloseForward { destination, id } => {
                 self.queue_effect(Effect::CloseForward { destination, id });
             }
-            forwards::Keyed::OpenUrl { url, close_modal } => {
-                if close_modal {
-                    self.give(self.pane.side(), None, wall);
-                }
+            forwards::Keyed::OpenUrl(url) => {
+                self.give(self.pane.side(), None, wall);
                 self.queue_effect(Effect::BrowseUrl(url));
             }
             forwards::Keyed::YankUrl(url) => {
-                self.yank(Some(url));
+                self.yank(Some(url.as_str().to_owned()));
             }
         }
     }
