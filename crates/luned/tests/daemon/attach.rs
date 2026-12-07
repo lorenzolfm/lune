@@ -1376,14 +1376,28 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     window.send(SPLIT);
     let split = eventually("two panes sit side by side", || seam(&window));
 
+    let ready = dir.path.join("capture.ready");
     let capture = dir.path.join("captured.hex");
-    window.send(&format!(
-        "stty raw -echo; echo capture-ready; dd bs=1 count=15 2>/dev/null | od -An -tx1 > {} && echo capture-done; stty sane\r",
-        capture.display()
-    ));
-    eventually("raw capture is armed", || {
-        window.shows("capture-ready").then_some(())
-    });
+    let capture_draft = dir.path.join("captured.hex.draft");
+    let capture_script = owned.host.bin().join("capture-keys");
+    // GNU `stty raw` leaves `IEXTEN` enabled; on macOS XNU still interprets
+    // `VLNEXT` (Ctrl v, 0x16) under `IEXTEN` even with `-icanon`, so pass
+    // `-iexten` explicitly and arm via file markers rather than echoed text.
+    script(
+        &capture_script,
+        &format!(
+            "stty raw -iexten -echo || exit 1\n\
+             : > '{ready}'\n\
+             dd bs=1 count=15 2>/dev/null | od -An -tx1 > '{draft}'\n\
+             stty sane\n\
+             mv '{draft}' '{capture}'\n",
+            ready = ready.display(),
+            draft = capture_draft.display(),
+            capture = capture.display(),
+        ),
+    );
+    window.send(&format!("'{}'\r", capture_script.display()));
+    eventually("raw capture is armed", || ready.is_file().then_some(()));
     window.send(&format!(
         "{ESC}{CTRL_A}{CTRL_B}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
     ));
@@ -1392,10 +1406,9 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         window.shows("☾ LOCKED").then_some(())
     });
     window.send(&format!("{NORMAL}{ESC}{ALT_R}{ALT_U}{CTRL_V}"));
-    eventually("all 15 Insert and Locked bytes reached the program", || {
-        window.shows("capture-done").then_some(())
+    let hex = eventually("all 15 Insert and Locked bytes reached the program", || {
+        fs::read_to_string(&capture).ok()
     });
-    let hex = fs::read_to_string(&capture).unwrap();
     let bytes: Vec<&str> = hex.split_whitespace().collect();
     assert_eq!(
         bytes,
