@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
@@ -821,6 +821,8 @@ const LSOF_LINES_MAX: usize = 16_384;
 
 const LSOF_STDOUT_BYTES_MAX: usize = 2 * 1024 * 1024;
 
+const LSOF_TIMEOUT: Duration = Duration::from_secs(5);
+
 const SOCKETS_PER_PID_MAX: usize = 128;
 
 const _: () = {
@@ -829,6 +831,7 @@ const _: () = {
     assert!(LSOF_PIDS_BATCH_MAX > 0);
     assert!(LSOF_LINES_MAX > 0);
     assert!(LSOF_STDOUT_BYTES_MAX > 0);
+    assert!(!LSOF_TIMEOUT.is_zero());
     assert!(SOCKETS_PER_PID_MAX > 0);
 };
 
@@ -888,9 +891,8 @@ pub fn process_comm(pid: u32) -> Option<String> {
 
 #[must_use]
 pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> {
-    use std::io::Read as _;
-
     assert!(pids.len() <= crate::ports::SCAN_PIDS_MAX);
+    let limit = u64::try_from(LSOF_STDOUT_BYTES_MAX).expect("2 MiB fits u64");
     let mut detected = HashMap::new();
     for chunk in pids.chunks(LSOF_PIDS_BATCH_MAX) {
         if chunk.is_empty() {
@@ -901,33 +903,20 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let Ok(mut child) = std::process::Command::new("lsof")
-            .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-F", "pn", "-p"])
-            .arg(&joined)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        let mut command = std::process::Command::new("lsof");
+        command
+            .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-F", "tpn", "-p"])
+            .arg(&joined);
+        let Ok((crate::program::Ran::Ended { status, stdout, .. }, _)) =
+            crate::program::run_prefix(&mut command, LSOF_TIMEOUT, limit)
         else {
             continue;
         };
-        let mut buffer = Vec::new();
-        let read_ok = match child.stdout.take() {
-            Some(stdout) => {
-                let limit = u64::try_from(LSOF_STDOUT_BYTES_MAX).expect("2 MiB fits u64");
-                let mut limited = stdout.take(limit);
-                limited.read_to_end(&mut buffer).is_ok()
-            }
-            None => false,
-        };
-        let Ok(status) = child.wait() else {
-            continue;
-        };
-        if !read_ok || !should_parse_lsof_output(status, buffer.len()) {
+        if !should_parse_lsof_output(status, stdout.len()) {
             continue;
         }
-        assert!(buffer.len() <= LSOF_STDOUT_BYTES_MAX);
-        let text = String::from_utf8_lossy(&buffer);
+        assert!(stdout.len() <= LSOF_STDOUT_BYTES_MAX);
+        let text = String::from_utf8_lossy(&stdout);
         parse_lsof_listening(&text, &mut detected);
     }
     detected
@@ -940,14 +929,30 @@ fn should_parse_lsof_output(status: std::process::ExitStatus, bytes_read: usize)
     status.success() || status.code() == Some(1) || bytes_read >= LSOF_STDOUT_BYTES_MAX
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IpFamily {
+    V4,
+    V6,
+}
+
 fn parse_lsof_listening(text: &str, detected: &mut HashMap<u32, Vec<ListeningSocket>>) {
     let mut current_pid: Option<u32> = None;
+    let mut current_family: Option<IpFamily> = None;
     for line in text.lines().take(LSOF_LINES_MAX) {
         if let Some(rest) = line.strip_prefix('p') {
             current_pid = rest.trim().parse::<u32>().ok();
+            current_family = None;
+        } else if line.starts_with('f') {
+            current_family = None;
+        } else if let Some(rest) = line.strip_prefix('t') {
+            current_family = match rest.trim() {
+                "IPv6" => Some(IpFamily::V6),
+                "IPv4" => Some(IpFamily::V4),
+                _ => None,
+            };
         } else if let Some(rest) = line.strip_prefix('n')
             && let Some(pid) = current_pid
-            && let Some(socket) = parse_lsof_addr(rest.trim())
+            && let Some(socket) = parse_lsof_addr(rest.trim(), current_family)
         {
             let entry = detected.entry(pid).or_default();
             if entry.len() < SOCKETS_PER_PID_MAX && !entry.contains(&socket) {
@@ -958,11 +963,14 @@ fn parse_lsof_listening(text: &str, detected: &mut HashMap<u32, Vec<ListeningSoc
     }
 }
 
-fn parse_lsof_addr(raw: &str) -> Option<ListeningSocket> {
+fn parse_lsof_addr(raw: &str, family: Option<IpFamily>) -> Option<ListeningSocket> {
     let (host, port_text) = raw.rsplit_once(':')?;
     let port: Port = port_text.parse().ok()?;
     let addr = if host == "*" {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        match family {
+            Some(IpFamily::V6) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            Some(IpFamily::V4) | None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        }
     } else {
         let stripped = host
             .strip_prefix('[')
@@ -1030,4 +1038,52 @@ fn civil(days: i64) -> (i64, i64, i64) {
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
     (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_lsof_listening_distinguishes_ipv4_and_ipv6_wildcards() {
+        let sample = "\
+p1234
+f10
+tIPv6
+n*:3000
+f11
+tIPv4
+n*:8080
+f12
+tIPv6
+n[::1]:5173
+f13
+tIPv4
+n127.0.0.2:9000
+";
+        let mut detected = HashMap::new();
+        parse_lsof_listening(sample, &mut detected);
+        let sockets = detected.get(&1234).expect("parsed sockets for pid 1234");
+        assert_eq!(
+            sockets,
+            &[
+                ListeningSocket {
+                    addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    port: Port::new(3000).unwrap(),
+                },
+                ListeningSocket {
+                    addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    port: Port::new(8080).unwrap(),
+                },
+                ListeningSocket {
+                    addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    port: Port::new(5173).unwrap(),
+                },
+                ListeningSocket {
+                    addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                    port: Port::new(9000).unwrap(),
+                },
+            ]
+        );
+    }
 }

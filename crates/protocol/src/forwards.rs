@@ -257,8 +257,10 @@ impl BindAddress {
     #[must_use]
     pub fn display_host(self) -> String {
         match self.0 {
-            IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => "localhost".to_owned(),
-            IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => "localhost".to_owned(),
+            IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST || ip.is_unspecified() => {
+                "localhost".to_owned()
+            }
+            IpAddr::V6(ip) if ip.is_unspecified() => "localhost".to_owned(),
             IpAddr::V4(ip) => ip.to_string(),
             IpAddr::V6(ip) => format!("[{ip}]"),
         }
@@ -267,8 +269,8 @@ impl BindAddress {
     #[must_use]
     pub const fn remote_host(self) -> RemoteHost {
         match self.0 {
-            IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => RemoteHost::localhost(),
-            IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
+            IpAddr::V4(ip) if ip.is_unspecified() => RemoteHost::localhost(),
+            IpAddr::V6(ip) if ip.is_unspecified() => {
                 RemoteHost::of_ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
             }
             ip => RemoteHost::of_ip(ip),
@@ -596,6 +598,27 @@ mod tests {
         assert_eq!(
             BindAddress::parse("10.0.0.5").unwrap().remote_host(),
             RemoteHost::parse("10.0.0.5").unwrap()
+        );
+        assert_eq!(
+            BindAddress::parse("127.0.0.2").unwrap().remote_host(),
+            RemoteHost::parse("127.0.0.2").unwrap()
+        );
+        assert_eq!(
+            BindAddress::parse("127.0.0.2").unwrap().display_host(),
+            "127.0.0.2"
+        );
+        assert_eq!(BindAddress::parse("::1").unwrap().display_host(), "[::1]");
+        assert_eq!(
+            BindAddress::parse("127.0.0.1").unwrap().display_host(),
+            "localhost"
+        );
+        assert_eq!(
+            BindAddress::parse("0.0.0.0").unwrap().display_host(),
+            "localhost"
+        );
+        assert_eq!(
+            BindAddress::parse("::").unwrap().display_host(),
+            "localhost"
         );
     }
 

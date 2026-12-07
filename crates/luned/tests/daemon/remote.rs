@@ -4095,14 +4095,24 @@ fn port_forwarding_proxies_tcp_over_the_bridge_and_updates_host_forwards() {
         assert_eq!(host.forwards.len(), 1);
         assert_eq!(host.forwards[0].local_port, u32::from(local_port));
 
-        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port))
-            .await
-            .unwrap();
-        client.write_all(b"ping through lune").await.unwrap();
-        client.shutdown().await.unwrap();
-        let mut reply = Vec::new();
-        client.read_to_end(&mut reply).await.unwrap();
-        assert_eq!(reply, b"ping through lune");
+        let burst = luned::BRIDGE_HELD_MAX + 4;
+        let mut clients = tokio::task::JoinSet::new();
+        for index in 0..burst {
+            clients.spawn(async move {
+                let message = format!("ping through lune #{index}");
+                let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port))
+                    .await
+                    .unwrap();
+                client.write_all(message.as_bytes()).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, message.as_bytes());
+            });
+        }
+        while let Some(joined) = clients.join_next().await {
+            joined.unwrap();
+        }
 
         let closed = daemon
             .close_forward(CloseForwardRequest {

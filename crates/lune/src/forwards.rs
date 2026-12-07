@@ -307,11 +307,13 @@ impl ForwardsModal {
         if key.kind == KeyEventKind::Release {
             return Keyed::Nothing;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let empty_input = self.input.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         match key.code {
             KeyCode::Esc => return Keyed::Close,
-            KeyCode::Char('q') if empty_input && !ctrl => return Keyed::Close,
+            KeyCode::Char('c') if ctrl => return Keyed::Close,
             KeyCode::Tab if self.remotes.len() > 1 => {
                 self.remotes.next();
                 self.ports = PortsState::Loading;
@@ -340,22 +342,13 @@ impl ForwardsModal {
                 self.step_up();
                 return Keyed::Nothing;
             }
-            KeyCode::Char('j') if empty_input && !ctrl => {
-                self.step_down();
-                return Keyed::Nothing;
-            }
-            KeyCode::Char('k') if empty_input && !ctrl => {
-                self.step_up();
-                return Keyed::Nothing;
-            }
             KeyCode::Enter => return self.activate(ActivateKind::OpenBrowser, true),
-            KeyCode::Char(' ') if empty_input && !ctrl => return self.toggle_selected(),
             KeyCode::Char('f') if ctrl => return self.toggle_selected(),
-            KeyCode::Char('y') if empty_input || ctrl => {
+            KeyCode::Char('y') if ctrl => {
                 return self.activate(ActivateKind::YankUrl, false);
             }
-            KeyCode::Char('d') if empty_input || ctrl => return self.close_selected(),
-            KeyCode::Char('r') if empty_input || ctrl => {
+            KeyCode::Char('d') if ctrl => return self.close_selected(),
+            KeyCode::Char('r') if ctrl => {
                 self.ports = PortsState::Loading;
                 return Keyed::FetchPorts(self.destination().clone());
             }
@@ -369,7 +362,7 @@ impl ForwardsModal {
                 self.cursor = 0;
                 return Keyed::Nothing;
             }
-            KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
+            KeyCode::Char(ch) if plain && !ch.is_control() => {
                 if self.input.len() + ch.len_utf8() <= INPUT_BYTES_MAX {
                     self.input.push(ch);
                     self.cursor = 0;
@@ -712,10 +705,10 @@ impl ForwardsModal {
 
         let mut hints: Vec<(Hint, &str)> = vec![
             (Hint::Enter, "open"),
-            (Hint::Char(' '), "toggle"),
-            (Hint::Char('y'), "yank"),
-            (Hint::Char('d'), "close"),
-            (Hint::Char('r'), "refresh"),
+            (Hint::Ctrl('f'), "toggle"),
+            (Hint::Ctrl('y'), "yank"),
+            (Hint::Ctrl('d'), "close"),
+            (Hint::Ctrl('r'), "refresh"),
         ];
         if self.remotes.len() > 1 {
             hints.push((Hint::Tab, "machine"));
@@ -995,13 +988,16 @@ mod tests {
             }
         );
         assert_eq!(
-            modal.key(&key_char(' ')),
+            modal.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
             Keyed::CloseForward {
                 destination: destination("vps"),
                 id: NonZeroU64::new(7).unwrap(),
             }
         );
-        assert_eq!(modal.key(&key_char('j')), Keyed::Nothing);
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Keyed::Nothing
+        );
         let opened = modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
             opened,
@@ -1183,7 +1179,10 @@ mod tests {
             } if remote_port.get() == 5173 && *remote_host == RemoteHost::parse("::1").unwrap()
         ));
 
-        assert_eq!(modal.key(&key_char('j')), Keyed::Nothing);
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Keyed::Nothing
+        );
         let iface = modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(
             iface,
@@ -1213,5 +1212,81 @@ mod tests {
                 ..
             } if remote_port.get() == 5173 && *remote_host == RemoteHost::parse("10.0.0.2").unwrap()
         ));
+    }
+
+    #[test]
+    fn plain_letters_filter_instead_of_closing_or_triggering_actions() {
+        let mut modal = ForwardsModal::open(
+            vec![destination("vps")],
+            Some(&destination("vps")),
+            None,
+            None,
+            vec![ForwardEntry {
+                id: NonZeroU64::new(7).unwrap(),
+                destination: destination("vps"),
+                bind_address: BindAddress::localhost(),
+                local_port: Port::new(3000).unwrap(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                process_name: SafeLabel::clean("node"),
+                terminal: None,
+            }],
+        )
+        .unwrap();
+        modal.heard_ports(
+            &destination("vps"),
+            Ok(vec![ListeningPort {
+                port: Port::new(6379).unwrap(),
+                bind_address: BindAddress::localhost(),
+                pid: NonZeroU32::new(10).unwrap(),
+                process_name: SafeLabel::clean("redis"),
+                terminal: terminal_key(1),
+                project_name: None,
+                worktree_name: None,
+                terminal_name: None,
+            }]),
+        );
+
+        for word in ["docker", "redis", "yarn", "qdrant", "jupyter", "kibana"] {
+            for ch in word.chars() {
+                assert_eq!(
+                    modal.key(&key_char(ch)),
+                    Keyed::Nothing,
+                    "plain '{ch}' in {word:?} must filter"
+                );
+            }
+            assert_eq!(modal.input, word);
+            assert_eq!(
+                modal.key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+                Keyed::Nothing
+            );
+            assert_eq!(modal.input, "");
+        }
+
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT)),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::SUPER)),
+            Keyed::Nothing
+        );
+        assert_eq!(modal.input, "");
+
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Keyed::CloseForward {
+                destination: destination("vps"),
+                id: NonZeroU64::new(7).unwrap(),
+            }
+        );
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            Keyed::YankUrl("http://localhost:3000".to_owned())
+        );
+        assert_eq!(
+            modal.key(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Keyed::FetchPorts(destination("vps"))
+        );
     }
 }

@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, TrySendError as SyncTrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -758,6 +758,7 @@ fn parse_client_frame(message: TunnelFromClient) -> Result<ParsedClientFrame, Fr
 struct DestinationForwards {
     forwards: Vec<RunningForward>,
     tunnel: Option<Arc<TunnelHandle>>,
+    tunnel_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -854,7 +855,7 @@ impl Forwards {
     }
 
     pub async fn open(self: &Arc<Self>, spec: OpenSpec) -> Result<OpenedForward, OpenError> {
-        let _opening = self.open_gate.lock().await;
+        let opening = self.open_gate.lock().await;
         if !self.bridges.has_destination(&spec.destination) {
             return Err(OpenError::UnknownDestination(spec.destination));
         }
@@ -923,6 +924,7 @@ impl Forwards {
                 .or_insert_with(|| DestinationForwards {
                     forwards: Vec::new(),
                     tunnel: None,
+                    tunnel_gate: Arc::new(tokio::sync::Mutex::new(())),
                 })
                 .forwards
                 .push(RunningForward {
@@ -933,6 +935,7 @@ impl Forwards {
             let snapshot = self.commit_locked(&mut state);
             (entry, snapshot)
         };
+        drop(opening);
         self.publish(snapshot);
         Ok(OpenedForward {
             entry,
@@ -1018,8 +1021,23 @@ impl Forwards {
 
     fn publish(&self, snapshot: ForwardsSnapshot) {
         assert!(snapshot.forwards.len() <= FORWARDS_MAX);
-        if let Err(error) = self.core.send(CoreCommand::Forwards(snapshot)) {
-            log::say(&format!("forwards: failed to notify core: {error}"));
+        match self.core.try_send(CoreCommand::Forwards(snapshot)) {
+            Ok(()) => {}
+            Err(SyncTrySendError::Full(command)) => {
+                let core = self.core.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        if let Err(error) = core.send(command) {
+                            log::say(&format!("forwards: failed to notify core: {error}"));
+                        }
+                    });
+                } else if let Err(error) = core.send(command) {
+                    log::say(&format!("forwards: failed to notify core: {error}"));
+                }
+            }
+            Err(SyncTrySendError::Disconnected(_)) => {
+                log::say("forwards: failed to notify core: channel disconnected");
+            }
         }
     }
 
@@ -1027,13 +1045,33 @@ impl Forwards {
         self: &Arc<Self>,
         destination: &Destination,
     ) -> Result<Arc<TunnelHandle>, String> {
-        if let Some(existing) = locked(&self.state)
-            .by_destination
-            .get(destination)
-            .and_then(|slot| slot.tunnel.clone())
-            && !existing.is_closed()
+        let tunnel_gate = {
+            let state = locked(&self.state);
+            let Some(slot) = state.by_destination.get(destination) else {
+                return Err(format!(
+                    "{destination}: forward closed before tunnel opened"
+                ));
+            };
+            if let Some(existing) = slot.tunnel.as_ref()
+                && !existing.is_closed()
+            {
+                return Ok(Arc::clone(existing));
+            }
+            Arc::clone(&slot.tunnel_gate)
+        };
+        let _opening_tunnel = tunnel_gate.lock().await;
         {
-            return Ok(existing);
+            let state = locked(&self.state);
+            let Some(slot) = state.by_destination.get(destination) else {
+                return Err(format!(
+                    "{destination}: forward closed before tunnel opened"
+                ));
+            };
+            if let Some(existing) = slot.tunnel.as_ref()
+                && !existing.is_closed()
+            {
+                return Ok(Arc::clone(existing));
+            }
         }
         let bridging = self
             .bridges
@@ -1847,6 +1885,7 @@ where
 
 enum ServerConnection {
     Opening {
+        dial_id: u64,
         _dial_task: AbortOnDrop<()>,
     },
     Open {
@@ -1872,6 +1911,7 @@ impl ServerConnection {
 
 struct DialOutcome {
     connection_id: ConnectionId,
+    dial_id: u64,
     host: RemoteHost,
     port: Port,
     result: Result<TcpStream, String>,
@@ -1932,6 +1972,7 @@ async fn run_server_tunnel<S>(
     S: Stream<Item = Result<TunnelFromClient, Status>> + Unpin,
 {
     let mut connections: HashMap<ConnectionId, ServerConnection> = HashMap::new();
+    let mut next_dial_id: u64 = 0;
     let (dial_tx, mut dial_rx) = mpsc::channel::<DialOutcome>(TUNNEL_CONNECTIONS_MAX);
     loop {
         assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
@@ -1946,7 +1987,13 @@ async fn run_server_tunnel<S>(
                 let Some(item) = item else {
                     break;
                 };
-                if !handle_client_item(item, &mut connections, &to_client, &dial_tx) {
+                if !handle_client_item(
+                    item,
+                    &mut connections,
+                    &mut next_dial_id,
+                    &to_client,
+                    &dial_tx,
+                ) {
                     break;
                 }
             }
@@ -1963,13 +2010,17 @@ fn handle_dial_outcome(
 ) -> bool {
     let DialOutcome {
         connection_id,
+        dial_id,
         host,
         port,
         result,
     } = dial;
     if !matches!(
         connections.get(&connection_id),
-        Some(ServerConnection::Opening { .. })
+        Some(ServerConnection::Opening {
+            dial_id: expected,
+            ..
+        }) if *expected == dial_id
     ) {
         return true;
     }
@@ -2027,6 +2078,7 @@ fn handle_dial_outcome(
 fn handle_client_item(
     item: Result<TunnelFromClient, Status>,
     connections: &mut HashMap<ConnectionId, ServerConnection>,
+    next_dial_id: &mut u64,
     to_client: &TunnelSender<Result<TunnelFromServer, Status>>,
     dial_tx: &mpsc::Sender<DialOutcome>,
 ) -> bool {
@@ -2077,6 +2129,10 @@ fn handle_client_item(
                     )),
                 );
             }
+            *next_dial_id = next_dial_id
+                .checked_add(1)
+                .expect("tunnel dial id never overflows u64");
+            let dial_id = *next_dial_id;
             let dial_tx = dial_tx.clone();
             let dial_task = AbortOnDrop::new(tokio::spawn(async move {
                 let connected = timeout(CONNECT_TIMEOUT, connect_remote(&host, port)).await;
@@ -2091,6 +2147,7 @@ fn handle_client_item(
                 let _ = dial_tx
                     .send(DialOutcome {
                         connection_id,
+                        dial_id,
                         host,
                         port,
                         result,
@@ -2100,6 +2157,7 @@ fn handle_client_item(
             connections.insert(
                 connection_id,
                 ServerConnection::Opening {
+                    dial_id,
                     _dial_task: dial_task,
                 },
             );
@@ -3315,6 +3373,88 @@ mod tests {
                 })
                 .await,
             Err(OpenError::UnknownDestination(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn handle_dial_outcome_ignores_stale_dial_id_for_reused_connection_id() {
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = Port::new(backend.local_addr().unwrap().port()).unwrap();
+        let accept = tokio::spawn(async move { backend.accept().await.unwrap().0 });
+        let stale_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get()))
+            .await
+            .unwrap();
+        let _server_side = accept.await.unwrap();
+
+        let (to_client, mut outgoing) = TunnelSender::<Result<TunnelFromServer, Status>>::channel();
+        let conn_id = ConnectionId::of_api(1).unwrap();
+        let mut connections = HashMap::new();
+        connections.insert(
+            conn_id,
+            ServerConnection::Opening {
+                dial_id: 2,
+                _dial_task: AbortOnDrop::new(tokio::spawn(std::future::pending())),
+            },
+        );
+
+        let keep_going = handle_dial_outcome(
+            DialOutcome {
+                connection_id: conn_id,
+                dial_id: 1,
+                host: RemoteHost::localhost(),
+                port,
+                result: Ok(stale_stream),
+            },
+            &mut connections,
+            &to_client,
+        );
+        assert!(keep_going);
+        assert!(matches!(
+            connections.get(&conn_id),
+            Some(ServerConnection::Opening { dial_id: 2, .. })
+        ));
+        drop(to_client);
+        assert!(outgoing.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_offloads_when_core_channel_is_full_without_blocking_worker() {
+        let (core_tx, core_rx) = std::sync::mpsc::sync_channel(1);
+        core_tx
+            .try_send(CoreCommand::Forwards(ForwardsSnapshot {
+                revision: 0,
+                forwards: Vec::new(),
+            }))
+            .unwrap();
+        let active = Arc::new(AtomicBool::new(false));
+        let bridges = Arc::new(Bridges::default());
+        let destination: Destination = "vps".parse().unwrap();
+        let _bridge = crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
+        let forwards = Arc::new(Forwards::new(bridges, core_tx, active));
+
+        let opened = forwards
+            .open(OpenSpec {
+                destination,
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                local_port: None,
+                bind_address: None,
+                process_name: None,
+                terminal: None,
+            })
+            .await
+            .unwrap();
+        assert!(!opened.already_open);
+
+        let first = core_rx.recv().unwrap();
+        assert!(matches!(first, CoreCommand::Forwards(s) if s.revision == 0));
+        let delivered = tokio::task::spawn_blocking(move || core_rx.recv())
+            .await
+            .unwrap()
+            .expect("offloaded snapshot arrives once core drains");
+        assert!(matches!(
+            delivered,
+            CoreCommand::Forwards(s) if s.revision == 1 && s.forwards.len() == 1
         ));
     }
 }
