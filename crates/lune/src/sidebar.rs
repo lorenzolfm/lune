@@ -2608,6 +2608,13 @@ mod menu_mode {
             matches!(self.mode, Mode::Idle).then_some(IdleSlot(()))
         }
 
+        pub(super) fn assert_idle(&self, _slot: IdleSlot) {
+            assert!(
+                matches!(self.mode, Mode::Idle),
+                "top-level sidebar dispatch runs only when the sidebar mode is idle"
+            );
+        }
+
         pub(super) fn clear_to_idle(&mut self) -> IdleSlot {
             self.enter(NonMenu::Idle);
             IdleSlot(())
@@ -6363,11 +6370,12 @@ impl SidebarState {
 
     fn top_key(
         &mut self,
-        _idle: IdleSlot,
+        idle: IdleSlot,
         key: BareKey,
         wall: SystemTime,
         wait: ChordWait,
     ) -> Asked {
+        self.modes.assert_idle(idle);
         match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
