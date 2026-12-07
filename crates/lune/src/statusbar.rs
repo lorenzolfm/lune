@@ -223,11 +223,50 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarFocus {
+    Sidebar,
+    View { mode: Mode, collapsed: bool },
+}
+
+impl Default for BarFocus {
+    fn default() -> Self {
+        Self::View {
+            mode: Mode::Normal,
+            collapsed: false,
+        }
+    }
+}
+
+impl BarFocus {
+    #[must_use]
+    pub const fn mode(self) -> Mode {
+        match self {
+            Self::Sidebar => Mode::Normal,
+            Self::View { mode, .. } => mode,
+        }
+    }
+
+    #[must_use]
+    pub const fn sidebar_focused(self) -> bool {
+        matches!(self, Self::Sidebar)
+    }
+
+    #[must_use]
+    pub const fn sidebar_collapsed(self) -> bool {
+        matches!(
+            self,
+            Self::View {
+                collapsed: true,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub mode: Mode,
-    pub sidebar_focused: bool,
-    pub sidebar_collapsed: bool,
+    pub focus: BarFocus,
     pub away: bool,
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
@@ -673,7 +712,7 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
 fn luneta_style(snapshot: &Snapshot) -> Style {
     if snapshot.away {
         Style::new().fg(ERROR).add_modifier(Modifier::BOLD)
-    } else if snapshot.sidebar_focused {
+    } else if snapshot.focus.sidebar_focused() {
         Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
     } else {
         Style::new().fg(ACCENT)
@@ -681,12 +720,13 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
 }
 
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
+    let mode = snapshot.focus.mode();
     let mut spans = vec![
         Span::styled(MOON, luneta_style(snapshot)),
         Span::raw(" "),
-        Span::styled(snapshot.mode.label(), snapshot.mode.style()),
+        Span::styled(mode.label(), mode.style()),
     ];
-    if !policy.tier().show_tallies() || !snapshot.sidebar_collapsed {
+    if !policy.tier().show_tallies() || !snapshot.focus.sidebar_collapsed() {
         return spans;
     }
     let CollapsedTallies {
@@ -1311,9 +1351,10 @@ mod tests {
         )
         .unwrap();
         Snapshot {
-            mode: Mode::Insert,
-            sidebar_focused: false,
-            sidebar_collapsed: false,
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: false,
+            },
             away: false,
             tallies: CollapsedTallies::default(),
             machine: None,
@@ -1609,9 +1650,10 @@ mod tests {
         )
         .unwrap();
         let snapshot = Snapshot {
-            mode: Mode::Insert,
-            sidebar_focused: false,
-            sidebar_collapsed: true,
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: true,
+            },
             away: false,
             tallies: CollapsedTallies {
                 waiting: 2,
@@ -2021,7 +2063,10 @@ mod tests {
             (Mode::Locked, "LOCKED", moonlight::PEACH),
         ] {
             let snapshot = Snapshot {
-                mode,
+                focus: BarFocus::View {
+                    mode,
+                    collapsed: false,
+                },
                 ..Snapshot::default()
             };
             let mut buffer = Buffer::empty(area);

@@ -90,7 +90,7 @@ use crate::notices::{Level, NOTHING_TO_YANK, Standing};
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
-use crate::projected::{self, Projected};
+use crate::projected::{self, Projected, TerminalPresence};
 use crate::prune;
 use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
@@ -574,14 +574,69 @@ const GROWS: [Chord; 4] = [
     ),
 ];
 
-const LOCKED_VIEWS_MAX: usize = 4096;
+mod locked {
+    use std::collections::HashSet;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct LockedView {
-    on: Machine,
-    worktree: WorktreeId,
-    view: ViewId,
+    use lune_domain::projects::{ViewId, WorktreeId};
+
+    use crate::machines::Machine;
+
+    pub(super) const LOCKED_VIEWS_MAX: usize = 4096;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct LockedView {
+        pub(super) on: Machine,
+        pub(super) worktree: WorktreeId,
+        pub(super) view: ViewId,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum LockOutcome {
+        Locked,
+        Full,
+    }
+
+    #[derive(Default)]
+    pub(super) struct LockedViews(HashSet<LockedView>);
+
+    impl LockedViews {
+        pub(super) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        pub(super) fn contains(&self, view: &LockedView) -> bool {
+            self.0.contains(view)
+        }
+
+        pub(super) fn unlock(&mut self, view: &LockedView) -> bool {
+            self.0.remove(view)
+        }
+
+        pub(super) fn try_lock(&mut self, view: LockedView) -> LockOutcome {
+            if self.0.contains(&view) {
+                return LockOutcome::Locked;
+            }
+            if self.0.len() >= LOCKED_VIEWS_MAX {
+                return LockOutcome::Full;
+            }
+            self.0.insert(view);
+            LockOutcome::Locked
+        }
+
+        pub(super) fn prune(&mut self, keep: impl FnMut(&LockedView) -> bool) {
+            self.0.retain(keep);
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
 }
+
+#[cfg(test)]
+use locked::LOCKED_VIEWS_MAX;
+use locked::{LockOutcome, LockedView, LockedViews};
 
 fn stepped(chord: Chord) -> Option<Direction> {
     match chord {
@@ -593,15 +648,16 @@ fn stepped(chord: Chord) -> Option<Direction> {
     }
 }
 
-fn window_direction(key: &KeyEvent) -> Option<Direction> {
-    assert_ne!(
-        key.kind,
-        KeyEventKind::Release,
-        "release keys are filtered before window_direction"
-    );
-    let bare_or_ctrl = key.modifiers.is_empty() || key.modifiers == KeyModifiers::CONTROL;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressKind {
+    Press,
+    Repeat,
+}
+
+fn window_direction(code: KeyCode, modifiers: KeyModifiers) -> Option<Direction> {
+    let bare_or_ctrl = modifiers.is_empty() || modifiers == KeyModifiers::CONTROL;
     if bare_or_ctrl {
-        match key.code {
+        match code {
             KeyCode::Char('h') | KeyCode::Left => Some(Direction::Left),
             KeyCode::Char('j') | KeyCode::Down => Some(Direction::Down),
             KeyCode::Char('k') | KeyCode::Up => Some(Direction::Up),
@@ -627,56 +683,62 @@ enum SuperChord {
 }
 
 fn super_chord(chord: Chord) -> Option<SuperChord> {
-    let action = if let Some(list) = List::opened_by(chord) {
+    if let Some(list) = List::opened_by(chord) {
         Some(SuperChord::Picker(list))
     } else if revives(chord) {
         Some(SuperChord::Revive)
     } else {
         None
-    };
-    if action.is_some() {
-        assert!(
-            chord.1.contains(KeyModifiers::SUPER),
-            "every super chord requires the Super modifier"
-        );
     }
-    action
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NormalChord {
+enum NormalAlwaysChord {
     StopAloud,
     Super(SuperChord),
-    Window,
-    Step(Direction),
-    Resize(Growth),
 }
 
-fn normal_chord(chord: Chord) -> Option<NormalChord> {
+fn normal_always_chord(chord: Chord) -> Option<NormalAlwaysChord> {
     if aloud::stops(chord) {
-        return Some(NormalChord::StopAloud);
+        return Some(NormalAlwaysChord::StopAloud);
     }
     if let Some(action) = super_chord(chord) {
-        return Some(NormalChord::Super(action));
-    }
-    if chord == WINDOW {
-        return Some(NormalChord::Window);
-    }
-    if let Some(direction) = stepped(chord) {
-        return Some(NormalChord::Step(direction));
-    }
-    if let Some(change) = resized(chord) {
-        return Some(NormalChord::Resize(change));
+        return Some(NormalAlwaysChord::Super(action));
     }
     None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LockToggle {
-    Locked,
-    Unlocked,
-    NoTerminal,
-    Full,
+enum NormalNavChord {
+    Window,
+    Step(Direction),
+    Resize(Growth),
+}
+
+fn normal_nav_chord(chord: Chord) -> Option<NormalNavChord> {
+    if chord == WINDOW {
+        return Some(NormalNavChord::Window);
+    }
+    if let Some(direction) = stepped(chord) {
+        return Some(NormalNavChord::Step(direction));
+    }
+    if let Some(change) = resized(chord) {
+        return Some(NormalNavChord::Resize(change));
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InsertTarget {
+    Terminal(LockedView),
+    AwaitingOrUnlaid,
+    Home,
+}
+
+enum KeyRoute {
+    Locked(LockedView),
+    Insert(InsertTarget),
+    Normal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -687,8 +749,19 @@ enum WindowMove {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewMode {
-    Normal,
+    Normal(WindowMove),
     Insert,
+}
+
+impl ViewMode {
+    const NORMAL: ViewMode = ViewMode::Normal(WindowMove::Idle);
+
+    fn without_pending_window_move(self) -> ViewMode {
+        match self {
+            ViewMode::Normal(_) => ViewMode::NORMAL,
+            ViewMode::Insert => ViewMode::Insert,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -725,7 +798,7 @@ impl<'a> Holder<'a> {
             return Holder::Box(over);
         }
         match (holding, side, overlay) {
-            (Holding::Nothing | Holding::Press, SplitSide::Sidebar, PanelOverlay::Log) => {
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar(_), PanelOverlay::Log) => {
                 Holder::Log(Beneath::Sidebar)
             }
             (
@@ -733,7 +806,7 @@ impl<'a> Holder<'a> {
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 PanelOverlay::Log,
             ) => Holder::Log(Beneath::Terminal),
-            (Holding::Nothing | Holding::Press, SplitSide::Sidebar, PanelOverlay::DiffPanel) => {
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar(_), PanelOverlay::DiffPanel) => {
                 Holder::DiffPanel(Beneath::Sidebar)
             }
             (
@@ -741,11 +814,10 @@ impl<'a> Holder<'a> {
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 PanelOverlay::DiffPanel,
             ) => Holder::DiffPanel(Beneath::Terminal),
-            (holding @ Holding::Afloat, _, _) | (holding, SplitSide::Sidebar, _) => {
-                Holder::Sidebar(holding)
-            }
+            (holding @ (Holding::Afloat | Holding::Press), _, _)
+            | (holding, SplitSide::Sidebar(_), _) => Holder::Sidebar(holding),
             (
-                Holding::Nothing | Holding::Press,
+                Holding::Nothing,
                 SplitSide::Session(mode) | SplitSide::Collapsed(mode),
                 PanelOverlay::None,
             ) => Holder::Terminal(mode),
@@ -760,24 +832,6 @@ impl<'a> Holder<'a> {
             ) => unreachable!("the sidebar's own modes end as its keys go"),
         }
     }
-
-    fn reported(self) -> Reported {
-        match self {
-            Holder::Terminal(ViewMode::Insert)
-            | Holder::Box(Over::Dictation(_, Where::Session(_))) => Reported::Focused,
-            Holder::Terminal(ViewMode::Normal)
-            | Holder::Sidebar(_)
-            | Holder::Log(_)
-            | Holder::DiffPanel(_)
-            | Holder::Box(
-                Over::Brief(_)
-                | Over::Ask(_)
-                | Over::Issue(_)
-                | Over::Picker(_)
-                | Over::Dictation(..),
-            ) => Reported::Unfocused,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -789,20 +843,55 @@ enum Reported {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitSide {
     Session(ViewMode),
-    Sidebar,
+    Sidebar(WindowMove),
     Collapsed(ViewMode),
 }
 
 impl SplitSide {
+    const SIDEBAR: SplitSide = SplitSide::Sidebar(WindowMove::Idle);
+
+    fn is_sidebar(self) -> bool {
+        matches!(self, SplitSide::Sidebar(_))
+    }
+
     fn session(self, mode: ViewMode) -> SplitSide {
         match self {
             SplitSide::Collapsed(_) => SplitSide::Collapsed(mode),
-            SplitSide::Session(_) | SplitSide::Sidebar => SplitSide::Session(mode),
+            SplitSide::Session(_) | SplitSide::Sidebar(_) => SplitSide::Session(mode),
         }
     }
 
     fn collapsed(self) -> bool {
         matches!(self, SplitSide::Collapsed(_))
+    }
+
+    fn window_move_mut(&mut self) -> Option<&mut WindowMove> {
+        match self {
+            SplitSide::Sidebar(window_move)
+            | SplitSide::Session(ViewMode::Normal(window_move))
+            | SplitSide::Collapsed(ViewMode::Normal(window_move)) => Some(window_move),
+            SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn window_move(self) -> WindowMove {
+        match self {
+            SplitSide::Sidebar(window_move)
+            | SplitSide::Session(ViewMode::Normal(window_move))
+            | SplitSide::Collapsed(ViewMode::Normal(window_move)) => window_move,
+            SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
+                WindowMove::Idle
+            }
+        }
+    }
+
+    fn without_pending_window_move(self) -> SplitSide {
+        match self {
+            SplitSide::Sidebar(_) => SplitSide::SIDEBAR,
+            SplitSide::Session(mode) => SplitSide::Session(mode.without_pending_window_move()),
+            SplitSide::Collapsed(mode) => SplitSide::Collapsed(mode.without_pending_window_move()),
+        }
     }
 }
 
@@ -811,16 +900,26 @@ impl SplitSide {
     reason = "lune holds one right side, shown at a time"
 )]
 enum Pane {
-    SidebarOnly,
+    SidebarOnly { window_move: WindowMove },
     Split { right: Right, side: SplitSide },
 }
 
 impl Pane {
+    fn sidebar_only() -> Pane {
+        Pane::SidebarOnly {
+            window_move: WindowMove::Idle,
+        }
+    }
+
     fn side(&self) -> SplitSide {
         match self {
-            Pane::SidebarOnly => SplitSide::Sidebar,
+            Pane::SidebarOnly { window_move } => SplitSide::Sidebar(*window_move),
             Pane::Split { side, .. } => *side,
         }
+    }
+
+    fn is_sidebar(&self) -> bool {
+        self.side().is_sidebar()
     }
 
     fn collapsed(&self) -> bool {
@@ -835,27 +934,46 @@ impl Pane {
 
     fn right(&self) -> Option<&Right> {
         match self {
-            Pane::SidebarOnly => None,
+            Pane::SidebarOnly { .. } => None,
             Pane::Split { right, .. } => Some(right),
         }
     }
 
     fn right_mut(&mut self) -> Option<&mut Right> {
         match self {
-            Pane::SidebarOnly => None,
+            Pane::SidebarOnly { .. } => None,
             Pane::Split { right, .. } => Some(right),
         }
     }
 
     fn set_side(&mut self, next: SplitSide) {
-        if let Pane::Split { side, .. } = self {
-            *side = next;
+        match self {
+            Pane::SidebarOnly { window_move } => *window_move = WindowMove::Idle,
+            Pane::Split { side, .. } => *side = next,
         }
+    }
+
+    fn window_move_mut(&mut self) -> Option<&mut WindowMove> {
+        match self {
+            Pane::SidebarOnly { window_move } => Some(window_move),
+            Pane::Split { side, .. } => side.window_move_mut(),
+        }
+    }
+
+    fn clear_window_move(&mut self) {
+        if let Some(window_move) = self.window_move_mut() {
+            *window_move = WindowMove::Idle;
+        }
+    }
+
+    #[cfg(test)]
+    fn window_move(&self) -> WindowMove {
+        self.side().window_move()
     }
 
     fn keys(&self, over: Option<&Over>, overlay: PanelOverlay) -> Keys {
         match (over, overlay, self.side()) {
-            (None, PanelOverlay::None, SplitSide::Sidebar) => Keys::Sidebar,
+            (None, PanelOverlay::None, SplitSide::Sidebar(_)) => Keys::Sidebar,
             (
                 Some(
                     Over::Brief(_)
@@ -865,9 +983,11 @@ impl Pane {
                     | Over::Dictation(..),
                 ),
                 _,
-                SplitSide::Sidebar,
+                SplitSide::Sidebar(_),
             )
-            | (None, PanelOverlay::Log | PanelOverlay::DiffPanel, SplitSide::Sidebar) => Keys::Lent,
+            | (None, PanelOverlay::Log | PanelOverlay::DiffPanel, SplitSide::Sidebar(_)) => {
+                Keys::Lent
+            }
             (
                 None
                 | Some(
@@ -1234,12 +1354,18 @@ enum ObservedGitStatus {
     Seen(Option<GitStatus>),
 }
 
+struct OpenLog {
+    window: LogWindow,
+    window_move: WindowMove,
+}
+
 struct OpenDiffPanel {
     source: PanelSource,
     worktree: WorktreeId,
     panel: DiffPanel,
     flight: PanelFlight,
     git_status: ObservedGitStatus,
+    window_move: WindowMove,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1707,8 +1833,7 @@ impl Effects {
 
 pub struct App {
     pane: Pane,
-    locked: HashSet<LockedView>,
-    window_move: WindowMove,
+    locked: LockedViews,
     homes: home::Homes,
     shown_number_dropped: u64,
     runs_in: Option<TerminalKey>,
@@ -1723,7 +1848,7 @@ pub struct App {
     held: Held,
     last_press: LastPress,
     over: Option<Over>,
-    log: Option<LogWindow>,
+    log: Option<OpenLog>,
     diff_panel: Option<OpenDiffPanel>,
     diff_panel_revision: Option<NonZeroU64>,
     reported: Reported,
@@ -3259,21 +3384,14 @@ impl App {
             initial_areas.0,
             now,
         );
-        let pane = Pane::SidebarOnly;
+        let pane = Pane::sidebar_only();
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
-        let reported = Holder::of(
-            pane.side(),
-            over.as_ref(),
-            PanelOverlay::None,
-            sidebar.holding(),
-        )
-        .reported();
+        let reported = Reported::Unfocused;
         let focused = true;
         App {
             pane,
-            locked: HashSet::new(),
-            window_move: WindowMove::Idle,
+            locked: LockedViews::default(),
             homes: home::Homes::default(),
             shown_number_dropped: 0,
             runs_in,
@@ -4219,7 +4337,7 @@ impl App {
     }
 
     fn heed_seen_copy(&self, heeded: Heeded) -> Heeded {
-        let pane_focused = self.focused && self.holder().reported() == Reported::Focused;
+        let pane_focused = self.focused && self.reported_focus() == Reported::Focused;
         match heeded {
             Heeded::Copy(_) if !pane_focused => Heeded::Quiet,
             other => other,
@@ -4242,6 +4360,7 @@ impl App {
             Event::Input(input) => self.input(input, now),
             Event::Answered(answer) => self.answered(answer),
             Event::Shown(number, heard) => {
+                let laid = matches!(heard, luned::Heard::Laid { .. });
                 let mut dirty =
                     if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
                         let heeded = right.heard(heard);
@@ -4251,9 +4370,10 @@ impl App {
                     };
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
-                if self.mode() != statusbar::Mode::Normal {
-                    self.window_move = WindowMove::Idle;
+                if laid {
+                    self.clear_window_moves();
                 }
+                self.normalize_pane_side();
                 dirty
             }
             Event::Seen {
@@ -4714,13 +4834,6 @@ impl App {
         }
         dirty |= self.leave_gone_making(now.system);
         dirty |= self.settle();
-        if self.mode() != statusbar::Mode::Normal {
-            assert_eq!(
-                self.window_move,
-                WindowMove::Idle,
-                "window move is never pending outside normal mode"
-            );
-        }
         if dirty {
             self.pacing.mark_dirty();
         }
@@ -4756,40 +4869,89 @@ impl App {
             return statusbar::Mode::Normal;
         }
         match self.pane.side() {
-            SplitSide::Sidebar
-            | SplitSide::Session(ViewMode::Normal)
-            | SplitSide::Collapsed(ViewMode::Normal) => statusbar::Mode::Normal,
+            SplitSide::Sidebar(_)
+            | SplitSide::Session(ViewMode::Normal(_))
+            | SplitSide::Collapsed(ViewMode::Normal(_)) => statusbar::Mode::Normal,
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
-                if self.right_takes_insert() {
-                    if self.is_focused_view_locked() {
+                match self.right_insert_target() {
+                    Some(InsertTarget::Terminal(view)) if self.locked.contains(&view) => {
                         statusbar::Mode::Locked
-                    } else {
-                        statusbar::Mode::Insert
                     }
-                } else {
-                    statusbar::Mode::Normal
+                    Some(_) => statusbar::Mode::Insert,
+                    None => statusbar::Mode::Normal,
                 }
             }
         }
     }
 
-    fn right_takes_insert(&self) -> bool {
+    fn key_route(&self) -> KeyRoute {
+        if self.over.is_some()
+            || self.overlay() != PanelOverlay::None
+            || self.sidebar.floating().is_some()
+        {
+            return KeyRoute::Normal;
+        }
+        match self.pane.side() {
+            SplitSide::Sidebar(_)
+            | SplitSide::Session(ViewMode::Normal(_))
+            | SplitSide::Collapsed(ViewMode::Normal(_)) => KeyRoute::Normal,
+            SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
+                match self.right_insert_target() {
+                    Some(InsertTarget::Terminal(view)) if self.locked.contains(&view) => {
+                        KeyRoute::Locked(view)
+                    }
+                    Some(target) => KeyRoute::Insert(target),
+                    None => KeyRoute::Normal,
+                }
+            }
+        }
+    }
+
+    fn reported_focus(&self) -> Reported {
+        match self.holder() {
+            Holder::Box(Over::Dictation(_, Where::Session(_))) => Reported::Focused,
+            Holder::Terminal(_) => match self.mode() {
+                statusbar::Mode::Insert | statusbar::Mode::Locked => Reported::Focused,
+                statusbar::Mode::Normal => Reported::Unfocused,
+            },
+            Holder::Sidebar(_)
+            | Holder::Log(_)
+            | Holder::DiffPanel(_)
+            | Holder::Box(
+                Over::Brief(_)
+                | Over::Ask(_)
+                | Over::Issue(_)
+                | Over::Picker(_)
+                | Over::Dictation(..),
+            ) => Reported::Unfocused,
+        }
+    }
+
+    fn right_insert_target(&self) -> Option<InsertTarget> {
         match self.pane.right() {
-            Some(Right::Worktree(right)) => !right.reviews() && !right.welcomes(),
-            Some(Right::Home(_)) => true,
-            Some(Right::Making(_)) | None => false,
+            Some(Right::Worktree(right)) => match right.focused_kind() {
+                viewed::FocusedKind::Terminal(id) => Some(InsertTarget::Terminal(LockedView {
+                    on: right.machine().clone(),
+                    worktree: right.worktree(),
+                    view: id,
+                })),
+                viewed::FocusedKind::AwaitingTerminal | viewed::FocusedKind::Unlaid => {
+                    Some(InsertTarget::AwaitingOrUnlaid)
+                }
+                viewed::FocusedKind::AwaitingNonTerminal
+                | viewed::FocusedKind::Welcome
+                | viewed::FocusedKind::Review { .. }
+                | viewed::FocusedKind::Sleeping => None,
+            },
+            Some(Right::Home(_)) => Some(InsertTarget::Home),
+            Some(Right::Making(_)) | None => None,
         }
     }
 
     fn focused_terminal_view(&self) -> Option<LockedView> {
-        let right = self.viewed()?;
-        match right.focused_view()? {
-            viewed::FocusedView::Terminal { id, .. } => Some(LockedView {
-                on: right.machine().clone(),
-                worktree: right.worktree(),
-                view: id,
-            }),
-            viewed::FocusedView::Welcome | viewed::FocusedView::Review { .. } => None,
+        match self.right_insert_target() {
+            Some(InsertTarget::Terminal(view)) => Some(view),
+            Some(InsertTarget::AwaitingOrUnlaid | InsertTarget::Home) | None => None,
         }
     }
 
@@ -4798,86 +4960,119 @@ impl App {
             .is_some_and(|view| self.locked.contains(&view))
     }
 
+    fn normalize_side_for_right(&self, side: SplitSide) -> SplitSide {
+        if self.right_insert_target().is_some() {
+            side
+        } else {
+            match side {
+                SplitSide::Session(ViewMode::Insert) => SplitSide::Session(ViewMode::NORMAL),
+                SplitSide::Collapsed(ViewMode::Insert) => SplitSide::Collapsed(ViewMode::NORMAL),
+                other => other,
+            }
+        }
+    }
+
+    fn normalize_pane_side(&mut self) {
+        let current = self.pane.side();
+        let normalized = self.normalize_side_for_right(current);
+        if normalized != current {
+            self.pane.set_side(normalized);
+        }
+    }
+
+    fn window_move_mut(&mut self) -> Option<&mut WindowMove> {
+        if self.over.is_some() || self.sidebar.floating().is_some() || self.sidebar.pressed() {
+            return None;
+        }
+        if let Some(log) = &mut self.log {
+            return Some(&mut log.window_move);
+        }
+        if let Some(panel) = &mut self.diff_panel {
+            return Some(&mut panel.window_move);
+        }
+        self.pane.window_move_mut()
+    }
+
+    fn clear_window_moves(&mut self) {
+        self.pane.clear_window_move();
+        if let Some(log) = &mut self.log {
+            log.window_move = WindowMove::Idle;
+        }
+        if let Some(panel) = &mut self.diff_panel {
+            panel.window_move = WindowMove::Idle;
+        }
+    }
+
+    #[cfg(test)]
+    fn window_move(&self) -> WindowMove {
+        if self.over.is_some() || self.sidebar.floating().is_some() || self.sidebar.pressed() {
+            return WindowMove::Idle;
+        }
+        if let Some(log) = &self.log {
+            return log.window_move;
+        }
+        if let Some(panel) = &self.diff_panel {
+            return panel.window_move;
+        }
+        self.pane.window_move()
+    }
+
     fn prune_locked(&mut self) {
-        assert!(
-            self.locked.len() <= LOCKED_VIEWS_MAX,
-            "locked views never exceed LOCKED_VIEWS_MAX"
-        );
         if self.locked.is_empty() {
             return;
         }
-        let before = self.locked.len();
         let current = self.focused_terminal_view();
-        self.locked.retain(|locked| {
+        let projected = &self.projected;
+        let configured = &self.configured_remotes;
+        self.locked.prune(|locked| {
             if current.as_ref() == Some(locked) {
                 return true;
             }
-            if !self.projected.reaches(&locked.on) {
-                return true;
+            match projected.terminal_presence(&locked.on, locked.worktree, locked.view) {
+                TerminalPresence::Present => true,
+                TerminalPresence::Absent => false,
+                TerminalPresence::Unknown => match &locked.on {
+                    Machine::Local => true,
+                    Machine::Remote(destination) => configured.contains(destination),
+                },
             }
-            self.projected
-                .holding(&locked.on, locked.worktree)
-                .is_some_and(|(_, worktree)| worktree.terminal(locked.view).is_some())
         });
-        assert!(
-            self.locked.len() <= before,
-            "pruning locked views never adds entries"
-        );
     }
 
-    fn toggle_lock(&mut self) -> LockToggle {
-        assert!(
-            self.locked.len() <= LOCKED_VIEWS_MAX,
-            "locked views never exceed LOCKED_VIEWS_MAX"
-        );
-        let Some(view) = self.focused_terminal_view() else {
-            return LockToggle::NoTerminal;
-        };
-        if self.locked.remove(&view) {
-            assert!(
-                !self.locked.contains(&view),
-                "removed view is no longer locked"
-            );
-            return LockToggle::Unlocked;
+    fn lock_view(&mut self, view: LockedView) -> LockOutcome {
+        if self.locked.try_lock(view.clone()) == LockOutcome::Locked {
+            return LockOutcome::Locked;
         }
-        if self.locked.len() == LOCKED_VIEWS_MAX {
-            self.prune_locked();
-        }
-        if self.locked.len() < LOCKED_VIEWS_MAX {
-            let inserted = self.locked.insert(view.clone());
-            assert!(inserted, "unlocked view was not already in locked set");
-            assert!(
-                self.locked.len() <= LOCKED_VIEWS_MAX,
-                "locked views stay within LOCKED_VIEWS_MAX"
-            );
-            assert!(
-                self.locked.contains(&view),
-                "inserted view is present in locked set"
-            );
-            LockToggle::Locked
-        } else {
-            self.sidebar.notify(
-                Level::Warn,
-                "locked view limit reached; unlock one first".to_owned(),
-            );
-            LockToggle::Full
+        self.prune_locked();
+        match self.locked.try_lock(view) {
+            LockOutcome::Locked => LockOutcome::Locked,
+            LockOutcome::Full => {
+                self.sidebar.notify(
+                    Level::Warn,
+                    "locked view limit reached; unlock one first".to_owned(),
+                );
+                LockOutcome::Full
+            }
         }
     }
 
     fn status_bar_snapshot(&self, wall: SystemTime) -> statusbar::Snapshot {
         let target = self.right_target();
-        let sidebar_focused = self.pane.side() == SplitSide::Sidebar;
-        let sidebar_collapsed = self.pane.collapsed();
-        let mut snapshot = self.sidebar.status_bar(
+        let focus = if self.pane.is_sidebar() {
+            statusbar::BarFocus::Sidebar
+        } else {
+            statusbar::BarFocus::View {
+                mode: self.mode(),
+                collapsed: self.pane.collapsed(),
+            }
+        };
+        self.sidebar.status_bar(
             &target,
             self.last_usage.as_ref(),
             self.hardware.used(target.machine()),
-            sidebar_focused,
-            sidebar_collapsed,
+            focus,
             wall,
-        );
-        snapshot.mode = self.mode();
-        snapshot
+        )
     }
 
     fn sidebar_changed(&self) -> bool {
@@ -5270,66 +5465,65 @@ impl App {
                 }
             };
         }
-        if key.kind == KeyEventKind::Release {
-            return false;
-        }
+        let press_kind = match key.kind {
+            KeyEventKind::Press => PressKind::Press,
+            KeyEventKind::Repeat => PressKind::Repeat,
+            KeyEventKind::Release => return false,
+        };
         let chord = (key.code, key.modifiers);
-        if self.mode() == statusbar::Mode::Locked && !self.sidebar.pressed() {
-            return self.key_locked(key, chord, now.system, false);
-        }
-        if chord == dictation::KEY {
-            if key.kind == KeyEventKind::Repeat {
-                return false;
-            }
-            if self.dictate(now) {
-                return true;
-            }
-        }
-        if chord == aloud::KEY {
-            if key.kind == KeyEventKind::Repeat {
-                return false;
-            }
-            self.window_move = WindowMove::Idle;
-            return self.read_aloud();
-        }
-        match &mut self.over {
-            Some(Over::Ask(ask)) => {
-                match ask.key(key) {
-                    Keyed::Nothing => {}
-                    Keyed::Send => self.converse(),
-                    Keyed::Close | Keyed::Interrupt => {
-                        self.give(self.pane.side(), None, now.system);
-                    }
+        if self.over.is_some() {
+            if chord == dictation::KEY {
+                if press_kind == PressKind::Repeat {
+                    return false;
                 }
-                return true;
-            }
-            Some(Over::Issue(issue)) => {
-                match issue.key(key) {
-                    issue::Keyed::Nothing => {}
-                    issue::Keyed::File => self.file_issue(now.system),
-                    issue::Keyed::Close => self.close_issue(now.system),
-                }
-                return true;
-            }
-            Some(Over::Picker(picker)) => {
-                let did = picker.key(key);
-                self.picked(did, now);
-                return true;
-            }
-            Some(Over::Brief(briefing)) => {
-                if briefing.closes(key) {
-                    self.give(self.pane.side(), None, now.system);
+                if self.dictate(now) {
                     return true;
                 }
-                return false;
             }
-            Some(Over::Dictation(..)) => return false,
-            None => {}
+            if chord == aloud::KEY {
+                if press_kind == PressKind::Repeat {
+                    return false;
+                }
+                return self.read_aloud();
+            }
+            match &mut self.over {
+                Some(Over::Ask(ask)) => {
+                    match ask.key(key) {
+                        Keyed::Nothing => {}
+                        Keyed::Send => self.converse(),
+                        Keyed::Close | Keyed::Interrupt => {
+                            self.give(self.pane.side(), None, now.system);
+                        }
+                    }
+                    return true;
+                }
+                Some(Over::Issue(issue)) => {
+                    match issue.key(key) {
+                        issue::Keyed::Nothing => {}
+                        issue::Keyed::File => self.file_issue(now.system),
+                        issue::Keyed::Close => self.close_issue(now.system),
+                    }
+                    return true;
+                }
+                Some(Over::Picker(picker)) => {
+                    let did = picker.key(key);
+                    self.picked(did, now);
+                    return true;
+                }
+                Some(Over::Brief(briefing)) => {
+                    if briefing.closes(key) {
+                        self.give(self.pane.side(), None, now.system);
+                        return true;
+                    }
+                    return false;
+                }
+                Some(Over::Dictation(..)) | None => return false,
+            }
         }
         let mut dirty = false;
         match self.sidebar.floating() {
             Some(Floating::Waiting(_)) => {
-                if key.kind == KeyEventKind::Repeat {
+                if press_kind == PressKind::Repeat {
                     return false;
                 }
                 if menu::closes(key) {
@@ -5339,62 +5533,101 @@ impl App {
                 if matches!(key.code, KeyCode::Modifier(_)) {
                     return false;
                 }
-                if self.pane.side() == SplitSide::Sidebar
-                    && !menu::bare(key)
-                    && normal_chord(chord).is_none()
-                {
-                    return false;
+                if self.pane.is_sidebar() {
+                    if chord == aloud::KEY {
+                        return self.read_aloud();
+                    }
+                    if !menu::bare(key)
+                        && normal_always_chord(chord).is_none()
+                        && normal_nav_chord(chord).is_none()
+                    {
+                        return false;
+                    }
                 }
                 let left = self.sidebar.leave_floating_waiting();
                 assert!(left.left(), "a waiting floating menu was left");
-                self.window_move = WindowMove::Idle;
+                self.clear_window_moves();
                 dirty = true;
             }
             Some(Floating::Menu(_)) => {
+                if chord == aloud::KEY {
+                    if press_kind == PressKind::Repeat {
+                        return false;
+                    }
+                    return self.read_aloud();
+                }
                 let asked = self.sidebar.key(key, now);
                 self.follow(asked, now);
                 return true;
             }
             None => {}
         }
-        if !self.sidebar.pressed() {
-            match self.mode() {
-                statusbar::Mode::Locked => {
-                    return self.key_locked(key, chord, now.system, dirty);
+        if self.sidebar.pressed() {
+            let asked = self.sidebar.key(key, now);
+            self.follow(asked, now);
+            return true;
+        }
+        match self.key_route() {
+            KeyRoute::Locked(view) => {
+                return self.key_locked(&view, key, chord, press_kind, now.system, dirty);
+            }
+            KeyRoute::Insert(target) => {
+                if chord == dictation::KEY {
+                    if press_kind == PressKind::Repeat {
+                        return dirty;
+                    }
+                    if self.dictate(now) {
+                        return true;
+                    }
                 }
-                statusbar::Mode::Insert => {
-                    return self.key_insert(key, chord, now.system, dirty);
+                if chord == aloud::KEY {
+                    if press_kind == PressKind::Repeat {
+                        return dirty;
+                    }
+                    return self.read_aloud() | dirty;
                 }
-                statusbar::Mode::Normal => {}
+                return self.key_insert(target, key, chord, press_kind, now.system, dirty);
+            }
+            KeyRoute::Normal => {}
+        }
+        if chord == dictation::KEY {
+            if press_kind == PressKind::Repeat {
+                return dirty;
+            }
+            if self.dictate(now) {
+                return true;
             }
         }
-        if !self.sidebar.pressed() {
-            assert_eq!(
-                self.mode(),
-                statusbar::Mode::Normal,
-                "only Normal mode reaches normal-key dispatch"
-            );
+        if chord == aloud::KEY {
+            if press_kind == PressKind::Repeat {
+                return dirty;
+            }
+            self.clear_window_moves();
+            return self.read_aloud() | dirty;
         }
-        if self.window_move == WindowMove::Pending {
+        if let Some(window_move) = self.window_move_mut()
+            && *window_move == WindowMove::Pending
+        {
             if matches!(key.code, KeyCode::Modifier(_)) {
-                return false;
+                return dirty;
             }
-            self.window_move = WindowMove::Idle;
-            if let Some(direction) = window_direction(key) {
+            if chord == WINDOW && press_kind == PressKind::Repeat {
+                return dirty;
+            }
+            *window_move = WindowMove::Idle;
+            if let Some(direction) = window_direction(key.code, key.modifiers) {
                 self.step(direction, now.system);
             }
             return true;
         }
-        let parsed_chord = normal_chord(chord);
-        match parsed_chord {
-            Some(NormalChord::StopAloud) => return self.stop_aloud() | dirty,
-            Some(NormalChord::Super(action)) => {
-                return self.run_super_chord(action, key.kind, now.system) | dirty;
+        match normal_always_chord(chord) {
+            Some(NormalAlwaysChord::StopAloud) => return self.stop_aloud() | dirty,
+            Some(NormalAlwaysChord::Super(action)) => {
+                return self.run_super_chord(action, press_kind, now.system) | dirty;
             }
-            Some(NormalChord::Window | NormalChord::Step(_) | NormalChord::Resize(_)) | None => {}
+            None => {}
         }
         let review_searching = matches!(self.holder(), Holder::Terminal(_))
-            && !self.sidebar.pressed()
             && self.viewed().is_some_and(Viewed::review_searching);
         if review_searching {
             return self.key_to_session(key, now.system) | dirty;
@@ -5404,34 +5637,28 @@ impl App {
             Holder::Sidebar(Holding::Search | Holding::Flash | Holding::Menu | Holding::Press)
         );
         if !sidebar_typing {
-            match parsed_chord {
-                Some(NormalChord::Window) => {
-                    if key.kind == KeyEventKind::Repeat {
-                        return false;
+            match normal_nav_chord(chord) {
+                Some(NormalNavChord::Window) => {
+                    if press_kind == PressKind::Repeat {
+                        return dirty;
                     }
-                    self.window_move = WindowMove::Pending;
+                    if let Some(window_move) = self.window_move_mut() {
+                        *window_move = WindowMove::Pending;
+                    }
                     return true;
                 }
-                Some(NormalChord::Step(direction)) => {
+                Some(NormalNavChord::Step(direction)) => {
                     self.step(direction, now.system);
                     return true;
                 }
-                Some(NormalChord::Resize(change)) => {
+                Some(NormalNavChord::Resize(change)) => {
                     self.resize_view(change, now.system);
                     return true;
-                }
-                Some(NormalChord::StopAloud | NormalChord::Super(_)) => {
-                    unreachable!("StopAloud and Super chords were handled above");
                 }
                 None => {}
             }
         }
         match self.holder() {
-            Holder::Terminal(_) if self.sidebar.pressed() => {
-                let asked = self.sidebar.key(key, now);
-                self.follow(asked, now);
-                true
-            }
             Holder::Sidebar(_) => {
                 let asked = self.sidebar.key(key, now);
                 self.follow(asked, now);
@@ -5442,8 +5669,8 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
-                let window = self.log.as_mut().expect("the log holds the keys");
-                match window.key(key, self.sidebar.notices()) {
+                let open = self.log.as_mut().expect("the log holds the keys");
+                match open.window.key(key, self.sidebar.notices()) {
                     log_window::Keyed::Nothing => {}
                     log_window::Keyed::Close => {
                         self.log = None;
@@ -5478,7 +5705,9 @@ impl App {
                 if self.viewed().is_some_and(Viewed::reviews) {
                     return self.key_to_session(key, now.system) | dirty;
                 }
-                if self.viewed().is_some_and(Viewed::welcomes)
+                if self
+                    .viewed()
+                    .is_some_and(|right| right.welcomes() || right.focused_sleeping().is_some())
                     || matches!(self.pane.right(), Some(Right::Making(_)))
                 {
                     if key.modifiers.is_empty() && key.code == KeyCode::Char(flash::KEY) {
@@ -5507,68 +5736,57 @@ impl App {
     }
 
     #[must_use]
-    fn key_locked(&mut self, key: &KeyEvent, chord: Chord, now: SystemTime, dirty: bool) -> bool {
-        assert_eq!(
-            self.mode(),
-            statusbar::Mode::Locked,
-            "key_locked only runs in locked mode"
-        );
-        assert_eq!(
-            self.window_move,
-            WindowMove::Idle,
-            "window move is never pending in locked mode"
-        );
+    fn key_locked(
+        &mut self,
+        view: &LockedView,
+        key: &KeyEvent,
+        chord: Chord,
+        press_kind: PressKind,
+        now: SystemTime,
+        dirty: bool,
+    ) -> bool {
         if chord == LOCK {
-            if key.kind == KeyEventKind::Repeat {
+            if press_kind == PressKind::Repeat {
                 return dirty;
             }
-            let toggled = self.toggle_lock();
-            assert_eq!(
-                toggled,
-                LockToggle::Unlocked,
-                "locked mode always unlocks its focused terminal view"
-            );
+            let unlocked = self.locked.unlock(view);
+            assert!(unlocked, "locked route holds a locked view");
             return true;
         }
         if let Some(action) = super_chord(chord) {
-            return self.run_super_chord(action, key.kind, now) | dirty;
+            return self.run_super_chord(action, press_kind, now) | dirty;
         }
         self.key_to_session(key, now) | dirty
     }
 
     #[must_use]
-    fn key_insert(&mut self, key: &KeyEvent, chord: Chord, now: SystemTime, dirty: bool) -> bool {
-        assert_eq!(
-            self.mode(),
-            statusbar::Mode::Insert,
-            "key_insert only runs in insert mode"
-        );
-        assert_eq!(
-            self.window_move,
-            WindowMove::Idle,
-            "window move is never pending in insert mode"
-        );
+    fn key_insert(
+        &mut self,
+        target: InsertTarget,
+        key: &KeyEvent,
+        chord: Chord,
+        press_kind: PressKind,
+        now: SystemTime,
+        dirty: bool,
+    ) -> bool {
         if chord == NORMAL {
-            if key.kind == KeyEventKind::Repeat {
+            if press_kind == PressKind::Repeat {
                 return dirty;
             }
             self.enter_normal(now);
             return true;
         }
         if chord == LOCK {
-            if key.kind == KeyEventKind::Repeat {
+            if press_kind == PressKind::Repeat {
                 return dirty;
             }
-            match self.toggle_lock() {
-                LockToggle::Locked | LockToggle::Full => return true,
-                LockToggle::Unlocked => {
-                    unreachable!("insert mode cannot have a locked focused view")
-                }
-                LockToggle::NoTerminal => {}
+            if let InsertTarget::Terminal(view) = target {
+                let _ = self.lock_view(view);
+                return true;
             }
         }
         if let Some(action) = super_chord(chord) {
-            return self.run_super_chord(action, key.kind, now) | dirty;
+            return self.run_super_chord(action, press_kind, now) | dirty;
         }
         if chord == images::KEY {
             match self.key_for_image(key) {
@@ -5585,7 +5803,7 @@ impl App {
             self.over.is_none(),
             "no box is open when floating menu opens"
         );
-        self.window_move = WindowMove::Idle;
+        self.clear_window_moves();
         self.let_go_chrome();
         self.sidebar.float_menu(self.context());
         assert!(
@@ -5595,12 +5813,7 @@ impl App {
     }
 
     #[must_use]
-    fn run_super_chord(&mut self, action: SuperChord, kind: KeyEventKind, now: SystemTime) -> bool {
-        assert_ne!(
-            kind,
-            KeyEventKind::Release,
-            "release keys never reach run_super_chord"
-        );
+    fn run_super_chord(&mut self, action: SuperChord, kind: PressKind, now: SystemTime) -> bool {
         match action {
             SuperChord::Picker(list) => {
                 self.open_picker(list, now);
@@ -5611,7 +5824,7 @@ impl App {
                 true
             }
             SuperChord::Revive => {
-                if kind == KeyEventKind::Repeat {
+                if kind == PressKind::Repeat {
                     return false;
                 }
                 self.revive_view();
@@ -5623,14 +5836,14 @@ impl App {
     fn open_picker(&mut self, list: List, now: SystemTime) {
         self.pickers += 1;
         let aim = match (list, self.pane.side()) {
-            (List::Projects | List::Actions, SplitSide::Sidebar) => self.sidebar.on_header(),
+            (List::Projects | List::Actions, SplitSide::Sidebar(_)) => self.sidebar.on_header(),
             _ => None,
         };
         let aim = aim.unwrap_or_default();
         let (listing, palette) = (self.sidebar.listing(), self.palette());
         let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
         let side = if self.sidebar.flash_return() == Some(FlashReturn::Collapse) {
-            SplitSide::Collapsed(ViewMode::Normal)
+            SplitSide::Collapsed(ViewMode::NORMAL)
         } else {
             self.pane.side()
         };
@@ -5646,7 +5859,7 @@ impl App {
         );
         self.give(
             if on_terminal {
-                SplitSide::Sidebar
+                SplitSide::SIDEBAR
             } else {
                 self.flash_leave_side(ViewMode::Insert)
             },
@@ -5657,15 +5870,15 @@ impl App {
 
     fn toggle_collapse(&mut self, now: SystemTime) {
         let next = match self.pane.side() {
-            SplitSide::Collapsed(mode) => SplitSide::Session(mode),
-            SplitSide::Session(mode) => SplitSide::Collapsed(mode),
-            SplitSide::Sidebar => SplitSide::Collapsed(ViewMode::Normal),
+            SplitSide::Collapsed(mode) => SplitSide::Session(mode.without_pending_window_move()),
+            SplitSide::Session(mode) => SplitSide::Collapsed(mode.without_pending_window_move()),
+            SplitSide::Sidebar(_) => SplitSide::Collapsed(ViewMode::NORMAL),
         };
         self.give(next, None, now);
     }
 
     fn resize_view(&mut self, change: Growth, now: SystemTime) {
-        if self.pane.side() == SplitSide::Sidebar {
+        if self.pane.is_sidebar() {
             self.enter_normal(now);
         }
         if let Some(right) = self.viewed_mut() {
@@ -5694,7 +5907,7 @@ impl App {
 
     fn context(&self) -> menu::Context {
         match self.pane.side() {
-            SplitSide::Sidebar => self.sidebar.row_context(),
+            SplitSide::Sidebar(_) => self.sidebar.row_context(),
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
@@ -5801,7 +6014,7 @@ impl App {
         if pull::Work::parse(text, None).is_none() && !is_linear {
             return false;
         }
-        self.give(SplitSide::Sidebar, None, now.system);
+        self.give(SplitSide::SIDEBAR, None, now.system);
         let asked = self.sidebar.paste(text, now.system);
         self.follow(asked, now);
         true
@@ -5854,7 +6067,7 @@ impl App {
     }
 
     fn go_home(&mut self, on: &Machine, project: ProjectId, now: SystemTime) {
-        self.window_move = WindowMove::Idle;
+        self.clear_window_moves();
         let key = home::Key {
             on: on.clone(),
             project,
@@ -5915,14 +6128,22 @@ impl App {
     }
 
     fn replace_right(&mut self, next: Right) {
-        let side = self.pane.side();
+        let side = match (self.pane.side().without_pending_window_move(), &next) {
+            (SplitSide::Session(ViewMode::Insert), Right::Making(_)) => {
+                SplitSide::Session(ViewMode::NORMAL)
+            }
+            (SplitSide::Collapsed(ViewMode::Insert), Right::Making(_)) => {
+                SplitSide::Collapsed(ViewMode::NORMAL)
+            }
+            (side, _) => side,
+        };
         let old = mem::replace(&mut self.pane, Pane::Split { right: next, side });
         self.finish_dropped(old);
     }
 
     fn drop_shown(&mut self) {
         self.unshow_right();
-        let old = mem::replace(&mut self.pane, Pane::SidebarOnly);
+        let old = mem::replace(&mut self.pane, Pane::sidebar_only());
         self.finish_dropped(old);
     }
 
@@ -5960,19 +6181,24 @@ impl App {
     }
 
     fn let_new_view_hold(&mut self, now: SystemTime) {
+        let mode = if self.right_insert_target().is_some() {
+            ViewMode::Insert
+        } else {
+            ViewMode::NORMAL
+        };
         match self.holder() {
             Holder::Terminal(_) | Holder::Sidebar(Holding::Nothing) => {
-                self.give(self.pane.side().session(ViewMode::Insert), None, now);
-                let on_terminal = matches!(self.holder(), Holder::Terminal(ViewMode::Insert));
+                self.give(self.pane.side().session(mode), None, now);
+                let on_terminal = matches!(self.holder(), Holder::Terminal(_));
                 assert!(on_terminal, "the new view takes the keys");
             }
             Holder::Log(_) => {
-                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                self.give(self.pane.side().session(mode), None, now);
                 let beneath = matches!(self.holder(), Holder::Log(Beneath::Terminal));
                 assert!(beneath, "the new view takes the keys once the log closes");
             }
             Holder::DiffPanel(_) => {
-                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                self.give(self.pane.side().session(mode), None, now);
                 let beneath = matches!(self.holder(), Holder::DiffPanel(Beneath::Terminal));
                 assert!(
                     beneath,
@@ -6136,7 +6362,10 @@ impl App {
         match command {
             LogCommand::Open if log_window::fits(self.layout().right) => {
                 if self.log.is_none() {
-                    self.log = Some(LogWindow::default());
+                    self.log = Some(OpenLog {
+                        window: LogWindow::default(),
+                        window_move: WindowMove::Idle,
+                    });
                     self.sync_overlay_focus(wall);
                 }
             }
@@ -6149,7 +6378,7 @@ impl App {
             LogCommand::Yank => {
                 let notices = self.sidebar.notices();
                 let text = match &self.log {
-                    Some(window) => window.yank(notices),
+                    Some(open) => open.window.yank(notices),
                     None => notices.logged(),
                 };
                 self.yank(text);
@@ -6172,10 +6401,10 @@ impl App {
 
     fn revive_machine(&self) -> Machine {
         match &self.pane {
-            Pane::SidebarOnly => self.sidebar.lit_machine().unwrap_or(Machine::Local),
+            Pane::SidebarOnly { .. } => self.sidebar.lit_machine().unwrap_or(Machine::Local),
             Pane::Split {
                 right,
-                side: SplitSide::Sidebar,
+                side: SplitSide::Sidebar(_),
             } => self
                 .sidebar
                 .lit_machine()
@@ -6266,7 +6495,7 @@ impl App {
             return;
         }
         if down {
-            self.window_move = WindowMove::Idle;
+            self.clear_window_moves();
             let _ = self.cancel_capture();
             self.last_press = LastPress::Elsewhere;
             self.sidebar.unsweep();
@@ -6445,7 +6674,7 @@ impl App {
         }
         if self.pane.collapsed() {
             if down {
-                self.give(SplitSide::Sidebar, None, now.system);
+                self.give(SplitSide::SIDEBAR, None, now.system);
                 self.burst = Some(Burst::new(at, now.steady));
             }
             return;
@@ -6639,7 +6868,7 @@ impl App {
             Asked::WakeView { on, view } => {
                 self.queue_effect(Effect::WakeView { on, view });
             }
-            Asked::Take => self.give(SplitSide::Sidebar, None, wall),
+            Asked::Take => self.give(SplitSide::SIDEBAR, None, wall),
             Asked::Log(command) => self.log_command(command, wall),
             Asked::Copy(link) => {
                 self.clip_after(Clip::Link(link));
@@ -6678,7 +6907,7 @@ impl App {
             }
             Asked::FlashEnded(restore) => {
                 if restore == FlashReturn::Collapse {
-                    self.give(SplitSide::Collapsed(ViewMode::Normal), None, wall);
+                    self.give(SplitSide::Collapsed(ViewMode::NORMAL), None, wall);
                 }
             }
             Asked::Close { on, act, ticket } => self.project_act(on, act, ticket),
@@ -7209,7 +7438,7 @@ impl App {
     }
 
     fn open_diff_panel(&mut self, on: Machine, worktree: WorktreeId, wall: SystemTime) {
-        self.window_move = WindowMove::Idle;
+        self.clear_window_moves();
         self.diff_panel = None;
         let (label, folder) = match self.projected.holding(&on, worktree) {
             Some((_, worktree_row)) => {
@@ -7247,6 +7476,7 @@ impl App {
             panel,
             flight: PanelFlight::Idle,
             git_status: ObservedGitStatus::Unseen,
+            window_move: WindowMove::Idle,
         });
         self.let_go_chrome();
         let overlay = self.overlay();
@@ -7269,7 +7499,7 @@ impl App {
     }
 
     fn close_diff_panel(&mut self, wall: SystemTime) {
-        self.window_move = WindowMove::Idle;
+        self.clear_window_moves();
         if self.diff_panel.take().is_some() {
             self.queue_effect(Effect::WatchDiffPanel(PanelWatch::Unwatch));
             let overlay = self.overlay();
@@ -7655,7 +7885,9 @@ impl App {
                 )
             )
             && self.sidebar.floating_waits();
-        let on_session = matches!(self.holder(), Holder::Terminal(_)) || waiting_on_session;
+        let on_session = (matches!(self.holder(), Holder::Terminal(_)) || waiting_on_session)
+            && self.right_insert_target().is_some()
+            && !self.is_focused_view_locked();
         match self.over.take() {
             None if on_session => {
                 if waiting_on_session {
@@ -7981,8 +8213,8 @@ impl App {
     fn step(&mut self, direction: Direction, now: SystemTime) {
         assert!(self.over.is_none(), "a box takes the key before a step");
         match (self.pane.side(), direction) {
-            (SplitSide::Sidebar, Direction::Left) => {}
-            (SplitSide::Sidebar, Direction::Right) => self.enter_normal(now),
+            (SplitSide::Sidebar(_), Direction::Left) => {}
+            (SplitSide::Sidebar(_), Direction::Right) => self.enter_normal(now),
             (SplitSide::Session(_) | SplitSide::Collapsed(_), Direction::Left) => {
                 if self.home().is_some() || matches!(self.pane.right(), Some(Right::Making(_))) {
                     self.step_to_sidebar(now);
@@ -7990,7 +8222,7 @@ impl App {
                     self.step_asked(direction, now);
                 }
             }
-            (SplitSide::Sidebar, Direction::Up | Direction::Down)
+            (SplitSide::Sidebar(_), Direction::Up | Direction::Down)
             | (
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 Direction::Right | Direction::Up | Direction::Down,
@@ -7999,7 +8231,7 @@ impl App {
     }
 
     fn step_asked(&mut self, direction: Direction, now: SystemTime) {
-        let target = self.pane.side().session(ViewMode::Normal);
+        let target = self.pane.side().session(ViewMode::NORMAL);
         if self.pane.side() != target || self.sidebar.holding() != Holding::Nothing {
             self.enter_normal(now);
         }
@@ -8009,7 +8241,7 @@ impl App {
     }
 
     fn step_to_sidebar(&mut self, now: SystemTime) {
-        self.give(SplitSide::Sidebar, None, now);
+        self.give(SplitSide::SIDEBAR, None, now);
         let held = matches!(
             self.holder(),
             Holder::Sidebar(_)
@@ -8124,7 +8356,7 @@ impl App {
         terminal: Option<ViewId>,
         now: SystemTime,
     ) {
-        self.window_move = WindowMove::Idle;
+        self.clear_window_moves();
         let shown = if let Some(right) = self.viewed_mut() {
             right.go(on, worktree)
         } else {
@@ -8191,7 +8423,7 @@ impl App {
     fn unview(&mut self, now: SystemTime) {
         self.drop_shown();
         self.sidebar.unseat(now);
-        self.give(SplitSide::Sidebar, None, now);
+        self.give(SplitSide::SIDEBAR, None, now);
     }
 
     fn seat(&mut self, now: SystemTime) {
@@ -8463,7 +8695,7 @@ impl App {
     }
 
     fn tell(&mut self) {
-        let reported = self.holder().reported();
+        let reported = self.reported_focus();
         if reported == self.reported {
             return;
         }
@@ -8506,7 +8738,7 @@ impl App {
     }
 
     fn sync_overlay_focus(&mut self, wall: SystemTime) {
-        self.window_move = WindowMove::Idle;
+        self.clear_window_moves();
         let overlay = self.overlay();
         self.sidebar
             .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
@@ -8558,7 +8790,8 @@ impl App {
     }
 
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
-        self.window_move = WindowMove::Idle;
+        self.clear_window_moves();
+        let side = self.normalize_side_for_right(side.without_pending_window_move());
         self.pane.set_side(side);
         let previous = mem::replace(&mut self.over, over);
         self.cancel_over(previous);
@@ -8566,7 +8799,7 @@ impl App {
         if collapsed || self.over.is_some() {
             self.let_go_chrome();
         }
-        let left_right_pane = side == SplitSide::Sidebar || self.over.is_some();
+        let left_right_pane = side.is_sidebar() || self.over.is_some();
         if left_right_pane && let Some(right) = self.viewed_mut() {
             right.forget_step();
         }
@@ -8597,8 +8830,8 @@ impl App {
         } else {
             FlashReturn::Keep
         };
-        if previous_side != SplitSide::Sidebar || self.over.is_some() {
-            self.give(SplitSide::Sidebar, None, wall);
+        if !previous_side.is_sidebar() || self.over.is_some() {
+            self.give(SplitSide::SIDEBAR, None, wall);
         }
         let views = self.layout().views;
         let tiles = self.right_flash_tiles(views);
@@ -8606,7 +8839,7 @@ impl App {
             assert_eq!(self.sidebar.holding(), Holding::Flash);
             assert_eq!(self.sidebar.flash_return(), Some(return_on_end));
             self.tell();
-        } else if previous_side != SplitSide::Sidebar {
+        } else if !previous_side.is_sidebar() {
             self.give(previous_side, None, wall);
         }
     }
@@ -8664,7 +8897,7 @@ impl App {
     fn enter_insert(&mut self, wall: SystemTime) {
         let enters = match self.holder() {
             Holder::Sidebar(_)
-            | Holder::Terminal(ViewMode::Normal)
+            | Holder::Terminal(ViewMode::Normal(_))
             | Holder::Log(Beneath::Sidebar)
             | Holder::DiffPanel(Beneath::Sidebar) => true,
             Holder::Terminal(ViewMode::Insert)
@@ -8679,17 +8912,12 @@ impl App {
     }
 
     fn enter_normal(&mut self, wall: SystemTime) {
-        let next = self.flash_leave_side(ViewMode::Normal);
+        let next = self.flash_leave_side(ViewMode::NORMAL);
         self.give(next, None, wall);
         assert_eq!(
             self.mode(),
             statusbar::Mode::Normal,
             "enter_normal leaves App in Normal mode"
-        );
-        assert_eq!(
-            self.window_move,
-            WindowMove::Idle,
-            "enter_normal clears pending window move"
         );
     }
 
@@ -8988,8 +9216,11 @@ impl App {
         }
         toasts::draw(buffer, right, self.sidebar.notices().toasts());
         let beside = match &mut self.log {
-            Some(window) => {
-                cadence.merge(window.draw(buffer, right, self.sidebar.notices(), now.system));
+            Some(open) => {
+                cadence.merge(
+                    open.window
+                        .draw(buffer, right, self.sidebar.notices(), now.system),
+                );
                 Drawn::Nothing
             }
             None => beside,
@@ -9768,7 +9999,7 @@ mod tests {
         };
         let (mut tall, tall_written) = test_terminal(80, 20);
         let shown_at = Duration::from_secs(10);
-        app.give(SplitSide::Sidebar, None, at(shown_at).system);
+        app.give(SplitSide::SIDEBAR, None, at(shown_at).system);
         app.pacing.mark_dirty();
         assert!(drew(&mut app, &mut tall, &tall_written, at(shown_at)));
         assert!(title_row(&tall_written).contains("⠋1"));
@@ -10274,7 +10505,7 @@ mod tests {
 
         let now = next();
         press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
         assert_eq!(
             making_shown(&app),
             Some(menu),
@@ -10749,7 +10980,7 @@ mod tests {
         );
         assert!(app.sidebar.floating().is_none());
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         float_sweep(&mut app, &swept);
         app.sidebar.notify(Level::Error, "keep me".to_owned());
         assert!(
@@ -10820,7 +11051,7 @@ mod tests {
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         assert!(app.sidebar.floating().is_none());
         assert!(app.sidebar.turning());
-        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
 
         app.go_worktree(
             &Machine::Local,
@@ -11422,7 +11653,7 @@ mod tests {
             ask::Heard::Step(luned::asks::Step::Said("copy this answer".to_owned())),
         );
         ask.heard(turn, ask::Heard::Ended(Ok(())));
-        app.give(SplitSide::Sidebar, Some(Over::Ask(ask)), system);
+        app.give(SplitSide::SIDEBAR, Some(Over::Ask(ask)), system);
         app.draw_due(&mut terminal, at(0)).unwrap();
         let initial = painted_buffer(&mut app, 100, 24, at(0));
         written.borrow_mut().clear();
@@ -11477,7 +11708,7 @@ mod tests {
         app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(0));
         let project = ProjectId::of(1).unwrap();
         app.go_home(&Machine::Local, project, system);
-        app.give(SplitSide::Sidebar, None, system);
+        app.give(SplitSide::SIDEBAR, None, system);
         let (number, turn) = home_ask_in_a_turn(&mut app);
         app.handle_at(
             Event::Heard {
@@ -11588,7 +11819,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(160));
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::SIDEBAR,
             "sidebar click after cancelled home drag is not swallowed"
         );
 
@@ -11614,7 +11845,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(320));
         assert!(app.ask_pressed());
         app.give(
-            SplitSide::Sidebar,
+            SplitSide::SIDEBAR,
             Some(Over::Ask(Ask::new(
                 AskId::of(99),
                 &menu::Context::of_machine(Machine::Local, Origin::Views),
@@ -11713,7 +11944,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(240));
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::SIDEBAR,
             "sidebar click after a missed home release focuses the sidebar instead of being swallowed"
         );
         assert_eq!(app.held, Held::Nothing);
@@ -11729,7 +11960,7 @@ mod tests {
             ask::Heard::Step(luned::asks::Step::Said("overlay burst text".to_owned())),
         );
         ask.heard(turn, ask::Heard::Ended(Ok(())));
-        app.give(SplitSide::Sidebar, Some(Over::Ask(ask)), system);
+        app.give(SplitSide::SIDEBAR, Some(Over::Ask(ask)), system);
         let overlay = painted_buffer(&mut app, 100, 24, at(260));
         let (ox, oy) = find_text(&overlay, "overlay burst text");
         written.borrow_mut().clear();
@@ -11777,7 +12008,7 @@ mod tests {
         );
         assert_eq!(app.held, Held::Session);
         app.give(
-            SplitSide::Sidebar,
+            SplitSide::SIDEBAR,
             Some(Over::Ask(Ask::new(
                 AskId::of(1),
                 &menu::Context::of_machine(Machine::Local, Origin::Views),
@@ -11871,7 +12102,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(200));
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::SIDEBAR,
             "the sidebar click focuses the sidebar instead of routing to the session"
         );
     }
@@ -11974,7 +12205,7 @@ mod tests {
         assert!(matches!(app.sidebar.view(), SidebarView::Collapsed { .. }));
 
         app.unview(now.system);
-        assert!(matches!(app.pane, Pane::SidebarOnly));
+        assert!(matches!(app.pane, Pane::SidebarOnly { .. }));
         assert!(!app.pane.collapsed());
         assert!(matches!(app.sidebar.view(), SidebarView::Expanded(_)));
         assert_eq!(
@@ -12120,11 +12351,11 @@ mod tests {
         let worktree = WorktreeId::of(100).unwrap();
         let view = ViewId::of(200).unwrap();
         assert!(app.pane.right().is_none());
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::SIDEBAR,
             "an empty pane keeps focus on the sidebar"
         );
         assert_eq!(app.revive_machine(), Machine::Local);
@@ -12586,7 +12817,7 @@ mod tests {
             at(60),
         );
 
-        app.give(SplitSide::Sidebar, None, system);
+        app.give(SplitSide::SIDEBAR, None, system);
         press_key(
             &mut app,
             &mut terminal,
@@ -12691,9 +12922,9 @@ mod tests {
 
         app.handle_at(Event::Daemon(Ok(make_host(true))), at(Duration::ZERO));
         let wall = at(Duration::ZERO).system;
-        let bar = app
-            .sidebar
-            .status_bar(&on_agent, None, None, false, false, wall);
+        let bar =
+            app.sidebar
+                .status_bar(&on_agent, None, None, statusbar::BarFocus::default(), wall);
         let view = bar.view.as_ref().unwrap();
         assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
         let model = view.telemetry.as_ref().unwrap().model().unwrap();
@@ -12706,9 +12937,9 @@ mod tests {
         let later = Duration::from_secs(1);
         app.handle_at(Event::Daemon(Ok(make_host(false))), at(later));
         let wall = at(later).system;
-        let bar = app
-            .sidebar
-            .status_bar(&on_agent, None, None, false, false, wall);
+        let bar =
+            app.sidebar
+                .status_bar(&on_agent, None, None, statusbar::BarFocus::default(), wall);
         assert!(bar.view.is_some());
         assert_eq!(
             labels(&bar),
@@ -12716,9 +12947,13 @@ mod tests {
             "another harness's limits are not this agent's"
         );
         let on_welcome = on_view(viewed::FocusedView::Welcome);
-        let bar = app
-            .sidebar
-            .status_bar(&on_welcome, None, None, false, false, wall);
+        let bar = app.sidebar.status_bar(
+            &on_welcome,
+            None,
+            None,
+            statusbar::BarFocus::default(),
+            wall,
+        );
         assert_eq!(
             labels(&bar),
             Some((agents::Harness::Antigravity, vec!["5h".to_owned()]))
@@ -12762,9 +12997,13 @@ mod tests {
             worktree: WorktreeId::of(100).unwrap(),
             focused: Some(viewed::FocusedView::Welcome),
         };
-        let bar = app
-            .sidebar
-            .status_bar(&on_welcome, None, None, false, false, wall);
+        let bar = app.sidebar.status_bar(
+            &on_welcome,
+            None,
+            None,
+            statusbar::BarFocus::default(),
+            wall,
+        );
         let (harness, usage) = bar.fallback_usage.as_ref().unwrap();
         assert_eq!(*harness, agents::Harness::Antigravity);
         assert_eq!(usage.windows()[0].label.as_str(), "5h");
@@ -13182,7 +13421,10 @@ mod tests {
             KeyModifiers::NONE,
             now,
         );
-        assert!(matches!(app.holder(), Holder::Terminal(ViewMode::Normal)));
+        assert!(matches!(
+            app.holder(),
+            Holder::Terminal(ViewMode::Normal(_))
+        ));
         press_key(
             &mut app,
             &mut terminal,
@@ -13368,7 +13610,7 @@ mod tests {
             Heeded::Copy(ref kept) if &**kept == "from pane"
         ));
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         assert!(matches!(
             app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
             Heeded::Quiet
@@ -13966,7 +14208,7 @@ mod tests {
 
         app.handle_at(Event::Input(Input::Paste("inside ask".to_owned())), now);
         app.handle_at(Event::Input(Input::Key(KeyEvent::new(LEFT.0, LEFT.1))), now);
-        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
         assert!(matches!(app.holder(), Holder::Box(Over::Ask(_))));
         assert!(
             !home_prompt_text(&mut app, now.system).contains("inside ask"),
@@ -14003,7 +14245,10 @@ mod tests {
             now,
         );
         assert!(app.over.is_none());
-        assert!(matches!(app.holder(), Holder::Terminal(ViewMode::Normal)));
+        assert!(matches!(
+            app.holder(),
+            Holder::Terminal(ViewMode::Normal(_))
+        ));
         assert_eq!(app.reported, Reported::Unfocused);
         assert!(
             matches!(
@@ -14025,7 +14270,7 @@ mod tests {
         app.handle_at(Event::Input(Input::Paste("after close".to_owned())), now);
         assert!(home_prompt_text(&mut app, now.system).contains("after close"));
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         assert_eq!(
             app.pane.keys(app.over.as_ref(), app.overlay()),
             Keys::Sidebar
@@ -14662,9 +14907,16 @@ mod tests {
             SplitSide::Session(ViewMode::Insert),
             "running Unread from a view keeps keys in the views"
         );
-        let status =
-            app.sidebar
-                .status_bar(&RightTarget::None, None, None, false, true, now.system);
+        let status = app.sidebar.status_bar(
+            &RightTarget::None,
+            None,
+            None,
+            statusbar::BarFocus::View {
+                mode: statusbar::Mode::Normal,
+                collapsed: true,
+            },
+            now.system,
+        );
         assert_eq!(
             status.tallies.unread, 1,
             "the focused view is marked unread"
@@ -14814,7 +15066,7 @@ mod tests {
             !cadence.spinning(),
             "projects picker stops spinning when luned is absent"
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
 
         let rev = app.diff.next_revision();
         let worktree = WorktreeId::of(100).unwrap();
@@ -14957,7 +15209,7 @@ mod tests {
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         assert!(matches!(app.holder(), Holder::Sidebar(_)));
 
         press_key(
@@ -15145,7 +15397,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -15298,7 +15550,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -15438,7 +15690,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         let sidebar_focused = app.sidebar.view();
 
         app.follow(Asked::Log(LogCommand::Open), now);
@@ -15543,7 +15795,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -15700,7 +15952,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         app.open_flash(now.system);
         assert_eq!(app.sidebar.holding(), Holding::Flash);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
         assert_eq!(app.sidebar.flash_return(), Some(FlashReturn::Keep));
         press_key(
             &mut app,
@@ -15774,7 +16026,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.go_worktree(&Machine::Local, worktree, None, now.system);
         let shown_number = app.viewed().unwrap().number();
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         app.open_flash(now.system);
         assert_eq!(app.sidebar.holding(), Holding::Flash);
 
@@ -16093,7 +16345,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
 
         for enter_key in [KeyCode::Char('i'), KeyCode::Char('a'), KeyCode::Enter] {
-            app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+            app.give(SplitSide::Session(ViewMode::NORMAL), None, now.system);
             press_key(&mut app, &mut terminal, enter_key, KeyModifiers::NONE, now);
             assert_eq!(
                 app.mode(),
@@ -16102,7 +16354,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             );
         }
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::SIDEBAR, None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.go_worktree(&Machine::Local, worktree, None, now.system);
@@ -16124,7 +16376,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "a view stays locked after leaving its worktree and returning"
         );
 
-        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        app.give(SplitSide::Session(ViewMode::NORMAL), None, now.system);
         let right = app.layout().views;
         app.handle_at(
             Event::Input(Input::Mouse(MouseEvent {
@@ -16152,7 +16404,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
 
         press_key(
             &mut app,
@@ -16163,12 +16415,25 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Session(ViewMode::Normal),
+            SplitSide::Session(ViewMode::NORMAL),
             "Esc in Normal with nothing pending stays in Normal"
         );
 
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
-        assert_eq!(app.window_move, WindowMove::Pending);
+        assert_eq!(app.window_move(), WindowMove::Pending);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new_with_kind(
+                WINDOW.0,
+                WINDOW.1,
+                KeyEventKind::Repeat,
+            ))),
+            now,
+        );
+        assert_eq!(
+            app.window_move(),
+            WindowMove::Pending,
+            "repeating Ctrl w keeps window move pending"
+        );
         press_key(
             &mut app,
             &mut terminal,
@@ -16176,7 +16441,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             KeyModifiers::NONE,
             now,
         );
-        assert_eq!(app.window_move, WindowMove::Idle);
+        assert_eq!(app.window_move(), WindowMove::Idle);
         press_key(
             &mut app,
             &mut terminal,
@@ -16186,7 +16451,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Session(ViewMode::Normal),
+            SplitSide::Session(ViewMode::NORMAL),
             "Esc cancelled pending Ctrl w so h does not move"
         );
 
@@ -16198,7 +16463,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             KeyModifiers::NONE,
             now,
         );
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         press_key(
@@ -16210,7 +16475,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::SIDEBAR,
             "Esc in idle sidebar stays in Normal"
         );
 
@@ -16224,21 +16489,21 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Session(ViewMode::Normal),
+            SplitSide::Session(ViewMode::NORMAL),
             "Ctrl w l from sidebar lands in Normal on view"
         );
 
         press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         assert_eq!(
             app.pane.side(),
-            SplitSide::Session(ViewMode::Normal),
+            SplitSide::Session(ViewMode::NORMAL),
             "Ctrl l from sidebar lands in Normal on view"
         );
 
         for enter_key in [KeyCode::Char('i'), KeyCode::Char('a'), KeyCode::Enter] {
-            app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+            app.give(SplitSide::Session(ViewMode::NORMAL), None, now.system);
             press_key(&mut app, &mut terminal, enter_key, KeyModifiers::NONE, now);
             assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
         }
@@ -16263,7 +16528,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        app.give(SplitSide::Session(ViewMode::NORMAL), None, now.system);
 
         press_key(&mut app, &mut terminal, LEADER.0, LEADER.1, now);
         assert!(matches!(app.sidebar.floating(), Some(Floating::Menu(_))));
@@ -16314,7 +16579,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert!(app.over.is_none());
 
-        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        app.give(SplitSide::Session(ViewMode::NORMAL), None, now.system);
         app.follow(Asked::Log(LogCommand::Open), now);
         assert!(matches!(app.holder(), Holder::Log(_)));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
@@ -16412,9 +16677,19 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::NORMAL),
+            "Welcome normalizes ViewMode::Insert to Normal"
+        );
+        assert_eq!(
+            app.reported,
+            Reported::Unfocused,
+            "Welcome in Normal never reports terminal focus"
+        );
 
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
-        assert_eq!(app.window_move, WindowMove::Pending);
+        assert_eq!(app.window_move(), WindowMove::Pending);
         app.handle_at(
             Event::Shown(
                 shown_number,
@@ -16425,8 +16700,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "arriving terminal stays in Normal rather than silently entering Insert"
+        );
+        assert_eq!(app.window_move(), WindowMove::Idle);
+        app.enter_insert(now.system);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
-        assert_eq!(app.window_move, WindowMove::Idle);
         let _ = app.shown().take_unsent_keys();
         press_key(
             &mut app,
@@ -16440,11 +16721,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.follow(Asked::Log(LogCommand::Open), now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
-        assert_eq!(app.window_move, WindowMove::Pending);
+        assert_eq!(app.window_move(), WindowMove::Pending);
         app.handle_at(Event::Input(Input::Resize(10, 5)), now);
         assert!(app.log.is_none());
         assert_eq!(app.mode(), statusbar::Mode::Insert);
-        assert_eq!(app.window_move, WindowMove::Idle);
+        assert_eq!(app.window_move(), WindowMove::Idle);
         press_key(
             &mut app,
             &mut terminal,
@@ -16458,10 +16739,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
-        assert_eq!(app.window_move, WindowMove::Pending);
+        assert_eq!(app.window_move(), WindowMove::Pending);
         press_key(&mut app, &mut terminal, aloud::KEY.0, aloud::KEY.1, now);
         assert_eq!(
-            app.window_move,
+            app.window_move(),
             WindowMove::Idle,
             "Alt u cancels pending Ctrl w instead of leaving it armed"
         );
@@ -16474,7 +16755,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Session(ViewMode::Normal),
+            SplitSide::Session(ViewMode::NORMAL),
             "h after Alt u does not move focus"
         );
     }
@@ -16524,6 +16805,28 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "Ctrl h reaches the locked terminal after dismissing waiting menu"
         );
 
+        for (code, modifiers, label) in [
+            (dictation::KEY.0, dictation::KEY.1, "Alt r"),
+            (aloud::KEY.0, aloud::KEY.1, "Alt u"),
+        ] {
+            float_sweep(&mut app, &swept);
+            press_key(&mut app, &mut terminal, code, modifiers, now);
+            assert!(
+                app.sidebar.floating().is_none(),
+                "{label} dismisses waiting floating menu over locked view"
+            );
+            assert!(
+                app.over.is_none(),
+                "{label} does not open dictation over a locked view"
+            );
+            assert_eq!(app.mode(), statusbar::Mode::Locked);
+            assert_eq!(
+                app.shown().take_unsent_keys().len(),
+                1,
+                "{label} reaches the locked terminal after dismissing waiting menu"
+            );
+        }
+
         float_sweep(&mut app, &swept);
         press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
         assert!(app.sidebar.floating().is_none());
@@ -16556,13 +16859,17 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
 
         let remote: Destination = "remote.example".parse().unwrap();
+        app.configured_remotes.insert(remote.clone());
         for index in 1..=LOCKED_VIEWS_MAX {
             let id = u64::try_from(index).unwrap();
-            app.locked.insert(LockedView {
-                on: Machine::Remote(remote.clone()),
-                worktree,
-                view: ViewId::of(id).unwrap(),
-            });
+            assert_eq!(
+                app.locked.try_lock(LockedView {
+                    on: Machine::Remote(remote.clone()),
+                    worktree,
+                    view: ViewId::of(id).unwrap(),
+                }),
+                LockOutcome::Locked
+            );
         }
         assert_eq!(app.locked.len(), LOCKED_VIEWS_MAX);
 
@@ -16572,6 +16879,159 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.sidebar.notices().newest(),
             Some("locked view limit reached; unlock one first")
+        );
+    }
+
+    #[test]
+    fn sidebar_press_in_insert_or_locked_never_arms_window_move_or_runs_normal_chords() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        let _ = painted_buffer(&mut app, 120, 24, now);
+
+        for locked in [false, true] {
+            if locked {
+                press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
+                assert_eq!(app.mode(), statusbar::Mode::Locked);
+            } else {
+                assert_eq!(app.mode(), statusbar::Mode::Insert);
+            }
+            let expected_mode = app.mode();
+            let (sidebar_area, _, _) = app.areas();
+            app.handle_at(
+                mouse_input(
+                    MouseEventKind::Down(MouseButton::Left),
+                    sidebar_area.x + 2,
+                    sidebar_area.y + 3,
+                ),
+                now,
+            );
+            assert!(app.sidebar.pressed());
+            assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+            assert_eq!(app.mode(), expected_mode);
+
+            for (code, modifiers) in [WINDOW, LEFT, GROW, aloud::STOPS] {
+                press_key(&mut app, &mut terminal, code, modifiers, now);
+                assert_eq!(
+                    app.window_move(),
+                    WindowMove::Idle,
+                    "sidebar press never arms window_move in {expected_mode:?}"
+                );
+                assert_eq!(
+                    app.pane.side(),
+                    SplitSide::Session(ViewMode::Insert),
+                    "sidebar press never moves pane in {expected_mode:?}"
+                );
+                assert!(app.sidebar.pressed());
+            }
+
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                now,
+            );
+            assert!(
+                !app.sidebar.pressed(),
+                "Esc cancels active sidebar pointer press"
+            );
+            assert_eq!(app.mode(), expected_mode);
+        }
+    }
+
+    #[test]
+    fn prune_locked_reclaims_forgotten_remotes_and_preserves_locks_on_unread_hosts() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let kept_remote: Destination = "kept.example".parse().unwrap();
+        let forgotten_remote: Destination = "forgotten.example".parse().unwrap();
+        app.configured_remotes.insert(kept_remote.clone());
+
+        let local_view = LockedView {
+            on: Machine::Local,
+            worktree,
+            view: ViewId::of(1).unwrap(),
+        };
+        let kept_remote_view = LockedView {
+            on: Machine::Remote(kept_remote),
+            worktree,
+            view: ViewId::of(2).unwrap(),
+        };
+        let forgotten_remote_view = LockedView {
+            on: Machine::Remote(forgotten_remote),
+            worktree,
+            view: ViewId::of(3).unwrap(),
+        };
+        assert_eq!(app.locked.try_lock(local_view.clone()), LockOutcome::Locked);
+        assert_eq!(
+            app.locked.try_lock(kept_remote_view.clone()),
+            LockOutcome::Locked
+        );
+        assert_eq!(
+            app.locked.try_lock(forgotten_remote_view.clone()),
+            LockOutcome::Locked
+        );
+
+        app.prune_locked();
+        assert!(
+            app.locked.contains(&kept_remote_view),
+            "temporarily unreachable configured remote keeps its locked view"
+        );
+        assert!(
+            !app.locked.contains(&forgotten_remote_view),
+            "forgotten remote has its locked views reclaimed"
+        );
+
+        app.projected = Projected::default();
+        assert_eq!(app.locked.try_lock(local_view.clone()), LockOutcome::Locked);
+        app.prune_locked();
+        assert!(
+            app.locked.contains(&local_view),
+            "Holding::Unread preserves non-focused local locks"
+        );
+
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Locked);
+        assert!(
+            app.take_dictation_target().is_none(),
+            "take_dictation_target refuses a locked terminal view"
+        );
+        press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert!(
+            matches!(app.take_dictation_target(), Some(Where::Session(_))),
+            "take_dictation_target accepts an unlocked terminal view"
         );
     }
 }

@@ -23,7 +23,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{self, Action, Command, Domain, Pasted, Placement, REVIEW, Shortcut};
+use crate::actions::{
+    self, Action, ChordScope, Command, Domain, Pasted, Placement, REVIEW, Shortcut,
+};
 use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
@@ -2191,6 +2193,7 @@ impl Context {
             | Action::ViewDown
             | Action::ViewUp
             | Action::ViewRight
+            | Action::WindowMove
             | Action::NormalMode
             | Action::LockMode
             | Action::Menu
@@ -2371,7 +2374,7 @@ pub fn spelled(action: Action, origin: Origin) -> String {
         (Placement::Sub { domain, key, .. }, Origin::Views) => {
             format!("{menu} {} {key}", domain.key())
         }
-        (Placement::Global((code, modifiers)), _) => Label::Key(code, modifiers).to_string(),
+        (Placement::Scoped(spec), _) => Label::Key(spec.chord.0, spec.chord.1).to_string(),
     }
 }
 
@@ -5148,32 +5151,23 @@ impl KeysRow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChordGroup {
-    Modes,
-    Anywhere,
-}
-
-const fn chord_group(action: Action) -> Option<ChordGroup> {
-    match action {
+const fn mode_chord_covered(action: Action) -> bool {
+    matches!(
+        action,
         Action::NormalMode
-        | Action::LockMode
-        | Action::Menu
-        | Action::ViewLeft
-        | Action::ViewDown
-        | Action::ViewUp
-        | Action::ViewRight
-        | Action::Grow
-        | Action::Shrink
-        | Action::StopAloud => Some(ChordGroup::Modes),
-        Action::ReviveTerminal
-        | Action::Worktrees
-        | Action::Projects
-        | Action::ReadAloud
-        | Action::Palette
-        | Action::Dictate => Some(ChordGroup::Anywhere),
-        _ => None,
-    }
+            | Action::LockMode
+            | Action::WindowMove
+            | Action::ViewLeft
+            | Action::ViewDown
+            | Action::ViewUp
+            | Action::ViewRight
+            | Action::Menu
+            | Action::Grow
+            | Action::Shrink
+            | Action::ReadAloud
+            | Action::StopAloud
+            | Action::Dictate
+    )
 }
 
 const _: () = {
@@ -5196,10 +5190,25 @@ const _: () = {
     let mut index = 0;
     while index < Action::ALL.len() {
         let action = Action::ALL[index];
-        assert!(
-            action.chord().is_some() == chord_group(action).is_some(),
-            "every chorded action is classified into Modes or Anywhere in AllKeys"
-        );
+        match action.chord_spec() {
+            Some(spec) => match spec.scope {
+                ChordScope::Anywhere => assert!(
+                    !mode_chord_covered(action),
+                    "Anywhere chords belong only in the Anywhere section"
+                ),
+                ChordScope::Unlocked
+                | ChordScope::Normal
+                | ChordScope::Insert
+                | ChordScope::InsertAndLocked => assert!(
+                    mode_chord_covered(action),
+                    "every mode-scoped chord appears in the Modes section of AllKeys"
+                ),
+            },
+            None => assert!(
+                !mode_chord_covered(action),
+                "only chorded actions appear in the Modes section of AllKeys"
+            ),
+        }
         index += 1;
     }
 };
@@ -5236,7 +5245,9 @@ impl AllKeys {
             chord_row(actions::LEADER, "Commands menu (views, diff, log)"),
             chord_row(actions::GROW, "Layout: Grow (Normal)"),
             chord_row(actions::SHRINK, "Layout: Shrink (Normal)"),
+            chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
+            chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
@@ -5259,18 +5270,16 @@ impl AllKeys {
         }
         commands.extend(named(&MENU_MOVES));
         let pasted = Action::pasted().map(|(action, key)| KeysRow::of(action, key.to_string()));
-        let anywhere = Action::anywhere()
-            .filter(|(action, _)| chord_group(*action) == Some(ChordGroup::Anywhere))
-            .map(|(action, (code, modifiers))| {
-                let does = match action.domain() {
-                    Some(domain) => format!("{}: {}", domain.name(), action.name()),
-                    None => action.name().to_owned(),
-                };
-                KeysRow {
-                    keys: Label::Key(code, modifiers).to_string(),
-                    does,
-                }
-            });
+        let anywhere = Action::anywhere().map(|(action, (code, modifiers))| {
+            let does = match action.domain() {
+                Some(domain) => format!("{}: {}", domain.name(), action.name()),
+                None => action.name().to_owned(),
+            };
+            KeysRow {
+                keys: Label::Key(code, modifiers).to_string(),
+                does,
+            }
+        });
         [
             ("Modes", modes),
             ("Move", named(&MOVES)),

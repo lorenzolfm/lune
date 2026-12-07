@@ -4002,18 +4002,11 @@ impl Sidebar {
         target: &RightTarget,
         last_usage: Option<&(agents::Harness, AgentUsage)>,
         hardware: Option<Use>,
-        sidebar_focused: bool,
-        sidebar_collapsed: bool,
+        focus: statusbar::BarFocus,
         wall: SystemTime,
     ) -> statusbar::Snapshot {
-        self.state().status_bar(
-            target,
-            last_usage,
-            hardware,
-            sidebar_focused,
-            sidebar_collapsed,
-            wall,
-        )
+        self.state()
+            .status_bar(target, last_usage, hardware, focus, wall)
     }
 
     #[must_use]
@@ -5117,11 +5110,10 @@ impl SidebarState {
         target: &RightTarget,
         last_usage: Option<&(agents::Harness, AgentUsage)>,
         hardware: Option<Use>,
-        sidebar_focused: bool,
-        sidebar_collapsed: bool,
+        focus: statusbar::BarFocus,
         wall: SystemTime,
     ) -> statusbar::Snapshot {
-        let tallies = if sidebar_collapsed {
+        let tallies = if focus.sidebar_collapsed() {
             statusbar::CollapsedTallies {
                 waiting: self.counts.waiting,
                 unread: self.counts.new,
@@ -5201,9 +5193,7 @@ impl SidebarState {
             self.fallback_subscription_usage(usage_machine, harness, last_usage, wall)
         };
         statusbar::Snapshot {
-            mode: statusbar::Mode::Normal,
-            sidebar_focused,
-            sidebar_collapsed,
+            focus,
             away,
             tallies,
             machine,
@@ -17633,6 +17623,8 @@ mod tests {
             " Ctrl g          Insert / Locked (per view)",
             " Ctrl w h/j/k/l  Move views or sidebar (Normal)",
             " Space           Commands menu (views, diff, log)",
+            " Alt u           Voice: Read aloud (Normal, Insert)",
+            " Alt r           Hold to dictate (Normal, Insert)",
             " g g    First row",
             " z a    Fold or unfold",
             " Space  Commands",
@@ -17646,7 +17638,6 @@ mod tests {
             " BS   back a group",
             " Super k  Command palette",
             " Super T  Terminal: Revive",
-            " Alt r    Hold to dictate",
         ] {
             assert!(
                 listed.iter().any(|shown| shown == line),
@@ -18635,8 +18626,7 @@ mod tests {
             },
             None,
             None,
-            false,
-            false,
+            statusbar::BarFocus::default(),
             test_wall(),
         );
         assert_eq!(
@@ -18708,7 +18698,8 @@ mod tests {
                 key: None,
             }),
         };
-        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+        let snapshot =
+            sidebar.status_bar(&target, None, None, statusbar::BarFocus::default(), wall);
 
         let wt = snapshot.worktree.as_ref().unwrap();
         assert_eq!(wt.branch.as_deref(), Some("feat/statusbar"));
@@ -18778,7 +18769,8 @@ mod tests {
                 key: None,
             }),
         };
-        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+        let snapshot =
+            sidebar.status_bar(&target, None, None, statusbar::BarFocus::default(), wall);
 
         let view = snapshot.view.as_ref().unwrap();
         let expected_since = SystemTime::UNIX_EPOCH
@@ -18834,7 +18826,8 @@ mod tests {
                 key: None,
             }),
         };
-        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+        let snapshot =
+            sidebar.status_bar(&target, None, None, statusbar::BarFocus::default(), wall);
         assert_eq!(
             snapshot.view.as_ref().unwrap().marked,
             Some(statusbar::ViewMarked {
@@ -23939,7 +23932,7 @@ mod tests {
         let second_to_last: String = (rows_area.x..rows_area.right() - 1)
             .map(|x| buffer[(x, rows_area.bottom() - 2)].symbol())
             .collect();
-        assert_eq!(second_to_last.trim_end(), " Super k  Command palette");
+        assert_eq!(second_to_last.trim_end(), " Super o  Project: Open");
     }
 
     #[test]
@@ -24061,7 +24054,7 @@ mod tests {
         let second_to_last: String = (rows_area.x..rows_area.right() - 1)
             .map(|x| buffer[(x, rows_area.bottom() - 2)].symbol())
             .collect();
-        assert_eq!(second_to_last.trim_end(), " Super k  Command palette");
+        assert_eq!(second_to_last.trim_end(), " Super o  Project: Open");
     }
 
     #[test]
