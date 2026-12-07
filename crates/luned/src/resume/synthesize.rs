@@ -519,40 +519,46 @@ mod tests {
 
     #[test]
     fn is_agent_in_foreground_distinguishes_wrappers_children_and_siblings() {
-        // Process tree:
-        //   shell (100)
-        //     ├── wrapper (200) -> agent (201) -> child (202)
-        //     └── vim (300)
+        let shell = 100;
+        let wrapper = 200;
+        let agent = 201;
+        let child = 202;
+        let vim = 300;
         let mut cache = HashMap::from([
-            (100, Some(1)),
-            (200, Some(100)),
-            (201, Some(200)),
-            (202, Some(201)),
-            (300, Some(100)),
+            (shell, Some(1)),
+            (wrapper, Some(shell)),
+            (agent, Some(wrapper)),
+            (child, Some(agent)),
+            (vim, Some(shell)),
         ]);
-        assert!(is_agent_in_foreground(201, 100, Some(201), &mut cache));
+        assert!(is_agent_in_foreground(
+            agent,
+            shell,
+            Some(agent),
+            &mut cache
+        ));
         assert!(
-            is_agent_in_foreground(201, 100, Some(200), &mut cache),
+            is_agent_in_foreground(agent, shell, Some(wrapper), &mut cache),
             "non-shell launcher process group leader counts as foreground for its child agent"
         );
         assert!(
-            is_agent_in_foreground(201, 100, Some(202), &mut cache),
+            is_agent_in_foreground(agent, shell, Some(child), &mut cache),
             "child of the agent counts as foreground"
         );
         assert!(
-            !is_agent_in_foreground(201, 100, Some(100), &mut cache),
+            !is_agent_in_foreground(agent, shell, Some(shell), &mut cache),
             "shell root in foreground means the agent is suspended/backgrounded"
         );
         assert!(
-            !is_agent_in_foreground(201, 100, Some(300), &mut cache),
+            !is_agent_in_foreground(agent, shell, Some(vim), &mut cache),
             "sibling process (e.g. vim) in foreground must block sleep"
         );
         assert!(
-            !is_agent_in_foreground(201, 100, None, &mut cache),
+            !is_agent_in_foreground(agent, shell, None, &mut cache),
             "unknown foreground fails safe"
         );
         assert!(
-            is_agent_in_foreground(100, 100, Some(100), &mut cache),
+            is_agent_in_foreground(shell, shell, Some(shell), &mut cache),
             "direct root agent owns foreground when front == root == agent"
         );
     }

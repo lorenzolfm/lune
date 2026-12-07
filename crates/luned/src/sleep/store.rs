@@ -33,8 +33,6 @@ pub struct Asleep {
     pub since: ReportedAt,
 }
 
-/// Normalizes a sleeping-view topic so absent topics have a single representation (`None`).
-/// Whitespace-only strings are treated as absent.
 #[must_use]
 pub fn clean_topic(raw: &str) -> Option<Said> {
     let trimmed = raw.trim();
@@ -88,12 +86,6 @@ struct DiskEntry {
     since_nanos: u32,
 }
 
-/// Durable sleep metadata (`sleep/views.json`).
-///
-/// Store-layer limit: `projects`, `resume/records.json`, and `sleep/views.json` are separate
-/// files without cross-file transactions. `projects.lock` enforces a single `luned` writer;
-/// if an external writer modifies `views.json` after startup, the store degrades to `ReadOnly`
-/// so previously loaded sleeping views remain visible and are not silently mass-woken as `Lost`.
 enum StoreState {
     #[cfg(test)]
     Memory(BTreeMap<ViewId, Asleep>),

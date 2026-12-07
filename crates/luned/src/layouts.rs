@@ -8364,7 +8364,6 @@ mod tests {
             since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
         };
 
-        // Case 1: heard_listed arrives while PuttingToSleep is in flight.
         drop(told);
         let sleep_call = layouts.calls.sleep(key).unwrap();
         layouts.awaiting.sleeping.insert(
@@ -8389,14 +8388,11 @@ mod tests {
             !layouts.sleep_store.contains(view),
             "sleep record is not committed until lune-mux confirms stop"
         );
-        // Simulate wake requested while PuttingToSleep is still in flight.
         layouts.wake_terminal(terminal).unwrap();
         assert_eq!(
             layouts.awaiting.sleeping.get(&sleep_call).unwrap().then,
             AfterSleep::WakeNow
         );
-        // Another listing with the PTY still alive, followed by PTY disappearing,
-        // must not adopt or delete the view.
         layouts.heard_listed(TerminalsListed {
             terminals: BTreeMap::from([(key, listed_term.clone())]),
             whole: true,
@@ -8411,7 +8407,6 @@ mod tests {
             layouts.kept().unwrap().holding_terminal(view).is_some(),
             "waking during in-flight sleep must not delete the view from projects"
         );
-        // Complete Answer::Slept(Ok(())) with AfterSleep::WakeNow -> immediately starts waking.
         let putting = layouts.awaiting.sleeping.remove(&sleep_call).unwrap();
         layouts.slept_terminal(putting, Ok(()));
         assert!(
@@ -8423,8 +8418,6 @@ mod tests {
             "WakeNow must schedule immediate remake once lune-mux stops the old PTY"
         );
 
-        // Case 2: stale sleep_store record when lune-mux still holds a live PTY
-        // reconciles cleanly without ever placing the terminal in both known and sleep_store.
         layouts.awaiting.making.clear();
         layouts.restore_round.clear();
         layouts.sleep_store.insert(view, asleep).unwrap();
@@ -8527,7 +8520,6 @@ mod tests {
             .insert(first.view(), asleep.clone())
             .unwrap();
 
-        // Focusing the sibling pane in a tiled layout must not wake the manually-slept pane.
         layouts.focus(client, second.view()).unwrap();
         assert!(
             layouts.sleep_store.contains(first.view()),
@@ -8535,7 +8527,6 @@ mod tests {
         );
         assert!(!layouts.awaiting.makes(first));
 
-        // Closing the focused pane shifts focus to the sleeping heir and wakes it.
         layouts
             .closed_as(second.view(), Recalled::Forgotten)
             .unwrap();
@@ -8545,7 +8536,6 @@ mod tests {
         );
         assert!(layouts.awaiting.makes(first) || layouts.restore_round.contains(&first));
 
-        // Navigating from a stranded client to a worktree with a sleeping view must wake it.
         layouts.awaiting.making.clear();
         layouts.restore_round.clear();
         layouts.sleep_store.insert(first.view(), asleep).unwrap();
