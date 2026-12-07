@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use lune_domain::mux::TerminalKey;
 use lune_protocol::forwards::{
-    BindAddress, DEFAULT_REMOTE_HOST, FORWARDS_MAX, Port, RemoteHost, TUNNEL_CHUNK_BYTES,
-    TUNNEL_CONNS_MAX, TUNNEL_PENDING_FRAMES_MAX, TUNNEL_WINDOW_REFILL_FRAMES, clean_process_name,
+    BindAddress, FORWARDS_MAX, Port, REMOTE_HOST_DEFAULT, RemoteHost, TUNNEL_CHUNK_BYTES,
+    TUNNEL_CONNECTIONS_MAX, TUNNEL_PENDING_FRAMES_MAX, TUNNEL_WINDOW_REFILL_FRAMES,
+    clean_process_name,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,18 +38,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 
-const CONNECTION_CHANNEL_CAPACITY: usize = TUNNEL_PENDING_FRAMES_MAX + 2;
+const CONNECTION_CHANNEL_FRAMES_MAX: usize = TUNNEL_PENDING_FRAMES_MAX + 2;
 
 const TUNNEL_OUTGOING_FRAMES_MAX: usize = TUNNEL_PENDING_FRAMES_MAX * 2;
 
-const TUNNEL_CONTROL_FRAMES_MAX: usize = TUNNEL_CONNS_MAX * 2;
+const TUNNEL_CONTROL_FRAMES_MAX: usize = TUNNEL_CONNECTIONS_MAX * 2;
 
 const _: () = {
     assert!(!CONNECT_TIMEOUT.is_zero());
     assert!(OPEN_TIMEOUT.as_millis() > CONNECT_TIMEOUT.as_millis());
-    assert!(CONNECTION_CHANNEL_CAPACITY >= TUNNEL_PENDING_FRAMES_MAX + 2);
+    assert!(CONNECTION_CHANNEL_FRAMES_MAX >= TUNNEL_PENDING_FRAMES_MAX + 2);
     assert!(TUNNEL_OUTGOING_FRAMES_MAX >= TUNNEL_PENDING_FRAMES_MAX);
-    assert!(TUNNEL_CONTROL_FRAMES_MAX >= TUNNEL_CONNS_MAX);
+    assert!(TUNNEL_CONTROL_FRAMES_MAX >= TUNNEL_CONNECTIONS_MAX);
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,11 +95,7 @@ impl ForwardEntry {
         let local_port = Port::of_api(raw.local_port)?;
         let remote_host = RemoteHost::parse(&raw.remote_host)?;
         let remote_port = Port::of_api(raw.remote_port)?;
-        let process_name = raw
-            .process_name
-            .as_deref()
-            .map(clean_process_name)
-            .filter(|name| !name.is_empty());
+        let process_name = raw.process_name.as_deref().and_then(clean_process_name);
         let terminal = raw.terminal.as_ref().map(TerminalKey::of).transpose()?;
         Ok(Self {
             id,
@@ -133,7 +130,7 @@ impl ForwardEntry {
 
     #[must_use]
     pub fn remote_label(&self) -> String {
-        if self.remote_host.as_str() == DEFAULT_REMOTE_HOST {
+        if self.remote_host.as_str() == REMOTE_HOST_DEFAULT {
             format!(":{}", self.remote_port)
         } else {
             format!("{}:{}", self.remote_host, self.remote_port)
@@ -226,16 +223,23 @@ struct TunnelChunk(Vec<u8>);
 
 impl TunnelChunk {
     fn parse(bytes: Vec<u8>) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("tunnel payload cannot be empty".to_owned());
+        }
         if bytes.len() > TUNNEL_CHUNK_BYTES {
             return Err(format!(
                 "tunnel payload ({} bytes) exceeded limit ({TUNNEL_CHUNK_BYTES})",
                 bytes.len()
             ));
         }
+        assert_ne!(bytes.len(), 0);
+        assert!(bytes.len() <= TUNNEL_CHUNK_BYTES);
         Ok(Self(bytes))
     }
 
     fn into_bytes(self) -> Vec<u8> {
+        assert_ne!(self.0.len(), 0);
+        assert!(self.0.len() <= TUNNEL_CHUNK_BYTES);
         self.0
     }
 }
@@ -377,14 +381,18 @@ impl SendWindow {
 
     fn grant(&self, frames: WindowCredit) -> Result<(), String> {
         let requested = frames.as_usize();
+        assert!(requested > 0);
+        assert!(requested <= TUNNEL_PENDING_FRAMES_MAX);
         let mut current = self.unacked.load(Ordering::Acquire);
-        loop {
+        let mut granted = false;
+        for _ in 0..=TUNNEL_PENDING_FRAMES_MAX {
+            assert!(current <= TUNNEL_PENDING_FRAMES_MAX);
             if requested > current {
                 return Err(format!(
                     "tunnel window update ({requested}) exceeded unacknowledged frames ({current})"
                 ));
             }
-            match self.unacked.compare_exchange_weak(
+            match self.unacked.compare_exchange(
                 current,
                 current - requested,
                 Ordering::AcqRel,
@@ -392,11 +400,17 @@ impl SendWindow {
             ) {
                 Ok(_) => {
                     self.credit.add_permits(requested);
-                    return Ok(());
+                    granted = true;
+                    break;
                 }
                 Err(actual) => current = actual,
             }
         }
+        assert!(
+            granted,
+            "SendWindow::grant CAS loop exceeded TUNNEL_PENDING_FRAMES_MAX retries"
+        );
+        Ok(())
     }
 }
 
@@ -422,7 +436,9 @@ impl ClientConnection {
                 drop(opened.send(Err(error.unwrap_or_else(|| "connection closed".to_owned()))));
             }
             ClientConnection::Open { input, .. } => {
-                drop(input.try_send(ConnectionInput::Close));
+                if let Err(TrySendError::Full(_)) = input.try_send(ConnectionInput::Close) {
+                    log::say("tunnel client connection channel full while closing");
+                }
             }
         }
     }
@@ -449,97 +465,108 @@ enum ClientReadLoopEnd {
 enum ParsedServerFrame {
     Opened(ConnectionId),
     Data {
-        conn_id: ConnectionId,
+        connection_id: ConnectionId,
         payload: TunnelChunk,
     },
     HalfClose(ConnectionId),
     Close {
-        conn_id: ConnectionId,
+        connection_id: ConnectionId,
         error: Option<String>,
     },
     WindowUpdate {
-        conn_id: ConnectionId,
+        connection_id: ConnectionId,
         frames: WindowCredit,
     },
 }
 
 struct FrameParseError {
-    conn_id: Option<ConnectionId>,
+    connection_id: Option<ConnectionId>,
     reason: String,
 }
 
 fn parse_server_frame(message: TunnelFromServer) -> Result<ParsedServerFrame, FrameParseError> {
     let Some(frame) = message.frame else {
         return Err(FrameParseError {
-            conn_id: None,
+            connection_id: None,
             reason: "missing frame in TunnelFromServer".to_owned(),
         });
     };
     match frame {
         ServerFrame::Opened(opened) => {
-            let conn_id =
+            let connection_id =
                 ConnectionId::of_api(opened.conn_id).map_err(|reason| FrameParseError {
-                    conn_id: None,
+                    connection_id: None,
                     reason,
                 })?;
-            Ok(ParsedServerFrame::Opened(conn_id))
+            Ok(ParsedServerFrame::Opened(connection_id))
         }
         ServerFrame::Data(data) => {
-            let conn_id = ConnectionId::of_api(data.conn_id).map_err(|reason| FrameParseError {
-                conn_id: None,
-                reason,
-            })?;
+            let connection_id =
+                ConnectionId::of_api(data.conn_id).map_err(|reason| FrameParseError {
+                    connection_id: None,
+                    reason,
+                })?;
             let payload = TunnelChunk::parse(data.payload).map_err(|reason| FrameParseError {
-                conn_id: Some(conn_id),
+                connection_id: Some(connection_id),
                 reason,
             })?;
-            Ok(ParsedServerFrame::Data { conn_id, payload })
+            Ok(ParsedServerFrame::Data {
+                connection_id,
+                payload,
+            })
         }
         ServerFrame::HalfClose(half) => {
-            let conn_id = ConnectionId::of_api(half.conn_id).map_err(|reason| FrameParseError {
-                conn_id: None,
-                reason,
-            })?;
-            Ok(ParsedServerFrame::HalfClose(conn_id))
+            let connection_id =
+                ConnectionId::of_api(half.conn_id).map_err(|reason| FrameParseError {
+                    connection_id: None,
+                    reason,
+                })?;
+            Ok(ParsedServerFrame::HalfClose(connection_id))
         }
         ServerFrame::Close(closed) => {
-            let conn_id =
+            let connection_id =
                 ConnectionId::of_api(closed.conn_id).map_err(|reason| FrameParseError {
-                    conn_id: None,
+                    connection_id: None,
                     reason,
                 })?;
             let error = closed.error.filter(|msg| !msg.is_empty());
-            Ok(ParsedServerFrame::Close { conn_id, error })
+            Ok(ParsedServerFrame::Close {
+                connection_id,
+                error,
+            })
         }
         ServerFrame::WindowUpdate(update) => {
-            let conn_id =
+            let connection_id =
                 ConnectionId::of_api(update.conn_id).map_err(|reason| FrameParseError {
-                    conn_id: None,
+                    connection_id: None,
                     reason,
                 })?;
             let frames = WindowCredit::of_api(update.frames).map_err(|reason| FrameParseError {
-                conn_id: Some(conn_id),
+                connection_id: Some(connection_id),
                 reason,
             })?;
-            Ok(ParsedServerFrame::WindowUpdate { conn_id, frames })
+            Ok(ParsedServerFrame::WindowUpdate {
+                connection_id,
+                frames,
+            })
         }
     }
 }
 
 enum ParsedClientFrame {
     Open {
-        conn_id: ConnectionId,
+        connection_id: ConnectionId,
         host: RemoteHost,
         port: Port,
     },
     Data {
-        conn_id: ConnectionId,
+        connection_id: ConnectionId,
         payload: TunnelChunk,
     },
     HalfClose(ConnectionId),
     Close(ConnectionId),
     WindowUpdate {
-        conn_id: ConnectionId,
+        connection_id: ConnectionId,
         frames: WindowCredit,
     },
 }
@@ -547,67 +574,76 @@ enum ParsedClientFrame {
 fn parse_client_frame(message: TunnelFromClient) -> Result<ParsedClientFrame, FrameParseError> {
     let Some(frame) = message.frame else {
         return Err(FrameParseError {
-            conn_id: None,
+            connection_id: None,
             reason: "missing frame in TunnelFromClient".to_owned(),
         });
     };
     match frame {
         ClientFrame::Open(open) => {
-            let conn_id = ConnectionId::of_api(open.conn_id).map_err(|reason| FrameParseError {
-                conn_id: None,
-                reason,
-            })?;
+            let connection_id =
+                ConnectionId::of_api(open.conn_id).map_err(|reason| FrameParseError {
+                    connection_id: None,
+                    reason,
+                })?;
             let host = RemoteHost::parse(&open.host).map_err(|reason| FrameParseError {
-                conn_id: Some(conn_id),
+                connection_id: Some(connection_id),
                 reason,
             })?;
             let port = Port::of_api(open.port).map_err(|reason| FrameParseError {
-                conn_id: Some(conn_id),
+                connection_id: Some(connection_id),
                 reason,
             })?;
             Ok(ParsedClientFrame::Open {
-                conn_id,
+                connection_id,
                 host,
                 port,
             })
         }
         ClientFrame::Data(data) => {
-            let conn_id = ConnectionId::of_api(data.conn_id).map_err(|reason| FrameParseError {
-                conn_id: None,
-                reason,
-            })?;
-            let payload = TunnelChunk::parse(data.payload).map_err(|reason| FrameParseError {
-                conn_id: Some(conn_id),
-                reason,
-            })?;
-            Ok(ParsedClientFrame::Data { conn_id, payload })
-        }
-        ClientFrame::HalfClose(half) => {
-            let conn_id = ConnectionId::of_api(half.conn_id).map_err(|reason| FrameParseError {
-                conn_id: None,
-                reason,
-            })?;
-            Ok(ParsedClientFrame::HalfClose(conn_id))
-        }
-        ClientFrame::Close(closed) => {
-            let conn_id =
-                ConnectionId::of_api(closed.conn_id).map_err(|reason| FrameParseError {
-                    conn_id: None,
+            let connection_id =
+                ConnectionId::of_api(data.conn_id).map_err(|reason| FrameParseError {
+                    connection_id: None,
                     reason,
                 })?;
-            Ok(ParsedClientFrame::Close(conn_id))
+            let payload = TunnelChunk::parse(data.payload).map_err(|reason| FrameParseError {
+                connection_id: Some(connection_id),
+                reason,
+            })?;
+            Ok(ParsedClientFrame::Data {
+                connection_id,
+                payload,
+            })
+        }
+        ClientFrame::HalfClose(half) => {
+            let connection_id =
+                ConnectionId::of_api(half.conn_id).map_err(|reason| FrameParseError {
+                    connection_id: None,
+                    reason,
+                })?;
+            Ok(ParsedClientFrame::HalfClose(connection_id))
+        }
+        ClientFrame::Close(closed) => {
+            let connection_id =
+                ConnectionId::of_api(closed.conn_id).map_err(|reason| FrameParseError {
+                    connection_id: None,
+                    reason,
+                })?;
+            Ok(ParsedClientFrame::Close(connection_id))
         }
         ClientFrame::WindowUpdate(update) => {
-            let conn_id =
+            let connection_id =
                 ConnectionId::of_api(update.conn_id).map_err(|reason| FrameParseError {
-                    conn_id: None,
+                    connection_id: None,
                     reason,
                 })?;
             let frames = WindowCredit::of_api(update.frames).map_err(|reason| FrameParseError {
-                conn_id: Some(conn_id),
+                connection_id: Some(connection_id),
                 reason,
             })?;
-            Ok(ParsedClientFrame::WindowUpdate { conn_id, frames })
+            Ok(ParsedClientFrame::WindowUpdate {
+                connection_id,
+                frames,
+            })
         }
     }
 }
@@ -637,7 +673,9 @@ impl State {
     }
 
     fn allocate_id(&mut self) -> NonZeroU64 {
-        loop {
+        assert!(self.forwards.len() < FORWARDS_MAX);
+        let mut allocated = None;
+        for _ in 0..=FORWARDS_MAX {
             self.next_id = self.next_id.wrapping_add(1).max(1);
             let candidate = NonZeroU64::new(self.next_id).expect("next_id is clamped to >= 1");
             if self
@@ -645,9 +683,11 @@ impl State {
                 .iter()
                 .all(|running| running.entry.id != candidate)
             {
-                return candidate;
+                allocated = Some(candidate);
+                break;
             }
         }
+        allocated.expect("at most FORWARDS_MAX forward ids are in use")
     }
 }
 
@@ -710,10 +750,7 @@ impl Forwards {
                 return Err(OpenError::TooManyForwards);
             }
             let id = state.allocate_id();
-            let process_name = spec
-                .process_name
-                .map(|raw| clean_process_name(&raw))
-                .filter(|name| !name.is_empty());
+            let process_name = spec.process_name.as_deref().and_then(clean_process_name);
             let entry = ForwardEntry {
                 id,
                 destination: spec.destination.clone(),
@@ -754,22 +791,9 @@ impl Forwards {
             let mut state = locked(&self.state);
             let before = state.forwards.len();
             assert!(before <= FORWARDS_MAX);
-            state.forwards.retain(|running| {
-                let entry = &running.entry;
-                match target {
-                    CloseTarget::Id(id) => entry.id != *id,
-                    CloseTarget::ByPort { destination, port } => {
-                        let destination_matches = destination
-                            .as_ref()
-                            .is_none_or(|wanted| *wanted == entry.destination);
-                        let port_matches = entry.local_port == *port || entry.remote_port == *port;
-                        !(destination_matches && port_matches)
-                    }
-                    CloseTarget::All { destination } => destination
-                        .as_ref()
-                        .is_some_and(|wanted| *wanted != entry.destination),
-                }
-            });
+            state
+                .forwards
+                .retain(|running| !matches_close_target(&running.entry, target));
             assert!(state.forwards.len() <= before);
             let closed = before - state.forwards.len();
             prune_unused_tunnels(&mut state);
@@ -789,7 +813,10 @@ impl Forwards {
         let snapshot = {
             let mut state = locked(&self.state);
             let before = state.forwards.len();
+            assert!(before <= FORWARDS_MAX);
             state.forwards.retain(|running| running.entry.id != id);
+            assert!(state.forwards.len() <= before);
+            assert!(state.forwards.len() + 1 >= before);
             if state.forwards.len() == before {
                 return;
             }
@@ -920,6 +947,8 @@ impl Forwards {
         state
             .tunnels
             .insert(destination.clone(), Arc::clone(&handle));
+        assert!(state.tunnels.len() <= FORWARDS_MAX);
+        assert!(!handle.is_closed());
         Ok(handle)
     }
 
@@ -930,6 +959,22 @@ impl Forwards {
         {
             state.tunnels.remove(destination);
         }
+    }
+}
+
+fn matches_close_target(entry: &ForwardEntry, target: &CloseTarget) -> bool {
+    match target {
+        CloseTarget::Id(id) => entry.id == *id,
+        CloseTarget::ByPort { destination, port } => {
+            let destination_matches = destination
+                .as_ref()
+                .is_none_or(|wanted| *wanted == entry.destination);
+            let port_matches = entry.local_port == *port || entry.remote_port == *port;
+            destination_matches && port_matches
+        }
+        CloseTarget::All { destination } => destination
+            .as_ref()
+            .is_none_or(|wanted| *wanted == entry.destination),
     }
 }
 
@@ -1010,7 +1055,7 @@ async fn accept_loop(
     };
     let mut active_connections: JoinSet<()> = JoinSet::new();
     loop {
-        assert!(active_connections.len() <= TUNNEL_CONNS_MAX);
+        assert!(active_connections.len() <= TUNNEL_CONNECTIONS_MAX);
         tokio::select! {
             Some(joined) = active_connections.join_next(), if !active_connections.is_empty() => {
                 check_task_join(&format!("{destination}:{remote_port}"), joined);
@@ -1038,9 +1083,9 @@ async fn accept_loop(
                 while let Some(joined) = active_connections.try_join_next() {
                     check_task_join(&format!("{destination}:{remote_port}"), joined);
                 }
-                if active_connections.len() >= TUNNEL_CONNS_MAX {
+                if active_connections.len() >= TUNNEL_CONNECTIONS_MAX {
                     log::say(&format!(
-                        "{destination}:{remote_port}: connection limit ({TUNNEL_CONNS_MAX}) reached"
+                        "{destination}:{remote_port}: connection limit ({TUNNEL_CONNECTIONS_MAX}) reached"
                     ));
                     continue;
                 }
@@ -1105,16 +1150,19 @@ fn allocate_connection_id(
     next_id: &AtomicU64,
     connections: &HashMap<ConnectionId, ClientConnection>,
 ) -> ConnectionId {
-    assert!(connections.len() < TUNNEL_CONNS_MAX);
-    loop {
+    assert!(connections.len() < TUNNEL_CONNECTIONS_MAX);
+    let mut allocated = None;
+    for _ in 0..=(TUNNEL_CONNECTIONS_MAX + 1) {
         let raw = next_id.fetch_add(1, Ordering::Relaxed);
         if let Some(non_zero) = NonZeroU64::new(raw) {
             let candidate = ConnectionId(non_zero);
             if !connections.contains_key(&candidate) {
-                return candidate;
+                allocated = Some(candidate);
+                break;
             }
         }
     }
+    allocated.expect("at most TUNNEL_CONNECTIONS_MAX connection ids are in use")
 }
 
 async fn proxy_local_connection(
@@ -1127,10 +1175,10 @@ async fn proxy_local_connection(
     let tunnel = manager.tunnel_for(destination).await?;
     let (connection_id, opened_rx) = {
         let mut connections = locked(&tunnel.connections);
-        assert!(connections.len() <= TUNNEL_CONNS_MAX);
-        if connections.len() >= TUNNEL_CONNS_MAX {
+        assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
+        if connections.len() >= TUNNEL_CONNECTIONS_MAX {
             return Err(format!(
-                "tunnel reached at most {TUNNEL_CONNS_MAX} concurrent connections"
+                "tunnel reached at most {TUNNEL_CONNECTIONS_MAX} concurrent connections"
             ));
         }
         let connection_id = allocate_connection_id(&tunnel.next_connection_id, &connections);
@@ -1139,7 +1187,7 @@ async fn proxy_local_connection(
             connection_id,
             ClientConnection::Opening { opened: opened_tx },
         );
-        assert!(connections.len() <= TUNNEL_CONNS_MAX);
+        assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
         (connection_id, opened_rx)
     };
     let mut guard = ClientConnectionGuard {
@@ -1184,9 +1232,11 @@ async fn proxy_local_connection(
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let to_remote = tunnel.to_remote.clone();
     let to_remote_for_writer = tunnel.to_remote.clone();
+    let writer_context = format!("{destination}:{remote_port} writer");
     let mut write_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut consumed_frames: usize = 0;
         let end = loop {
+            assert!(consumed_frames < TUNNEL_WINDOW_REFILL_FRAMES);
             let Some(input) = from_remote.recv().await else {
                 break ClientWriterEnd::RemoteClosed;
             };
@@ -1209,7 +1259,9 @@ async fn proxy_local_connection(
                     }
                 }
                 ConnectionInput::HalfClose => {
-                    drop(tcp_write.shutdown().await);
+                    if tcp_write.shutdown().await.is_err() {
+                        break ClientWriterEnd::LocalWriteFailed;
+                    }
                 }
                 ConnectionInput::Close => break ClientWriterEnd::RemoteClosed,
             }
@@ -1222,10 +1274,7 @@ async fn proxy_local_connection(
     let loop_end = loop {
         let permit = tokio::select! {
             joined = &mut write_task => {
-                let end = check_client_writer_join(&format!("{destination}:{remote_port} writer"), joined);
-                if end == ClientWriterEnd::LocalWriteFailed {
-                    let _ = to_remote.send_close(client_close(connection_id)).await;
-                }
+                finish_client_writer(&writer_context, joined, &to_remote, connection_id).await;
                 guard.mark_closed();
                 break ClientReadLoopEnd::WriterFinished;
             }
@@ -1239,10 +1288,7 @@ async fn proxy_local_connection(
         tokio::select! {
             joined = &mut write_task => {
                 drop(permit);
-                let end = check_client_writer_join(&format!("{destination}:{remote_port} writer"), joined);
-                if end == ClientWriterEnd::LocalWriteFailed {
-                    let _ = to_remote.send_close(client_close(connection_id)).await;
-                }
+                finish_client_writer(&writer_context, joined, &to_remote, connection_id).await;
                 guard.mark_closed();
                 break ClientReadLoopEnd::WriterFinished;
             }
@@ -1250,7 +1296,10 @@ async fn proxy_local_connection(
                 match result {
                     Ok(0) => {
                         drop(permit);
-                        let _ = to_remote.send(client_half_close(connection_id)).await;
+                        if to_remote.send(client_half_close(connection_id)).await.is_err() {
+                            guard.mark_closed();
+                            break ClientReadLoopEnd::AbortWriter;
+                        }
                         break ClientReadLoopEnd::LocalHalfClosed;
                     }
                     Ok(read) => {
@@ -1284,17 +1333,24 @@ async fn proxy_local_connection(
             drop(write_task);
         }
         ClientReadLoopEnd::LocalHalfClosed => {
-            let end = check_client_writer_join(
-                &format!("{destination}:{remote_port} writer"),
-                write_task.await,
-            );
-            if end == ClientWriterEnd::LocalWriteFailed {
-                let _ = to_remote.send_close(client_close(connection_id)).await;
-            }
+            finish_client_writer(&writer_context, write_task.await, &to_remote, connection_id)
+                .await;
             guard.mark_closed();
         }
     }
     Ok(())
+}
+
+async fn finish_client_writer(
+    context: &str,
+    joined: Result<ClientWriterEnd, JoinError>,
+    to_remote: &TunnelSender<TunnelFromClient>,
+    connection_id: ConnectionId,
+) {
+    let end = check_client_writer_join(context, joined);
+    if end == ClientWriterEnd::LocalWriteFailed {
+        let _ = to_remote.send_close(client_close(connection_id)).await;
+    }
 }
 
 async fn drive_client_tunnel<S>(
@@ -1323,11 +1379,11 @@ async fn drive_client_tunnel<S>(
                     "{destination}: invalid tunnel server frame: {}",
                     error.reason
                 ));
-                if let Some(conn_id) = error.conn_id
+                if let Some(connection_id) = error.connection_id
                     && !close_client_connection_nonblocking(
                         &connections,
                         &to_remote,
-                        conn_id,
+                        connection_id,
                         Some(error.reason),
                     )
                 {
@@ -1337,15 +1393,16 @@ async fn drive_client_tunnel<S>(
             }
         };
         match frame {
-            ParsedServerFrame::Opened(conn_id) => {
+            ParsedServerFrame::Opened(connection_id) => {
                 let mut guard = locked(&connections);
-                let Some(existing) = guard.remove(&conn_id) else {
+                assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
+                let Some(existing) = guard.remove(&connection_id) else {
                     drop(guard);
                     log::say(&format!(
-                        "{destination}: closing unexpected Opened for tunnel connection {conn_id}"
+                        "{destination}: closing unexpected Opened for tunnel connection {connection_id}"
                     ));
                     if matches!(
-                        to_remote.try_send_close(client_close(conn_id)),
+                        to_remote.try_send_close(client_close(connection_id)),
                         Err(ControlSendError::Full)
                     ) {
                         break;
@@ -1354,29 +1411,41 @@ async fn drive_client_tunnel<S>(
                 };
                 match existing {
                     ClientConnection::Opening { opened } => {
-                        let (input_tx, input_rx) = mpsc::channel(CONNECTION_CHANNEL_CAPACITY);
+                        let (input_tx, input_rx) = mpsc::channel(CONNECTION_CHANNEL_FRAMES_MAX);
                         let send_window = Arc::new(SendWindow::new());
                         guard.insert(
-                            conn_id,
+                            connection_id,
                             ClientConnection::Open {
                                 input: input_tx,
                                 send_window: Arc::clone(&send_window),
                             },
                         );
+                        assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
                         drop(guard);
-                        drop(opened.send(Ok(ActiveClientHandles {
-                            from_remote: input_rx,
-                            send_window,
-                        })));
+                        if opened
+                            .send(Ok(ActiveClientHandles {
+                                from_remote: input_rx,
+                                send_window,
+                            }))
+                            .is_err()
+                            && !close_client_connection_nonblocking(
+                                &connections,
+                                &to_remote,
+                                connection_id,
+                                None,
+                            )
+                        {
+                            break;
+                        }
                     }
                     ClientConnection::Open { .. } => {
                         drop(guard);
                         log::say(&format!(
-                            "{destination}: closing tunnel connection {conn_id} after duplicate Opened"
+                            "{destination}: closing tunnel connection {connection_id} after duplicate Opened"
                         ));
                         existing.close(Some("duplicate Opened frame".to_owned()));
                         if matches!(
-                            to_remote.try_send_close(client_close(conn_id)),
+                            to_remote.try_send_close(client_close(connection_id)),
                             Err(ControlSendError::Full)
                         ) {
                             break;
@@ -1384,10 +1453,14 @@ async fn drive_client_tunnel<S>(
                     }
                 }
             }
-            ParsedServerFrame::Data { conn_id, payload } => {
+            ParsedServerFrame::Data {
+                connection_id,
+                payload,
+            } => {
                 let target = {
                     let guard = locked(&connections);
-                    match guard.get(&conn_id) {
+                    assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
+                    match guard.get(&connection_id) {
                         Some(ClientConnection::Open { input, .. }) => Ok(Some(input.clone())),
                         Some(ClientConnection::Opening { .. }) => Err(()),
                         None => Ok(None),
@@ -1396,12 +1469,12 @@ async fn drive_client_tunnel<S>(
                 match target {
                     Err(()) => {
                         log::say(&format!(
-                            "{destination}: closing tunnel connection {conn_id} after Data before Opened"
+                            "{destination}: closing tunnel connection {connection_id} after Data before Opened"
                         ));
                         if !close_client_connection_nonblocking(
                             &connections,
                             &to_remote,
-                            conn_id,
+                            connection_id,
                             Some("received data before Opened".to_owned()),
                         ) {
                             break;
@@ -1411,12 +1484,12 @@ async fn drive_client_tunnel<S>(
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
                             log::say(&format!(
-                                "{destination}: closing tunnel connection {conn_id} after window overflow"
+                                "{destination}: closing tunnel connection {connection_id} after window overflow"
                             ));
                             if !close_client_connection_nonblocking(
                                 &connections,
                                 &to_remote,
-                                conn_id,
+                                connection_id,
                                 Some("tunnel receive window overflow".to_owned()),
                             ) {
                                 break;
@@ -1426,7 +1499,7 @@ async fn drive_client_tunnel<S>(
                             if !close_client_connection_nonblocking(
                                 &connections,
                                 &to_remote,
-                                conn_id,
+                                connection_id,
                                 None,
                             ) {
                                 break;
@@ -1436,10 +1509,11 @@ async fn drive_client_tunnel<S>(
                     Ok(None) => {}
                 }
             }
-            ParsedServerFrame::HalfClose(conn_id) => {
+            ParsedServerFrame::HalfClose(connection_id) => {
                 let target = {
                     let guard = locked(&connections);
-                    match guard.get(&conn_id) {
+                    assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
+                    match guard.get(&connection_id) {
                         Some(ClientConnection::Open { input, .. }) => Ok(Some(input.clone())),
                         Some(ClientConnection::Opening { .. }) => Err(()),
                         None => Ok(None),
@@ -1448,41 +1522,54 @@ async fn drive_client_tunnel<S>(
                 match target {
                     Err(()) => {
                         log::say(&format!(
-                            "{destination}: closing tunnel connection {conn_id} after HalfClose before Opened"
+                            "{destination}: closing tunnel connection {connection_id} after HalfClose before Opened"
                         ));
                         if !close_client_connection_nonblocking(
                             &connections,
                             &to_remote,
-                            conn_id,
+                            connection_id,
                             Some("received half-close before Opened".to_owned()),
                         ) {
                             break;
                         }
                     }
                     Ok(Some(sender)) => {
-                        if sender.try_send(ConnectionInput::HalfClose).is_err()
-                            && !close_client_connection_nonblocking(
+                        if sender.try_send(ConnectionInput::HalfClose).is_err() {
+                            let kept = close_client_connection_nonblocking(
                                 &connections,
                                 &to_remote,
-                                conn_id,
+                                connection_id,
                                 None,
-                            )
-                        {
-                            break;
+                            );
+                            if !kept {
+                                break;
+                            }
                         }
                     }
                     Ok(None) => {}
                 }
             }
-            ParsedServerFrame::Close { conn_id, error } => {
-                if let Some(connection) = locked(&connections).remove(&conn_id) {
+            ParsedServerFrame::Close {
+                connection_id,
+                error,
+            } => {
+                let removed = {
+                    let mut guard = locked(&connections);
+                    assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
+                    guard.remove(&connection_id)
+                };
+                if let Some(connection) = removed {
                     connection.close(error.or_else(|| Some("remote closed connection".to_owned())));
                 }
             }
-            ParsedServerFrame::WindowUpdate { conn_id, frames } => {
+            ParsedServerFrame::WindowUpdate {
+                connection_id,
+                frames,
+            } => {
                 let target = {
                     let guard = locked(&connections);
-                    match guard.get(&conn_id) {
+                    assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
+                    match guard.get(&connection_id) {
                         Some(ClientConnection::Open { send_window, .. }) => {
                             Ok(Some(Arc::clone(send_window)))
                         }
@@ -1493,12 +1580,12 @@ async fn drive_client_tunnel<S>(
                 match target {
                     Err(()) => {
                         log::say(&format!(
-                            "{destination}: closing tunnel connection {conn_id} after WindowUpdate before Opened"
+                            "{destination}: closing tunnel connection {connection_id} after WindowUpdate before Opened"
                         ));
                         if !close_client_connection_nonblocking(
                             &connections,
                             &to_remote,
-                            conn_id,
+                            connection_id,
                             Some("received window update before Opened".to_owned()),
                         ) {
                             break;
@@ -1507,12 +1594,12 @@ async fn drive_client_tunnel<S>(
                     Ok(Some(window)) => {
                         if let Err(reason) = window.grant(frames) {
                             log::say(&format!(
-                                "{destination}: closing tunnel connection {conn_id}: {reason}"
+                                "{destination}: closing tunnel connection {connection_id}: {reason}"
                             ));
                             if !close_client_connection_nonblocking(
                                 &connections,
                                 &to_remote,
-                                conn_id,
+                                connection_id,
                                 Some(reason),
                             ) {
                                 break;
@@ -1525,9 +1612,11 @@ async fn drive_client_tunnel<S>(
         }
     }
     let mut guard = locked(&connections);
+    assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
     for (_, connection) in guard.drain() {
         connection.close(Some("tunnel disconnected".to_owned()));
     }
+    assert_eq!(guard.len(), 0);
 }
 
 #[must_use]
@@ -1587,7 +1676,7 @@ async fn run_server_tunnel<S>(
 {
     let mut connections: HashMap<ConnectionId, ServerConnection> = HashMap::new();
     while let Some(item) = incoming.next().await {
-        assert!(connections.len() <= TUNNEL_CONNS_MAX);
+        assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
         let message = match item {
             Ok(message) => message,
             Err(status) => {
@@ -1599,9 +1688,10 @@ async fn run_server_tunnel<S>(
             Ok(frame) => frame,
             Err(error) => {
                 log::say(&format!("tunnel server invalid frame: {}", error.reason));
-                if let Some(conn_id) = error.conn_id {
-                    connections.remove(&conn_id);
-                    if !send_server_close_nonblocking(&to_client, conn_id, Some(error.reason)) {
+                if let Some(connection_id) = error.connection_id {
+                    connections.remove(&connection_id);
+                    if !send_server_close_nonblocking(&to_client, connection_id, Some(error.reason))
+                    {
                         break;
                     }
                 }
@@ -1610,41 +1700,41 @@ async fn run_server_tunnel<S>(
         };
         match frame {
             ParsedClientFrame::Open {
-                conn_id,
+                connection_id,
                 host,
                 port,
             } => {
                 connections.retain(|_, connection| !connection.task.is_finished());
-                if connections.contains_key(&conn_id) {
+                if connections.contains_key(&connection_id) {
                     log::say(&format!(
-                        "tunnel server closing duplicate Open for connection {conn_id}"
+                        "tunnel server closing duplicate Open for connection {connection_id}"
                     ));
-                    connections.remove(&conn_id);
+                    connections.remove(&connection_id);
                     if !send_server_close_nonblocking(
                         &to_client,
-                        conn_id,
+                        connection_id,
                         Some("duplicate Open for active connection".to_owned()),
                     ) {
                         break;
                     }
                     continue;
                 }
-                if connections.len() >= TUNNEL_CONNS_MAX {
+                if connections.len() >= TUNNEL_CONNECTIONS_MAX {
                     if !send_server_close_nonblocking(
                         &to_client,
-                        conn_id,
+                        connection_id,
                         Some(format!(
-                            "too many concurrent tunnel connections ({TUNNEL_CONNS_MAX})"
+                            "too many concurrent tunnel connections ({TUNNEL_CONNECTIONS_MAX})"
                         )),
                     ) {
                         break;
                     }
                     continue;
                 }
-                let (to_tcp, from_client) = mpsc::channel(CONNECTION_CHANNEL_CAPACITY);
+                let (to_tcp, from_client) = mpsc::channel(CONNECTION_CHANNEL_FRAMES_MAX);
                 let send_window = Arc::new(SendWindow::new());
                 let task = AbortOnDrop::new(tokio::spawn(run_server_connection(
-                    conn_id,
+                    connection_id,
                     host,
                     port,
                     from_client,
@@ -1652,27 +1742,30 @@ async fn run_server_tunnel<S>(
                     Arc::clone(&send_window),
                 )));
                 connections.insert(
-                    conn_id,
+                    connection_id,
                     ServerConnection {
                         to_tcp,
                         send_window,
                         task,
                     },
                 );
-                assert!(connections.len() <= TUNNEL_CONNS_MAX);
+                assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
             }
-            ParsedClientFrame::Data { conn_id, payload } => {
-                if let Some(connection) = connections.get(&conn_id) {
+            ParsedClientFrame::Data {
+                connection_id,
+                payload,
+            } => {
+                if let Some(connection) = connections.get(&connection_id) {
                     match connection
                         .to_tcp
                         .try_send(ServerConnectionInput::Data(payload))
                     {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
-                            connections.remove(&conn_id);
+                            connections.remove(&connection_id);
                             if !send_server_close_nonblocking(
                                 &to_client,
-                                conn_id,
+                                connection_id,
                                 Some("tunnel receive window overflow".to_owned()),
                             ) {
                                 break;
@@ -1680,11 +1773,11 @@ async fn run_server_tunnel<S>(
                         }
                         Err(TrySendError::Closed(_)) => {
                             let finished = connection.task.is_finished();
-                            connections.remove(&conn_id);
+                            connections.remove(&connection_id);
                             if !finished
                                 && !send_server_close_nonblocking(
                                     &to_client,
-                                    conn_id,
+                                    connection_id,
                                     Some("tunnel connection write half closed".to_owned()),
                                 )
                             {
@@ -1694,38 +1787,44 @@ async fn run_server_tunnel<S>(
                     }
                 }
             }
-            ParsedClientFrame::HalfClose(conn_id) => {
-                if let Some(connection) = connections.get(&conn_id)
-                    && connection
-                        .to_tcp
-                        .try_send(ServerConnectionInput::HalfClose)
-                        .is_err()
+            ParsedClientFrame::HalfClose(connection_id) => {
+                let Some(connection) = connections.get(&connection_id) else {
+                    continue;
+                };
+                if connection
+                    .to_tcp
+                    .try_send(ServerConnectionInput::HalfClose)
+                    .is_err()
                 {
                     let finished = connection.task.is_finished();
-                    connections.remove(&conn_id);
-                    if !finished
-                        && !send_server_close_nonblocking(
+                    connections.remove(&connection_id);
+                    if !finished {
+                        let kept = send_server_close_nonblocking(
                             &to_client,
-                            conn_id,
+                            connection_id,
                             Some("tunnel connection write half closed".to_owned()),
-                        )
-                    {
-                        break;
+                        );
+                        if !kept {
+                            break;
+                        }
                     }
                 }
             }
-            ParsedClientFrame::Close(conn_id) => {
-                connections.remove(&conn_id);
+            ParsedClientFrame::Close(connection_id) => {
+                connections.remove(&connection_id);
             }
-            ParsedClientFrame::WindowUpdate { conn_id, frames } => {
-                if let Some(connection) = connections.get(&conn_id)
+            ParsedClientFrame::WindowUpdate {
+                connection_id,
+                frames,
+            } => {
+                if let Some(connection) = connections.get(&connection_id)
                     && let Err(reason) = connection.send_window.grant(frames)
                 {
                     log::say(&format!(
-                        "tunnel server closing connection {conn_id}: {reason}"
+                        "tunnel server closing connection {connection_id}: {reason}"
                     ));
-                    connections.remove(&conn_id);
-                    if !send_server_close_nonblocking(&to_client, conn_id, Some(reason)) {
+                    connections.remove(&connection_id);
+                    if !send_server_close_nonblocking(&to_client, connection_id, Some(reason)) {
                         break;
                     }
                 }
@@ -1802,9 +1901,11 @@ async fn run_server_connection(
     }
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let to_client_for_writer = to_client.clone();
+    let writer_context = format!("tunnel server {host}:{port} writer");
     let mut writer = Some(AbortOnDrop::new(tokio::spawn(async move {
         let mut consumed_frames: usize = 0;
         let end = loop {
+            assert!(consumed_frames < TUNNEL_WINDOW_REFILL_FRAMES);
             let Some(input) = from_client.recv().await else {
                 break ServerWriterEnd::ClientClosed;
             };
@@ -1841,20 +1942,18 @@ async fn run_server_connection(
         let permit = tokio::select! {
             joined = async { writer.as_mut().expect("guarded by is_some").await }, if writer.is_some() => {
                 writer = None;
-                let end = check_server_writer_join(&format!("tunnel server {host}:{port} writer"), joined);
-                match end {
-                    ServerWriterEnd::ClientHalfClosed => continue,
-                    ServerWriterEnd::ClientClosed => {
-                        sent_close = true;
-                        break;
-                    }
-                    ServerWriterEnd::TcpWriteFailed => {
-                        let _ = to_client
-                            .send_close(Ok(server_close(
-                                connection_id,
-                                Some(format!("{host}:{port}: write failed")),
-                            )))
-                            .await;
+                match finish_server_writer(
+                    &writer_context,
+                    joined,
+                    &to_client,
+                    connection_id,
+                    &host,
+                    port,
+                )
+                .await
+                {
+                    ServerWriterOutcome::KeepReading => continue,
+                    ServerWriterOutcome::CloseSent => {
                         sent_close = true;
                         break;
                     }
@@ -1872,20 +1971,18 @@ async fn run_server_connection(
             joined = async { writer.as_mut().expect("guarded by is_some").await }, if writer.is_some() => {
                 drop(permit);
                 writer = None;
-                let end = check_server_writer_join(&format!("tunnel server {host}:{port} writer"), joined);
-                match end {
-                    ServerWriterEnd::ClientHalfClosed => {}
-                    ServerWriterEnd::ClientClosed => {
-                        sent_close = true;
-                        break;
-                    }
-                    ServerWriterEnd::TcpWriteFailed => {
-                        let _ = to_client
-                            .send_close(Ok(server_close(
-                                connection_id,
-                                Some(format!("{host}:{port}: write failed")),
-                            )))
-                            .await;
+                match finish_server_writer(
+                    &writer_context,
+                    joined,
+                    &to_client,
+                    connection_id,
+                    &host,
+                    port,
+                )
+                .await
+                {
+                    ServerWriterOutcome::KeepReading => {}
+                    ServerWriterOutcome::CloseSent => {
                         sent_close = true;
                         break;
                     }
@@ -1895,7 +1992,10 @@ async fn run_server_connection(
                 match result {
                     Ok(0) => {
                         drop(permit);
-                        let _ = to_client.send(Ok(server_half_close(connection_id))).await;
+                        if to_client.send(Ok(server_half_close(connection_id))).await.is_err() {
+                            drop(writer.take());
+                            sent_close = true;
+                        }
                         break;
                     }
                     Ok(read) => {
@@ -1930,12 +2030,51 @@ async fn run_server_connection(
             }
         }
     }
-    if let Some(writer) = writer {
-        let _ =
-            check_server_writer_join(&format!("tunnel server {host}:{port} writer"), writer.await);
+    if let Some(writer) = writer
+        && finish_server_writer(
+            &writer_context,
+            writer.await,
+            &to_client,
+            connection_id,
+            &host,
+            port,
+        )
+        .await
+            == ServerWriterOutcome::CloseSent
+    {
+        sent_close = true;
     }
     if !sent_close {
         let _ = to_client.send(Ok(server_close(connection_id, None))).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerWriterOutcome {
+    KeepReading,
+    CloseSent,
+}
+
+async fn finish_server_writer(
+    context: &str,
+    joined: Result<ServerWriterEnd, JoinError>,
+    to_client: &TunnelSender<Result<TunnelFromServer, Status>>,
+    connection_id: ConnectionId,
+    host: &RemoteHost,
+    port: Port,
+) -> ServerWriterOutcome {
+    match check_server_writer_join(context, joined) {
+        ServerWriterEnd::ClientHalfClosed => ServerWriterOutcome::KeepReading,
+        ServerWriterEnd::ClientClosed => ServerWriterOutcome::CloseSent,
+        ServerWriterEnd::TcpWriteFailed => {
+            let _ = to_client
+                .send_close(Ok(server_close(
+                    connection_id,
+                    Some(format!("{host}:{port}: write failed")),
+                )))
+                .await;
+            ServerWriterOutcome::CloseSent
+        }
     }
 }
 
@@ -2293,7 +2432,20 @@ mod tests {
         })
         .err()
         .unwrap();
-        assert_eq!(err.conn_id, Some(ConnectionId::of_api(7).unwrap()));
+        assert_eq!(err.connection_id, Some(ConnectionId::of_api(7).unwrap()));
+
+        let empty_data = parse_client_frame(TunnelFromClient {
+            frame: Some(ClientFrame::Data(tunnel_from_client::Data {
+                conn_id: 3,
+                payload: Vec::new(),
+            })),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            empty_data.connection_id,
+            Some(ConnectionId::of_api(3).unwrap())
+        );
     }
 
     #[tokio::test]
@@ -2581,7 +2733,7 @@ mod tests {
             .unwrap();
 
         let mut clients = JoinSet::new();
-        for _ in 0..(TUNNEL_CONNS_MAX + 32) {
+        for _ in 0..(TUNNEL_CONNECTIONS_MAX + 32) {
             let local_port = entry.local_port.get();
             clients.spawn(async move {
                 let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port)).await;
@@ -2594,5 +2746,67 @@ mod tests {
         assert_eq!(forwards.list(None).len(), 1);
         assert!(active.load(Ordering::Acquire));
         assert_eq!(forwards.close(&CloseTarget::Id(entry.id)), 1);
+    }
+
+    #[tokio::test]
+    async fn server_tunnel_reports_write_failure_after_backend_half_close() {
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            let (stream, _) = backend.accept().await.unwrap();
+            drop(stream);
+        });
+
+        let (client_tx, client_rx) = mpsc::channel::<Result<TunnelFromClient, Status>>(32);
+        let mut server_stream = serve_tunnel(ReceiverStream::new(client_rx));
+
+        client_tx
+            .send(Ok(TunnelFromClient {
+                frame: Some(ClientFrame::Open(tunnel_from_client::Open {
+                    conn_id: 1,
+                    host: "127.0.0.1".to_owned(),
+                    port: u32::from(port),
+                })),
+            }))
+            .await
+            .unwrap();
+        let opened = server_stream.next().await.unwrap().unwrap();
+        assert!(matches!(opened.frame, Some(ServerFrame::Opened(_))));
+        let half_closed = server_stream.next().await.unwrap().unwrap();
+        assert!(matches!(half_closed.frame, Some(ServerFrame::HalfClose(_))));
+        backend_task.await.unwrap();
+
+        let feeder = tokio::spawn(async move {
+            for _ in 0..32 {
+                if client_tx
+                    .send(Ok(TunnelFromClient {
+                        frame: Some(ClientFrame::Data(tunnel_from_client::Data {
+                            conn_id: 1,
+                            payload: vec![0xAB_u8; 4096],
+                        })),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            client_tx
+        });
+        let mut close_error = None;
+        while let Some(Ok(message)) = server_stream.next().await {
+            if let Some(ServerFrame::Close(closed)) = message.frame {
+                close_error = Some(closed.error);
+                break;
+            }
+        }
+        let _keep_tx = feeder.await.unwrap();
+        assert!(
+            close_error
+                .flatten()
+                .as_deref()
+                .is_some_and(|message| message.contains("write failed")),
+            "expected write failure close error"
+        );
     }
 }

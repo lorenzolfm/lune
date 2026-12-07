@@ -3,10 +3,7 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{
-    BindAddress, LISTENING_PORTS_MAX, PROCESS_NAME_BYTES_MAX, PROCESS_NAME_SCAN_CHARS_MAX, Port,
-    clean_process_name,
-};
+use lune_protocol::forwards::{BindAddress, LISTENING_PORTS_MAX, Port, clean_process_name};
 
 use crate::api;
 use crate::layouts::RunningTerminal;
@@ -14,9 +11,9 @@ use crate::process::{self, ListeningSocket};
 
 const PROCESSES_PER_TERMINAL_MAX: usize = 512;
 
-const TERMINALS_SCAN_MAX: usize = 256;
+pub const TERMINALS_SCAN_MAX: usize = 256;
 
-const SCAN_PIDS_MAX: usize = 4096;
+pub const SCAN_PIDS_MAX: usize = 4096;
 
 const _: () = {
     assert!(PROCESSES_PER_TERMINAL_MAX > 0);
@@ -56,7 +53,7 @@ impl DetectedPort {
 pub struct ParsedListeningPort {
     pub port: Port,
     pub bind_address: BindAddress,
-    pub pid: Option<NonZeroU32>,
+    pub pid: NonZeroU32,
     pub process_name: Option<String>,
     pub terminal: Option<TerminalKey>,
     pub project_name: Option<String>,
@@ -68,16 +65,13 @@ impl ParsedListeningPort {
     pub fn parse_api(raw: &api::ListeningPort) -> Result<Self, String> {
         let port = Port::of_api(raw.port)?;
         let bind_address = BindAddress::parse(&raw.bind_address)?;
-        let pid = NonZeroU32::new(raw.pid);
-        let process_name = raw
-            .process_name
-            .as_deref()
-            .map(clean_process_name)
-            .filter(|name| !name.is_empty());
+        let pid =
+            NonZeroU32::new(raw.pid).ok_or_else(|| "listening port pid cannot be 0".to_owned())?;
+        let process_name = raw.process_name.as_deref().and_then(clean_process_name);
         let terminal = raw.terminal.as_ref().map(TerminalKey::of).transpose()?;
-        let project_name = raw.project_name.as_deref().and_then(clean_label);
-        let worktree_name = raw.worktree_name.as_deref().and_then(clean_label);
-        let terminal_name = raw.terminal_name.as_deref().and_then(clean_label);
+        let project_name = raw.project_name.as_deref().and_then(clean_process_name);
+        let worktree_name = raw.worktree_name.as_deref().and_then(clean_process_name);
+        let terminal_name = raw.terminal_name.as_deref().and_then(clean_process_name);
         Ok(Self {
             port,
             bind_address,
@@ -99,20 +93,25 @@ impl ParsedListeningPort {
         assert!(parsed.len() <= LISTENING_PORTS_MAX);
         Ok(parsed)
     }
-}
 
-fn clean_label(raw: &str) -> Option<String> {
-    let mut cleaned = String::new();
-    for ch in raw.trim().chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
-        if ch.is_control() {
-            continue;
+    #[must_use]
+    pub fn location_label(&self) -> Option<String> {
+        match (
+            self.project_name.as_deref(),
+            self.worktree_name.as_deref(),
+            self.terminal_name.as_deref(),
+        ) {
+            (Some(project), Some(worktree), Some(terminal)) => {
+                Some(format!("{project}/{worktree} ({terminal})"))
+            }
+            (Some(project), Some(worktree), None) => Some(format!("{project}/{worktree}")),
+            (Some(project), None, _) => Some(project.to_owned()),
+            (None, Some(worktree), Some(terminal)) => Some(format!("{worktree} ({terminal})")),
+            (None, Some(worktree), None) => Some(worktree.to_owned()),
+            (None, None, Some(terminal)) => Some(terminal.to_owned()),
+            (None, None, None) => None,
         }
-        if cleaned.len() + ch.len_utf8() > PROCESS_NAME_BYTES_MAX {
-            break;
-        }
-        cleaned.push(ch);
     }
-    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 #[must_use]
@@ -184,9 +183,7 @@ fn collect_ports(
             let Some(sockets) = by_pid.get(&raw_pid) else {
                 continue;
             };
-            let process_name = comm_of(raw_pid)
-                .map(|raw| clean_process_name(&raw))
-                .filter(|name| !name.is_empty());
+            let process_name = comm_of(raw_pid).and_then(|raw| clean_process_name(&raw));
             for socket in sockets {
                 let key = (socket.port, terminal.key.id.get());
                 let entry = DetectedPort {
@@ -290,6 +287,13 @@ mod tests {
         assert!(
             ParsedListeningPort::parse_api(&api::ListeningPort {
                 port: 0,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            ParsedListeningPort::parse_api(&api::ListeningPort {
+                pid: 0,
                 ..base.clone()
             })
             .is_err()

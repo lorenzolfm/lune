@@ -7,7 +7,7 @@ pub const FORWARDS_MAX: usize = 32;
 
 pub const LISTENING_PORTS_MAX: usize = 128;
 
-pub const TUNNEL_CONNS_MAX: usize = 64;
+pub const TUNNEL_CONNECTIONS_MAX: usize = 64;
 
 pub const TUNNEL_CHUNK_BYTES: usize = 32 * 1024;
 
@@ -23,14 +23,14 @@ pub const PROCESS_NAME_SCAN_CHARS_MAX: usize = PROCESS_NAME_BYTES_MAX * 4;
 
 pub const URL_PATH_BYTES_MAX: usize = 2048;
 
-pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+pub const BIND_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-pub const DEFAULT_REMOTE_HOST: &str = "127.0.0.1";
+pub const REMOTE_HOST_DEFAULT: &str = "127.0.0.1";
 
 const _: () = {
     assert!(FORWARDS_MAX > 0);
     assert!(LISTENING_PORTS_MAX > 0);
-    assert!(TUNNEL_CONNS_MAX > 0);
+    assert!(TUNNEL_CONNECTIONS_MAX > 0);
     assert!(TUNNEL_CHUNK_BYTES > 0);
     assert!(TUNNEL_CHUNK_BYTES <= crate::RPC_MESSAGE_BYTES_MAX / 4);
     assert!(TUNNEL_PENDING_FRAMES_MAX > 0);
@@ -101,7 +101,7 @@ pub struct RemoteHost(String);
 impl RemoteHost {
     #[must_use]
     pub fn localhost() -> Self {
-        Self(DEFAULT_REMOTE_HOST.to_owned())
+        Self(REMOTE_HOST_DEFAULT.to_owned())
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -133,11 +133,6 @@ impl RemoteHost {
         assert!(self.0.len() <= REMOTE_HOST_BYTES_MAX);
         &self.0
     }
-
-    #[must_use]
-    pub fn is_default_loopback(&self) -> bool {
-        self.0 == DEFAULT_REMOTE_HOST || self.0.eq_ignore_ascii_case("localhost") || self.0 == "::1"
-    }
 }
 
 impl FromStr for RemoteHost {
@@ -160,7 +155,7 @@ pub struct BindAddress(IpAddr);
 impl BindAddress {
     #[must_use]
     pub const fn localhost() -> Self {
-        Self(DEFAULT_BIND)
+        Self(BIND_DEFAULT)
     }
 
     #[must_use]
@@ -275,11 +270,15 @@ impl UrlPath {
         if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
             return Err("URL path contains whitespace or control characters".to_owned());
         }
+        assert!(raw.starts_with(['/', '?', '#']));
+        assert!(raw.len() <= URL_PATH_BYTES_MAX);
         Ok(Self(raw.to_owned()))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
+        assert!(self.0.starts_with(['/', '?', '#']));
+        assert!(self.0.len() <= URL_PATH_BYTES_MAX);
         &self.0
     }
 }
@@ -394,7 +393,7 @@ fn parse_host_port(authority: &str) -> Result<(RemoteHost, Port), String> {
 }
 
 #[must_use]
-pub fn clean_process_name(raw: &str) -> String {
+pub fn clean_process_name(raw: &str) -> Option<String> {
     let mut cleaned = String::new();
     for ch in raw.trim().chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
         if ch.is_control() {
@@ -406,7 +405,7 @@ pub fn clean_process_name(raw: &str) -> String {
         cleaned.push(ch);
     }
     assert!(cleaned.len() <= PROCESS_NAME_BYTES_MAX);
-    cleaned
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 #[cfg(test)]
@@ -482,6 +481,6 @@ mod tests {
         assert_eq!(UrlPath::parse("/app?x=1").unwrap().as_str(), "/app?x=1");
 
         let control_flood = format!("{}node", "\x01".repeat(PROCESS_NAME_SCAN_CHARS_MAX + 10));
-        assert_eq!(clean_process_name(&control_flood), "");
+        assert_eq!(clean_process_name(&control_flood), None);
     }
 }

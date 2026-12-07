@@ -5,7 +5,9 @@ use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{BindAddress, FORWARDS_MAX, ForwardSpec, Port, RemoteHost};
+use lune_protocol::forwards::{
+    BindAddress, FORWARDS_MAX, ForwardSpec, LISTENING_PORTS_MAX, Port, RemoteHost,
+};
 use luned::Destination;
 use luned::api::close_forward_request::Target;
 use luned::api::{ActiveForward, CloseForwardRequest, OpenForwardRequest, OpenForwardResponse};
@@ -95,31 +97,40 @@ impl SelectedRemotes {
         let selected = initial
             .and_then(|destination| items.iter().position(|remote| remote == destination))
             .unwrap_or(0);
+        assert!(selected < items.len());
         Some(Self { items, selected })
     }
 
     fn current(&self) -> &Destination {
+        assert_ne!(self.items.len(), 0);
+        assert!(self.selected < self.items.len());
         &self.items[self.selected]
     }
 
     fn len(&self) -> usize {
+        assert_ne!(self.items.len(), 0);
         self.items.len()
     }
 
     fn index(&self) -> usize {
+        assert!(self.selected < self.items.len());
         self.selected
     }
 
     fn next(&mut self) {
+        assert_ne!(self.items.len(), 0);
         self.selected = (self.selected + 1) % self.items.len();
+        assert!(self.selected < self.items.len());
     }
 
     fn prev(&mut self) {
+        assert_ne!(self.items.len(), 0);
         self.selected = if self.selected == 0 {
             self.items.len() - 1
         } else {
             self.selected - 1
         };
+        assert!(self.selected < self.items.len());
     }
 
     fn replace(&mut self, items: Vec<Destination>) -> RemotesUpdate {
@@ -130,9 +141,11 @@ impl SelectedRemotes {
         self.items = items;
         if let Some(index) = self.items.iter().position(|dest| *dest == previous) {
             self.selected = index;
+            assert!(self.selected < self.items.len());
             RemotesUpdate::Kept
         } else {
             self.selected = 0;
+            assert!(self.selected < self.items.len());
             RemotesUpdate::Switched(self.current().clone())
         }
     }
@@ -218,6 +231,7 @@ impl ForwardsModal {
         focused_worktree: Option<String>,
         active: Vec<ForwardEntry>,
     ) -> Option<Self> {
+        assert!(active.len() <= FORWARDS_MAX);
         let remotes = SelectedRemotes::new(remotes, initial)?;
         Some(Self {
             remotes,
@@ -236,6 +250,7 @@ impl ForwardsModal {
     }
 
     pub fn update_active(&mut self, active: Vec<ForwardEntry>) {
+        assert!(active.len() <= FORWARDS_MAX);
         self.active = active;
         let row_count = self.rows().len();
         self.clamp_cursor_to(row_count);
@@ -259,7 +274,10 @@ impl ForwardsModal {
             return;
         }
         self.ports = match ports {
-            Ok(list) => PortsState::Loaded(list),
+            Ok(list) => {
+                assert!(list.len() <= LISTENING_PORTS_MAX);
+                PortsState::Loaded(list)
+            }
             Err(why) => PortsState::Failed(why),
         };
         let row_count = self.rows().len();
@@ -454,12 +472,16 @@ impl ForwardsModal {
     }
 
     fn rows(&self) -> Vec<Row> {
+        assert!(self.active.len() <= FORWARDS_MAX);
         let destination = self.destination();
         let query = self.input.trim().to_ascii_lowercase();
         let mut rows = Vec::new();
 
         let detected = match &self.ports {
-            PortsState::Loaded(list) => list.as_slice(),
+            PortsState::Loaded(list) => {
+                assert!(list.len() <= LISTENING_PORTS_MAX);
+                list.as_slice()
+            }
             PortsState::Loading | PortsState::Failed(_) => &[],
         };
 
@@ -559,12 +581,12 @@ impl ForwardsModal {
         let y = over.y + (over.height.saturating_sub(height)) / 2;
         let box_rect = Rect::new(x, y, width, height);
 
-        let bg = Style::new().bg(moonlight::SURFACE).fg(moonlight::TEXT);
-        buffer.set_style(box_rect, bg);
+        let background = Style::new().bg(moonlight::SURFACE).fg(moonlight::TEXT);
+        buffer.set_style(box_rect, background);
         for row in box_rect.y..box_rect.y + box_rect.height {
             for col in box_rect.x..box_rect.x + box_rect.width {
                 if let Some(cell) = buffer.cell_mut((col, row)) {
-                    cell.set_symbol(" ").set_style(bg);
+                    cell.set_symbol(" ").set_style(background);
                 }
             }
         }
@@ -780,20 +802,8 @@ fn port_detail(port: &ParsedListeningPort) -> String {
     if let Some(process_name) = port.process_name.as_deref() {
         parts.push(process_name.to_owned());
     }
-    match (
-        port.project_name.as_deref(),
-        port.worktree_name.as_deref(),
-        port.terminal_name.as_deref(),
-    ) {
-        (Some(project), Some(worktree), Some(terminal)) => {
-            parts.push(format!("{project}/{worktree} ({terminal})"));
-        }
-        (Some(project), Some(worktree), None) => parts.push(format!("{project}/{worktree}")),
-        (Some(project), None, _) => parts.push(project.to_owned()),
-        (None, Some(worktree), Some(terminal)) => parts.push(format!("{worktree} ({terminal})")),
-        (None, Some(worktree), None) => parts.push(worktree.to_owned()),
-        (None, None, Some(terminal)) => parts.push(terminal.to_owned()),
-        (None, None, None) => {}
+    if let Some(location) = port.location_label() {
+        parts.push(location);
     }
     parts.join(" · ")
 }
@@ -934,7 +944,7 @@ mod tests {
                 ParsedListeningPort {
                     port: Port::new(5432).unwrap(),
                     bind_address: BindAddress::localhost(),
-                    pid: NonZeroU32::new(10),
+                    pid: NonZeroU32::new(10).unwrap(),
                     process_name: Some("postgres".to_owned()),
                     terminal: None,
                     project_name: Some("db".to_owned()),
@@ -944,7 +954,7 @@ mod tests {
                 ParsedListeningPort {
                     port: Port::new(5173).unwrap(),
                     bind_address: BindAddress::localhost(),
-                    pid: NonZeroU32::new(11),
+                    pid: NonZeroU32::new(11).unwrap(),
                     process_name: Some("vite".to_owned()),
                     terminal: None,
                     project_name: Some("web".to_owned()),
@@ -998,7 +1008,7 @@ mod tests {
             Ok(vec![ParsedListeningPort {
                 port: Port::new(3000).unwrap(),
                 bind_address: BindAddress::localhost(),
-                pid: NonZeroU32::new(10),
+                pid: NonZeroU32::new(10).unwrap(),
                 process_name: Some("node".to_owned()),
                 terminal: None,
                 project_name: None,
@@ -1083,7 +1093,7 @@ mod tests {
                 ParsedListeningPort {
                     port: Port::new(5173).unwrap(),
                     bind_address: "::1".parse().unwrap(),
-                    pid: NonZeroU32::new(10),
+                    pid: NonZeroU32::new(10).unwrap(),
                     process_name: Some("vite".to_owned()),
                     terminal: None,
                     project_name: None,
@@ -1093,7 +1103,7 @@ mod tests {
                 ParsedListeningPort {
                     port: Port::new(8080).unwrap(),
                     bind_address: "10.0.0.5".parse().unwrap(),
-                    pid: NonZeroU32::new(11),
+                    pid: NonZeroU32::new(11).unwrap(),
                     process_name: Some("api".to_owned()),
                     terminal: None,
                     project_name: None,

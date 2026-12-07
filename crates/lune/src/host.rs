@@ -6590,7 +6590,10 @@ impl App {
             } => *key,
             _ => None,
         };
-        let focused_worktree = self.status_bar_snapshot(wall).worktree.map(|wt| wt.name);
+        let focused_worktree = self
+            .status_bar_snapshot(wall)
+            .worktree
+            .map(|worktree| worktree.name);
         let Some(modal) = ForwardsModal::open(
             remotes,
             initial.as_ref(),

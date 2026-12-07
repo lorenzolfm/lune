@@ -2148,17 +2148,17 @@ impl Daemon for Host {
                 .await;
         }
         let layouts = self.layouts.clone();
-        let (tx, rx) = oneshot::channel();
+        let (answer_tx, answer_rx) = oneshot::channel();
         let sent = blocking(move || {
             layouts
-                .send(layouts::Command::RunningTerminals { answer: tx })
+                .send(layouts::Command::RunningTerminals { answer: answer_tx })
                 .is_ok()
         })
         .await?;
         if !sent {
             return Err(layouts::Stopped.into());
         }
-        let terminals = rx.await.map_err(|_| layouts::Stopped)?;
+        let terminals = answer_rx.await.map_err(|_| layouts::Stopped)?;
         let scanned = blocking(move || ports::scan_terminals(&terminals)).await?;
         let ports = scanned.iter().map(ports::DetectedPort::to_api).collect();
         Ok(Response::new(ListListeningPortsResponse { ports }))
@@ -2169,33 +2169,33 @@ impl Daemon for Host {
         request: Request<OpenForwardRequest>,
     ) -> Result<Response<OpenForwardResponse>, Status> {
         use lune_protocol::forwards::{BindAddress, Port, RemoteHost, clean_process_name};
-        let req = request.into_inner();
-        let destination: Destination = req
+        let open_request = request.into_inner();
+        let destination: Destination = open_request
             .destination
             .parse()
             .map_err(|why: String| Status::invalid_argument(why))?;
-        let remote_port = Port::of_api(req.remote_port).map_err(Status::invalid_argument)?;
-        let remote_host = match req.remote_host {
+        let remote_port =
+            Port::of_api(open_request.remote_port).map_err(Status::invalid_argument)?;
+        let remote_host = match open_request.remote_host {
             Some(host) => RemoteHost::parse(&host).map_err(Status::invalid_argument)?,
             None => RemoteHost::localhost(),
         };
-        let local_port = req
+        let local_port = open_request
             .local_port
             .map(Port::of_api)
             .transpose()
             .map_err(Status::invalid_argument)?;
-        let bind_address = req
+        let bind_address = open_request
             .bind_address
             .as_deref()
             .map(BindAddress::parse)
             .transpose()
             .map_err(Status::invalid_argument)?;
-        let process_name = req
+        let process_name = open_request
             .process_name
             .as_deref()
-            .map(clean_process_name)
-            .filter(|name| !name.is_empty());
-        let terminal = req
+            .and_then(clean_process_name);
+        let terminal = open_request
             .terminal
             .as_ref()
             .map(TerminalKey::of)

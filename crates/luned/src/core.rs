@@ -1083,6 +1083,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 continue;
             }
             Command::Forwards(now) => {
+                assert!(now.forwards.len() <= lune_protocol::forwards::FORWARDS_MAX);
                 if now.revision > known.forwards_revision {
                     known.forwards_revision = now.revision;
                     if *known.forwards != now.forwards {

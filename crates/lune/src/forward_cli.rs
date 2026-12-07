@@ -12,7 +12,7 @@ use luned::api::{
 use luned::forwards::ForwardEntry;
 use luned::log::causes;
 use luned::ports::ParsedListeningPort;
-use luned::{Destination, LocalWatch, Shared};
+use luned::{Destination, HOSTS_MAX, LocalWatch, Shared};
 
 use crate::daemon;
 use crate::desktop;
@@ -212,6 +212,12 @@ async fn list(daemon: Shared, machine: Option<&Destination>) -> Result<(), Strin
         )
         .await
         .map_err(|error| causes(&error))?;
+    if response.forwards.len() > FORWARDS_MAX {
+        eprintln!(
+            "lune: showing first {FORWARDS_MAX} of {} active forwards",
+            response.forwards.len()
+        );
+    }
     let forwards: Vec<ForwardEntry> = response
         .forwards
         .iter()
@@ -238,16 +244,24 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
         println!("no reached remote machines");
         return Ok(());
     }
+    assert!(destinations.len() <= HOSTS_MAX);
     let active_response = daemon
         .list_forwards(luned::ANSWER, ListForwardsRequest { destination: None })
         .await
         .map_err(|error| causes(&error))?;
+    if active_response.forwards.len() > FORWARDS_MAX {
+        eprintln!(
+            "lune: showing first {FORWARDS_MAX} of {} active forwards",
+            active_response.forwards.len()
+        );
+    }
     let active: Vec<ForwardEntry> = active_response
         .forwards
         .iter()
         .take(FORWARDS_MAX)
         .map(ForwardEntry::parse_api)
         .collect::<Result<Vec<_>, _>>()?;
+    assert!(active.len() <= FORWARDS_MAX);
     let mut printed_any = false;
     for destination in destinations {
         let response = daemon
@@ -333,11 +347,15 @@ async fn remote_destinations(daemon: &Shared) -> Result<Vec<Destination>, String
         .await
         .map_err(|error| causes(&error))?
         .into_host();
-    host.remotes
+    let remotes: Vec<Destination> = host
+        .remotes
         .into_iter()
         .filter(|remote| !matches!(remote.reached, Some(Reached::Here(()))))
+        .take(HOSTS_MAX)
         .map(|remote| remote.destination.parse::<Destination>())
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(remotes.len() <= HOSTS_MAX);
+    Ok(remotes)
 }
 
 async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
@@ -346,11 +364,15 @@ async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
         .await
         .map_err(|error| causes(&error))?
         .into_host();
-    host.remotes
+    let remotes: Vec<Destination> = host
+        .remotes
         .into_iter()
         .filter(|remote| matches!(remote.reached, Some(Reached::Host(_))))
+        .take(HOSTS_MAX)
         .map(|remote| remote.destination.parse::<Destination>())
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(remotes.len() <= HOSTS_MAX);
+    Ok(remotes)
 }
 
 fn format_active_row(forward: &ForwardEntry) -> String {
@@ -372,21 +394,7 @@ fn format_port_row(
     port: &ParsedListeningPort,
     forwarded: Option<&ForwardEntry>,
 ) -> String {
-    let where_in = match (
-        port.project_name.as_deref(),
-        port.worktree_name.as_deref(),
-        port.terminal_name.as_deref(),
-    ) {
-        (Some(project), Some(worktree), Some(terminal)) => {
-            format!("{project}/{worktree} ({terminal})")
-        }
-        (Some(project), Some(worktree), None) => format!("{project}/{worktree}"),
-        (Some(project), None, _) => project.to_owned(),
-        (None, Some(worktree), Some(terminal)) => format!("{worktree} ({terminal})"),
-        (None, Some(worktree), None) => worktree.to_owned(),
-        (None, None, Some(terminal)) => terminal.to_owned(),
-        (None, None, None) => String::new(),
-    };
+    let where_in = port.location_label().unwrap_or_default();
     let process_name = port.process_name.as_deref().unwrap_or("-");
     let status = match forwarded {
         Some(forward) => format!("  ⇄ {}", forward.url()),
@@ -451,7 +459,7 @@ mod tests {
         let port = ParsedListeningPort {
             port: Port::new(3000).unwrap(),
             bind_address: BindAddress::localhost(),
-            pid: NonZeroU32::new(42),
+            pid: NonZeroU32::new(42).unwrap(),
             process_name: Some("node".to_owned()),
             terminal: None,
             project_name: Some("app".to_owned()),

@@ -3064,8 +3064,11 @@ impl Layouts {
                 );
             }
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.listed.len().min(crate::ports::TERMINALS_SCAN_MAX));
         for (&key, listed) in &self.listed {
+            if out.len() >= crate::ports::TERMINALS_SCAN_MAX {
+                break;
+            }
             let Is::Running { root, .. } = &listed.is else {
                 continue;
             };
@@ -3078,6 +3081,7 @@ impl Layouts {
                 terminal_name: labels.terminal,
             });
         }
+        assert!(out.len() <= crate::ports::TERMINALS_SCAN_MAX);
         out
     }
 

@@ -890,6 +890,7 @@ pub fn process_comm(pid: u32) -> Option<String> {
 pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> {
     use std::io::Read as _;
 
+    assert!(pids.len() <= crate::ports::SCAN_PIDS_MAX);
     let mut detected = HashMap::new();
     for chunk in pids.chunks(LSOF_PIDS_BATCH_MAX) {
         if chunk.is_empty() {
@@ -911,14 +912,18 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
             continue;
         };
         let mut buffer = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let mut limited = stdout.take(LSOF_STDOUT_BYTES_MAX as u64);
-            drop(limited.read_to_end(&mut buffer));
-        }
+        let read_ok = match child.stdout.take() {
+            Some(stdout) => {
+                let limit = u64::try_from(LSOF_STDOUT_BYTES_MAX).expect("2 MiB fits u64");
+                let mut limited = stdout.take(limit);
+                limited.read_to_end(&mut buffer).is_ok()
+            }
+            None => false,
+        };
         let Ok(status) = child.wait() else {
             continue;
         };
-        if !should_parse_lsof_output(status, buffer.len()) {
+        if !read_ok || !should_parse_lsof_output(status, buffer.len()) {
             continue;
         }
         assert!(buffer.len() <= LSOF_STDOUT_BYTES_MAX);

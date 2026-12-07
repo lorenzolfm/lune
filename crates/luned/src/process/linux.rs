@@ -505,6 +505,7 @@ pub fn children(pid: u32) -> Vec<u32> {
 
 #[must_use]
 pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> {
+    assert!(pids.len() <= crate::ports::SCAN_PIDS_MAX);
     let mut inodes = HashMap::new();
     read_proc_net_tcp(Path::new("/proc/net/tcp"), false, &mut inodes);
     read_proc_net_tcp(Path::new("/proc/net/tcp6"), true, &mut inodes);
