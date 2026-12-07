@@ -646,8 +646,14 @@ impl Screen {
         let terminal = self.answering.terminal();
         let mut lines = Vec::with_capacity(expected);
         for row_index in from..end {
-            let y = u32::try_from(row_index).map_err(|_| Error::InvalidValue)?;
-            lines.push(read_row(terminal, columns, y)?);
+            let point_row = if row_index >= scrollback {
+                let y = u32::try_from(row_index - scrollback).map_err(|_| Error::InvalidValue)?;
+                RowPoint::Active(y)
+            } else {
+                let y = u32::try_from(row_index).map_err(|_| Error::InvalidValue)?;
+                RowPoint::Screen(y)
+            };
+            lines.push(read_row(terminal, columns, point_row)?);
         }
         assert_eq!(lines.len(), expected);
         Ok(lines)
@@ -915,7 +921,22 @@ fn finish_line(
     }
 }
 
-fn read_row(terminal: &Terminal<'_, '_>, columns: u16, y: u32) -> Result<Line, Error> {
+#[derive(Clone, Copy)]
+enum RowPoint {
+    Screen(u32),
+    Active(u32),
+}
+
+impl RowPoint {
+    fn at(self, x: u16) -> Point {
+        match self {
+            Self::Screen(y) => Point::Screen(Coordinate { x, y }),
+            Self::Active(y) => Point::Active(Coordinate { x, y }),
+        }
+    }
+}
+
+fn read_row(terminal: &Terminal<'_, '_>, columns: u16, row: RowPoint) -> Result<Line, Error> {
     assert!(columns > 0);
     assert!(columns <= crate::asked::SIDE_MAX);
     let column_count = usize::from(columns);
@@ -926,7 +947,7 @@ fn read_row(terminal: &Terminal<'_, '_>, columns: u16, y: u32) -> Result<Line, E
     let mut wraps = false;
     let mut stack_buffer = ['\0'; 16];
     for x in 0..columns {
-        let grid_ref = terminal.grid_ref(Point::Screen(Coordinate { x, y }))?;
+        let grid_ref = terminal.grid_ref(row.at(x))?;
         if x == 0 {
             wraps = grid_ref.row()?.is_wrapped()?;
         }

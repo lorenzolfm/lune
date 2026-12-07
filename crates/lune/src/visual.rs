@@ -583,12 +583,8 @@ where
                 self.cache.borrow_mut().clear();
                 return Err(RowError::StaleSnapshot);
             };
-            let Some(fetched_total) = scrollback.checked_add(u32::from(size.rows.get())) else {
-                self.cache.borrow_mut().clear();
-                return Err(RowError::StaleSnapshot);
-            };
-            if size.columns != self.viewport.size().columns
-                || fetched_total != total_rows
+            if size != self.viewport.size()
+                || scrollback != self.viewport.scrollback()
                 || active_epoch.is_some_and(|expected| expected != epoch)
             {
                 self.cache.borrow_mut().clear();
@@ -1371,7 +1367,9 @@ fn word_next(start: Pos, total_rows: u32, source: &dyn RowSource) -> Result<Pos,
 }
 
 fn word_prev(start: Pos, source: &dyn RowSource) -> Result<Pos, RowError> {
+    let mut scanned_any = false;
     if let Some(glyphs) = source.row(start.row)? {
+        scanned_any = true;
         let cells = row_cells(&glyphs);
         if let Some(start_index) = cell_index_at(&cells, start.column)
             && start_index > 0
@@ -1395,10 +1393,13 @@ fn word_prev(start: Pos, source: &dyn RowSource) -> Result<Pos, RowError> {
 
     let first_scan = start.row.saturating_sub(SCAN_ROWS_MAX);
     assert!(start.row - first_scan <= SCAN_ROWS_MAX);
+    let mut earliest_scanned = start.row;
     for row in (first_scan..start.row).rev() {
         let Some(glyphs) = source.row(row)? else {
             break;
         };
+        scanned_any = true;
+        earliest_scanned = row;
         let cells = row_cells(&glyphs);
         let Some(mut index) = cells
             .iter()
@@ -1413,7 +1414,11 @@ fn word_prev(start: Pos, source: &dyn RowSource) -> Result<Pos, RowError> {
         return Ok(Pos::new(row, cells[index].0));
     }
 
-    Ok(Pos::new(first_scan, 0))
+    if scanned_any {
+        Ok(Pos::new(earliest_scanned, 0))
+    } else {
+        Ok(start)
+    }
 }
 
 struct RowChar {
@@ -1533,7 +1538,11 @@ fn find_forward(
     assert!(query.len() <= SEARCH_QUERY_BYTES_MAX);
     let case_sensitive = query.chars().any(char::is_uppercase);
     let needle: Vec<char> = query.chars().collect();
-    let steps_max = total_rows.min(SCAN_ROWS_MAX);
+    let steps_max = if total_rows <= SCAN_ROWS_MAX {
+        total_rows
+    } else {
+        SCAN_ROWS_MAX - 1
+    };
     assert!(steps_max <= SCAN_ROWS_MAX);
     for step in 0..=steps_max {
         let row = step_row_forward(start.row, step, total_rows);
@@ -1568,7 +1577,11 @@ fn find_backward(
     assert!(query.len() <= SEARCH_QUERY_BYTES_MAX);
     let case_sensitive = query.chars().any(char::is_uppercase);
     let needle: Vec<char> = query.chars().collect();
-    let steps_max = total_rows.min(SCAN_ROWS_MAX);
+    let steps_max = if total_rows <= SCAN_ROWS_MAX {
+        total_rows
+    } else {
+        SCAN_ROWS_MAX - 1
+    };
     assert!(steps_max <= SCAN_ROWS_MAX);
     for step in 0..=steps_max {
         let row = step_row_backward(start.row, step, total_rows);
@@ -2072,7 +2085,7 @@ fn collect_row_flash_matches(
             }
             assert!(after > index);
             let next_letter = chars
-                .get(after)
+                .get(index + needle.len())
                 .and_then(|next| Letter::from_ascii(next.character));
             out.push(FlashCandidate {
                 at: ScreenPos::new(row, start_column),
@@ -2808,6 +2821,20 @@ mod tests {
             },
         );
         assert_eq!(resized.row(0), Err(RowError::StaleSnapshot));
+
+        let vertically_resized = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |_from, _count, _epoch| {
+                Ok(PageFetch::Rows {
+                    size: Size::of(8, 2).unwrap(),
+                    scrollback: 14,
+                    epoch: 4,
+                    rows: vec![visual_row(8, "r00")],
+                })
+            },
+        );
+        assert_eq!(vertically_resized.row(0), Err(RowError::StaleSnapshot));
     }
 
     #[test]
@@ -2891,6 +2918,63 @@ mod tests {
             partial_fetches.get(),
             2,
             "empty short reads are not poisoned into the page cache"
+        );
+    }
+
+    #[test]
+    fn word_prev_stops_at_available_rows_without_jumping_into_unread_scrollback() {
+        let screen = screen_from_lines(16, &["", "   alpha", "beta"], 0, 500);
+        let viewport = Viewport::of_screen(&screen);
+        let source = ScreenRows::new(&screen);
+        assert_eq!(viewport.viewport_top(), 500);
+
+        let mut cursor = VisualCursor::enter(viewport, Some(ScreenPos::new(1, 3)));
+        assert_eq!(cursor.pos(), Pos::new(501, 3));
+
+        let prev = cursor.motion(Motion::WordPrev, &source).unwrap();
+        assert_eq!(prev.pos, Pos::new(500, 0));
+        assert_eq!(prev.scroll_delta, 0);
+        assert_eq!(prev.scrolled_back, 0);
+
+        let at_top = cursor.motion(Motion::WordPrev, &source).unwrap();
+        assert_eq!(at_top.pos, Pos::new(500, 0));
+        assert_eq!(at_top.scroll_delta, 0);
+
+        let empty_source = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |_from, _count, _epoch| {
+                Ok(PageFetch::Rows {
+                    size: viewport.size(),
+                    scrollback: viewport.scrollback(),
+                    epoch: 1,
+                    rows: Vec::new(),
+                })
+            },
+        );
+        let mut unavailable = VisualCursor::enter(viewport, Some(ScreenPos::new(2, 5)));
+        let stayed = unavailable.motion(Motion::WordPrev, &empty_source).unwrap();
+        assert_eq!(stayed.pos, Pos::new(502, 5));
+        assert_eq!(stayed.scroll_delta, 0);
+    }
+
+    #[test]
+    fn text_flash_does_not_exclude_next_cell_letter_past_combining_mark() {
+        let glyphs = vec![
+            Shows::Narrow(Grapheme::new("e\u{0301}".to_owned()).unwrap()),
+            Shows::Narrow(Grapheme::new("a".to_owned()).unwrap()),
+            Shows::Blank,
+            Shows::Blank,
+        ];
+        let row = VisualRow::new(glyphs, Side::new(4).unwrap()).unwrap();
+        let mut flash = TextFlash::open(vec![row], ScreenPos::new(0, 0)).unwrap();
+        assert_eq!(flash.push_char('e'), FlashOutcome::Stay);
+        let matches = flash.matches();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].badge, Some(Badge::One(letter('a'))));
+        assert_eq!(
+            flash.push_char('a'),
+            FlashOutcome::Jump(ScreenPos::new(0, 0))
         );
     }
 }

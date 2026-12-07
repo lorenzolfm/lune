@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,7 +24,55 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 fn lune_mux_bin() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_lune")).with_file_name("lune-mux")
+    let program = Path::new(env!("CARGO_BIN_EXE_lune")).with_file_name("lune-mux");
+    let shown = program.display();
+    let rebuild = "dev test builds it, and so does cargo build -p lune-mux";
+    let built_result = fs::metadata(&program).and_then(|it| it.modified());
+    let err_text = built_result
+        .as_ref()
+        .err()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(built_result.is_ok(), "{shown}: {err_text}: {rebuild}");
+    let built = built_result.expect("lune-mux binary metadata checked above");
+    let root = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .expect("canonicalize workspace root");
+    let mut sources = Vec::new();
+    let built_from = [
+        "crates/mux/src",
+        "crates/mux/build.rs",
+        "crates/protocol/src",
+        "crates/protocol/build.rs",
+        "proto/lune",
+    ];
+    for source in built_from {
+        files_in(&root.join(source), &mut sources);
+    }
+    assert!(
+        sources.len() > 2,
+        "lune-mux's sources are not in {}",
+        root.display()
+    );
+    for source in sources {
+        let changed = fs::metadata(&source).and_then(|it| it.modified());
+        let fresh = changed.is_ok_and(|changed| changed <= built);
+        assert!(
+            fresh,
+            "{} changed since {shown} was built: {rebuild}",
+            source.display()
+        );
+    }
+    program
+}
+
+fn files_in(path: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(path) else {
+        files.push(path.to_owned());
+        return;
+    };
+    for entry in entries {
+        files_in(&entry.expect("read source directory entry").path(), files);
+    }
 }
 
 struct MuxServer {
