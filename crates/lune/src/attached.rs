@@ -7,7 +7,9 @@ use crossterm::event::{
 };
 use lune_domain::mux::TerminalKey;
 use luned::mux::own::api;
-use luned::mux::own::frames::{self, Cursor, Ending, Frame, Line, Parts, Rows, Shows, Side, Size};
+use luned::mux::own::frames::{
+    self, Cursor, Ending, Frame, Line, Parts, Rows, Scrollback, Shows, Side, Size,
+};
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -205,6 +207,10 @@ impl Row {
         &self.glyphs
     }
 
+    pub(crate) fn columns(&self) -> Side {
+        self.columns
+    }
+
     fn wraps(&self) -> bool {
         self.ending != Ending::Here
     }
@@ -306,8 +312,7 @@ pub(crate) struct Screen {
     lines: Vec<Row>,
     cursor: Option<Cursor>,
     tracks_mouse: bool,
-    scrolled_back: u32,
-    scrollback: u32,
+    scrollback: Scrollback,
 }
 
 impl Screen {
@@ -323,11 +328,7 @@ impl Screen {
         self.tracks_mouse
     }
 
-    pub(crate) fn scrolled_back(&self) -> u32 {
-        self.scrolled_back
-    }
-
-    pub(crate) fn scrollback(&self) -> u32 {
+    pub(crate) fn scrollback_state(&self) -> Scrollback {
         self.scrollback
     }
 
@@ -345,7 +346,6 @@ impl Screen {
             rows,
             cursor,
             tracks_mouse,
-            scrolled_back,
             scrollback,
         } = frame.into_parts();
         match rows {
@@ -354,7 +354,6 @@ impl Screen {
                     && previous.size == size
                     && previous.cursor == cursor
                     && previous.tracks_mouse == tracks_mouse
-                    && previous.scrolled_back == scrolled_back
                     && previous.scrollback == scrollback
                     && previous.lines.len() == lines.len()
                     && previous
@@ -371,7 +370,6 @@ impl Screen {
                     lines,
                     cursor,
                     tracks_mouse,
-                    scrolled_back,
                     scrollback,
                 };
                 let was = screens.insert(terminal, screen).map(|old| old.size);
@@ -392,14 +390,12 @@ impl Screen {
                 }
                 let mut changed = screen.cursor != cursor
                     || screen.tracks_mouse != tracks_mouse
-                    || screen.scrolled_back != scrolled_back
                     || screen.scrollback != scrollback;
                 for (index, line) in rows {
                     changed |= screen.lines[usize::from(index)].replace_if_changed(line);
                 }
                 screen.cursor = cursor;
                 screen.tracks_mouse = tracks_mouse;
-                screen.scrolled_back = scrolled_back;
                 screen.scrollback = scrollback;
                 Ok(if changed {
                     Applied::Kept
@@ -820,16 +816,18 @@ pub(crate) fn text(screen: &Screen, selection: Selection) -> String {
         let Some(line) = screen.lines.get(usize::from(row)) else {
             break;
         };
-        let from = if row == first.row { first.column } else { 0 };
-        let to = if row == last.row {
-            last.column
-        } else {
-            u16::MAX
+        let span = match (row == first.row, row == last.row) {
+            (true, true) => crate::visual::ColumnSpan::Between(
+                crate::visual::ColumnRange::new(first.column, last.column)
+                    .expect("selection ends are ordered"),
+            ),
+            (true, false) => crate::visual::ColumnSpan::From(first.column),
+            (false, true) => crate::visual::ColumnSpan::To(last.column),
+            (false, false) => crate::visual::ColumnSpan::Full,
         };
-        rows.push(crate::visual::slice_row_text(
+        rows.push(crate::visual::slice_shows_text(
             line.glyphs().iter().map(|glyph| &glyph.shows),
-            from,
-            to,
+            span,
         ));
     }
     rows.join("\n")
@@ -1327,8 +1325,7 @@ mod tests {
             lines: rows,
             cursor: None,
             tracks_mouse: false,
-            scrolled_back: 0,
-            scrollback: 0,
+            scrollback: Scrollback::ZERO,
         };
         let selection = |from, to| Selection { from, to };
         assert_eq!(text(&screen, selection(spot(0, 1), spot(1, 0))), "b日\nc");
@@ -1357,8 +1354,7 @@ mod tests {
             lines: lines.collect(),
             cursor: None,
             tracks_mouse: false,
-            scrolled_back: 0,
-            scrollback: 0,
+            scrollback: Scrollback::ZERO,
         }
     }
 
@@ -1478,8 +1474,7 @@ mod tests {
                 lines,
                 cursor: None,
                 tracks_mouse: false,
-                scrolled_back: 0,
-                scrollback: 0,
+                scrollback: Scrollback::ZERO,
             }
         };
         let ends_wide = screen(
@@ -1567,8 +1562,7 @@ mod tests {
             lines: rows,
             cursor: None,
             tracks_mouse: false,
-            scrolled_back: 0,
-            scrollback: 0,
+            scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
         draw_screen(&mut buffer, Rect::new(1, 0, 5, 1), &screen, None, None);
@@ -1633,8 +1627,7 @@ mod tests {
             lines: vec![line(glyphs)],
             cursor: None,
             tracks_mouse: false,
-            scrolled_back: 0,
-            scrollback: 0,
+            scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
         buffer[(0, 0)].set_symbol("!");
@@ -1729,8 +1722,7 @@ mod tests {
             lines: vec![row],
             cursor: None,
             tracks_mouse: false,
-            scrolled_back: 0,
-            scrollback: 0,
+            scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
         draw_screen(&mut buffer, Rect::new(0, 0, 4, 1), &screen, None, None);

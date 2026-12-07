@@ -23,9 +23,9 @@ use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::selection::Selection;
 use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
-use lune_protocol::CLIPBOARD_BYTES_MAX;
 use lune_protocol::clipboard::ClipboardText;
 pub use lune_protocol::grapheme::Grapheme;
+use lune_protocol::{CLIPBOARD_BYTES_MAX, ReadRowsCount};
 
 pub use libghostty_vt::color::Rgb as RgbColor;
 pub use libghostty_vt::render::CursorVisualStyle as CursorShape;
@@ -294,6 +294,7 @@ pub struct Screen {
     render: RenderState<'static>,
     kept: Option<Kept>,
     draw_last: Draw,
+    epoch: u64,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
     input: input::Encoders,
@@ -339,6 +340,7 @@ impl Screen {
             render: RenderState::new()?,
             kept: None,
             draw_last: Draw(0),
+            epoch: 1,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             input: input::Encoders::new()?,
@@ -381,6 +383,9 @@ impl Screen {
             self.kept = None;
         }
         let (marks, resume_reports, pushed) = wrote?;
+        if !bytes.is_empty() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         Ok(Written {
             answers,
             marks,
@@ -412,6 +417,7 @@ impl Screen {
             .drive(|terminal| terminal.resize(columns, rows, 0, 0));
         resized?;
         self.size = size;
+        self.epoch = self.epoch.wrapping_add(1);
         Ok(answers)
     }
 
@@ -469,6 +475,11 @@ impl Screen {
             .terminal()
             .mode(mode)
             .expect("a terminal says its modes")
+    }
+
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     #[must_use]
@@ -620,15 +631,13 @@ impl Screen {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    pub fn read_rows(&self, from: usize, count: usize) -> Result<Vec<Line>, Error> {
-        assert!(
-            count <= READ_ROWS_MAX,
-            "read_rows count {count} exceeds READ_ROWS_MAX ({READ_ROWS_MAX})"
-        );
+    pub fn read_rows(&self, from: usize, count: ReadRowsCount) -> Result<Vec<Line>, Error> {
+        let count = count.as_usize();
+        assert!(count <= READ_ROWS_MAX);
         let scrollback = self.scrollback();
         let (columns, rows) = self.size.get();
         let total = scrollback.saturating_add(usize::from(rows));
-        if from >= total || count == 0 {
+        if from >= total {
             return Ok(Vec::new());
         }
         let end = from.saturating_add(count).min(total);
@@ -1938,7 +1947,12 @@ mod tests {
         let scrollback = screen.scrollback();
         assert!(scrollback >= 4, "scrollback has {scrollback} rows");
         let total = scrollback + 3;
-        let all = screen.read_rows(0, total).unwrap();
+        let all = screen
+            .read_rows(
+                0,
+                ReadRowsCount::new(u32::try_from(total).unwrap()).unwrap(),
+            )
+            .unwrap();
         assert_eq!(all.len(), total);
 
         let drawn = screen.drawn().unwrap().view().lines().to_vec();
@@ -1959,14 +1973,25 @@ mod tests {
             assert_eq!(actual_glyphs, expected_glyphs);
         }
 
-        assert_eq!(screen.read_rows(total, 5).unwrap(), []);
-        assert_eq!(screen.read_rows(total - 2, 10).unwrap().len(), 2);
-        assert_eq!(screen.read_rows(0, 0).unwrap(), []);
+        assert_eq!(
+            screen
+                .read_rows(total, ReadRowsCount::new(5).unwrap())
+                .unwrap(),
+            []
+        );
+        assert_eq!(
+            screen
+                .read_rows(total - 2, ReadRowsCount::new(10).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn read_rows_works_on_alternate_screen() {
         let mut screen = scrolling(10, 3);
+        let initial_epoch = screen.epoch();
         assert_eq!(
             answered(
                 &mut screen,
@@ -1974,8 +1999,11 @@ mod tests {
             ),
             b""
         );
+        assert_ne!(screen.epoch(), initial_epoch);
         assert_eq!(screen.scrollback(), 0);
-        let rows = screen.read_rows(0, 10).unwrap();
+        let rows = screen
+            .read_rows(0, ReadRowsCount::new(10).unwrap())
+            .unwrap();
         assert_eq!(rows.len(), 3);
         let drawn = screen.drawn().unwrap().view().lines().to_vec();
         for (actual, expected) in rows.iter().zip(&drawn) {

@@ -15,7 +15,9 @@ use libghostty_vt::Error;
 use libghostty_vt::key::{Action, Key, Mods};
 use lune_protocol::clipboard::ClipboardText;
 use lune_protocol::shell::Doing;
-use lune_protocol::{MUX_READ_ROWS_BYTES_MAX, MUX_READ_ROWS_MAX, RPC_MESSAGE_BYTES_MAX};
+use lune_protocol::{
+    MUX_READ_ROWS_BYTES_MAX, MUX_SCROLLBACK_ROWS_MAX, RPC_MESSAGE_BYTES_MAX, ReadRowsCount,
+};
 use prost::Message as _;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use tokio::sync::mpsc::{self, error::TryRecvError, error::TrySendError};
@@ -256,7 +258,8 @@ pub enum ToTerminal {
     Look(oneshot::Sender<Result<Looked, Status>>),
     ReadRows {
         from: u32,
-        count: u32,
+        count: ReadRowsCount,
+        expected_epoch: Option<u64>,
         answer: oneshot::Sender<Result<api::ReadRowsResponse, Status>>,
     },
     Press(u64, Vec<Input>, oneshot::Sender<Result<(), Status>>),
@@ -1242,9 +1245,10 @@ impl Thread {
             ToTerminal::ReadRows {
                 from,
                 count,
+                expected_epoch,
                 answer,
             } => {
-                let _ = answer.send(self.read_rows(from, count));
+                let _ = answer.send(self.read_rows(from, count, expected_epoch));
             }
             ToTerminal::Press(shown, inputs, answer) => {
                 let pressed = match self.want()? {
@@ -1259,46 +1263,67 @@ impl Thread {
         Ok(())
     }
 
-    fn read_rows(&self, from: u32, count: u32) -> Result<api::ReadRowsResponse, Status> {
+    fn read_rows(
+        &self,
+        from: u32,
+        count: ReadRowsCount,
+        expected_epoch: Option<u64>,
+    ) -> Result<api::ReadRowsResponse, Status> {
         const { assert!(size_of::<usize>() >= size_of::<u32>()) };
-        assert!(
-            (1..=MUX_READ_ROWS_MAX).contains(&count),
-            "read_rows count {count} out of 1..={MUX_READ_ROWS_MAX}"
-        );
+        let epoch = self.screen.epoch();
+        if let Some(expected) = expected_epoch
+            && epoch != expected
+        {
+            return Err(Status::aborted("the terminal changed since rows were read"));
+        }
         let failed = |error: Error| Status::internal(format!("reading rows failed: {error}"));
         let scrollback = u32::try_from(self.screen.scrollback())
-            .map_err(|_| Status::internal("scrollback exceeds u32"))?;
+            .ok()
+            .filter(|&rows| rows <= MUX_SCROLLBACK_ROWS_MAX)
+            .ok_or_else(|| Status::internal("scrollback exceeds MUX_SCROLLBACK_ROWS_MAX"))?;
         let first_row = usize::try_from(from).expect("u32 fits in usize");
-        let row_count = usize::try_from(count).expect("u32 fits in usize");
-        let raw_lines = self
-            .screen
-            .read_rows(first_row, row_count)
-            .map_err(failed)?;
+        let row_count = count.as_usize();
+        let raw_lines = self.screen.read_rows(first_row, count).map_err(failed)?;
         assert!(raw_lines.len() <= row_count);
+        let size_wire = self.screen.size().said();
+        let header_len = api::ReadRowsResponse {
+            size: Some(size_wire),
+            scrollback,
+            from,
+            lines: Vec::new(),
+            epoch,
+        }
+        .encoded_len();
         let mut lines = Vec::with_capacity(raw_lines.len());
-        let mut bytes: usize = 0;
+        let mut bytes = header_len;
         for line in &raw_lines {
             let wire = frame::line_said(line);
             let wire_len = wire.encoded_len();
-            if wire_len >= RPC_MESSAGE_BYTES_MAX {
+            let entry_len = 1usize
+                .saturating_add(prost::length_delimiter_len(wire_len))
+                .saturating_add(wire_len);
+            if header_len.saturating_add(entry_len) > RPC_MESSAGE_BYTES_MAX {
                 return Err(Status::resource_exhausted(format!(
                     "row exceeds RPC message limit of {RPC_MESSAGE_BYTES_MAX} bytes"
                 )));
             }
-            if !lines.is_empty() && bytes.saturating_add(wire_len) > MUX_READ_ROWS_BYTES_MAX {
+            if !lines.is_empty() && bytes.saturating_add(entry_len) > MUX_READ_ROWS_BYTES_MAX {
                 break;
             }
-            bytes = bytes.saturating_add(wire_len);
+            bytes = bytes.saturating_add(entry_len);
             lines.push(wire);
         }
         assert!(lines.len() <= raw_lines.len());
         assert!(lines.len() <= row_count);
-        Ok(api::ReadRowsResponse {
-            size: Some(self.screen.size().said()),
+        let response = api::ReadRowsResponse {
+            size: Some(size_wire),
             scrollback,
             from,
             lines,
-        })
+            epoch,
+        };
+        assert!(response.encoded_len() <= RPC_MESSAGE_BYTES_MAX);
+        Ok(response)
     }
 
     fn press(&mut self, shown: u64, inputs: Vec<Input>) -> Result<(), Status> {

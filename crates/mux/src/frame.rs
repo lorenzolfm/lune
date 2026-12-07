@@ -1,3 +1,5 @@
+use lune_protocol::MUX_SCROLLBACK_ROWS_MAX;
+
 use crate::api;
 use crate::asked::TerminalKey;
 use crate::screen::{
@@ -15,13 +17,13 @@ impl Scrollback {
     pub fn new(back: usize, total: usize) -> Option<Self> {
         let back = u32::try_from(back).ok()?;
         let total = u32::try_from(total).ok()?;
-        (back <= total).then_some(Self { back, total })
+        (total <= MUX_SCROLLBACK_ROWS_MAX && back <= total).then_some(Self { back, total })
     }
 
     #[must_use]
     pub fn at_bottom(total: usize) -> Option<Self> {
         let total = u32::try_from(total).ok()?;
-        Some(Self { back: 0, total })
+        (total <= MUX_SCROLLBACK_ROWS_MAX).then_some(Self { back: 0, total })
     }
 
     #[must_use]
@@ -169,13 +171,16 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
 
 #[cfg(test)]
 mod tests {
-    use super::Scrollback;
+    use super::{MUX_SCROLLBACK_ROWS_MAX, Scrollback};
 
     #[test]
     fn scrollback_rejects_back_beyond_total_and_overflow() {
         assert_eq!(Scrollback::new(4, 3), None);
         assert_eq!(Scrollback::scrolled(0, 3), None);
         assert_eq!(Scrollback::scrolled(4, 3), None);
+        let over_limit = usize::try_from(MUX_SCROLLBACK_ROWS_MAX).unwrap() + 1;
+        assert_eq!(Scrollback::at_bottom(over_limit), None);
+        assert_eq!(Scrollback::new(0, over_limit), None);
         if usize::BITS > u32::BITS {
             let over = usize::try_from(u32::MAX).unwrap() + 1;
             assert_eq!(Scrollback::at_bottom(over), None);

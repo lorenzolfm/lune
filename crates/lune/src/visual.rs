@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::ops::RangeInclusive;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lune_protocol::MUX_READ_ROWS_MAX;
+use lune_protocol::{MUX_SCROLLBACK_ROWS_MAX, ReadRowsCount};
 use luned::mux::own::api;
-use luned::mux::own::frames::{self, SIDE_MAX, Shows};
+use luned::mux::own::frames::{self, SIDE_MAX, Scrollback, Shows, Side, Size};
+use luned::mux::own::server::RowsOutcome;
 
 use crate::attached::{Row, Screen};
 pub use crate::flash::{Badge, Label, Letter};
@@ -30,6 +32,12 @@ const _: () = assert!(SCAN_ROWS_MAX > 0);
 const _: () = assert!(SCAN_ROWS_MAX as usize <= EXTRACT_ROWS_MAX);
 const _: () = assert!(CACHED_PAGES_MAX > 0);
 const _: () = assert!(FLASH_CANDIDATES_MAX >= TEXT_FLASH_MATCHES_MAX);
+const _: () = assert!(MUX_SCROLLBACK_ROWS_MAX <= i32::MAX as u32);
+const _: () = assert!(
+    MUX_SCROLLBACK_ROWS_MAX
+        .checked_add(SIDE_MAX as u32)
+        .is_some()
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
@@ -59,33 +67,31 @@ impl ScreenPos {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
-    columns: u16,
-    rows: u16,
-    scrollback: u32,
-    scrolled_back: u32,
+    size: Size,
+    scrollback: Scrollback,
 }
 
 impl Viewport {
     #[must_use]
     pub const fn new(columns: u16, rows: u16, scrollback: u32, scrolled_back: u32) -> Option<Self> {
-        if columns == 0 || columns > SIDE_MAX {
+        let Some(columns) = Side::new(columns) else {
             return None;
-        }
-        if rows == 0 || rows > SIDE_MAX {
+        };
+        let Some(rows) = Side::new(rows) else {
             return None;
-        }
-        if scrolled_back > scrollback {
+        };
+        let Some(scrollback) = Scrollback::new(scrollback, scrolled_back) else {
             return None;
-        }
-        if scrollback.checked_add(rows as u32).is_none() {
-            return None;
-        }
+        };
         Some(Self {
-            columns,
-            rows,
+            size: Size { columns, rows },
             scrollback,
-            scrolled_back,
         })
+    }
+
+    #[must_use]
+    pub const fn from_parts(size: Size, scrollback: Scrollback) -> Self {
+        Self { size, scrollback }
     }
 
     #[cfg_attr(
@@ -97,48 +103,42 @@ impl Viewport {
     )]
     #[must_use]
     pub(crate) fn of_screen(screen: &Screen) -> Self {
-        let size = screen.size();
-        Self::new(
-            size.columns.get(),
-            size.rows.get(),
-            screen.scrollback(),
-            screen.scrolled_back(),
-        )
-        .expect("a screen's viewport dimensions and scrollback are valid")
+        Self::from_parts(screen.size(), screen.scrollback_state())
+    }
+
+    #[must_use]
+    pub const fn size(self) -> Size {
+        self.size
     }
 
     #[must_use]
     pub const fn columns(self) -> u16 {
-        self.columns
+        self.size.columns.get()
     }
 
     #[must_use]
     pub const fn rows(self) -> u16 {
-        self.rows
+        self.size.rows.get()
     }
 
     #[must_use]
-    pub const fn scrollback(self) -> u32 {
+    pub const fn scrollback_state(self) -> Scrollback {
         self.scrollback
     }
 
     #[must_use]
-    pub const fn scrolled_back(self) -> u32 {
-        self.scrolled_back
+    pub const fn scrollback(self) -> u32 {
+        self.scrollback.kept()
     }
 
-    fn assert_valid(self) {
-        assert!(self.columns > 0);
-        assert!(self.columns <= SIDE_MAX);
-        assert!(self.rows > 0);
-        assert!(self.rows <= SIDE_MAX);
-        assert!(self.scrolled_back <= self.scrollback);
-        assert!(self.scrollback.checked_add(u32::from(self.rows)).is_some());
+    #[must_use]
+    pub const fn scrolled_back(self) -> u32 {
+        self.scrollback.back()
     }
 
     #[must_use]
     pub const fn total_rows(self) -> u32 {
-        self.scrollback + (self.rows as u32)
+        self.scrollback.kept() + (self.size.rows.get() as u32)
     }
 
     #[must_use]
@@ -148,24 +148,24 @@ impl Viewport {
 
     #[must_use]
     pub const fn last_column(self) -> u16 {
-        self.columns - 1
+        self.size.columns.get() - 1
     }
 
     #[must_use]
     pub const fn viewport_top(self) -> u32 {
-        self.scrollback - self.scrolled_back
+        self.scrollback.kept() - self.scrollback.back()
     }
 
     #[must_use]
     pub const fn viewport_bottom(self) -> u32 {
-        self.viewport_top() + (self.rows as u32) - 1
+        self.viewport_top() + (self.size.rows.get() as u32) - 1
     }
 
     #[must_use]
     pub const fn to_screen_pos(self, pos: Pos) -> Option<ScreenPos> {
         let top = self.viewport_top();
         let bottom = self.viewport_bottom();
-        if pos.row < top || pos.row > bottom || pos.column >= self.columns {
+        if pos.row < top || pos.row > bottom || pos.column >= self.size.columns.get() {
             return None;
         }
         Some(ScreenPos {
@@ -175,32 +175,82 @@ impl Viewport {
     }
 
     #[must_use]
-    pub fn from_screen_pos(self, at: ScreenPos) -> Pos {
-        self.assert_valid();
-        let row = self.viewport_top() + u32::from(at.row.min(self.rows - 1));
-        let column = at.column.min(self.last_column());
-        assert!(row >= self.viewport_top());
-        assert!(row <= self.viewport_bottom());
-        assert!(column < self.columns);
-        Pos { row, column }
+    pub const fn clamp_screen_pos(self, at: ScreenPos) -> ScreenPos {
+        let last_row = self.size.rows.get() - 1;
+        let last_col = self.last_column();
+        ScreenPos {
+            row: if at.row > last_row { last_row } else { at.row },
+            column: if at.column > last_col {
+                last_col
+            } else {
+                at.column
+            },
+        }
     }
 
-    fn clamp_pos(self, pos: Pos) -> Pos {
-        self.assert_valid();
-        let clamped = Pos {
-            row: pos.row.min(self.last_row()),
-            column: pos.column.min(self.last_column()),
+    #[must_use]
+    pub const fn from_screen_pos(self, at: ScreenPos) -> Pos {
+        let clamped = self.clamp_screen_pos(at);
+        Pos {
+            row: self.viewport_top() + (clamped.row as u32),
+            column: clamped.column,
+        }
+    }
+
+    const fn clamp_pos(self, pos: Pos) -> Pos {
+        let last_row = self.last_row();
+        let last_col = self.last_column();
+        Pos {
+            row: if pos.row > last_row {
+                last_row
+            } else {
+                pos.row
+            },
+            column: if pos.column > last_col {
+                last_col
+            } else {
+                pos.column
+            },
+        }
+    }
+
+    fn with_back(self, back: u32) -> Self {
+        let clamped = back.min(self.scrollback.kept());
+        Self {
+            size: self.size,
+            scrollback: Scrollback::new(self.scrollback.kept(), clamped)
+                .expect("clamped back is at most kept"),
+        }
+    }
+
+    fn at_bottom(self) -> Self {
+        self.with_back(0)
+    }
+
+    fn scroll_up(self, lines: u32) -> Self {
+        self.with_back(self.scrollback.back().saturating_add(lines))
+    }
+
+    fn scroll_down(self, lines: u32) -> Self {
+        self.with_back(self.scrollback.back().saturating_sub(lines))
+    }
+
+    fn follow_row(self, row: u32) -> Self {
+        assert!(row < self.total_rows());
+        let top = self.viewport_top();
+        let bottom = self.viewport_bottom();
+        let next = if row < top {
+            self.with_back(self.scrollback.kept() - row)
+        } else if row > bottom {
+            let new_top = row + 1 - u32::from(self.size.rows.get());
+            self.with_back(self.scrollback.kept() - new_top)
+        } else {
+            self
         };
-        assert!(clamped.row < self.total_rows());
-        assert!(clamped.column < self.columns);
-        clamped
+        assert!(row >= next.viewport_top());
+        assert!(row <= next.viewport_bottom());
+        next
     }
-}
-
-pub trait RowSource {
-    fn total_rows(&self) -> u32;
-    fn columns(&self) -> u16;
-    fn row(&self, row: u32) -> Result<Option<Cow<'_, [Shows]>>, String>;
 }
 
 fn row_column_width(glyphs: &[Shows]) -> Option<u16> {
@@ -215,33 +265,102 @@ fn row_column_width(glyphs: &[Shows]) -> Option<u16> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinesBuffer {
+pub struct VisualRow {
+    glyphs: Vec<Shows>,
     columns: u16,
-    screen_rows: u16,
+}
+
+impl VisualRow {
+    #[must_use]
+    pub fn new(glyphs: Vec<Shows>, max_columns: Side) -> Option<Self> {
+        let columns = row_column_width(&glyphs)?;
+        if columns > max_columns.get() {
+            return None;
+        }
+        Some(Self { glyphs, columns })
+    }
+
+    #[must_use]
+    pub fn from_line(line: &frames::Line) -> Self {
+        let glyphs: Vec<Shows> = line
+            .glyphs()
+            .iter()
+            .map(|glyph| glyph.shows.clone())
+            .collect();
+        let columns = line.columns().get();
+        assert!(columns <= SIDE_MAX);
+        Self { glyphs, columns }
+    }
+
+    pub(crate) fn from_attached_row(row: &Row) -> Self {
+        let glyphs: Vec<Shows> = row
+            .glyphs()
+            .iter()
+            .map(|glyph| glyph.shows.clone())
+            .collect();
+        let columns = row.columns().get();
+        assert!(columns <= SIDE_MAX);
+        Self { glyphs, columns }
+    }
+
+    #[must_use]
+    pub fn glyphs(&self) -> &[Shows] {
+        &self.glyphs
+    }
+
+    #[must_use]
+    pub const fn columns(&self) -> u16 {
+        self.columns
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowError {
+    StaleSnapshot,
+    Read(String),
+}
+
+impl fmt::Display for RowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleSnapshot => f.write_str("terminal scrollback changed while reading rows"),
+            Self::Read(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for RowError {}
+
+pub trait RowSource {
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinesBuffer {
+    size: Size,
     scrollback: u32,
-    rows: Vec<Vec<Shows>>,
+    rows: Vec<VisualRow>,
 }
 
 impl LinesBuffer {
     #[must_use]
     pub fn new(columns: u16, screen_rows: u16, rows: Vec<Vec<Shows>>) -> Option<Self> {
-        if columns == 0 || columns > SIDE_MAX || screen_rows == 0 || screen_rows > SIDE_MAX {
-            return None;
-        }
+        let columns_side = Side::new(columns)?;
+        let rows_side = Side::new(screen_rows)?;
         let total = u32::try_from(rows.len()).ok()?;
-        let scrollback = total.checked_sub(u32::from(screen_rows))?;
-        Viewport::new(columns, screen_rows, scrollback, 0)?;
-        for line in &rows {
-            let width = row_column_width(line)?;
-            if width > columns {
-                return None;
-            }
+        let scrollback = total.checked_sub(u32::from(rows_side.get()))?;
+        Scrollback::new(scrollback, 0)?;
+        let mut validated = Vec::with_capacity(rows.len());
+        for line in rows {
+            validated.push(VisualRow::new(line, columns_side)?);
         }
         Some(Self {
-            columns,
-            screen_rows,
+            size: Size {
+                columns: columns_side,
+                rows: rows_side,
+            },
             scrollback,
-            rows,
+            rows: validated,
         })
     }
 
@@ -251,33 +370,48 @@ impl LinesBuffer {
         screen_rows: u16,
         lines: &[frames::Line],
     ) -> Option<Self> {
-        let rows: Vec<Vec<Shows>> = lines
-            .iter()
-            .map(|line| {
-                line.glyphs()
-                    .iter()
-                    .map(|glyph| glyph.shows.clone())
-                    .collect()
-            })
-            .collect();
-        Self::new(columns, screen_rows, rows)
+        let columns_side = Side::new(columns)?;
+        let rows_side = Side::new(screen_rows)?;
+        let total = u32::try_from(lines.len()).ok()?;
+        let scrollback = total.checked_sub(u32::from(rows_side.get()))?;
+        Scrollback::new(scrollback, 0)?;
+        let mut validated = Vec::with_capacity(lines.len());
+        for line in lines {
+            if line.columns() > columns_side {
+                return None;
+            }
+            validated.push(VisualRow::from_line(line));
+        }
+        Some(Self {
+            size: Size {
+                columns: columns_side,
+                rows: rows_side,
+            },
+            scrollback,
+            rows: validated,
+        })
+    }
+
+    #[must_use]
+    pub const fn total_rows(&self) -> u32 {
+        self.scrollback + (self.size.rows.get() as u32)
+    }
+
+    #[must_use]
+    pub const fn columns(&self) -> Side {
+        self.size.columns
     }
 
     #[must_use]
     pub fn viewport(&self, scrolled_back: u32) -> Option<Viewport> {
-        Viewport::new(
-            self.columns,
-            self.screen_rows,
-            self.scrollback,
-            scrolled_back,
-        )
+        let scrollback = Scrollback::new(self.scrollback, scrolled_back)?;
+        Some(Viewport::from_parts(self.size, scrollback))
     }
 
     #[must_use]
-    pub fn visible_rows(&self, viewport: Viewport) -> Vec<Vec<Shows>> {
-        viewport.assert_valid();
+    pub fn visible_rows(&self, viewport: Viewport) -> Vec<VisualRow> {
         let top = usize::try_from(viewport.viewport_top()).expect("u32 fits in usize");
-        let count = usize::from(viewport.rows);
+        let count = usize::from(viewport.rows());
         let start = top.min(self.rows.len());
         let end = start.saturating_add(count).min(self.rows.len());
         assert!(end - start <= count);
@@ -286,153 +420,197 @@ impl LinesBuffer {
 }
 
 impl RowSource for LinesBuffer {
-    fn total_rows(&self) -> u32 {
-        self.scrollback + u32::from(self.screen_rows)
-    }
-
-    fn columns(&self) -> u16 {
-        self.columns
-    }
-
-    fn row(&self, row: u32) -> Result<Option<Cow<'_, [Shows]>>, String> {
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
         let index = usize::try_from(row).expect("u32 fits in usize");
-        Ok(self
-            .rows
-            .get(index)
-            .map(|line| Cow::Borrowed(line.as_slice())))
+        Ok(self.rows.get(index).map(Cow::Borrowed))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageFetch {
+    Rows {
+        size: Size,
+        scrollback: u32,
+        epoch: u64,
+        rows: Vec<VisualRow>,
+    },
+    Changed,
+}
+
+impl PageFetch {
+    #[must_use]
+    pub fn from_rows_outcome(outcome: RowsOutcome) -> Self {
+        match outcome {
+            RowsOutcome::Changed => Self::Changed,
+            RowsOutcome::Read(read) => {
+                let size = read.size();
+                let scrollback = read.scrollback();
+                let epoch = read.epoch();
+                let rows = read.lines().iter().map(VisualRow::from_line).collect();
+                Self::Rows {
+                    size,
+                    scrollback,
+                    epoch,
+                    rows,
+                }
+            }
+        }
     }
 }
 
 struct PageCache {
-    pages: HashMap<u32, Vec<Vec<Shows>>>,
-    order: VecDeque<u32>,
+    entries: VecDeque<(u32, Vec<VisualRow>)>,
+    epoch: Option<u64>,
 }
 
 impl PageCache {
     fn new() -> Self {
         Self {
-            pages: HashMap::with_capacity(CACHED_PAGES_MAX),
-            order: VecDeque::with_capacity(CACHED_PAGES_MAX),
+            entries: VecDeque::with_capacity(CACHED_PAGES_MAX),
+            epoch: None,
         }
     }
 
-    fn insert(&mut self, page_index: u32, rows: Vec<Vec<Shows>>) {
-        assert_eq!(self.pages.len(), self.order.len());
-        if !self.pages.contains_key(&page_index) {
-            if self.pages.len() >= CACHED_PAGES_MAX {
-                let oldest = self
-                    .order
-                    .pop_front()
-                    .expect("non-empty page cache always has an eviction entry");
-                let removed = self.pages.remove(&oldest);
-                assert!(removed.is_some());
-            }
-            self.order.push_back(page_index);
+    fn get(&self, page_index: u32, offset: usize) -> Option<VisualRow> {
+        self.entries
+            .iter()
+            .find(|(index, _)| *index == page_index)
+            .and_then(|(_, rows)| rows.get(offset))
+            .cloned()
+    }
+
+    fn insert(&mut self, page_index: u32, rows: Vec<VisualRow>) {
+        if let Some((_, existing)) = self
+            .entries
+            .iter_mut()
+            .find(|(index, _)| *index == page_index)
+        {
+            *existing = rows;
+            return;
         }
-        self.pages.insert(page_index, rows);
-        assert_eq!(self.pages.len(), self.order.len());
-        assert!(self.pages.len() <= CACHED_PAGES_MAX);
+        if self.entries.len() >= CACHED_PAGES_MAX {
+            let removed = self.entries.pop_front();
+            assert!(removed.is_some());
+        }
+        self.entries.push_back((page_index, rows));
+        assert!(self.entries.len() <= CACHED_PAGES_MAX);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.epoch = None;
     }
 }
 
 pub struct PagedRows<F> {
-    columns: u16,
-    total_rows: u32,
-    page_size: u32,
+    viewport: Viewport,
+    page_size: ReadRowsCount,
     fetch: F,
     cache: RefCell<PageCache>,
 }
 
 impl<F> PagedRows<F>
 where
-    F: Fn(u32, u32) -> Result<Vec<Vec<Shows>>, String>,
+    F: Fn(u32, ReadRowsCount, Option<u64>) -> Result<PageFetch, String>,
 {
     #[must_use]
-    pub fn new(columns: u16, total_rows: u32, page_size: u32, fetch: F) -> Option<Self> {
-        if columns == 0
-            || columns > SIDE_MAX
-            || total_rows == 0
-            || page_size == 0
-            || page_size > MUX_READ_ROWS_MAX
-        {
-            return None;
-        }
-        Some(Self {
-            columns,
-            total_rows,
+    pub fn new(viewport: Viewport, page_size: ReadRowsCount, fetch: F) -> Self {
+        Self {
+            viewport,
             page_size,
             fetch,
             cache: RefCell::new(PageCache::new()),
-        })
+        }
+    }
+
+    #[must_use]
+    pub const fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    #[must_use]
+    pub fn epoch(&self) -> Option<u64> {
+        self.cache.borrow().epoch
     }
 
     pub fn clear_cache(&self) {
-        let mut cache = self.cache.borrow_mut();
-        cache.pages.clear();
-        cache.order.clear();
-        assert_eq!(cache.pages.len(), 0);
-        assert_eq!(cache.order.len(), 0);
+        self.cache.borrow_mut().clear();
     }
 }
 
 impl<F> RowSource for PagedRows<F>
 where
-    F: Fn(u32, u32) -> Result<Vec<Vec<Shows>>, String>,
+    F: Fn(u32, ReadRowsCount, Option<u64>) -> Result<PageFetch, String>,
 {
-    fn total_rows(&self) -> u32 {
-        self.total_rows
-    }
-
-    fn columns(&self) -> u16 {
-        self.columns
-    }
-
-    fn row(&self, row: u32) -> Result<Option<Cow<'_, [Shows]>>, String> {
-        assert!(self.page_size > 0);
-        assert!(self.page_size <= MUX_READ_ROWS_MAX);
-        if row >= self.total_rows {
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+        let total_rows = self.viewport.total_rows();
+        if row >= total_rows {
             return Ok(None);
         }
-        let page_index = row / self.page_size;
-        let offset = usize::try_from(row % self.page_size).expect("u32 fits in usize");
-        if let Some(found) = self
-            .cache
-            .borrow()
-            .pages
-            .get(&page_index)
-            .and_then(|page| page.get(offset))
-            .cloned()
-        {
-            return Ok(Some(Cow::Owned(found)));
-        }
+        let page_size = self.page_size.get();
+        let page_index = row / page_size;
+        let offset = usize::try_from(row % page_size).expect("u32 fits in usize");
+        let cached_epoch = {
+            let cache = self.cache.borrow();
+            if let Some(found) = cache.get(page_index, offset) {
+                return Ok(Some(Cow::Owned(found)));
+            }
+            cache.epoch
+        };
+
         let page_start = page_index
-            .checked_mul(self.page_size)
+            .checked_mul(page_size)
             .expect("page_start is at most row");
-        let count = self.page_size.min(self.total_rows - page_start);
-        assert!((1..=MUX_READ_ROWS_MAX).contains(&count));
+        let count = page_size.min(total_rows - page_start);
         let expected_count = usize::try_from(count).expect("u32 fits in usize");
         let mut fetched = Vec::with_capacity(expected_count);
         let mut cursor = page_start;
         let page_end = page_start + count;
         let mut rounds = 0u32;
+        let mut active_epoch = cached_epoch;
+
         while cursor < page_end && rounds < count {
-            let remaining = page_end - cursor;
-            let remaining_max = usize::try_from(remaining).expect("u32 fits in usize");
-            let chunk = (self.fetch)(cursor, remaining)?;
+            let remaining = ReadRowsCount::new(page_end - cursor)
+                .expect("remaining page rows are within 1..=MUX_READ_ROWS_MAX");
+            let outcome = (self.fetch)(cursor, remaining, active_epoch).map_err(RowError::Read)?;
+            let PageFetch::Rows {
+                size,
+                scrollback,
+                epoch,
+                rows: chunk,
+            } = outcome
+            else {
+                self.cache.borrow_mut().clear();
+                return Err(RowError::StaleSnapshot);
+            };
+            let Some(fetched_total) = scrollback.checked_add(u32::from(size.rows.get())) else {
+                self.cache.borrow_mut().clear();
+                return Err(RowError::StaleSnapshot);
+            };
+            if size.columns != self.viewport.size().columns
+                || fetched_total != total_rows
+                || active_epoch.is_some_and(|expected| expected != epoch)
+            {
+                self.cache.borrow_mut().clear();
+                return Err(RowError::StaleSnapshot);
+            }
+            active_epoch = Some(epoch);
             if chunk.is_empty() {
                 break;
             }
-            if chunk.len() > remaining_max {
-                return Err(format!(
+            if chunk.len() > remaining.as_usize() {
+                return Err(RowError::Read(format!(
                     "paged fetch returned {} rows, more than the {remaining} requested",
                     chunk.len()
-                ));
+                )));
             }
             for line in &chunk {
-                if row_column_width(line).is_none() {
-                    return Err(format!(
-                        "paged fetch returned a row wider than SIDE_MAX ({SIDE_MAX})"
-                    ));
+                if line.columns() > self.viewport.columns() {
+                    return Err(RowError::Read(format!(
+                        "paged fetch returned a row of {} columns, wider than {}",
+                        line.columns(),
+                        self.viewport.columns()
+                    )));
                 }
             }
             let chunk_len = u32::try_from(chunk.len()).expect("chunk len fits in u32");
@@ -442,8 +620,12 @@ where
         }
         assert!(fetched.len() <= expected_count);
         let result = fetched.get(offset).cloned();
+        let mut cache = self.cache.borrow_mut();
+        if let Some(epoch) = active_epoch {
+            cache.epoch = Some(epoch);
+        }
         if fetched.len() == expected_count {
-            self.cache.borrow_mut().insert(page_index, fetched);
+            cache.insert(page_index, fetched);
         }
         Ok(result.map(Cow::Owned))
     }
@@ -479,15 +661,7 @@ impl<'a> ScreenRows<'a> {
 }
 
 impl RowSource for ScreenRows<'_> {
-    fn total_rows(&self) -> u32 {
-        self.viewport.total_rows()
-    }
-
-    fn columns(&self) -> u16 {
-        self.viewport.columns
-    }
-
-    fn row(&self, row: u32) -> Result<Option<Cow<'_, [Shows]>>, String> {
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
         let top = self.viewport.viewport_top();
         let Some(offset) = row.checked_sub(top) else {
             return Ok(None);
@@ -496,35 +670,72 @@ impl RowSource for ScreenRows<'_> {
         let Some(line): Option<&Row> = self.screen.lines().get(index) else {
             return Ok(None);
         };
-        let glyphs: Vec<Shows> = line
-            .glyphs()
-            .iter()
-            .map(|glyph| glyph.shows.clone())
-            .collect();
-        Ok(Some(Cow::Owned(glyphs)))
+        Ok(Some(Cow::Owned(VisualRow::from_attached_row(line))))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnRange {
+    from: u16,
+    to: u16,
+}
+
+impl ColumnRange {
+    #[must_use]
+    pub const fn new(from: u16, to: u16) -> Option<Self> {
+        if from <= to {
+            Some(Self { from, to })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn from(self) -> u16 {
+        self.from
+    }
+
+    #[must_use]
+    pub const fn to(self) -> u16 {
+        self.to
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnSpan {
+    Full,
+    From(u16),
+    To(u16),
+    Between(ColumnRange),
+}
+
+impl ColumnSpan {
+    const fn overlaps(self, start: u16, end: u16) -> bool {
+        match self {
+            Self::Full => true,
+            Self::From(from) => end >= from,
+            Self::To(to) => start <= to,
+            Self::Between(range) => end >= range.from && start <= range.to,
+        }
     }
 }
 
 #[must_use]
-pub fn slice_row_text<'a>(
+pub fn slice_row_text(row: &VisualRow, span: ColumnSpan) -> String {
+    slice_shows_text(row.glyphs().iter(), span)
+}
+
+#[must_use]
+pub(crate) fn slice_shows_text<'a>(
     glyphs: impl IntoIterator<Item = &'a Shows>,
-    from: u16,
-    to: u16,
+    span: ColumnSpan,
 ) -> String {
-    assert!(from <= to, "slice_row_text range {from}..={to} is inverted");
     let mut said = String::new();
     let mut column: u16 = 0;
     for shows in glyphs {
-        let width = shows.columns();
-        let next_column = column
-            .checked_add(width)
-            .expect("row width does not overflow u16");
-        assert!(
-            next_column <= SIDE_MAX,
-            "row width {next_column} exceeds SIDE_MAX ({SIDE_MAX})"
-        );
+        let next_column = column + shows.columns();
         let end = next_column - 1;
-        if end >= from && column <= to {
+        if span.overlaps(column, end) {
             match shows {
                 Shows::Blank => said.push(' '),
                 Shows::Narrow(grapheme) | Shows::Wide(grapheme) => {
@@ -558,6 +769,12 @@ pub enum SelectionKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalizedSelection {
+    Char { first: Pos, last: Pos },
+    Line { first_row: u32, last_row: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub anchor: Pos,
     pub cursor: Pos,
@@ -566,19 +783,34 @@ pub struct Selection {
 
 impl Selection {
     #[must_use]
-    pub fn normalized(self) -> (Pos, Pos) {
+    pub const fn normalized(self) -> NormalizedSelection {
         match self.kind {
             SelectionKind::Char => {
-                if self.cursor < self.anchor {
-                    (self.cursor, self.anchor)
+                let cursor_before = self.cursor.row < self.anchor.row
+                    || (self.cursor.row == self.anchor.row
+                        && self.cursor.column < self.anchor.column);
+                if cursor_before {
+                    NormalizedSelection::Char {
+                        first: self.cursor,
+                        last: self.anchor,
+                    }
                 } else {
-                    (self.anchor, self.cursor)
+                    NormalizedSelection::Char {
+                        first: self.anchor,
+                        last: self.cursor,
+                    }
                 }
             }
             SelectionKind::Line => {
-                let first_row = self.anchor.row.min(self.cursor.row);
-                let last_row = self.anchor.row.max(self.cursor.row);
-                (Pos::new(first_row, 0), Pos::new(last_row, u16::MAX))
+                let (first_row, last_row) = if self.anchor.row <= self.cursor.row {
+                    (self.anchor.row, self.cursor.row)
+                } else {
+                    (self.cursor.row, self.anchor.row)
+                };
+                NormalizedSelection::Line {
+                    first_row,
+                    last_row,
+                }
             }
         }
     }
@@ -592,45 +824,58 @@ impl Selection {
 
     #[must_use]
     pub fn holds(self, pos: Pos) -> bool {
-        match self.kind {
-            SelectionKind::Char => {
-                let (first, last) = self.normalized();
-                first <= pos && pos <= last
-            }
-            SelectionKind::Line => self.row_range().contains(&pos.row),
+        match self.normalized() {
+            NormalizedSelection::Char { first, last } => first <= pos && pos <= last,
+            NormalizedSelection::Line {
+                first_row,
+                last_row,
+            } => (first_row..=last_row).contains(&pos.row),
         }
     }
 
     #[must_use]
     pub fn holds_screen_cell(self, viewport: Viewport, at: ScreenPos) -> bool {
-        if at.row >= viewport.rows || at.column >= viewport.columns {
+        if at.row >= viewport.rows() || at.column >= viewport.columns() {
             return false;
         }
         self.holds(viewport.from_screen_pos(at))
     }
 
-    pub fn extract_text(self, source: &dyn RowSource) -> Result<String, String> {
-        let (first, last) = self.normalized();
-        assert!(first <= last);
-        let span = last.row.saturating_sub(first.row).saturating_add(1);
+    pub fn extract_text(self, source: &dyn RowSource) -> Result<String, RowError> {
+        let (first_row, last_row, kind_bounds) = match self.normalized() {
+            NormalizedSelection::Char { first, last } => {
+                (first.row, last.row, Some((first.column, last.column)))
+            }
+            NormalizedSelection::Line {
+                first_row,
+                last_row,
+            } => (first_row, last_row, None),
+        };
+        assert!(first_row <= last_row);
+        let span = last_row.saturating_sub(first_row).saturating_add(1);
         let limit = usize::try_from(span)
             .expect("u32 fits in usize")
             .min(EXTRACT_ROWS_MAX);
         assert!(limit <= EXTRACT_ROWS_MAX);
         let mut rows = Vec::with_capacity(limit.min(1024));
         for offset in 0..limit {
-            let row = first.row + u32::try_from(offset).expect("offset fits in u32");
+            let row = first_row + u32::try_from(offset).expect("offset fits in u32");
             let Some(glyphs) = source.row(row)? else {
                 break;
             };
-            let from = if row == first.row { first.column } else { 0 };
-            let to = if row == last.row {
-                last.column
-            } else {
-                u16::MAX
+            let column_span = match kind_bounds {
+                None => ColumnSpan::Full,
+                Some((first_col, last_col)) => match (row == first_row, row == last_row) {
+                    (true, true) => ColumnSpan::Between(
+                        ColumnRange::new(first_col, last_col)
+                            .expect("normalized single-row selection has first_col <= last_col"),
+                    ),
+                    (true, false) => ColumnSpan::From(first_col),
+                    (false, true) => ColumnSpan::To(last_col),
+                    (false, false) => ColumnSpan::Full,
+                },
             };
-            assert!(from <= to);
-            rows.push(slice_row_text(glyphs.as_ref(), from, to));
+            rows.push(slice_row_text(glyphs.as_ref(), column_span));
         }
         assert!(rows.len() <= limit);
         Ok(rows.join("\n"))
@@ -666,7 +911,7 @@ struct SelectionState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisualCursor {
     viewport: Viewport,
-    pos: Pos,
+    cursor: ScreenPos,
     selection: Option<SelectionState>,
     search: Option<String>,
 }
@@ -674,39 +919,43 @@ pub struct VisualCursor {
 impl VisualCursor {
     #[must_use]
     pub fn enter(viewport: Viewport, terminal_cursor: Option<ScreenPos>) -> Self {
-        viewport.assert_valid();
-        let pos = match terminal_cursor {
-            Some(at) => viewport.from_screen_pos(at),
-            None => Pos::new(viewport.viewport_bottom(), 0),
+        let cursor = match terminal_cursor {
+            Some(at) => viewport.clamp_screen_pos(at),
+            None => ScreenPos::new(viewport.rows() - 1, 0),
         };
-        let cursor = Self {
+        let state = Self {
             viewport,
-            pos,
+            cursor,
             selection: None,
             search: None,
         };
-        cursor.assert_invariants();
-        cursor
+        state.assert_invariants();
+        state
     }
 
     #[must_use]
-    pub fn at(mut viewport: Viewport, pos: Pos) -> Self {
-        viewport.assert_valid();
-        let pos = viewport.clamp_pos(pos);
-        follow_row(&mut viewport, pos.row);
-        let cursor = Self {
+    pub fn at(viewport: Viewport, pos: Pos) -> Self {
+        let clamped = viewport.clamp_pos(pos);
+        let viewport = viewport.follow_row(clamped.row);
+        let cursor = viewport
+            .to_screen_pos(clamped)
+            .expect("follow_row places clamped pos inside viewport");
+        let state = Self {
             viewport,
-            pos,
+            cursor,
             selection: None,
             search: None,
         };
-        cursor.assert_invariants();
-        cursor
+        state.assert_invariants();
+        state
     }
 
     #[must_use]
     pub const fn pos(&self) -> Pos {
-        self.pos
+        Pos {
+            row: self.viewport.viewport_top() + (self.cursor.row as u32),
+            column: self.cursor.column,
+        }
     }
 
     #[must_use]
@@ -715,8 +964,8 @@ impl VisualCursor {
     }
 
     #[must_use]
-    pub const fn screen_pos(&self) -> Option<ScreenPos> {
-        self.viewport.to_screen_pos(self.pos)
+    pub const fn screen_pos(&self) -> ScreenPos {
+        self.cursor
     }
 
     #[must_use]
@@ -729,7 +978,7 @@ impl VisualCursor {
         match self.selection {
             Some(SelectionState { anchor, kind }) => Some(Selection {
                 anchor,
-                cursor: self.pos,
+                cursor: self.pos(),
                 kind,
             }),
             None => None,
@@ -737,13 +986,14 @@ impl VisualCursor {
     }
 
     pub fn start_selection(&mut self, kind: SelectionKind) {
+        let current = self.pos();
         self.selection = match self.selection {
             Some(state) => Some(SelectionState {
                 anchor: state.anchor,
                 kind,
             }),
             None => Some(SelectionState {
-                anchor: self.pos,
+                anchor: current,
                 kind,
             }),
         };
@@ -751,6 +1001,7 @@ impl VisualCursor {
     }
 
     pub fn toggle_selection(&mut self, kind: SelectionKind) {
+        let current = self.pos();
         self.selection = match self.selection {
             Some(state) if state.kind == kind => None,
             Some(state) => Some(SelectionState {
@@ -758,7 +1009,7 @@ impl VisualCursor {
                 kind,
             }),
             None => Some(SelectionState {
-                anchor: self.pos,
+                anchor: current,
                 kind,
             }),
         };
@@ -770,21 +1021,24 @@ impl VisualCursor {
         self.assert_invariants();
     }
 
-    pub fn selected_text(&self, source: &dyn RowSource) -> Result<Option<String>, String> {
+    pub fn selected_text(&self, source: &dyn RowSource) -> Result<Option<String>, RowError> {
         self.selection()
             .map(|selection| selection.extract_text(source))
             .transpose()
     }
 
     pub fn sync_viewport(&mut self, viewport: Viewport) {
-        viewport.assert_valid();
-        self.viewport = viewport;
+        let current = self.pos();
         let top = viewport.viewport_top();
         let bottom = viewport.viewport_bottom();
-        self.pos = Pos {
-            row: self.pos.row.clamp(top, bottom),
-            column: self.pos.column.min(viewport.last_column()),
+        let clamped = Pos {
+            row: current.row.clamp(top, bottom),
+            column: current.column.min(viewport.last_column()),
         };
+        self.viewport = viewport;
+        self.cursor = viewport
+            .to_screen_pos(clamped)
+            .expect("clamped pos lies inside viewport");
         if let Some(selection) = &mut self.selection {
             selection.anchor = viewport.clamp_pos(selection.anchor);
         }
@@ -795,175 +1049,153 @@ impl VisualCursor {
         &mut self,
         motion: Motion,
         source: &dyn RowSource,
-    ) -> Result<MoveOutcome, String> {
+    ) -> Result<MoveOutcome, RowError> {
         self.assert_invariants();
-        let scrolled_back_previous = self.viewport.scrolled_back;
+        let mut next_viewport = self.viewport;
+        let mut next_pos = self.pos();
         match motion {
             Motion::Left => {
-                self.pos.column = step_left(self.pos.row, self.pos.column, source)?;
+                next_pos.column = step_left(next_pos.row, next_pos.column, source)?;
             }
             Motion::Right => {
-                self.pos.column =
-                    step_right(self.pos.row, self.pos.column, self.viewport.columns, source)?;
+                next_pos.column = step_right(
+                    next_pos.row,
+                    next_pos.column,
+                    next_viewport.columns(),
+                    source,
+                )?;
             }
             Motion::Up => {
-                self.pos.row = self.pos.row.saturating_sub(1);
-                self.pos.column = snap_column(self.pos.row, self.pos.column, source)?;
+                next_pos.row = next_pos.row.saturating_sub(1);
+                next_pos.column = snap_column(next_pos.row, next_pos.column, source)?;
             }
             Motion::Down => {
-                self.pos.row = self.pos.row.saturating_add(1).min(self.viewport.last_row());
-                self.pos.column = snap_column(self.pos.row, self.pos.column, source)?;
+                next_pos.row = next_pos.row.saturating_add(1).min(next_viewport.last_row());
+                next_pos.column = snap_column(next_pos.row, next_pos.column, source)?;
             }
             Motion::WordNext => {
-                self.pos = word_next(self.pos, self.viewport.total_rows(), source)?;
+                next_pos = word_next(next_pos, next_viewport.total_rows(), source)?;
             }
             Motion::WordPrev => {
-                self.pos = word_prev(self.pos, source)?;
+                next_pos = word_prev(next_pos, source)?;
             }
             Motion::HalfPageUp => {
-                let half = u32::from((self.viewport.rows / 2).max(1));
-                self.pos.row = self.pos.row.saturating_sub(half);
-                self.viewport.scrolled_back = self
-                    .viewport
-                    .scrolled_back
-                    .saturating_add(half)
-                    .min(self.viewport.scrollback);
-                self.pos.column = snap_column(self.pos.row, self.pos.column, source)?;
+                let half = u32::from((next_viewport.rows() / 2).max(1));
+                next_pos.row = next_pos.row.saturating_sub(half);
+                next_viewport = next_viewport.scroll_up(half);
+                next_pos.column = snap_column(next_pos.row, next_pos.column, source)?;
             }
             Motion::HalfPageDown => {
-                let half = u32::from((self.viewport.rows / 2).max(1));
-                self.pos.row = self
-                    .pos
+                let half = u32::from((next_viewport.rows() / 2).max(1));
+                next_pos.row = next_pos
                     .row
                     .saturating_add(half)
-                    .min(self.viewport.last_row());
-                self.viewport.scrolled_back = self.viewport.scrolled_back.saturating_sub(half);
-                self.pos.column = snap_column(self.pos.row, self.pos.column, source)?;
+                    .min(next_viewport.last_row());
+                next_viewport = next_viewport.scroll_down(half);
+                next_pos.column = snap_column(next_pos.row, next_pos.column, source)?;
             }
             Motion::Top => {
-                self.pos = Pos::new(0, 0);
+                next_pos = Pos::new(0, 0);
             }
             Motion::Bottom => {
-                self.pos = Pos::new(self.viewport.last_row(), 0);
+                next_pos = Pos::new(next_viewport.last_row(), 0);
             }
         }
-        Ok(self.finish_move(scrolled_back_previous))
+        Ok(self.commit_move(next_viewport, next_pos))
     }
 
     pub fn search_forward(
         &mut self,
         query: &str,
         source: &dyn RowSource,
-    ) -> Result<Option<MoveOutcome>, String> {
+    ) -> Result<Option<MoveOutcome>, RowError> {
+        self.assert_invariants();
         let trimmed_query = truncate_utf8(query, SEARCH_QUERY_BYTES_MAX);
         if trimmed_query.is_empty() {
             return Ok(None);
         }
+        let found = find_forward(
+            trimmed_query,
+            self.pos(),
+            self.viewport.total_rows(),
+            source,
+        )?;
         self.search = Some(trimmed_query.to_owned());
-        self.search_next(source)
+        Ok(found.map(|target| self.commit_move(self.viewport, target)))
     }
 
-    pub fn search_next(&mut self, source: &dyn RowSource) -> Result<Option<MoveOutcome>, String> {
+    pub fn search_next(&mut self, source: &dyn RowSource) -> Result<Option<MoveOutcome>, RowError> {
         self.assert_invariants();
         let Some(query) = self.search.as_deref() else {
             return Ok(None);
         };
-        let Some(found) = find_forward(query, self.pos, self.viewport.total_rows(), source)? else {
-            return Ok(None);
-        };
-        let scrolled_back_previous = self.viewport.scrolled_back;
-        self.pos = found;
-        Ok(Some(self.finish_move(scrolled_back_previous)))
-    }
-
-    pub fn search_prev(&mut self, source: &dyn RowSource) -> Result<Option<MoveOutcome>, String> {
-        self.assert_invariants();
-        let Some(query) = self.search.as_deref() else {
-            return Ok(None);
-        };
-        let Some(found) = find_backward(query, self.pos, self.viewport.total_rows(), source)?
+        let Some(found) = find_forward(query, self.pos(), self.viewport.total_rows(), source)?
         else {
             return Ok(None);
         };
-        let scrolled_back_previous = self.viewport.scrolled_back;
-        self.pos = found;
-        Ok(Some(self.finish_move(scrolled_back_previous)))
+        Ok(Some(self.commit_move(self.viewport, found)))
+    }
+
+    pub fn search_prev(&mut self, source: &dyn RowSource) -> Result<Option<MoveOutcome>, RowError> {
+        self.assert_invariants();
+        let Some(query) = self.search.as_deref() else {
+            return Ok(None);
+        };
+        let Some(found) = find_backward(query, self.pos(), self.viewport.total_rows(), source)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.commit_move(self.viewport, found)))
     }
 
     pub fn jump_to_screen(&mut self, at: ScreenPos) -> MoveOutcome {
         self.assert_invariants();
-        let scrolled_back_previous = self.viewport.scrolled_back;
-        self.pos = self.viewport.from_screen_pos(at);
-        self.finish_move(scrolled_back_previous)
+        let target = self.viewport.from_screen_pos(at);
+        self.commit_move(self.viewport, target)
     }
 
     pub fn to_bottom(&mut self) -> MoveOutcome {
         self.assert_invariants();
-        let scrolled_back_previous = self.viewport.scrolled_back;
         self.selection = None;
-        self.pos = Pos::new(self.viewport.last_row(), 0);
-        self.viewport.scrolled_back = 0;
-        self.finish_move(scrolled_back_previous)
+        let next_viewport = self.viewport.at_bottom();
+        let target = Pos::new(next_viewport.last_row(), 0);
+        self.commit_move(next_viewport, target)
     }
 
-    fn finish_move(&mut self, scrolled_back_previous: u32) -> MoveOutcome {
-        self.pos = self.viewport.clamp_pos(self.pos);
-        follow_row(&mut self.viewport, self.pos.row);
+    fn commit_move(&mut self, candidate_viewport: Viewport, candidate_pos: Pos) -> MoveOutcome {
+        let scrolled_back_previous = self.viewport.scrolled_back();
+        let clamped_pos = candidate_viewport.clamp_pos(candidate_pos);
+        let final_viewport = candidate_viewport.follow_row(clamped_pos.row);
+        let final_cursor = final_viewport
+            .to_screen_pos(clamped_pos)
+            .expect("follow_row places clamped_pos inside viewport");
+        self.viewport = final_viewport;
+        self.cursor = final_cursor;
         self.assert_invariants();
-        let scroll_delta = signed_scroll_delta(scrolled_back_previous, self.viewport.scrolled_back);
+        let scroll_delta =
+            signed_scroll_delta(scrolled_back_previous, self.viewport.scrolled_back());
         MoveOutcome {
-            pos: self.pos,
+            pos: self.pos(),
             scroll_delta,
-            scrolled_back: self.viewport.scrolled_back,
+            scrolled_back: self.viewport.scrolled_back(),
         }
     }
 
     fn assert_invariants(&self) {
-        self.viewport.assert_valid();
-        assert!(self.pos.row < self.viewport.total_rows());
-        assert!(self.pos.column < self.viewport.columns);
-        assert!(
-            self.pos.row >= self.viewport.viewport_top(),
-            "cursor row {} above viewport top {}",
-            self.pos.row,
-            self.viewport.viewport_top()
-        );
-        assert!(
-            self.pos.row <= self.viewport.viewport_bottom(),
-            "cursor row {} below viewport bottom {}",
-            self.pos.row,
-            self.viewport.viewport_bottom()
-        );
+        assert!(self.cursor.row < self.viewport.rows());
+        assert!(self.cursor.column < self.viewport.columns());
         if let Some(selection) = self.selection {
             assert!(selection.anchor.row < self.viewport.total_rows());
-            assert!(selection.anchor.column < self.viewport.columns);
+            assert!(selection.anchor.column < self.viewport.columns());
         }
     }
 }
 
-fn follow_row(viewport: &mut Viewport, row: u32) {
-    viewport.assert_valid();
-    assert!(row < viewport.total_rows());
-    let top = viewport.viewport_top();
-    let bottom = viewport.viewport_bottom();
-    if row < top {
-        viewport.scrolled_back = viewport.scrollback - row;
-    } else if row > bottom {
-        let new_top = row + 1 - u32::from(viewport.rows);
-        viewport.scrolled_back = viewport.scrollback - new_top;
-    }
-    assert!(viewport.scrolled_back <= viewport.scrollback);
-    assert!(row >= viewport.viewport_top());
-    assert!(row <= viewport.viewport_bottom());
-}
-
 fn signed_scroll_delta(scrolled_back_previous: u32, scrolled_back_current: u32) -> i32 {
-    let delta = if scrolled_back_current >= scrolled_back_previous {
-        i32::try_from(scrolled_back_current - scrolled_back_previous).unwrap_or(i32::MAX)
-    } else {
-        let diff = scrolled_back_previous - scrolled_back_current;
-        i32::try_from(diff).map_or(i32::MIN, |magnitude| -magnitude)
-    };
+    assert!(scrolled_back_previous <= MUX_SCROLLBACK_ROWS_MAX);
+    assert!(scrolled_back_current <= MUX_SCROLLBACK_ROWS_MAX);
+    let diff = i64::from(scrolled_back_current) - i64::from(scrolled_back_previous);
+    let delta = i32::try_from(diff).expect("scrollback delta fits in i32");
     match scrolled_back_current.cmp(&scrolled_back_previous) {
         std::cmp::Ordering::Greater => assert!(delta > 0),
         std::cmp::Ordering::Less => assert!(delta < 0),
@@ -972,17 +1204,13 @@ fn signed_scroll_delta(scrolled_back_previous: u32, scrolled_back_current: u32) 
     delta
 }
 
-fn snap_column(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, String> {
+fn snap_column(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, RowError> {
     let Some(glyphs) = source.row(row)? else {
         return Ok(column);
     };
     let mut current: u16 = 0;
-    for shows in glyphs.iter() {
-        let width = shows.columns();
-        let next = current
-            .checked_add(width)
-            .expect("row width does not overflow u16");
-        assert!(next <= SIDE_MAX);
+    for shows in glyphs.glyphs() {
+        let next = current + shows.columns();
         if column < next {
             assert!(current <= column);
             return Ok(current);
@@ -992,7 +1220,7 @@ fn snap_column(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, Str
     Ok(column)
 }
 
-fn step_left(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, String> {
+fn step_left(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, RowError> {
     if column == 0 {
         return Ok(0);
     }
@@ -1001,12 +1229,8 @@ fn step_left(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, Strin
     };
     let mut current: u16 = 0;
     let mut previous: u16 = 0;
-    for shows in glyphs.iter() {
-        let width = shows.columns();
-        let next = current
-            .checked_add(width)
-            .expect("row width does not overflow u16");
-        assert!(next <= SIDE_MAX);
+    for shows in glyphs.glyphs() {
+        let next = current + shows.columns();
         if column < next {
             let target = if column > current { current } else { previous };
             assert!(target < column);
@@ -1019,7 +1243,12 @@ fn step_left(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, Strin
     Ok(previous)
 }
 
-fn step_right(row: u32, column: u16, columns: u16, source: &dyn RowSource) -> Result<u16, String> {
+fn step_right(
+    row: u32,
+    column: u16,
+    columns: u16,
+    source: &dyn RowSource,
+) -> Result<u16, RowError> {
     assert!(columns > 0);
     assert!(columns <= SIDE_MAX);
     let last_column = columns - 1;
@@ -1032,12 +1261,8 @@ fn step_right(row: u32, column: u16, columns: u16, source: &dyn RowSource) -> Re
         return Ok(next);
     };
     let mut current: u16 = 0;
-    for shows in glyphs.iter() {
-        let width = shows.columns();
-        let next = current
-            .checked_add(width)
-            .expect("row width does not overflow u16");
-        assert!(next <= SIDE_MAX);
+    for shows in glyphs.glyphs() {
+        let next = current + shows.columns();
         if column < next {
             let target = if next <= last_column { next } else { current };
             assert!(target < columns);
@@ -1074,16 +1299,13 @@ fn cell_class(shows: &Shows) -> CharClass {
     }
 }
 
-fn row_cells(glyphs: &[Shows]) -> Vec<(u16, CharClass)> {
-    assert!(glyphs.len() <= usize::from(SIDE_MAX));
+fn row_cells(row: &VisualRow) -> Vec<(u16, CharClass)> {
+    let glyphs = row.glyphs();
     let mut cells = Vec::with_capacity(glyphs.len());
     let mut column: u16 = 0;
     for shows in glyphs {
         cells.push((column, cell_class(shows)));
-        column = column
-            .checked_add(shows.columns())
-            .expect("row width does not overflow u16");
-        assert!(column <= SIDE_MAX);
+        column += shows.columns();
     }
     assert_eq!(cells.len(), glyphs.len());
     cells
@@ -1105,7 +1327,7 @@ fn cell_index_at(cells: &[(u16, CharClass)], column: u16) -> Option<usize> {
     Some(found)
 }
 
-fn word_next(start: Pos, total_rows: u32, source: &dyn RowSource) -> Result<Pos, String> {
+fn word_next(start: Pos, total_rows: u32, source: &dyn RowSource) -> Result<Pos, RowError> {
     if total_rows == 0 || start.row >= total_rows {
         return Ok(start);
     }
@@ -1137,21 +1359,18 @@ fn word_next(start: Pos, total_rows: u32, source: &dyn RowSource) -> Result<Pos,
             break;
         };
         let mut column: u16 = 0;
-        for shows in glyphs.iter() {
+        for shows in glyphs.glyphs() {
             if cell_class(shows) != CharClass::Whitespace {
                 return Ok(Pos::new(row, column));
             }
-            column = column
-                .checked_add(shows.columns())
-                .expect("row width does not overflow u16");
-            assert!(column <= SIDE_MAX);
+            column += shows.columns();
         }
     }
 
     Ok(last_word_cell.unwrap_or(start))
 }
 
-fn word_prev(start: Pos, source: &dyn RowSource) -> Result<Pos, String> {
+fn word_prev(start: Pos, source: &dyn RowSource) -> Result<Pos, RowError> {
     if let Some(glyphs) = source.row(start.row)? {
         let cells = row_cells(&glyphs);
         if let Some(start_index) = cell_index_at(&cells, start.column)
@@ -1204,8 +1423,8 @@ struct RowChar {
     starts_cell: bool,
 }
 
-fn row_chars(glyphs: &[Shows]) -> Vec<RowChar> {
-    assert!(glyphs.len() <= usize::from(SIDE_MAX));
+fn row_chars(row: &VisualRow) -> Vec<RowChar> {
+    let glyphs = row.glyphs();
     let Some(last_non_blank) = glyphs
         .iter()
         .rposition(|shows| !matches!(shows, Shows::Blank))
@@ -1216,10 +1435,6 @@ fn row_chars(glyphs: &[Shows]) -> Vec<RowChar> {
     let mut column: u16 = 0;
     for shows in &glyphs[..=last_non_blank] {
         let width = shows.columns();
-        let next_column = column
-            .checked_add(width)
-            .expect("row width does not overflow u16");
-        assert!(next_column <= SIDE_MAX);
         match shows {
             Shows::Blank => chars.push(RowChar {
                 character: ' ',
@@ -1238,7 +1453,7 @@ fn row_chars(glyphs: &[Shows]) -> Vec<RowChar> {
                 }
             }
         }
-        column = next_column;
+        column += width;
     }
     chars
 }
@@ -1253,11 +1468,11 @@ fn chars_match(haystack: char, needle: char, case_sensitive: bool) -> bool {
     }
 }
 
-fn row_matches_at(glyphs: &[Shows], needle: &[char], case_sensitive: bool) -> Vec<u16> {
+fn row_matches_at(row: &VisualRow, needle: &[char], case_sensitive: bool) -> Vec<u16> {
     if needle.is_empty() {
         return Vec::new();
     }
-    let chars = row_chars(glyphs);
+    let chars = row_chars(row);
     if needle.len() > chars.len() {
         return Vec::new();
     }
@@ -1310,7 +1525,7 @@ fn find_forward(
     start: Pos,
     total_rows: u32,
     source: &dyn RowSource,
-) -> Result<Option<Pos>, String> {
+) -> Result<Option<Pos>, RowError> {
     if query.is_empty() || total_rows == 0 {
         return Ok(None);
     }
@@ -1345,7 +1560,7 @@ fn find_backward(
     start: Pos,
     total_rows: u32,
     source: &dyn RowSource,
-) -> Result<Option<Pos>, String> {
+) -> Result<Option<Pos>, RowError> {
     if query.is_empty() || total_rows == 0 {
         return Ok(None);
     }
@@ -1409,43 +1624,111 @@ pub enum FlashOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlashChars {
+    One(char),
+    Two(char, char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TypedChars {
+    chars: FlashChars,
+    utf8: [u8; 8],
+    len: u8,
+}
+
+impl TypedChars {
+    fn one(first: char) -> Self {
+        let mut utf8 = [0u8; 8];
+        let len = first.encode_utf8(&mut utf8).len();
+        Self {
+            chars: FlashChars::One(first),
+            utf8,
+            len: u8::try_from(len).expect("one char is at most 4 UTF-8 bytes"),
+        }
+    }
+
+    fn two(first: char, second: char) -> Self {
+        let mut utf8 = [0u8; 8];
+        let first_len = first.encode_utf8(&mut utf8).len();
+        let second_len = second.encode_utf8(&mut utf8[first_len..]).len();
+        Self {
+            chars: FlashChars::Two(first, second),
+            utf8,
+            len: u8::try_from(first_len + second_len).expect("two chars are at most 8 UTF-8 bytes"),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.utf8[..usize::from(self.len)])
+            .expect("TypedChars stores valid UTF-8 encoded from char")
+    }
+
+    fn first_char(self) -> char {
+        match self.chars {
+            FlashChars::One(first) | FlashChars::Two(first, _) => first,
+        }
+    }
+
+    fn is_two(self) -> bool {
+        matches!(self.chars, FlashChars::Two(_, _))
+    }
+
+    fn case_sensitive(self) -> bool {
+        match self.chars {
+            FlashChars::One(first) => first.is_uppercase(),
+            FlashChars::Two(first, second) => first.is_uppercase() || second.is_uppercase(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FlashEntry {
     at: ScreenPos,
     columns: u16,
-    next_letter: Option<Letter>,
     label: Option<Label>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrefixEntry {
+    at: ScreenPos,
+    columns: u16,
+    second: Letter,
+}
+
+#[derive(Clone, Debug)]
+enum FlashStage {
+    Empty,
+    Typing {
+        typed: TypedChars,
+        entries: Vec<FlashEntry>,
+    },
+    Prefix {
+        typed: TypedChars,
+        lead: Letter,
+        first: PrefixEntry,
+        rest: Vec<PrefixEntry>,
+        all_entries: Vec<FlashEntry>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct TextFlash {
-    rows: Vec<Vec<Shows>>,
+    rows: Vec<VisualRow>,
     origin: ScreenPos,
-    typed: String,
-    entries: Vec<FlashEntry>,
-    lead: Option<Letter>,
+    stage: FlashStage,
 }
 
 impl TextFlash {
     #[must_use]
-    pub fn open(rows: Vec<Vec<Shows>>, origin: ScreenPos) -> Self {
-        assert!(
-            rows.len() <= usize::from(SIDE_MAX),
-            "TextFlash rows {} exceed SIDE_MAX ({SIDE_MAX})",
-            rows.len()
-        );
-        for line in &rows {
-            assert!(
-                row_column_width(line).is_some(),
-                "TextFlash row width exceeds SIDE_MAX ({SIDE_MAX})"
-            );
+    pub fn open(rows: Vec<VisualRow>, origin: ScreenPos) -> Option<Self> {
+        if rows.len() > usize::from(SIDE_MAX) {
+            return None;
         }
-        Self {
+        Some(Self {
             rows,
             origin,
-            typed: String::new(),
-            entries: Vec::new(),
-            lead: None,
-        }
+            stage: FlashStage::Empty,
+        })
     }
 
     #[cfg_attr(
@@ -1457,58 +1740,86 @@ impl TextFlash {
     )]
     #[must_use]
     pub(crate) fn from_screen(screen: &Screen, origin: ScreenPos) -> Self {
-        let rows: Vec<Vec<Shows>> = screen
+        let rows: Vec<VisualRow> = screen
             .lines()
             .iter()
-            .map(|row| {
-                row.glyphs()
-                    .iter()
-                    .map(|glyph| glyph.shows.clone())
-                    .collect()
-            })
+            .map(VisualRow::from_attached_row)
             .collect();
-        Self::open(rows, origin)
+        Self::open(rows, origin).expect("a screen's rows are at most SIDE_MAX")
     }
 
     #[must_use]
     pub fn typed(&self) -> &str {
-        &self.typed
+        match &self.stage {
+            FlashStage::Empty => "",
+            FlashStage::Typing { typed, .. } | FlashStage::Prefix { typed, .. } => typed.as_str(),
+        }
     }
 
     #[must_use]
     pub const fn lead(&self) -> Option<Letter> {
-        self.lead
-    }
-
-    fn entry_match(&self, entry: &FlashEntry) -> Option<FlashMatch> {
-        let badge = match (self.lead, entry.label) {
-            (None, label) => label.map(Badge::from_label),
-            (Some(lead), Some(Label::Two(first, second))) if first == lead => {
-                Some(Badge::Second { first, second })
-            }
-            (Some(_), _) => return None,
-        };
-        Some(FlashMatch {
-            at: entry.at,
-            columns: entry.columns,
-            badge,
-        })
+        match &self.stage {
+            FlashStage::Empty | FlashStage::Typing { .. } => None,
+            FlashStage::Prefix { lead, .. } => Some(*lead),
+        }
     }
 
     #[must_use]
     pub fn matches(&self) -> Vec<FlashMatch> {
-        self.entries
-            .iter()
-            .filter_map(|entry| self.entry_match(entry))
-            .collect()
+        match &self.stage {
+            FlashStage::Empty => Vec::new(),
+            FlashStage::Typing { entries, .. } => entries
+                .iter()
+                .map(|entry| FlashMatch {
+                    at: entry.at,
+                    columns: entry.columns,
+                    badge: entry.label.map(Badge::from_label),
+                })
+                .collect(),
+            FlashStage::Prefix {
+                lead, first, rest, ..
+            } => std::iter::once(first)
+                .chain(rest.iter())
+                .map(|entry| FlashMatch {
+                    at: entry.at,
+                    columns: entry.columns,
+                    badge: Some(Badge::Second {
+                        first: *lead,
+                        second: entry.second,
+                    }),
+                })
+                .collect(),
+        }
     }
 
     #[must_use]
     pub fn match_at(&self, at: ScreenPos) -> Option<FlashMatch> {
-        self.entries
-            .iter()
-            .find(|entry| entry.at == at)
-            .and_then(|entry| self.entry_match(entry))
+        match &self.stage {
+            FlashStage::Empty => None,
+            FlashStage::Typing { entries, .. } => {
+                entries
+                    .iter()
+                    .find(|entry| entry.at == at)
+                    .map(|entry| FlashMatch {
+                        at: entry.at,
+                        columns: entry.columns,
+                        badge: entry.label.map(Badge::from_label),
+                    })
+            }
+            FlashStage::Prefix {
+                lead, first, rest, ..
+            } => std::iter::once(first)
+                .chain(rest.iter())
+                .find(|entry| entry.at == at)
+                .map(|entry| FlashMatch {
+                    at: entry.at,
+                    columns: entry.columns,
+                    badge: Some(Badge::Second {
+                        first: *lead,
+                        second: entry.second,
+                    }),
+                }),
+        }
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> FlashOutcome {
@@ -1534,157 +1845,204 @@ impl TextFlash {
     }
 
     pub fn backspace(&mut self) -> FlashOutcome {
-        if self.lead.take().is_some() {
-            self.assert_invariants();
-            return FlashOutcome::Stay;
+        match std::mem::replace(&mut self.stage, FlashStage::Empty) {
+            FlashStage::Empty => FlashOutcome::Cancel,
+            FlashStage::Prefix {
+                typed, all_entries, ..
+            } => {
+                self.stage = FlashStage::Typing {
+                    typed,
+                    entries: all_entries,
+                };
+                FlashOutcome::Stay
+            }
+            FlashStage::Typing { typed, .. } => {
+                match typed.chars {
+                    FlashChars::One(_) => {
+                        self.stage = FlashStage::Empty;
+                    }
+                    FlashChars::Two(first, _) => {
+                        let next_typed = TypedChars::one(first);
+                        let entries =
+                            compute_flash_entries(&self.rows, self.origin, next_typed, None);
+                        self.stage = FlashStage::Typing {
+                            typed: next_typed,
+                            entries,
+                        };
+                    }
+                }
+                FlashOutcome::Stay
+            }
         }
-        if self.typed.pop().is_none() {
-            return FlashOutcome::Cancel;
-        }
-        self.recompute(false);
-        FlashOutcome::Stay
     }
 
     pub fn push_char(&mut self, character: char) -> FlashOutcome {
         if character.is_control() {
             return FlashOutcome::Stay;
         }
-        if let Some(lead) = self.lead {
-            let Some(second_key) = Letter::from_ascii(character) else {
-                return FlashOutcome::Stay;
-            };
-            let found = self.entries.iter().find(|entry| {
-                matches!(
-                    entry.label,
-                    Some(Label::Two(first, second)) if first == lead && second == second_key
-                )
-            });
-            return match found {
-                Some(entry) => FlashOutcome::Jump(entry.at),
-                None => FlashOutcome::Stay,
-            };
-        }
-
-        if !self.typed.is_empty()
-            && let Some(key_letter) = Letter::from_ascii(character)
-        {
-            if let Some(entry) = self
-                .entries
-                .iter()
-                .find(|entry| entry.label == Some(Label::One(key_letter)))
-            {
-                return FlashOutcome::Jump(entry.at);
+        match &self.stage {
+            FlashStage::Prefix { first, rest, .. } => {
+                let Some(second_key) = Letter::from_ascii(character) else {
+                    return FlashOutcome::Stay;
+                };
+                let found = std::iter::once(first)
+                    .chain(rest.iter())
+                    .find(|entry| entry.second == second_key);
+                match found {
+                    Some(entry) => FlashOutcome::Jump(entry.at),
+                    None => FlashOutcome::Stay,
+                }
             }
-            let has_prefix = self.entries.iter().any(
-                |entry| matches!(entry.label, Some(Label::Two(first, _)) if first == key_letter),
-            );
-            if has_prefix {
-                self.lead = Some(key_letter);
-                self.assert_invariants();
-                return FlashOutcome::Stay;
+            FlashStage::Empty => {
+                let next_typed = TypedChars::one(character);
+                let entries = compute_flash_entries(&self.rows, self.origin, next_typed, None);
+                self.stage = FlashStage::Typing {
+                    typed: next_typed,
+                    entries,
+                };
+                FlashOutcome::Stay
+            }
+            FlashStage::Typing { typed, entries } => {
+                if let Some(key_letter) = Letter::from_ascii(character) {
+                    if let Some(entry) = entries
+                        .iter()
+                        .find(|entry| entry.label == Some(Label::One(key_letter)))
+                    {
+                        return FlashOutcome::Jump(entry.at);
+                    }
+                    let mut prefix_hits = entries.iter().filter_map(|entry| match entry.label {
+                        Some(Label::Two(first, second)) if first == key_letter => {
+                            Some(PrefixEntry {
+                                at: entry.at,
+                                columns: entry.columns,
+                                second,
+                            })
+                        }
+                        _ => None,
+                    });
+                    if let Some(first) = prefix_hits.next() {
+                        let rest: Vec<PrefixEntry> = prefix_hits.collect();
+                        let typed = *typed;
+                        let FlashStage::Typing {
+                            entries: all_entries,
+                            ..
+                        } = std::mem::replace(&mut self.stage, FlashStage::Empty)
+                        else {
+                            unreachable!("matched FlashStage::Typing above");
+                        };
+                        self.stage = FlashStage::Prefix {
+                            typed,
+                            lead: key_letter,
+                            first,
+                            rest,
+                            all_entries,
+                        };
+                        return FlashOutcome::Stay;
+                    }
+                }
+                if !typed.is_two() {
+                    let next_typed = TypedChars::two(typed.first_char(), character);
+                    let next_entries =
+                        compute_flash_entries(&self.rows, self.origin, next_typed, Some(entries));
+                    self.stage = FlashStage::Typing {
+                        typed: next_typed,
+                        entries: next_entries,
+                    };
+                }
+                FlashOutcome::Stay
             }
         }
-
-        if self.typed.chars().count() < TEXT_FLASH_CHARS_MAX {
-            let preserve = !self.typed.is_empty();
-            self.typed.push(character);
-            self.recompute(preserve);
-        }
-        self.assert_invariants();
-        FlashOutcome::Stay
     }
 
     fn enter(&self) -> FlashOutcome {
-        if self.lead.is_some() {
-            return FlashOutcome::Stay;
-        }
-        match self.entries.first() {
-            Some(entry) => FlashOutcome::Jump(entry.at),
-            None => FlashOutcome::Stay,
-        }
-    }
-
-    fn recompute(&mut self, preserve: bool) {
-        assert!(self.rows.len() <= usize::from(SIDE_MAX));
-        let previous: HashMap<ScreenPos, Label> = if preserve {
-            self.entries
-                .iter()
-                .filter_map(|entry| entry.label.map(|label| (entry.at, label)))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        self.entries.clear();
-        self.lead = None;
-        if self.typed.is_empty() {
-            self.assert_invariants();
-            return;
-        }
-        let needle: Vec<char> = self.typed.chars().collect();
-        assert_ne!(needle.len(), 0);
-        assert!(needle.len() <= TEXT_FLASH_CHARS_MAX);
-        let case_sensitive = needle.iter().any(|character| character.is_uppercase());
-        let origin = self.origin;
-        let mut found = Vec::with_capacity(TEXT_FLASH_MATCHES_MAX);
-        for (row_index, glyphs) in self.rows.iter().enumerate() {
-            let row = u16::try_from(row_index).expect("rows len fits in SIDE_MAX <= u16::MAX");
-            collect_row_flash_matches(row, glyphs, &needle, case_sensitive, &mut found);
-            if found.len() >= FLASH_CANDIDATES_MAX {
-                found.sort_by_key(|entry| (manhattan_distance(entry.at, origin), entry.at));
-                found.truncate(TEXT_FLASH_MATCHES_MAX);
-            }
-        }
-        found.sort_by_key(|entry| (manhattan_distance(entry.at, origin), entry.at));
-        if found.len() > TEXT_FLASH_MATCHES_MAX {
-            found.truncate(TEXT_FLASH_MATCHES_MAX);
-        }
-        let allow_more_typing = needle.len() < TEXT_FLASH_CHARS_MAX;
-        let mut excluded = 0u32;
-        if allow_more_typing {
-            for entry in &found {
-                if let Some(next_letter) = entry.next_letter {
-                    excluded |= next_letter.bit();
-                }
-            }
-        }
-        let preserved: Vec<Option<Label>> = if previous.is_empty() {
-            Vec::new()
-        } else {
-            found
-                .iter()
-                .map(|entry| previous.get(&entry.at).copied())
-                .collect()
-        };
-        let labels = assign_labels(found.len(), excluded, &preserved);
-        assert_eq!(found.len(), labels.len());
-        for (entry, label) in found.iter_mut().zip(labels) {
-            entry.label = label;
-        }
-        self.entries = found;
-        self.assert_invariants();
-    }
-
-    fn assert_invariants(&self) {
-        assert!(self.rows.len() <= usize::from(SIDE_MAX));
-        assert!(self.typed.chars().count() <= TEXT_FLASH_CHARS_MAX);
-        assert!(self.entries.len() <= TEXT_FLASH_MATCHES_MAX);
-        if let Some(lead) = self.lead {
-            assert!(
-                self.entries.iter().any(
-                    |entry| matches!(entry.label, Some(Label::Two(first, _)) if first == lead)
-                ),
-                "active flash prefix always has a matching two-letter label"
-            );
+        match &self.stage {
+            FlashStage::Empty | FlashStage::Prefix { .. } => FlashOutcome::Stay,
+            FlashStage::Typing { entries, .. } => match entries.first() {
+                Some(entry) => FlashOutcome::Jump(entry.at),
+                None => FlashOutcome::Stay,
+            },
         }
     }
 }
 
+struct FlashCandidate {
+    at: ScreenPos,
+    columns: u16,
+    next_letter: Option<Letter>,
+}
+
+fn compute_flash_entries(
+    rows: &[VisualRow],
+    origin: ScreenPos,
+    typed: TypedChars,
+    previous_entries: Option<&[FlashEntry]>,
+) -> Vec<FlashEntry> {
+    assert!(rows.len() <= usize::from(SIDE_MAX));
+    let previous: HashMap<ScreenPos, Label> = previous_entries
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.label.map(|label| (entry.at, label)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let needle_buf = match typed.chars {
+        FlashChars::One(first) => ([first, '\0'], 1usize),
+        FlashChars::Two(first, second) => ([first, second], 2usize),
+    };
+    let needle = &needle_buf.0[..needle_buf.1];
+    let case_sensitive = typed.case_sensitive();
+    let mut found = Vec::with_capacity(TEXT_FLASH_MATCHES_MAX);
+    for (row_index, row_glyphs) in rows.iter().enumerate() {
+        let row = u16::try_from(row_index).expect("rows len fits in SIDE_MAX <= u16::MAX");
+        collect_row_flash_matches(row, row_glyphs, needle, case_sensitive, &mut found);
+        if found.len() >= FLASH_CANDIDATES_MAX {
+            found.sort_by_key(|entry| (manhattan_distance(entry.at, origin), entry.at));
+            found.truncate(TEXT_FLASH_MATCHES_MAX);
+        }
+    }
+    found.sort_by_key(|entry| (manhattan_distance(entry.at, origin), entry.at));
+    if found.len() > TEXT_FLASH_MATCHES_MAX {
+        found.truncate(TEXT_FLASH_MATCHES_MAX);
+    }
+    let allow_more_typing = !typed.is_two();
+    let mut excluded = 0u32;
+    if allow_more_typing {
+        for entry in &found {
+            if let Some(next_letter) = entry.next_letter {
+                excluded |= next_letter.bit();
+            }
+        }
+    }
+    let preserved: Vec<Option<Label>> = if previous.is_empty() {
+        Vec::new()
+    } else {
+        found
+            .iter()
+            .map(|entry| previous.get(&entry.at).copied())
+            .collect()
+    };
+    let labels = assign_labels(found.len(), excluded, &preserved);
+    assert_eq!(found.len(), labels.len());
+    let entries: Vec<FlashEntry> = found
+        .into_iter()
+        .zip(labels)
+        .map(|(candidate, label)| FlashEntry {
+            at: candidate.at,
+            columns: candidate.columns,
+            label,
+        })
+        .collect();
+    assert!(entries.len() <= TEXT_FLASH_MATCHES_MAX);
+    entries
+}
+
 fn collect_row_flash_matches(
     row: u16,
-    glyphs: &[Shows],
+    glyphs: &VisualRow,
     needle: &[char],
     case_sensitive: bool,
-    out: &mut Vec<FlashEntry>,
+    out: &mut Vec<FlashCandidate>,
 ) {
     assert_ne!(needle.len(), 0);
     assert!(needle.len() <= TEXT_FLASH_CHARS_MAX);
@@ -1705,11 +2063,7 @@ fn collect_row_flash_matches(
         if matched {
             let start_column = chars[index].column;
             let last_char = &chars[index + needle.len() - 1];
-            let end_column = last_char
-                .column
-                .checked_add(last_char.cell_width)
-                .expect("row width does not overflow u16");
-            assert!(end_column <= SIDE_MAX);
+            let end_column = last_char.column + last_char.cell_width;
             assert!(end_column > start_column);
             let columns = end_column - start_column;
             let mut after = index + needle.len();
@@ -1720,11 +2074,10 @@ fn collect_row_flash_matches(
             let next_letter = chars
                 .get(after)
                 .and_then(|next| Letter::from_ascii(next.character));
-            out.push(FlashEntry {
+            out.push(FlashCandidate {
                 at: ScreenPos::new(row, start_column),
                 columns,
                 next_letter,
-                label: None,
             });
             index = after;
         } else {
@@ -1787,6 +2140,10 @@ mod tests {
         row
     }
 
+    fn visual_row(columns: u16, text: &str) -> VisualRow {
+        VisualRow::new(shows_row(columns, text), Side::new(columns).unwrap()).unwrap()
+    }
+
     fn buffer_from_lines(columns: u16, screen_rows: u16, lines: &[&str]) -> LinesBuffer {
         let rows: Vec<Vec<Shows>> = lines.iter().map(|line| shows_row(columns, line)).collect();
         LinesBuffer::new(columns, screen_rows, rows).unwrap()
@@ -1822,11 +2179,7 @@ mod tests {
             .collect();
         let frame = Frame::new(terminal, size, Rows::Whole(frame_lines), None, false)
             .unwrap()
-            .with_scrollback(Scrollback {
-                kept: scrollback,
-                back: scrolled_back,
-            })
-            .unwrap();
+            .with_scrollback(Scrollback::new(scrollback, scrolled_back).unwrap());
         let mut screens = BTreeMap::new();
         Screen::apply(&mut screens, frame).unwrap();
         screens.remove(&terminal).unwrap()
@@ -1860,7 +2213,7 @@ mod tests {
         assert_eq!(up_scrolls.scrolled_back, 1);
         assert_eq!(up_scrolls.scroll_delta, 1);
         assert_eq!(up_scrolls.scroll_event(), Some(api::Scroll { back: 1 }));
-        assert_eq!(cursor.screen_pos(), Some(ScreenPos::new(0, 7)));
+        assert_eq!(cursor.screen_pos(), ScreenPos::new(0, 7));
 
         for _ in 0..3 {
             let outcome = cursor.motion(Motion::Down, &buffer).unwrap();
@@ -2095,16 +2448,24 @@ mod tests {
         let lines: Vec<String> = (0..12).map(|i| format!("row-{i:02} content")).collect();
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let buffer = buffer_from_lines(20, 4, &refs);
-        let fetches = Cell::new(0u32);
-        let paged = PagedRows::new(20, 12, 4, |from, count| {
-            fetches.set(fetches.get() + 1);
-            let start = usize::try_from(from).unwrap();
-            let end = (start + usize::try_from(count).unwrap()).min(12);
-            Ok((start..end).map(|i| shows_row(20, refs[i])).collect())
-        })
-        .unwrap();
-
         let viewport = buffer.viewport(0).unwrap();
+        let fetches = Cell::new(0u32);
+        let paged = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |from, count, _epoch| {
+                fetches.set(fetches.get() + 1);
+                let start = usize::try_from(from).unwrap();
+                let end = (start + count.as_usize()).min(12);
+                Ok(PageFetch::Rows {
+                    size: viewport.size(),
+                    scrollback: viewport.scrollback(),
+                    epoch: 7,
+                    rows: (start..end).map(|i| visual_row(20, refs[i])).collect(),
+                })
+            },
+        );
+
         let mut cursor = VisualCursor::at(viewport, Pos::new(10, 5));
         cursor.start_selection(SelectionKind::Char);
         cursor.motion(Motion::Top, &paged).unwrap();
@@ -2135,6 +2496,13 @@ mod tests {
         );
 
         cursor.toggle_selection(SelectionKind::Line);
+        assert_eq!(
+            cursor.selection().unwrap().normalized(),
+            NormalizedSelection::Line {
+                first_row: 1,
+                last_row: 10,
+            }
+        );
         let line_selected = cursor.selected_text(&paged).unwrap().unwrap();
         let expected_lines: Vec<&str> = (1..=10).map(|i| refs[i]).collect();
         assert_eq!(line_selected, expected_lines.join("\n"));
@@ -2254,10 +2622,10 @@ mod tests {
 
     #[test]
     fn text_flash_overflows_to_two_letter_labels_and_handles_prefix_and_backspace() {
-        let rows: Vec<Vec<Shows>> = (0..4)
-            .map(|_| shows_row(20, "x x x x x x x x x x"))
+        let rows: Vec<VisualRow> = (0..4)
+            .map(|_| visual_row(20, "x x x x x x x x x x"))
             .collect();
-        let mut flash = TextFlash::open(rows, ScreenPos::new(0, 0));
+        let mut flash = TextFlash::open(rows, ScreenPos::new(0, 0)).unwrap();
         assert_eq!(flash.push_char('x'), FlashOutcome::Stay);
         let matches = flash.matches();
         assert_eq!(matches.len(), 40);
@@ -2285,7 +2653,8 @@ mod tests {
             FlashOutcome::Jump(two_letter.0)
         );
 
-        let mut cancel_flash = TextFlash::open(vec![shows_row(8, "abc")], ScreenPos::new(0, 0));
+        let mut cancel_flash =
+            TextFlash::open(vec![visual_row(8, "abc")], ScreenPos::new(0, 0)).unwrap();
         assert_eq!(cancel_flash.backspace(), FlashOutcome::Cancel);
         assert_eq!(
             cancel_flash.key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
@@ -2300,6 +2669,11 @@ mod tests {
             cancel_flash.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             FlashOutcome::Jump(ScreenPos::new(0, 1))
         );
+
+        let too_many_rows: Vec<VisualRow> = (0..=usize::from(SIDE_MAX))
+            .map(|_| visual_row(4, "a"))
+            .collect();
+        assert!(TextFlash::open(too_many_rows, ScreenPos::new(0, 0)).is_none());
     }
 
     #[test]
@@ -2313,15 +2687,20 @@ mod tests {
 
         let fetches = Cell::new(0u32);
         let total = u32::try_from(CACHED_PAGES_MAX + 4).unwrap();
-        let paged = PagedRows::new(4, total, 1, |from, count| {
-            assert_eq!(count, 1);
+        let paged_viewport = Viewport::new(4, 1, total - 1, 0).unwrap();
+        let paged = PagedRows::new(paged_viewport, ReadRowsCount::ONE, |from, count, _epoch| {
+            assert_eq!(count, ReadRowsCount::ONE);
             fetches.set(fetches.get() + 1);
-            Ok(vec![shows_row(4, &format!("{from:04}"))])
-        })
-        .unwrap();
+            Ok(PageFetch::Rows {
+                size: paged_viewport.size(),
+                scrollback: paged_viewport.scrollback(),
+                epoch: 1,
+                rows: vec![visual_row(4, &format!("{from:04}"))],
+            })
+        });
         for row in 0..total {
             assert_eq!(
-                slice_row_text(paged.row(row).unwrap().unwrap().as_ref(), 0, u16::MAX),
+                slice_row_text(paged.row(row).unwrap().unwrap().as_ref(), ColumnSpan::Full),
                 format!("{row:04}")
             );
         }
@@ -2339,88 +2718,173 @@ mod tests {
     }
 
     #[test]
+    fn failed_motion_and_search_keep_cursor_atomic_and_in_viewport() {
+        let viewport = Viewport::new(8, 4, 10, 0).unwrap();
+        let failing = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |_from, _count, _epoch| Err("mux disconnected".to_owned()),
+        );
+
+        let mut cursor = VisualCursor::enter(viewport, Some(ScreenPos::new(0, 2)));
+        assert_eq!(cursor.pos(), Pos::new(10, 2));
+        assert_eq!(cursor.screen_pos(), ScreenPos::new(0, 2));
+
+        assert!(cursor.motion(Motion::Up, &failing).is_err());
+        assert_eq!(cursor.pos(), Pos::new(10, 2));
+        assert_eq!(cursor.screen_pos(), ScreenPos::new(0, 2));
+        assert_eq!(cursor.viewport(), viewport);
+
+        assert!(cursor.motion(Motion::HalfPageUp, &failing).is_err());
+        assert_eq!(cursor.pos(), Pos::new(10, 2));
+        assert_eq!(cursor.viewport().scrolled_back(), 0);
+
+        let scrolled_vp = Viewport::new(8, 4, 10, 4).unwrap();
+        let mut scrolled_cursor = VisualCursor::enter(scrolled_vp, Some(ScreenPos::new(3, 2)));
+        assert!(scrolled_cursor.motion(Motion::Down, &failing).is_err());
+        assert_eq!(scrolled_cursor.pos(), Pos::new(9, 2));
+        assert_eq!(scrolled_cursor.viewport(), scrolled_vp);
+
+        assert!(
+            scrolled_cursor
+                .motion(Motion::HalfPageDown, &failing)
+                .is_err()
+        );
+        assert_eq!(scrolled_cursor.pos(), Pos::new(9, 2));
+        assert_eq!(scrolled_cursor.viewport(), scrolled_vp);
+
+        assert!(scrolled_cursor.search_forward("needle", &failing).is_err());
+        assert_eq!(scrolled_cursor.search_query(), None);
+        assert_eq!(scrolled_cursor.pos(), Pos::new(9, 2));
+
+        let reset = scrolled_cursor.to_bottom();
+        assert_eq!(reset.scrolled_back, 0);
+        assert_eq!(scrolled_cursor.screen_pos(), ScreenPos::new(3, 0));
+    }
+
+    #[test]
+    fn paged_rows_rejects_stale_epoch_and_mismatched_geometry() {
+        let viewport = Viewport::new(8, 4, 12, 0).unwrap();
+        let current_epoch = Cell::new(1u64);
+        let paged = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |from, count, expected_epoch| {
+                let epoch = current_epoch.get();
+                if expected_epoch.is_some_and(|expected| expected != epoch) {
+                    return Ok(PageFetch::Changed);
+                }
+                let rows = (from..from + count.get())
+                    .map(|idx| visual_row(8, &format!("r{idx:02}")))
+                    .collect();
+                Ok(PageFetch::Rows {
+                    size: viewport.size(),
+                    scrollback: viewport.scrollback(),
+                    epoch,
+                    rows,
+                })
+            },
+        );
+        assert_eq!(
+            slice_row_text(paged.row(0).unwrap().unwrap().as_ref(), ColumnSpan::Full),
+            "r00"
+        );
+        assert_eq!(paged.epoch(), Some(1));
+
+        current_epoch.set(2);
+        assert_eq!(paged.row(4), Err(RowError::StaleSnapshot));
+        assert_eq!(paged.epoch(), None);
+
+        let resized = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |_from, _count, _epoch| {
+                Ok(PageFetch::Rows {
+                    size: Size::of(12, 4).unwrap(),
+                    scrollback: 12,
+                    epoch: 3,
+                    rows: vec![visual_row(12, "wider")],
+                })
+            },
+        );
+        assert_eq!(resized.row(0), Err(RowError::StaleSnapshot));
+    }
+
+    #[test]
     fn boundaries_reject_overflow_and_surface_fetch_errors_without_retrying() {
         assert_eq!(Viewport::new(SIDE_MAX + 1, 4, 0, 0), None);
         assert_eq!(Viewport::new(4, SIDE_MAX + 1, 0, 0), None);
-        assert_eq!(Viewport::new(4, 4, u32::MAX, 0), None);
+        assert_eq!(Viewport::new(4, 4, MUX_SCROLLBACK_ROWS_MAX + 1, 0), None);
+        assert_eq!(Scrollback::new(MUX_SCROLLBACK_ROWS_MAX + 1, 0), None);
+        assert_eq!(Scrollback::new(3, 4), None);
+        assert_eq!(ColumnRange::new(5, 2), None);
+        assert!(ColumnRange::new(2, 5).is_some());
+
+        assert_eq!(signed_scroll_delta(0, MUX_SCROLLBACK_ROWS_MAX), i32::MAX);
+        assert_eq!(signed_scroll_delta(MUX_SCROLLBACK_ROWS_MAX, 0), -i32::MAX);
 
         let overflow_response = api::ReadRowsResponse {
             size: Some(api::Size {
                 columns: 4,
                 rows: 4,
             }),
-            scrollback: u32::MAX - 2,
+            scrollback: MUX_SCROLLBACK_ROWS_MAX + 1,
             from: 0,
             lines: Vec::new(),
+            epoch: 1,
         };
         assert!(RowsRead::heard(overflow_response).is_err());
-
-        let terminal = TerminalKey {
-            id: NonZeroU32::new(1).unwrap(),
-            made: OwnMade::from_nanos(1),
-        };
-        let size = Size::of(4, 2).unwrap();
-        let empty_line = |size: Size| {
-            let glyphs = shows_row(size.columns.get(), "")
-                .into_iter()
-                .map(|shows| Glyph {
-                    shows,
-                    style: Style::PLAIN,
-                })
-                .collect();
-            Line::new(glyphs, Ending::Here, size.columns).unwrap()
-        };
-        let frame = Frame::new(
-            terminal,
-            size,
-            Rows::Whole(vec![empty_line(size), empty_line(size)]),
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(
-            frame
-                .with_scrollback(Scrollback {
-                    kept: u32::MAX,
-                    back: 0,
-                })
-                .is_err()
-        );
 
         assert_eq!(step_row_forward(u32::MAX - 1, 1, u32::MAX), 0);
         assert_eq!(step_row_forward(u32::MAX - 1, 2, u32::MAX), 1);
         assert_eq!(step_row_backward(0, 1, u32::MAX), u32::MAX - 1);
         assert_eq!(step_row_backward(1, 2, u32::MAX), u32::MAX - 1);
 
-        let fetches = Cell::new(0u32);
-        let failing = PagedRows::new(8, 20, 4, |_from, _count| {
-            fetches.set(fetches.get() + 1);
-            Err("mux disconnected".to_owned())
-        })
-        .unwrap();
         let viewport = Viewport::new(8, 4, 16, 0).unwrap();
+        let fetches = Cell::new(0u32);
+        let failing = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |_from, _count, _epoch| {
+                fetches.set(fetches.get() + 1);
+                Err("mux disconnected".to_owned())
+            },
+        );
         let mut cursor = VisualCursor::enter(viewport, None);
         assert!(cursor.search_forward("needle", &failing).is_err());
         assert_eq!(fetches.get(), 1, "search stops on first fetch error");
         cursor.start_selection(SelectionKind::Line);
         assert!(cursor.selected_text(&failing).is_err());
 
-        let oversized = PagedRows::new(8, 4, 2, |_from, _count| {
-            Ok(vec![
-                shows_row(8, "a"),
-                shows_row(8, "b"),
-                shows_row(8, "c"),
-            ])
-        })
-        .unwrap();
-        assert!(oversized.row(0).is_err());
+        let small_vp = Viewport::new(8, 4, 0, 0).unwrap();
+        let oversized = PagedRows::new(
+            small_vp,
+            ReadRowsCount::new(2).unwrap(),
+            |_from, _count, _epoch| {
+                Ok(PageFetch::Rows {
+                    size: small_vp.size(),
+                    scrollback: 0,
+                    epoch: 1,
+                    rows: vec![visual_row(8, "a"), visual_row(8, "b"), visual_row(8, "c")],
+                })
+            },
+        );
+        assert!(matches!(oversized.row(0), Err(RowError::Read(_))));
 
         let partial_fetches = Cell::new(0u32);
-        let partial = PagedRows::new(8, 4, 4, |_from, _count| {
-            partial_fetches.set(partial_fetches.get() + 1);
-            Ok(Vec::new())
-        })
-        .unwrap();
+        let partial = PagedRows::new(
+            small_vp,
+            ReadRowsCount::new(4).unwrap(),
+            |_from, _count, _epoch| {
+                partial_fetches.set(partial_fetches.get() + 1);
+                Ok(PageFetch::Rows {
+                    size: small_vp.size(),
+                    scrollback: 0,
+                    epoch: 1,
+                    rows: Vec::new(),
+                })
+            },
+        );
         assert_eq!(partial.row(0).unwrap(), None);
         assert_eq!(partial.row(0).unwrap(), None);
         assert_eq!(

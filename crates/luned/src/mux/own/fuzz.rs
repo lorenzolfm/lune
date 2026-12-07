@@ -432,6 +432,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
             ],
             ending: api::Ending::Here.into(),
         }],
+        epoch: 1,
     }
     .encode_to_vec();
     let decoded_read_rows = api::ReadRowsResponse::decode(read_rows_bytes.as_slice()).unwrap();
@@ -661,13 +662,15 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
         if let Ok(response) = api::ReadRowsResponse::decode(bytes)
             && let Ok(read) = RowsRead::heard(response)
         {
-            let (columns, rows) = read.size.get();
+            let (columns, rows) = read.size().get();
             assert!((1..=SIDE_MAX).contains(&columns));
             assert!((1..=SIDE_MAX).contains(&rows));
-            assert!(read.scrollback.checked_add(u32::from(rows)).is_some());
-            assert!(read.lines.len() <= usize::try_from(lune_protocol::MUX_READ_ROWS_MAX).unwrap());
-            for line in &read.lines {
-                assert_line_bounds(line, read.size.columns.get(), wire_len);
+            assert!(read.scrollback() <= lune_protocol::MUX_SCROLLBACK_ROWS_MAX);
+            assert!(
+                read.lines().len() <= usize::try_from(lune_protocol::MUX_READ_ROWS_MAX).unwrap()
+            );
+            for line in read.lines() {
+                assert_line_bounds(line, read.size().columns.get(), wire_len);
             }
         }
     }

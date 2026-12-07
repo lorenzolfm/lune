@@ -79,6 +79,7 @@ impl mux_server::Mux for Service {
             terminal,
             from,
             count,
+            expected_epoch,
         } = ReadRows::parse(request.into_inner())?;
         let handle = self.mux.terminal(terminal)?;
         let (answer, answered) = oneshot::channel();
@@ -86,6 +87,7 @@ impl mux_server::Mux for Service {
             .send(ToTerminal::ReadRows {
                 from,
                 count,
+                expected_epoch,
                 answer,
             })
             .await;

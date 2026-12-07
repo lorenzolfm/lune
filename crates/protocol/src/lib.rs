@@ -1,3 +1,5 @@
+use std::fmt;
+use std::num::NonZeroU16;
 use std::time::Duration;
 
 pub mod agent_status;
@@ -103,6 +105,47 @@ pub const MUX_READ_ROWS_MAX: u32 = 512;
 
 pub const MUX_READ_ROWS_BYTES_MAX: usize = 8 * 1024 * 1024;
 
+pub const MUX_SCROLLBACK_ROWS_MAX: u32 = i32::MAX as u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReadRowsCount(NonZeroU16);
+
+impl ReadRowsCount {
+    pub const ONE: Self = Self(NonZeroU16::MIN);
+
+    pub const MAX: Self = Self(
+        NonZeroU16::new(MUX_READ_ROWS_MAX as u16)
+            .expect("MUX_READ_ROWS_MAX is positive and fits in u16"),
+    );
+
+    #[must_use]
+    pub const fn new(count: u32) -> Option<Self> {
+        if count == 0 || count > MUX_READ_ROWS_MAX {
+            return None;
+        }
+        match NonZeroU16::new(count as u16) {
+            Some(count) => Some(Self(count)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get() as u32
+    }
+
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0.get() as usize
+    }
+}
+
+impl fmt::Display for ReadRowsCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 pub const RPC_MESSAGE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 pub const LISTING_CHILDREN_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -143,8 +186,10 @@ const _: () = assert!(
     MUX_ENV_VARS_MAX * (MUX_ENV_NAME_BYTES_MAX + MUX_ENV_VALUE_BYTES_MAX) < RPC_MESSAGE_BYTES_MAX
 );
 const _: () = assert!(MUX_READ_ROWS_MAX > 0);
+const _: () = assert!(MUX_READ_ROWS_MAX <= u16::MAX as u32);
 const _: () = assert!(MUX_READ_ROWS_BYTES_MAX > 0);
 const _: () = assert!(MUX_READ_ROWS_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
+const _: () = assert!(MUX_SCROLLBACK_ROWS_MAX <= i32::MAX as u32);
 
 #[allow(
     clippy::allow_attributes,

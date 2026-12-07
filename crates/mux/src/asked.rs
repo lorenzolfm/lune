@@ -5,6 +5,7 @@ use std::path::Path;
 
 use libghostty_vt::key::{self as keys, Mods};
 use libghostty_vt::mouse;
+use lune_protocol::ReadRowsCount;
 use lune_protocol::env::{EnvListError, EnvVarError, MuxEnv};
 use lune_protocol::made::Made;
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
@@ -319,7 +320,8 @@ impl Dumped {
 pub struct ReadRows {
     pub terminal: TerminalKey,
     pub from: u32,
-    pub count: u32,
+    pub count: ReadRowsCount,
+    pub expected_epoch: Option<u64>,
 }
 
 impl ReadRows {
@@ -328,19 +330,20 @@ impl ReadRows {
             terminal,
             from,
             count,
+            expected_epoch,
         } = request;
         let terminal = TerminalKey::parse("terminal", terminal)?;
+        let from = present("from", from)?;
         if count == 0 {
             return Err(refused("count", "is 0"));
         }
-        if count > READ_ROWS_MAX {
-            return Err(refused("count", format_args!("is over {READ_ROWS_MAX}")));
-        }
-        assert!((1..=READ_ROWS_MAX).contains(&count), "{count} rows");
+        let count = ReadRowsCount::new(count)
+            .ok_or_else(|| refused("count", format_args!("is over {READ_ROWS_MAX}")))?;
         Ok(ReadRows {
             terminal,
             from,
             count,
+            expected_epoch,
         })
     }
 }

@@ -112,8 +112,9 @@ fn corpus() -> Vec<Vec<u8>> {
 
     let read_rows_bytes = api::ReadRowsRequest {
         terminal: Some(valid_key()),
-        from: 0,
+        from: Some(0),
         count: 64,
+        expected_epoch: Some(1),
     }
     .encode_to_vec();
     let decoded_read_rows = api::ReadRowsRequest::decode(read_rows_bytes.as_slice()).unwrap();
@@ -408,7 +409,7 @@ fn fuzz_all_requests(seed: u64, iteration: usize, bytes: &[u8]) {
         if let Ok(request) = api::ReadRowsRequest::decode(bytes)
             && let Ok(read) = ReadRows::parse(request)
         {
-            assert!((1..=READ_ROWS_MAX).contains(&read.count));
+            assert!((1..=READ_ROWS_MAX).contains(&read.count.get()));
         }
     }
     {

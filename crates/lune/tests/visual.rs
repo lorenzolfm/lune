@@ -6,17 +6,17 @@ use std::sync::mpsc as std_mpsc;
 use std::thread;
 
 use lune::visual::{
-    Badge, FlashOutcome, Motion, PagedRows, Pos, RowSource as _, SelectionKind, TextFlash,
-    Viewport, VisualCursor, slice_row_text,
+    Badge, ColumnSpan, FlashOutcome, Motion, PageFetch, PagedRows, Pos, RowError, RowSource as _,
+    SelectionKind, TextFlash, Viewport, VisualCursor, VisualRow, slice_row_text,
 };
 use lune_domain::projects::{Dir, Size};
-use lune_protocol::MUX_READ_ROWS_MAX;
+use lune_protocol::ReadRowsCount;
 use lune_protocol::env::MuxEnv;
 use lune_protocol::tag::Tag;
 use lune_waits::Patience;
 use luned::mux::Runs;
 use luned::mux::own::api::typed;
-use luned::mux::own::frames::{Frame, Line, Rows, Shows};
+use luned::mux::own::frames::{Frame, Line, Rows, Scrollback};
 use luned::mux::own::server::Terminals;
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen};
 use tempfile::TempDir;
@@ -75,22 +75,19 @@ impl Drop for MuxServer {
 
 struct LiveScreen {
     lines: Vec<Line>,
-    scrolled_back: u32,
-    scrollback: u32,
+    scrollback: Scrollback,
 }
 
 impl LiveScreen {
     fn new() -> Self {
         Self {
             lines: Vec::new(),
-            scrolled_back: 0,
-            scrollback: 0,
+            scrollback: Scrollback::ZERO,
         }
     }
 
     fn apply(&mut self, frame: Frame) {
         let parts = frame.into_parts();
-        self.scrolled_back = parts.scrolled_back;
         self.scrollback = parts.scrollback;
         match parts.rows {
             Rows::Whole(lines) => self.lines = lines,
@@ -103,15 +100,12 @@ impl LiveScreen {
     }
 
     fn row_text(&self, row: u16) -> String {
-        let line = &self.lines[usize::from(row)];
-        slice_row_text(line.glyphs().iter().map(|glyph| &glyph.shows), 0, u16::MAX)
+        let visual = VisualRow::from_line(&self.lines[usize::from(row)]);
+        slice_row_text(&visual, ColumnSpan::Full)
     }
 
-    fn visible_shows(&self) -> Vec<Vec<Shows>> {
-        self.lines
-            .iter()
-            .map(|line| line.glyphs().iter().map(|g| g.shows.clone()).collect())
-            .collect()
+    fn visible_rows(&self) -> Vec<VisualRow> {
+        self.lines.iter().map(VisualRow::from_line).collect()
     }
 }
 
@@ -206,22 +200,24 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     wait_frame(&mut rx, &mut live, "terminal prints row30", |screen| {
         screen.lines.len() == 5 && (0..5).any(|row| screen.row_text(row) == "row30 word30 tail")
     });
-    assert!(live.scrollback >= 25, "scrollback is {}", live.scrollback);
-    assert_eq!(live.scrolled_back, 0);
+    assert!(
+        live.scrollback.kept() >= 25,
+        "scrollback is {}",
+        live.scrollback.kept()
+    );
+    assert_eq!(live.scrollback.back(), 0);
 
-    let total_rows = live.scrollback + 5;
-    let paged = PagedRows::new(28, total_rows, MUX_READ_ROWS_MAX, |from, count| {
-        let read = Terminals::read_rows_at(&socket, key, from, count)
-            .map_err(|failure| failure.to_string())?;
-        Ok(read
-            .lines
-            .into_iter()
-            .map(|line| line.glyphs().iter().map(|g| g.shows.clone()).collect())
-            .collect())
-    })
-    .unwrap();
+    let viewport = Viewport::from_parts(size, live.scrollback);
+    let paged = PagedRows::new(
+        viewport,
+        ReadRowsCount::MAX,
+        |from, count, expected_epoch| {
+            let outcome = Terminals::read_rows_at(&socket, key, from, count, expected_epoch)
+                .map_err(|failure| failure.to_string())?;
+            Ok(PageFetch::from_rows_outcome(outcome))
+        },
+    );
 
-    let viewport = Viewport::new(28, 5, live.scrollback, live.scrolled_back).unwrap();
     let mut cursor = VisualCursor::enter(viewport, None);
     let mut sync_scroll = |outcome_scroll: Option<luned::mux::own::api::Scroll>,
                            expected_back: u32,
@@ -229,16 +225,16 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         if let Some(scroll) = outcome_scroll {
             viewer.typed(key, typed::Event::Scroll(scroll));
             wait_frame(&mut rx, live, "viewer scroll follows cursor", |screen| {
-                screen.scrolled_back == expected_back
+                screen.scrollback.back() == expected_back
             });
         }
-        assert_eq!(live.scrolled_back, expected_back);
+        assert_eq!(live.scrollback.back(), expected_back);
     };
 
     let top = cursor.motion(Motion::Top, &paged).unwrap();
     assert_eq!(top.pos, Pos::new(0, 0));
     sync_scroll(top.scroll_event(), top.scrolled_back, &mut live);
-    assert_eq!(live.scrolled_back, live.scrollback);
+    assert_eq!(live.scrollback.back(), live.scrollback.kept());
     assert_eq!(live.row_text(0), "row01 word01 tail");
 
     let down = cursor.motion(Motion::Down, &paged).unwrap();
@@ -267,18 +263,12 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     let found1 = cursor.search_forward("needle", &paged).unwrap().unwrap();
     assert_eq!(found1.pos, Pos::new(4, 6));
     sync_scroll(found1.scroll_event(), found1.scrolled_back, &mut live);
-    assert_eq!(
-        live.row_text(cursor.screen_pos().unwrap().row),
-        "row05 needle alpha"
-    );
+    assert_eq!(live.row_text(cursor.screen_pos().row), "row05 needle alpha");
 
     let found2 = cursor.search_next(&paged).unwrap().unwrap();
     assert_eq!(found2.pos, Pos::new(24, 6));
     sync_scroll(found2.scroll_event(), found2.scrolled_back, &mut live);
-    assert_eq!(
-        live.row_text(cursor.screen_pos().unwrap().row),
-        "row25 needle end"
-    );
+    assert_eq!(live.row_text(cursor.screen_pos().row), "row25 needle end");
 
     let found_prev = cursor.search_prev(&paged).unwrap().unwrap();
     assert_eq!(found_prev.pos, Pos::new(4, 6));
@@ -287,10 +277,7 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         found_prev.scrolled_back,
         &mut live,
     );
-    assert_eq!(
-        live.row_text(cursor.screen_pos().unwrap().row),
-        "row05 needle alpha"
-    );
+    assert_eq!(live.row_text(cursor.screen_pos().row), "row05 needle alpha");
 
     cursor.start_selection(SelectionKind::Char);
     let jumped_next = cursor.search_next(&paged).unwrap().unwrap();
@@ -313,23 +300,23 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     cursor.toggle_selection(SelectionKind::Line);
     let selected_lines = cursor.selected_text(&paged).unwrap().unwrap();
     let expected_lines: Vec<String> = (4u32..=24)
-        .map(|row| slice_row_text(paged.row(row).unwrap().unwrap().as_ref(), 0, u16::MAX))
+        .map(|row| slice_row_text(paged.row(row).unwrap().unwrap().as_ref(), ColumnSpan::Full))
         .collect();
     assert_eq!(selected_lines, expected_lines.join("\n"));
 
     let bottom = cursor.motion(Motion::Bottom, &paged).unwrap();
     sync_scroll(bottom.scroll_event(), bottom.scrolled_back, &mut live);
-    assert_eq!(live.scrolled_back, 0);
+    assert_eq!(live.scrollback.back(), 0);
 
     let top_again = cursor.motion(Motion::Top, &paged).unwrap();
     sync_scroll(top_again.scroll_event(), top_again.scrolled_back, &mut live);
-    assert!(live.scrolled_back > 0);
+    assert!(live.scrollback.back() > 0);
     let reset = cursor.to_bottom();
     sync_scroll(reset.scroll_event(), reset.scrolled_back, &mut live);
-    assert_eq!(live.scrolled_back, 0);
+    assert_eq!(live.scrollback.back(), 0);
     assert_eq!(cursor.selection(), None);
 
-    let mut flash = TextFlash::open(live.visible_shows(), cursor.screen_pos().unwrap());
+    let mut flash = TextFlash::open(live.visible_rows(), cursor.screen_pos()).unwrap();
     assert_eq!(flash.push_char('w'), FlashOutcome::Stay);
     assert_eq!(flash.push_char('o'), FlashOutcome::Stay);
     let flash_matches = flash.matches();
@@ -346,12 +333,34 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         FlashOutcome::Jump(picked.at)
     );
     cursor.jump_to_screen(picked.at);
-    assert_eq!(cursor.screen_pos(), Some(picked.at));
+    assert_eq!(cursor.screen_pos(), picked.at);
     assert_eq!(
         &live.row_text(picked.at.row)
             [usize::from(picked.at.column)..usize::from(picked.at.column) + 2],
         "wo"
     );
+
+    let small_paged = PagedRows::new(
+        viewport,
+        ReadRowsCount::new(4).unwrap(),
+        |from, count, expected_epoch| {
+            let outcome = Terminals::read_rows_at(&socket, key, from, count, expected_epoch)
+                .map_err(|failure| failure.to_string())?;
+            Ok(PageFetch::from_rows_outcome(outcome))
+        },
+    );
+    assert!(small_paged.row(0).unwrap().is_some());
+    assert!(small_paged.epoch().is_some());
+    viewer.typed(
+        key,
+        typed::Event::Paste(luned::mux::own::api::Paste {
+            text: "after-read\n".to_owned(),
+        }),
+    );
+    wait_frame(&mut rx, &mut live, "terminal echoes input", |screen| {
+        (0..5).any(|row| screen.row_text(row).contains("after-read"))
+    });
+    assert_eq!(small_paged.row(4), Err(RowError::StaleSnapshot));
 
     drop(viewer);
     let _ = Terminals::closed_at(&socket, key);

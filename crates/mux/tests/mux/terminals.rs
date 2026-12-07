@@ -796,11 +796,23 @@ fn read_rows_returns_scrollback_and_active_rows_and_validates_count() {
         viewer.show(&[key]).await;
         viewer.until_row(key.id, "line30").await;
 
+        let missing_from = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: None,
+                count: 10,
+                expected_epoch: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_from.code(), tonic::Code::InvalidArgument);
+
         let bad_zero = mux
             .read_rows(api::ReadRowsRequest {
                 terminal: Some(key),
-                from: 0,
+                from: Some(0),
                 count: 0,
+                expected_epoch: None,
             })
             .await
             .unwrap_err();
@@ -809,8 +821,9 @@ fn read_rows_returns_scrollback_and_active_rows_and_validates_count() {
         let bad_over = mux
             .read_rows(api::ReadRowsRequest {
                 terminal: Some(key),
-                from: 0,
+                from: Some(0),
                 count: lune_protocol::MUX_READ_ROWS_MAX + 1,
+                expected_epoch: None,
             })
             .await
             .unwrap_err();
@@ -819,18 +832,43 @@ fn read_rows_returns_scrollback_and_active_rows_and_validates_count() {
         let response = mux
             .read_rows(api::ReadRowsRequest {
                 terminal: Some(key),
-                from: 0,
+                from: Some(0),
                 count: 100,
+                expected_epoch: None,
             })
             .await
             .unwrap()
             .into_inner();
         assert_eq!(response.from, 0);
         assert!(response.scrollback >= 25);
+        assert!(response.epoch > 0);
         assert_eq!(
             response.lines.len(),
             usize::try_from(response.scrollback).unwrap() + 5
         );
+
+        let matching_epoch = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: Some(0),
+                count: 10,
+                expected_epoch: Some(response.epoch),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(matching_epoch.epoch, response.epoch);
+
+        let stale_epoch = mux
+            .read_rows(api::ReadRowsRequest {
+                terminal: Some(key),
+                from: Some(0),
+                count: 10,
+                expected_epoch: Some(response.epoch.wrapping_add(1)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stale_epoch.code(), tonic::Code::Aborted);
         let row_text = |line: &api::Line| {
             let mut text = String::new();
             for glyph in &line.glyphs {
