@@ -2,24 +2,44 @@ use std::io;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::{Directory, program};
+use lune_domain::projects::{Cwd, Dir};
+
+use crate::{log, program};
 
 const ANSWER: Duration = Duration::from_secs(2);
 
-pub fn visited() -> Result<Vec<Directory>, String> {
+pub fn visited() -> Result<Vec<Dir>, String> {
     let mut zoxide = Command::new("zoxide");
     zoxide.args(["query", "--list"]);
     let ran = program::run(&mut zoxide, ANSWER).map_err(|error| unrun(&error))?;
     let listed = ran.answer().map_err(|why| format!("zoxide: {why}"))?;
-    Ok(dirs_in(&listed))
+    let (dirs, skipped) = dirs_in(&listed);
+    if skipped > 0 {
+        log::say(&format!(
+            "zoxide: left out {skipped} invalid directory entries"
+        ));
+    }
+    Ok(dirs)
 }
 
-fn dirs_in(listed: &[u8]) -> Vec<Directory> {
-    let dir = |line: &[u8]| Directory::parse(std::str::from_utf8(line).ok()?.to_owned()).ok();
-    listed
-        .split(|byte| *byte == b'\n')
-        .filter_map(dir)
-        .collect()
+fn dirs_in(listed: &[u8]) -> (Vec<Dir>, usize) {
+    let mut dirs = Vec::new();
+    let mut skipped = 0_usize;
+    for line in listed.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            skipped += 1;
+            continue;
+        };
+        match Cwd::parse_normalized(text) {
+            Ok(Cwd::Folder(dir)) => dirs.push(dir),
+            Ok(Cwd::Root) => {}
+            Err(_) => skipped += 1,
+        }
+    }
+    (dirs, skipped)
 }
 
 fn unrun(error: &io::Error) -> String {
@@ -35,9 +55,10 @@ mod tests {
 
     #[test]
     fn a_line_that_names_no_absolute_utf_8_path_is_left_out() {
-        let dir = |path: &str| Directory::parse(path.to_owned()).unwrap();
+        let dir = |path: &str| Dir::parse(path).unwrap();
         let listed = b"/home/you/lune\n/\n\nlune\n/home/you/caf\xe9\n/home/you/-dash/\n";
-        let dirs = [dir("/home/you/lune"), dir("/"), dir("/home/you/-dash/")];
-        assert_eq!(dirs_in(listed), dirs);
+        let (dirs, skipped) = dirs_in(listed);
+        assert_eq!(dirs, [dir("/home/you/lune"), dir("/home/you/-dash")]);
+        assert_eq!(skipped, 2);
     }
 }

@@ -2,7 +2,9 @@ use std::io;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::{Directory, program};
+use lune_domain::projects::Dir;
+
+use crate::program;
 
 const ANSWER: Duration = Duration::from_secs(2);
 
@@ -16,7 +18,7 @@ const LIST: [&str; 7] = [
     "--no-quotes",
 ];
 
-pub(crate) fn listed(path: &Directory) -> Result<String, String> {
+pub(crate) fn listed(path: &Dir) -> Result<String, String> {
     let path = path.as_str();
     let mut eza = Command::new("eza");
     eza.args(LIST).arg("--").arg(path);

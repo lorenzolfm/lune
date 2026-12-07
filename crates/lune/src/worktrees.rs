@@ -8,7 +8,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::ProjectName;
 use lune_domain::projects::ViewId;
 use lune_domain::projects::WorktreeId;
-use lune_domain::projects::{self, Argv, Holders, Name, Opens, OwnedFolder, ProjectId, Size};
+use lune_domain::projects::{self, Argv, Dir, Holders, Name, Opens, OwnedFolder, ProjectId, Size};
 use lune_domain::rows::{self, Holds, Project};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::status::RefusalScope;
@@ -34,8 +34,6 @@ use luned::work::{self, Listed};
 use luned::{Answer, AskNumber, Beside, Echoed, FocusAsked, Heard, Laid, Shared, Unasked};
 use tonic::{Code, Status};
 
-use luned::Directory;
-
 use crate::daemon;
 use crate::machines::Machine;
 use crate::review::LoadedDiff;
@@ -60,11 +58,7 @@ impl Folder {
             let held = below.is_own() || below.as_str() == OWNED_FOLDER;
             return (!held).then_some(Folder::Home(below));
         }
-        let at = folder
-            .strip_suffix('/')
-            .filter(|it| !it.is_empty())
-            .unwrap_or(folder);
-        projects::Dir::parse(at).ok().map(Folder::At)
+        projects::Dir::parse_normalized(folder).ok().map(Folder::At)
     }
 
     #[must_use]
@@ -99,7 +93,7 @@ pub fn said_unmade(unchanged: Unchanged, what: &str) -> String {
     )
 }
 
-pub fn said_unopened(unchanged: Unchanged, folder: &Directory, tab: &str) -> String {
+pub fn said_unopened(unchanged: Unchanged, folder: &Dir, tab: &str) -> String {
     match unchanged {
         Unchanged::Refused(why) => unopened(folder, tab, &why),
         Unchanged::InDoubt(why) => format!("{why}, so {folder}, {tab}'s worktree, may be opened"),
@@ -519,14 +513,14 @@ pub fn reordered(
     change_answered(path, on(machine), change, Unchanged::of_asked).map(|answered| answered.kept)
 }
 
-fn holds(dir: &str, folder: &Path) -> bool {
-    folder.starts_with(dir)
+fn holds(dir: &Dir, folder: &Path) -> bool {
+    folder.starts_with(dir.as_path())
 }
 
-fn at_folder(path: &Path, project: &Project, folder: &str) -> Result<Landing, Tried> {
-    let dir = project.dir.as_str();
-    assert!(holds(dir, Path::new(folder)), "{folder} is in {dir}");
-    let started = in_kept(path, project.id, started_at(path, folder))?;
+fn at_folder(path: &Path, project: &Project, folder: &Dir) -> Result<Landing, Tried> {
+    let dir = &project.dir;
+    assert!(dir.below(folder).is_some(), "{folder} is in {dir}");
+    let started = in_kept(path, project.id, started_at(path, folder.as_str()))?;
     Ok(started.map_or(Landing::Unopened(project.id), Landing::Worktree))
 }
 
@@ -544,12 +538,13 @@ fn chosen(
     {
         return Some(Ok(Arrival::Home(named.id)));
     }
-    let holding = projects
-        .iter()
-        .find(|project| holds(project.dir.as_str(), cwd))?;
+    let holding = projects.iter().find(|project| holds(&project.dir, cwd))?;
     let landed = match name {
         Some(name) => branched_in(path, holding, name),
-        None => at_folder(path, holding, folder),
+        None => match Dir::parse_normalized(folder) {
+            Ok(folder) => at_folder(path, holding, &folder),
+            Err(why) => Err(Tried::Failed(why)),
+        },
     };
     Some(landed.map(Arrival::of))
 }
@@ -709,7 +704,7 @@ pub fn cloned(
 pub fn pulled(
     path: &Path,
     machine: &Machine,
-    cwd: &Directory,
+    cwd: &Dir,
     name: &str,
     agent: Option<&Argv>,
 ) -> Result<Pulled, String> {
@@ -754,7 +749,7 @@ fn pulled_of(answered: ChangeProjectsResponse) -> Result<Pulled, Unchanged> {
     }
 }
 
-pub fn unopened(folder: &Directory, tab: &str, why: &str) -> String {
+pub fn unopened(folder: &Dir, tab: &str, why: &str) -> String {
     format!("{folder} is {tab}'s worktree, and it is not opened: {why}")
 }
 
@@ -847,33 +842,29 @@ pub fn worked_in(path: &Path, folder: &Path, opens: &Opens) -> Result<Landed, St
     let folder = folder
         .to_str()
         .ok_or_else(|| format!("{} is not UTF-8", folder.display()))?;
-    joined(path, folder, opens).map_err(|unchanged| match unchanged {
+    let folder = Dir::parse(folder)?;
+    joined(path, &folder, opens).map_err(|unchanged| match unchanged {
         Unchanged::Refused(why) => why,
         Unchanged::InDoubt(why) => format!("{why}, so luned may keep {folder} as a worktree"),
     })
 }
 
-pub fn joined_as(
-    path: &Path,
-    folder: &Directory,
-    tab: &str,
-    opens: &Opens,
-) -> Result<Landed, String> {
-    joined(path, folder.as_str(), opens).map_err(|unchanged| said_unopened(unchanged, folder, tab))
+pub fn joined_as(path: &Path, folder: &Dir, tab: &str, opens: &Opens) -> Result<Landed, String> {
+    joined(path, folder, opens).map_err(|unchanged| said_unopened(unchanged, folder, tab))
 }
 
-fn joined(path: &Path, folder: &str, opens: &Opens) -> Result<Landed, Unchanged> {
+fn joined(path: &Path, folder: &Dir, opens: &Opens) -> Result<Landed, Unchanged> {
     let change = Change::Join(Join {
-        folder: folder.to_owned(),
+        folder: folder.as_str().to_owned(),
         opens: Some(opens.to_api()),
     });
     changed_on(path, None, change).and_then(landed)
 }
 
-pub fn dirs(path: &Path) -> Result<Vec<Directory>, String> {
+pub fn dirs(path: &Path) -> Result<Vec<Dir>, String> {
     Ok(kept(path)?
         .iter()
-        .map(|project| Directory::from(&project.dir))
+        .map(|project| project.dir.clone())
         .collect())
 }
 
@@ -1029,7 +1020,7 @@ mod tests {
         let late = "luned did not answer in 5s, so the project may be made";
         assert_eq!(said(&timed_out), late);
 
-        let folder = Directory::parse("/w/cdk/issue-5".to_owned()).unwrap();
+        let folder = Dir::parse("/w/cdk/issue-5").unwrap();
         let unopened = |status: &Status| said_unopened(Unchanged::of(status), &folder, "#5");
         let left = "/w/cdk/issue-5 is #5's worktree, and it is not opened: it said no";
         assert_eq!(

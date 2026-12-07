@@ -1,18 +1,17 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::BARE;
+use lune_domain::projects::{BARE, Subfolder};
 use lune_domain::projects::{Bareness, CloneRoot, Dir, Listed, Spot, clone_root, porcelain};
 
-use crate::directory::Directory;
-use crate::git::{self, Common, Git};
+use crate::git::{self, Common, Git, OsDir};
 use crate::program::Ran;
 
 pub const LOOK: Duration = Duration::from_secs(2);
 
 pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
     let until = Instant::now() + look;
-    let common = match git::common_within(folder.as_str(), left(until, look)?) {
+    let common = match git::common_within(folder, left(until, look)?) {
         Common::Of(common) => common,
         Common::NoRepository => return Ok(Spot::in_folder(folder.clone(), None)),
         Common::Unsaid(why) => {
@@ -50,7 +49,7 @@ pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
 
 #[must_use]
 pub fn holds_bare(folder: &Dir) -> bool {
-    bare_in(Path::new(folder.as_str()))
+    bare_in(folder.as_path())
 }
 
 #[must_use]
@@ -86,7 +85,9 @@ fn listed(root: &Dir, until: Instant, look: Duration) -> Result<Listed, String> 
 }
 
 fn listed_checked(root: &Dir, until: Instant, look: Duration) -> Result<Listed, Unlisted> {
-    let mut git = Git::of(&Directory::from(root).child(BARE), "worktree");
+    let bare = Subfolder::parse(BARE).expect("BARE is a valid subfolder");
+    let bare = OsDir::from(root.try_at(&bare).map_err(Unlisted::Invalid)?);
+    let mut git = Git::of(&bare, "worktree");
     git.args(["list", "--porcelain", "-z"]);
     let limit = left(until, look).map_err(Unlisted::Transient)?;
     let outcome = git
@@ -126,7 +127,7 @@ fn left(until: Instant, look: Duration) -> Result<Duration, String> {
 }
 
 fn toplevel(folder: &Dir, until: Instant, look: Duration) -> Result<Option<Dir>, String> {
-    let mut git = Git::at(folder.as_str(), "rev-parse");
+    let mut git = Git::at(folder, "rev-parse");
     git.args(["--is-inside-work-tree", "--show-toplevel"]);
     let stdout = match git.run(left(until, look)?) {
         Ok(Ran::Ended { status, stdout, .. }) if status.success() => stdout,
@@ -143,16 +144,16 @@ fn toplevel(folder: &Dir, until: Instant, look: Duration) -> Result<Option<Dir>,
     Dir::parse(top).map(Some)
 }
 
-pub fn clone_of(common: &Directory, look: Duration) -> Result<CloneRoot, String> {
+pub fn clone_of(common: &OsDir, look: Duration) -> Result<CloneRoot, String> {
     clone_within(common, Instant::now() + look, look)
 }
 
-fn clone_within(common: &Directory, until: Instant, look: Duration) -> Result<CloneRoot, String> {
+fn clone_within(common: &OsDir, until: Instant, look: Duration) -> Result<CloneRoot, String> {
     let mut git = Git::of(common, "config");
     git.args(["--type=bool", "--get", "core.bare"]);
     let ran = git.run(left(until, look)?);
     let ran = ran.map_err(|error| format!("git config core.bare did not run: {error}"))?;
-    Ok(clone_root(Path::new(common.as_str()), bareness(ran)?))
+    Ok(clone_root(common.as_path(), bareness(ran)?))
 }
 
 fn bareness(ran: Ran) -> Result<Bareness, String> {

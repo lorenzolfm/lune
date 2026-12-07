@@ -1,9 +1,8 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use lune_domain::projects::{Argv, Opens};
+use lune_domain::projects::{Argv, Dir, Opens};
 use lune_protocol::said::Said;
-use luned::Directory;
 use luned::rebases::{self, Came, Rebased, Stopped, Unrebased};
 
 use crate::agents::Kept;
@@ -51,9 +50,9 @@ pub fn run(dir: Option<&Path>, path: &Path) -> ExitCode {
     ExitCode::from(UNFINISHED)
 }
 
-fn handed(path: &Path, dir: &Directory, agent: Argv) -> Result<(), String> {
+fn handed(path: &Path, dir: &Dir, agent: Argv) -> Result<(), String> {
     let agent = Opens::Command(agent);
-    let folder = worktrees::real(Path::new(dir.as_str()))?;
+    let folder = worktrees::real(dir.as_path())?;
     match worktrees::worked_in(path, &folder, &agent)? {
         Landed::Made(_) => Ok(()),
         Landed::Found(worktree) => worktrees::opened(path, worktree, agent, Opening::Beside),
@@ -68,7 +67,7 @@ fn failed(why: &str) -> ExitCode {
 pub fn start(
     menu: MenuId,
     on: Machine,
-    dir: Directory,
+    dir: Dir,
     branch: Said,
     luned: &Path,
     events: &Events,
@@ -85,12 +84,7 @@ pub fn start(
     ))
 }
 
-fn rebased(
-    luned: &Path,
-    on: &Machine,
-    dir: &Directory,
-    branch: &Said,
-) -> Result<Rebased, Unrebased> {
+fn rebased(luned: &Path, on: &Machine, dir: &Dir, branch: &Said) -> Result<Rebased, Unrebased> {
     let mut luned = Luned::at(luned, on, reach::ANSWER).map_err(Unrebased::Refused)?;
     luned.rebase(dir, Some(branch))
 }

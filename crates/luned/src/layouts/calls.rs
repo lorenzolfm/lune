@@ -5,13 +5,12 @@ use std::thread;
 use std::time::Instant;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Size, TerminalViewId, VIEWS_MAX, ViewId};
+use lune_domain::projects::{Dir, Size, TerminalViewId, VIEWS_MAX, ViewId};
 use lune_protocol::env::MuxEnv;
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
 use lune_protocol::tag::Tag;
 
 use super::{Command, tag, tagged};
-use crate::Directory;
 use crate::mux::Runs;
 use crate::mux::own::server::Terminals;
 use crate::shells::Shell;
@@ -41,7 +40,7 @@ pub struct TagsCall(CallId);
 enum Call {
     Make {
         terminal: TerminalViewId,
-        cwd: Directory,
+        cwd: Dir,
         runs: RunsOwned,
         size: Size,
     },
@@ -147,7 +146,7 @@ impl Calls {
     pub fn make(
         &mut self,
         terminal: TerminalViewId,
-        cwd: Directory,
+        cwd: Dir,
         runs: RunsOwned,
         size: Size,
     ) -> Option<MakeCall> {

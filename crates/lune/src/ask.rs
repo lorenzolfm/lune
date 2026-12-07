@@ -7,10 +7,10 @@ use std::time::SystemTime;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use lune_diff::{ExcerptBody, SelectionExcerpt};
 use lune_domain::projects::Dir;
+use luned::Destination;
 use luned::asks::{self, Asked, CommandHarness, Marked, Step, Turn};
 use luned::headless::{self, Harness};
 use luned::transcripts::SessionId;
-use luned::{Destination, Directory};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -74,10 +74,7 @@ enum Said {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Works {
     Here(PathBuf),
-    There {
-        on: Destination,
-        cwd: Option<Directory>,
-    },
+    There { on: Destination, cwd: Option<Dir> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,7 +529,7 @@ impl Ask {
             Machine::Local => Works::Here(PathBuf::from(dir.as_str())),
             Machine::Remote(on) => Works::There {
                 on: on.clone(),
-                cwd: Some(Directory::from(dir)),
+                cwd: Some(dir.clone()),
             },
         };
         let dir = dir.as_str();
@@ -567,7 +564,7 @@ impl Ask {
             Machine::Local => Works::Here(PathBuf::from(dir.as_str())),
             Machine::Remote(on) => Works::There {
                 on: on.clone(),
-                cwd: Some(Directory::from(dir)),
+                cwd: Some(dir.clone()),
             },
         };
         let safe_path = xml_attr(&plain(excerpt.path().as_str()));
@@ -1358,7 +1355,7 @@ mod tests {
             on,
             ProjectTarget {
                 project,
-                dir: Directory::parse("/w/lune".to_owned()).unwrap(),
+                dir: Dir::parse("/w/lune").unwrap(),
             },
             menu::Origin::Sidebar,
         )
@@ -1370,7 +1367,7 @@ mod tests {
 
     fn view_row_on(machine: Machine) -> Context {
         let place = ViewPlace::new_in("lune", 3, 1, 4);
-        let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
+        let dir = Dir::parse("/w/lune/main").unwrap();
         let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
         let row = ViewRow {
             key: place.view().key(),
@@ -1397,7 +1394,7 @@ mod tests {
             arranged: None,
             flow: None,
         };
-        let project_dir = Directory::parse("/w/lune".to_owned()).unwrap();
+        let project_dir = Dir::parse("/w/lune").unwrap();
         Context::of_view(machine, project_dir, worktree, row, menu::Origin::Sidebar)
     }
 
@@ -1671,7 +1668,7 @@ mod tests {
         );
 
         let there = |cwd: Option<&str>| {
-            let cwd = cwd.map(|cwd| Directory::parse(cwd.to_owned()).unwrap());
+            let cwd = cwd.map(|cwd| Dir::parse(cwd).unwrap());
             Works::There {
                 on: "nixos".parse().unwrap(),
                 cwd,

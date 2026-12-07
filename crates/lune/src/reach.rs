@@ -6,7 +6,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{self, OwnedFolder, WorktreeId};
+use lune_domain::projects::{self, Dir, OwnedFolder, WorktreeId};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use luned::api::keep_checks_response::{self, failed};
@@ -35,7 +35,7 @@ use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
 };
-use luned::{Answer, Destination, Directory, Held, Shared, Unasked, log, said_by, told_by};
+use luned::{Answer, Destination, Held, Shared, Unasked, log, said_by, told_by};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
 use tokio_stream::Stream;
@@ -126,7 +126,7 @@ impl Luned {
         Ok(github_repositories_of(listed).map_unread(|note| told_by(on, &note)))
     }
 
-    pub fn contents(&mut self, dir: &Directory) -> Result<String, String> {
+    pub fn contents(&mut self, dir: &Dir) -> Result<String, String> {
         let request = ListContentsRequest {
             on: self.asked_on(),
             dir: dir.to_string(),
@@ -145,7 +145,7 @@ impl Luned {
         Use::parse_api(&said).map_err(|why| told_by(self.on.destination(), &why))
     }
 
-    pub fn skills(&mut self, dir: &Directory, harness: Harness) -> Result<Vec<Skill>, String> {
+    pub fn skills(&mut self, dir: &Dir, harness: Harness) -> Result<Vec<Skill>, String> {
         let harness = Some(harness.to_api().into());
         let dir = dir.as_str().to_owned();
         let request = ListSkillsRequest {
@@ -262,7 +262,7 @@ impl Luned {
             .block_on(pasted.ready_through(&daemon, on, patience, told))
     }
 
-    pub fn issue_remotes(&mut self, dir: &Directory) -> Result<Vec<Remote>, String> {
+    pub fn issue_remotes(&mut self, dir: &Dir) -> Result<Vec<Remote>, String> {
         let request = IssueRepositoriesRequest {
             on: self.asked_on(),
             dir: dir.to_string(),
@@ -289,7 +289,7 @@ impl Luned {
         Filed::of(answer).map_err(|why| Unfiled::InDoubt(told_by(self.on.destination(), &why)))
     }
 
-    pub fn prunes(&mut self, dir: &Directory) -> Result<Plan, String> {
+    pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {
         let request = prunes::asked(self.asked_on(), dir);
         let answer = self.answer_of(prunes::PLANNING, |daemon, patience| async move {
             daemon.prunes(patience, request).await
@@ -297,11 +297,7 @@ impl Luned {
         Plan::try_from(answer)
     }
 
-    pub fn prune(
-        &mut self,
-        dir: &Directory,
-        agreed: &BTreeSet<Deleting>,
-    ) -> Result<Pruned, Unpruned> {
+    pub fn prune(&mut self, dir: &Dir, agreed: &BTreeSet<Deleting>) -> Result<Pruned, Unpruned> {
         let request = prunes::told(self.asked_on(), dir, agreed);
         let answer = self.answer_or_code(
             prunes::PLANNING + prunes::DELETING,
@@ -315,7 +311,7 @@ impl Luned {
         prunes::pruned_of(answer).map_err(Unpruned::InDoubt)
     }
 
-    pub fn rebase(&mut self, dir: &Directory, branch: Option<&Said>) -> Result<Rebased, Unrebased> {
+    pub fn rebase(&mut self, dir: &Dir, branch: Option<&Said>) -> Result<Rebased, Unrebased> {
         let request = rebases::asked(self.asked_on(), dir, branch);
         let answer = self.answer_or_code(rebases::REBASING, |daemon, patience| async move {
             daemon.rebase(patience, request).await

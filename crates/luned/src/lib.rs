@@ -15,7 +15,6 @@ mod codex_rollout;
 mod core;
 mod daemon;
 mod devices;
-mod directory;
 pub mod eza;
 mod fetches;
 pub mod flows;
@@ -79,7 +78,6 @@ pub use daemon::{
     ALONE, ANSWERING_MAX, Claim, DRAIN, GIT_STATUS_SWEEP, LISTENING, LISTENS_WITHIN, SWEEP, WATCH,
     parked_watch, serve,
 };
-pub use directory::Directory;
 pub use folder::Refusal;
 pub use git::{REPOSITORY_VARS as GIT_REPOSITORY_VARS, local as local_git};
 pub use headless::{AnswerWith, NonEmpty, OneAnswer, one_answer};

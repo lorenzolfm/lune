@@ -4,6 +4,7 @@ pub mod synthesize;
 pub mod trust;
 
 use lune_domain::agent::Harness;
+use lune_domain::projects::Dir;
 use lune_protocol::program_resume::{ProcessPlacement, ResumeCwdSource, ResumeRecord};
 
 use crate::api;
@@ -21,7 +22,7 @@ pub fn allows_legacy_agent(
     config_state: &ConfigState,
     harness: Harness,
     session: &str,
-    folder: &str,
+    folder: &Dir,
     as_root: bool,
 ) -> bool {
     let Some(config) = config_state.loaded() else {
@@ -44,7 +45,7 @@ pub fn allows_legacy_agent(
     if let Some(dirs) = &rule.dirs {
         return dirs
             .iter()
-            .any(|base| trust::dir_allowed(folder, base, true));
+            .any(|base| trust::dir_allowed(folder.as_str(), base, true));
     }
     true
 }
@@ -240,26 +241,27 @@ mod tests {
     #[test]
     fn legacy_agent_enforces_command_shape_and_custom_rule_constraints() {
         let uuid = "015d3962-6f9e-45c3-92bc-c7cef5068215";
+        let tmp = Dir::parse("/tmp").unwrap();
         let default_cfg = parse_config_toml("", None, Some(Path::new("/home/u")));
         assert!(allows_legacy_agent(
             &default_cfg,
             Harness::ClaudeCode,
             uuid,
-            "/tmp",
+            &tmp,
             false
         ));
         assert!(!allows_legacy_agent(
             &default_cfg,
             Harness::ClaudeCode,
             "not-a-uuid",
-            "/tmp",
+            &tmp,
             false
         ));
         assert!(!allows_legacy_agent(
             &default_cfg,
             Harness::ClaudeCode,
             uuid,
-            "/tmp",
+            &tmp,
             true
         ));
 
@@ -272,7 +274,7 @@ mod tests {
             &pinned_cfg,
             Harness::ClaudeCode,
             uuid,
-            "/tmp",
+            &tmp,
             false
         ));
     }

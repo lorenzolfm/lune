@@ -603,6 +603,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use lune_domain::mux::TerminalKey;
+    use lune_domain::projects::Cwd;
 
     use crate::transcripts::Folder;
     use serde_json::json;
@@ -615,7 +616,7 @@ mod tests {
     use crate::process::AgentPid;
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, BlockedReason};
-    use crate::{Directory, agy, claude, pi};
+    use crate::{agy, claude, pi};
 
     const ID: &str = "0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60";
 
@@ -636,7 +637,7 @@ mod tests {
             pid: AgentPid::new(2).unwrap(),
             harness: Harness::ClaudeCode,
             session_id: Some(Said::new(id.to_owned()).unwrap()),
-            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: decided(
                 claude::READS,
                 status,
@@ -658,7 +659,7 @@ mod tests {
             pid: AgentPid::new(3).unwrap(),
             harness: Harness::Antigravity,
             session_id: Some(Said::new(id.to_owned()).unwrap()),
-            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: decided(
                 agy::READS,
                 status,
@@ -685,7 +686,7 @@ mod tests {
             pid: AgentPid::new(pid).unwrap(),
             harness: Harness::Pi,
             session_id: Some(Said::new(ID.to_owned()).unwrap()),
-            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: decided(
                 pi::READS,
                 ActiveStatus::Working,

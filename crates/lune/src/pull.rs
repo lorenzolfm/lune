@@ -1,7 +1,7 @@
 use std::path::Path;
 
+use lune_domain::projects::Dir;
 use lune_protocol::github::IssueNumber;
-use luned::Directory;
 use luned::links::{self, Pasted, Unready};
 pub use luned::links::{
     At, Kind, Linear, Link, PageLink, Progress, Readied, Wanted, Work, WorkFrom,
@@ -79,7 +79,7 @@ pub fn prepare(
 pub fn resolve_issue(
     menu: MenuId,
     on: Machine,
-    dir: Directory,
+    dir: Dir,
     number: IssueNumber,
     luned: &Path,
     events: &Events,
@@ -94,12 +94,7 @@ pub fn resolve_issue(
     Ok(())
 }
 
-fn issue_link(
-    luned: &Path,
-    on: &Machine,
-    dir: &Directory,
-    number: IssueNumber,
-) -> Result<Link, String> {
+fn issue_link(luned: &Path, on: &Machine, dir: &Dir, number: IssueNumber) -> Result<Link, String> {
     let remotes = Luned::at(luned, on, reach::ANSWER)?.issue_remotes(dir)?;
     let remote = remotes
         .into_iter()
@@ -203,13 +198,13 @@ const UNASKED: &str = "luned says the key goes to a view lune did not ask of";
 mod tests {
     use std::cell::RefCell;
 
+    use luned::Destination;
     use luned::links::Telling;
-    use luned::{Destination, Directory};
 
     use super::*;
 
-    fn directory(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).unwrap()
+    fn directory(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
     }
 
     fn far() -> Destination {

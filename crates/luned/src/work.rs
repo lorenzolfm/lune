@@ -20,7 +20,6 @@ use crate::api::list_work_response::{
     Issue as SaidIssue, Listed as SaidListed, OpenIssues as SaidOpenIssues, Pull as SaidPull,
     Work as SaidWork,
 };
-use crate::directory::Directory;
 use crate::github::GhMergeability;
 use crate::panics::{self, Panicked};
 use crate::{git, issues, program};
@@ -468,10 +467,10 @@ struct Repository {
 }
 
 fn listed_by_gh(dir: &Dir) -> Result<Listed, String> {
-    if issues::remotes(&Directory::from(dir))?.is_empty() {
+    if issues::remotes(dir)?.is_empty() {
         return Ok(Listed::Unhosted);
     }
-    let folder = dir.as_str().to_owned();
+    let folder = dir.clone();
     let named = thread::Builder::new().name("work-pulls".to_owned());
     let pulls = panics::spawn(named, move || {
         gh::<ListedPull>(&folder, &PULLS, PULL_FIELDS)
@@ -496,9 +495,9 @@ fn listed_by_gh(dir: &Dir) -> Result<Listed, String> {
             labels,
         }
     };
-    let issues = match gh::<ListedIssue>(dir.as_str(), &ISSUES, ISSUE_FIELDS) {
+    let issues = match gh::<ListedIssue>(dir, &ISSUES, ISSUE_FIELDS) {
         Ok((issues, more)) => Ok((Issues::Open(issues.into_iter().map(issue).collect()), more)),
-        Err(unlisted) => issues_off(dir.as_str(), asked, unlisted).map(|()| (Issues::Off, false)),
+        Err(unlisted) => issues_off(dir, asked, unlisted).map(|()| (Issues::Off, false)),
     };
     let pulls = pulls.join().unwrap_or_else(|Panicked| {
         Err(format!(
@@ -533,7 +532,7 @@ fn listed_by_gh(dir: &Dir) -> Result<Listed, String> {
     Ok(Listed::Work(work))
 }
 
-fn issues_off(dir: &str, asked: Instant, unlisted: String) -> Result<(), String> {
+fn issues_off(dir: &Dir, asked: Instant, unlisted: String) -> Result<(), String> {
     let left = PATIENCE.saturating_sub(asked.elapsed());
     if left.is_zero() {
         return Err(unlisted);
@@ -552,7 +551,7 @@ fn issues_off(dir: &str, asked: Instant, unlisted: String) -> Result<(), String>
 }
 
 fn gh<T: DeserializeOwned>(
-    dir: &str,
+    dir: &Dir,
     asked: &[&str],
     fields: &str,
 ) -> Result<(Vec<T>, bool), String> {
@@ -568,7 +567,7 @@ fn gh<T: DeserializeOwned>(
 }
 
 fn answered_by_gh(
-    dir: &str,
+    dir: &Dir,
     said: &str,
     args: &[&str],
     within: Duration,

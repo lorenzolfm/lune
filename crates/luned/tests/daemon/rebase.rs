@@ -2,10 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use lune_domain::projects::Dir;
 use lune_protocol::git::{GitStatus, Head};
 use lune_protocol::said::Said;
 use lune_waits::eventually;
-use luned::Directory;
 use luned::api::daemon_client::DaemonClient;
 use luned::api::projects::Held;
 use luned::api::remote::Reached;
@@ -432,7 +432,7 @@ fn a_far_worktree_is_rebased_on_its_own_machine() {
                 destination: "far".to_owned(),
             })
         };
-        let dir = Directory::parse(repository.fix.display().to_string()).unwrap();
+        let dir = Dir::parse(&repository.fix.display().to_string()).unwrap();
         let fix = Said::new("fix".to_owned()).unwrap();
         let mut rebase = async |came: Came| {
             let answer = daemon
@@ -478,7 +478,7 @@ fn a_far_worktree_is_rebased_on_its_own_machine() {
     commit(&repository.up, "more", "m\n");
     runtime.block_on(async {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
-        let dir = Directory::parse(fix_dir.to_owned()).unwrap();
+        let dir = Dir::parse(fix_dir).unwrap();
         let fix = Said::new("fix".to_owned()).unwrap();
         let answer = daemon
             .rebase(rebases::asked(
@@ -704,7 +704,7 @@ fn a_rebase_from_a_deleted_subdirectory_still_refreshes_the_tracked_worktree() {
         .unwrap();
     let refresh = runtime.block_on(async {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
-        let sub_dir = Directory::parse(sub.to_str().unwrap().to_owned()).unwrap();
+        let sub_dir = Dir::parse(sub.to_str().unwrap()).unwrap();
         let fix_branch = Said::new("fix".to_owned()).unwrap();
         let answer = daemon
             .rebase(rebases::asked(None, &sub_dir, Some(&fix_branch)))

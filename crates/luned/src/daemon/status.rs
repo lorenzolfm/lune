@@ -1,13 +1,12 @@
 use std::fmt;
 
-use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_domain::projects::{Dir, ProjectId, WorktreeId};
 use lune_protocol::said::Said;
 use lune_protocol::status::ErrorCode;
 use tokio::task;
 use tonic::{Code, Status};
 
 use crate::answers::Unanswered;
-use crate::directory::Directory;
 use crate::flows;
 use crate::hardware;
 use crate::issues::Unfiled;
@@ -531,7 +530,7 @@ impl From<Failed> for ChangeError {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct WorktreeUnopened {
-    pub(crate) folder: Directory,
+    pub(crate) folder: Dir,
     pub(crate) branch: Branch,
     pub(crate) error: ChangeError,
 }
@@ -589,7 +588,7 @@ impl From<Failed> for StartError {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CloneUnopened {
-    pub(crate) folder: Directory,
+    pub(crate) folder: Dir,
     pub(crate) error: StartError,
 }
 
@@ -768,7 +767,7 @@ mod tests {
 
     fn worktree_unopened(error: ChangeError) -> WorktreeUnopened {
         WorktreeUnopened {
-            folder: Directory::parse("/tmp/wt".to_owned()).unwrap(),
+            folder: Dir::parse("/tmp/wt").unwrap(),
             branch: Branch::parse("feat").unwrap(),
             error,
         }

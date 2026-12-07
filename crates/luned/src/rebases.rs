@@ -1,8 +1,8 @@
 use std::cmp;
 use std::fmt;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
+use lune_domain::projects::Dir;
 use lune_protocol::CONFLICTED_NAMED_MAX;
 use lune_protocol::said::Said;
 use lune_protocol::status::RefusalScope;
@@ -11,7 +11,6 @@ use tonic::Code;
 
 use crate::api::rebase_response::{self, Came as Told, StatusRefresh as RefreshTold};
 use crate::api::{On, RebaseRequest, RebaseResponse};
-use crate::directory::Directory;
 use crate::git::{self, Common, DefaultBranch, Git, NamedBranch};
 use crate::github::{self, Pulled, RepositoryName};
 use crate::links::{self, sync};
@@ -117,7 +116,7 @@ pub enum Unrebased {
 }
 
 pub(crate) struct Attempt {
-    pub(crate) top: Option<Directory>,
+    pub(crate) top: Option<Dir>,
     pub(crate) outcome: Result<Rebased, Unrebased>,
 }
 
@@ -137,7 +136,7 @@ pub(crate) struct RebasedOnto {
     pub onto_ref: String,
 }
 
-pub(crate) fn rebase_at(dir: &Directory, expected: Option<&Said>) -> Attempt {
+pub(crate) fn rebase_at(dir: &Dir, expected: Option<&Said>) -> Attempt {
     let until = Instant::now() + RUNNING_MAX;
     let top = match toplevel(dir, until) {
         Ok(top) => top,
@@ -156,12 +155,12 @@ pub(crate) fn rebase_at(dir: &Directory, expected: Option<&Said>) -> Attempt {
 }
 
 #[cfg(test)]
-fn rebase(dir: &Directory, expected: Option<&Said>) -> Result<Rebased, Unrebased> {
+fn rebase(dir: &Dir, expected: Option<&Said>) -> Result<Rebased, Unrebased> {
     rebase_at(dir, expected).outcome
 }
 
 pub(crate) fn rebase_naming_onto(
-    dir: &Directory,
+    dir: &Dir,
     expected: Option<&Said>,
 ) -> Result<RebasedOnto, Unrebased> {
     let until = Instant::now() + RUNNING_MAX;
@@ -169,12 +168,7 @@ pub(crate) fn rebase_naming_onto(
     rebase_in(&top, expected, until)
 }
 
-fn rebase_in(
-    top: &Directory,
-    expected: Option<&Said>,
-    until: Instant,
-) -> Result<RebasedOnto, Unrebased> {
-    let top = top.as_str();
+fn rebase_in(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<RebasedOnto, Unrebased> {
     let Ready {
         branch,
         onto,
@@ -204,15 +198,15 @@ fn rebase_in(
     })
 }
 
-fn toplevel(dir: &Directory, until: Instant) -> Result<Directory, String> {
-    let top = says(dir.as_str(), "rev-parse", &["--show-toplevel"], &[], until)?;
+fn toplevel(dir: &Dir, until: Instant) -> Result<Dir, String> {
+    let top = says(dir, "rev-parse", &["--show-toplevel"], &[], until)?;
     if top.is_empty() {
         return Err(format!("{dir} is in no worktree of a repository"));
     }
-    Directory::parse(top)
+    Dir::parse(&top)
 }
 
-fn ready(top: &str, expected: Option<&Said>, until: Instant) -> Result<Ready, String> {
+fn ready(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<Ready, String> {
     if let Some(doing) = under_way(top, until)? {
         return Err(format!(
             "{top} is in the middle of {doing}: finish it, or abort it, first"
@@ -245,7 +239,7 @@ fn ready(top: &str, expected: Option<&Said>, until: Instant) -> Result<Ready, St
     })
 }
 
-fn onto(top: &str, branch: &str, until: Instant) -> Result<Onto, String> {
+fn onto(top: &Dir, branch: &str, until: Instant) -> Result<Onto, String> {
     let listed = links::remotes(top)?.unwrap_or_default();
     if links::any_on_github(&listed)
         && let Some(pulled) = pulled(top, branch, until)?
@@ -257,7 +251,7 @@ fn onto(top: &str, branch: &str, until: Instant) -> Result<Onto, String> {
     Ok(Onto::Default(default))
 }
 
-fn pulled(top: &str, branch: &str, until: Instant) -> Result<Option<Pulled>, String> {
+fn pulled(top: &Dir, branch: &str, until: Instant) -> Result<Option<Pulled>, String> {
     if git::named_head(top, branch)?.is_none() {
         return Ok(None);
     }
@@ -279,7 +273,7 @@ fn pulled(top: &str, branch: &str, until: Instant) -> Result<Option<Pulled>, Str
 }
 
 fn based(
-    top: &str,
+    top: &Dir,
     branch: &str,
     listed: &str,
     pulled: &Pulled,
@@ -306,7 +300,7 @@ fn based(
     })
 }
 
-fn in_doubt(top: &str, why: &str) -> Unrebased {
+fn in_doubt(top: &Dir, why: &str) -> Unrebased {
     Unrebased::InDoubt(format!("{why}; see git status in {top}"))
 }
 
@@ -322,7 +316,7 @@ fn left(until: Instant, most: Duration) -> Result<Duration, String> {
 }
 
 fn says(
-    dir: &str,
+    dir: &Dir,
     command: &'static str,
     args: &[&'static str],
     names: &[&str],
@@ -331,7 +325,7 @@ fn says(
     git::says_within(dir, command, args, names, left(until, GIT_SAYS)?)
 }
 
-fn under_way(top: &str, until: Instant) -> Result<Option<Doing>, String> {
+fn under_way(top: &Dir, until: Instant) -> Result<Option<Doing>, String> {
     let mut asked = Vec::new();
     for (path, _) in UNDER_WAY {
         asked.extend(["--git-path", path]);
@@ -353,13 +347,13 @@ fn under_way(top: &str, until: Instant) -> Result<Option<Doing>, String> {
     Ok(None)
 }
 
-fn found(top: &str, path: &str) -> Result<bool, String> {
-    let path = Path::new(top).join(path);
+fn found(top: &Dir, path: &str) -> Result<bool, String> {
+    let path = top.as_path().join(path);
     path.try_exists()
         .map_err(|error| format!("{} does not read: {error}", path.display()))
 }
 
-fn branch(top: &str, until: Instant) -> Result<Option<Said>, String> {
+fn branch(top: &Dir, until: Instant) -> Result<Option<Said>, String> {
     let head = says(
         top,
         "rev-parse",
@@ -372,13 +366,13 @@ fn branch(top: &str, until: Instant) -> Result<Option<Said>, String> {
         .and_then(|branch| Said::new(branch.to_owned())))
 }
 
-fn committed(top: &str, until: Instant) -> Result<bool, String> {
+fn committed(top: &Dir, until: Instant) -> Result<bool, String> {
     let asked = ["--porcelain", "--untracked-files=no", "--ignore-submodules"];
     let said = says(top, "status", &asked, &[], until)?;
     Ok(said.is_empty())
 }
 
-fn tip(top: &str, branch: &str, until: Instant) -> Result<String, String> {
+fn tip(top: &Dir, branch: &str, until: Instant) -> Result<String, String> {
     says(
         top,
         "rev-parse",
@@ -388,14 +382,14 @@ fn tip(top: &str, branch: &str, until: Instant) -> Result<String, String> {
     )
 }
 
-fn ahead(top: &str, reference: &str, branch: &str, until: Instant) -> Result<u32, String> {
+fn ahead(top: &Dir, reference: &str, branch: &str, until: Instant) -> Result<u32, String> {
     let counted = format!("{reference}..refs/heads/{branch}");
     let said = says(top, "rev-list", &["--count"], &[&counted], until)?;
     said.parse()
         .map_err(|_| format!("git rev-list counted {said}, which is no count"))
 }
 
-fn picked(top: &str, onto: &str, branch: &str, until: Instant) -> Result<Picked, Unrebased> {
+fn picked(top: &Dir, onto: &str, branch: &str, until: Instant) -> Result<Picked, Unrebased> {
     let mut git = Git::at(top, "rebase");
     git.editing_nothing();
     let limit = left(until, PICKING).map_err(Unrebased::Refused)?;
@@ -430,7 +424,7 @@ fn picked(top: &str, onto: &str, branch: &str, until: Instant) -> Result<Picked,
     }
 }
 
-fn stopped_at(top: &str, until: Instant) -> Result<Option<String>, String> {
+fn stopped_at(top: &Dir, until: Instant) -> Result<Option<String>, String> {
     let mut git = Git::at(top, "rev-parse");
     git.args(["--verify", "--quiet", "REBASE_HEAD"]);
     let ran = git
@@ -454,7 +448,7 @@ fn stopped_at(top: &str, until: Instant) -> Result<Option<String>, String> {
     says(top, "log", &asked, &[], until).map(Some)
 }
 
-fn conflicted(top: &str, until: Instant) -> Result<Conflicted, String> {
+fn conflicted(top: &Dir, until: Instant) -> Result<Conflicted, String> {
     let said = says(top, "ls-files", &["--unmerged", "-z"], &[], until)?;
     if said.is_empty() {
         return Ok(Conflicted::of(Vec::new()));
@@ -606,7 +600,7 @@ fn files(conflicted: &Conflicted) -> String {
 }
 
 #[must_use]
-pub fn asked(on: Option<On>, dir: &Directory, branch: Option<&Said>) -> RebaseRequest {
+pub fn asked(on: Option<On>, dir: &Dir, branch: Option<&Said>) -> RebaseRequest {
     let branch = branch.map(|branch| branch.as_str().to_owned());
     RebaseRequest {
         on,
@@ -724,8 +718,8 @@ mod tests {
         }
     }
 
-    fn directory(dir: &Path) -> Directory {
-        Directory::parse(dir.to_str().unwrap().to_owned()).unwrap()
+    fn directory(dir: &Path) -> Dir {
+        Dir::parse(dir.to_str().unwrap()).unwrap()
     }
 
     fn branch_named(name: &str) -> Said {
@@ -846,9 +840,9 @@ mod tests {
         let refused = refusal(&cloned.dir, None);
         let doing = "is in the middle of a rebase: finish it, or abort it, first";
         assert!(refused.ends_with(doing), "{refused}");
-        let top = cloned.dir.to_str().unwrap();
+        let top = directory(&cloned.dir);
         let onto = "refs/remotes/origin/main";
-        let later = super::picked(top, onto, "issue-429", Instant::now() + GIT_SAYS);
+        let later = super::picked(&top, onto, "issue-429", Instant::now() + GIT_SAYS);
         let Err(Unrebased::InDoubt(why)) = later else {
             panic!("a rebase git would not start is taken for {later:?}");
         };
@@ -915,9 +909,9 @@ mod tests {
         git(&cloned.dir, &["switch", "-q", "-c", "other", "main"]);
         commit(&cloned.dir, "other", "x\n", "other");
         let other = cloned.head("other");
-        let top = cloned.dir.to_str().unwrap();
+        let top = directory(&cloned.dir);
         let onto = "refs/remotes/origin/main";
-        let picked = super::picked(top, onto, "issue-429", Instant::now() + GIT_SAYS);
+        let picked = super::picked(&top, onto, "issue-429", Instant::now() + GIT_SAYS);
         assert_eq!(picked, Ok(Picked::Ended));
         assert_eq!(
             cloned.head("other"),
@@ -948,9 +942,9 @@ mod tests {
             &cloned.dir,
             &["config", "core.hooksPath", hooks.to_str().unwrap()],
         );
-        let top = cloned.dir.to_str().unwrap();
+        let top = directory(&cloned.dir);
         let until = Instant::now() + Duration::from_millis(500);
-        let picked = super::picked(top, "refs/remotes/origin/main", "issue-429", until);
+        let picked = super::picked(&top, "refs/remotes/origin/main", "issue-429", until);
         let Err(Unrebased::InDoubt(why)) = picked else {
             panic!("a rebase stopped part of the way is taken for {picked:?}");
         };

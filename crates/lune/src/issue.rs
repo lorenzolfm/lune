@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use luned::Directory;
+use lune_domain::projects::Dir;
 use luned::headless::{self, Harness};
 use luned::issues::{self, Filed, Filing, OnGitHub, Remote, Unfiled};
 use ratatui::buffer::Buffer;
@@ -30,7 +30,7 @@ const WHICH: &str = "Which repository on GitHub is it for?";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
     pub on: Machine,
-    pub dir: Directory,
+    pub dir: Dir,
     pub home: String,
     pub name: String,
 }
@@ -129,7 +129,7 @@ impl Prepared {
 pub fn list_remotes(
     number: IssueId,
     on: Machine,
-    dir: Directory,
+    dir: Dir,
     luned: &Path,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
@@ -497,7 +497,7 @@ mod tests {
     }
 
     fn in_worktree(on: Machine, subfolder: &str) -> Repository {
-        let dir = Directory::parse(format!("/w/lune/{subfolder}")).unwrap();
+        let dir = Dir::parse(&format!("/w/lune/{subfolder}")).unwrap();
         Repository {
             on,
             dir,

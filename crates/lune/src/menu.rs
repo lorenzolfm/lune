@@ -8,15 +8,15 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Argv, Arranged, Opens, ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows::FlowRow;
 use lune_protocol::github::{self, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
+use luned::Destination;
 use luned::links::Branch;
 use luned::prunes;
 use luned::rebases::{self, Came, Rebased, Unrebased};
-use luned::{Destination, Directory};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -559,7 +559,7 @@ impl LinkKind {
         }
     }
 
-    fn parse(self, typed: &str, from: Option<Directory>) -> Result<PullTarget, String> {
+    fn parse(self, typed: &str, from: Option<Dir>) -> Result<PullTarget, String> {
         let trimmed = typed.trim();
         if trimmed.is_empty() {
             return Err(match self {
@@ -639,7 +639,7 @@ impl LinkKind {
 pub enum PullTarget {
     Work(Work),
     Issue {
-        dir: Directory,
+        dir: Dir,
         number: github::IssueNumber,
     },
 }
@@ -674,7 +674,7 @@ enum Typing {
     },
     Link {
         kind: LinkKind,
-        from: Option<Directory>,
+        from: Option<Dir>,
     },
 }
 
@@ -878,7 +878,7 @@ pub enum ChainOffer {
     Skills {
         skills: Box<SkillsChain>,
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         ask: skills::AskId,
     },
     Refused(String),
@@ -984,7 +984,7 @@ impl SkillsChain {
         where_in: &SkillsIn<'_>,
         next_ask: impl FnOnce() -> skills::AskId,
         agent: Harness,
-    ) -> Result<(SkillsChain, Directory, skills::AskId), String> {
+    ) -> Result<(SkillsChain, Dir, skills::AskId), String> {
         let (place, dir) = match *where_in {
             SkillsIn::View(row) => {
                 let dir = row.view.folder()?.dir.clone();
@@ -1008,7 +1008,7 @@ impl SkillsChain {
         &mut self,
         next_ask: impl FnOnce() -> skills::AskId,
         agent: Harness,
-    ) -> (&Directory, skills::AskId) {
+    ) -> (&Dir, skills::AskId) {
         let ask = next_ask();
         self.search.refind(ask, agent);
         (self.search.dir(), ask)
@@ -1366,11 +1366,11 @@ pub enum Focus {
     Machine,
     Project(ProjectTarget),
     Worktree {
-        project_dir: Directory,
+        project_dir: Dir,
         worktree: WorktreeRow,
     },
     View {
-        project_dir: Directory,
+        project_dir: Dir,
         worktree: WorktreeRow,
         view: Box<ViewRow>,
     },
@@ -1379,7 +1379,7 @@ pub enum Focus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectTarget {
     pub project: ProjectRow,
-    pub dir: Directory,
+    pub dir: Dir,
 }
 
 #[derive(Clone, Copy)]
@@ -1486,7 +1486,7 @@ enum Offer<'t> {
     CloseWorktree(&'t WorktreeRow),
     CloseProject(&'t Listed),
     ForgetMachine(&'t Destination),
-    DeleteMerged(Directory),
+    DeleteMerged(Dir),
     Rebase(Rebases<'t>),
     OpenPull(Option<&'t PullRequest>),
     YankPull(Option<&'t PullRequest>),
@@ -1510,7 +1510,7 @@ enum Offer<'t> {
 pub struct WorktreeRow {
     pub place: WorktreePlace,
     pub name: String,
-    pub folder: Directory,
+    pub folder: Dir,
     pub branch: Option<Said>,
     pub repository: Option<String>,
     pub pull_request: Option<PullRequest>,
@@ -1534,7 +1534,7 @@ pub struct ViewRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
-    pub dir: Directory,
+    pub dir: Dir,
     pub branch: Option<Said>,
     pub repository: Option<String>,
     pub pull_request: Option<PullRequest>,
@@ -1585,7 +1585,7 @@ impl Context {
     #[must_use]
     pub fn of_worktree(
         machine: Machine,
-        project_dir: Directory,
+        project_dir: Dir,
         worktree: WorktreeRow,
         origin: Origin,
     ) -> Context {
@@ -1602,7 +1602,7 @@ impl Context {
     #[must_use]
     pub fn of_view(
         machine: Machine,
-        project_dir: Directory,
+        project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewRow,
         origin: Origin,
@@ -1690,7 +1690,7 @@ impl Context {
         }
     }
 
-    fn project_dir(&self) -> Option<&Directory> {
+    fn project_dir(&self) -> Option<&Dir> {
         match &self.focus {
             Focus::Machine => None,
             Focus::Project(target) => Some(&target.dir),
@@ -2042,7 +2042,7 @@ impl Context {
     }
 
     #[must_use]
-    pub fn cwd(&self) -> Option<&Directory> {
+    pub fn cwd(&self) -> Option<&Dir> {
         match &self.focus {
             Focus::View { view, .. } => view.cwd().map(|folder| &folder.dir),
             Focus::Worktree { worktree, .. } => Some(&worktree.folder),
@@ -2051,11 +2051,11 @@ impl Context {
     }
 
     #[must_use]
-    pub fn link_dir(&self) -> Option<Directory> {
+    pub fn link_dir(&self) -> Option<Dir> {
         self.cwd().cloned().or_else(|| self.project_dir().cloned())
     }
 
-    fn in_repository(&self) -> Option<(&Directory, &str)> {
+    fn in_repository(&self) -> Option<(&Dir, &str)> {
         if let Some(row) = self.view_row()
             && let Some(Folder {
                 dir,
@@ -2085,7 +2085,7 @@ impl Context {
         })
     }
 
-    fn merged_in(&self) -> Option<Directory> {
+    fn merged_in(&self) -> Option<Dir> {
         self.in_repository().map(|(dir, _)| dir.clone())
     }
 
@@ -2225,7 +2225,7 @@ struct Beside {
 }
 
 enum Rebases<'t> {
-    View(Beside, &'t Directory, &'t Said),
+    View(Beside, &'t Dir, &'t Said),
     Worktree(&'t WorktreeRow, &'t Said),
 }
 
@@ -2254,7 +2254,7 @@ impl Resolves {
 }
 
 impl Rebases<'_> {
-    fn asked(self) -> (Resolves, Directory, Said) {
+    fn asked(self) -> (Resolves, Dir, Said) {
         match self {
             Rebases::View(beside, dir, branch) => {
                 (Resolves::Beside(beside), dir.clone(), branch.clone())
@@ -2363,7 +2363,7 @@ pub enum Watched {
 pub enum PullWants {
     Pull(Work, Wanted),
     ResolveIssue {
-        dir: Directory,
+        dir: Dir,
         number: github::IssueNumber,
     },
 }
@@ -2401,12 +2401,12 @@ pub enum InteractiveWants {
     Nothing,
     Keep(Harness),
     Skills {
-        dir: Directory,
+        dir: Dir,
         agent: Harness,
         ask: skills::AskId,
     },
     Refind {
-        dir: Directory,
+        dir: Dir,
         agent: Harness,
         ask: skills::AskId,
     },
@@ -2415,14 +2415,14 @@ pub enum InteractiveWants {
 #[derive(Debug, PartialEq, Eq)]
 pub enum WaitingWants {
     Prunes {
-        dir: Directory,
+        dir: Dir,
     },
     Prune {
-        dir: Directory,
+        dir: Dir,
         agreed: BTreeSet<prunes::Deleting>,
     },
     Rebase {
-        dir: Directory,
+        dir: Dir,
         branch: Said,
     },
     Printed {
@@ -2438,12 +2438,12 @@ pub enum WaitingWants {
 #[derive(Debug, PartialEq, Eq)]
 pub enum MakingWants {
     Make {
-        cwd: Directory,
+        cwd: Dir,
         name: String,
         agent: Option<Argv>,
     },
     MakeAndShip {
-        cwd: Directory,
+        cwd: Dir,
         name: String,
         harness: FlowHarness,
         prompt: Option<String>,
@@ -2660,7 +2660,7 @@ pub struct SweepingMenu {
     number: MenuId,
     context: Context,
     keys: Keys,
-    dir: Directory,
+    dir: Dir,
     skills_asked: Option<skills::AskId>,
 }
 
@@ -2668,7 +2668,7 @@ pub struct PruningMenu {
     number: MenuId,
     context: Context,
     keys: Keys,
-    dir: Directory,
+    dir: Dir,
     skills_asked: Option<skills::AskId>,
 }
 
@@ -2718,7 +2718,7 @@ enum InteractiveStage {
     },
     Swept {
         keys: Keys,
-        dir: Directory,
+        dir: Dir,
         plan: prunes::Plan,
     },
     PullChoosing {
@@ -2739,12 +2739,12 @@ enum InteractiveStage {
 enum WaitingStage {
     Sweeping {
         keys: Keys,
-        dir: Directory,
+        dir: Dir,
         skills_asked: Option<skills::AskId>,
     },
     Pruning {
         keys: Keys,
-        dir: Directory,
+        dir: Dir,
         count: usize,
         skills_asked: Option<skills::AskId>,
     },
@@ -2768,7 +2768,7 @@ enum WaitingStage {
 
 enum MakingStage {
     ResolvingIssue {
-        dir: Directory,
+        dir: Dir,
         number: github::IssueNumber,
         pulls: Pulls,
     },
@@ -4012,7 +4012,7 @@ impl MakingMenu {
     pub fn start_resolve_issue(
         number: MenuId,
         context: Context,
-        dir: Directory,
+        dir: Dir,
         issue: github::IssueNumber,
         pulls: Pulls,
     ) -> Pulling {
@@ -4058,7 +4058,7 @@ impl MakingMenu {
     }
 
     #[must_use]
-    pub fn resolving(&self) -> Option<(&Directory, github::IssueNumber)> {
+    pub fn resolving(&self) -> Option<(&Dir, github::IssueNumber)> {
         match &self.stage {
             MakingStage::ResolvingIssue { dir, number, .. } => Some((dir, *number)),
             MakingStage::Pulling { .. } | MakingStage::OpeningPulled { .. } => None,
@@ -5313,7 +5313,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use lune_domain::flows::StepAt;
-    use luned::Directory;
+    use lune_domain::projects::Dir;
     use ratatui::layout::Position;
 
     use super::*;
@@ -6790,12 +6790,12 @@ mod tests {
         }
     }
 
-    fn main_dir() -> Directory {
-        Directory::parse("/w/lune/main".to_owned()).unwrap()
+    fn main_dir() -> Dir {
+        Dir::parse("/w/lune/main").unwrap()
     }
 
-    fn directory(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).unwrap()
+    fn directory(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
     }
 
     fn merged_plan(names: &[(&str, u32, u64)]) -> prunes::Plan {
@@ -8192,7 +8192,7 @@ mod tests {
     #[test]
     fn the_menu_for_a_file_has_a_key_for_a_worktree_and_one_to_tackle_it() {
         let file = || {
-            let from = Directory::parse("/w/cdk/main".to_owned()).unwrap();
+            let from = Dir::parse("/w/cdk/main").unwrap();
             Work::parse("docs/plans/sync-rework.md\n", Some(from)).unwrap()
         };
         let menu = InteractiveMenu::pull(id(), view_row(), file(), CLAUDE);
@@ -8727,7 +8727,7 @@ mod tests {
 
     #[test]
     fn a_linear_issue_link_works_in_from_link_prompts_and_starts_tackle_or_ship() {
-        let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
+        let dir = Dir::parse("/w/lune/main").unwrap();
         let url = "https://linear.app/acme/issue/ENG-123/fix-login";
         let expected = PullTarget::Work(Work::Linear(Linear::parse(url, dir.clone()).unwrap()));
         for kind in [LinkKind::Ship, LinkKind::Tackle, LinkKind::Worktree] {
@@ -8761,7 +8761,7 @@ mod tests {
                 on: Machine::Local,
                 ready: Ready {
                     at: At::Unopened,
-                    folder: Directory::parse("/w/lune/eng-123".to_owned()).unwrap(),
+                    folder: Dir::parse("/w/lune/eng-123").unwrap(),
                     branch: Said::new("eng-123".to_owned()),
                     moved_off: false,
                     work: Readied::Linear(page.clone()),

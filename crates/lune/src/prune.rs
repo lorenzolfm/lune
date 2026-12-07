@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
 
-use luned::Directory;
+use lune_domain::projects::Dir;
 use luned::asks::Turn;
 use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, Unpruned, name_of};
 
@@ -187,7 +187,7 @@ fn listed(plan: &Plan) -> Vec<String> {
 pub fn plan(
     menu: MenuId,
     on: Machine,
-    dir: Directory,
+    dir: Dir,
     luned: &Path,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
@@ -201,14 +201,14 @@ pub fn plan(
     Ok(())
 }
 
-fn planned(luned: &Path, on: &Machine, dir: &Directory) -> Result<Plan, String> {
+fn planned(luned: &Path, on: &Machine, dir: &Dir) -> Result<Plan, String> {
     Luned::at(luned, on, reach::ANSWER)?.prunes(dir)
 }
 
 pub fn delete(
     menu: MenuId,
     on: Machine,
-    dir: Directory,
+    dir: Dir,
     agreed: BTreeSet<Deleting>,
     luned: &Path,
     events: &Events,
@@ -228,7 +228,7 @@ pub fn delete(
 fn deleted(
     luned: &Path,
     on: &Machine,
-    dir: &Directory,
+    dir: &Dir,
     agreed: &BTreeSet<Deleting>,
 ) -> Result<Pruned, Unpruned> {
     Luned::at(luned, on, reach::ANSWER)
@@ -309,7 +309,7 @@ mod tests {
         let pull = |number| lune_protocol::github::PullNumber::of(number).unwrap();
         let head = GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca").unwrap();
         let goes = |name: &str, pushed, bytes| Goes {
-            folder: Directory::parse(format!("/w/{name}")).unwrap(),
+            folder: Dir::parse(&format!("/w/{name}")).unwrap(),
             branch: ShortBranch::parse(name).unwrap(),
             head: head.clone(),
             number: pull(7),

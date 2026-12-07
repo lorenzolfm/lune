@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::mux::TerminalKey;
+use lune_domain::projects::Cwd;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, USAGE_WINDOWS_MAX, UsageWindow,
@@ -19,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::agent::{FILE_BYTES_MAX, Name, Sighting, Source, named_pid, terminal_or_trouble};
+use crate::log;
 use crate::mux;
 use crate::process::{self, AgentId};
 use crate::statuses::{
@@ -26,7 +28,6 @@ use crate::statuses::{
 };
 use crate::transcripts::Folder;
 use crate::watch::{self, Troubles};
-use crate::{Directory, log};
 
 const SCRIPT_BODY: &str = r#"if [ -n "$LUNE_AGY_TITLE_DEPTH" ]; then
     exit 0
@@ -144,7 +145,7 @@ struct Workspace {
 }
 
 struct Snapshot {
-    cwd: Directory,
+    cwd: Cwd,
     session_id: Option<Said>,
     name: Option<Name>,
     status: Option<ActiveStatus>,
@@ -338,15 +339,37 @@ impl AgentFiles {
 }
 
 impl Payload {
-    fn cwd(&self) -> Option<Directory> {
-        let parse = |raw: &str| Directory::parse(raw.trim().to_owned()).ok();
-        self.cwd.as_deref().and_then(parse).or_else(|| {
+    fn cwd(&self) -> Result<Cwd, String> {
+        let parse = |raw: &str| Cwd::parse_normalized(raw.trim());
+        let workspace = || {
             self.workspace
-                .as_ref()?
-                .current_dir
-                .as_deref()
-                .and_then(parse)
-        })
+                .as_ref()
+                .and_then(|workspace| workspace.current_dir.as_deref())
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+        };
+        if let Some(raw) = self
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+        {
+            match parse(raw) {
+                Ok(cwd) => return Ok(cwd),
+                Err(why) => {
+                    if let Some(fallback) = workspace()
+                        && let Ok(cwd) = parse(fallback)
+                    {
+                        return Ok(cwd);
+                    }
+                    return Err(format!("cwd is invalid: {why}"));
+                }
+            }
+        }
+        match workspace() {
+            Some(fallback) => parse(fallback).map_err(|why| format!("cwd is invalid: {why}")),
+            None => Err("cwd is missing".to_owned()),
+        }
     }
 
     fn session_id(&self) -> Option<Said> {
@@ -626,12 +649,10 @@ fn read(path: &Path, start: &str, started: SystemTime) -> io::Result<Option<Snap
     let Some(proof) = proof else {
         return Ok(None);
     };
-    let Some(cwd) = envelope.state.cwd() else {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "cwd is missing or relative",
-        ));
-    };
+    let cwd = envelope
+        .state
+        .cwd()
+        .map_err(|why| io::Error::new(ErrorKind::InvalidData, why))?;
     let status = state_of(&envelope.state);
     let telemetry = envelope.state.telemetry(modified);
     Ok(Some(Snapshot {
@@ -1408,11 +1429,17 @@ mod tests {
             make(Some("  "), Some("/w/two")).cwd().unwrap().as_str(),
             "/w/two"
         );
-        assert!(
-            make(Some("relative"), Some("also-relative"))
+        assert_eq!(
+            make(Some("  /w/one/  "), Some("/w/two"))
                 .cwd()
-                .is_none()
+                .unwrap()
+                .as_str(),
+            "/w/one"
         );
+        assert_eq!(make(Some("/"), Some("/w/two")).cwd(), Ok(Cwd::Root));
+        assert_eq!(make(Some("/"), None).cwd(), Ok(Cwd::Root));
+        assert!(make(Some("relative"), Some("also-relative")).cwd().is_err());
+        assert!(make(Some("//"), None).cwd().is_err());
     }
 
     #[test]

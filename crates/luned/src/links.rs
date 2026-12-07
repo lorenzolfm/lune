@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
-use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
+use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, Subfolder, held_by_folder};
 use lune_protocol::github::{
     GitHubIssuePage, ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX, PullNumber,
     PullPage, WorkNumber,
@@ -34,7 +34,7 @@ use crate::api::{On, PasteRequest, PasteResponse};
 use crate::git::{self, Common, Git, NamedBranch, Symbolic, directory_gone, one_line};
 use crate::program::{self, Ran};
 use crate::projects::{self, SPOT_LOOK};
-use crate::{Destination, Directory, github, log, remote, zoxide};
+use crate::{Destination, github, log, remote, zoxide};
 
 mod doing;
 pub(crate) mod sync;
@@ -337,17 +337,17 @@ impl From<LinearIssuePage> for PageLink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linear {
     page: LinearIssuePage,
-    from: Directory,
+    from: Dir,
 }
 
 impl Linear {
     #[must_use]
-    pub fn new(page: LinearIssuePage, from: Directory) -> Linear {
+    pub fn new(page: LinearIssuePage, from: Dir) -> Linear {
         Linear { page, from }
     }
 
     #[must_use]
-    pub fn parse(text: &str, from: Directory) -> Option<Linear> {
+    pub fn parse(text: &str, from: Dir) -> Option<Linear> {
         LinearIssuePage::parse_link(text).map(|page| Linear { page, from })
     }
 
@@ -375,10 +375,10 @@ impl Linear {
         Branch(self.page.branch())
     }
 
-    fn repository(&self) -> Result<String, String> {
+    fn repository(&self) -> Result<Dir, String> {
         let from = &self.from;
-        match git::common_within(from.as_str(), ANSWER) {
-            Common::Of(_) => Ok(from.to_string()),
+        match git::common_within(from, ANSWER) {
+            Common::Of(_) => Ok(from.clone()),
             Common::NoRepository => Err(format!("{from} is in no repository")),
             Common::Unsaid(why) => Err(format!(
                 "git did not say what repository {from} is in: {why}"
@@ -400,13 +400,13 @@ const MARKDOWN: &str = ".md";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
     path: String,
-    from: Option<Directory>,
+    from: Option<Dir>,
     stem: String,
 }
 
 impl File {
     #[must_use]
-    pub fn parse(text: &str, from: Option<Directory>) -> Option<File> {
+    pub fn parse(text: &str, from: Option<Dir>) -> Option<File> {
         let path = text.trim();
         let address =
             path.contains("://") || on_github(path).is_some() || on_linear(path).is_some();
@@ -457,30 +457,31 @@ impl File {
         let from = self.from.as_ref().ok_or(
             "its path is relative, and the row highlighted works in no directory to go from",
         )?;
-        Ok(Path::new(from.as_str()).join(&self.path))
+        Ok(from.as_path().join(&self.path))
     }
 
-    fn repository(&self, real: &str) -> Result<String, String> {
-        let beside = Path::new(real)
-            .parent()
-            .and_then(Path::to_str)
-            .unwrap_or(real);
-        match git::common_within(beside, ANSWER) {
-            Common::Of(_) => return Ok(beside.to_owned()),
-            Common::Unsaid(why) => {
-                return Err(format!("git did not say what repository it is in: {why}"));
+    fn repository(&self, real: &str) -> Result<Dir, String> {
+        if let Some(parent) = Path::new(real).parent().and_then(Path::to_str)
+            && parent != "/"
+        {
+            let beside = Dir::parse(parent)?;
+            match git::common_within(&beside, ANSWER) {
+                Common::Of(_) => return Ok(beside),
+                Common::Unsaid(why) => {
+                    return Err(format!("git did not say what repository it is in: {why}"));
+                }
+                Common::BareUnread(bare) => {
+                    return Err(format!("it is in {}", Common::bare_unread(&bare)));
+                }
+                Common::Gone => return Err(format!("{beside} is gone")),
+                Common::NoRepository => {}
             }
-            Common::BareUnread(bare) => {
-                return Err(format!("it is in {}", Common::bare_unread(&bare)));
-            }
-            Common::Gone => return Err(format!("{beside} is gone")),
-            Common::NoRepository => {}
         }
         let from = self.from.as_ref().ok_or(
             "it is in no repository, and the row highlighted works in no directory to go by",
         )?;
-        match git::common_within(from.as_str(), ANSWER) {
-            Common::Of(_) => Ok(from.to_string()),
+        match git::common_within(from, ANSWER) {
+            Common::Of(_) => Ok(from.clone()),
             Common::NoRepository => Err(format!(
                 "it is in no repository, nor is {from}, the row highlighted"
             )),
@@ -514,13 +515,13 @@ fn slug(stem: &str) -> String {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkFrom {
-    pub file: Option<Directory>,
-    pub linear: Option<Directory>,
+    pub file: Option<Dir>,
+    pub linear: Option<Dir>,
 }
 
 impl WorkFrom {
     #[must_use]
-    pub fn same(from: Option<Directory>) -> WorkFrom {
+    pub fn same(from: Option<Dir>) -> WorkFrom {
         WorkFrom {
             file: from.clone(),
             linear: from,
@@ -537,7 +538,7 @@ pub enum Work {
 
 impl Work {
     #[must_use]
-    pub fn parse(text: &str, from: Option<Directory>) -> Option<Work> {
+    pub fn parse(text: &str, from: Option<Dir>) -> Option<Work> {
         Work::parse_in(text, WorkFrom::same(from))
     }
 
@@ -778,7 +779,7 @@ impl Looked {
     }
 }
 
-fn repository(dir: &str, link: &Link, ssh_host: impl FnMut(&str) -> Option<String>) -> Looked {
+fn repository(dir: &Dir, link: &Link, ssh_host: impl FnMut(&str) -> Option<String>) -> Looked {
     match remotes_in(dir) {
         Remotes::Listed(listed) => match remote(&listed, link, ssh_host) {
             Some(remote) => Looked::Of(
@@ -829,7 +830,7 @@ pub(crate) fn any_on_github(listed: &str) -> bool {
     first_remote(listed, |url| github_repository_of(url, ssh_host).is_some()).is_some()
 }
 
-pub(crate) fn remotes(dir: &str) -> Result<Option<String>, String> {
+pub(crate) fn remotes(dir: &Dir) -> Result<Option<String>, String> {
     match remotes_in(dir) {
         Remotes::Listed(listed) | Remotes::InBare(listed) => Ok(Some(listed)),
         Remotes::Unlisted => Ok(None),
@@ -839,7 +840,7 @@ pub(crate) fn remotes(dir: &str) -> Result<Option<String>, String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worked {
-    pub dir: Directory,
+    pub dir: Dir,
     pub pull: Option<Link>,
     pub here: bool,
 }
@@ -853,7 +854,7 @@ pub enum At<P> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready<P> {
     pub at: At<P>,
-    pub folder: Directory,
+    pub folder: Dir,
     pub branch: Option<Said>,
     pub moved_off: bool,
     pub work: Readied,
@@ -1030,7 +1031,7 @@ impl Pasted {
                 })?)
             }
             Some(paste_request::Work::Linear(AskedLinear { url, from })) => {
-                let from = Directory::parse(from).map_err(|why| format!("from: {why}"))?;
+                let from = Dir::parse(&from).map_err(|why| format!("from: {why}"))?;
                 let linear = Linear::parse(&url, from);
                 Work::Linear(
                     linear
@@ -1038,7 +1039,7 @@ impl Pasted {
                 )
             }
             Some(paste_request::Work::File(AskedFile { path, from })) => {
-                let from = from.map(Directory::parse).transpose();
+                let from = from.as_deref().map(Dir::parse).transpose();
                 let from = from.map_err(|why| format!("from: {why}"))?;
                 let file = File::parse(&path, from);
                 Work::File(file.ok_or_else(|| format!("file: {path:?} is no path of a .md file"))?)
@@ -1054,7 +1055,7 @@ impl Pasted {
             return Err(format!("worked: more than {WORKED_MAX} views"));
         }
         let view = |AskedWorked { dir, pull, here }| {
-            let dir = Directory::parse(dir).map_err(|why| format!("worked: {why}"))?;
+            let dir = Dir::parse(&dir).map_err(|why| format!("worked: {why}"))?;
             let pull = pull
                 .map(|page| Link::parse(&page).ok_or(page))
                 .transpose()
@@ -1198,7 +1199,7 @@ impl Pasted {
                 "started no review: its luned is too old to sync with the pull request".to_owned(),
             );
         }
-        let folder = Directory::parse(folder).map_err(|why| format!("folder: {why}"))?;
+        let folder = Dir::parse(&folder).map_err(|why| format!("folder: {why}"))?;
         let unnamed = || "branch: it names no branch".to_owned();
         let branch = branch
             .map(|branch| Said::new(branch).ok_or_else(unnamed))
@@ -1345,9 +1346,9 @@ fn ready(
     doings: &Doings,
 ) -> Result<Ready<usize>, Unready> {
     let looking = doings.doing(format!("looking for a clone of {}", link.repository()));
-    let mut seen: HashMap<String, Looked> = HashMap::new();
+    let mut seen: HashMap<Dir, Looked> = HashMap::new();
     let mut hosts: HashMap<String, Option<String>> = HashMap::new();
-    let mut repository_of = |dir: &str| {
+    let mut repository_of = |dir: &Dir| {
         let host_of = |host: &str| {
             hosts
                 .entry(host.to_owned())
@@ -1355,7 +1356,7 @@ fn ready(
                 .clone()
         };
         let looked = seen
-            .entry(dir.to_owned())
+            .entry(dir.clone())
             .or_insert_with(|| repository(dir, link, host_of));
         looked.repository().cloned()
     };
@@ -1364,8 +1365,8 @@ fn ready(
             looking.finished();
             kind_holds(link, doings)?;
             let dir = &worked[at].dir;
-            synced(dir.as_str(), link, wanted, None, doings)?;
-            let (folder, branch) = (dir.clone(), branch_of(dir.as_str())?);
+            synced(dir, link, wanted, None, doings)?;
+            let (folder, branch) = (dir.clone(), branch_of(dir)?);
             let work = Readied::Link(link.clone());
             return Ok(Ready {
                 at: At::There(at),
@@ -1375,7 +1376,7 @@ fn ready(
                 work,
             });
         }
-        Some(Found::InClone(at, root)) => (worked[at].dir.to_string(), root),
+        Some(Found::InClone(at, root)) => (worked[at].dir.clone(), root),
         None => match clone(link, &mut repository_of)? {
             Some(cloned) => cloned,
             None => return Err(no_clone(link, &seen)),
@@ -1426,13 +1427,13 @@ fn ready(
     let folder = match taken {
         Taken::OnBranch(folder) => folder,
         Taken::MovedOff(folder) => {
-            let on = branch_of(folder.as_str())?;
+            let on = branch_of(&folder)?;
             return Ok(MovedOff { folder, on }.ready(worked, work));
         }
     };
     let ready = opened_worktree(folder, worked, work)?;
     remember(&ready, link);
-    synced(ready.folder.as_str(), link, wanted, remote, doings)?;
+    synced(&ready.folder, link, wanted, remote, doings)?;
     Ok(ready)
 }
 
@@ -1448,7 +1449,7 @@ fn remember_page(ready: &Ready<usize>, branch: &Branch, issue: &IssuePage) {
     if ready.branch.as_ref().map(Said::as_str) != Some(branch.as_str()) {
         return;
     }
-    let dir = ready.folder.as_str();
+    let dir = &ready.folder;
     if let Err(why) = github::remember_issue(dir, branch.as_str(), issue) {
         log::say(&format!(
             "{dir} works on {} unremembered: {why}",
@@ -1458,7 +1459,7 @@ fn remember_page(ready: &Ready<usize>, branch: &Branch, issue: &IssuePage) {
 }
 
 fn synced(
-    dir: &str,
+    dir: &Dir,
     link: &Link,
     wanted: Wanted,
     remote: Option<&str>,
@@ -1506,7 +1507,7 @@ fn kind_holds(link: &Link, doings: &Doings) -> Result<(), String> {
     Ok(())
 }
 
-fn check_branch_issue(repository: &str, branch: &Branch, issue: &IssuePage) -> Result<(), Unready> {
+fn check_branch_issue(repository: &Dir, branch: &Branch, issue: &IssuePage) -> Result<(), Unready> {
     match github::stored_issue(repository, branch.as_str()) {
         Ok(Some(existing)) if existing != *issue => Err(Unready::Failed(format!(
             "branch {branch} already works on {}",
@@ -1585,7 +1586,7 @@ fn ready_file(
 }
 
 struct MovedOff {
-    folder: Directory,
+    folder: Dir,
     on: Option<Said>,
 }
 
@@ -1603,11 +1604,12 @@ impl MovedOff {
     }
 }
 
-fn moved_off(dir: &str, root: &Dir, own: &str) -> Result<Option<MovedOff>, String> {
-    sits_there(dir, &wt_makes(root, own), own)
+fn moved_off(dir: &Dir, root: &Dir, own: &str) -> Result<Option<MovedOff>, String> {
+    let there = wt_makes(root, own)?;
+    sits_there(dir, there.as_str(), own)
 }
 
-fn sits_there(dir: &str, there: &str, own: &str) -> Result<Option<MovedOff>, String> {
+fn sits_there(dir: &Dir, there: &str, own: &str) -> Result<Option<MovedOff>, String> {
     let mut git = Git::at(dir, "worktree");
     git.args(["list", "--porcelain"]);
     let ran = git
@@ -1624,11 +1626,13 @@ fn sits_there(dir: &str, there: &str, own: &str) -> Result<Option<MovedOff>, Str
         .lines()
         .find_map(|line| line.strip_prefix("branch refs/heads/"));
     let on = on.and_then(|on| Said::new(on.to_owned()));
-    Ok(directory(there).map(|folder| MovedOff { folder, on }))
+    let folder = directory_checked(Path::new(there))?;
+    Ok(Some(MovedOff { folder, on }))
 }
 
-fn wt_makes(root: &Dir, branch: &str) -> String {
-    format!("{}/{branch}", root.as_str())
+fn wt_makes(root: &Dir, branch: &str) -> Result<Dir, String> {
+    let subfolder = Subfolder::parse(branch)?;
+    root.try_at(&subfolder)
 }
 
 fn sits_off<'a>(listed: &'a str, there: &str, own: &str) -> Option<&'a str> {
@@ -1643,13 +1647,9 @@ fn sits_off<'a>(listed: &'a str, there: &str, own: &str) -> Option<&'a str> {
         .filter(|entry| !entry.lines().any(|line| line.starts_with("prunable")))
 }
 
-fn opened_worktree(
-    folder: Directory,
-    worked: &[Worked],
-    work: Readied,
-) -> Result<Ready<usize>, Unready> {
+fn opened_worktree(folder: Dir, worked: &[Worked], work: Readied) -> Result<Ready<usize>, Unready> {
     let at = opened_in(&folder, worked);
-    let branch = branch_of(folder.as_str())?;
+    let branch = branch_of(&folder)?;
     Ok(Ready {
         at,
         branch,
@@ -1659,14 +1659,14 @@ fn opened_worktree(
     })
 }
 
-fn branch_of(dir: &str) -> Result<Option<Said>, Unready> {
+fn branch_of(dir: &Dir) -> Result<Option<Said>, Unready> {
     let unread = |why| Unready::InDoubt(format!("no branch read {why}"));
     Ok(git::branch_within(dir, ANSWER)
         .map_err(unread)?
         .and_then(Said::new))
 }
 
-fn opened_in(folder: &Directory, worked: &[Worked]) -> At<usize> {
+fn opened_in(folder: &Dir, worked: &[Worked]) -> At<usize> {
     let in_it = worked
         .iter()
         .enumerate()
@@ -1686,7 +1686,7 @@ enum Found {
 fn found(
     link: &Link,
     worked: &[Worked],
-    mut repository_of: impl FnMut(&str) -> Option<Repository>,
+    mut repository_of: impl FnMut(&Dir) -> Option<Repository>,
 ) -> Option<Found> {
     let checked_out = |(_, it): &(usize, &Worked)| it.pull.as_ref().is_some_and(|it| it.is(link));
     let there = worked.iter().enumerate().filter(checked_out);
@@ -1698,7 +1698,7 @@ fn found(
         let Repository {
             by,
             layout: Layout::Wt(root),
-        } = repository_of(it.dir.as_str())?
+        } = repository_of(&it.dir)?
         else {
             return None;
         };
@@ -1710,32 +1710,27 @@ fn found(
 
 fn clone(
     link: &Link,
-    repository_of: impl FnMut(&str) -> Option<Repository>,
-) -> Result<Option<(String, Dir)>, String> {
+    repository_of: impl FnMut(&Dir) -> Option<Repository>,
+) -> Result<Option<(Dir, Dir)>, String> {
     let repository = link.repository();
-    let dirs: Vec<String> = zoxide::visited()
-        .map_err(|why| {
-            format!("no session works in {repository}, and lune cannot look for a clone: {why}")
-        })?
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let dirs = zoxide::visited().map_err(|why| {
+        format!("no session works in {repository}, and lune cannot look for a clone: {why}")
+    })?;
     Ok(cloned(&dirs, repository_of).map(|(at, root)| (dirs[at].clone(), root)))
 }
 
-fn no_clone(link: &Link, seen: &HashMap<String, Looked>) -> Unready {
+fn no_clone(link: &Link, seen: &HashMap<Dir, Looked>) -> Unready {
     let repository = link.repository();
     let laid_out = |layout: Layout| {
-        let of_it = move |(_, it): &(&String, &Looked)| {
-            it.repository().is_some_and(|it| it.layout == layout)
-        };
+        let of_it =
+            move |(_, it): &(&Dir, &Looked)| it.repository().is_some_and(|it| it.layout == layout);
         seen.iter().filter(of_it).map(|(dir, _)| dir).min()
     };
-    let unsaid = |(dir, it): (&'_ String, &'_ Looked)| match it {
+    let unsaid = |(dir, it): (&'_ Dir, &'_ Looked)| match it {
         Looked::Unsaid(why) => Some((dir.clone(), why.clone())),
         Looked::Of(..) | Looked::NotOf => None,
     };
-    let refused = |(dir, it): (&'_ String, &'_ Looked)| match &it.repository()?.layout {
+    let refused = |(dir, it): (&'_ Dir, &'_ Looked)| match &it.repository()?.layout {
         Layout::WtRefused(why) => Some((dir.clone(), why.clone())),
         Layout::Wt(_) | Layout::BareElsewhere | Layout::InBare | Layout::Git | Layout::Unsaid => {
             None
@@ -1782,8 +1777,8 @@ fn no_clone(link: &Link, seen: &HashMap<String, Looked>) -> Unready {
 }
 
 fn cloned(
-    dirs: &[String],
-    mut repository_of: impl FnMut(&str) -> Option<Repository>,
+    dirs: &[Dir],
+    mut repository_of: impl FnMut(&Dir) -> Option<Repository>,
 ) -> Option<(usize, Dir)> {
     let mut best: Option<(Remote, usize, Dir)> = None;
     for (at, dir) in dirs.iter().enumerate() {
@@ -1830,21 +1825,21 @@ impl Remotes {
     }
 }
 
-fn remotes_in(dir: &str) -> Remotes {
+fn remotes_in(dir: &Dir) -> Remotes {
     remote_keys_in(dir, r"^remote\..*\.url$")
 }
 
-pub(crate) fn remotes_gh_reads(dir: &str) -> Remotes {
+pub(crate) fn remotes_gh_reads(dir: &Dir) -> Remotes {
     remote_keys_in(dir, r"^remote\..*\.(url|gh-resolved)$")
 }
 
-fn remote_keys_in(dir: &str, keys: &'static str) -> Remotes {
+fn remote_keys_in(dir: &Dir, keys: &'static str) -> Remotes {
     let listed = |mut git: Git| {
         git.args(["--get-regexp", keys]);
         Remotes::of(git.run(ANSWER))
     };
     match listed(Git::at(dir, "config")) {
-        Remotes::Unlisted if Path::new(dir).is_dir() => match git::common_within(dir, ANSWER) {
+        Remotes::Unlisted if dir.as_path().is_dir() => match git::common_within(dir, ANSWER) {
             Common::BareUnread(bare) => match listed(Git::of(&bare, "config")) {
                 Remotes::Listed(listed) => Remotes::InBare(listed),
                 said => said,
@@ -1857,7 +1852,7 @@ fn remote_keys_in(dir: &str, keys: &'static str) -> Remotes {
     }
 }
 
-fn layout(dir: &str) -> Layout {
+fn layout(dir: &Dir) -> Layout {
     let common = match git::common_within(dir, ANSWER) {
         Common::Of(common) => common,
         Common::BareUnread(_) => return Layout::InBare,
@@ -1984,7 +1979,7 @@ enum Footing<'a> {
 }
 
 fn footing<'a>(
-    dir: &'a str,
+    dir: &'a Dir,
     root: &Dir,
     branch: &str,
     remote: Option<&'a str>,
@@ -2007,7 +2002,7 @@ fn footing<'a>(
 }
 
 struct Asked<'a> {
-    dir: &'a str,
+    dir: &'a Dir,
     remote: &'a str,
     branch: String,
     head: String,
@@ -2023,7 +2018,7 @@ enum Base {
 }
 
 fn asked<'a>(
-    dir: &'a str,
+    dir: &'a Dir,
     remote: &'a str,
     branch: &str,
     until: Instant,
@@ -2087,7 +2082,7 @@ fn asked<'a>(
 }
 
 fn based(
-    dir: &str,
+    dir: &Dir,
     remote: &str,
     said: &str,
     pushed: bool,
@@ -2120,7 +2115,7 @@ fn based(
     Ok(Base::Untracked { default })
 }
 
-fn branch_made(dir: &str, head: &str) -> bool {
+fn branch_made(dir: &Dir, head: &str) -> bool {
     let mut git = Git::at(dir, "rev-parse");
     git.args(["--verify", "--quiet"]);
     said(git.named([head]).run(ANSWER)).is_some()
@@ -2169,7 +2164,7 @@ fn branched(asked: Asked<'_>) -> Result<(), String> {
     making.ended(fetch_all_or_none(dir, &fetched, limit))
 }
 
-fn advertised(dir: &str, remote: &str, names: &[&str], limit: Duration) -> Result<String, String> {
+fn advertised(dir: &Dir, remote: &str, names: &[&str], limit: Duration) -> Result<String, String> {
     assert!(!names.is_empty(), "ls-remote is asked for named refs only");
     let mut git = Git::at(dir, "ls-remote");
     git.arg("--symref");
@@ -2189,7 +2184,7 @@ fn joined<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-fn known_default(dir: &str, remote: &str) -> Option<NamedBranch> {
+fn known_default(dir: &Dir, remote: &str) -> Option<NamedBranch> {
     let at = |command| Git::at(dir, command);
     let known = git::pointed(at, Symbolic::RemoteHead(remote), ANSWER).ok()??;
     NamedBranch::parse(dir, &known, ANSWER).ok()?
@@ -2199,7 +2194,7 @@ fn tracking(remote: &str, default: &NamedBranch) -> String {
     format!("+refs/heads/{default}:refs/remotes/{remote}/{default}")
 }
 
-fn tracked_at(dir: &str, remote: &str, default: &NamedBranch) -> Option<GitOid> {
+fn tracked_at(dir: &Dir, remote: &str, default: &NamedBranch) -> Option<GitOid> {
     let mut git = Git::at(dir, "rev-parse");
     git.args(["--verify", "--quiet"]);
     let said = said(git.named([tracked_ref(remote, default)]).run(ANSWER))?;
@@ -2218,7 +2213,7 @@ fn advertised_head(said: &str) -> Option<&str> {
 }
 
 fn made_at(
-    dir: &str,
+    dir: &Dir,
     remote: &str,
     default: &NamedBranch,
     head: &str,
@@ -2251,7 +2246,7 @@ fn default_branch(said: &str) -> Option<&str> {
     })
 }
 
-fn fetch_all_or_none(dir: &str, args: &[&str], limit: Duration) -> Result<(), String> {
+fn fetch_all_or_none(dir: &Dir, args: &[&str], limit: Duration) -> Result<(), String> {
     sync::raced(limit, |left| {
         let mut git = Git::at(dir, "fetch");
         git.saying_in_english()
@@ -2270,7 +2265,7 @@ pub enum Taken<P> {
     MovedOff(P),
 }
 
-pub fn worktree(dir: &str, of: &Of) -> Result<Directory, Unready> {
+pub fn worktree(dir: &Dir, of: &Of) -> Result<Dir, Unready> {
     match worktree_said(ran_worktree(dir, of, &[])?)? {
         Taken::OnBranch(folder) => Ok(folder),
         Taken::MovedOff(folder) => Err(Unready::InDoubt(format!(
@@ -2279,30 +2274,30 @@ pub fn worktree(dir: &str, of: &Of) -> Result<Directory, Unready> {
     }
 }
 
-fn worktree_or_moved_off(dir: &str, of: &Of) -> Result<Taken<Directory>, Unready> {
+fn worktree_or_moved_off(dir: &Dir, of: &Of) -> Result<Taken<Dir>, Unready> {
     worktree_said(ran_worktree(dir, of, &["--moved-off"])?)
 }
 
-fn ran_worktree(dir: &str, of: &Of, flags: &[&str]) -> Result<Ran, Unready> {
+fn ran_worktree(dir: &Dir, of: &Of, flags: &[&str]) -> Result<Ran, Unready> {
     let unrun = |why| format!("luned worktree could not be run: {why}");
     let mut luned = Command::new(program::luned().map_err(unrun)?);
-    git::local(luned.args(["worktree", "--repo", dir]).args(flags));
+    git::local(luned.args(["worktree", "--repo", dir.as_str()]).args(flags));
     luned.args(["--", &of.to_string()]);
     let ran = program::run_alone(&mut luned, MAKING)
         .map_err(|error| format!("luned worktree could not be run: {error}"))?;
     Ok(ran)
 }
 
-impl Taken<PathBuf> {
+impl Taken<Dir> {
     fn said(&self) -> String {
         match self {
-            Taken::OnBranch(folder) => folder.display().to_string(),
-            Taken::MovedOff(folder) => format!("{MOVED_OFF}{}", folder.display()),
+            Taken::OnBranch(folder) => folder.as_str().to_owned(),
+            Taken::MovedOff(folder) => format!("{MOVED_OFF}{folder}"),
         }
     }
 }
 
-pub(crate) fn worktree_made(repo: &str, of: &Of, moved_off: bool) -> Result<String, String> {
+pub(crate) fn worktree_made(repo: &Dir, of: &Of, moved_off: bool) -> Result<String, String> {
     let made = if moved_off {
         made_or_moved_off(repo, of)?
     } else {
@@ -2311,7 +2306,7 @@ pub(crate) fn worktree_made(repo: &str, of: &Of, moved_off: bool) -> Result<Stri
     Ok(made.said())
 }
 
-fn worktree_said(ran: Ran) -> Result<Taken<Directory>, Unready> {
+fn worktree_said(ran: Ran) -> Result<Taken<Dir>, Unready> {
     match ran {
         Ran::Ended { status, stdout, .. } if status.success() => {
             let printed = String::from_utf8_lossy(&stdout);
@@ -2322,11 +2317,13 @@ fn worktree_said(ran: Ran) -> Result<Taken<Directory>, Unready> {
                 ));
             };
             let taken = match said.strip_prefix(MOVED_OFF) {
-                Some(path) => directory(path).map(Taken::MovedOff),
-                None => directory(said).map(Taken::OnBranch),
+                Some(path) => directory_checked(Path::new(path)).map(Taken::MovedOff),
+                None => directory_checked(Path::new(said)).map(Taken::OnBranch),
             };
-            taken.ok_or_else(|| {
-                Unready::InDoubt(format!("luned worktree said {said}, which is no directory"))
+            taken.map_err(|why| {
+                Unready::InDoubt(format!(
+                    "luned worktree said {said}, which is no directory: {why}"
+                ))
             })
         }
         Ran::Ended { status, stderr, .. } => match failure(&String::from_utf8_lossy(&stderr)) {
@@ -2340,17 +2337,17 @@ fn worktree_said(ran: Ran) -> Result<Taken<Directory>, Unready> {
     }
 }
 
-pub fn made(repo: &str, of: &Of) -> Result<PathBuf, String> {
+pub fn made(repo: &Dir, of: &Of) -> Result<Dir, String> {
     let (found, plan) = planned(repo, of, |_| Ok(()))?;
     made_of(&found, &plan)
 }
 
-pub fn made_landing(repo: &str, of: &Of, holders: &Holders) -> Result<PathBuf, String> {
+pub fn made_landing(repo: &Dir, of: &Of, holders: &Holders) -> Result<Dir, String> {
     let (found, plan) = planned(repo, of, |root| lands(root, holders))?;
     made_of(&found, &plan)
 }
 
-pub fn made_or_moved_off(repo: &str, of: &Of) -> Result<Taken<PathBuf>, String> {
+pub fn made_or_moved_off(repo: &Dir, of: &Of) -> Result<Taken<Dir>, String> {
     let (found, plan) = planned(repo, of, |_| Ok(()))?;
     let there = plan.dest().to_str().ok_or_else(|| {
         format!(
@@ -2359,41 +2356,41 @@ pub fn made_or_moved_off(repo: &str, of: &Of) -> Result<Taken<PathBuf>, String> 
         )
     })?;
     match sits_there(repo, there, plan.branch())? {
-        Some(MovedOff { folder, .. }) => Ok(Taken::MovedOff(PathBuf::from(folder.as_str()))),
+        Some(MovedOff { folder, .. }) => Ok(Taken::MovedOff(folder)),
         None => made_of(&found, &plan).map(Taken::OnBranch),
     }
 }
 
 fn planned(
-    repo: &str,
+    repo: &Dir,
     of: &Of,
     lands: impl FnOnce(&Dir) -> Result<(), String>,
 ) -> Result<(Repo, Plan), String> {
     git_reads(repo)?;
-    let found = Repo::discover(Some(Path::new(repo))).map_err(wt_add)?;
+    let found = Repo::discover(Some(repo.as_path())).map_err(wt_add)?;
     lands(&wt_made(repo)?)?;
     let plan = add::plan(&found, &of.to_string(), None, Fetch::Lazy).map_err(wt_add)?;
     Ok((found, plan))
 }
 
-fn made_of(found: &Repo, plan: &Plan) -> Result<PathBuf, String> {
+fn made_of(found: &Repo, plan: &Plan) -> Result<Dir, String> {
     let made = add::make(found, plan).map_err(wt_add)?;
-    Ok(made.path().to_owned())
+    directory_checked(made.path())
 }
 
 fn wt_add(error: impl fmt::Display) -> String {
     format!("wt add: {error:#}")
 }
 
-pub fn followed(dir: &str) -> Result<(), String> {
+pub fn followed(dir: &Dir) -> Result<(), String> {
     git_reads(dir)?;
-    wt::cmd::follow::run(Path::new(dir)).map_err(|error| format!("{error:#}"))
+    wt::cmd::follow::run(dir.as_path()).map_err(|error| format!("{error:#}"))
 }
 
-pub fn fetched_upstream(dir: &str, branch: &str) -> Result<Upstream, String> {
+pub fn fetched_upstream(dir: &Dir, branch: &str) -> Result<Upstream, String> {
     git_reads(dir)?;
     reaches_as_the_user_does(dir)?;
-    wt::cmd::follow::fetch_upstream(Path::new(dir), branch).map_err(|error| format!("{error:#}"))
+    wt::cmd::follow::fetch_upstream(dir.as_path(), branch).map_err(|error| format!("{error:#}"))
 }
 
 const REACHES: &str = concat!(
@@ -2401,7 +2398,7 @@ const REACHES: &str = concat!(
     r"|credential\..*helper|remote\..*\.uploadpack|protocol\.(.*\.)?allow)$",
 );
 
-fn reaches_as_the_user_does(dir: &str) -> Result<(), String> {
+fn reaches_as_the_user_does(dir: &Dir) -> Result<(), String> {
     let mut git = Git::at(dir, "config");
     git.args(["-z", "--show-scope", "--get-regexp", REACHES]);
     let ran = git
@@ -2471,7 +2468,7 @@ pub fn upstream_of_word(word: &str) -> Option<Upstream> {
         .find(|found| upstream_word(*found) == word)
 }
 
-fn git_reads(dir: &str) -> Result<(), String> {
+fn git_reads(dir: &Dir) -> Result<(), String> {
     let named = git::REPOSITORY_VARS
         .into_iter()
         .find(|name| env::var_os(name).is_some());
@@ -2483,7 +2480,7 @@ fn git_reads(dir: &str) -> Result<(), String> {
     }
 }
 
-fn wt_made(dir: &str) -> Result<Dir, String> {
+fn wt_made(dir: &Dir) -> Result<Dir, String> {
     match layout(dir) {
         Layout::Wt(root) => Ok(root),
         Layout::WtRefused(why) => Err(format!(
@@ -2506,9 +2503,15 @@ fn wt_made(dir: &str) -> Result<Dir, String> {
     }
 }
 
-fn directory(path: &str) -> Option<Directory> {
-    let real = fs::canonicalize(path).ok().filter(|real| real.is_dir())?;
-    Directory::parse(real.into_os_string().into_string().ok()?).ok()
+fn directory_checked(path: &Path) -> Result<Dir, String> {
+    let real = fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !real.is_dir() {
+        return Err(format!("{} is no directory", real.display()));
+    }
+    let text = real
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", real.display()))?;
+    Dir::parse(text)
 }
 
 pub(crate) fn failure(stderr: &str) -> Option<String> {
@@ -2528,11 +2531,11 @@ mod tests {
 
     use super::*;
 
-    fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
+    fn base(dir: &Dir, remote: &str, branch: &str) -> Result<(), String> {
         base_by(dir, remote, branch, Instant::now() + BASING_MOST)
     }
 
-    fn base_by(dir: &str, remote: &str, branch: &str, until: Instant) -> Result<(), String> {
+    fn base_by(dir: &Dir, remote: &str, branch: &str, until: Instant) -> Result<(), String> {
         let quiet = Doings::quiet();
         asked(dir, remote, branch, until, &Refusal::default(), &quiet)?.map_or(Ok(()), branched)
     }
@@ -2664,8 +2667,8 @@ mod tests {
         Link::parse("https://github.com/cashubtc/cdk/issues/2736").expect("a link")
     }
 
-    fn directory(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).expect("an absolute path")
+    fn directory(path: &str) -> Dir {
+        Dir::parse(path).expect("an absolute path")
     }
 
     #[test]
@@ -2908,7 +2911,7 @@ mod tests {
 
     #[test]
     fn a_key_goes_to_the_view_with_the_branch_or_else_a_view_in_a_clone_of_the_repository() {
-        let remotes = |dir: &str| match dir {
+        let remotes = |dir: &Dir| match dir.as_str() {
             "/cdk/main" | "/cdk/2736" => Some(by_wt(Remote::Other)),
             "/cdk-upstream/master" => Some(by_wt(Remote::Origin)),
             "/cdk-git" => Some(BY_GIT),
@@ -2969,8 +2972,8 @@ mod tests {
             "/upstream",
             "/fork",
         ]
-        .map(str::to_owned);
-        let remotes = |dir: &str| match dir {
+        .map(directory);
+        let remotes = |dir: &Dir| match dir.as_str() {
             "/fork/main" | "/fork" => Some(by_wt(Remote::Other)),
             "/upstream" => Some(by_wt(Remote::Origin)),
             "/bare" => Some(BY_BARE_ELSEWHERE),
@@ -2985,9 +2988,9 @@ mod tests {
 
     #[test]
     fn with_no_clone_for_wt_lune_says_of_one_git_made() {
-        let seen = |seen: &[(&str, Looked)]| -> HashMap<String, Looked> {
+        let seen = |seen: &[(&str, Looked)]| -> HashMap<Dir, Looked> {
             seen.iter()
-                .map(|(dir, it)| ((*dir).to_owned(), it.clone()))
+                .map(|(dir, it)| (directory(dir), it.clone()))
                 .collect()
         };
         let stuck = || Looked::Unsaid("it did not answer in time".to_owned());
@@ -3052,20 +3055,17 @@ mod tests {
         );
         let refused = Repository {
             by: Remote::Origin,
-            layout: Layout::WtRefused("\"/w/c\\tdk\": a path holds a control character".to_owned()),
+            layout: Layout::WtRefused("/ holds every folder, and so is no project's".to_owned()),
         };
         let unkept = Unready::Failed(
-            "/w/c\tdk/main is in a clone of cashubtc/cdk that wt made in a folder lune cannot \
-             keep: \"/w/c\\tdk\": a path holds a control character"
+            "/w/cdk/main is in a clone of cashubtc/cdk that wt made in a folder lune cannot \
+             keep: / holds every folder, and so is no project's"
                 .to_owned(),
         );
         assert_eq!(
             no_clone(
                 &link(),
-                &seen(&[
-                    ("/a/cdk", of(UNSAID)),
-                    ("/w/c\tdk/main", of(refused.clone())),
-                ])
+                &seen(&[("/a/cdk", of(UNSAID)), ("/w/cdk/main", of(refused.clone()))])
             ),
             unkept
         );
@@ -3073,7 +3073,7 @@ mod tests {
             no_clone(
                 &link(),
                 &seen(&[
-                    ("/w/c\tdk/main", of(refused)),
+                    ("/w/cdk/main", of(refused)),
                     ("/w/cdk.git", of(BY_BARE_ELSEWHERE)),
                 ])
             ),
@@ -3133,15 +3133,27 @@ mod tests {
     #[test]
     fn an_issue_s_branch_is_made_from_its_repository_s_default_branch_as_it_is_now() {
         let scratch = tempfile::tempdir().unwrap();
-        let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
+        let path = |name: &str| directory(scratch.path().join(name).to_str().unwrap());
         let (cdk, fork, clone) = (path("cdk"), path("fork.git"), path("clone"));
-        let empty = |dir: &str, message: &str| {
+        let empty = |dir: &Dir, message: &str| {
             assert!(git(dir, &["commit", "-q", "--allow-empty", "-m", message]).is_some());
         };
-        assert!(git(scratch.path(), &["init", "-q", "-b", "main", &cdk]).is_some());
+        assert!(git(scratch.path(), &["init", "-q", "-b", "main", cdk.as_str()]).is_some());
         empty(&cdk, "one");
-        assert!(git(scratch.path(), &["clone", "-q", "--bare", &cdk, &fork]).is_some());
-        assert!(git(scratch.path(), &["clone", "-q", &fork, &clone]).is_some());
+        assert!(
+            git(
+                scratch.path(),
+                &["clone", "-q", "--bare", cdk.as_str(), fork.as_str()]
+            )
+            .is_some()
+        );
+        assert!(
+            git(
+                scratch.path(),
+                &["clone", "-q", fork.as_str(), clone.as_str()]
+            )
+            .is_some()
+        );
         let github = "git@github.com:cashubtc/cdk.git";
         assert!(git(&clone, &["remote", "add", "cashubtc", github]).is_some());
         assert!(git(&clone, &["config", &format!("url.{cdk}.insteadOf"), github]).is_some());
@@ -3171,46 +3183,58 @@ mod tests {
     #[test]
     fn a_branch_made_after_the_remote_moved_counts_no_lines_changed() {
         let scratch = tempfile::tempdir().unwrap();
-        let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
+        let path = |name: &str| directory(scratch.path().join(name).to_str().unwrap());
         let (up, clone, tree) = (path("up"), path("clone"), path("tree"));
-        assert!(git(scratch.path(), &["init", "-q", "-b", "main", &up]).is_some());
-        std::fs::write(Path::new(&up).join("f"), "a\n").unwrap();
+        assert!(git(scratch.path(), &["init", "-q", "-b", "main", up.as_str()]).is_some());
+        std::fs::write(up.as_path().join("f"), "a\n").unwrap();
         assert!(git(&up, &["add", "f"]).is_some());
         assert!(git(&up, &["commit", "-q", "-m", "one"]).is_some());
-        assert!(git(scratch.path(), &["clone", "-q", &up, &clone]).is_some());
-        std::fs::write(Path::new(&up).join("f"), "a\nb\nc\n").unwrap();
+        assert!(
+            git(
+                scratch.path(),
+                &["clone", "-q", up.as_str(), clone.as_str()]
+            )
+            .is_some()
+        );
+        std::fs::write(up.as_path().join("f"), "a\nb\nc\n").unwrap();
         assert!(git(&up, &["commit", "-q", "-am", "two"]).is_some());
         assert_eq!(base(&clone, ORIGIN, "issue-1"), Ok(()));
         assert_eq!(
             git(&clone, &["rev-parse", "refs/heads/issue-1"]),
             git(&up, &["rev-parse", "HEAD"])
         );
-        assert!(git(&clone, &["worktree", "add", "-q", &tree, "issue-1"]).is_some());
+        assert!(git(&clone, &["worktree", "add", "-q", tree.as_str(), "issue-1"]).is_some());
         assert_eq!(
             git::head_changed(&tree, "issue-1").map(|counted| counted.lines),
             Ok(None)
         );
         assert!(git(&up, &["branch", "-m", "main", "trunk"]).is_some());
-        std::fs::write(Path::new(&up).join("f"), "a\n").unwrap();
+        std::fs::write(up.as_path().join("f"), "a\n").unwrap();
         assert!(git(&up, &["commit", "-q", "-am", "three"]).is_some());
         assert_eq!(base(&clone, ORIGIN, "issue-2"), Ok(()));
         let at = |command| Git::at(&clone, command);
         let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
         assert_eq!(pointed, Ok(Some("trunk".to_owned())));
         let renamed = path("renamed");
-        assert!(git(&clone, &["worktree", "add", "-q", &renamed, "issue-2"]).is_some());
+        assert!(
+            git(
+                &clone,
+                &["worktree", "add", "-q", renamed.as_str(), "issue-2"]
+            )
+            .is_some()
+        );
         assert_eq!(
             git::head_changed(&renamed, "issue-2").map(|counted| counted.lines),
             Ok(None)
         );
     }
 
-    fn moved_clone(scratch: &Path) -> (String, String) {
-        let path = |name: &str| scratch.join(name).to_str().unwrap().to_owned();
+    fn moved_clone(scratch: &Path) -> (Dir, Dir) {
+        let path = |name: &str| directory(scratch.join(name).to_str().unwrap());
         let (up, clone) = (path("up"), path("clone"));
-        assert!(git(scratch, &["init", "-q", "-b", "main", &up]).is_some());
+        assert!(git(scratch, &["init", "-q", "-b", "main", up.as_str()]).is_some());
         assert!(git(&up, &["commit", "-q", "--allow-empty", "-m", "one"]).is_some());
-        assert!(git(scratch, &["clone", "-q", &up, &clone]).is_some());
+        assert!(git(scratch, &["clone", "-q", up.as_str(), clone.as_str()]).is_some());
         assert!(git(&up, &["commit", "-q", "--allow-empty", "-m", "two"]).is_some());
         (up, clone)
     }
@@ -3222,7 +3246,7 @@ mod tests {
         let made: Vec<_> = std::thread::scope(|scope| {
             let making: Vec<_> = (0..8)
                 .map(|issue| {
-                    let clone = clone.as_str();
+                    let clone = &clone;
                     scope.spawn(move || base(clone, ORIGIN, &format!("issue-{issue}")))
                 })
                 .collect();
@@ -3477,12 +3501,11 @@ mod tests {
         ];
         assert_eq!(own_keys(listed), own);
         let scratch = tempfile::tempdir().unwrap();
-        let tree = scratch.path().join("tree");
-        let tree = tree.to_str().unwrap();
-        assert!(git(scratch.path(), &["init", "-q", "-b", "main", tree]).is_some());
-        assert_eq!(reaches_as_the_user_does(tree), Ok(()));
-        assert!(git(tree, &["config", "core.sshCommand", "ssh -i other"]).is_some());
-        let refused = reaches_as_the_user_does(tree).unwrap_err();
+        let tree = directory(scratch.path().join("tree").to_str().unwrap());
+        assert!(git(scratch.path(), &["init", "-q", "-b", "main", tree.as_str()]).is_some());
+        assert_eq!(reaches_as_the_user_does(&tree), Ok(()));
+        assert!(git(&tree, &["config", "core.sshCommand", "ssh -i other"]).is_some());
+        let refused = reaches_as_the_user_does(&tree).unwrap_err();
         assert!(refused.contains("sets core.sshcommand,"), "{refused}");
     }
 
@@ -3680,10 +3703,21 @@ mod tests {
         );
 
         let own = file(&inside, Some(&row)).repository(&inside);
-        assert_eq!(own, Ok(path("repo/docs")));
+        assert_eq!(own, Ok(directory(&path("repo/docs"))));
         let outside = path("notes/plan.md");
         let by_row = file(&outside, Some(&row)).repository(&outside);
-        assert_eq!(by_row, Ok(row.clone()));
+        assert_eq!(by_row, Ok(directory(&row)));
+        assert_eq!(
+            file("/plan.md", Some(&row)).repository("/plan.md"),
+            Ok(directory(&row))
+        );
+        let bad_parent = file(&inside, Some(&row))
+            .repository("/w/a\tb/plan.md")
+            .unwrap_err();
+        assert!(
+            bad_parent.contains("control character"),
+            "invalid canonical parent must fail instead of falling back to row: {bad_parent}"
+        );
         assert_eq!(
             file(&outside, None).repository(&outside),
             Err(
@@ -3750,21 +3784,21 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let folder = fs::canonicalize(scratch.path()).unwrap();
         let dir = directory(folder.to_str().unwrap());
-        let read = |taken: Taken<PathBuf>| {
+        let read = |taken: Taken<Dir>| {
             worktree_said(ended(0, format!("{}\n", taken.said()).as_bytes(), b""))
         };
         assert_eq!(
-            read(Taken::OnBranch(folder.clone())),
+            read(Taken::OnBranch(dir.clone())),
             Ok(Taken::OnBranch(dir.clone()))
         );
-        assert_eq!(read(Taken::MovedOff(folder)), Ok(Taken::MovedOff(dir)));
+        assert_eq!(read(Taken::MovedOff(dir.clone())), Ok(Taken::MovedOff(dir)));
     }
 
     #[test]
     fn git_says_a_directory_has_no_remotes_apart_from_saying_nothing() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = |name: &str| scratch.path().join(name);
-        let remotes = |name: &str| remotes_in(dir(name).to_str().unwrap());
+        let remotes = |name: &str| remotes_in(&directory(dir(name).to_str().unwrap()));
         let repository = |name: &str| {
             assert!(git(scratch.path(), &["init", "-q", name]).is_some());
             dir(name)
@@ -3812,7 +3846,8 @@ mod tests {
     fn a_repository_git_distrusts_lists_no_remotes_rather_than_failing() {
         const UNTRUSTED: &str = "LUNE_TEST_UNTRUSTED_REPOSITORY";
         if let Some(untrusted) = env::var_os(UNTRUSTED) {
-            assert_eq!(remotes_in(untrusted.to_str().unwrap()), Remotes::Unlisted);
+            let untrusted = directory(untrusted.to_str().unwrap());
+            assert_eq!(remotes_in(&untrusted), Remotes::Unlisted);
             return;
         }
         let scratch = tempfile::tempdir().unwrap();
@@ -4005,45 +4040,52 @@ mod tests {
             at.to_owned()
         };
         let bare = scratch.join("cdk/.bare");
-        let main = worked(&bare, &scratch.join("cdk/main"));
-        let found = Repo::discover(Some(Path::new(&main))).unwrap();
+        let main = directory(&worked(&bare, &scratch.join("cdk/main")));
+        let found = Repo::discover(Some(main.as_path())).unwrap();
         let wt = found.container().unwrap().join("issue-7");
         let root = Dir::parse(scratch.join("cdk").to_str().unwrap()).unwrap();
         assert_eq!(layout(&main), Layout::Wt(root.clone()));
         assert_eq!(wt_made(&main), Ok(root.clone()));
         assert_eq!(lands(&root, &Holders::default()), Ok(()));
-        assert_eq!(Some(wt_makes(&root, "issue-7").as_str()), wt.to_str());
-        let bare = bare.to_str().unwrap();
-        assert_eq!(layout(bare), Layout::InBare);
+        assert_eq!(
+            Some(wt_makes(&root, "issue-7").unwrap().as_str()),
+            wt.to_str()
+        );
+        let bare = directory(bare.to_str().unwrap());
+        assert_eq!(layout(&bare), Layout::InBare);
         let alone = format!("{bare} is in a bare repository, not in a worktree of it");
-        assert_eq!(wt_made(bare), Err(format!("{alone}; {READ_BY_WORKTREES}")));
+        assert_eq!(wt_made(&bare), Err(format!("{alone}; {READ_BY_WORKTREES}")));
         for (name, itself) in [
             ("infra/.git", Layout::BareElsewhere),
             ("cdk.git", Layout::InBare),
         ] {
             let elsewhere = scratch.join(name);
-            let main = worked(&elsewhere, &scratch.join(format!("{name}-main")));
-            let found = Repo::discover(Some(Path::new(&main))).unwrap();
+            let main = directory(&worked(&elsewhere, &scratch.join(format!("{name}-main"))));
+            let found = Repo::discover(Some(main.as_path())).unwrap();
             assert!(found.container().is_ok(), "wt makes worktrees in {name}");
             assert_eq!(layout(&main), Layout::BareElsewhere);
-            assert_eq!(layout(elsewhere.to_str().unwrap()), itself, "{name} itself");
+            assert_eq!(
+                layout(&directory(elsewhere.to_str().unwrap())),
+                itself,
+                "{name} itself"
+            );
         }
         let unkept = scratch.join("lun\teta");
-        let main = worked(&unkept.join(".bare"), &unkept.join("main"));
+        let out = directory(&worked(&unkept.join(".bare"), &scratch.join("out")));
         let why = format!(
             "{:?}: a path holds a control character",
             unkept.to_str().unwrap()
         );
-        assert_eq!(layout(&main), Layout::WtRefused(why.clone()));
+        assert_eq!(layout(&out), Layout::WtRefused(why.clone()));
         assert_eq!(
-            wt_made(&main),
+            wt_made(&out),
             Err(format!(
-                "{main} is in a clone wt made in a folder lune cannot keep: {why}"
+                "{out} is in a clone wt made in a folder lune cannot keep: {why}"
             ))
         );
         let plain = scratch.join("plain");
         assert!(git(&scratch, &["init", "-q", plain.to_str().unwrap()]).is_some());
-        assert_eq!(layout(plain.to_str().unwrap()), Layout::Git);
+        assert_eq!(layout(&directory(plain.to_str().unwrap())), Layout::Git);
         let (sep, worked) = (scratch.join("sep/.bare"), scratch.join("sep/main"));
         let sep = format!("--separate-git-dir={}", sep.display());
         assert!(git(&scratch, &["init", "-q", &sep, worked.to_str().unwrap()]).is_some());
@@ -4052,7 +4094,7 @@ mod tests {
             found.container().is_err(),
             "wt makes no worktree beside a .bare with a work tree"
         );
-        assert_eq!(layout(worked.to_str().unwrap()), Layout::Git);
+        assert_eq!(layout(&directory(worked.to_str().unwrap())), Layout::Git);
     }
 
     #[test]
@@ -4102,13 +4144,14 @@ mod tests {
         fs::create_dir_all(&notes).unwrap();
 
         let url = "https://linear.app/acme/issue/ENG-123/fix-login";
-        let linear = Linear::parse(url, directory(&repo)).unwrap();
+        let repo_dir = directory(&repo);
+        let linear = Linear::parse(url, repo_dir.clone()).unwrap();
         assert_eq!(linear.url(), "https://linear.app/acme/issue/ENG-123");
         assert_eq!(linear.workspace(), "acme");
         assert_eq!(linear.tab(), "ENG-123");
         assert_eq!(linear.branch().as_str(), "eng-123");
         assert_eq!(linear.to_string(), "acme/ENG-123");
-        assert_eq!(linear.repository(), Ok(repo.clone()));
+        assert_eq!(linear.repository(), Ok(repo_dir.clone()));
         assert_eq!(
             File::parse("linear.app/acme/issue/ENG-123/plan.md", None),
             None,
@@ -4154,16 +4197,16 @@ mod tests {
         let linear_issue = IssuePage::parse("https://linear.app/acme/issue/ISSUE-42").unwrap();
         let issue_branch = Branch("issue-42".to_owned());
         assert_eq!(
-            check_branch_issue(&repo, &issue_branch, &linear_issue),
+            check_branch_issue(&repo_dir, &issue_branch, &linear_issue),
             Ok(())
         );
-        github::remember_issue(&repo, issue_branch.as_str(), &linear_issue).unwrap();
+        github::remember_issue(&repo_dir, issue_branch.as_str(), &linear_issue).unwrap();
         assert_eq!(
-            check_branch_issue(&repo, &issue_branch, &linear_issue),
+            check_branch_issue(&repo_dir, &issue_branch, &linear_issue),
             Ok(())
         );
         assert_eq!(
-            check_branch_issue(&repo, &issue_branch, &gh_issue),
+            check_branch_issue(&repo_dir, &issue_branch, &gh_issue),
             Err(Unready::Failed(format!(
                 "branch issue-42 already works on {}",
                 linear_issue.url()
@@ -4187,7 +4230,7 @@ mod tests {
         );
         assert!(
             matches!(
-                check_branch_issue(&repo, &issue_branch, &linear_issue),
+                check_branch_issue(&repo_dir, &issue_branch, &linear_issue),
                 Err(Unready::Failed(ref why)) if why.contains("names 2 issues")
             ),
             "corrupt or duplicate stored issue config is refused rather than silently overwritten"

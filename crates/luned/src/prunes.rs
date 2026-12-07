@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::flows::GitOid;
-use lune_domain::projects::VIEWS_MAX;
+use lune_domain::projects::{Dir, VIEWS_MAX};
 use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
@@ -19,8 +19,7 @@ use tonic::Code;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
-use crate::directory::Directory;
-use crate::git::{self, Common, Git};
+use crate::git::{self, Common, Git, OsDir};
 use crate::github::{self, Asker, Based, Pulled};
 use crate::panics::{self, Panicked};
 use crate::process::{self, Unread};
@@ -148,7 +147,7 @@ pub struct Plan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Goes {
-    pub folder: Directory,
+    pub folder: Dir,
     pub branch: ShortBranch,
     pub head: GitOid,
     pub number: PullNumber,
@@ -207,7 +206,7 @@ enum PlannedInner {
     Nothing(Plan),
     Deletes {
         plan: Plan,
-        common: Directory,
+        common: OsDir,
         protected: ProtectedBranches,
     },
 }
@@ -274,7 +273,7 @@ impl fmt::Display for Unpruned {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Deleting {
-    pub folder: Directory,
+    pub folder: Dir,
     pub branch: ShortBranch,
     pub head: GitOid,
     pub number: PullNumber,
@@ -450,8 +449,40 @@ enum WorktreeKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum WorktreePath {
+    Keepable(Dir),
+    Unkeepable(OsDir),
+}
+
+impl WorktreePath {
+    fn as_str(&self) -> &str {
+        match self {
+            WorktreePath::Keepable(dir) => dir.as_str(),
+            WorktreePath::Unkeepable(dir) => dir.as_str(),
+        }
+    }
+
+    fn as_path(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+
+    fn keepable(&self) -> Option<&Dir> {
+        match self {
+            WorktreePath::Keepable(dir) => Some(dir),
+            WorktreePath::Unkeepable(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for WorktreePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Listed {
-    path: Directory,
+    path: WorktreePath,
     kind: WorktreeKind,
     main: bool,
     locked: bool,
@@ -477,6 +508,7 @@ impl Listed {
 #[derive(Clone, Copy)]
 struct OnBranch<'a> {
     listed: &'a Listed,
+    folder: &'a Dir,
     branch: &'a ShortBranch,
 }
 
@@ -484,6 +516,7 @@ impl<'a> OnBranch<'a> {
     fn of(listed: &'a Listed) -> Option<Self> {
         Some(OnBranch {
             listed,
+            folder: listed.path.keepable()?,
             branch: listed.branch()?,
         })
     }
@@ -499,7 +532,7 @@ fn parse_listed(said: &[u8]) -> Result<Vec<Listed>, String> {
     }
 
     struct RawListed {
-        path: Directory,
+        path: WorktreePath,
         kind: RawKind,
         main: bool,
         locked: bool,
@@ -511,8 +544,13 @@ fn parse_listed(said: &[u8]) -> Result<Vec<Listed>, String> {
     for line in said.split('\0') {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         if word == "worktree" {
-            let path = Directory::parse(rest.to_owned())
-                .map_err(|why| format!("git worktree list named an invalid path: {why}"))?;
+            let path = match Dir::parse(rest) {
+                Ok(dir) => WorktreePath::Keepable(dir),
+                Err(_) => WorktreePath::Unkeepable(
+                    OsDir::parse(rest)
+                        .map_err(|why| format!("git worktree list named an invalid path: {why}"))?,
+                ),
+            };
             let main = raw.is_empty();
             raw.push(RawListed {
                 path,
@@ -583,20 +621,20 @@ fn says(ran: io::Result<Ran>, asked: &str) -> Result<Vec<u8>, String> {
     ran.answer().map_err(|why| format!("git {asked}: {why}"))
 }
 
-fn worktrees(common: &Directory) -> Result<Vec<Listed>, String> {
+fn worktrees(common: &OsDir) -> Result<Vec<Listed>, String> {
     let mut git = Git::of(common, "worktree");
     git.args(["list", "--porcelain", "-z"]);
     says(git.run(GIT_SAYS), "worktree list").and_then(|said| parse_listed(&said))
 }
 
-fn clean(folder: &Directory) -> Result<bool, String> {
-    let mut git = Git::at(folder.as_str(), "status");
+fn clean(folder: &Dir) -> Result<bool, String> {
+    let mut git = Git::at(folder, "status");
     git.args(["--porcelain", "--untracked-files=normal"]);
     says(git.run(GIT_SAYS), "status").map(|said| said.is_empty())
 }
 
-fn common_of(dir: &Directory) -> Result<Directory, String> {
-    match git::common(dir.as_str()) {
+fn common_of(dir: &Dir) -> Result<OsDir, String> {
+    match git::common(dir) {
         Common::Of(common) => Ok(common),
         Common::NoRepository => Err(format!("{dir} is in no repository")),
         Common::BareUnread(bare) => Err(format!("{dir} is in {}", Common::bare_unread(&bare))),
@@ -608,21 +646,25 @@ fn common_of(dir: &Directory) -> Result<Directory, String> {
 }
 
 fn holds_another(listed: &Listed, all: &[Listed]) -> bool {
-    let folder = Path::new(listed.path.as_str());
+    let folder = listed.path.as_path();
     all.iter().any(|other| {
-        !other.prunable
-            && other.path != listed.path
-            && Path::new(other.path.as_str()).starts_with(folder)
+        !other.prunable && other.path != listed.path && other.path.as_path().starts_with(folder)
     })
 }
 
 fn stays(
     listed: &Listed,
+    folder: &Dir,
     all: &[Listed],
-    common: &Directory,
+    common: &OsDir,
     head: &GitOid,
     occupied: &Occupied,
 ) -> Result<Option<&'static str>, String> {
+    assert_eq!(
+        listed.path.keepable(),
+        Some(folder),
+        "stays checks the keepable path of the listed worktree"
+    );
     if listed.head() != Some(head) {
         return Ok(Some(NOT_AT_HEAD));
     }
@@ -635,16 +677,15 @@ fn stays(
     if holds_another(listed, all) {
         return Ok(Some(HOLDS_ANOTHER));
     }
-    let real = match verify_worktree_path_safe(common, &listed.path) {
+    let real = match verify_worktree_path_safe(common, folder) {
         Ok(real) => real,
         Err(PathRefusal::Unsafe(_)) => return Ok(Some(UNSAFE_PATH)),
         Err(PathRefusal::Io(why)) => return Err(why),
     };
-    if !clean(&listed.path)? {
+    if !clean(folder)? {
         return Ok(Some(CHANGED));
     }
-    let folder = Path::new(listed.path.as_str());
-    Ok(occupied.why_in_real(folder, Some(&real)))
+    Ok(occupied.why_in_real(folder.as_path(), Some(&real)))
 }
 
 fn at_once<T: Sync, S, R: Send>(
@@ -694,7 +735,7 @@ fn at_once<T: Sync, S, R: Send>(
         .collect()
 }
 
-fn push_target(common: &Directory, branch: &ShortBranch) -> Result<Option<RemoteBranch>, String> {
+fn push_target(common: &OsDir, branch: &ShortBranch) -> Result<Option<RemoteBranch>, String> {
     let mut git = Git::of(common, "for-each-ref");
     git.arg("--format=%(push:remotename)%00%(push)");
     let said = says(
@@ -715,7 +756,7 @@ fn push_target(common: &Directory, branch: &ShortBranch) -> Result<Option<Remote
     Ok(Some(RemoteBranch { remote, branch }))
 }
 
-fn default_heard(common: &Directory, remote: &RemoteName) -> Result<Option<ShortBranch>, String> {
+fn default_heard(common: &OsDir, remote: &RemoteName) -> Result<Option<ShortBranch>, String> {
     let pointed = git::pointed(
         |command| Git::of(common, command),
         git::Symbolic::RemoteHead(remote.as_str()),
@@ -729,7 +770,7 @@ fn default_heard(common: &Directory, remote: &RemoteName) -> Result<Option<Short
         .transpose()
 }
 
-fn remote_default(common: &Directory, remote: &RemoteName) -> Result<Option<ShortBranch>, String> {
+fn remote_default(common: &OsDir, remote: &RemoteName) -> Result<Option<ShortBranch>, String> {
     if let Some(default) = default_heard(common, remote)? {
         return Ok(Some(default));
     }
@@ -752,10 +793,7 @@ fn remote_default(common: &Directory, remote: &RemoteName) -> Result<Option<Shor
         .transpose()
 }
 
-fn remote_heads(
-    common: &Directory,
-    remote: &RemoteName,
-) -> Result<HashMap<String, GitOid>, String> {
+fn remote_heads(common: &OsDir, remote: &RemoteName) -> Result<HashMap<String, GitOid>, String> {
     let mut git = Git::of(common, "ls-remote");
     git.arg("--heads");
     let said = says(
@@ -778,7 +816,7 @@ fn remote_heads(
     Ok(heads)
 }
 
-fn push_urls(common: &Directory, remote: &RemoteName) -> Result<Vec<String>, String> {
+fn push_urls(common: &OsDir, remote: &RemoteName) -> Result<Vec<String>, String> {
     let mut git = Git::of(common, "config");
     git.args(["--get-regexp", r"^remote\..*\.(pushurl|url)$"]);
     let said = says(git.run(GIT_SAYS), "config")?;
@@ -799,7 +837,7 @@ fn push_urls(common: &Directory, remote: &RemoteName) -> Result<Vec<String>, Str
 }
 
 struct Remotes<'a> {
-    common: &'a Directory,
+    common: &'a OsDir,
     heads: HashMap<RemoteName, Result<HashMap<String, GitOid>, String>>,
     urls: HashMap<RemoteName, Result<Vec<String>, String>>,
     logins: HashMap<String, Result<String, String>>,
@@ -860,7 +898,7 @@ impl Remotes<'_> {
     }
 }
 
-fn bytes_of(folder: &Directory) -> Option<u64> {
+fn bytes_of(folder: &Dir) -> Option<u64> {
     let mut du = Command::new("du");
     du.args(["-sk", "--", folder.as_str()]);
     let said = program::run(&mut du, GIT_SAYS).ok()?.answer().ok()?;
@@ -874,7 +912,7 @@ fn untold(why: &str) -> String {
 }
 
 pub(crate) fn plan(
-    dir: &Directory,
+    dir: &Dir,
     occupied: impl FnOnce() -> Result<Occupied, String>,
 ) -> Result<Planned, String> {
     let occupied = occupied().map_err(|why| untold(&why))?;
@@ -888,7 +926,7 @@ pub(crate) fn plan(
         .filter_map(OnBranch::of)
         .collect();
     let answers = at_once(&askable, Asker::default, |asker, on: &OnBranch<'_>| {
-        asker.pull_of(on.listed.path.as_str(), &common, on.branch.as_str())
+        asker.pull_of(on.folder, &common, on.branch.as_str())
     });
     let answers = answers
         .into_iter()
@@ -933,7 +971,7 @@ pub(crate) fn plan(
     };
     let mut goes = Vec::new();
     for ((on, pulled, target), others) in going.into_iter().zip(others) {
-        let (folder, number) = (on.listed.path.clone(), pulled.pull_request.number());
+        let (folder, number) = (on.folder.clone(), pulled.pull_request.number());
         let merged_into = match others {
             Ok(Others::Leave) => None,
             Ok(Others::MergedInto(merged)) => Some(merged),
@@ -1011,11 +1049,11 @@ enum Others {
 
 fn others_of(
     asker: &mut Asker,
-    common: &Directory,
+    common: &OsDir,
     on: &OnBranch<'_>,
     pulled: &Pulled,
 ) -> Result<Others, String> {
-    let dir = on.listed.path.as_str();
+    let dir = on.folder;
     if let Some(open) = asker.open_on_parent(dir, common, on.branch.as_str())? {
         return Ok(Others::Need(format!("{open} is open on its parent")));
     }
@@ -1036,18 +1074,15 @@ fn sorted_out<'a>(
     merged: Vec<(OnBranch<'a>, Pulled)>,
     all: &[Listed],
     occupied: &Occupied,
-    common: &Directory,
+    common: &OsDir,
 ) -> Result<Sorted<'a>, String> {
     let merged_count = merged.len();
     let mut protected: Option<ProtectedBranches> = None;
     let mut defaults: HashMap<RemoteName, Result<Option<ShortBranch>, String>> = HashMap::new();
     let mut going = Vec::new();
     for (on, pulled) in merged {
-        let (folder, number) = (
-            on.listed.path.as_str().to_owned(),
-            pulled.pull_request.number(),
-        );
-        let why = match stays(on.listed, all, common, &pulled.head, occupied) {
+        let (folder, number) = (on.folder.as_str().to_owned(), pulled.pull_request.number());
+        let why = match stays(on.listed, on.folder, all, common, &pulled.head, occupied) {
             Ok(why) => why,
             Err(why) => {
                 plan.unasked.push(Unasked { folder, why });
@@ -1065,7 +1100,7 @@ fn sorted_out<'a>(
         let protected = if let Some(protected) = &mut protected {
             protected
         } else {
-            let raw_default = github::default_branch(on.listed.path.as_str())?;
+            let raw_default = github::default_branch(on.folder)?;
             let default = ShortBranch::parse(&raw_default)
                 .map_err(|why| format!("repository default branch is invalid: {why}"))?;
             protected.insert(ProtectedBranches::new(default))
@@ -1110,14 +1145,14 @@ fn sorted_out<'a>(
 }
 
 struct VerifiedWorktree<'a> {
-    folder: &'a Directory,
+    folder: &'a Dir,
 }
 
 enum AgreedPlan {
     Nothing,
     Delete {
         goes: Vec<Goes>,
-        common: Directory,
+        common: OsDir,
         protected: ProtectedBranches,
     },
 }
@@ -1176,15 +1211,15 @@ fn is_inside_git_metadata(path: &Path, common: &Path, common_is_hidden: bool) ->
         .is_some_and(|name| GIT_METADATA_DIRS.contains(&name))
 }
 
-fn check_worktree_path_lexical(common: &Directory, folder: &Directory) -> Result<(), &'static str> {
-    let path = Path::new(folder.as_str());
-    let common_path = Path::new(common.as_str());
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err("worktree path to delete contains parent traversal");
-    }
+fn check_worktree_path_lexical(common: &OsDir, folder: &Dir) -> Result<(), &'static str> {
+    let path = folder.as_path();
+    let common_path = common.as_path();
+    assert!(
+        !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir)),
+        "Dir invariant violated: parent traversal in {folder}"
+    );
     if path == common_path {
         return Err("refusing to delete the common git directory");
     }
@@ -1225,20 +1260,17 @@ fn check_worktree_path_canonical(
     Ok(())
 }
 
-fn assert_worktree_path_lexical(common: &Directory, folder: &Directory) {
+fn assert_worktree_path_lexical(common: &OsDir, folder: &Dir) {
     let checked = check_worktree_path_lexical(common, folder);
     assert!(checked.is_ok(), "{}: {folder}", checked.err().unwrap_or(""));
 }
 
-fn verify_worktree_path_safe(
-    common: &Directory,
-    folder: &Directory,
-) -> Result<PathBuf, PathRefusal> {
+fn verify_worktree_path_safe(common: &OsDir, folder: &Dir) -> Result<PathBuf, PathRefusal> {
     check_worktree_path_lexical(common, folder).map_err(PathRefusal::Unsafe)?;
-    let real_path = fs::canonicalize(folder.as_str()).map_err(|error| {
+    let real_path = fs::canonicalize(folder).map_err(|error| {
         PathRefusal::Io(format!("cannot canonicalize worktree {folder}: {error}"))
     })?;
-    let real_common = fs::canonicalize(common.as_str()).map_err(|error| {
+    let real_common = fs::canonicalize(common).map_err(|error| {
         PathRefusal::Io(format!(
             "cannot canonicalize common git directory {common}: {error}"
         ))
@@ -1252,7 +1284,7 @@ fn verify_worktree_path_safe(
             })
         })
         .transpose()?;
-    let common_is_hidden = is_hidden_dir(Path::new(common.as_str())) || is_hidden_dir(&real_common);
+    let common_is_hidden = is_hidden_dir(common.as_path()) || is_hidden_dir(&real_common);
     check_worktree_path_canonical(
         &real_path,
         &real_common,
@@ -1263,7 +1295,7 @@ fn verify_worktree_path_safe(
     Ok(real_path)
 }
 
-fn assert_planned_goes_valid(common: &Directory, goes: &Goes, protected: &ProtectedBranches) {
+fn assert_planned_goes_valid(common: &OsDir, goes: &Goes, protected: &ProtectedBranches) {
     assert_worktree_path_lexical(common, &goes.folder);
     assert!(
         !protected.protects_local(&goes.branch, goes.pushed_remote()),
@@ -1306,7 +1338,7 @@ fn deleted(agreed: AgreedPlan, occupied: impl Fn() -> Result<Occupied, String>) 
 }
 
 pub(crate) fn deleted_as_agreed(
-    dir: &Directory,
+    dir: &Dir,
     agreed: &BTreeSet<Deleting>,
     occupied: impl Fn() -> Result<Occupied, String>,
 ) -> Result<Pruned, String> {
@@ -1318,7 +1350,7 @@ pub(crate) fn deleted_as_agreed(
 }
 
 fn removed(
-    common: &Directory,
+    common: &OsDir,
     goes: &Goes,
     protected: &ProtectedBranches,
     occupied: &impl Fn() -> Result<Occupied, String>,
@@ -1340,7 +1372,7 @@ fn removed(
 }
 
 fn stands_as_planned<'a>(
-    common: &Directory,
+    common: &OsDir,
     goes: &'a Goes,
     occupied: &impl Fn() -> Result<Occupied, String>,
 ) -> Result<VerifiedWorktree<'a>, String> {
@@ -1348,7 +1380,7 @@ fn stands_as_planned<'a>(
     let all = worktrees(common)?;
     let listed = all
         .iter()
-        .find(|listed| listed.path == goes.folder)
+        .find(|listed| listed.path.keepable() == Some(&goes.folder))
         .ok_or_else(|| "git lists no such worktree now".to_owned())?;
     if listed.prunable {
         return Err("git marks it prunable now".to_owned());
@@ -1356,7 +1388,7 @@ fn stands_as_planned<'a>(
     if listed.branch() != Some(&goes.branch) {
         return Err(format!("it is no longer on {}", goes.branch));
     }
-    if let Some(why) = stays(listed, &all, common, &goes.head, &occupied)? {
+    if let Some(why) = stays(listed, &goes.folder, &all, common, &goes.head, &occupied)? {
         return Err(why.to_owned());
     }
     Ok(VerifiedWorktree {
@@ -1368,7 +1400,7 @@ fn stands_as_planned<'a>(
     clippy::needless_pass_by_value,
     reason = "consumes the one-shot VerifiedWorktree witness produced by stands_as_planned"
 )]
-fn worktree_removed(common: &Directory, target: VerifiedWorktree<'_>) -> Result<(), String> {
+fn worktree_removed(common: &OsDir, target: VerifiedWorktree<'_>) -> Result<(), String> {
     assert_worktree_path_lexical(common, target.folder);
     let mut git = Git::of(common, "worktree");
     git.configured(&[("status.showUntrackedFiles", "normal")])
@@ -1381,7 +1413,7 @@ fn worktree_removed(common: &Directory, target: VerifiedWorktree<'_>) -> Result<
 }
 
 fn far_branch_deleted(
-    common: &Directory,
+    common: &OsDir,
     head: &GitOid,
     far: &RemoteBranch,
     protected: &ProtectedBranches,
@@ -1403,7 +1435,7 @@ fn far_branch_deleted(
 }
 
 fn branch_deleted(
-    common: &Directory,
+    common: &OsDir,
     goes: &Goes,
     protected: &ProtectedBranches,
 ) -> Result<(), String> {
@@ -1438,7 +1470,7 @@ fn branch_deleted(
     })
 }
 
-fn unset(common: &Directory, branch: &ShortBranch) -> Result<(), String> {
+fn unset(common: &OsDir, branch: &ShortBranch) -> Result<(), String> {
     let mut git = Git::of(common, "config");
     git.arg("--remove-section");
     let ran = git.named([format!("branch.{branch}")]).run(GIT_SAYS);
@@ -1503,7 +1535,7 @@ impl TryFrom<api::prunes_response::Goes> for Goes {
     fn try_from(goes: api::prunes_response::Goes) -> Result<Self, String> {
         use api::prunes_response::goes::Pushed as Said;
         let number = pull_number(goes.number)?;
-        let folder = Directory::parse(goes.folder).map_err(|why| format!("folder: {why}"))?;
+        let folder = Dir::parse(&goes.folder).map_err(|why| format!("folder: {why}"))?;
         let branch = ShortBranch::parse(&goes.branch).map_err(|why| format!("branch: {why}"))?;
         let head = GitOid::parse(&goes.head).map_err(|why| format!("head: {why}"))?;
         let pushed = match goes.pushed {
@@ -1599,7 +1631,7 @@ impl TryFrom<api::prune_request::Deleting> for Deleting {
 
     fn try_from(said: api::prune_request::Deleting) -> Result<Self, String> {
         let number = pull_number(said.number)?;
-        let folder = Directory::parse(said.folder).map_err(|why| format!("folder: {why}"))?;
+        let folder = Dir::parse(&said.folder).map_err(|why| format!("folder: {why}"))?;
         let branch = ShortBranch::parse(&said.branch).map_err(|why| format!("branch: {why}"))?;
         let head = GitOid::parse(&said.head).map_err(|why| format!("head: {why}"))?;
         let remote = said.remote.map(RemoteBranch::try_from).transpose()?;
@@ -1662,7 +1694,7 @@ fn outcome_of(said: api::prune_response::Outcome) -> Result<Outcome, String> {
 }
 
 #[must_use]
-pub fn asked(on: Option<On>, dir: &Directory) -> PrunesRequest {
+pub fn asked(on: Option<On>, dir: &Dir) -> PrunesRequest {
     PrunesRequest {
         on,
         dir: dir.as_str().to_owned(),
@@ -1670,7 +1702,7 @@ pub fn asked(on: Option<On>, dir: &Directory) -> PrunesRequest {
 }
 
 #[must_use]
-pub fn told(on: Option<On>, dir: &Directory, agreed: &BTreeSet<Deleting>) -> PruneRequest {
+pub fn told(on: Option<On>, dir: &Dir, agreed: &BTreeSet<Deleting>) -> PruneRequest {
     PruneRequest {
         on,
         dir: dir.as_str().to_owned(),
@@ -1689,8 +1721,8 @@ mod tests {
 
     use super::*;
 
-    fn dir(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).unwrap()
+    fn dir(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
     }
 
     fn branch(name: &str) -> ShortBranch {
@@ -1770,18 +1802,20 @@ mod tests {
              worktree /w/f\0HEAD {THREE}\0branch refs/heads/f\0prunable gone\0\0"
         );
         let listed = parse_listed(said.as_bytes()).unwrap();
+        let keepable = |path: &str| WorktreePath::Keepable(dir(path));
+        let unkeepable = |path: &str| WorktreePath::Unkeepable(OsDir::parse(path).unwrap());
         assert_eq!(
             listed,
             [
                 Listed {
-                    path: dir("/w/.bare"),
+                    path: keepable("/w/.bare"),
                     kind: WorktreeKind::Bare,
                     main: true,
                     locked: false,
                     prunable: false,
                 },
                 Listed {
-                    path: dir("/w/a b"),
+                    path: keepable("/w/a b"),
                     kind: WorktreeKind::OnBranch {
                         head: oid(ABC),
                         branch: branch("fix/a"),
@@ -1791,14 +1825,14 @@ mod tests {
                     prunable: false,
                 },
                 Listed {
-                    path: dir("/w/c\nd"),
+                    path: unkeepable("/w/c\nd"),
                     kind: WorktreeKind::Detached { head: oid(DEF) },
                     main: false,
                     locked: false,
                     prunable: false,
                 },
                 Listed {
-                    path: dir("/w/e"),
+                    path: keepable("/w/e"),
                     kind: WorktreeKind::OnBranch {
                         head: oid(ZERO),
                         branch: branch("e"),
@@ -1808,7 +1842,7 @@ mod tests {
                     prunable: false,
                 },
                 Listed {
-                    path: dir("/w/f"),
+                    path: keepable("/w/f"),
                     kind: WorktreeKind::OnBranch {
                         head: oid(THREE),
                         branch: branch("f"),
@@ -1818,6 +1852,18 @@ mod tests {
                     prunable: true,
                 },
             ]
+        );
+        assert!(OnBranch::of(&listed[2]).is_none());
+        let nested = Listed {
+            path: unkeepable("/w/a b/c\nd"),
+            kind: WorktreeKind::Detached { head: oid(DEF) },
+            main: false,
+            locked: false,
+            prunable: false,
+        };
+        assert!(
+            holds_another(&listed[1], &[listed[1].clone(), nested]),
+            "an unkeepable nested worktree still blocks pruning its parent"
         );
     }
 
@@ -1855,11 +1901,19 @@ mod tests {
         let occupied = Occupied::of(&local, Lunes::none()).unwrap();
         assert_eq!(occupied.why_in(Path::new("/w/c")), Some(AN_AGENT));
         assert_eq!(occupied.why_in(Path::new("/w/cc")), None);
+
+        let at_root = viewed(Ok(vec![held_view("/", Some(9))]));
+        let occupied = Occupied::of(&at_root, Lunes::none()).unwrap();
+        assert_eq!(
+            occupied.why_in(Path::new("/w/c")),
+            None,
+            "a terminal at / does not occupy a worktree"
+        );
     }
 
     #[test]
     fn what_cannot_tell_where_the_views_are_plans_and_deletes_nothing() {
-        let dir = Directory::parse("/w/a".to_owned()).unwrap();
+        let dir = Dir::parse("/w/a").unwrap();
         let untold = || Err("luned cannot tell where lune 9 runs: gone wrong".to_owned());
         let why = "luned cannot tell where the views are, so it deletes nothing: luned cannot \
                    tell where lune 9 runs: gone wrong";
@@ -1886,11 +1940,11 @@ mod tests {
 
     fn held_view(folder: &str, key: Option<u32>) -> core::HeldView {
         use lune_domain::mux::TerminalKey;
-        use lune_domain::projects::Dir;
+        use lune_domain::projects::Cwd;
 
         core::HeldView {
             terminal: key.map(|id| TerminalKey::of(&terminal_key(id)).unwrap()),
-            folder: Dir::parse(folder).unwrap(),
+            folder: Cwd::parse(folder).unwrap(),
         }
     }
 
@@ -2024,7 +2078,7 @@ mod tests {
                 GitOid::parse(head).unwrap(),
             )]))
         };
-        let nowhere = Directory::parse("/nowhere".to_owned()).unwrap();
+        let nowhere = OsDir::parse("/nowhere").unwrap();
         let mut remotes = Remotes {
             common: &nowhere,
             heads: HashMap::from([
@@ -2137,7 +2191,7 @@ mod tests {
             assert!(said.is_ok(), "{args:?}: {said:?}");
         };
         git::scratch(scratch.path(), &["init", "-q", "--bare", common]).unwrap();
-        let common = &Directory::parse(common.to_owned()).unwrap();
+        let common = &OsDir::parse(common).unwrap();
         git(&["config", "remote.fetched.url", "https://x/o/f"]);
         git(&["config", "remote.fetched-too.url", "https://x/o/too"]);
         git(&["config", "remote.pushed.url", "https://x/o/u"]);
@@ -2157,8 +2211,8 @@ mod tests {
         assert!(said.is_ok(), "{args:?}: {said:?}");
     }
 
-    fn common_in(repository: &Path) -> Directory {
-        Directory::parse(repository.join(".git").to_str().unwrap().to_owned()).unwrap()
+    fn common_in(repository: &Path) -> OsDir {
+        OsDir::parse(repository.join(".git").to_str().unwrap()).unwrap()
     }
 
     fn protected_main() -> ProtectedBranches {
@@ -2410,8 +2464,11 @@ mod tests {
             ]),
         };
 
+        assert!(
+            Dir::parse(parent_traversal.to_str().unwrap()).is_err(),
+            "Dir refuses parent traversal before deletion paths are built"
+        );
         for bad in [
-            parent_traversal.to_str().unwrap(),
             repository.to_str().unwrap(),
             common.as_str(),
             inside_git.to_str().unwrap(),
@@ -2428,7 +2485,6 @@ mod tests {
             );
         }
         for bad in [
-            parent_traversal.to_str().unwrap(),
             repository.to_str().unwrap(),
             common.as_str(),
             inside_git.to_str().unwrap(),
@@ -2839,7 +2895,7 @@ mod tests {
             Ok(plan.clone())
         );
         let agreed = plan.deletes();
-        let dir = Directory::parse("/w".to_owned()).unwrap();
+        let dir = Dir::parse("/w").unwrap();
         let said = told(None, &dir, &agreed)
             .agreed
             .into_iter()

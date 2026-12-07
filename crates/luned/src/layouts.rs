@@ -13,8 +13,8 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
 use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
-    Ask, Change, CloneTarget, Closing, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed, ReviveWorktree,
-    Subfolder,
+    Ask, Change, CloneTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed,
+    ReviveWorktree, Subfolder,
 };
 use lune_domain::projects::{Holds, ProjectName, WorktreeRef};
 use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
@@ -46,7 +46,7 @@ use crate::resume::{self, trust};
 use crate::shells::Shell;
 use crate::shows::{AskNumber, direction_said};
 use crate::watch::Troubles;
-use crate::{Directory, log, shells};
+use crate::{log, shells};
 
 use calls::{
     Answer, Calls, CloseCall, Closed, MakeCall, ReapCall, RunsOwned, Shut, ShutCall, TagsCall,
@@ -2220,7 +2220,7 @@ impl Layouts {
         let folder = project
             .folder(worktree)
             .expect("a worktree held has its folder");
-        let cwd = Directory::from(&folder);
+        let cwd = folder.clone();
         let made = Terminal::new(terminal, folder, opens.runs());
         self.changed(Change::Open {
             worktree,
@@ -2266,8 +2266,7 @@ impl Layouts {
             project,
             made_with_it: !held.contains(&project),
         };
-        let cwd = Directory::from(&folder);
-        match self.spawned(terminal, &cwd, opens, inner) {
+        match self.spawned(terminal, &folder, opens, inner) {
             Ok(opening) => Ok((opening, ChangeOpens::First(first))),
             Err(failure) => Err(self.first_unopened(&first, terminal, &failure)),
         }
@@ -2318,7 +2317,7 @@ impl Layouts {
     fn spawned(
         &mut self,
         terminal: TerminalViewId,
-        cwd: &Directory,
+        cwd: &Dir,
         opens: &Opens,
         inner: Size,
     ) -> Result<Pending<MakeCall, Opening>, String> {
@@ -2336,7 +2335,7 @@ impl Layouts {
     fn spawned_runs(
         &mut self,
         terminal: TerminalViewId,
-        cwd: &Directory,
+        cwd: &Dir,
         runs: RunsOwned,
         inner: Size,
     ) -> Result<Pending<MakeCall, Opening>, String> {
@@ -2353,7 +2352,7 @@ impl Layouts {
     fn make(
         &mut self,
         terminal: TerminalViewId,
-        cwd: Directory,
+        cwd: Dir,
         runs: RunsOwned,
         size: Size,
     ) -> Option<MakeCall> {
@@ -2865,7 +2864,7 @@ impl Layouts {
         let folder = project
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
-        let cwd = Directory::from(&folder);
+        let cwd = folder.clone();
         let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs());
         self.changed(Change::Open {
             worktree,
@@ -3203,11 +3202,10 @@ impl Layouts {
             .and_then(|focus| projects.holding_terminal(focus))
             .and_then(|(_, focused)| self.known.get(&focused.id()))
             .and_then(|known| self.listed.get(&known.key))
-            .and_then(|listed| listed.cwd.as_ref())
-            .and_then(|cwd| Dir::parse(cwd.as_str()).ok())
+            .and_then(|listed| listed.cwd.as_ref().and_then(Cwd::folder).cloned())
             .filter(|cwd| home.below(cwd).is_some());
         let folder = listed_cwd.unwrap_or(home);
-        let cwd = Directory::from(&folder);
+        let cwd = folder.clone();
         let made = Terminal::new(terminal, folder, opens.runs());
         self.changed(Change::Open {
             worktree,
@@ -3578,7 +3576,7 @@ impl Layouts {
             return self.remade_saved(terminal, folder, changed_folder, runs, inner, stored);
         }
 
-        let cwd = Directory::from(folder);
+        let cwd = folder.clone();
         let mut reset_to_shell = false;
         let own_shell = self.shell.clone();
         let shell = || RunsOwned::Shell(own_shell.clone());
@@ -3601,7 +3599,7 @@ impl Layouts {
                         &self.resume_config,
                         *harness,
                         session.as_str(),
-                        folder.as_str(),
+                        folder,
                         resume::running_as_root(),
                     );
                 if allowed {
@@ -3714,7 +3712,7 @@ impl Layouts {
                 (folder.clone(), SavedOpen::Shell, None, true)
             }
         };
-        let cwd = Directory::from(&spawn_folder);
+        let cwd = spawn_folder.clone();
         let opened = match opened {
             SavedOpen::Shell => RunsOwned::Shell(self.shell.clone()),
             SavedOpen::Root(argv) => RunsOwned::Command {
@@ -4958,8 +4956,8 @@ impl Layouts {
                 }
                 let listed = mux_key.and_then(|key| self.listed.get(&key));
                 let folder = listed
-                    .and_then(|l| l.cwd.as_ref())
-                    .and_then(|cwd| Dir::parse(cwd.as_str()).ok())
+                    .and_then(|l| l.cwd.as_ref().and_then(Cwd::folder))
+                    .cloned()
                     .unwrap_or_else(|| terminal.folder().clone());
                 let stored = self.resume_store.get(terminal.id().view());
                 let osc_resumes = listed.and_then(|listed| match &listed.is {
@@ -5041,7 +5039,7 @@ impl Layouts {
             if osc_resumes.is_none() && terminal_id.is_none() {
                 continue;
             }
-            let fallback_cwd = listed.cwd.as_ref().map(Directory::as_str);
+            let fallback_cwd = listed.cwd.as_ref().map(Cwd::as_str);
             let mut records = Vec::new();
             if let Some(resumes) = osc_resumes {
                 records.push(evaluate_resume_record(
@@ -5954,8 +5952,8 @@ fn terminal_runs_snapshot(
     shell: &Shell,
 ) -> TerminalSnapshot {
     let folder = listed
-        .and_then(|it| it.cwd.as_ref())
-        .and_then(|cwd| Dir::parse(cwd.as_str()).ok())
+        .and_then(|it| it.cwd.as_ref().and_then(Cwd::folder))
+        .cloned()
         .unwrap_or_else(|| terminal.folder().clone());
     let Some(listed) = listed else {
         return TerminalSnapshot {
@@ -6355,7 +6353,7 @@ mod tests {
         server::Terminal {
             tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
-            cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
+            cwd: Some(Cwd::parse("/w").unwrap()),
             title: String::new(),
             is,
         }
@@ -6864,7 +6862,7 @@ mod tests {
                 server::Terminal {
                     tag: tag(terminal.view()),
                     size,
-                    cwd: Directory::parse(cwd.to_owned()).ok(),
+                    cwd: Cwd::parse(cwd).ok(),
                     title: title.to_owned(),
                     is,
                 },
@@ -7344,7 +7342,7 @@ mod tests {
         };
         layouts.made(terminal, key, Instant::now(), None, None);
         let mut moved = running(None, Some(Doing::Ready));
-        moved.cwd = Some(Directory::parse("/w/moved".to_owned()).unwrap());
+        moved.cwd = Some(Cwd::parse("/w/moved").unwrap());
         layouts.listed.insert(key, moved);
 
         let recalled = layouts.recalled(view, Recall::Kept).unwrap();
