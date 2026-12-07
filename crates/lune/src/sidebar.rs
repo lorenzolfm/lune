@@ -74,10 +74,11 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint, InteractiveDid,
-    InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu, MenuId, Origin,
-    PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename,
-    ShelvedTerminal, SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WorktreeRow,
+    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint,
+    InteractiveDid, InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu,
+    MenuId, Origin, PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls,
+    Ran, Rename, ShelvedTerminal, SidebarChord, SweptDid, Top, ViewRow, WaitingMenu, WaitingWants,
+    Watched, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
@@ -101,16 +102,23 @@ pub const COLUMNS: u16 = 32;
 pub const PAUSE: Duration = Duration::from_millis(200);
 
 const GO: &str = "Go";
-const GO_KEYS: [(Label, &str); 1] = [(Label::char('g'), "First row")];
+const GO_KEYS: [(Label, &str); 1] = [(Label::char(SidebarChord::Go.follow().get()), "First row")];
 const FOLD: &str = "Fold";
-const FOLD_KEYS: [(Label, &str); 1] = [(Label::char(menu::FOLD_TOGGLE), "Fold or unfold")];
+const FOLD_KEYS: [(Label, &str); 1] = [(
+    Label::char(SidebarChord::Fold.follow().get()),
+    "Fold or unfold",
+)];
 const CLOSE: &str = "Close";
-const CLOSE_VIEW_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This view")];
-const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This worktree")];
+const CLOSE_VIEW_KEYS: [(Label, &str); 1] =
+    [(Label::char(SidebarChord::Close.follow().get()), "This view")];
+const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(
+    Label::char(SidebarChord::Close.follow().get()),
+    "This worktree",
+)];
 
 const SELECTED_KEYS: [(Label, &str); 4] = [
-    (Label::Two('j', 'k'), "Grow"),
-    (Label::Two('J', 'K'), "Move"),
+    (Label::two('j', 'k'), "Grow"),
+    (Label::two('J', 'K'), "Move"),
     (Label::char('v'), "Project, then done"),
     (Label::code(KeyCode::Esc), "Done"),
 ];
@@ -2377,8 +2385,8 @@ mod menu_mode {
     use std::time::Instant;
 
     use super::{
-        AllKeys, ChordWait, Closable, FlashReturn, InteractiveMenu, Lead, Menu, MenuId, Movable,
-        Pending, Placed, Search, Taken, WaitingMenu,
+        AllKeys, ChordWait, FlashReturn, InteractiveMenu, Lead, Menu, MenuId, Movable, Pending,
+        Placed, Search, Taken, WaitingMenu,
     };
 
     pub(super) struct ActiveFlash {
@@ -2419,6 +2427,8 @@ mod menu_mode {
     }
 
     pub(super) struct OpenSlot(Placed);
+
+    pub(super) struct IdleSlot(());
 
     impl OpenSlot {
         pub(super) fn taken(self) -> Taken {
@@ -2585,13 +2595,34 @@ mod menu_mode {
             }
         }
 
-        pub(super) fn unselect(&mut self) -> bool {
+        pub(super) fn unselect(&mut self) -> Option<IdleSlot> {
             if let Mode::Reorder(_) = self.mode {
                 self.mode = Mode::Idle;
-                true
+                Some(IdleSlot(()))
             } else {
-                false
+                None
             }
+        }
+
+        pub(super) fn idle_slot(&self) -> Option<IdleSlot> {
+            matches!(self.mode, Mode::Idle).then_some(IdleSlot(()))
+        }
+
+        pub(super) fn clear_to_idle(&mut self) -> IdleSlot {
+            self.enter(NonMenu::Idle);
+            IdleSlot(())
+        }
+
+        pub(super) fn take_chord(&mut self) -> Option<(Lead, IdleSlot)> {
+            if !matches!(self.mode, Mode::Pending(Pending::Chord(..))) {
+                return None;
+            }
+            let Mode::Pending(Pending::Chord(lead, _)) =
+                std::mem::replace(&mut self.mode, Mode::Idle)
+            else {
+                unreachable!("matched an active chord mode");
+            };
+            Some((lead, IdleSlot(())))
         }
 
         pub(super) fn widen_reorder(&mut self, project: Movable) {
@@ -2696,10 +2727,6 @@ mod menu_mode {
             }
         }
 
-        pub(super) fn rearm_close_chord(&mut self, lit: Closable, wait: ChordWait) {
-            self.enter(NonMenu::Pending(Pending::Chord(Lead::Close(lit), wait)));
-        }
-
         pub(super) fn open_all_keys_from_sidebar_interactive(&mut self) -> bool {
             if let Mode::Menu(Placed::Sidebar, menu) = &self.mode
                 && let Menu::Interactive(menu) = menu.as_ref()
@@ -2791,7 +2818,7 @@ mod menu_mode {
     }
 }
 
-use menu_mode::{ActiveFlash, Mode, ModeStore, NonMenu, OpenSlot, TakenSlot};
+use menu_mode::{ActiveFlash, IdleSlot, Mode, ModeStore, NonMenu, OpenSlot, TakenSlot};
 
 enum MakingHere {
     Making(MenuId),
@@ -3238,6 +3265,14 @@ enum Lead {
 }
 
 impl Lead {
+    const fn chord(&self) -> SidebarChord {
+        match self {
+            Lead::Go => SidebarChord::Go,
+            Lead::Fold => SidebarChord::Fold,
+            Lead::Close(_) => SidebarChord::Close,
+        }
+    }
+
     fn keys(&self) -> (&'static str, &'static [(Label, &'static str)]) {
         match self {
             Lead::Go => (GO, &GO_KEYS),
@@ -6195,10 +6230,9 @@ impl SidebarState {
             },
             Mode::Search(_) => {
                 clear(self);
-                if menu::bare(key) {
-                    self.search_key(key, now.system)
-                } else {
-                    Asked::Nothing
+                match BareKey::parse(key) {
+                    Some(bare) => self.search_key(bare, now.system),
+                    None => Asked::Nothing,
                 }
             }
             Mode::Flash(_) => {
@@ -6209,32 +6243,37 @@ impl SidebarState {
                 clear(self);
                 self.all_keys_key(key, now.system, wait)
             }
-            Mode::Pending(Pending::Chord(lead, _)) => {
-                let lead = lead.clone();
+            Mode::Pending(Pending::Chord(..)) => {
                 clear(self);
-                self.chord_key(&lead, key, now.system, wait)
+                let Some((lead, idle)) = self.modes.take_chord() else {
+                    unreachable!("matched an active chord mode");
+                };
+                self.chord_key(lead, idle, key, now.system, wait)
             }
             Mode::Reorder(_) => {
                 clear(self);
-                if menu::bare(key) {
-                    match self.selected_key(key, now.system) {
-                        SelectedKey::Handled(asked) => asked,
-                        SelectedKey::Forward => {
-                            self.unselect();
-                            self.top_key(key, now.system, wait)
-                        }
+                let Some(bare) = BareKey::parse(key) else {
+                    return Asked::Nothing;
+                };
+                match self.selected_key(bare, now.system) {
+                    SelectedKey::Handled(asked) => asked,
+                    SelectedKey::Forward => {
+                        let Some(idle) = self.unselect() else {
+                            unreachable!("matched an active reorder mode");
+                        };
+                        self.top_key(idle, bare, now.system, wait)
                     }
-                } else {
-                    Asked::Nothing
                 }
             }
             Mode::Idle => {
                 clear(self);
-                if menu::bare(key) {
-                    self.top_key(key, now.system, wait)
-                } else {
-                    Asked::Nothing
-                }
+                let Some(bare) = BareKey::parse(key) else {
+                    return Asked::Nothing;
+                };
+                let Some(idle) = self.modes.idle_slot() else {
+                    unreachable!("matched idle mode");
+                };
+                self.top_key(idle, bare, now.system, wait)
             }
         }
     }
@@ -6254,11 +6293,13 @@ impl SidebarState {
             self.end_mode();
             return Asked::Nothing;
         }
-        if menu::bare(key) && !matches!(key.code, KeyCode::Modifier(_)) {
-            self.end_mode();
+        if let Some(bare) = BareKey::parse(key)
+            && !matches!(bare.code(), KeyCode::Modifier(_))
+        {
+            let idle = self.modes.clear_to_idle();
             self.copied = None;
             self.filed = None;
-            self.top_key(key, wall, wait)
+            self.top_key(idle, bare, wall, wait)
         } else {
             Asked::Nothing
         }
@@ -6275,79 +6316,59 @@ impl SidebarState {
 
     fn chord_key(
         &mut self,
-        lead: &Lead,
+        lead: Lead,
+        idle: IdleSlot,
         key: &KeyEvent,
         wall: SystemTime,
         wait: ChordWait,
     ) -> Asked {
-        assert!(matches!(
-            self.modes.mode(),
-            Mode::Pending(Pending::Chord(active, _)) if active == lead
-        ));
-        if !menu::bare(key) {
-            self.end_mode();
+        let Some(bare) = BareKey::parse(key) else {
             return Asked::Nothing;
-        }
-        let top = match key.code {
-            KeyCode::Esc => {
-                self.end_mode();
+        };
+        match bare.code() {
+            KeyCode::Esc => return Asked::Nothing,
+            KeyCode::Char(c) if Top::of(c) == Some(Top::Command(Command::Quit)) => {
                 return Asked::Nothing;
             }
-            KeyCode::Char(c) => {
-                let top = Top::of(c);
-                if top == Some(Top::Command(Command::Quit)) {
-                    self.end_mode();
-                    return Asked::Nothing;
-                }
-                top
-            }
-            _ => None,
-        };
-        match lead {
-            Lead::Fold => {
-                if key.code == KeyCode::Char(menu::FOLD_TOGGLE) {
-                    self.end_mode();
+            _ => {}
+        }
+        if bare.code() == KeyCode::Char(lead.chord().follow().get()) {
+            match lead {
+                Lead::Fold => {
                     self.toggle(wall);
-                    assert!(matches!(self.modes.mode(), Mode::Idle));
                     return Asked::Nothing;
                 }
-            }
-            Lead::Go => {
-                if top == Some(Top::First) {
-                    self.end_mode();
+                Lead::Go => {
                     self.end(false);
-                    assert!(matches!(self.modes.mode(), Mode::Idle));
                     return Asked::Nothing;
                 }
-            }
-            Lead::Close(armed) => {
-                if top == Some(Top::Close) {
-                    if key.kind == KeyEventKind::Repeat {
-                        self.end_mode();
+                Lead::Close(armed) => {
+                    if bare.is_repeat() {
                         return Asked::Nothing;
                     }
                     let Some((lit, context)) = self.lit_closable() else {
-                        self.end_mode();
                         return Asked::Nothing;
                     };
                     if armed.same(&lit) {
-                        self.end_mode();
                         let agent = self.agent_for(&context);
                         return self.act_in_menu(&context, lit.action(), agent, Begun::Chord, wall);
                     }
-                    self.modes.rearm_close_chord(lit, wait);
+                    self.pend(Pending::Chord(Lead::Close(lit), wait));
                     return Asked::Nothing;
                 }
             }
         }
-        self.end_mode();
-        self.top_key(key, wall, wait)
+        self.top_key(idle, bare, wall, wait)
     }
 
-    fn top_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
-        assert!(menu::bare(key));
-        assert!(matches!(self.modes.mode(), Mode::Idle));
-        match key.code {
+    fn top_key(
+        &mut self,
+        _idle: IdleSlot,
+        key: BareKey,
+        wall: SystemTime,
+        wait: ChordWait,
+    ) -> Asked {
+        match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
             KeyCode::Home => self.end(false),
@@ -6359,9 +6380,10 @@ impl SidebarState {
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
                 Some(Top::Last) => self.end(true),
-                Some(Top::First) => self.pend(Pending::Chord(Lead::Go, wait)),
-                Some(Top::Close) if key.kind == KeyEventKind::Repeat => {}
-                Some(Top::Close) => {
+                Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
+                Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
+                Some(Top::Chord(SidebarChord::Close)) if key.is_repeat() => {}
+                Some(Top::Chord(SidebarChord::Close)) => {
                     if let Some((lit, _)) = self.lit_closable() {
                         self.pend(Pending::Chord(Lead::Close(lit), wait));
                     }
@@ -6369,7 +6391,6 @@ impl SidebarState {
                 Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
                 Some(Top::Flash) => return Asked::Flash,
                 Some(Top::Fold(folded)) => self.fold(folded, wall),
-                Some(Top::FoldChord) => self.pend(Pending::Chord(Lead::Fold, wait)),
                 Some(Top::Menu) => return self.open_menu(),
                 Some(Top::Command(Command::Search)) => self.open_search(wall),
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(wall),
@@ -6417,11 +6438,11 @@ impl SidebarState {
     }
 
     fn all_keys_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
-        if !menu::bare(key) {
+        let Some(bare) = BareKey::parse(key) else {
             self.end_mode();
             return Asked::Nothing;
-        }
-        let by = match key.code {
+        };
+        let by = match bare.code() {
             KeyCode::Down | KeyCode::Char('j') => 1,
             KeyCode::Up | KeyCode::Char('k') => -1,
             KeyCode::Esc | KeyCode::Char(menu::ALL_KEYS | QUIT) => {
@@ -6429,8 +6450,8 @@ impl SidebarState {
                 return Asked::Nothing;
             }
             _ => {
-                self.end_mode();
-                return self.top_key(key, wall, wait);
+                let idle = self.modes.clear_to_idle();
+                return self.top_key(idle, bare, wall, wait);
             }
         };
         let room = self.bottom_room();
@@ -6449,16 +6470,20 @@ impl SidebarState {
         self.copied = Some((copied, steady));
     }
 
-    fn selected_key(&mut self, key: &KeyEvent, wall: SystemTime) -> SelectedKey {
-        match key.code {
+    fn selected_key(&mut self, key: BareKey, wall: SystemTime) -> SelectedKey {
+        match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
-            KeyCode::Esc => self.unselect(),
+            KeyCode::Esc => {
+                let _ = self.unselect();
+            }
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
                 Some(Top::Shift(by)) => return SelectedKey::Handled(self.shift(by, wall)),
                 Some(Top::Command(Command::Reorder)) => self.widen(),
-                Some(Top::Command(Command::Quit)) => self.unselect(),
+                Some(Top::Command(Command::Quit)) => {
+                    let _ = self.unselect();
+                }
                 _ => return SelectedKey::Forward,
             },
             _ => return SelectedKey::Forward,
@@ -6479,7 +6504,7 @@ impl SidebarState {
 
     fn widen(&mut self) {
         let Mode::Reorder(Movable::Worktree(machine, place)) = self.modes.mode() else {
-            self.unselect();
+            let _ = self.unselect();
             return;
         };
         let project = Movable::Project(machine.clone(), place.project.clone());
@@ -6487,10 +6512,10 @@ impl SidebarState {
         self.modes.widen_reorder(project);
     }
 
-    fn unselect(&mut self) {
-        if self.modes.unselect() {
-            self.settle(None, false);
-        }
+    fn unselect(&mut self) -> Option<IdleSlot> {
+        let idle = self.modes.unselect()?;
+        self.settle(None, false);
+        Some(idle)
     }
 
     fn shift(&mut self, by: isize, now: SystemTime) -> Asked {
@@ -8258,8 +8283,8 @@ impl SidebarState {
         self.rebuild(now);
     }
 
-    fn search_key(&mut self, key: &KeyEvent, wall: SystemTime) -> Asked {
-        match key.code {
+    fn search_key(&mut self, key: BareKey, wall: SystemTime) -> Asked {
+        match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
             KeyCode::Home => self.end(false),
@@ -9718,9 +9743,10 @@ impl SidebarState {
             && flow.status == FlowStatus::ConfirmMerge
         {
             let detail = flow.detail.as_deref().unwrap_or("waiting for you");
-            let sidebar_menu = Label::char(menu::SIDEBAR_MENU);
+            let merge = menu::spelled(Action::FlowAdvance, Origin::Sidebar);
+            let abort = menu::spelled(Action::FlowAbort, Origin::Sidebar);
             notes.push(format!(
-                "ship ({}): {detail} · {sidebar_menu} s n merge, {sidebar_menu} s x abort",
+                "ship ({}): {detail} · {merge} merge, {abort} abort",
                 flow.stage_label
             ));
         }
@@ -11313,14 +11339,10 @@ fn flow_keys(flow: &FlowRow) -> String {
             Some(FlowControl::DismissNotice)
                 .filter(|dismiss| first != Some(*dismiss) && flow.has_control(*dismiss)),
         );
-    let sidebar_menu = Label::char(menu::SIDEBAR_MENU);
     let keys: Vec<String> = offered
-        .filter_map(|control| {
-            let key = Action::of_flow_control(control).sub_key()?;
-            Some(format!(
-                "{sidebar_menu} s {key} {}",
-                control.label().to_lowercase()
-            ))
+        .map(|control| {
+            let spelled = menu::spelled(Action::of_flow_control(control), Origin::Sidebar);
+            format!("{spelled} {}", control.label().to_lowercase())
         })
         .collect();
     keys.join(", ")

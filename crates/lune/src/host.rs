@@ -178,10 +178,7 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
-const UNSHOWN: [&str; 2] = [
-    "No worktree to show yet.",
-    "Super k or Space w o on a project's row opens one.",
-];
+const UNSHOWN_HEADING: &str = "No worktree to show yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -8568,9 +8565,15 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
         }
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let rows = u16::try_from(UNSHOWN.len()).expect("a few rows");
+    let hint = format!(
+        "{} or {} on a project's row opens one.",
+        menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
+        menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
+    );
+    let lines = [UNSHOWN_HEADING, hint.as_str()];
+    let rows = u16::try_from(lines.len()).expect("a few rows");
     let top = area.y + area.height.saturating_sub(rows) / 2;
-    for (line, y) in UNSHOWN.iter().zip(top..area.bottom()) {
+    for (line, y) in lines.iter().zip(top..area.bottom()) {
         let width = u16::try_from(line.chars().count()).unwrap_or(u16::MAX);
         let x = area.x + area.width.saturating_sub(width) / 2;
         buffer.set_stringn(x, y, line, usize::from(area.width), dim);
