@@ -918,7 +918,7 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
         let Ok(status) = child.wait() else {
             continue;
         };
-        if !status.success() {
+        if !should_parse_lsof_output(status, buffer.len()) {
             continue;
         }
         assert!(buffer.len() <= LSOF_STDOUT_BYTES_MAX);
@@ -926,6 +926,13 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
         parse_lsof_listening(&text, &mut detected);
     }
     detected
+}
+
+fn should_parse_lsof_output(status: std::process::ExitStatus, bytes_read: usize) -> bool {
+    if bytes_read == 0 {
+        return false;
+    }
+    status.success() || status.code() == Some(1) || bytes_read >= LSOF_STDOUT_BYTES_MAX
 }
 
 fn parse_lsof_listening(text: &str, detected: &mut HashMap<u32, Vec<ListeningSocket>>) {

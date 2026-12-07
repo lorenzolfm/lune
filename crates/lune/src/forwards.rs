@@ -1,10 +1,11 @@
+use std::net::IpAddr;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{FORWARDS_MAX, ForwardSpec, Port};
+use lune_protocol::forwards::{BindAddress, FORWARDS_MAX, ForwardSpec, Port, RemoteHost};
 use luned::Destination;
 use luned::api::close_forward_request::Target;
 use luned::api::{ActiveForward, CloseForwardRequest, OpenForwardRequest, OpenForwardResponse};
@@ -393,19 +394,22 @@ impl ForwardsModal {
                     AfterOpen::NotifyOnly => Keyed::Nothing,
                 }
             }
-            Row::Listening { port, .. } => Keyed::OpenForward {
-                request: OpenForwardRequest {
-                    destination: self.destination().as_str().to_owned(),
-                    remote_port: port.port.to_api(),
-                    remote_host: None,
-                    local_port: None,
-                    bind_address: None,
-                    process_name: port.process_name.clone(),
-                    terminal: port.terminal.map(Into::into),
-                },
-                then,
-                close_modal,
-            },
+            Row::Listening { port, .. } => {
+                let remote_host = listening_remote_host(port.bind_address);
+                Keyed::OpenForward {
+                    request: OpenForwardRequest {
+                        destination: self.destination().as_str().to_owned(),
+                        remote_port: port.port.to_api(),
+                        remote_host: Some(remote_host.as_str().to_owned()),
+                        local_port: None,
+                        bind_address: None,
+                        process_name: port.process_name.clone(),
+                        terminal: port.terminal.map(Into::into),
+                    },
+                    then,
+                    close_modal,
+                }
+            }
             Row::Manual { spec, .. } => Keyed::OpenForward {
                 request: OpenForwardRequest {
                     destination: self.destination().as_str().to_owned(),
@@ -468,10 +472,12 @@ impl ForwardsModal {
         if !query.is_empty()
             && let Ok(spec) = ForwardSpec::parse(&self.input)
         {
-            let already_listed = active_here
-                .iter()
-                .any(|forward| forward.remote_port == spec.remote_port)
-                || detected.iter().any(|port| port.port == spec.remote_port);
+            let already_listed = active_here.iter().any(|forward| {
+                forward.remote_port == spec.remote_port && forward.remote_host == spec.remote_host
+            }) || detected.iter().any(|port| {
+                port.port == spec.remote_port
+                    && listening_remote_host(port.bind_address) == spec.remote_host
+            });
             if !already_listed || spec.local_port.is_some() {
                 let label = match spec.local_port {
                     Some(local) => format!(
@@ -485,9 +491,10 @@ impl ForwardsModal {
         }
 
         for forward in &active_here {
-            let matched_port = detected
-                .iter()
-                .find(|port| port.port == forward.remote_port);
+            let matched_port = detected.iter().find(|port| {
+                port.port == forward.remote_port
+                    && listening_remote_host(port.bind_address) == forward.remote_host
+            });
             let detail = match matched_port {
                 Some(port) => port_detail(port),
                 None => forward.process_name.clone().unwrap_or_default(),
@@ -511,9 +518,10 @@ impl ForwardsModal {
         let mut listening: Vec<&ParsedListeningPort> = detected
             .iter()
             .filter(|port| {
-                !active_here
-                    .iter()
-                    .any(|forward| forward.remote_port == port.port)
+                let target_host = listening_remote_host(port.bind_address);
+                !active_here.iter().any(|forward| {
+                    forward.remote_port == port.port && forward.remote_host == target_host
+                })
             })
             .collect();
         listening.sort_by_key(|port| {
@@ -728,7 +736,11 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
             Span::styled(label.clone(), base),
         ]),
         Row::Active { forward, detail } => {
-            let local = format!("localhost:{}", forward.local_port);
+            let local = format!(
+                "{}:{}",
+                forward.bind_address.display_host(),
+                forward.local_port
+            );
             let remote = forward.remote_label();
             let mut spans = vec![
                 Span::styled("⇄ ", accent),
@@ -750,6 +762,16 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
             }
             Line::from(spans)
         }
+    }
+}
+
+fn listening_remote_host(bind_address: BindAddress) -> RemoteHost {
+    match bind_address.ip() {
+        IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => RemoteHost::localhost(),
+        IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
+            RemoteHost::parse("::1").expect("::1 is a valid remote host")
+        }
+        ip => RemoteHost::parse(&ip.to_string()).expect("formatted IP is a valid remote host"),
     }
 }
 
@@ -876,8 +898,6 @@ pub fn opened_notice(response: &OpenForwardResponse) -> Result<(String, String),
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
-
-    use lune_protocol::forwards::{BindAddress, RemoteHost};
 
     use super::*;
 
@@ -1050,6 +1070,81 @@ mod tests {
                 then: AfterOpen::OpenBrowser,
                 close_modal: true,
             }
+        ));
+    }
+
+    #[test]
+    fn listening_row_uses_detected_bind_address_and_manual_row_allows_other_host() {
+        let mut modal =
+            ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
+        modal.heard_ports(
+            &destination("vps"),
+            Ok(vec![
+                ParsedListeningPort {
+                    port: Port::new(5173).unwrap(),
+                    bind_address: "::1".parse().unwrap(),
+                    pid: NonZeroU32::new(10),
+                    process_name: Some("vite".to_owned()),
+                    terminal: None,
+                    project_name: None,
+                    worktree_name: None,
+                    terminal_name: None,
+                },
+                ParsedListeningPort {
+                    port: Port::new(8080).unwrap(),
+                    bind_address: "10.0.0.5".parse().unwrap(),
+                    pid: NonZeroU32::new(11),
+                    process_name: Some("api".to_owned()),
+                    terminal: None,
+                    project_name: None,
+                    worktree_name: None,
+                    terminal_name: None,
+                },
+            ]),
+        );
+
+        let ipv6 = modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            ipv6,
+            Keyed::OpenForward {
+                request: OpenForwardRequest {
+                    remote_port: 5173,
+                    remote_host: Some(ref host),
+                    ..
+                },
+                ..
+            } if host == "::1"
+        ));
+
+        assert_eq!(modal.key(&key_char('j')), Keyed::Nothing);
+        let iface = modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            iface,
+            Keyed::OpenForward {
+                request: OpenForwardRequest {
+                    remote_port: 8080,
+                    remote_host: Some(ref host),
+                    ..
+                },
+                ..
+            } if host == "10.0.0.5"
+        ));
+
+        for ch in "10.0.0.2:5173".chars() {
+            assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
+        }
+        let manual = modal.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            manual,
+            Keyed::OpenForward {
+                request: OpenForwardRequest {
+                    remote_port: 5173,
+                    remote_host: Some(ref host),
+                    local_port: None,
+                    ..
+                },
+                ..
+            } if host == "10.0.0.2"
         ));
     }
 }

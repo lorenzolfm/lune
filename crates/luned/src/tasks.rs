@@ -13,6 +13,11 @@ impl<T> AbortOnDrop<T> {
     pub fn new(handle: JoinHandle<T>) -> Self {
         Self(handle)
     }
+
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
 }
 
 impl<T> Future for AbortOnDrop<T> {
