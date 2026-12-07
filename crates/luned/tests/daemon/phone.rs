@@ -1835,40 +1835,28 @@ fn the_phone_holds_a_terminal_s_size_over_a_bridge_and_restores_it_when_unshown(
     drop(far_shown);
 
     let phone = Phone::of(&here);
-    let model = phone.sees("here bridges far", |model| {
-        model.machines.iter().any(|m| m.name == "far")
-    });
-    let far_route = model
-        .machines
-        .iter()
-        .find(|m| m.name == "far")
-        .unwrap()
-        .at
-        .on
-        .clone();
-    assert_eq!(far_route.as_deref(), Some("far"));
-    let bridged_key = match &model
-        .machines
-        .iter()
-        .find(|m| m.name == "far")
-        .unwrap()
-        .held
-    {
-        Held::Kept { projects } => projects
+    let far_key = |model: &Model| {
+        let far = model.machines.iter().find(|m| m.name == "far")?;
+        let Held::Kept { projects } = &far.held else {
+            return None;
+        };
+        let view = projects
             .iter()
             .flat_map(|p| p.holds.worktrees())
-            .find(|w| w.id == worktree)
-            .unwrap()
+            .find(|w| w.id == worktree)?
             .views
             .iter()
-            .find(|v| v.id == view_id)
-            .and_then(|v| match &v.found {
-                Found::Key { key } => Some(key.clone()),
-                _ => None,
-            })
-            .unwrap(),
-        other => panic!("far keeps its projects: {other:?}"),
+            .find(|v| v.id == view_id)?;
+        match &view.found {
+            Found::Key { key } => Some((far.at.on.clone(), key.clone())),
+            _ => None,
+        }
     };
+    let model = phone.sees("here bridges far's terminal", |model| {
+        far_key(model).is_some()
+    });
+    let (far_route, bridged_key) = far_key(&model).unwrap();
+    assert_eq!(far_route.as_deref(), Some("far"));
 
     let patience = Patience::begun();
     let bridged_size = TerminalSize::of(40, 18).unwrap();
