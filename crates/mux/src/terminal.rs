@@ -24,11 +24,11 @@ use crate::api;
 use crate::asked::{Colours, Dumped, Input, Size, TerminalKey};
 use crate::frame::{self, Flags, Scrollback};
 use crate::front;
-use crate::id::{ClientId, TerminalId};
+use crate::id::{Arrival, ClientId, TerminalId};
 use crate::leader::Leader;
 use crate::looker::{Ask, Foreground, Gone, InFlight, Looker, Seen, Taken};
 use crate::marks::{Mark, RESUME_REPORTS_PER_TURN_MAX, push_bounded_resume_report};
-use crate::mux::{MetaUpdate, Mux};
+use crate::mux::{AfterExit, MetaUpdate, Mux};
 use crate::panics::{self, Panicked};
 use crate::process::{self, Group, ProcessId};
 use crate::program_resume::{OsInspector, ProgramResumes, ResumeToken};
@@ -193,7 +193,10 @@ impl Exit {
             Exit::Code(code) => api::exit::How::Code(code),
             Exit::Signal(signal) => api::exit::How::Signal(signal),
         };
-        api::Exit { how: Some(how) }
+        api::Exit {
+            how: Some(how),
+            statuses: None,
+        }
     }
 }
 
@@ -202,7 +205,7 @@ pub struct Viewer {
     pub client: ClientId,
     pub frames: ViewerOut,
     pub colours: Colours,
-    pub came: u64,
+    pub came: Arrival,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,18 +256,29 @@ pub enum ToTerminal {
 }
 
 #[derive(Clone)]
-pub struct Handle {
+pub struct TerminalSender {
     to: mpsc::Sender<ToTerminal>,
-    closed: Arc<AtomicBool>,
     wake: Wake,
-    wanted: Arc<watch::Sender<Wanted>>,
 }
 
-impl Handle {
+impl TerminalSender {
     pub async fn send(&self, message: ToTerminal) {
         if self.to.send(message).await.is_ok() {
             self.wake.wake();
         }
+    }
+}
+
+pub struct TerminalControl {
+    sender: TerminalSender,
+    closed: Arc<AtomicBool>,
+    wanted: watch::Sender<Wanted>,
+}
+
+impl TerminalControl {
+    #[must_use]
+    pub fn sender(&self) -> TerminalSender {
+        self.sender.clone()
     }
 
     pub fn want(&self, wanted: Wanted) {
@@ -276,13 +290,13 @@ impl Handle {
             true
         });
         if changed {
-            self.wake.wake();
+            self.sender.wake.wake();
         }
     }
 
-    pub fn close(&self) {
+    pub fn close(self) {
         self.closed.store(true, Ordering::Release);
-        self.wake.wake();
+        self.sender.wake.wake();
     }
 }
 
@@ -316,7 +330,7 @@ impl Wake {
 }
 
 pub struct Started {
-    pub handle: Handle,
+    pub control: TerminalControl,
     pub pid: ProcessId,
     pub placing: Placing,
 }
@@ -352,11 +366,12 @@ pub fn start(
         size,
         viewers: Arc::from(Vec::new()),
     });
-    let wanted = Arc::new(wanted);
-    let handle = Handle {
-        to,
+    let control = TerminalControl {
+        sender: TerminalSender {
+            to,
+            wake: wake.clone(),
+        },
         closed: Arc::clone(&closed),
-        wake: wake.clone(),
         wanted,
     };
     let waking = wake.clone();
@@ -429,7 +444,7 @@ pub fn start(
             leader.end();
         })?;
     Ok(Started {
-        handle,
+        control,
         pid,
         placing: Placing(placing),
     })
@@ -1275,9 +1290,11 @@ impl Thread {
         self.dirty = true;
         self.frame()?;
         self.tell_copied(true);
-        Ok(self
-            .mux
-            .ended(self.key.id, exit, ended_statuses, final_meta))
+        Ok(matches!(
+            self.mux
+                .ended(self.key.id, exit, ended_statuses, final_meta),
+            AfterExit::Closed
+        ))
     }
 
     fn tell_statuses(&mut self) {
@@ -1287,7 +1304,6 @@ impl Thread {
         }
         self.statuses_version = version;
         let statuses = self.screen.program_statuses();
-        assert!(statuses.children.len() <= crate::program_status::RECORDS_MAX);
         self.mux.program_statuses(self.key.id, statuses);
     }
 
@@ -1843,15 +1859,12 @@ fn arrows(screen: &mut Screen, wheel: Wheel) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
 
     use super::*;
 
     #[test]
     fn a_signal_key_no_group_takes_is_typed_behind_what_waits() {
-        let columns = NonZeroU16::new(80).unwrap();
-        let rows = NonZeroU16::new(24).unwrap();
-        let pty = Pty::opened(Size { columns, rows }).unwrap();
+        let pty = Pty::opened(Size::new(80, 24).unwrap()).unwrap();
         assert!(pty.signal_key(0x03).unwrap().is_some());
         let mut unread = Unread::default();
         unread.type_in(b"waits").unwrap();
@@ -2117,5 +2130,85 @@ mod tests {
             Sent::Full,
             "copies never consume FOR_WORDS control headroom"
         );
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacedState {
+    Signalled,
+    Dropped,
+    Waiting,
+}
+
+#[cfg(test)]
+pub(crate) struct StandInWake(Wake);
+
+#[cfg(test)]
+impl StandInWake {
+    pub(crate) fn new() -> Self {
+        let (wake, woken) = UnixStream::pair().expect("stand-in wake pair opens");
+        wake.set_nonblocking(true)
+            .expect("stand-in wake is nonblocking");
+        drop(woken);
+        Self(Wake(Arc::new(wake)))
+    }
+
+    pub(crate) fn terminal(&self, size: Size) -> (TerminalControl, Placing, StandIn) {
+        let (to, _inbox) = mpsc::channel(MESSAGES_MAX);
+        let (placing, placed) = std_mpsc::sync_channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let (wanted, wants) = watch::channel(Wanted {
+            size,
+            viewers: Arc::from(Vec::new()),
+        });
+        let control = TerminalControl {
+            sender: TerminalSender {
+                to: to.clone(),
+                wake: self.0.clone(),
+            },
+            closed: Arc::clone(&closed),
+            wanted,
+        };
+        let stand_in = StandIn {
+            to,
+            closed,
+            wants,
+            placed,
+        };
+        assert!(!stand_in.is_closed());
+        assert!(stand_in.matches_sender(&control.sender()));
+        (control, Placing(placing), stand_in)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StandIn {
+    to: mpsc::Sender<ToTerminal>,
+    closed: Arc<AtomicBool>,
+    wants: watch::Receiver<Wanted>,
+    placed: std_mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl StandIn {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wanted(&self) -> Wanted {
+        self.wants.borrow().clone()
+    }
+
+    pub(crate) fn matches_sender(&self, sender: &TerminalSender) -> bool {
+        self.to.same_channel(&sender.to)
+    }
+
+    pub(crate) fn take_placed(&self) -> PlacedState {
+        match self.placed.try_recv() {
+            Ok(()) => PlacedState::Signalled,
+            Err(std_mpsc::TryRecvError::Disconnected) => PlacedState::Dropped,
+            Err(std_mpsc::TryRecvError::Empty) => PlacedState::Waiting,
+        }
     }
 }

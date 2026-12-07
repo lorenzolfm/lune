@@ -116,8 +116,8 @@ impl Pty {
 
     pub fn resize(&self, size: Size) -> io::Result<()> {
         let size = Winsize {
-            ws_row: size.rows.get(),
-            ws_col: size.columns.get(),
+            ws_row: size.rows().get(),
+            ws_col: size.columns().get(),
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
@@ -390,14 +390,11 @@ pub fn leads(command: &mut Command, terminal: OwnedFd) -> &mut Command {
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
-    use std::num::NonZeroU16;
 
     use super::*;
 
     fn opened() -> Pty {
-        let columns = NonZeroU16::new(80).unwrap();
-        let rows = NonZeroU16::new(24).unwrap();
-        let pty = Pty::opened(Size { columns, rows }).unwrap();
+        let pty = Pty::opened(Size::new(80, 24).unwrap()).unwrap();
         changed(&pty, |modes| {
             modes.special_codes[SpecialCodeIndex::VINTR] = 0x03;
             modes.special_codes[SpecialCodeIndex::VQUIT] = 0x1c;

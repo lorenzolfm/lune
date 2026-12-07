@@ -2,7 +2,6 @@ use std::collections::hash_map::RandomState;
 use std::env;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::Write as _;
-use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
 use std::panic::{self, AssertUnwindSafe};
 
@@ -425,10 +424,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 fn fuzz_size(rng: &mut Rng) -> Size {
     let columns = rng.range_u16(COLUMNS_MIN..=COLUMNS_MAX);
     let rows = rng.range_u16(ROWS_MIN..=ROWS_MAX);
-    Size {
-        columns: NonZeroU16::new(columns).expect("columns are non-zero"),
-        rows: NonZeroU16::new(rows).expect("rows are non-zero"),
-    }
+    Size::new(columns, rows).expect("fuzz size is within 1..=SIDE_MAX")
 }
 
 fn fuzz_key_fixed() -> TerminalKey {
@@ -988,7 +984,7 @@ fn check_auxiliary_reads(screen: &mut Screen, reference: &mut Screen, rng: &mut 
         let exited = screen.program_exited();
         let reference_exited = reference.program_exited();
         assert_eq!(exited.root.is_some(), reference_exited.root.is_some());
-        assert_eq!(exited.children.len(), reference_exited.children.len());
+        assert_eq!(exited.children().len(), reference_exited.children().len());
     }
 
     if screen.syncs() && rng.chance(1, 2) {
@@ -1016,8 +1012,8 @@ impl Drop for SeedGuard {
                 self.seed,
                 self.step,
                 self.steps,
-                self.size.columns,
-                self.size.rows,
+                self.size.columns(),
+                self.size.rows(),
                 self.scrollback_bytes,
                 self.seed,
                 self.steps,

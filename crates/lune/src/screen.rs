@@ -10,10 +10,8 @@ use crate::attached::{self, Row};
 
 pub fn read(bytes: &[u8], size: Size) -> Result<Vec<Line>, String> {
     let failed = |error: &dyn fmt::Display| format!("lune could not read the screen: {error}");
-    let cells = mux::Size {
-        columns: size.columns.cells(),
-        rows: size.rows.cells(),
-    };
+    let cells = mux::Size::new(size.columns.get(), size.rows.get())
+        .ok_or_else(|| failed(&"size is outside mux bounds"))?;
     let mut screen = Screen::new(cells, SCROLLBACK_BYTES_NONE).map_err(|error| failed(&error))?;
     screen.write(bytes).map_err(|error| failed(&error))?;
     let drawn = screen.drawn().map_err(|error| failed(&error))?;

@@ -325,6 +325,41 @@ pub enum TerminalPhase {
     Error { message: Option<Message> },
 }
 
+impl TerminalPhase {
+    #[must_use]
+    pub fn to_ended_mux(&self) -> mux::ended_program_status::Phase {
+        use mux::ended_program_status::Phase;
+        match self {
+            TerminalPhase::Done { message } => Phase::Done(mux::ProgramStatusDone {
+                message: message.clone().map(String::from),
+            }),
+            TerminalPhase::Error { message } => Phase::Error(mux::ProgramStatusError {
+                message: message.clone().map(String::from),
+            }),
+        }
+    }
+
+    pub fn of_ended_mux(phase: &mux::ended_program_status::Phase) -> Result<Self, String> {
+        use mux::ended_program_status::Phase;
+        match phase {
+            Phase::Done(done) => Ok(TerminalPhase::Done {
+                message: done
+                    .message
+                    .as_deref()
+                    .map(|m| Message::parse("message", m))
+                    .transpose()?,
+            }),
+            Phase::Error(error) => Ok(TerminalPhase::Error {
+                message: error
+                    .message
+                    .as_deref()
+                    .map(|m| Message::parse("message", m))
+                    .transpose()?,
+            }),
+        }
+    }
+}
+
 impl From<TerminalPhase> for ProgramPhase {
     fn from(phase: TerminalPhase) -> Self {
         match phase {
@@ -387,10 +422,45 @@ pub struct ChildProgramStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProgramStatuses {
     pub root: Option<ProgramStatus>,
-    pub children: Vec<ChildProgramStatus>,
+    children: Vec<ChildProgramStatus>,
 }
 
 impl ProgramStatuses {
+    pub fn new(
+        root: Option<ProgramStatus>,
+        children: Vec<ChildProgramStatus>,
+    ) -> Result<Self, String> {
+        if children.len() > RECORDS_MAX {
+            return Err(format!(
+                "program statuses holds {} children, over the limit of {RECORDS_MAX}",
+                children.len()
+            ));
+        }
+        let mut seen = HashSet::with_capacity(children.len());
+        for child in &children {
+            if !seen.insert(child.id.as_str()) {
+                return Err(format!(
+                    "program statuses repeats child id {:?}",
+                    child.id.as_str()
+                ));
+            }
+        }
+        Ok(Self { root, children })
+    }
+
+    #[must_use]
+    pub fn with_root(root: ProgramStatus) -> Self {
+        Self {
+            root: Some(root),
+            children: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn children(&self) -> &[ChildProgramStatus] {
+        &self.children
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.root.is_none() && self.children.is_empty()
@@ -512,6 +582,40 @@ impl EndedProgramStatus {
             at: self.at.map(Into::into),
         }
     }
+
+    #[must_use]
+    pub fn to_ended_mux(&self) -> mux::EndedProgramStatus {
+        mux::EndedProgramStatus {
+            phase: Some(self.phase.to_ended_mux()),
+            app: self.app.clone().map(String::from),
+            title: self.title.clone().map(String::from),
+            at: self.at.map(Into::into),
+        }
+    }
+
+    pub fn of_ended_mux(raw: &mux::EndedProgramStatus) -> Result<Self, String> {
+        let phase = raw
+            .phase
+            .as_ref()
+            .ok_or_else(|| "phase is missing".to_owned())?;
+        let phase = TerminalPhase::of_ended_mux(phase)?;
+        let app = raw.app.as_deref().map(AppName::parse).transpose()?;
+        let title = raw
+            .title
+            .as_deref()
+            .map(|t| Title::parse("title", t))
+            .transpose()?;
+        let at = raw
+            .at
+            .map(|ts| SystemTime::try_from(ts).map_err(|_| "timestamp is out of range".to_owned()))
+            .transpose()?;
+        Ok(EndedProgramStatus {
+            phase,
+            app,
+            title,
+            at,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -523,10 +627,37 @@ pub struct EndedChildProgramStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndedProgramStatuses {
     pub root: Option<EndedProgramStatus>,
-    pub children: Vec<EndedChildProgramStatus>,
+    children: Vec<EndedChildProgramStatus>,
 }
 
 impl EndedProgramStatuses {
+    pub fn new(
+        root: Option<EndedProgramStatus>,
+        children: Vec<EndedChildProgramStatus>,
+    ) -> Result<Self, String> {
+        if children.len() > RECORDS_MAX {
+            return Err(format!(
+                "ended program statuses holds {} children, over the limit of {RECORDS_MAX}",
+                children.len()
+            ));
+        }
+        let mut seen = HashSet::with_capacity(children.len());
+        for child in &children {
+            if !seen.insert(child.id.as_str()) {
+                return Err(format!(
+                    "ended program statuses repeats child id {:?}",
+                    child.id.as_str()
+                ));
+            }
+        }
+        Ok(Self { root, children })
+    }
+
+    #[must_use]
+    pub fn children(&self) -> &[EndedChildProgramStatus] {
+        &self.children
+    }
+
     #[must_use]
     pub fn to_mux(&self) -> Option<mux::ProgramStatuses> {
         if self.root.is_none() && self.children.is_empty() {
@@ -543,6 +674,91 @@ impl EndedProgramStatuses {
                 })
                 .collect(),
         })
+    }
+
+    #[must_use]
+    pub fn to_ended_mux(&self) -> Option<mux::EndedProgramStatuses> {
+        if self.root.is_none() && self.children.is_empty() {
+            return None;
+        }
+        Some(mux::EndedProgramStatuses {
+            root: self.root.as_ref().map(EndedProgramStatus::to_ended_mux),
+            children: self
+                .children
+                .iter()
+                .map(|child| mux::EndedChildProgramStatus {
+                    id: child.id.as_str().to_owned(),
+                    status: Some(child.status.to_ended_mux()),
+                })
+                .collect(),
+        })
+    }
+
+    pub fn of_ended_mux(
+        raw: Option<mux::EndedProgramStatuses>,
+        terminal_id: u32,
+    ) -> Result<(Self, Vec<String>), String> {
+        let Some(raw) = raw else {
+            return Ok((EndedProgramStatuses::default(), Vec::new()));
+        };
+        if raw.children.len() > RECORDS_MAX {
+            return Err(format!(
+                "terminal {terminal_id} reported {} ended child program statuses, over the limit of {RECORDS_MAX}",
+                raw.children.len(),
+            ));
+        }
+        let mut warnings = Vec::new();
+        let root = match raw.root {
+            Some(raw_root) => match EndedProgramStatus::of_ended_mux(&raw_root) {
+                Ok(status) => Some(status),
+                Err(why) => {
+                    warnings.push(format!(
+                        "terminal {terminal_id}'s ended root program status: {why}"
+                    ));
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut children = Vec::with_capacity(raw.children.len());
+        let mut seen = HashSet::with_capacity(raw.children.len());
+        for raw_child in raw.children {
+            let id = match ChildId::parse(&raw_child.id) {
+                Ok(id) => id,
+                Err(why) => {
+                    warnings.push(format!(
+                        "terminal {terminal_id}'s ended child program status: {why}"
+                    ));
+                    continue;
+                }
+            };
+            let Some(raw_status) = raw_child.status else {
+                warnings.push(format!(
+                    "terminal {terminal_id}'s ended child program status {:?} has no status",
+                    id.as_str()
+                ));
+                continue;
+            };
+            let status = match EndedProgramStatus::of_ended_mux(&raw_status) {
+                Ok(status) => status,
+                Err(why) => {
+                    warnings.push(format!(
+                        "terminal {terminal_id}'s ended child program status {:?}: {why}",
+                        id.as_str()
+                    ));
+                    continue;
+                }
+            };
+            if seen.insert(id.clone()) {
+                children.push(EndedChildProgramStatus { id, status });
+            } else {
+                warnings.push(format!(
+                    "terminal {terminal_id}'s ended child program status {:?} came twice",
+                    id.as_str()
+                ));
+            }
+        }
+        Ok((EndedProgramStatuses { root, children }, warnings))
     }
 
     pub fn of_mux(
@@ -762,5 +978,61 @@ mod tests {
         let mut skewed = vec![Some(vec![100usize, 10]), Some(vec![10, 10])];
         bound_fair(&mut skewed, Option::as_mut, |cost| *cost, 20);
         assert_eq!(skewed, [Some(Vec::new()), Some(vec![10, 10])]);
+    }
+
+    #[test]
+    fn program_statuses_constructors_enforce_bounds_and_uniqueness_and_ended_roundtrip() {
+        let status = |phase| ProgramStatus {
+            phase,
+            app: Some(AppName::parse("agent").unwrap()),
+            title: None,
+            at: None,
+        };
+        let dup_children = vec![
+            ChildProgramStatus {
+                id: ChildId::parse("dup").unwrap(),
+                status: status(ProgramPhase::Idle),
+            },
+            ChildProgramStatus {
+                id: ChildId::parse("dup").unwrap(),
+                status: status(ProgramPhase::Working { progress: None }),
+            },
+        ];
+        assert!(ProgramStatuses::new(None, dup_children).is_err());
+
+        let too_many: Vec<ChildProgramStatus> = (0..=RECORDS_MAX)
+            .map(|i| ChildProgramStatus {
+                id: ChildId::parse(&format!("c{i}")).unwrap(),
+                status: status(ProgramPhase::Idle),
+            })
+            .collect();
+        assert!(ProgramStatuses::new(None, too_many).is_err());
+
+        let ended = EndedProgramStatuses::new(
+            Some(EndedProgramStatus {
+                phase: TerminalPhase::Done {
+                    message: Message::parse("message", "ok").ok(),
+                },
+                app: Some(AppName::parse("agent").unwrap()),
+                title: None,
+                at: None,
+            }),
+            vec![EndedChildProgramStatus {
+                id: ChildId::parse("child").unwrap(),
+                status: EndedProgramStatus {
+                    phase: TerminalPhase::Error {
+                        message: Message::parse("message", "boom").ok(),
+                    },
+                    app: None,
+                    title: None,
+                    at: None,
+                },
+            }],
+        )
+        .unwrap();
+        let wire = ended.to_ended_mux();
+        let (parsed, warnings) = EndedProgramStatuses::of_ended_mux(wire, 1).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed, ended);
     }
 }

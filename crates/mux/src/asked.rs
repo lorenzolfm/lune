@@ -41,11 +41,22 @@ fn present<T>(field: &str, value: Option<T>) -> Result<T, Status> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
-    pub columns: NonZeroU16,
-    pub rows: NonZeroU16,
+    columns: NonZeroU16,
+    rows: NonZeroU16,
 }
 
 impl Size {
+    #[must_use]
+    pub const fn new(columns: u16, rows: u16) -> Option<Size> {
+        if columns > SIDE_MAX || rows > SIDE_MAX {
+            return None;
+        }
+        match (NonZeroU16::new(columns), NonZeroU16::new(rows)) {
+            (Some(columns), Some(rows)) => Some(Size { columns, rows }),
+            _ => None,
+        }
+    }
+
     pub fn parse(field: &str, size: Option<api::Size>) -> Result<Size, Status> {
         let size = present(field, size)?;
         let count = |name: &str, count: u32| {
@@ -56,10 +67,20 @@ impl Size {
                 .ok_or_else(|| refused(&field, format_args!("is over {SIDE_MAX}")))?;
             NonZeroU16::new(count).ok_or_else(|| refused(&field, "is 0"))
         };
-        Ok(Size {
-            columns: count("columns", size.columns)?,
-            rows: count("rows", size.rows)?,
-        })
+        let columns = count("columns", size.columns)?;
+        let rows = count("rows", size.rows)?;
+        Ok(Size::new(columns.get(), rows.get())
+            .expect("columns and rows were validated to 1..=SIDE_MAX"))
+    }
+
+    #[must_use]
+    pub const fn columns(self) -> NonZeroU16 {
+        self.columns
+    }
+
+    #[must_use]
+    pub const fn rows(self) -> NonZeroU16 {
+        self.rows
     }
 
     #[must_use]
@@ -401,9 +422,35 @@ pub struct Greeting {
     pub runs_in: Option<TerminalKey>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShownKeys(BTreeSet<TerminalKey>);
+
+impl ShownKeys {
+    pub fn try_from_set(keys: BTreeSet<TerminalKey>) -> Result<ShownKeys, usize> {
+        if keys.len() > SHOWN_MAX {
+            return Err(keys.len());
+        }
+        Ok(ShownKeys(keys))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn contains(&self, key: &TerminalKey) -> bool {
+        self.0.contains(key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &TerminalKey> {
+        self.0.iter()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewerHeard {
-    Showing(BTreeSet<TerminalKey>),
+    Showing(ShownKeys),
     Typed(TerminalKey, Input),
 }
 
@@ -441,7 +488,9 @@ pub fn viewer_heard(message: api::FromViewer) -> Result<ViewerHeard, Status> {
                     ));
                 }
             }
-            ViewerHeard::Showing(keys)
+            let shown = ShownKeys::try_from_set(keys)
+                .expect("showing.terminals length checked against SHOWN_MAX");
+            ViewerHeard::Showing(shown)
         }
         Event::Typed(api::Typed { terminal, event }) => {
             use api::typed::Event as Typed;
@@ -720,8 +769,12 @@ mod tests {
 
     #[test]
     fn a_size_is_of_1_to_1000_and_a_refusal_names_the_field() {
-        assert_eq!(size(80, 24).unwrap().columns.get(), 80);
-        assert_eq!(size(1000, 1000).unwrap().rows.get(), 1000);
+        assert_eq!(size(80, 24).unwrap().columns().get(), 80);
+        assert_eq!(size(1000, 1000).unwrap().rows().get(), 1000);
+        assert!(Size::new(0, 1).is_none());
+        assert!(Size::new(1, 0).is_none());
+        assert!(Size::new(SIDE_MAX + 1, 1).is_none());
+        assert!(Size::new(1, SIDE_MAX + 1).is_none());
         assert_eq!(size(80, 0).unwrap_err().message(), "resize.rows is 0");
         assert_eq!(
             size(1001, 1).unwrap_err().message(),
@@ -1033,7 +1086,7 @@ mod tests {
         );
         assert_eq!(
             viewer_heard(shows).unwrap(),
-            ViewerHeard::Showing(BTreeSet::new())
+            ViewerHeard::Showing(ShownKeys::default())
         );
         assert_eq!(
             viewer_heard(hello_said).unwrap_err().message(),

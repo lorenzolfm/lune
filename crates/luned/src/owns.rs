@@ -189,15 +189,12 @@ mod tests {
     }
 
     fn osc(phase: ProgramPhase) -> ProgramStatuses {
-        ProgramStatuses {
-            root: Some(ProgramStatus {
-                phase,
-                app: Some(AppName::parse("claude-code").unwrap()),
-                title: None,
-                at: None,
-            }),
-            children: Vec::new(),
-        }
+        ProgramStatuses::with_root(ProgramStatus {
+            phase,
+            app: Some(AppName::parse("claude-code").unwrap()),
+            title: None,
+            at: None,
+        })
     }
 
     #[test]

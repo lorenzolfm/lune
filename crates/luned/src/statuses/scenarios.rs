@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -390,12 +389,8 @@ fn heard_osc_7501(reads: Declared, step: Step, value: &Value) -> Result<Heard, S
             "an OSC 7501 recording is the bytes the agent wrote, not {value}"
         ));
     };
-    let side = NonZeroU16::new(80).expect("80 is not 0");
     let mut screen = Screen::new(
-        Size {
-            columns: side,
-            rows: side,
-        },
+        Size::new(80, 80).expect("80x80 fits within SIDE_MAX"),
         SCROLLBACK_BYTES,
     )
     .map_err(|error| format!("a screen: {error:?}"))?;

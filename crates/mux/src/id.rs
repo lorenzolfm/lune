@@ -16,11 +16,16 @@ impl TerminalId {
     }
 
     pub fn next(last: &mut Option<TerminalId>) -> TerminalId {
-        let next = last.map_or(NonZeroU32::MIN, |TerminalId(last)| {
+        let previous = *last;
+        let next = previous.map_or(NonZeroU32::MIN, |TerminalId(last)| {
             last.checked_add(1).expect("TerminalIds last")
         });
-        *last = Some(TerminalId(next));
-        TerminalId(next)
+        let id = TerminalId(next);
+        if let Some(previous) = previous {
+            assert!(id > previous, "terminal ids strictly increase");
+        }
+        *last = Some(id);
+        id
     }
 
     #[must_use]
@@ -40,15 +45,47 @@ pub struct ClientId(NonZeroU64);
 
 impl ClientId {
     pub fn next(last: &mut Option<ClientId>) -> ClientId {
-        let next = last.map_or(NonZeroU64::MIN, |ClientId(last)| {
+        let previous = *last;
+        let next = previous.map_or(NonZeroU64::MIN, |ClientId(last)| {
             last.checked_add(1).expect("ClientIds last")
         });
-        *last = Some(ClientId(next));
-        ClientId(next)
+        let id = ClientId(next);
+        if let Some(previous) = previous {
+            assert!(id > previous, "client ids strictly increase");
+        }
+        *last = Some(id);
+        id
     }
 }
 
 impl fmt::Display for ClientId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Arrival(NonZeroU64);
+
+impl Arrival {
+    pub fn next(last: &mut Option<Arrival>) -> Arrival {
+        let previous = *last;
+        let next = previous.map_or(NonZeroU64::MIN, |Arrival(last)| {
+            last.checked_add(1).expect("viewer arrivals last")
+        });
+        let arrival = Arrival(next);
+        if let Some(previous) = previous {
+            assert!(
+                arrival > previous,
+                "viewer arrival order strictly increases"
+            );
+        }
+        *last = Some(arrival);
+        arrival
+    }
+}
+
+impl fmt::Display for Arrival {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
@@ -74,5 +111,8 @@ mod tests {
         let mut clients = None;
         assert_eq!(ClientId::next(&mut clients).to_string(), "1");
         assert_eq!(ClientId::next(&mut clients).to_string(), "2");
+        let mut arrivals = None;
+        assert_eq!(Arrival::next(&mut arrivals).to_string(), "1");
+        assert_eq!(Arrival::next(&mut arrivals).to_string(), "2");
     }
 }

@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::num::NonZeroU16;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -706,12 +705,8 @@ impl Session {
                 }
             }
         });
-        let side = |count| NonZeroU16::new(count).expect("the recorder's sides are not 0");
         let screen = Screen::new(
-            Size {
-                columns: side(COLUMNS),
-                rows: side(ROWS),
-            },
+            Size::new(COLUMNS, ROWS).expect("the recorder's sides fit within SIDE_MAX"),
             0,
         )
         .map_err(|error| format!("a screen: {error:?}"))?;

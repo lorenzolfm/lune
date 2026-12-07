@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::num::NonZeroU16;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
@@ -208,11 +207,7 @@ impl Window {
 
     fn view(&self) -> View {
         let said = self.said.lock().unwrap().clone();
-        let cells = |count| NonZeroU16::new(count).unwrap();
-        let size = Size {
-            columns: cells(120),
-            rows: cells(40),
-        };
+        let size = Size::new(120, 40).unwrap();
         let mut screen = Screen::new(size, SCROLLBACK_BYTES_NONE).unwrap();
         screen.write(drawn(&said)).unwrap();
         assert!(!screen.syncs(), "a frame lune has not ended is not read");

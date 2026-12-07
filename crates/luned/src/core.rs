@@ -124,8 +124,7 @@ impl MuxTerminal {
         else {
             return None;
         };
-        assert!(statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
-        let children = &statuses.children;
+        let children = statuses.children();
         let reads_of = |status: &ProgramStatus| {
             let app = status.app.as_ref()?;
             Some((Harness::from_osc_7501_app(app.as_str())?, app.clone()))
@@ -2065,11 +2064,7 @@ mod tests {
     }
 
     fn heard(written: &str) -> server::Terminal {
-        let cells = std::num::NonZeroU16::new(80).unwrap();
-        let square = lune_mux::screen::Size {
-            columns: cells,
-            rows: cells,
-        };
+        let square = lune_mux::screen::Size::new(80, 80).unwrap();
         let mut screen = lune_mux::screen::Screen::new(square, 0).unwrap();
         screen.write(written.as_bytes()).unwrap();
         server::Terminal {
@@ -2230,10 +2225,7 @@ mod tests {
             )
         };
 
-        let statuses = ProgramStatuses {
-            root: Some(root_status),
-            children: vec![child_status],
-        };
+        let statuses = ProgramStatuses::new(Some(root_status), vec![child_status]).unwrap();
         core.send(Command::MuxTerminals(mux_terminals([mux_terminal(
             pid,
             statuses.clone(),
@@ -2259,15 +2251,12 @@ mod tests {
             }))
         );
 
-        let stopped = ProgramStatuses {
-            root: Some(ProgramStatus {
-                phase: ProgramPhase::Idle,
-                app: Some(app),
-                title: None,
-                at: Some(at(22)),
-            }),
-            children: Vec::new(),
-        };
+        let stopped = ProgramStatuses::with_root(ProgramStatus {
+            phase: ProgramPhase::Idle,
+            app: Some(app),
+            title: None,
+            at: Some(at(22)),
+        });
         core.send(Command::MuxTerminals(mux_terminals([mux_terminal(
             pid, stopped,
         )])))
@@ -2412,15 +2401,12 @@ mod tests {
                         }),
                         doing,
                         resumes: None,
-                        statuses: ProgramStatuses {
-                            root: Some(ProgramStatus {
-                                phase: ProgramPhase::Working { progress: None },
-                                app: Some(app.clone()),
-                                title: None,
-                                at: Some(recorded_at),
-                            }),
-                            children: Vec::new(),
-                        },
+                        statuses: ProgramStatuses::with_root(ProgramStatus {
+                            phase: ProgramPhase::Working { progress: None },
+                            app: Some(app.clone()),
+                            title: None,
+                            at: Some(recorded_at),
+                        }),
                     },
                 },
             )
@@ -2490,15 +2476,12 @@ mod tests {
                     }),
                     doing: None,
                     resumes: None,
-                    statuses: ProgramStatuses {
-                        root: Some(ProgramStatus {
-                            phase: ProgramPhase::Working { progress: None },
-                            app: Some(AppName::parse(app).unwrap()),
-                            title: None,
-                            at: Some(SystemTime::now()),
-                        }),
-                        children: Vec::new(),
-                    },
+                    statuses: ProgramStatuses::with_root(ProgramStatus {
+                        phase: ProgramPhase::Working { progress: None },
+                        app: Some(AppName::parse(app).unwrap()),
+                        title: None,
+                        at: Some(SystemTime::now()),
+                    }),
                 },
             };
             Command::MuxTerminals(mux_terminals([(key(11), terminal)]))
@@ -2684,18 +2667,15 @@ mod tests {
                         }),
                         doing: None,
                         resumes: None,
-                        statuses: ProgramStatuses {
-                            root: Some(ProgramStatus {
-                                phase: ProgramPhase::Blocked {
-                                    kind: Some(OscBlockedKind::Permission),
-                                    message: None,
-                                },
-                                app: Some(AppName::parse("claude-code").unwrap()),
-                                title: None,
-                                at: Some(at(20)),
-                            }),
-                            children: Vec::new(),
-                        },
+                        statuses: ProgramStatuses::with_root(ProgramStatus {
+                            phase: ProgramPhase::Blocked {
+                                kind: Some(OscBlockedKind::Permission),
+                                message: None,
+                            },
+                            app: Some(AppName::parse("claude-code").unwrap()),
+                            title: None,
+                            at: Some(at(20)),
+                        }),
                     },
                 },
             )
@@ -2810,15 +2790,16 @@ mod tests {
                         }),
                         doing: None,
                         resumes: None,
-                        statuses: ProgramStatuses {
-                            root: Some(ProgramStatus {
+                        statuses: ProgramStatuses::new(
+                            Some(ProgramStatus {
                                 phase: ProgramPhase::Working { progress: None },
                                 app: Some(app.clone()),
                                 title: None,
                                 at: Some(at),
                             }),
                             children,
-                        },
+                        )
+                        .unwrap(),
                     },
                 },
             ));

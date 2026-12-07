@@ -276,7 +276,6 @@ fn foreground(pid: ProcessId) -> Option<Foreground> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -339,10 +338,7 @@ mod tests {
             |_, _, _| Front::Asking,
         )
         .unwrap();
-        let size = Size {
-            columns: NonZeroU16::new(80).unwrap(),
-            rows: NonZeroU16::new(24).unwrap(),
-        };
+        let size = Size::new(80, 24).unwrap();
         let pty = Pty::opened(size).unwrap();
         let (program, group) = self_ids();
         let snapshot = front::Snapshot {
