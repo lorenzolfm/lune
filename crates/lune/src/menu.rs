@@ -52,6 +52,12 @@ use crate::sweep::Join;
 pub const ALL_KEYS: char = '?';
 const ALL_KEYS_DOES: &str = "All keys";
 pub const SIDEBAR_MENU: char = ' ';
+pub const FOLD_LEAD: char = 'z';
+pub const FOLD_TOGGLE: char = 'a';
+
+const _: () = assert!(FOLD_LEAD.is_ascii_graphic());
+const _: () = assert!(FOLD_TOGGLE.is_ascii_graphic());
+const _: () = assert!(FOLD_LEAD != FOLD_TOGGLE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Label {
@@ -81,6 +87,8 @@ impl std::fmt::Display for Label {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (code, modifiers) = match *self {
             Label::Two(first, second) | Label::Chord(first, second) => {
+                assert!(first.is_ascii_graphic());
+                assert!(second.is_ascii_graphic());
                 return write!(f, "{first} {second}");
             }
             Label::Key(code, modifiers) => (code, modifiers),
@@ -115,7 +123,7 @@ pub(crate) const MOVES: [(Label, &str); 12] = [
     (Label::char('G'), "Last row"),
     (Label::char(flash::KEY), "Flash jump"),
     (Label::Two('h', 'l'), "Fold, unfold"),
-    (Label::Chord('z', 'a'), "Fold or unfold"),
+    (Label::Chord(FOLD_LEAD, FOLD_TOGGLE), "Fold or unfold"),
     (Label::Two('J', 'K'), "Move what v holds"),
     (Label::code(KeyCode::Enter), "Go to the row"),
     (Label::char(SIDEBAR_MENU), "Commands"),
@@ -167,7 +175,8 @@ pub enum Top {
     Close,
     Flash,
     Shift(isize),
-    Fold(Option<bool>),
+    Fold(bool),
+    FoldChord,
     Menu,
     AllKeys,
     Command(Command),
@@ -184,9 +193,9 @@ impl Top {
             flash::KEY => Some(Top::Flash),
             'J' => Some(Top::Shift(1)),
             'K' => Some(Top::Shift(-1)),
-            'h' => Some(Top::Fold(Some(true))),
-            'l' => Some(Top::Fold(Some(false))),
-            'z' => Some(Top::Fold(None)),
+            'h' => Some(Top::Fold(true)),
+            'l' => Some(Top::Fold(false)),
+            FOLD_LEAD => Some(Top::FoldChord),
             SIDEBAR_MENU => Some(Top::Menu),
             ALL_KEYS => Some(Top::AllKeys),
             _ => None,
@@ -5646,7 +5655,10 @@ mod tests {
             .flat_map(|(label, _)| match *label {
                 Label::Key(KeyCode::Char(c), _) => vec![c],
                 Label::Two(first, second) => vec![first, second],
-                Label::Chord(lead, _) => vec![lead],
+                Label::Chord(lead, follow) => {
+                    assert!(follow.is_ascii_graphic(), "{follow:?}");
+                    vec![lead]
+                }
                 Label::Key(..) => Vec::new(),
             })
             .collect();
@@ -5850,7 +5862,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(Top::of(' '), Some(Top::Menu));
-        assert_eq!(Top::of('z'), Some(Top::Fold(None)));
+        assert_eq!(Top::of('z'), Some(Top::FoldChord));
         assert_eq!(Top::of('m'), None);
         assert_eq!(Top::of('/'), Some(Top::Command(Command::Search)));
         assert_eq!(Top::of('u'), Some(Top::Command(Command::Unread)));

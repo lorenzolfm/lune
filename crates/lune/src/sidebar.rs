@@ -103,7 +103,7 @@ pub const PAUSE: Duration = Duration::from_millis(200);
 const GO: &str = "Go";
 const GO_KEYS: [(Label, &str); 1] = [(Label::char('g'), "First row")];
 const FOLD: &str = "Fold";
-const FOLD_KEYS: [(Label, &str); 1] = [(Label::char('a'), "Fold or unfold")];
+const FOLD_KEYS: [(Label, &str); 1] = [(Label::char(menu::FOLD_TOGGLE), "Fold or unfold")];
 const CLOSE: &str = "Close";
 const CLOSE_VIEW_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This view")];
 const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This worktree")];
@@ -6280,44 +6280,57 @@ impl SidebarState {
         wall: SystemTime,
         wait: ChordWait,
     ) -> Asked {
+        assert!(matches!(
+            self.modes.mode(),
+            Mode::Pending(Pending::Chord(active, _)) if active == lead
+        ));
         if !menu::bare(key) {
             self.end_mode();
             return Asked::Nothing;
         }
-        match key.code {
+        let top = match key.code {
             KeyCode::Esc => {
                 self.end_mode();
                 return Asked::Nothing;
             }
-            KeyCode::Char('a') if matches!(lead, Lead::Fold) => {
-                self.end_mode();
-                self.toggle(wall);
-                return Asked::Nothing;
-            }
-            KeyCode::Char(c) => match Top::of(c) {
-                Some(Top::Command(Command::Quit)) => {
+            KeyCode::Char(c) => {
+                let top = Top::of(c);
+                if top == Some(Top::Command(Command::Quit)) {
                     self.end_mode();
                     return Asked::Nothing;
                 }
-                Some(Top::First) if matches!(lead, Lead::Go) => {
+                top
+            }
+            _ => None,
+        };
+        match lead {
+            Lead::Fold => {
+                if key.code == KeyCode::Char(menu::FOLD_TOGGLE) {
+                    self.end_mode();
+                    self.toggle(wall);
+                    assert!(matches!(self.modes.mode(), Mode::Idle));
+                    return Asked::Nothing;
+                }
+            }
+            Lead::Go => {
+                if top == Some(Top::First) {
                     self.end_mode();
                     self.end(false);
+                    assert!(matches!(self.modes.mode(), Mode::Idle));
                     return Asked::Nothing;
                 }
-                Some(Top::Close) if key.kind == KeyEventKind::Repeat => {
-                    self.end_mode();
-                    return Asked::Nothing;
-                }
-                Some(Top::Close) => {
+            }
+            Lead::Close(armed) => {
+                if top == Some(Top::Close) {
+                    if key.kind == KeyEventKind::Repeat {
+                        self.end_mode();
+                        return Asked::Nothing;
+                    }
                     let Some((lit, context)) = self.lit_closable() else {
                         self.end_mode();
                         return Asked::Nothing;
                     };
-                    let same = match lead {
-                        Lead::Close(armed) => armed.same(&lit),
-                        Lead::Go | Lead::Fold => false,
-                    };
-                    if same {
+                    if armed.same(&lit) {
                         self.end_mode();
                         let agent = self.agent_for(&context);
                         return self.act_in_menu(&context, lit.action(), agent, Begun::Chord, wall);
@@ -6325,15 +6338,15 @@ impl SidebarState {
                     self.modes.rearm_close_chord(lit, wait);
                     return Asked::Nothing;
                 }
-                _ => {}
-            },
-            _ => {}
+            }
         }
         self.end_mode();
         self.top_key(key, wall, wait)
     }
 
     fn top_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
+        assert!(menu::bare(key));
+        assert!(matches!(self.modes.mode(), Mode::Idle));
         match key.code {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
@@ -6355,8 +6368,8 @@ impl SidebarState {
                 }
                 Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
                 Some(Top::Flash) => return Asked::Flash,
-                Some(Top::Fold(Some(folded))) => self.fold(folded, wall),
-                Some(Top::Fold(None)) => self.pend(Pending::Chord(Lead::Fold, wait)),
+                Some(Top::Fold(folded)) => self.fold(folded, wall),
+                Some(Top::FoldChord) => self.pend(Pending::Chord(Lead::Fold, wait)),
                 Some(Top::Menu) => return self.open_menu(),
                 Some(Top::Command(Command::Search)) => self.open_search(wall),
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(wall),
@@ -9705,9 +9718,9 @@ impl SidebarState {
             && flow.status == FlowStatus::ConfirmMerge
         {
             let detail = flow.detail.as_deref().unwrap_or("waiting for you");
-            let lead = Label::char(menu::SIDEBAR_MENU);
+            let sidebar_menu = Label::char(menu::SIDEBAR_MENU);
             notes.push(format!(
-                "ship ({}): {detail} · {lead} s n merge, {lead} s x abort",
+                "ship ({}): {detail} · {sidebar_menu} s n merge, {sidebar_menu} s x abort",
                 flow.stage_label
             ));
         }
@@ -11300,11 +11313,14 @@ fn flow_keys(flow: &FlowRow) -> String {
             Some(FlowControl::DismissNotice)
                 .filter(|dismiss| first != Some(*dismiss) && flow.has_control(*dismiss)),
         );
-    let lead = Label::char(menu::SIDEBAR_MENU);
+    let sidebar_menu = Label::char(menu::SIDEBAR_MENU);
     let keys: Vec<String> = offered
         .filter_map(|control| {
             let key = Action::of_flow_control(control).sub_key()?;
-            Some(format!("{lead} s {key} {}", control.label().to_lowercase()))
+            Some(format!(
+                "{sidebar_menu} s {key} {}",
+                control.label().to_lowercase()
+            ))
         })
         .collect();
     keys.join(", ")
