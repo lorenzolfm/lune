@@ -1,15 +1,17 @@
 use std::path::Path;
 use std::process::{Command as Process, ExitCode, Stdio};
+use std::str::FromStr;
 
 use clap::Subcommand;
-use lune_protocol::forwards::{BindAddress, FORWARDS_MAX, Forward, ForwardSpec, Port, RemoteHost};
+use lune_protocol::forwards::{BindAddress, FORWARDS_MAX, ForwardSpec, Port, RemoteHost};
 use luned::api::close_forward_request::{All, ByPort, Target};
 use luned::api::remote::Reached;
 use luned::api::{
-    CloseForwardRequest, ListForwardsRequest, ListListeningPortsRequest, ListeningPort, On,
-    OpenForwardRequest,
+    CloseForwardRequest, ListForwardsRequest, ListListeningPortsRequest, On, OpenForwardRequest,
 };
+use luned::forwards::ForwardEntry;
 use luned::log::causes;
+use luned::ports::ParsedListeningPort;
 use luned::{Destination, LocalWatch, Shared};
 
 use crate::daemon;
@@ -20,6 +22,25 @@ const OPENER: &str = if cfg!(target_os = "macos") {
 } else {
     "xdg-open"
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseTargetArg {
+    All,
+    Port(Port),
+}
+
+impl FromStr for CloseTargetArg {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("all") {
+            Ok(Self::All)
+        } else {
+            trimmed.parse::<Port>().map(Self::Port)
+        }
+    }
+}
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -49,13 +70,13 @@ pub enum Action {
             value_name = "ADDRESS",
             help = "Local address to bind (defaults to 127.0.0.1; `*` binds all interfaces)"
         )]
-        bind: Option<String>,
+        bind: Option<BindAddress>,
         #[arg(
             long,
             value_name = "HOST",
             help = "Remote target host to connect to on the remote machine (defaults to 127.0.0.1)"
         )]
-        host: Option<String>,
+        host: Option<RemoteHost>,
         #[arg(long, help = "Print the local URL without opening the browser")]
         url_only: bool,
     },
@@ -83,7 +104,7 @@ pub enum Action {
             value_name = "PORT_OR_ALL",
             help = "A local or remote port number, or `all`"
         )]
-        target: String,
+        target: CloseTargetArg,
         #[arg(
             short = 'm',
             long,
@@ -110,18 +131,11 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             bind,
             host,
             url_only,
-        } => tasks.block_on(open(
-            daemon,
-            args,
-            *port,
-            bind.as_deref(),
-            host.as_deref(),
-            *url_only,
-        )),
+        } => tasks.block_on(open(daemon, args, *port, *bind, host.as_ref(), *url_only)),
         Action::Ls { machine } => tasks.block_on(list(daemon, machine.as_ref())),
         Action::Ports { machine } => tasks.block_on(ports(daemon, machine.as_ref())),
         Action::Close { target, machine } => {
-            tasks.block_on(close(daemon, target, machine.as_ref()))
+            tasks.block_on(close(daemon, *target, machine.as_ref()))
         }
     };
     match result {
@@ -137,8 +151,8 @@ async fn open(
     daemon: Shared,
     args: &[String],
     port_override: Option<Port>,
-    bind: Option<&str>,
-    host_override: Option<&str>,
+    bind_address: Option<BindAddress>,
+    host_override: Option<&RemoteHost>,
     url_only: bool,
 ) -> Result<(), String> {
     let (destination, raw_target) = match args {
@@ -151,11 +165,7 @@ async fn open(
     };
     let spec = ForwardSpec::parse(raw_target)?;
     let local_port = port_override.or(spec.local_port);
-    let bind_address = bind.map(BindAddress::parse).transpose()?;
-    let remote_host = match host_override {
-        Some(host) => RemoteHost::parse(host)?,
-        None => spec.remote_host.clone(),
-    };
+    let remote_host = host_override.unwrap_or(&spec.remote_host);
     let request = OpenForwardRequest {
         destination: destination.as_str().to_owned(),
         remote_port: spec.remote_port.to_api(),
@@ -173,7 +183,7 @@ async fn open(
         .forward
         .as_ref()
         .ok_or_else(|| "luned returned no forward details".to_owned())?;
-    let forward = Forward::parse_api(raw)?;
+    let forward = ForwardEntry::parse_api(raw)?;
     let url = spec.format_url(forward.bind_address, forward.local_port);
     println!("{url}");
     if response.already_open {
@@ -202,11 +212,11 @@ async fn list(daemon: Shared, machine: Option<&Destination>) -> Result<(), Strin
         )
         .await
         .map_err(|error| causes(&error))?;
-    let forwards: Vec<Forward> = response
+    let forwards: Vec<ForwardEntry> = response
         .forwards
         .iter()
         .take(FORWARDS_MAX)
-        .map(Forward::parse_api)
+        .map(ForwardEntry::parse_api)
         .collect::<Result<Vec<_>, _>>()?;
     assert!(forwards.len() <= FORWARDS_MAX);
     if forwards.is_empty() {
@@ -232,11 +242,11 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
         .list_forwards(luned::ANSWER, ListForwardsRequest { destination: None })
         .await
         .map_err(|error| causes(&error))?;
-    let active: Vec<Forward> = active_response
+    let active: Vec<ForwardEntry> = active_response
         .forwards
         .iter()
         .take(FORWARDS_MAX)
-        .map(Forward::parse_api)
+        .map(ForwardEntry::parse_api)
         .collect::<Result<Vec<_>, _>>()?;
     let mut printed_any = false;
     for destination in destinations {
@@ -251,11 +261,12 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
             )
             .await
             .map_err(|error| format!("{destination}: {}", causes(&error)))?;
-        for port in &response.ports {
+        let parsed = ParsedListeningPort::parse_list(&response.ports)
+            .map_err(|why| format!("{destination}: {why}"))?;
+        for port in &parsed {
             printed_any = true;
             let forwarded = active.iter().find(|forward| {
-                forward.destination == destination.as_str()
-                    && forward.remote_port.to_api() == port.port
+                forward.destination == destination && forward.remote_port == port.port
             });
             println!("{}", format_port_row(&destination, port, forwarded));
         }
@@ -266,16 +277,18 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
     Ok(())
 }
 
-async fn close(daemon: Shared, target: &str, machine: Option<&Destination>) -> Result<(), String> {
+async fn close(
+    daemon: Shared,
+    target: CloseTargetArg,
+    machine: Option<&Destination>,
+) -> Result<(), String> {
     let destination = machine.map(|destination| destination.as_str().to_owned());
-    let target = if target.eq_ignore_ascii_case("all") {
-        Target::All(All { destination })
-    } else {
-        let port: Port = target.parse()?;
-        Target::ByPort(ByPort {
+    let target = match target {
+        CloseTargetArg::All => Target::All(All { destination }),
+        CloseTargetArg::Port(port) => Target::ByPort(ByPort {
             destination,
             port: port.to_api(),
-        })
+        }),
     };
     let response = daemon
         .close_forward(
@@ -340,7 +353,7 @@ async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
         .collect()
 }
 
-fn format_active_row(forward: &Forward) -> String {
+fn format_active_row(forward: &ForwardEntry) -> String {
     let url = forward.url();
     let target = forward.remote_label();
     match forward.process_name.as_deref() {
@@ -356,8 +369,8 @@ fn format_active_row(forward: &Forward) -> String {
 
 fn format_port_row(
     destination: &Destination,
-    port: &ListeningPort,
-    forwarded: Option<&Forward>,
+    port: &ParsedListeningPort,
+    forwarded: Option<&ForwardEntry>,
 ) -> String {
     let where_in = match (
         port.project_name.as_deref(),
@@ -369,13 +382,12 @@ fn format_port_row(
         }
         (Some(project), Some(worktree), None) => format!("{project}/{worktree}"),
         (Some(project), None, _) => project.to_owned(),
-        _ => String::new(),
+        (None, Some(worktree), Some(terminal)) => format!("{worktree} ({terminal})"),
+        (None, Some(worktree), None) => worktree.to_owned(),
+        (None, None, Some(terminal)) => terminal.to_owned(),
+        (None, None, None) => String::new(),
     };
-    let process_name = if port.process_name.is_empty() {
-        "-"
-    } else {
-        port.process_name.as_str()
-    };
+    let process_name = port.process_name.as_deref().unwrap_or("-");
     let status = match forwarded {
         Some(forward) => format!("  ⇄ {}", forward.url()),
         None => String::new(),
@@ -405,15 +417,25 @@ fn launch_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::num::{NonZeroU32, NonZeroU64};
 
     use super::*;
 
     #[test]
-    fn formats_active_and_listening_rows() {
-        let forward = Forward {
+    fn formats_active_and_listening_rows_and_parses_close_target_arg() {
+        assert_eq!("all".parse::<CloseTargetArg>(), Ok(CloseTargetArg::All));
+        assert_eq!("ALL".parse::<CloseTargetArg>(), Ok(CloseTargetArg::All));
+        assert_eq!(
+            "3000".parse::<CloseTargetArg>(),
+            Ok(CloseTargetArg::Port(Port::new(3000).unwrap()))
+        );
+        assert!("0".parse::<CloseTargetArg>().is_err());
+        assert!("bogus".parse::<CloseTargetArg>().is_err());
+
+        let destination: Destination = "vps".parse().unwrap();
+        let forward = ForwardEntry {
             id: NonZeroU64::new(1).unwrap(),
-            destination: "vps".to_owned(),
+            destination: destination.clone(),
             bind_address: BindAddress::localhost(),
             local_port: Port::new(3000).unwrap(),
             remote_host: RemoteHost::localhost(),
@@ -426,17 +448,16 @@ mod tests {
             "vps  http://localhost:3000 -> :3000  (node)"
         );
 
-        let port = ListeningPort {
-            port: 3000,
-            bind_address: "127.0.0.1".to_owned(),
-            pid: 42,
-            process_name: "node".to_owned(),
+        let port = ParsedListeningPort {
+            port: Port::new(3000).unwrap(),
+            bind_address: BindAddress::localhost(),
+            pid: NonZeroU32::new(42),
+            process_name: Some("node".to_owned()),
             terminal: None,
             project_name: Some("app".to_owned()),
             worktree_name: Some("main".to_owned()),
             terminal_name: None,
         };
-        let destination: Destination = "vps".parse().unwrap();
         let line = format_port_row(&destination, &port, Some(&forward));
         assert!(line.contains("vps"));
         assert!(line.contains(":3000"));

@@ -644,7 +644,8 @@ async fn stand(
         let streams = watchers.streams.looked();
         let (window, far_window) = (watchers.windows.looked(), watchers.far_windows.looked());
         let terminals = owns.load(Ordering::Relaxed);
-        let standing = Standing::of(terminals || clients, window);
+        let forwards = has_forwards.load(Ordering::Acquire);
+        let standing = Standing::of(terminals || clients || forwards, window);
         watchers
             .standing
             .send_if_modified(|was| mem::replace(was, standing) != standing);
@@ -652,10 +653,7 @@ async fn stand(
         watchers
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
-        let kept = standing != Standing::Idle
-            || daemons
-            || streams
-            || has_forwards.load(Ordering::Relaxed);
+        let kept = standing != Standing::Idle || daemons || streams;
         if alone
             .saw(!kept, Instant::now())
             .is_some_and(|for_| for_ >= ALONE)
@@ -2170,7 +2168,7 @@ impl Daemon for Host {
         &self,
         request: Request<OpenForwardRequest>,
     ) -> Result<Response<OpenForwardResponse>, Status> {
-        use lune_protocol::forwards::{BindAddress, Port, RemoteHost};
+        use lune_protocol::forwards::{BindAddress, Port, RemoteHost, clean_process_name};
         let req = request.into_inner();
         let destination: Destination = req
             .destination
@@ -2186,11 +2184,17 @@ impl Daemon for Host {
             .map(Port::of_api)
             .transpose()
             .map_err(Status::invalid_argument)?;
-        let explicit_bind = req.bind_address.is_some();
-        let bind_address = match req.bind_address {
-            Some(addr) => BindAddress::parse(&addr).map_err(Status::invalid_argument)?,
-            None => BindAddress::localhost(),
-        };
+        let bind_address = req
+            .bind_address
+            .as_deref()
+            .map(BindAddress::parse)
+            .transpose()
+            .map_err(Status::invalid_argument)?;
+        let process_name = req
+            .process_name
+            .as_deref()
+            .map(clean_process_name)
+            .filter(|name| !name.is_empty());
         let terminal = req
             .terminal
             .as_ref()
@@ -2203,8 +2207,7 @@ impl Daemon for Host {
             remote_port,
             local_port,
             bind_address,
-            explicit_bind,
-            process_name: req.process_name,
+            process_name,
             terminal,
         };
         let (entry, already_open) =

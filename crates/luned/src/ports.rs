@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{LISTENING_PORTS_MAX, clean_process_name};
+use lune_protocol::forwards::{
+    BindAddress, LISTENING_PORTS_MAX, PROCESS_NAME_BYTES_MAX, PROCESS_NAME_SCAN_CHARS_MAX, Port,
+    clean_process_name,
+};
 
 use crate::api;
 use crate::layouts::RunningTerminal;
@@ -22,10 +26,10 @@ const _: () = {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedPort {
-    pub port: u16,
-    pub bind_address: IpAddr,
-    pub pid: u32,
-    pub process_name: String,
+    pub port: Port,
+    pub bind_address: BindAddress,
+    pub pid: NonZeroU32,
+    pub process_name: Option<String>,
     pub terminal: TerminalKey,
     pub project_name: Option<String>,
     pub worktree_name: Option<String>,
@@ -35,11 +39,10 @@ pub struct DetectedPort {
 impl DetectedPort {
     #[must_use]
     pub fn to_api(&self) -> api::ListeningPort {
-        assert!(self.port > 0);
         api::ListeningPort {
-            port: u32::from(self.port),
+            port: self.port.to_api(),
             bind_address: self.bind_address.to_string(),
-            pid: self.pid,
+            pid: self.pid.get(),
             process_name: self.process_name.clone(),
             terminal: Some(self.terminal.into()),
             project_name: self.project_name.clone(),
@@ -47,6 +50,69 @@ impl DetectedPort {
             terminal_name: self.terminal_name.clone(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedListeningPort {
+    pub port: Port,
+    pub bind_address: BindAddress,
+    pub pid: Option<NonZeroU32>,
+    pub process_name: Option<String>,
+    pub terminal: Option<TerminalKey>,
+    pub project_name: Option<String>,
+    pub worktree_name: Option<String>,
+    pub terminal_name: Option<String>,
+}
+
+impl ParsedListeningPort {
+    pub fn parse_api(raw: &api::ListeningPort) -> Result<Self, String> {
+        let port = Port::of_api(raw.port)?;
+        let bind_address = BindAddress::parse(&raw.bind_address)?;
+        let pid = NonZeroU32::new(raw.pid);
+        let process_name = raw
+            .process_name
+            .as_deref()
+            .map(clean_process_name)
+            .filter(|name| !name.is_empty());
+        let terminal = raw.terminal.as_ref().map(TerminalKey::of).transpose()?;
+        let project_name = raw.project_name.as_deref().and_then(clean_label);
+        let worktree_name = raw.worktree_name.as_deref().and_then(clean_label);
+        let terminal_name = raw.terminal_name.as_deref().and_then(clean_label);
+        Ok(Self {
+            port,
+            bind_address,
+            pid,
+            process_name,
+            terminal,
+            project_name,
+            worktree_name,
+            terminal_name,
+        })
+    }
+
+    pub fn parse_list(raw: &[api::ListeningPort]) -> Result<Vec<Self>, String> {
+        let parsed: Vec<Self> = raw
+            .iter()
+            .take(LISTENING_PORTS_MAX)
+            .map(Self::parse_api)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(parsed.len() <= LISTENING_PORTS_MAX);
+        Ok(parsed)
+    }
+}
+
+fn clean_label(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    for ch in raw.trim().chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
+        if ch.is_control() {
+            continue;
+        }
+        if cleaned.len() + ch.len_utf8() > PROCESS_NAME_BYTES_MAX {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 #[must_use]
@@ -109,30 +175,33 @@ fn collect_ports(
     by_pid: &std::collections::HashMap<u32, Vec<ListeningSocket>>,
     mut comm_of: impl FnMut(u32) -> Option<String>,
 ) -> Vec<DetectedPort> {
-    let mut dedup: BTreeMap<(u16, u32), DetectedPort> = BTreeMap::new();
+    let mut dedup: BTreeMap<(Port, u32), DetectedPort> = BTreeMap::new();
     for (terminal, pids) in terminal_pids {
-        for &pid in pids {
-            let Some(sockets) = by_pid.get(&pid) else {
+        for &raw_pid in pids {
+            let Some(pid) = NonZeroU32::new(raw_pid) else {
                 continue;
             };
-            let name = comm_of(pid).map_or_else(String::new, |raw| clean_process_name(&raw));
+            let Some(sockets) = by_pid.get(&raw_pid) else {
+                continue;
+            };
+            let process_name = comm_of(raw_pid)
+                .map(|raw| clean_process_name(&raw))
+                .filter(|name| !name.is_empty());
             for socket in sockets {
-                if socket.port == 0 {
-                    continue;
-                }
                 let key = (socket.port, terminal.key.id.get());
                 let entry = DetectedPort {
                     port: socket.port,
-                    bind_address: socket.addr,
+                    bind_address: BindAddress::of(socket.addr),
                     pid,
-                    process_name: name.clone(),
+                    process_name: process_name.clone(),
                     terminal: terminal.key,
                     project_name: terminal.project_name.clone(),
                     worktree_name: terminal.worktree_name.clone(),
                     terminal_name: terminal.terminal_name.clone(),
                 };
                 match dedup.get(&key) {
-                    Some(existing) if prefer_addr(existing.bind_address, entry.bind_address) => {}
+                    Some(existing)
+                        if prefer_addr(existing.bind_address.ip(), entry.bind_address.ip()) => {}
                     _ => {
                         dedup.insert(key, entry);
                         if dedup.len() > LISTENING_PORTS_MAX {
@@ -176,7 +245,7 @@ mod tests {
     #[test]
     fn detects_listening_tcp_socket_owned_by_this_process() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds loopback");
-        let port = listener.local_addr().expect("local addr").port();
+        let port = Port::new(listener.local_addr().expect("local addr").port()).unwrap();
         let key = TerminalKey {
             id: NonZeroU32::new(7).unwrap(),
             made: OwnMade::from_nanos(1),
@@ -192,9 +261,55 @@ mod tests {
         let matched = found.iter().find(|entry| entry.port == port);
         assert!(matched.is_some(), "expected port {port} in {found:?}");
         let matched = matched.unwrap();
-        assert_eq!(matched.pid, std::process::id());
+        assert_eq!(matched.pid.get(), std::process::id());
         assert_eq!(matched.terminal, key);
         assert_eq!(matched.project_name.as_deref(), Some("lune"));
+        let wire = matched.to_api();
+        let parsed = ParsedListeningPort::parse_api(&wire).unwrap();
+        assert_eq!(parsed.port, port);
+        assert_eq!(parsed.terminal, Some(key));
         drop(listener);
+    }
+
+    #[test]
+    fn parsed_listening_port_rejects_invalid_fields_and_cleans_labels() {
+        let base = api::ListeningPort {
+            port: 3000,
+            bind_address: "127.0.0.1".to_owned(),
+            pid: 42,
+            process_name: Some(String::new()),
+            terminal: None,
+            project_name: Some("  app\x1b[31m  ".to_owned()),
+            worktree_name: Some("main".to_owned()),
+            terminal_name: None,
+        };
+        let parsed = ParsedListeningPort::parse_api(&base).unwrap();
+        assert_eq!(parsed.process_name, None);
+        assert_eq!(parsed.project_name.as_deref(), Some("app[31m"));
+
+        assert!(
+            ParsedListeningPort::parse_api(&api::ListeningPort {
+                port: 0,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            ParsedListeningPort::parse_api(&api::ListeningPort {
+                bind_address: "not-an-ip".to_owned(),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            ParsedListeningPort::parse_api(&api::ListeningPort {
+                terminal: Some(api::TerminalKey {
+                    id: 0,
+                    made_at: None,
+                }),
+                ..base
+            })
+            .is_err()
+        );
     }
 }

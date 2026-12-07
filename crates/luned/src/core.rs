@@ -292,7 +292,13 @@ pub enum Command {
     },
     Flows(BTreeMap<WorktreeId, api::FlowSummary>),
     AttachFlows(SyncSender<crate::flows::Command>),
-    Forwards(Vec<api::ActiveForward>),
+    Forwards(ForwardsSnapshot),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardsSnapshot {
+    pub revision: u64,
+    pub forwards: Vec<api::ActiveForward>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -772,6 +778,7 @@ struct Known {
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
     forwards: Arc<Vec<api::ActiveForward>>,
+    forwards_revision: u64,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
 }
@@ -824,6 +831,7 @@ impl Known {
             flows: BTreeMap::new(),
             flows_sink: None,
             forwards: Arc::new(Vec::new()),
+            forwards_revision: 0,
             told_revision: None,
             told_sessions: BTreeMap::new(),
         };
@@ -1075,9 +1083,12 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 continue;
             }
             Command::Forwards(now) => {
-                if *known.forwards != now {
-                    known.forwards = Arc::new(now);
-                    known.publish_remotes();
+                if now.revision > known.forwards_revision {
+                    known.forwards_revision = now.revision;
+                    if *known.forwards != now.forwards {
+                        known.forwards = Arc::new(now.forwards);
+                        known.publish_remotes();
+                    }
                 }
                 continue;
             }
@@ -3698,5 +3709,50 @@ mod tests {
         let (_, _, cached) = resolve_osc_process(&mut cache, &mut troubles, key(1), &terminal, pid)
             .expect("cached OSC agent running at / must stay visible");
         assert_eq!(cached, Cwd::Root);
+    }
+
+    #[test]
+    fn forwards_snapshot_ignores_out_of_order_stale_revisions() {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let entry = api::ActiveForward {
+            id: 1,
+            destination: "vps".to_owned(),
+            bind_address: "127.0.0.1".to_owned(),
+            local_port: 3000,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 3000,
+            process_name: None,
+            terminal: None,
+        };
+        core.send(Command::Forwards(ForwardsSnapshot {
+            revision: 2,
+            forwards: Vec::new(),
+        }))
+        .unwrap();
+        core.send(Command::Forwards(ForwardsSnapshot {
+            revision: 1,
+            forwards: vec![entry.clone()],
+        }))
+        .unwrap();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
+        assert_eq!(
+            host.forwards.len(),
+            0,
+            "stale revision 1 must not overwrite revision 2"
+        );
+
+        core.send(Command::Forwards(ForwardsSnapshot {
+            revision: 3,
+            forwards: vec![entry],
+        }))
+        .unwrap();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
+        assert_eq!(host.forwards.len(), 1);
     }
 }

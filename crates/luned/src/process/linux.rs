@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::str::SplitWhitespace;
 use std::time::{Duration, Instant, SystemTime};
 
+use lune_protocol::forwards::Port;
+
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -466,7 +468,7 @@ const _: () = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListeningSocket {
     pub addr: IpAddr,
-    pub port: u16,
+    pub port: Port,
 }
 
 #[must_use]
@@ -603,12 +605,9 @@ fn parse_proc_net_tcp_line(line: &str, ipv6: bool, out: &mut HashMap<u64, Listen
     let Some((addr_hex, port_hex)) = local.split_once(':') else {
         return;
     };
-    let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+    let Some(port) = u16::from_str_radix(port_hex, 16).ok().and_then(Port::new) else {
         return;
     };
-    if port == 0 {
-        return;
-    }
     let addr = if ipv6 {
         parse_proc_ipv6(addr_hex)
     } else {

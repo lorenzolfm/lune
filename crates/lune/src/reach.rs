@@ -14,9 +14,8 @@ use luned::api::{
     AskResponse, CloseForwardRequest, ControlFlowRequest, FlowControl, FlowSummary,
     HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse,
-    ListeningPort, On, OpenForwardRequest, OpenForwardResponse, StartFlowRequest,
-    TranscriptEndsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On,
+    OpenForwardRequest, OpenForwardResponse, StartFlowRequest, TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -24,6 +23,7 @@ use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::{self, Filed, Filing, Remote, Unfiled};
 use luned::links::{Pasted, Progress, Ready, Unready};
+use luned::ports::ParsedListeningPort;
 use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
 use luned::prunes::{self, Deleting, Plan, Pruned, Unpruned};
@@ -146,14 +146,15 @@ impl Luned {
         Use::parse_api(&said).map_err(|why| told_by(self.on.destination(), &why))
     }
 
-    pub fn listening_ports(&mut self) -> Result<Vec<ListeningPort>, String> {
+    pub fn listening_ports(&mut self) -> Result<Vec<ParsedListeningPort>, String> {
         let request = ListListeningPortsRequest {
             on: self.asked_on(),
         };
         let said = self.ask(|daemon, patience| async move {
             daemon.list_listening_ports(patience, request).await
         })?;
-        Ok(said.ports)
+        ParsedListeningPort::parse_list(&said.ports)
+            .map_err(|why| told_by(self.on.destination(), &why))
     }
 
     pub fn open_forward(

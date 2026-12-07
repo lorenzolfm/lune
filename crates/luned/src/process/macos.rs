@@ -6,6 +6,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
+
+use lune_protocol::forwards::Port;
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -833,7 +835,7 @@ const _: () = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListeningSocket {
     pub addr: IpAddr,
-    pub port: u16,
+    pub port: Port,
 }
 
 #[must_use]
@@ -946,10 +948,7 @@ fn parse_lsof_listening(text: &str, detected: &mut HashMap<u32, Vec<ListeningSoc
 
 fn parse_lsof_addr(raw: &str) -> Option<ListeningSocket> {
     let (host, port_text) = raw.rsplit_once(':')?;
-    let port: u16 = port_text.parse().ok()?;
-    if port == 0 {
-        return None;
-    }
+    let port: Port = port_text.parse().ok()?;
     let addr = if host == "*" {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
@@ -959,7 +958,6 @@ fn parse_lsof_addr(raw: &str) -> Option<ListeningSocket> {
             .unwrap_or(host);
         stripped.parse::<IpAddr>().ok()?
     };
-    assert!(port > 0);
     Some(ListeningSocket { addr, port })
 }
 

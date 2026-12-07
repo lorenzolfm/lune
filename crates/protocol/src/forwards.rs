@@ -1,9 +1,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::num::{NonZeroU16, NonZeroU64};
+use std::num::NonZeroU16;
 use std::str::FromStr;
-
-use crate::v1::{ActiveForward, TerminalKey};
 
 pub const FORWARDS_MAX: usize = 32;
 
@@ -142,6 +140,14 @@ impl RemoteHost {
     }
 }
 
+impl FromStr for RemoteHost {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
 impl fmt::Display for RemoteHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -204,67 +210,83 @@ impl BindAddress {
     }
 }
 
+impl FromStr for BindAddress {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
 impl fmt::Display for BindAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Forward {
-    pub id: NonZeroU64,
-    pub destination: String,
-    pub bind_address: BindAddress,
-    pub local_port: Port,
-    pub remote_host: RemoteHost,
-    pub remote_port: Port,
-    pub process_name: Option<String>,
-    pub terminal: Option<TerminalKey>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UrlScheme {
+    #[default]
+    Http,
+    Https,
 }
 
-impl Forward {
-    pub fn parse_api(raw: &ActiveForward) -> Result<Self, String> {
-        let id = NonZeroU64::new(raw.id).ok_or_else(|| "forward id cannot be 0".to_owned())?;
-        let destination = raw.destination.trim();
-        if destination.is_empty() {
-            return Err("forward destination cannot be empty".to_owned());
+impl UrlScheme {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            UrlScheme::Http => "http",
+            UrlScheme::Https => "https",
         }
-        let bind_address = BindAddress::parse(&raw.bind_address)?;
-        let local_port = Port::of_api(raw.local_port)?;
-        let remote_host = RemoteHost::parse(&raw.remote_host)?;
-        let remote_port = Port::of_api(raw.remote_port)?;
-        let process_name = raw
-            .process_name
-            .as_deref()
-            .map(clean_process_name)
-            .filter(|name| !name.is_empty());
-        assert!(id.get() > 0);
-        assert!(local_port.get() > 0);
-        assert!(remote_port.get() > 0);
-        Ok(Self {
-            id,
-            destination: destination.to_owned(),
-            bind_address,
-            local_port,
-            remote_host,
-            remote_port,
-            process_name,
-            terminal: raw.terminal,
-        })
     }
+}
 
-    #[must_use]
-    pub fn url(&self) -> String {
-        self.bind_address.url(self.local_port)
-    }
+impl FromStr for UrlScheme {
+    type Err = String;
 
-    #[must_use]
-    pub fn remote_label(&self) -> String {
-        if self.remote_host.as_str() == DEFAULT_REMOTE_HOST {
-            format!(":{}", self.remote_port)
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.eq_ignore_ascii_case("http") {
+            Ok(UrlScheme::Http)
+        } else if text.eq_ignore_ascii_case("https") {
+            Ok(UrlScheme::Https)
         } else {
-            format!("{}:{}", self.remote_host, self.remote_port)
+            Err(format!("unsupported URL scheme {text:?}"))
         }
+    }
+}
+
+impl fmt::Display for UrlScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UrlPath(String);
+
+impl UrlPath {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if !raw.starts_with(['/', '?', '#']) {
+            return Err(format!("URL path {raw:?} must start with '/', '?', or '#'"));
+        }
+        if raw.len() > URL_PATH_BYTES_MAX {
+            return Err(format!("URL path exceeds {URL_PATH_BYTES_MAX} bytes"));
+        }
+        if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+            return Err("URL path contains whitespace or control characters".to_owned());
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UrlPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -273,8 +295,8 @@ pub struct ForwardSpec {
     pub local_port: Option<Port>,
     pub remote_host: RemoteHost,
     pub remote_port: Port,
-    pub scheme: Option<String>,
-    pub path: Option<String>,
+    pub scheme: UrlScheme,
+    pub path: Option<UrlPath>,
 }
 
 impl ForwardSpec {
@@ -284,16 +306,9 @@ impl ForwardSpec {
             return Err("enter a port number (e.g. 3000 or 8080:3000)".to_owned());
         }
         if let Some((scheme, rest)) = trimmed.split_once("://") {
-            let scheme = scheme.to_ascii_lowercase();
-            if scheme != "http" && scheme != "https" {
-                return Err(format!("unsupported URL scheme {scheme:?}"));
-            }
+            let scheme: UrlScheme = scheme.parse()?;
             let (authority, path) = match rest.find(['/', '?', '#']) {
-                Some(index) => {
-                    let tail = &rest[index..];
-                    validate_url_path(tail)?;
-                    (&rest[..index], Some(tail.to_owned()))
-                }
+                Some(index) => (&rest[..index], Some(UrlPath::parse(&rest[index..])?)),
                 None => (rest, None),
             };
             let (host, port) = parse_host_port(authority)?;
@@ -301,7 +316,7 @@ impl ForwardSpec {
                 local_port: None,
                 remote_host: host,
                 remote_port: port,
-                scheme: Some(scheme),
+                scheme,
                 path,
             });
         }
@@ -310,7 +325,7 @@ impl ForwardSpec {
                 local_port: None,
                 remote_host: RemoteHost::localhost(),
                 remote_port: port,
-                scheme: None,
+                scheme: UrlScheme::Http,
                 path: None,
             });
         }
@@ -321,7 +336,7 @@ impl ForwardSpec {
                     local_port: Some(local_port),
                     remote_host: RemoteHost::localhost(),
                     remote_port,
-                    scheme: None,
+                    scheme: UrlScheme::Http,
                     path: None,
                 });
             }
@@ -333,7 +348,7 @@ impl ForwardSpec {
                     local_port: Some(local_port),
                     remote_host,
                     remote_port,
-                    scheme: None,
+                    scheme: UrlScheme::Http,
                     path: None,
                 });
             }
@@ -342,7 +357,7 @@ impl ForwardSpec {
                 local_port: None,
                 remote_host,
                 remote_port,
-                scheme: None,
+                scheme: UrlScheme::Http,
                 path: None,
             });
         }
@@ -353,23 +368,13 @@ impl ForwardSpec {
 
     #[must_use]
     pub fn format_url(&self, bind: BindAddress, local_port: Port) -> String {
-        let scheme = self.scheme.as_deref().unwrap_or("http");
-        let path = self.path.as_deref().unwrap_or("");
-        assert!(scheme == "http" || scheme == "https");
-        assert!(path.len() <= URL_PATH_BYTES_MAX);
-        format!("{scheme}://{}:{local_port}{path}", bind.display_host())
+        let path = self.path.as_ref().map_or("", UrlPath::as_str);
+        format!(
+            "{}://{}:{local_port}{path}",
+            self.scheme,
+            bind.display_host()
+        )
     }
-}
-
-fn validate_url_path(path: &str) -> Result<(), String> {
-    if path.len() > URL_PATH_BYTES_MAX {
-        return Err(format!("URL path exceeds {URL_PATH_BYTES_MAX} bytes"));
-    }
-    if path.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-        return Err("URL path contains whitespace or control characters".to_owned());
-    }
-    assert!(path.len() <= URL_PATH_BYTES_MAX);
-    Ok(())
 }
 
 fn parse_host_port(authority: &str) -> Result<(RemoteHost, Port), String> {
@@ -464,29 +469,17 @@ mod tests {
     }
 
     #[test]
-    fn validates_active_forward_at_boundary_and_bounds_process_name_scan() {
-        let valid = ActiveForward {
-            id: 4,
-            destination: "vps".to_owned(),
-            bind_address: "127.0.0.1".to_owned(),
-            local_port: 3000,
-            remote_host: "127.0.0.1".to_owned(),
-            remote_port: 3000,
-            process_name: Some("node".to_owned()),
-            terminal: None,
-        };
-        let parsed = Forward::parse_api(&valid).unwrap();
-        assert_eq!(parsed.url(), "http://localhost:3000");
-        assert_eq!(parsed.remote_label(), ":3000");
-
-        let zero_port = ActiveForward {
-            local_port: 0,
-            ..valid.clone()
-        };
-        assert!(Forward::parse_api(&zero_port).is_err());
-
-        let zero_id = ActiveForward { id: 0, ..valid };
-        assert!(Forward::parse_api(&zero_id).is_err());
+    fn bounds_process_name_scan_and_parses_from_str_wrappers() {
+        assert_eq!(
+            "localhost".parse::<BindAddress>().unwrap(),
+            BindAddress::localhost()
+        );
+        assert_eq!(
+            "10.0.0.2".parse::<RemoteHost>().unwrap().as_str(),
+            "10.0.0.2"
+        );
+        assert!(UrlPath::parse("no-leading-slash").is_err());
+        assert_eq!(UrlPath::parse("/app?x=1").unwrap().as_str(), "/app?x=1");
 
         let control_flood = format!("{}node", "\x01".repeat(PROCESS_NAME_SCAN_CHARS_MAX + 10));
         assert_eq!(clean_process_name(&control_flood), "");

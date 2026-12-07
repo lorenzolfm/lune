@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::flows::{FlowBadgeKind, FlowLabel, StepAt};
+use lune_protocol::forwards::Port;
 use lune_protocol::git::Changed;
 use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
 use lune_protocol::linear::LinearIssuePage;
@@ -271,7 +272,7 @@ pub struct Snapshot {
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
     pub hardware: Option<Use>,
-    pub forwards: Vec<u16>,
+    pub forwards: Vec<Port>,
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
@@ -1046,10 +1047,7 @@ fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
         return None;
     }
     let label = match snapshot.forwards.as_slice() {
-        [only] => {
-            assert!(*only > 0);
-            format!("⇄ :{only}")
-        }
+        [only] => format!("⇄ :{only}"),
         many => format!("⇄ {}", many.len()),
     };
     Some(vec![Span::styled(
@@ -2116,7 +2114,7 @@ mod tests {
 
         let one = Snapshot {
             machine: Some("vps".to_owned()),
-            forwards: vec![3000],
+            forwards: vec![Port::new(3000).unwrap()],
             ..Snapshot::default()
         };
         let mut buffer = Buffer::empty(area);
@@ -2126,7 +2124,7 @@ mod tests {
 
         let many = Snapshot {
             machine: Some("vps".to_owned()),
-            forwards: vec![3000, 5173],
+            forwards: vec![Port::new(3000).unwrap(), Port::new(5173).unwrap()],
             ..Snapshot::default()
         };
         let mut buffer = Buffer::empty(area);

@@ -37,7 +37,7 @@ mod osc_7501;
 mod owns;
 pub mod panics;
 mod pi;
-mod ports;
+pub mod ports;
 pub mod printed;
 mod process;
 pub mod program;

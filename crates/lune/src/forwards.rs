@@ -1,14 +1,16 @@
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{FORWARDS_MAX, Forward, ForwardSpec, Port};
+use lune_protocol::forwards::{FORWARDS_MAX, ForwardSpec, Port};
 use luned::Destination;
 use luned::api::close_forward_request::Target;
-use luned::api::{
-    ActiveForward, CloseForwardRequest, ListeningPort, OpenForwardRequest, OpenForwardResponse,
-};
+use luned::api::{ActiveForward, CloseForwardRequest, OpenForwardRequest, OpenForwardResponse};
+use luned::forwards::ForwardEntry;
+use luned::log;
+use luned::ports::ParsedListeningPort;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -62,7 +64,7 @@ pub enum Keyed {
     },
     CloseForward {
         destination: Destination,
-        id: u64,
+        id: NonZeroU64,
     },
     OpenUrl {
         url: String,
@@ -72,27 +74,99 @@ pub enum Keyed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemotesUpdate {
+    Kept,
+    Switched(Destination),
+    Empty,
+}
+
+#[derive(Debug)]
+struct SelectedRemotes {
+    items: Vec<Destination>,
+    selected: usize,
+}
+
+impl SelectedRemotes {
+    fn new(items: Vec<Destination>, initial: Option<&Destination>) -> Option<Self> {
+        if items.is_empty() {
+            return None;
+        }
+        let selected = initial
+            .and_then(|destination| items.iter().position(|remote| remote == destination))
+            .unwrap_or(0);
+        Some(Self { items, selected })
+    }
+
+    fn current(&self) -> &Destination {
+        &self.items[self.selected]
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn index(&self) -> usize {
+        self.selected
+    }
+
+    fn next(&mut self) {
+        self.selected = (self.selected + 1) % self.items.len();
+    }
+
+    fn prev(&mut self) {
+        self.selected = if self.selected == 0 {
+            self.items.len() - 1
+        } else {
+            self.selected - 1
+        };
+    }
+
+    fn replace(&mut self, items: Vec<Destination>) -> RemotesUpdate {
+        if items.is_empty() {
+            return RemotesUpdate::Empty;
+        }
+        let previous = self.current().clone();
+        self.items = items;
+        if let Some(index) = self.items.iter().position(|dest| *dest == previous) {
+            self.selected = index;
+            RemotesUpdate::Kept
+        } else {
+            self.selected = 0;
+            RemotesUpdate::Switched(self.current().clone())
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PortsState {
     Loading,
-    Loaded(Vec<ListeningPort>),
+    Loaded(Vec<ParsedListeningPort>),
     Failed(String),
 }
 
 #[derive(Clone, Debug)]
 enum Row {
-    Manual { spec: ForwardSpec, label: String },
-    Active { forward: Forward, detail: String },
-    Listening { port: ListeningPort, detail: String },
+    Manual {
+        spec: ForwardSpec,
+        label: String,
+    },
+    Active {
+        forward: ForwardEntry,
+        detail: String,
+    },
+    Listening {
+        port: ParsedListeningPort,
+        detail: String,
+    },
 }
 
 #[derive(Debug)]
 pub struct ForwardsModal {
-    remotes: Vec<Destination>,
-    selected_remote: usize,
+    remotes: SelectedRemotes,
     focused_terminal: Option<TerminalKey>,
     focused_worktree: Option<String>,
     ports: PortsState,
-    active: Vec<Forward>,
+    active: Vec<ForwardEntry>,
     input: String,
     cursor: usize,
 }
@@ -103,12 +177,33 @@ pub fn fits(over: Rect) -> bool {
 }
 
 #[must_use]
-pub fn parse_active_forwards(raw: &[ActiveForward]) -> Vec<Forward> {
-    let parsed: Vec<Forward> = raw
-        .iter()
-        .take(FORWARDS_MAX)
-        .filter_map(|item| Forward::parse_api(item).ok())
-        .collect();
+pub fn parse_active_forwards(raw: &[ActiveForward]) -> Vec<ForwardEntry> {
+    let mut parsed = Vec::with_capacity(raw.len().min(FORWARDS_MAX));
+    let mut dropped = 0usize;
+    for item in raw.iter().take(FORWARDS_MAX) {
+        match ForwardEntry::parse_api(item) {
+            Ok(entry) => parsed.push(entry),
+            Err(why) => {
+                dropped += 1;
+                if dropped == 1 {
+                    log::say(&format!(
+                        "forwards: ignored malformed active forward: {why}"
+                    ));
+                }
+            }
+        }
+    }
+    if dropped > 1 {
+        log::say(&format!(
+            "forwards: ignored {dropped} malformed active forwards in total"
+        ));
+    }
+    if raw.len() > FORWARDS_MAX {
+        log::say(&format!(
+            "forwards: truncated {} active forwards to {FORWARDS_MAX}",
+            raw.len()
+        ));
+    }
     assert!(parsed.len() <= FORWARDS_MAX);
     parsed
 }
@@ -120,18 +215,11 @@ impl ForwardsModal {
         initial: Option<&Destination>,
         focused_terminal: Option<TerminalKey>,
         focused_worktree: Option<String>,
-        active: Vec<Forward>,
+        active: Vec<ForwardEntry>,
     ) -> Option<Self> {
-        if remotes.is_empty() {
-            return None;
-        }
-        let selected_remote = initial
-            .and_then(|destination| remotes.iter().position(|remote| remote == destination))
-            .unwrap_or(0);
-        assert!(selected_remote < remotes.len());
+        let remotes = SelectedRemotes::new(remotes, initial)?;
         Some(Self {
             remotes,
-            selected_remote,
             focused_terminal,
             focused_worktree,
             ports: PortsState::Loading,
@@ -143,36 +231,28 @@ impl ForwardsModal {
 
     #[must_use]
     pub fn destination(&self) -> &Destination {
-        assert_ne!(self.remotes.len(), 0);
-        assert!(self.selected_remote < self.remotes.len());
-        &self.remotes[self.selected_remote]
+        self.remotes.current()
     }
 
-    pub fn update_active(&mut self, active: Vec<Forward>) {
+    pub fn update_active(&mut self, active: Vec<ForwardEntry>) {
         self.active = active;
         let row_count = self.rows().len();
         self.clamp_cursor_to(row_count);
     }
 
-    pub fn update_remotes(&mut self, remotes: Vec<Destination>) -> bool {
-        if remotes.is_empty() {
-            return false;
+    pub fn update_remotes(&mut self, remotes: Vec<Destination>) -> RemotesUpdate {
+        let update = self.remotes.replace(remotes);
+        if matches!(update, RemotesUpdate::Switched(_)) {
+            self.ports = PortsState::Loading;
+            self.cursor = 0;
         }
-        let current = self.destination().clone();
-        self.remotes = remotes;
-        self.selected_remote = self
-            .remotes
-            .iter()
-            .position(|destination| *destination == current)
-            .unwrap_or(0);
-        assert!(self.selected_remote < self.remotes.len());
-        true
+        update
     }
 
     pub fn heard_ports(
         &mut self,
         destination: &Destination,
-        ports: Result<Vec<ListeningPort>, String>,
+        ports: Result<Vec<ParsedListeningPort>, String>,
     ) {
         if self.destination() != destination {
             return;
@@ -195,19 +275,13 @@ impl ForwardsModal {
             KeyCode::Esc => return Keyed::Close,
             KeyCode::Char('q') if empty_input && !ctrl => return Keyed::Close,
             KeyCode::Tab if self.remotes.len() > 1 => {
-                self.selected_remote = (self.selected_remote + 1) % self.remotes.len();
-                assert!(self.selected_remote < self.remotes.len());
+                self.remotes.next();
                 self.ports = PortsState::Loading;
                 self.cursor = 0;
                 return Keyed::FetchPorts(self.destination().clone());
             }
             KeyCode::BackTab if self.remotes.len() > 1 => {
-                self.selected_remote = if self.selected_remote == 0 {
-                    self.remotes.len() - 1
-                } else {
-                    self.selected_remote - 1
-                };
-                assert!(self.selected_remote < self.remotes.len());
+                self.remotes.prev();
                 self.ports = PortsState::Loading;
                 self.cursor = 0;
                 return Keyed::FetchPorts(self.destination().clone());
@@ -322,13 +396,12 @@ impl ForwardsModal {
             Row::Listening { port, .. } => Keyed::OpenForward {
                 request: OpenForwardRequest {
                     destination: self.destination().as_str().to_owned(),
-                    remote_port: port.port,
+                    remote_port: port.port.to_api(),
                     remote_host: None,
                     local_port: None,
                     bind_address: None,
-                    process_name: (!port.process_name.is_empty())
-                        .then(|| port.process_name.clone()),
-                    terminal: port.terminal,
+                    process_name: port.process_name.clone(),
+                    terminal: port.terminal.map(Into::into),
                 },
                 then,
                 close_modal,
@@ -357,7 +430,7 @@ impl ForwardsModal {
         match row {
             Row::Active { forward, .. } => Keyed::CloseForward {
                 destination: self.destination().clone(),
-                id: forward.id.get(),
+                id: forward.id,
             },
             Row::Listening { .. } | Row::Manual { .. } => {
                 self.activate_row(row, AfterOpen::NotifyOnly, false)
@@ -372,12 +445,12 @@ impl ForwardsModal {
         };
         Keyed::CloseForward {
             destination: self.destination().clone(),
-            id: forward.id.get(),
+            id: forward.id,
         }
     }
 
     fn rows(&self) -> Vec<Row> {
-        let destination = self.destination().as_str();
+        let destination = self.destination();
         let query = self.input.trim().to_ascii_lowercase();
         let mut rows = Vec::new();
 
@@ -386,10 +459,10 @@ impl ForwardsModal {
             PortsState::Loading | PortsState::Failed(_) => &[],
         };
 
-        let active_here: Vec<&Forward> = self
+        let active_here: Vec<&ForwardEntry> = self
             .active
             .iter()
-            .filter(|forward| forward.destination == destination)
+            .filter(|forward| forward.destination == *destination)
             .collect();
 
         if !query.is_empty()
@@ -398,9 +471,7 @@ impl ForwardsModal {
             let already_listed = active_here
                 .iter()
                 .any(|forward| forward.remote_port == spec.remote_port)
-                || detected
-                    .iter()
-                    .any(|port| port.port == spec.remote_port.to_api());
+                || detected.iter().any(|port| port.port == spec.remote_port);
             if !already_listed || spec.local_port.is_some() {
                 let label = match spec.local_port {
                     Some(local) => format!(
@@ -416,7 +487,7 @@ impl ForwardsModal {
         for forward in &active_here {
             let matched_port = detected
                 .iter()
-                .find(|port| port.port == forward.remote_port.to_api());
+                .find(|port| port.port == forward.remote_port);
             let detail = match matched_port {
                 Some(port) => port_detail(port),
                 None => forward.process_name.clone().unwrap_or_default(),
@@ -437,19 +508,18 @@ impl ForwardsModal {
             }
         }
 
-        let mut listening: Vec<&ListeningPort> = detected
+        let mut listening: Vec<&ParsedListeningPort> = detected
             .iter()
             .filter(|port| {
                 !active_here
                     .iter()
-                    .any(|forward| forward.remote_port.to_api() == port.port)
+                    .any(|forward| forward.remote_port == port.port)
             })
             .collect();
         listening.sort_by_key(|port| {
-            let same_terminal = self.focused_terminal.is_some_and(|focused| {
-                port.terminal
-                    .is_some_and(|terminal| terminal.id == focused.id.get())
-            });
+            let same_terminal = self
+                .focused_terminal
+                .is_some_and(|focused| port.terminal == Some(focused));
             let same_worktree = self
                 .focused_worktree
                 .as_deref()
@@ -458,10 +528,8 @@ impl ForwardsModal {
         });
         for port in listening {
             let detail = port_detail(port);
-            if matches_query(
-                &query,
-                &[&port.port.to_string(), &port.process_name, &detail],
-            ) {
+            let process_name = port.process_name.as_deref().unwrap_or("");
+            if matches_query(&query, &[&port.port.to_string(), process_name, &detail]) {
                 rows.push(Row::Listening {
                     port: (*port).clone(),
                     detail,
@@ -503,7 +571,7 @@ impl ForwardsModal {
             format!(
                 " Forwards — {} ({}/{}) ",
                 self.destination(),
-                self.selected_remote + 1,
+                self.remotes.index() + 1,
                 self.remotes.len()
             )
         } else {
@@ -685,10 +753,10 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
     }
 }
 
-fn port_detail(port: &ListeningPort) -> String {
+fn port_detail(port: &ParsedListeningPort) -> String {
     let mut parts = Vec::new();
-    if !port.process_name.is_empty() {
-        parts.push(port.process_name.clone());
+    if let Some(process_name) = port.process_name.as_deref() {
+        parts.push(process_name.to_owned());
     }
     match (
         port.project_name.as_deref(),
@@ -700,7 +768,10 @@ fn port_detail(port: &ListeningPort) -> String {
         }
         (Some(project), Some(worktree), None) => parts.push(format!("{project}/{worktree}")),
         (Some(project), None, _) => parts.push(project.to_owned()),
-        _ => {}
+        (None, Some(worktree), Some(terminal)) => parts.push(format!("{worktree} ({terminal})")),
+        (None, Some(worktree), None) => parts.push(worktree.to_owned()),
+        (None, None, Some(terminal)) => parts.push(terminal.to_owned()),
+        (None, None, None) => {}
     }
     parts.join(" · ")
 }
@@ -756,10 +827,9 @@ pub fn open_forward(
 pub fn close_forward(
     folder: &Path,
     destination: &Destination,
-    id: u64,
+    id: NonZeroU64,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
-    assert!(id > 0);
     let slot = jobs::try_slot()?;
     let folder = folder.to_owned();
     let asked = destination.clone();
@@ -771,7 +841,7 @@ pub fn close_forward(
         },
         move |due| {
             let request = CloseForwardRequest {
-                target: Some(Target::Id(id)),
+                target: Some(Target::Id(id.get())),
             };
             due.pay(
                 Luned::at(&folder, &Machine::Local, reach::ANSWER)
@@ -782,10 +852,12 @@ pub fn close_forward(
     Ok(())
 }
 
-#[must_use]
-pub fn opened_notice(response: &OpenForwardResponse) -> Option<(String, String)> {
-    let raw = response.forward.as_ref()?;
-    let forward = Forward::parse_api(raw).ok()?;
+pub fn opened_notice(response: &OpenForwardResponse) -> Result<(String, String), String> {
+    let raw = response
+        .forward
+        .as_ref()
+        .ok_or_else(|| "luned returned no forward details".to_owned())?;
+    let forward = ForwardEntry::parse_api(raw)?;
     let url = forward.url();
     let note = if response.already_open {
         format!(
@@ -798,12 +870,12 @@ pub fn opened_notice(response: &OpenForwardResponse) -> Option<(String, String)>
             forward.destination, forward.remote_port
         )
     };
-    Some((url, note))
+    Ok((url, note))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::num::NonZeroU32;
 
     use lune_protocol::forwards::{BindAddress, RemoteHost};
 
@@ -824,9 +896,9 @@ mod tests {
             Some(&destination("vps")),
             None,
             Some("feat".to_owned()),
-            vec![Forward {
+            vec![ForwardEntry {
                 id: NonZeroU64::new(7).unwrap(),
-                destination: "vps".to_owned(),
+                destination: destination("vps"),
                 bind_address: BindAddress::localhost(),
                 local_port: Port::new(3000).unwrap(),
                 remote_host: RemoteHost::localhost(),
@@ -839,21 +911,21 @@ mod tests {
         modal.heard_ports(
             &destination("vps"),
             Ok(vec![
-                ListeningPort {
-                    port: 5432,
-                    bind_address: "127.0.0.1".to_owned(),
-                    pid: 10,
-                    process_name: "postgres".to_owned(),
+                ParsedListeningPort {
+                    port: Port::new(5432).unwrap(),
+                    bind_address: BindAddress::localhost(),
+                    pid: NonZeroU32::new(10),
+                    process_name: Some("postgres".to_owned()),
                     terminal: None,
                     project_name: Some("db".to_owned()),
                     worktree_name: Some("main".to_owned()),
                     terminal_name: None,
                 },
-                ListeningPort {
-                    port: 5173,
-                    bind_address: "127.0.0.1".to_owned(),
-                    pid: 11,
-                    process_name: "vite".to_owned(),
+                ParsedListeningPort {
+                    port: Port::new(5173).unwrap(),
+                    bind_address: BindAddress::localhost(),
+                    pid: NonZeroU32::new(11),
+                    process_name: Some("vite".to_owned()),
                     terminal: None,
                     project_name: Some("web".to_owned()),
                     worktree_name: Some("feat".to_owned()),
@@ -873,7 +945,7 @@ mod tests {
             modal.key(&key_char(' ')),
             Keyed::CloseForward {
                 destination: destination("vps"),
-                id: 7,
+                id: NonZeroU64::new(7).unwrap(),
             }
         );
         assert_eq!(modal.key(&key_char('j')), Keyed::Nothing);
@@ -889,6 +961,73 @@ mod tests {
                 close_modal: true,
             }
         ));
+    }
+
+    #[test]
+    fn switching_remote_on_removal_resets_ports_and_requests_refetch() {
+        let mut modal = ForwardsModal::open(
+            vec![destination("vps"), destination("box")],
+            Some(&destination("vps")),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        modal.heard_ports(
+            &destination("vps"),
+            Ok(vec![ParsedListeningPort {
+                port: Port::new(3000).unwrap(),
+                bind_address: BindAddress::localhost(),
+                pid: NonZeroU32::new(10),
+                process_name: Some("node".to_owned()),
+                terminal: None,
+                project_name: None,
+                worktree_name: None,
+                terminal_name: None,
+            }]),
+        );
+        assert_eq!(modal.rows().len(), 1);
+
+        assert_eq!(
+            modal.update_remotes(vec![destination("box")]),
+            RemotesUpdate::Switched(destination("box"))
+        );
+        assert_eq!(modal.destination(), &destination("box"));
+        assert!(matches!(modal.ports, PortsState::Loading));
+        assert_eq!(modal.rows().len(), 0);
+
+        assert_eq!(
+            modal.update_remotes(vec![destination("box")]),
+            RemotesUpdate::Kept
+        );
+        assert_eq!(modal.update_remotes(Vec::new()), RemotesUpdate::Empty);
+    }
+
+    #[test]
+    fn opened_notice_rejects_missing_or_invalid_forward() {
+        assert!(
+            opened_notice(&OpenForwardResponse {
+                forward: None,
+                already_open: false,
+            })
+            .is_err()
+        );
+        assert!(
+            opened_notice(&OpenForwardResponse {
+                forward: Some(ActiveForward {
+                    id: 0,
+                    destination: "vps".to_owned(),
+                    bind_address: "127.0.0.1".to_owned(),
+                    local_port: 3000,
+                    remote_host: "127.0.0.1".to_owned(),
+                    remote_port: 3000,
+                    process_name: None,
+                    terminal: None,
+                }),
+                already_open: false,
+            })
+            .is_err()
+        );
     }
 
     #[test]

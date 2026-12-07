@@ -1768,7 +1768,7 @@ message ListeningPort {
   uint32 port = 1;
   string bind_address = 2;
   uint32 pid = 3;
-  string process_name = 4;
+  optional string process_name = 4;
   optional TerminalKey terminal = 5;
   optional string project_name = 6;
   optional string worktree_name = 7;

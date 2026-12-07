@@ -295,7 +295,7 @@ pub enum Event {
     },
     ListeningPorts {
         on: Destination,
-        ports: Result<Vec<luned::api::ListeningPort>, String>,
+        ports: Result<Vec<luned::ports::ParsedListeningPort>, String>,
     },
     ForwardOpened {
         opened: Result<luned::api::OpenForwardResponse, String>,
@@ -1738,7 +1738,7 @@ enum Effect {
     },
     CloseForward {
         destination: Destination,
-        id: u64,
+        id: NonZeroU64,
     },
     KeepWidth,
     RaiseWindow(Option<String>),
@@ -1868,7 +1868,7 @@ pub struct App {
     tabs_synced: Option<SyncedTabs>,
     luned: Option<RuntimeFolder>,
     configured_remotes: HashSet<Destination>,
-    active_forwards: Vec<lune_protocol::forwards::Forward>,
+    active_forwards: Vec<luned::forwards::ForwardEntry>,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -4613,11 +4613,24 @@ impl App {
                 self.configured_remotes = configured;
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
                 let remotes = self.watched_remote_destinations();
+                let mut refetch_ports = None;
+                let mut close_modal = false;
                 if let Some(Over::Forwards(modal)) = &mut self.over {
                     modal.update_active(self.active_forwards.clone());
-                    if !modal.update_remotes(remotes) {
-                        self.give(self.pane.side(), None, now.system);
+                    match modal.update_remotes(remotes) {
+                        forwards::RemotesUpdate::Kept => {}
+                        forwards::RemotesUpdate::Switched(destination) => {
+                            refetch_ports = Some(destination);
+                        }
+                        forwards::RemotesUpdate::Empty => {
+                            close_modal = true;
+                        }
                     }
+                }
+                if close_modal {
+                    self.give(self.pane.side(), None, now.system);
+                } else if let Some(destination) = refetch_ports {
+                    self.queue_effect(Effect::FetchPorts(destination));
                 }
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
@@ -4789,17 +4802,15 @@ impl App {
                 }
             }
             Event::ForwardOpened { opened, then } => {
-                match opened {
-                    Ok(response) => {
-                        if let Some((url, note)) = forwards::opened_notice(&response) {
-                            self.sidebar.notify(Level::Info, note);
-                            match then {
-                                AfterOpen::OpenBrowser => {
-                                    self.queue_effect(Effect::BrowseUrl(url));
-                                }
-                                AfterOpen::YankUrl => self.yank(Some(url)),
-                                AfterOpen::NotifyOnly => {}
+                match opened.and_then(|response| forwards::opened_notice(&response)) {
+                    Ok((url, note)) => {
+                        self.sidebar.notify(Level::Info, note);
+                        match then {
+                            AfterOpen::OpenBrowser => {
+                                self.queue_effect(Effect::BrowseUrl(url));
                             }
+                            AfterOpen::YankUrl => self.yank(Some(url)),
+                            AfterOpen::NotifyOnly => {}
                         }
                     }
                     Err(why) => {
@@ -5244,8 +5255,8 @@ impl App {
             snapshot.forwards = self
                 .active_forwards
                 .iter()
-                .filter(|forward| forward.destination == destination.as_str())
-                .map(|forward| forward.local_port.get())
+                .filter(|forward| forward.destination == *destination)
+                .map(|forward| forward.local_port)
                 .collect();
         }
         snapshot
