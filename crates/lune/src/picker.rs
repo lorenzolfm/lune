@@ -7455,7 +7455,7 @@ mod tests {
     fn sub_actions_show_origin_shortcuts_and_direct_leaves_execute_immediately() {
         for (origin, expected_open, expected_quit) in [
             (Origin::Views, "Alt a t o", "Alt a q"),
-            (Origin::Sidebar, "m t o", "q"),
+            (Origin::Sidebar, "Space t o", "q"),
         ] {
             let mut picker = palette(origin);
             assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);

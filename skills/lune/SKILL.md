@@ -108,7 +108,7 @@ terminal instead.
 Past what `start` and `rebase` open, the worktrees `prune` deletes, and what
 `terminate` ends and forgets, no command opens, closes, moves or renames a terminal,
 a worktree's row or a project, and only `start` takes the user anywhere.
-The user does those in lune, whose which-key menu (`Alt a`, or `m` in the
+The user does those in lune, whose which-key menu (`Alt a`, or `Space` in the
 sidebar) and two-step command palette (`Super k`) share the same domain-first
 commands. When they ask you for one, tell them which:
 

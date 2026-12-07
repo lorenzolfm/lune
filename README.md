@@ -59,12 +59,13 @@ lune --help          # every command
 ```
 
 `lune` starts luned if none runs, and luned starts `lune-mux` when it needs a
-terminal. `Alt a` (or `m` in the sidebar) opens the which-key command menu, and
-`Super k` opens the two-step command palette — both share the same domain-first
-commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
-`Agent`, `Brief`, `Machine`, `Git`, `Voice`, `Layout`, `Log`, `Quit`).
-`Super j`, `Super o`, and `Ctrl b` jump directly to worktrees, projects, and
-agents.
+terminal. `Alt a` (or `Space` in the sidebar) opens the which-key command menu,
+and `Super k` opens the two-step command palette — both share the same
+domain-first commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`,
+`Ask`, `Issue`, `Agent`, `Brief`, `Machine`, `Git`, `Voice`, `Layout`, `Log`,
+`Quit`). In the sidebar, `s` jumps to a row or view by flash label, `za` (or
+`h`/`l`) folds and unfolds rows, and `?` lists every key. `Super j`, `Super o`,
+and `Ctrl b` jump directly to worktrees, projects, and agents.
 
 Notices pop up as toasts in the top-right corner of the views. Info fades after
 3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or

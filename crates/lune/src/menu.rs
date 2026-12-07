@@ -51,11 +51,81 @@ use crate::sweep::Join;
 
 pub const ALL_KEYS: char = '?';
 const ALL_KEYS_DOES: &str = "All keys";
+pub const SIDEBAR_MENU: char = ' ';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicChar(char);
+
+impl GraphicChar {
+    #[must_use]
+    pub const fn new(c: char) -> Option<Self> {
+        if c.is_ascii_graphic() {
+            Some(GraphicChar(c))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn from_static(c: char) -> Self {
+        let Some(graphic) = Self::new(c) else {
+            assert!(c.is_ascii_graphic(), "a key label char is graphic ASCII");
+            unreachable!()
+        };
+        graphic
+    }
+
+    #[must_use]
+    pub const fn get(self) -> char {
+        self.0
+    }
+}
+
+impl std::fmt::Display for GraphicChar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarChord {
+    Go,
+    Fold,
+    Close,
+}
+
+impl SidebarChord {
+    pub const ALL: [SidebarChord; 3] = [SidebarChord::Go, SidebarChord::Fold, SidebarChord::Close];
+
+    #[must_use]
+    pub const fn lead(self) -> GraphicChar {
+        match self {
+            SidebarChord::Go => GraphicChar::from_static('g'),
+            SidebarChord::Fold => GraphicChar::from_static('z'),
+            SidebarChord::Close => GraphicChar::from_static('d'),
+        }
+    }
+
+    #[must_use]
+    pub const fn follow(self) -> GraphicChar {
+        match self {
+            SidebarChord::Go => GraphicChar::from_static('g'),
+            SidebarChord::Fold => GraphicChar::from_static('a'),
+            SidebarChord::Close => GraphicChar::from_static('d'),
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> Label {
+        Label::Chord(self.lead(), self.follow())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Label {
     Key(KeyCode, KeyModifiers),
-    Two(char, char),
+    Two(GraphicChar, GraphicChar),
+    Chord(GraphicChar, GraphicChar),
 }
 
 impl Label {
@@ -67,10 +137,17 @@ impl Label {
         Label::Key(code, KeyModifiers::NONE)
     }
 
+    pub const fn two(first: char, second: char) -> Label {
+        Label::Two(
+            GraphicChar::from_static(first),
+            GraphicChar::from_static(second),
+        )
+    }
+
     fn pressed(self) -> Option<KeyEvent> {
         match self {
             Label::Key(code, modifiers) => Some(KeyEvent::new(code, modifiers)),
-            Label::Two(..) => None,
+            Label::Two(..) | Label::Chord(..) => None,
         }
     }
 }
@@ -78,7 +155,9 @@ impl Label {
 impl std::fmt::Display for Label {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (code, modifiers) = match *self {
-            Label::Two(first, second) => return write!(f, "{first} {second}"),
+            Label::Two(first, second) | Label::Chord(first, second) => {
+                return write!(f, "{first} {second}");
+            }
             Label::Key(code, modifiers) => (code, modifiers),
         };
         let held = [
@@ -105,16 +184,16 @@ impl std::fmt::Display for Label {
 }
 
 pub(crate) const MOVES: [(Label, &str); 12] = [
-    (Label::Two('j', 'k'), "Next row, row before"),
-    (Label::Two('g', 'g'), "First row"),
-    (Label::Two('d', 'd'), "Close the view or worktree"),
+    (Label::two('j', 'k'), "Next row, row before"),
+    (SidebarChord::Go.label(), "First row"),
+    (SidebarChord::Close.label(), "Close the view or worktree"),
     (Label::char('G'), "Last row"),
     (Label::char(flash::KEY), "Flash jump"),
-    (Label::Two('h', 'l'), "Fold, unfold"),
-    (Label::char(' '), "Fold or unfold"),
-    (Label::Two('J', 'K'), "Move what v holds"),
+    (Label::two('h', 'l'), "Fold, unfold"),
+    (SidebarChord::Fold.label(), "Fold or unfold"),
+    (Label::two('J', 'K'), "Move what v holds"),
     (Label::code(KeyCode::Enter), "Go to the row"),
-    (Label::char('m'), "Commands"),
+    (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
     (Label::code(KeyCode::Esc), "Back to the terminal"),
 ];
@@ -155,15 +234,18 @@ const FLOATING: (usize, usize) = (24, 62);
 
 const TACKLE: &str = "Tackle";
 
+const GO_LEAD: char = SidebarChord::Go.lead().get();
+const FOLD_LEAD: char = SidebarChord::Fold.lead().get();
+const CLOSE_LEAD: char = SidebarChord::Close.lead().get();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Top {
     Move(isize),
     Last,
-    First,
-    Close,
+    Chord(SidebarChord),
     Flash,
     Shift(isize),
-    Fold(Option<bool>),
+    Fold(bool),
     Menu,
     AllKeys,
     Command(Command),
@@ -174,16 +256,16 @@ impl Top {
         match key {
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
-            'g' => Some(Top::First),
-            'd' => Some(Top::Close),
+            GO_LEAD => Some(Top::Chord(SidebarChord::Go)),
+            CLOSE_LEAD => Some(Top::Chord(SidebarChord::Close)),
             'G' => Some(Top::Last),
             flash::KEY => Some(Top::Flash),
             'J' => Some(Top::Shift(1)),
             'K' => Some(Top::Shift(-1)),
-            'h' => Some(Top::Fold(Some(true))),
-            'l' => Some(Top::Fold(Some(false))),
-            ' ' => Some(Top::Fold(None)),
-            'm' => Some(Top::Menu),
+            'h' => Some(Top::Fold(true)),
+            'l' => Some(Top::Fold(false)),
+            FOLD_LEAD => Some(Top::Chord(SidebarChord::Fold)),
+            SIDEBAR_MENU => Some(Top::Menu),
             ALL_KEYS => Some(Top::AllKeys),
             _ => None,
         }
@@ -196,6 +278,42 @@ impl Top {
         Top::moves(key).or_else(|| command.map(Top::Command))
     }
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < Command::ALL.len() {
+        assert!(
+            Top::moves(Command::ALL[i].key()).is_none(),
+            "Top::moves and Command::ALL keys are disjoint"
+        );
+        i += 1;
+    }
+
+    let mut a = 0;
+    while a < SidebarChord::ALL.len() {
+        let chord = SidebarChord::ALL[a];
+        assert!(
+            chord.follow().get() != actions::QUIT,
+            "a sidebar chord follow key cannot collide with Quit"
+        );
+        assert!(
+            matches!(
+                Top::moves(chord.lead().get()),
+                Some(Top::Chord(parsed)) if parsed as u8 == chord as u8
+            ),
+            "every SidebarChord lead parses to its Top::Chord variant"
+        );
+        let mut b = a + 1;
+        while b < SidebarChord::ALL.len() {
+            assert!(
+                chord.lead().get() != SidebarChord::ALL[b].lead().get(),
+                "sidebar chord lead keys are unique"
+            );
+            b += 1;
+        }
+        a += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Last {
@@ -479,7 +597,37 @@ impl Keys {
     }
 }
 
-pub(crate) fn bare(key: &KeyEvent) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BareKey {
+    code: KeyCode,
+    kind: KeyEventKind,
+}
+
+impl BareKey {
+    #[must_use]
+    pub(crate) const fn parse(key: &KeyEvent) -> Option<Self> {
+        if bare(key) {
+            Some(BareKey {
+                code: key.code,
+                kind: key.kind,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn code(self) -> KeyCode {
+        self.code
+    }
+
+    #[must_use]
+    pub(crate) fn is_repeat(self) -> bool {
+        self.kind == KeyEventKind::Repeat
+    }
+}
+
+pub(crate) const fn bare(key: &KeyEvent) -> bool {
     key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
 }
 
@@ -2131,13 +2279,16 @@ pub fn spelled(action: Action, origin: Origin) -> String {
     }
     let (code, modifiers) = actions::MENU;
     let menu = Label::Key(code, modifiers);
+    let sidebar_menu = Label::char(SIDEBAR_MENU);
     match (action.placement(), origin) {
         (Placement::Sidebar(command), _) => command.key().to_string(),
         (Placement::Pasted(key), _) => key.to_string(),
-        (Placement::Leaf { domain, .. }, Origin::Sidebar) => format!("m {}", domain.key()),
+        (Placement::Leaf { domain, .. }, Origin::Sidebar) => {
+            format!("{sidebar_menu} {}", domain.key())
+        }
         (Placement::Leaf { domain, .. }, Origin::Views) => format!("{menu} {}", domain.key()),
         (Placement::Sub { domain, key, .. }, Origin::Sidebar) => {
-            format!("m {} {key}", domain.key())
+            format!("{sidebar_menu} {} {key}", domain.key())
         }
         (Placement::Sub { domain, key, .. }, Origin::Views) => {
             format!("{menu} {} {key}", domain.key())
@@ -2158,8 +2309,9 @@ pub fn spelled_leaf(domain: Domain, action: Action, origin: Origin) -> String {
     }
     let (code, modifiers) = actions::MENU;
     let menu = Label::Key(code, modifiers);
+    let sidebar_menu = Label::char(SIDEBAR_MENU);
     match origin {
-        Origin::Sidebar => format!("m {}", domain.key()),
+        Origin::Sidebar => format!("{sidebar_menu} {}", domain.key()),
         Origin::Views => format!("{menu} {}", domain.key()),
     }
 }
@@ -4767,11 +4919,13 @@ fn title(keys: &Keys) -> String {
 
 pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     const ITEMS: [(char, &str, &str, &str); 3] = [
-        ('m', "m", " commands", " cmd"),
-        ('/', "/", " search", " find"),
+        (SIDEBAR_MENU, "Space", " commands", " cmd"),
+        (Command::Search.key(), "/", " search", " find"),
         (ALL_KEYS, "?", " keys", " keys"),
     ];
     const {
+        assert!(SIDEBAR_MENU == ' ');
+        assert!(Command::Search.key() == '/');
         assert!(ALL_KEYS == '?');
     }
     let room = width.saturating_sub(1);
@@ -5632,11 +5786,16 @@ mod tests {
 
     #[test]
     fn the_list_of_every_key_names_the_moves_of_the_top() {
+        let mut chords = Vec::new();
         let named: Vec<char> = MOVES
             .iter()
             .flat_map(|(label, _)| match *label {
                 Label::Key(KeyCode::Char(c), _) => vec![c],
-                Label::Two(first, second) => vec![first, second],
+                Label::Two(first, second) => vec![first.get(), second.get()],
+                Label::Chord(lead, follow) => {
+                    chords.push((lead, follow));
+                    vec![lead.get()]
+                }
                 Label::Key(..) => Vec::new(),
             })
             .collect();
@@ -5646,6 +5805,36 @@ mod tests {
         for c in (' '..='~').filter(|c| Top::moves(*c).is_some()) {
             assert!(named.contains(&c), "{c:?}");
         }
+        let defined: Vec<(GraphicChar, GraphicChar)> = SidebarChord::ALL
+            .into_iter()
+            .map(|chord| (chord.lead(), chord.follow()))
+            .collect();
+        assert_eq!(chords.len(), defined.len());
+        for pair in &defined {
+            assert!(chords.contains(pair), "{pair:?} in {chords:?}");
+        }
+    }
+
+    #[test]
+    fn graphic_char_and_bare_key_reject_invalid_inputs() {
+        assert_eq!(GraphicChar::new('z').map(GraphicChar::get), Some('z'));
+        assert_eq!(GraphicChar::new(' '), None);
+        assert_eq!(GraphicChar::new('\n'), None);
+        assert_eq!(GraphicChar::new('\0'), None);
+        assert_eq!(GraphicChar::new('é'), None);
+
+        let plain = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        let shifted = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT);
+        let ctrl = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(
+            BareKey::parse(&plain).map(BareKey::code),
+            Some(KeyCode::Char('a'))
+        );
+        assert_eq!(
+            BareKey::parse(&shifted).map(BareKey::code),
+            Some(KeyCode::Char('A'))
+        );
+        assert_eq!(BareKey::parse(&ctrl), None);
     }
 
     #[test]
@@ -5825,18 +6014,24 @@ mod tests {
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
         assert_eq!(
-            sidebar_hint(31).0.to_string(),
-            " m commands · / search · ? keys"
+            sidebar_hint(35).0.to_string(),
+            " Space commands · / search · ? keys"
         );
-        assert_eq!(sidebar_hint(24).0.to_string(), " m cmd · / find · ? keys");
-        assert_eq!(sidebar_hint(12).0.to_string(), " m · / · ?");
+        assert_eq!(
+            sidebar_hint(31).0.to_string(),
+            " Space cmd · / find · ? keys"
+        );
+        assert_eq!(sidebar_hint(16).0.to_string(), " Space · / · ?");
         let (_, narrow_spots) = sidebar_hint(4);
         assert!(
             narrow_spots
                 .at(ratatui::layout::Position::new(4, 0))
                 .is_none()
         );
-        assert_eq!(Top::of('m'), Some(Top::Menu));
+        assert_eq!(Top::of(' '), Some(Top::Menu));
+        assert_eq!(Top::of('z'), Some(Top::Chord(SidebarChord::Fold)));
+        assert_eq!(Top::of('g'), Some(Top::Chord(SidebarChord::Go)));
+        assert_eq!(Top::of('m'), None);
         assert_eq!(Top::of('/'), Some(Top::Command(Command::Search)));
         assert_eq!(Top::of('u'), Some(Top::Command(Command::Unread)));
         assert_eq!(Top::of('n'), Some(Top::Command(Command::NeedsYou)));
@@ -5849,7 +6044,7 @@ mod tests {
         assert_eq!(Top::of('a'), None);
         assert_eq!(Top::of('c'), None);
         assert_eq!(Top::of('r'), None);
-        assert_eq!(Top::of('d'), Some(Top::Close));
+        assert_eq!(Top::of('d'), Some(Top::Chord(SidebarChord::Close)));
         assert_eq!(Top::of('b'), None);
     }
 
@@ -7561,7 +7756,7 @@ mod tests {
         assert_eq!(
             (plan_menu.session(), plan_menu.scope()),
             (&plans.0, plans.1),
-            "m t d d says yes with the key again"
+            "Space t d d says yes with the key again"
         );
         let (menu, wants) = stays(asking(Begun::Chord).key(&char('d')));
         assert_eq!(

@@ -74,10 +74,11 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint, InteractiveDid,
-    InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu, MenuId, Origin,
-    PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls, Ran, Rename,
-    ShelvedTerminal, SweptDid, Top, ViewRow, WaitingMenu, WaitingWants, Watched, WorktreeRow,
+    self, AllKeys, BareKey, Begun, Briefed, Choice, Context, Done, Focus, Folder, Hint,
+    InteractiveDid, InteractiveMenu, InteractiveWants, Label, MakingMenu, MakingWants, Menu,
+    MenuId, Origin, PlannedDid, ProjectTarget, PullTarget, PullWants, PulledDid, Pulling, Pulls,
+    Ran, Rename, ShelvedTerminal, SidebarChord, SweptDid, Top, ViewRow, WaitingMenu, WaitingWants,
+    Watched, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
@@ -101,14 +102,23 @@ pub const COLUMNS: u16 = 32;
 pub const PAUSE: Duration = Duration::from_millis(200);
 
 const GO: &str = "Go";
-const GO_KEYS: [(Label, &str); 1] = [(Label::char('g'), "First row")];
+const GO_KEYS: [(Label, &str); 1] = [(Label::char(SidebarChord::Go.follow().get()), "First row")];
+const FOLD: &str = "Fold";
+const FOLD_KEYS: [(Label, &str); 1] = [(
+    Label::char(SidebarChord::Fold.follow().get()),
+    "Fold or unfold",
+)];
 const CLOSE: &str = "Close";
-const CLOSE_VIEW_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This view")];
-const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This worktree")];
+const CLOSE_VIEW_KEYS: [(Label, &str); 1] =
+    [(Label::char(SidebarChord::Close.follow().get()), "This view")];
+const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(
+    Label::char(SidebarChord::Close.follow().get()),
+    "This worktree",
+)];
 
 const SELECTED_KEYS: [(Label, &str); 4] = [
-    (Label::Two('j', 'k'), "Grow"),
-    (Label::Two('J', 'K'), "Move"),
+    (Label::two('j', 'k'), "Grow"),
+    (Label::two('J', 'K'), "Move"),
     (Label::char('v'), "Project, then done"),
     (Label::code(KeyCode::Esc), "Done"),
 ];
@@ -2375,8 +2385,8 @@ mod menu_mode {
     use std::time::Instant;
 
     use super::{
-        AllKeys, ChordWait, Closable, FlashReturn, InteractiveMenu, Lead, Menu, MenuId, Movable,
-        Pending, Placed, Search, Taken, WaitingMenu,
+        AllKeys, ChordWait, FlashReturn, InteractiveMenu, Lead, Menu, MenuId, Movable, Pending,
+        Placed, Search, Taken, WaitingMenu,
     };
 
     pub(super) struct ActiveFlash {
@@ -2417,6 +2427,8 @@ mod menu_mode {
     }
 
     pub(super) struct OpenSlot(Placed);
+
+    pub(super) struct IdleSlot(());
 
     impl OpenSlot {
         pub(super) fn taken(self) -> Taken {
@@ -2583,13 +2595,41 @@ mod menu_mode {
             }
         }
 
-        pub(super) fn unselect(&mut self) -> bool {
+        pub(super) fn unselect(&mut self) -> Option<IdleSlot> {
             if let Mode::Reorder(_) = self.mode {
                 self.mode = Mode::Idle;
-                true
+                Some(IdleSlot(()))
             } else {
-                false
+                None
             }
+        }
+
+        pub(super) fn idle_slot(&self) -> Option<IdleSlot> {
+            matches!(self.mode, Mode::Idle).then_some(IdleSlot(()))
+        }
+
+        pub(super) fn assert_idle(&self, _slot: IdleSlot) {
+            assert!(
+                matches!(self.mode, Mode::Idle),
+                "top-level sidebar dispatch runs only when the sidebar mode is idle"
+            );
+        }
+
+        pub(super) fn clear_to_idle(&mut self) -> IdleSlot {
+            self.enter(NonMenu::Idle);
+            IdleSlot(())
+        }
+
+        pub(super) fn take_chord(&mut self) -> Option<(Lead, IdleSlot)> {
+            if !matches!(self.mode, Mode::Pending(Pending::Chord(..))) {
+                return None;
+            }
+            let Mode::Pending(Pending::Chord(lead, _)) =
+                std::mem::replace(&mut self.mode, Mode::Idle)
+            else {
+                unreachable!("matched an active chord mode");
+            };
+            Some((lead, IdleSlot(())))
         }
 
         pub(super) fn widen_reorder(&mut self, project: Movable) {
@@ -2694,10 +2734,6 @@ mod menu_mode {
             }
         }
 
-        pub(super) fn rearm_close_chord(&mut self, lit: Closable, wait: ChordWait) {
-            self.enter(NonMenu::Pending(Pending::Chord(Lead::Close(lit), wait)));
-        }
-
         pub(super) fn open_all_keys_from_sidebar_interactive(&mut self) -> bool {
             if let Mode::Menu(Placed::Sidebar, menu) = &self.mode
                 && let Menu::Interactive(menu) = menu.as_ref()
@@ -2789,7 +2825,7 @@ mod menu_mode {
     }
 }
 
-use menu_mode::{ActiveFlash, Mode, ModeStore, NonMenu, OpenSlot, TakenSlot};
+use menu_mode::{ActiveFlash, IdleSlot, Mode, ModeStore, NonMenu, OpenSlot, TakenSlot};
 
 enum MakingHere {
     Making(MenuId),
@@ -3231,13 +3267,23 @@ impl Closable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Lead {
     Go,
+    Fold,
     Close(Closable),
 }
 
 impl Lead {
+    const fn chord(&self) -> SidebarChord {
+        match self {
+            Lead::Go => SidebarChord::Go,
+            Lead::Fold => SidebarChord::Fold,
+            Lead::Close(_) => SidebarChord::Close,
+        }
+    }
+
     fn keys(&self) -> (&'static str, &'static [(Label, &'static str)]) {
         match self {
             Lead::Go => (GO, &GO_KEYS),
+            Lead::Fold => (FOLD, &FOLD_KEYS),
             Lead::Close(closable) => match closable.closes {
                 Closes::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
@@ -6191,10 +6237,9 @@ impl SidebarState {
             },
             Mode::Search(_) => {
                 clear(self);
-                if menu::bare(key) {
-                    self.search_key(key, now.system)
-                } else {
-                    Asked::Nothing
+                match BareKey::parse(key) {
+                    Some(bare) => self.search_key(bare, now.system),
+                    None => Asked::Nothing,
                 }
             }
             Mode::Flash(_) => {
@@ -6205,32 +6250,37 @@ impl SidebarState {
                 clear(self);
                 self.all_keys_key(key, now.system, wait)
             }
-            Mode::Pending(Pending::Chord(lead, _)) => {
-                let lead = lead.clone();
+            Mode::Pending(Pending::Chord(..)) => {
                 clear(self);
-                self.chord_key(&lead, key, now.system, wait)
+                let Some((lead, idle)) = self.modes.take_chord() else {
+                    unreachable!("matched an active chord mode");
+                };
+                self.chord_key(lead, idle, key, now.system, wait)
             }
             Mode::Reorder(_) => {
                 clear(self);
-                if menu::bare(key) {
-                    match self.selected_key(key, now.system) {
-                        SelectedKey::Handled(asked) => asked,
-                        SelectedKey::Forward => {
-                            self.unselect();
-                            self.top_key(key, now.system, wait)
-                        }
+                let Some(bare) = BareKey::parse(key) else {
+                    return Asked::Nothing;
+                };
+                match self.selected_key(bare, now.system) {
+                    SelectedKey::Handled(asked) => asked,
+                    SelectedKey::Forward => {
+                        let Some(idle) = self.unselect() else {
+                            unreachable!("matched an active reorder mode");
+                        };
+                        self.top_key(idle, bare, now.system, wait)
                     }
-                } else {
-                    Asked::Nothing
                 }
             }
             Mode::Idle => {
                 clear(self);
-                if menu::bare(key) {
-                    self.top_key(key, now.system, wait)
-                } else {
-                    Asked::Nothing
-                }
+                let Some(bare) = BareKey::parse(key) else {
+                    return Asked::Nothing;
+                };
+                let Some(idle) = self.modes.idle_slot() else {
+                    unreachable!("matched idle mode");
+                };
+                self.top_key(idle, bare, now.system, wait)
             }
         }
     }
@@ -6250,11 +6300,13 @@ impl SidebarState {
             self.end_mode();
             return Asked::Nothing;
         }
-        if menu::bare(key) && !matches!(key.code, KeyCode::Modifier(_)) {
-            self.end_mode();
+        if let Some(bare) = BareKey::parse(key)
+            && !matches!(bare.code(), KeyCode::Modifier(_))
+        {
+            let idle = self.modes.clear_to_idle();
             self.copied = None;
             self.filed = None;
-            self.top_key(key, wall, wait)
+            self.top_key(idle, bare, wall, wait)
         } else {
             Asked::Nothing
         }
@@ -6271,61 +6323,60 @@ impl SidebarState {
 
     fn chord_key(
         &mut self,
-        lead: &Lead,
+        lead: Lead,
+        idle: IdleSlot,
         key: &KeyEvent,
         wall: SystemTime,
         wait: ChordWait,
     ) -> Asked {
-        if !menu::bare(key) {
-            self.end_mode();
+        let Some(bare) = BareKey::parse(key) else {
             return Asked::Nothing;
-        }
-        match key.code {
-            KeyCode::Esc => {
-                self.end_mode();
+        };
+        match bare.code() {
+            KeyCode::Esc => return Asked::Nothing,
+            KeyCode::Char(c) if Top::of(c) == Some(Top::Command(Command::Quit)) => {
                 return Asked::Nothing;
             }
-            KeyCode::Char(c) => match Top::of(c) {
-                Some(Top::Command(Command::Quit)) => {
-                    self.end_mode();
+            _ => {}
+        }
+        if bare.code() == KeyCode::Char(lead.chord().follow().get()) {
+            match lead {
+                Lead::Fold => {
+                    self.toggle(wall);
                     return Asked::Nothing;
                 }
-                Some(Top::First) if matches!(lead, Lead::Go) => {
-                    self.end_mode();
+                Lead::Go => {
                     self.end(false);
                     return Asked::Nothing;
                 }
-                Some(Top::Close) if key.kind == KeyEventKind::Repeat => {
-                    self.end_mode();
-                    return Asked::Nothing;
-                }
-                Some(Top::Close) => {
+                Lead::Close(armed) => {
+                    if bare.is_repeat() {
+                        return Asked::Nothing;
+                    }
                     let Some((lit, context)) = self.lit_closable() else {
-                        self.end_mode();
                         return Asked::Nothing;
                     };
-                    let same = match lead {
-                        Lead::Close(armed) => armed.same(&lit),
-                        Lead::Go => false,
-                    };
-                    if same {
-                        self.end_mode();
+                    if armed.same(&lit) {
                         let agent = self.agent_for(&context);
                         return self.act_in_menu(&context, lit.action(), agent, Begun::Chord, wall);
                     }
-                    self.modes.rearm_close_chord(lit, wait);
+                    self.pend(Pending::Chord(Lead::Close(lit), wait));
                     return Asked::Nothing;
                 }
-                _ => {}
-            },
-            _ => {}
+            }
         }
-        self.end_mode();
-        self.top_key(key, wall, wait)
+        self.top_key(idle, bare, wall, wait)
     }
 
-    fn top_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
-        match key.code {
+    fn top_key(
+        &mut self,
+        idle: IdleSlot,
+        key: BareKey,
+        wall: SystemTime,
+        wait: ChordWait,
+    ) -> Asked {
+        self.modes.assert_idle(idle);
+        match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
             KeyCode::Home => self.end(false),
@@ -6337,17 +6388,17 @@ impl SidebarState {
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
                 Some(Top::Last) => self.end(true),
-                Some(Top::First) => self.pend(Pending::Chord(Lead::Go, wait)),
-                Some(Top::Close) if key.kind == KeyEventKind::Repeat => {}
-                Some(Top::Close) => {
+                Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
+                Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
+                Some(Top::Chord(SidebarChord::Close)) if key.is_repeat() => {}
+                Some(Top::Chord(SidebarChord::Close)) => {
                     if let Some((lit, _)) = self.lit_closable() {
                         self.pend(Pending::Chord(Lead::Close(lit), wait));
                     }
                 }
                 Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
                 Some(Top::Flash) => return Asked::Flash,
-                Some(Top::Fold(Some(folded))) => self.fold(folded, wall),
-                Some(Top::Fold(None)) => self.toggle(wall),
+                Some(Top::Fold(folded)) => self.fold(folded, wall),
                 Some(Top::Menu) => return self.open_menu(),
                 Some(Top::Command(Command::Search)) => self.open_search(wall),
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(wall),
@@ -6395,11 +6446,11 @@ impl SidebarState {
     }
 
     fn all_keys_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
-        if !menu::bare(key) {
+        let Some(bare) = BareKey::parse(key) else {
             self.end_mode();
             return Asked::Nothing;
-        }
-        let by = match key.code {
+        };
+        let by = match bare.code() {
             KeyCode::Down | KeyCode::Char('j') => 1,
             KeyCode::Up | KeyCode::Char('k') => -1,
             KeyCode::Esc | KeyCode::Char(menu::ALL_KEYS | QUIT) => {
@@ -6407,8 +6458,8 @@ impl SidebarState {
                 return Asked::Nothing;
             }
             _ => {
-                self.end_mode();
-                return self.top_key(key, wall, wait);
+                let idle = self.modes.clear_to_idle();
+                return self.top_key(idle, bare, wall, wait);
             }
         };
         let room = self.bottom_room();
@@ -6427,16 +6478,20 @@ impl SidebarState {
         self.copied = Some((copied, steady));
     }
 
-    fn selected_key(&mut self, key: &KeyEvent, wall: SystemTime) -> SelectedKey {
-        match key.code {
+    fn selected_key(&mut self, key: BareKey, wall: SystemTime) -> SelectedKey {
+        match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
-            KeyCode::Esc => self.unselect(),
+            KeyCode::Esc => {
+                let _ = self.unselect();
+            }
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
                 Some(Top::Shift(by)) => return SelectedKey::Handled(self.shift(by, wall)),
                 Some(Top::Command(Command::Reorder)) => self.widen(),
-                Some(Top::Command(Command::Quit)) => self.unselect(),
+                Some(Top::Command(Command::Quit)) => {
+                    let _ = self.unselect();
+                }
                 _ => return SelectedKey::Forward,
             },
             _ => return SelectedKey::Forward,
@@ -6457,7 +6512,7 @@ impl SidebarState {
 
     fn widen(&mut self) {
         let Mode::Reorder(Movable::Worktree(machine, place)) = self.modes.mode() else {
-            self.unselect();
+            let _ = self.unselect();
             return;
         };
         let project = Movable::Project(machine.clone(), place.project.clone());
@@ -6465,10 +6520,10 @@ impl SidebarState {
         self.modes.widen_reorder(project);
     }
 
-    fn unselect(&mut self) {
-        if self.modes.unselect() {
-            self.settle(None, false);
-        }
+    fn unselect(&mut self) -> Option<IdleSlot> {
+        let idle = self.modes.unselect()?;
+        self.settle(None, false);
+        Some(idle)
     }
 
     fn shift(&mut self, by: isize, now: SystemTime) -> Asked {
@@ -8236,8 +8291,8 @@ impl SidebarState {
         self.rebuild(now);
     }
 
-    fn search_key(&mut self, key: &KeyEvent, wall: SystemTime) -> Asked {
-        match key.code {
+    fn search_key(&mut self, key: BareKey, wall: SystemTime) -> Asked {
+        match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
             KeyCode::Home => self.end(false),
@@ -9696,8 +9751,10 @@ impl SidebarState {
             && flow.status == FlowStatus::ConfirmMerge
         {
             let detail = flow.detail.as_deref().unwrap_or("waiting for you");
+            let merge = menu::spelled(Action::FlowAdvance, Origin::Sidebar);
+            let abort = menu::spelled(Action::FlowAbort, Origin::Sidebar);
             notes.push(format!(
-                "ship ({}): {detail} · m s n merge, m s x abort",
+                "ship ({}): {detail} · {merge} merge, {abort} abort",
                 flow.stage_label
             ));
         }
@@ -11291,9 +11348,9 @@ fn flow_keys(flow: &FlowRow) -> String {
                 .filter(|dismiss| first != Some(*dismiss) && flow.has_control(*dismiss)),
         );
     let keys: Vec<String> = offered
-        .filter_map(|control| {
-            let key = Action::of_flow_control(control).sub_key()?;
-            Some(format!("m s {key} {}", control.label().to_lowercase()))
+        .map(|control| {
+            let spelled = menu::spelled(Action::of_flow_control(control), Origin::Sidebar);
+            format!("{spelled} {}", control.label().to_lowercase())
         })
         .collect();
     keys.join(", ")
@@ -12311,7 +12368,7 @@ mod tests {
     }
 
     #[test]
-    fn space_or_a_click_folds_an_empty_row_itself_and_h_folds_what_holds_it() {
+    fn za_or_a_click_folds_an_empty_row_itself_and_h_folds_what_holds_it() {
         let mut sidebar = fresh();
         let solo = a_project(8, "solo", vec![worktree_of(31, "fresh", "/w/solo", &[])]);
         let projects = vec![a_project(7, "empty", Vec::new()), solo];
@@ -12333,9 +12390,9 @@ mod tests {
             ]
             .map(|fold| sidebar.folds.contains(fold))
         };
-        type_in(&mut sidebar, " ");
+        type_in(&mut sidebar, "za");
         assert_eq!(folded(&sidebar), [false, true, false]);
-        type_in(&mut sidebar, " jj ");
+        type_in(&mut sidebar, "zajjza");
         assert_eq!(folded(&sidebar), [false, false, true]);
         let area = Rect::new(0, 0, 32, 10);
         screen(&mut sidebar, true, area.width, area.height);
@@ -12440,7 +12497,7 @@ mod tests {
         let mut sidebar = two_worktrees();
         let worktree = WorktreeId::of(31).unwrap();
         sidebar.light(Spot::Local(Place::Worktree(lune_worktree(31))));
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let seen = [1, 2].map(|id| ViewId::of(id).unwrap()).to_vec();
         let views = [1, 2].map(|id| ViewKey::terminal(id).key()).to_vec();
         let act = Act::Worktree {
@@ -12604,6 +12661,64 @@ mod tests {
         assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
         assert_eq!(lit_place(&sidebar), Some(project));
         assert!(sidebar.open().is_none());
+    }
+
+    #[test]
+    fn z_waits_for_a_to_toggle_fold_and_space_opens_the_menu() {
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let newer = Spot::Local(Place::Session(listed("newer", 20)));
+        sidebar.light(newer);
+        let pressed = moment(160_000);
+
+        assert_eq!(sidebar.key(&char('a'), pressed), Asked::Nothing);
+        assert!(!folded(&sidebar, "newer"), "bare a does not fold");
+
+        assert_eq!(sidebar.key(&char('z'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Chord);
+        assert!(matches!(sidebar.bottom(), Bottom::Hint));
+        assert!(sidebar.ticked(pressed + PAUSE, true));
+        assert!(
+            matches!(sidebar.bottom(), Bottom::Keys(FOLD, keys) if *keys == FOLD_KEYS),
+            "a paused z offers a to toggle fold"
+        );
+        assert!(!folded(&sidebar, "newer"));
+
+        assert_eq!(sidebar.key(&char('a'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert!(folded(&sidebar, "newer"), "za folds the selected row");
+
+        assert_eq!(sidebar.key(&char('z'), pressed), Asked::Nothing);
+        assert_eq!(
+            sidebar.key(&KeyEvent::from(KeyCode::Esc), pressed),
+            Asked::Nothing
+        );
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert!(folded(&sidebar, "newer"), "Esc drops z without toggling");
+
+        assert_eq!(sidebar.key(&char('g'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('a'), pressed), Asked::Nothing);
+        assert!(folded(&sidebar, "newer"), "g a does not toggle fold");
+
+        assert_eq!(sidebar.key(&char('z'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('a'), pressed), Asked::Nothing);
+        assert!(!folded(&sidebar, "newer"), "za unfolds the selected row");
+
+        assert_eq!(sidebar.key(&char('z'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.key(&char(' '), pressed), Asked::Nothing);
+        assert!(
+            sidebar.open().is_some(),
+            "z Space drops z and opens the commands menu"
+        );
+        assert_eq!(
+            sidebar.key(&KeyEvent::from(KeyCode::Esc), pressed),
+            Asked::Nothing
+        );
+        assert!(sidebar.open().is_none());
+
+        assert_eq!(sidebar.key(&char('m'), pressed), Asked::Nothing);
+        assert!(sidebar.open().is_none(), "m opens nothing in the sidebar");
+        assert_eq!(sidebar.holding(), Holding::Nothing);
     }
 
     #[test]
@@ -13157,7 +13272,7 @@ mod tests {
     }
 
     #[test]
-    fn h_folds_a_project_from_its_row_and_l_or_space_unfolds_it() {
+    fn h_folds_a_project_from_its_row_and_l_or_za_unfolds_it() {
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
         let newer = Some(Place::Session(listed("newer", 20)));
@@ -13184,9 +13299,9 @@ mod tests {
         type_in(&mut sidebar, "l");
         assert!(!folded(&sidebar, "newer"));
         assert_eq!(lit_place(&sidebar), newer);
-        type_in(&mut sidebar, "  ");
+        type_in(&mut sidebar, "zaza");
         assert!(!folded(&sidebar, "newer"));
-        type_in(&mut sidebar, " ");
+        type_in(&mut sidebar, "za");
         assert!(folded(&sidebar, "newer"));
     }
 
@@ -13270,10 +13385,7 @@ mod tests {
         let lines = screen(&mut sidebar, false, 32, 7);
         assert!(lines[4].starts_with(" ▸ older"), "{lines:?}");
         assert_eq!(lines[5..7], ["", " ● newer"], "{lines:?}");
-        sidebar.key(
-            &KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-            moment(160_000),
-        );
+        type_in(&mut sidebar, "za");
         assert_eq!(
             sidebar.rows.len(),
             8,
@@ -15229,7 +15341,7 @@ mod tests {
     }
 
     #[test]
-    fn m_n_reaches_the_log_s_commands_and_x_alone_still_dismisses() {
+    fn space_n_reaches_the_log_s_commands_and_x_alone_still_dismisses() {
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
         let now = moment(160_000);
@@ -15239,7 +15351,7 @@ mod tests {
             ('y', LogCommand::Yank),
             ('x', LogCommand::Dismiss),
         ] {
-            type_in(&mut sidebar, "mn");
+            type_in(&mut sidebar, " n");
             assert_eq!(sidebar.key(&char(key), now), Asked::Log(command), "{key}");
         }
         sidebar.notify(Level::Error, "width: denied".to_owned());
@@ -15255,7 +15367,7 @@ mod tests {
     }
 
     #[test]
-    fn m_i_y_and_m_i_o_ask_for_the_highlighted_row_s_issue() {
+    fn space_i_y_and_space_i_o_ask_for_the_highlighted_row_s_issue() {
         let mut sidebar = issues_sidebar();
         sidebar.focus(Keys::Sidebar, test_wall());
         let now = moment(160_000);
@@ -15263,17 +15375,17 @@ mod tests {
             Link::parse("https://github.com/owner/repo/issues/299").expect("a link"),
         );
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
-        type_in(&mut sidebar, "mi");
+        type_in(&mut sidebar, " i");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
         for offered in [" o  Open", " y  Yank link"] {
             assert!(lines.iter().any(|line| line == offered), "{lines:#?}");
         }
         assert_eq!(sidebar.key(&char('y'), now), Asked::Copy(issue.clone()));
-        type_in(&mut sidebar, "mi");
+        type_in(&mut sidebar, " i");
         assert_eq!(sidebar.key(&char('o'), now), Asked::Browse(issue));
 
         sidebar.light(Spot::Local(tab_view_of("s", 10, 3, 3)));
-        type_in(&mut sidebar, "mi");
+        type_in(&mut sidebar, " i");
         assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
         let said = sidebar
             .notices()
@@ -15288,7 +15400,7 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_issue_shows_on_its_row_and_opens_or_yanks_with_m_i() {
+    fn a_linear_issue_shows_on_its_row_and_opens_or_yanks_with_space_i() {
         let linear_url = "https://linear.app/acme/issue/ENG-123";
         let linear_page =
             lune_protocol::linear::LinearIssuePage::parse(linear_url).expect("a Linear page");
@@ -15338,12 +15450,12 @@ mod tests {
         );
 
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
-        type_in(&mut sidebar, "mi");
+        type_in(&mut sidebar, " i");
         assert_eq!(
             sidebar.key(&char('y'), now),
             Asked::Copy(expected_link.clone())
         );
-        type_in(&mut sidebar, "mi");
+        type_in(&mut sidebar, " i");
         assert_eq!(sidebar.key(&char('o'), now), Asked::Browse(expected_link));
 
         let pasted = "https://linear.app/acme/issue/ENG-456/new-feature";
@@ -15813,9 +15925,9 @@ mod tests {
             }))
         };
         sidebar.light(place(31));
-        type_in(&mut sidebar, " ");
+        type_in(&mut sidebar, "za");
         sidebar.light(place(32));
-        type_in(&mut sidebar, " ");
+        type_in(&mut sidebar, "za");
         let lines = screen(&mut sidebar, false, 32, 12);
         let folded = [
             "  ▸ issue-489 +120 -34 !538  !",
@@ -16511,11 +16623,11 @@ mod tests {
     }
 
     #[test]
-    fn m_g_y_asks_for_the_highlighted_row_s_link_and_its_keys_go() {
+    fn space_g_y_asks_for_the_highlighted_row_s_link_and_its_keys_go() {
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
         let now = moment(160_000);
-        assert_eq!(sidebar.key(&char('m'), now), Asked::Nothing);
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
         assert_eq!(sidebar.key(&char('g'), now), Asked::Nothing);
         let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
         assert!(
@@ -16631,12 +16743,12 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_m_then_g_then_y_copies() {
+    fn a_click_on_space_then_g_then_y_copies() {
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
         let now = moment(160_000);
         assert_eq!(
-            sidebar.keys_clicked(Keyed::Legend, &char('m'), now),
+            sidebar.keys_clicked(Keyed::Legend, &char(' '), now),
             Asked::Nothing
         );
         assert_eq!(
@@ -16668,7 +16780,7 @@ mod tests {
         for (spot, note) in rows {
             let mut sidebar = pulls();
             sidebar.light(spot);
-            type_in(&mut sidebar, "mg");
+            type_in(&mut sidebar, " g");
             assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing, "{note}");
             assert_eq!(sidebar.notices.newest(), Some(note));
             assert_eq!(sidebar.copied, None);
@@ -16718,7 +16830,7 @@ mod tests {
         assert_eq!(number_spot(&drawn, 6), [] as [u16; 0]);
 
         let note = "!5: luned says no link of it on github.com";
-        type_in(&mut sidebar, "mg");
+        type_in(&mut sidebar, " g");
         assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), Some(note));
         assert_eq!(sidebar.copied, None);
@@ -16738,16 +16850,16 @@ mod tests {
 
     fn open_pull(sidebar: &mut Sidebar, now: Moment) -> Asked {
         assert_eq!(
-            sidebar.key(&char('m'), now),
+            sidebar.key(&char(' '), now),
             Asked::Nothing,
-            "m opens the menu"
+            "Space opens the menu"
         );
         assert_eq!(sidebar.key(&char('g'), now), Asked::Nothing, "g opens git");
         sidebar.key(&char('p'), now)
     }
 
     #[test]
-    fn m_g_p_and_m_g_y_take_another_machine_s_link_too() {
+    fn space_g_p_and_space_g_y_take_another_machine_s_link_too() {
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
         let now = moment(160_000);
@@ -16778,35 +16890,36 @@ mod tests {
             open_pull(&mut sidebar, now),
             Asked::Browse(far_link.clone())
         );
-        type_in(&mut sidebar, "mg");
+        type_in(&mut sidebar, " g");
         assert_eq!(sidebar.key(&char('y'), now), Asked::Copy(far_link));
     }
 
     #[test]
-    fn bare_menu_and_old_row_group_keys_do_nothing_without_m() {
+    fn bare_menu_and_old_row_group_keys_do_nothing_without_space() {
         let now = moment(160_000);
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
-        for key in ['o', 'y', 'n', 'f', 'c', 'a', 'b', 'r', 't', 'w', 'p'] {
+        for key in ['m', 'o', 'y', 'n', 'f', 'c', 'a', 'b', 'r', 't', 'w', 'p'] {
             assert_eq!(
                 sidebar.key(&char(key), now),
                 Asked::Nothing,
                 "bare {key:?} does nothing in the sidebar"
             );
             assert_eq!(sidebar.holding(), Holding::Nothing, "bare {key:?}");
+            assert!(sidebar.open().is_none(), "bare {key:?} opens no menu");
         }
     }
 
     #[test]
-    fn m_w_o_asks_for_the_worktrees_not_open_of_the_row_s_project_on_its_machine() {
+    fn space_w_o_asks_for_the_worktrees_not_open_of_the_row_s_project_on_its_machine() {
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
         let now = moment(160_000);
         let opening = |sidebar: &mut Sidebar| {
-            type_in(sidebar, "mw");
+            type_in(sidebar, " w");
             match sidebar.key(&char('o'), now) {
                 Asked::OpenWorktree { on, project } => (on, project.listed().name().to_string()),
-                asked => panic!("m w o asks for no worktree to open: {asked:?}"),
+                asked => panic!("Space w o asks for no worktree to open: {asked:?}"),
             }
         };
         assert_eq!(opening(&mut sidebar), (Machine::Local, "s".to_owned()));
@@ -17014,11 +17127,11 @@ mod tests {
         assert_eq!(
             clicked,
             [(
-                " m commands · / search · ? keys".to_owned(),
-                Some(on_legend('m'))
+                " Space cmd · / find · ? keys".to_owned(),
+                Some(on_legend(' '))
             )]
         );
-        sidebar.keys_clicked(Keyed::Legend, &char('m'), moment(160_000));
+        sidebar.keys_clicked(Keyed::Legend, &char(' '), moment(160_000));
         sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
         let clicked = clicks(&mut sidebar, 12);
         let menu: Vec<(&str, Option<Hit>)> = clicked
@@ -17052,7 +17165,8 @@ mod tests {
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
         assert_eq!(sidebar.key(&char('q'), now), Asked::Quit);
-        sidebar.key(&char('m'), now);
+        sidebar.key(&char(' '), now);
+        assert!(sidebar.open().is_some());
         assert_eq!(sidebar.key(&char('q'), now), Asked::Quit);
         sidebar.key(&char('/'), now);
         assert_eq!(sidebar.key(&char('q'), now), Asked::Nothing);
@@ -17063,7 +17177,7 @@ mod tests {
         let now = moment(160_000);
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
-        for opens in ["g", "?"] {
+        for opens in ["g", "z", "?"] {
             for key in opens.chars() {
                 sidebar.key(&char(key), now);
             }
@@ -17085,7 +17199,7 @@ mod tests {
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
         step_onto_its_first_view(&mut sidebar);
-        sidebar.keys_clicked(Keyed::Legend, &char('m'), moment(160_000));
+        sidebar.keys_clicked(Keyed::Legend, &char(' '), moment(160_000));
         sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
         let group = clicks(&mut sidebar, 13);
         assert_eq!(group[1].1, Some(on_menu(KeyCode::Char('d'))), "{group:?}");
@@ -17241,7 +17355,8 @@ mod tests {
         );
         for line in [
             " g g    First row",
-            " m      Commands",
+            " z a    Fold or unfold",
+            " Space  Commands",
             " ?      All keys",
             " t o  Terminal: Open",
             " t d  Terminal: Close",
@@ -17260,6 +17375,10 @@ mod tests {
                 "{line:?} in {listed:#?}"
             );
         }
+        assert!(
+            !listed.iter().any(|shown| shown == " m      Commands"),
+            "m is no longer listed in All keys: {listed:#?}"
+        );
         assert_eq!(
             every.last().map(String::as_str),
             Some(" <↓↑> - Scroll, <ESC> - Close")
@@ -17305,7 +17424,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         let now = moment(160_000);
         let area = Rect::new(0, 0, 32, 10);
-        sidebar.key(&char('m'), now);
+        sidebar.key(&char(' '), now);
         let all = Some(on_menu(KeyCode::Char('?')));
         let lines = screen(&mut sidebar, true, 32, 10);
         assert_eq!(lines[8], " ?  All keys", "{lines:#?}");
@@ -17364,7 +17483,7 @@ mod tests {
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
         step_onto_its_first_view(&mut sidebar);
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let dir = directory("/w/lune/main");
         let agent = agents::Harness::ClaudeCode;
         let ask = crate::skills::AskId::first();
@@ -17454,20 +17573,20 @@ mod tests {
                 opens,
             }
         };
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let pi = started("older", 1, "pi", "/skill:tigerstyle");
         assert_eq!(sidebar.key(&char('t'), moment(160_000)), pi);
 
         sidebar.focus(Keys::Terminal, test_wall());
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.end(true);
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let claude = started("newer", 1, "claude", "/tigerstyle");
         assert_eq!(sidebar.key(&char('t'), moment(160_000)), claude);
 
         sidebar.focus(Keys::Terminal, test_wall());
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let tab = KeyEvent::from(KeyCode::Tab);
         assert_eq!(sidebar.key(&tab, moment(160_000)), Asked::Nothing);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "pi\n");
@@ -17475,7 +17594,7 @@ mod tests {
         assert_eq!(sidebar.key(&char('t'), moment(160_000)), pi);
         sidebar.focus(Keys::Terminal, test_wall());
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let pi = started("newer", 1, "pi", "/skill:tigerstyle");
         assert_eq!(sidebar.key(&char('t'), moment(160_000)), pi);
     }
@@ -17485,7 +17604,7 @@ mod tests {
         let mut sidebar = own_two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
         step_onto_its_first_view(&mut sidebar);
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 18, moment(160_000));
         assert_eq!(
             lines[9..],
@@ -17511,7 +17630,7 @@ mod tests {
         assert!(sidebar.open().is_none());
 
         sidebar.light(Spot::Local(own_view_of("young", 2, 1)));
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let (project, branch) = (ProjectId::of(2).unwrap(), Branch::parse("fix").unwrap());
         let made = Asked::NewWorktree {
             on: Machine::Local,
@@ -17533,7 +17652,7 @@ mod tests {
         let remove = |sidebar: &mut Sidebar| {
             let own = Listed::new_project("own", 1);
             sidebar.light(Spot::Local(Place::Session(own)));
-            type_in(sidebar, "mp");
+            type_in(sidebar, " p");
             assert_eq!(
                 sidebar.key(&char('d'), moment(160_000)),
                 Asked::Nothing,
@@ -17548,7 +17667,7 @@ mod tests {
     }
 
     #[test]
-    fn an_own_client_is_where_its_server_says_and_m_p_d_closes_its_project() {
+    fn an_own_client_is_where_its_server_says_and_space_p_d_closes_its_project() {
         let mut sidebar = fresh();
         let views = || vec![view(1, 0, "/w/lune/main", "fish")];
         let sessions = vec![
@@ -17563,7 +17682,7 @@ mod tests {
         assert_eq!(sidebar.here_place(), Some(view_place("twin", 1, 0, 1)));
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(Place::Session(twin)));
-        type_in(&mut sidebar, "mp");
+        type_in(&mut sidebar, " p");
         assert_eq!(
             sidebar.key(&char('d'), moment(160_000)),
             Asked::Nothing,
@@ -17577,7 +17696,7 @@ mod tests {
     }
 
     #[test]
-    fn lune_unseated_sits_in_no_project_and_its_m_t_d_closes_the_view() {
+    fn lune_unseated_sits_in_no_project_and_its_space_t_d_closes_the_view() {
         let mut sidebar = fresh();
         let views = || vec![view(1, 0, "/w/lune/main", "fish")];
         let sessions = vec![
@@ -17591,7 +17710,7 @@ mod tests {
         let view = view_key(1, 1);
         sidebar.light(Spot::Local(view_of("twin", 1, 1)));
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "mt");
+        type_in(&mut sidebar, " t");
         let act = Act::View(view);
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), close_here(act, 1));
     }
@@ -17634,7 +17753,7 @@ mod tests {
         let sessions: Vec<&Listed> = worked.map(|it| it.place.listed()).collect();
         assert_eq!(sessions, [&own_listed("young", 2)]);
 
-        sidebar.key(&char('m'), moment(160_000));
+        sidebar.key(&char(' '), moment(160_000));
         assert!(sidebar.open().is_some());
         assert_eq!(
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall()),
@@ -17832,7 +17951,7 @@ mod tests {
         let shell = in_shell(1, ended("cargo test", Some(101), 3000));
         sidebar.hear(host(vec![own_session("s", 1, vec![shell])], Vec::new()));
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "Gmc");
+        type_in(&mut sidebar, "G c");
         let Asked::Printed { menu: number, .. } = sidebar.key(&char('f'), moment(160_000)) else {
             panic!("no job for the key");
         };
@@ -17844,7 +17963,7 @@ mod tests {
         assert!(sidebar.modes.working_contains(number));
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "m");
+        type_in(&mut sidebar, " ");
         assert!(sidebar.open().is_some());
         sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(161_000));
         assert!(sidebar.open().is_none());
@@ -18013,7 +18132,7 @@ mod tests {
             (sidebar, asked)
         };
         let enter = KeyEvent::from(KeyCode::Enter);
-        for (keys, last, prompt) in [("ms", char('a'), None), ("mspdo it", enter, Some("do it"))] {
+        for (keys, last, prompt) in [(" s", char('a'), None), (" spdo it", enter, Some("do it"))] {
             let (sidebar, asked) = start(agents::Harness::Pi, keys, last);
             let Asked::StartFlow {
                 harness,
@@ -18028,14 +18147,14 @@ mod tests {
             assert_eq!(sidebar.notices.newest(), None, "{keys}");
         }
         let unrun = FlowHarness::of(agents::Harness::Codex).unwrap_err();
-        let (sidebar, asked) = start(agents::Harness::Codex, "ms", char('a'));
+        let (sidebar, asked) = start(agents::Harness::Codex, " s", char('a'));
         assert_eq!(asked, Asked::Nothing);
         assert_eq!(
             sidebar.notices.newest(),
             Some(format!("ship: {unrun}").as_str())
         );
 
-        let (mut sidebar, asked) = start(agents::Harness::Codex, "mspdo it", enter);
+        let (mut sidebar, asked) = start(agents::Harness::Codex, " spdo it", enter);
         assert_eq!(asked, Asked::Nothing);
         let shown = screen(&mut sidebar, true, 40, 20).join(" ");
         assert!(shown.contains("Codex"), "{shown}");
@@ -18113,7 +18232,7 @@ mod tests {
             "unselected, unfocused flows still say why"
         );
         assert!(
-            unkeyed.iter().all(|note| !note.contains("m s ")),
+            unkeyed.iter().all(|note| !note.contains("Space s ")),
             "no keys without the sidebar's keys: {unkeyed:?}"
         );
 
@@ -18124,7 +18243,7 @@ mod tests {
         assert!(
             notes[0].ends_with(
                 "no pull request: implement ended without opening a pull request; take over \
-                 · m s o take over, m s r resume, m s d dismiss notice"
+                 · Space s o take over, Space s r resume, Space s d dismiss notice"
             ),
             "the selected flow comes first with its remedy's keys: {notes:?}"
         );
@@ -18668,7 +18787,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "j");
         assert_eq!(lit_place(&sidebar), Some(view_of("s", 10, 1)));
-        type_in(&mut sidebar, "mt");
+        type_in(&mut sidebar, " t");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 14, moment(160_000));
         assert_eq!(lines[6], "─ Terminal ──────── lune/main ─", "{lines:?}");
         let (project, beside) = (listed("s", 10).project(), view_key(10, 1));
@@ -18692,7 +18811,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "j");
         assert_eq!(lit_place(&sidebar), Some(view_of("s", 10, 1)));
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(130);
         let command = Said::new("cargo test".to_owned()).unwrap();
         let failed = menu::Ended {
@@ -18727,12 +18846,12 @@ mod tests {
         assert_eq!(sidebar.printed(MenuId::of(1), nothing()), open);
         assert!(sidebar.open().is_none());
 
-        type_in(&mut sidebar, "jmcf");
+        type_in(&mut sidebar, "j cf");
         assert!(sidebar.open().is_none());
         let why = "menu: terminal 2 runs `make` still, and what it prints is not over";
         assert_eq!(sidebar.notices.newest(), Some(why));
 
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let shells = |busy: Doing| {
             let failed = in_shell(1, ended("cargo test", Some(101), 3000));
             host(
@@ -18770,7 +18889,7 @@ mod tests {
         let failed = in_shell(1, ended("cargo test", Some(101), 3000));
         sidebar.hear(host(vec![own_session("s", 1, vec![failed])], Vec::new()));
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "Gmc");
+        type_in(&mut sidebar, "G c");
         let asked = sidebar.key(&char('f'), moment(160_000));
         let project = own_listed("s", 1);
         let printed = matches!(&asked, Asked::Printed { session, .. } if *session == project);
@@ -19208,7 +19327,7 @@ mod tests {
 
         sidebar.dismiss_every_notice();
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "mwn");
+        type_in(&mut sidebar, " wn");
         assert_eq!(sidebar.notices.newest(), Some(wrong));
         float_a_menu(&mut sidebar);
         assert_eq!(
@@ -19351,7 +19470,7 @@ mod tests {
         let session = || Over::Session(Machine::Local, older());
         let agent = Over::Agent(Machine::Local, older(), terminal_key(10, 1));
         for (key, over) in [('e', every()), ('t', session()), ('h', agent)] {
-            type_in(&mut sidebar, "mb");
+            type_in(&mut sidebar, " b");
             assert_eq!(
                 sidebar.key(&char(key), moment(160_000)),
                 brief(over),
@@ -19360,13 +19479,13 @@ mod tests {
             assert!(sidebar.open().is_none(), "{key}");
         }
         sidebar.step(1);
-        type_in(&mut sidebar, "mbh");
+        type_in(&mut sidebar, " bh");
         assert_eq!(
             sidebar.notices.newest(),
             Some("brief: no agent in this view")
         );
         sidebar.step(1);
-        type_in(&mut sidebar, "mbt");
+        type_in(&mut sidebar, " bt");
         assert_eq!(sidebar.notices.newest(), Some("brief: no agents in newer"));
         sidebar.step(-2);
         type_in(&mut sidebar, "h");
@@ -19375,9 +19494,9 @@ mod tests {
             worktree: tab_of(10, 0),
         };
         assert_eq!(lit_place(&sidebar), Some(Place::Worktree(tab)));
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         assert_eq!(sidebar.key(&char('h'), moment(160_000)), brief(session()));
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         assert_eq!(sidebar.key(&char('e'), moment(160_000)), brief(every()));
     }
 
@@ -19389,7 +19508,7 @@ mod tests {
         sidebar.hear(host(views(), vec![fold]));
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(view_of("work", 10, 1)));
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         let restarted = |key: api::TerminalKey| api::TerminalKey {
             made_at: key.made_at.map(|at| Timestamp { nanos: 1, ..at }),
             ..key
@@ -19461,7 +19580,7 @@ mod tests {
             (view_of("alone", 20, 3), 't'),
         ] {
             sidebar.light(Spot::Local(place));
-            type_in(&mut sidebar, "mb");
+            type_in(&mut sidebar, " b");
             assert_eq!(
                 sidebar.key(&char(key), moment(160_000)),
                 Asked::Nothing,
@@ -19471,7 +19590,7 @@ mod tests {
         }
 
         sidebar.light(Spot::Local(view_of("both", 10, 1)));
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         let told = |id: u32, name: &str, cwd: &str, transcript| Note {
             on: Machine::Local,
             session: SessionName::parse("both").unwrap(),
@@ -19508,7 +19627,7 @@ mod tests {
         sidebar.hear(two_each());
         let on = || Machine::Remote(nixos());
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         let name = |name: &str| SessionName::parse(name).unwrap();
         let sessions = vec![
             (Machine::Local, name("main")),
@@ -19574,7 +19693,7 @@ mod tests {
             ),
         ] {
             sidebar.light(spot);
-            type_in(&mut sidebar, "mb");
+            type_in(&mut sidebar, " b");
             assert_eq!(
                 sidebar.key(&char(key), moment(160_000)),
                 brief(over),
@@ -19583,10 +19702,10 @@ mod tests {
         }
         let here = || Spot::Local(Place::Session(listed("main", 10)));
         sidebar.light(here());
-        type_in(&mut sidebar, "mbt");
+        type_in(&mut sidebar, " bt");
         assert_eq!(sidebar.notices.newest(), Some("brief: no agents in main"));
         sidebar.light(Spot::Remote(nixos(), view));
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         let mut host = machines();
         host.remotes[0] = remote("nixos", down(100));
         sidebar.hear(host.clone());
@@ -19596,14 +19715,14 @@ mod tests {
             Some("brief: luned does not reach nixos now")
         );
         sidebar.light(here());
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         assert_eq!(sidebar.key(&char('e'), moment(160_000)), Asked::Nothing);
         let nowhere = "brief: no agents to brief you on; luned does not reach nixos, me@vps, pi \
                        now";
         assert_eq!(sidebar.notices.newest(), Some(nowhere));
         sidebar.hear(machines());
         sidebar.light(session());
-        type_in(&mut sidebar, "mb");
+        type_in(&mut sidebar, " b");
         host.remotes.remove(0);
         sidebar.hear(host);
         assert_eq!(sidebar.key(&char('t'), moment(160_000)), Asked::Nothing);
@@ -19633,7 +19752,7 @@ mod tests {
             sidebar.focus(Keys::Sidebar, test_wall());
             untold(&mut sidebar);
             sidebar.end(true);
-            type_in(&mut sidebar, "mt");
+            type_in(&mut sidebar, " t");
             assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
             let lines = screen(&mut sidebar, true, 160, 16);
             let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
@@ -19674,7 +19793,7 @@ mod tests {
                 ..host
             });
             sidebar.end(true);
-            type_in(&mut sidebar, "mt");
+            type_in(&mut sidebar, " t");
             let act = Act::View(view_key(20, 1));
             let went = sidebar.key(&char('d'), moment(160_000));
             let lines = screen(&mut sidebar, true, 120, 16);
@@ -19727,7 +19846,7 @@ mod tests {
             };
             sidebar.focus(Keys::Sidebar, test_wall());
             sidebar.light(Spot::Local(Place::Worktree(place)));
-            type_in(&mut sidebar, "mw");
+            type_in(&mut sidebar, " w");
             let went = sidebar.key(&char('d'), moment(160_000));
             let lines = screen(&mut sidebar, true, 60, 16);
             let question = " Close the worktree? 1 agent, 1 unknown";
@@ -19754,7 +19873,7 @@ mod tests {
         );
         sidebar.hear(without_nvim());
         assert_eq!(lit_place(&sidebar), Some(past_nvim()));
-        type_in(&mut sidebar, "mp");
+        type_in(&mut sidebar, " p");
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         let lines = screen(&mut sidebar, true, 40, 16);
         assert_eq!(lines[14], " Close project newer? no agent", "{lines:?}");
@@ -19791,11 +19910,11 @@ mod tests {
     }
 
     fn close_nvim(sidebar: &mut Sidebar) -> u64 {
-        assert_eq!(sidebar.key(&char('m'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char(' '), moment(160_000)), Asked::Nothing);
         assert_eq!(sidebar.key(&char('t'), moment(160_000)), Asked::Nothing);
         let asked = sidebar.key(&char('d'), moment(160_000));
         let Asked::Close { ticket, .. } = asked else {
-            panic!("m t d closes the terminal: {asked:?}");
+            panic!("Space t d closes the terminal: {asked:?}");
         };
         assert_eq!(asked, close_here(closes_nvim(), ticket));
         ticket
@@ -19897,7 +20016,7 @@ mod tests {
         let apart = "a view gone by itself leaves the highlight apart from the landing";
         assert_ne!(lit_place(&sidebar), landing, "{apart}");
         let mut sidebar = on_the_last_row();
-        type_in(&mut sidebar, "mt");
+        type_in(&mut sidebar, " t");
         let closes = Act::View(view_key(2, 2));
         assert_eq!(
             sidebar.key(&char('d'), moment(160_000)),
@@ -19930,7 +20049,7 @@ mod tests {
         sidebar.hear(twins(true));
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(Place::Session(Listed::new_project("twin", 1))));
-        type_in(&mut sidebar, "mp");
+        type_in(&mut sidebar, " p");
         assert_eq!(
             sidebar.key(&char('d'), moment(160_000)),
             Asked::Nothing,
@@ -19955,7 +20074,7 @@ mod tests {
         let mut sidebar = own_two_sessions();
         sit(&mut sidebar, &own_view_of("older", 1, 1));
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "mt");
+        type_in(&mut sidebar, " t");
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         assert_eq!(bottom(&mut sidebar), " <y> Yes <BS> Back <ESC> Close");
         let lines = screen(&mut sidebar, true, 32, 16);
@@ -19963,7 +20082,7 @@ mod tests {
         let act = Act::View(view_key(1, 1));
         assert_eq!(sidebar.key(&char('y'), moment(160_000)), close_here(act, 1));
         sidebar.light(Spot::Local(Place::Session(own_listed("older", 1))));
-        type_in(&mut sidebar, "mp");
+        type_in(&mut sidebar, " p");
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         let lines = screen(&mut sidebar, true, 32, 16);
         assert_eq!(
@@ -20502,7 +20621,7 @@ mod tests {
         let _ = sidebar.ticked(gone, true);
         assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
         sidebar.focus(Keys::Sidebar, test_wall());
-        sidebar.key(&char('m'), gone);
+        sidebar.key(&char(' '), gone);
         sidebar.key(&char('t'), gone);
         assert_eq!(
             reversed(&framed(&mut sidebar, area)),
@@ -20968,7 +21087,7 @@ mod tests {
     }
 
     #[test]
-    fn m_g_r_on_a_far_row_rebases_there_and_g_g_still_goes_to_the_first_row() {
+    fn space_g_r_on_a_far_row_rebases_there_and_g_g_still_goes_to_the_first_row() {
         let mut host = machines();
         let Reached::Host(there) = host.remotes[0].reached.as_mut().unwrap() else {
             panic!("nixos is reached");
@@ -21004,7 +21123,7 @@ mod tests {
             ]
         );
         sidebar.key(&KeyEvent::from(KeyCode::Esc), now);
-        type_in(&mut sidebar, "mg");
+        type_in(&mut sidebar, " g");
         let dir = Dir::parse("/w/b").unwrap();
         let on = Machine::Remote(nixos());
         let number = sidebar.open().expect("the menu").number();
@@ -21042,7 +21161,7 @@ mod tests {
     }
 
     #[test]
-    fn m_w_m_on_a_far_row_goes_by_that_machine_and_a_note_says_what_stays() {
+    fn space_w_m_on_a_far_row_goes_by_that_machine_and_a_note_says_what_stays() {
         let mut host = machines();
         let Reached::Host(there) = host.remotes[0].reached.as_mut().unwrap() else {
             panic!("nixos is reached");
@@ -21070,7 +21189,7 @@ mod tests {
         sidebar.light(Spot::Remote(nixos(), place));
         let now = moment(160_000);
         let on = Machine::Remote(nixos());
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let number = sidebar.open().expect("the menu").number();
         let dir = Dir::parse("/w/b").unwrap();
         let asks = Asked::Prunes {
@@ -21115,7 +21234,7 @@ mod tests {
         assert_eq!(sidebar.pruned(number, changed), Asked::Nothing);
         let note = "menu: nothing deleted: what would go changed";
         assert_eq!(sidebar.notices.newest(), Some(note));
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let number = sidebar.open().expect("the menu").number();
         sidebar.key(&char('m'), now);
         sidebar.prunes(number, Ok(plan.clone()));
@@ -21154,7 +21273,7 @@ mod tests {
             sidebar.notices.newest(),
             Some("menu: it may have deleted some worktrees: timed out")
         );
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let number = sidebar.open().expect("the menu").number();
         sidebar.key(&char('m'), now);
         sidebar.focus(Keys::Terminal, test_wall());
@@ -21236,7 +21355,7 @@ mod tests {
         };
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(sidebar.key(&enter, moment(160_000)), there);
-        type_in(&mut sidebar, "mt");
+        type_in(&mut sidebar, " t");
         let on = Machine::Remote(nixos());
         let dir = directory("/w/b");
         let folder = Box::new(Folder {
@@ -21510,7 +21629,7 @@ mod tests {
         sidebar.hear(host);
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Remote(nixos(), view_of("main", 20, 1)));
-        type_in(&mut sidebar, "mt");
+        type_in(&mut sidebar, " t");
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         let lines = screen(&mut sidebar, true, 120, 16);
         let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
@@ -21531,7 +21650,7 @@ mod tests {
             worktree: tab_of(20, 0),
         };
         sidebar.light(Spot::Remote(nixos(), Place::Worktree(place.clone())));
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         let lines = screen(&mut sidebar, true, 120, 16);
         let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
@@ -21562,7 +21681,7 @@ mod tests {
             let (project, worktree) = (project_row("main", 20), tab_of(20, 0));
             let place = WorktreePlace { project, worktree };
             sidebar.light(Spot::Remote(nixos(), Place::Worktree(place)));
-            type_in(&mut sidebar, "mw");
+            type_in(&mut sidebar, " w");
             assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
             host.remotes[0] = remote("nixos", down(100));
             sidebar.hear(host);
@@ -21648,7 +21767,7 @@ mod tests {
     }
 
     #[test]
-    fn m_w_n_on_a_worktree_makes_a_branch_s_in_its_project_on_its_machine() {
+    fn space_w_n_on_a_worktree_makes_a_branch_s_in_its_project_on_its_machine() {
         let mut sidebar = fresh();
         sidebar.hear(machines());
         sidebar.focus(Keys::Sidebar, test_wall());
@@ -21657,7 +21776,7 @@ mod tests {
             worktree: tab_of(id, 0),
         };
         sidebar.light(Spot::Local(Place::Worktree(tab(10))));
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let (project, branch) = (ProjectId::of(10).unwrap(), Branch::parse("feat").unwrap());
         let made = Asked::NewWorktree {
             on: Machine::Local,
@@ -21666,7 +21785,7 @@ mod tests {
         };
         assert_eq!(branched(&mut sidebar, "feat"), made);
         sidebar.light(Spot::Remote(nixos(), Place::Worktree(tab(20))));
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         let (project, branch) = (ProjectId::of(20).unwrap(), Branch::parse("feat").unwrap());
         let far = Asked::NewWorktree {
             on: Machine::Remote(nixos()),
@@ -21677,7 +21796,7 @@ mod tests {
     }
 
     #[test]
-    fn m_w_n_in_a_folder_says_its_one_worktree_is_its_own_and_asks_no_branch() {
+    fn space_w_n_in_a_folder_says_its_one_worktree_is_its_own_and_asks_no_branch() {
         let mut sidebar = fresh();
         let own = worktree_of(31, "notes", "/w/notes", &[]);
         let mut notes = a_project(8, "notes", Vec::new());
@@ -21697,7 +21816,7 @@ mod tests {
             worktree,
         };
         sidebar.light(Spot::Local(Place::Worktree(place)));
-        type_in(&mut sidebar, "mw");
+        type_in(&mut sidebar, " w");
         assert_eq!(sidebar.key(&char('n'), moment(160_000)), Asked::Nothing);
         assert!(sidebar.open().is_none(), "no box asks for a branch");
         let said = sidebar.notices.newest();
@@ -21751,14 +21870,14 @@ mod tests {
         sidebar.hear(machines());
         sidebar.focus(Keys::Sidebar, test_wall());
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        type_in(&mut sidebar, "mma");
+        type_in(&mut sidebar, " ma");
         assert_eq!(sidebar.paste("me@vps\n", test_wall()), Asked::Nothing);
         assert_eq!(
             sidebar.key(&enter, moment(160_000)),
             Asked::Ssh("me@vps".parse().unwrap())
         );
         let link = "https://github.com/lorenzolfm/lune/pull/5";
-        type_in(&mut sidebar, "mma");
+        type_in(&mut sidebar, " ma");
         assert_eq!(sidebar.paste(link, test_wall()), Asked::Nothing);
         assert_eq!(
             sidebar.key(&enter, moment(160_000)),
@@ -21826,7 +21945,7 @@ mod tests {
         let mut sidebar = fresh();
         sidebar.hear(machines());
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "mma-x");
+        type_in(&mut sidebar, " ma-x");
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(sidebar.key(&enter, moment(160_000)), Asked::Nothing);
         let lines = screen(&mut sidebar, true, 32, 26);
@@ -21850,7 +21969,7 @@ mod tests {
             sidebar.lit_spot().cloned(),
             Some(Spot::Machine(Machine::Remote(vps)))
         );
-        type_in(&mut sidebar, "mm");
+        type_in(&mut sidebar, " m");
         let forget = Asked::Forget("me@vps".parse().unwrap());
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), forget);
     }
@@ -23084,7 +23203,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "Gk");
         let first = sidebar.lit_spot().cloned();
-        type_in(&mut sidebar, "mc");
+        type_in(&mut sidebar, " c");
         let Asked::Printed { menu: reading, .. } = sidebar.key(&char('f'), moment(160_000)) else {
             panic!("reading did not start");
         };
@@ -23181,7 +23300,7 @@ mod tests {
         assert_eq!(sidebar.key(&char('x'), moment(163_100)), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), None, "x dismisses the notice");
 
-        type_in(&mut sidebar, "Gmc");
+        type_in(&mut sidebar, "G c");
         let Asked::Printed { .. } = sidebar.key(&char('f'), moment(163_200)) else {
             panic!("sidebar reading did not start");
         };
@@ -23299,7 +23418,7 @@ mod tests {
         };
         sidebar.hear(shells(ended("cargo test", Some(101), 3000)));
         sidebar.focus(Keys::Sidebar, test_wall());
-        type_in(&mut sidebar, "Gmc");
+        type_in(&mut sidebar, "G c");
         let Asked::Printed { menu: number, .. } = sidebar.key(&char('f'), moment(160_000)) else {
             panic!("reading did not start");
         };
@@ -23427,7 +23546,7 @@ mod tests {
         sidebar.place(framed);
         step_onto_its_first_view(&mut sidebar);
 
-        assert_eq!(sidebar.key(&char('m'), now), Asked::Nothing);
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
         assert!(sidebar.open().is_some());
         let menu_top = sidebar.viewport.laid().unwrap().notes_y;
         assert!(
@@ -23451,7 +23570,7 @@ mod tests {
         );
         let _ = sidebar.mouse(mouse(MouseEventKind::Up(left), 5, menu_top + 2), wall);
 
-        assert_eq!(sidebar.key(&char('m'), now), Asked::Nothing);
+        assert_eq!(sidebar.key(&char(' '), now), Asked::Nothing);
         assert!(sidebar.open().is_some());
         let menu_top = sidebar.viewport.laid().unwrap().notes_y;
         assert_eq!(
