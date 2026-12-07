@@ -194,8 +194,38 @@ pub struct FlowInfo {
     pub stage_skill: Option<FlowLabel>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Normal,
+    Insert,
+    Locked,
+}
+
+impl Mode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Insert => "INSERT",
+            Mode::Locked => "LOCKED",
+        }
+    }
+
+    #[must_use]
+    const fn style(self) -> Style {
+        let fg = match self {
+            Mode::Normal => ACCENT,
+            Mode::Insert => moonlight::GREEN,
+            Mode::Locked => moonlight::PEACH,
+        };
+        Style::new().fg(fg).add_modifier(Modifier::BOLD)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub mode: Mode,
     pub sidebar_focused: bool,
     pub sidebar_collapsed: bool,
     pub away: bool,
@@ -651,7 +681,11 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
 }
 
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(MOON, luneta_style(snapshot))];
+    let mut spans = vec![
+        Span::styled(MOON, luneta_style(snapshot)),
+        Span::raw(" "),
+        Span::styled(snapshot.mode.label(), snapshot.mode.style()),
+    ];
     if !policy.tier().show_tallies() || !snapshot.sidebar_collapsed {
         return spans;
     }
@@ -1277,6 +1311,7 @@ mod tests {
         )
         .unwrap();
         Snapshot {
+            mode: Mode::Insert,
             sidebar_focused: false,
             sidebar_collapsed: false,
             away: false,
@@ -1329,12 +1364,12 @@ mod tests {
     fn full_status_bar_renders_all_segments_rule_colors_and_link_spots() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let snapshot = full_snapshot(wall);
-        let area = Rect::new(0, 0, 140, 1);
+        let area = Rect::new(0, 0, 148, 1);
         let mut buffer = Buffer::empty(area);
 
         let (spots, cadence) = draw(&mut buffer, area, &snapshot, SpinnerFrame::F2, wall);
         let rendered = row_text(&buffer, area);
-        assert!(rendered.contains("☾ › "), "{rendered}");
+        assert!(rendered.contains("☾ INSERT › "), "{rendered}");
         assert!(rendered.contains("Opus 4.7 · high"), "{rendered}");
         assert!(
             rendered.contains(" › lune › statusbar !⇡ +12 -3 !334✓ #1018 › "),
@@ -1574,6 +1609,7 @@ mod tests {
         )
         .unwrap();
         let snapshot = Snapshot {
+            mode: Mode::Insert,
             sidebar_focused: false,
             sidebar_collapsed: true,
             away: false,
@@ -1612,7 +1648,7 @@ mod tests {
         let (_, cadence) = draw(&mut buffer, area, &snapshot, SpinnerFrame::F5, wall);
         let rendered = row_text(&buffer, area);
         assert!(
-            rendered.contains("☾ ●2 •1 ⠋3 › vps:lune › main (feat)"),
+            rendered.contains("☾ INSERT ●2 •1 ⠋3 › vps:lune › main (feat)"),
             "{rendered}"
         );
         assert!(rendered.contains("5h 62% 1h30m"), "{rendered}");
@@ -1954,7 +1990,7 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &with_age, SpinnerFrame::F2, wall);
         let row = row_text(&buffer, area);
-        assert!(row.contains("☾ › ⠹ 3m › ⏸ 1/2 review"), "{row}");
+        assert!(row.contains("☾ NORMAL › ⠹ 3m › ⏸ 1/2 review"), "{row}");
 
         let without_age = Snapshot {
             view: Some(ViewInfo {
@@ -1972,6 +2008,32 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &without_age, SpinnerFrame::F2, wall);
         let row = row_text(&buffer, area);
-        assert!(row.contains("☾ › ⠹ › ⏸ 1/2 review"), "{row}");
+        assert!(row.contains("☾ NORMAL › ⠹ › ⏸ 1/2 review"), "{row}");
+    }
+
+    #[test]
+    fn mode_marker_renders_normal_insert_and_locked_with_distinct_colors() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 40, 1);
+        for (mode, label, colour) in [
+            (Mode::Normal, "NORMAL", ACCENT),
+            (Mode::Insert, "INSERT", moonlight::GREEN),
+            (Mode::Locked, "LOCKED", moonlight::PEACH),
+        ] {
+            let snapshot = Snapshot {
+                mode,
+                ..Snapshot::default()
+            };
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let rendered = row_text(&buffer, area);
+            assert!(
+                rendered.contains(&format!("☾ {label}")),
+                "{mode:?}: {rendered}"
+            );
+            let start = rendered.find(label).expect("mode label rendered");
+            let col = u16::try_from(rendered[..start].width()).unwrap();
+            assert_eq!(buffer[(col, 0)].style().fg, Some(colour), "{mode:?}");
+        }
     }
 }

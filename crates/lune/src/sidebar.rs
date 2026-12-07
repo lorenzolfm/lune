@@ -2246,7 +2246,6 @@ pub enum Asked {
     CopyText(Excerpt),
     Log(LogCommand),
     Browse(PageLink),
-    Leave,
     Close {
         on: Machine,
         act: Act,
@@ -4165,10 +4164,6 @@ impl Sidebar {
         self.edit(|state| state.float_menu(context));
     }
 
-    pub fn open_menu_for(&mut self, context: Context) {
-        self.edit(|state| state.open_menu_for(context));
-    }
-
     pub fn open_flash(&mut self, tiles: &flash::RightTiles, return_on_end: FlashReturn) -> bool {
         self.edit(|state| state.open_flash(tiles, return_on_end))
     }
@@ -5206,6 +5201,7 @@ impl SidebarState {
             self.fallback_subscription_usage(usage_machine, harness, last_usage, wall)
         };
         statusbar::Snapshot {
+            mode: statusbar::Mode::Normal,
             sidebar_focused,
             sidebar_collapsed,
             away,
@@ -6574,7 +6570,7 @@ impl SidebarState {
             KeyCode::Left => self.fold(true, wall),
             KeyCode::Right => self.fold(false, wall),
             KeyCode::Enter => return self.go(wall),
-            KeyCode::Esc => return Asked::Leave,
+            KeyCode::Esc => return Asked::Nothing,
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
                 Some(Top::Last) => self.end(true),
@@ -13627,7 +13623,7 @@ mod tests {
         assert_eq!(lit_place(&sidebar), folded);
         let esc = key(KeyCode::Esc);
         assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Nothing);
-        assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Leave);
+        assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Nothing);
     }
 
     #[test]
@@ -17000,7 +16996,7 @@ mod tests {
         sidebar.key(&char('g'), now);
         assert_eq!(sidebar.key(&esc, now), Asked::Nothing);
         assert_eq!(lit_place(&sidebar), Some(tab_view_of("s", 10, 4, 4)));
-        assert_eq!(sidebar.key(&esc, now), Asked::Leave);
+        assert_eq!(sidebar.key(&esc, now), Asked::Nothing);
 
         sidebar.key(&char('g'), now);
         sidebar.key(&char('k'), now);
@@ -17591,7 +17587,7 @@ mod tests {
         assert!(!shows_at(&mut sidebar, now, header));
         assert_eq!(
             sidebar.key(&KeyEvent::from(KeyCode::Esc), now),
-            Asked::Leave
+            Asked::Nothing
         );
 
         sidebar.key(&char('?'), now);
@@ -17610,7 +17606,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 40, 140);
+        let every = screen(&mut sidebar, true, 56, 160);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -17624,6 +17620,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                " Modes",
                 " Move",
                 " Sidebar",
                 " Commands",
@@ -17632,6 +17629,10 @@ mod tests {
             ]
         );
         for line in [
+            " Ctrl Space      Insert to Normal",
+            " Ctrl g          Insert / Locked (per view)",
+            " Ctrl w h/j/k/l  Move views or sidebar (Normal)",
+            " Space           Commands menu (views, diff, log)",
             " g g    First row",
             " z a    Fold or unfold",
             " Space  Commands",
@@ -17643,10 +17644,9 @@ mod tests {
             " g y  Git: Yank PR link",
             " w  Worktree",
             " BS   back a group",
-            " Alt a        Commands menu",
-            " Super k      Command palette",
-            " Super T      Terminal: Revive",
-            " Alt Shift u  Voice: Stop reading",
+            " Super k  Command palette",
+            " Super T  Terminal: Revive",
+            " Alt r    Hold to dictate",
         ] {
             assert!(
                 listed.iter().any(|shown| shown == line),
@@ -17656,6 +17656,10 @@ mod tests {
         assert!(
             !listed.iter().any(|shown| shown == " m      Commands"),
             "m is no longer listed in All keys: {listed:#?}"
+        );
+        assert!(
+            !listed.iter().any(|shown| shown.contains("Alt a")),
+            "Alt a is gone: {listed:#?}"
         );
         assert_eq!(
             every.last().map(String::as_str),
@@ -17670,11 +17674,11 @@ mod tests {
             short[3],
             menu::rule("All keys", &format!("15/{total}"), 39).to_string()
         );
-        assert_eq!(short[4], " Move");
+        assert_eq!(short[4], " Modes");
         sidebar.key(&char('j'), now);
         assert_eq!(
             screen(&mut sidebar, true, 40, 20)[4],
-            " j k    Next row, row before"
+            " Ctrl Space      Insert to Normal"
         );
         for _ in 0..2 * total {
             sidebar.key(&char('j'), now);
@@ -20440,7 +20444,7 @@ mod tests {
         assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Nothing);
         assert_eq!(drawn_rows(&mut sidebar).1, [5, 6]);
         assert_eq!(sidebar.key(&shifted('K'), moment(160_000)), Asked::Nothing);
-        assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Leave);
+        assert_eq!(sidebar.key(&esc, moment(160_000)), Asked::Nothing);
     }
 
     #[test]
@@ -23935,7 +23939,7 @@ mod tests {
         let second_to_last: String = (rows_area.x..rows_area.right() - 1)
             .map(|x| buffer[(x, rows_area.bottom() - 2)].symbol())
             .collect();
-        assert_eq!(second_to_last.trim_end(), " Super k      Command palette");
+        assert_eq!(second_to_last.trim_end(), " Super k  Command palette");
     }
 
     #[test]
@@ -24057,7 +24061,7 @@ mod tests {
         let second_to_last: String = (rows_area.x..rows_area.right() - 1)
             .map(|x| buffer[(x, rows_area.bottom() - 2)].symbol())
             .collect();
-        assert_eq!(second_to_last.trim_end(), " Super k      Command palette");
+        assert_eq!(second_to_last.trim_end(), " Super k  Command palette");
     }
 
     #[test]

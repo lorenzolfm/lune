@@ -3222,7 +3222,7 @@ fn lune_shows_another_machine_s_worktree_types_there_and_opens_a_terminal_beside
         let held = worktrees.find(|it| it.id == worktree);
         held.map_or(0, |it| it.terminals.len())
     };
-    window.send("\x1ba");
+    window.send("\x1b[32;5u ");
     window.spot_of("Terminal");
     window.send("to");
     eventually("t o opens a terminal beside it, there", || {

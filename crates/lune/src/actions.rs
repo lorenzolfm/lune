@@ -7,11 +7,13 @@ use crate::dictation;
 
 pub type Chord = (KeyCode, KeyModifiers);
 
-pub const SWAP: Chord = (KeyCode::Char('a'), KeyModifiers::CONTROL);
+pub const NORMAL: Chord = (KeyCode::Char(' '), KeyModifiers::CONTROL);
 
-pub const COLLAPSE: Chord = (KeyCode::Char('q'), KeyModifiers::CONTROL);
+pub const LOCK: Chord = (KeyCode::Char('g'), KeyModifiers::CONTROL);
 
-pub const MENU: Chord = (KeyCode::Char('a'), KeyModifiers::ALT);
+pub const LEADER: Chord = (KeyCode::Char(' '), KeyModifiers::NONE);
+
+pub const WINDOW: Chord = (KeyCode::Char('w'), KeyModifiers::CONTROL);
 
 pub const PALETTE: Chord = (KeyCode::Char('k'), KeyModifiers::SUPER);
 
@@ -28,8 +30,6 @@ pub const RIGHT: Chord = (KeyCode::Char('l'), KeyModifiers::CONTROL);
 pub const GROW: Chord = (KeyCode::Char('='), KeyModifiers::ALT);
 
 pub const SHRINK: Chord = (KeyCode::Char('-'), KeyModifiers::ALT);
-
-pub const AGENTS: Chord = (KeyCode::Char('b'), KeyModifiers::CONTROL);
 
 pub const PROJECTS: Chord = (KeyCode::Char('o'), KeyModifiers::SUPER);
 
@@ -214,18 +214,16 @@ pub enum Shortcut {
 
 impl Shortcut {
     #[must_use]
-    pub const fn chord(self) -> Chord {
+    pub const fn chord(self) -> Option<Chord> {
         match self {
-            Shortcut::Revive => REVIVE,
-            Shortcut::Worktrees => WORKTREES,
-            Shortcut::Projects => PROJECTS,
-            Shortcut::Agents => AGENTS,
-            Shortcut::ReadAloud => aloud::KEY,
-            Shortcut::StopAloud => aloud::STOPS,
-            Shortcut::Collapse => COLLAPSE,
-            Shortcut::Swap => SWAP,
-            Shortcut::Grow => GROW,
-            Shortcut::Shrink => SHRINK,
+            Shortcut::Revive => Some(REVIVE),
+            Shortcut::Worktrees => Some(WORKTREES),
+            Shortcut::Projects => Some(PROJECTS),
+            Shortcut::ReadAloud => Some(aloud::KEY),
+            Shortcut::StopAloud => Some(aloud::STOPS),
+            Shortcut::Grow => Some(GROW),
+            Shortcut::Shrink => Some(SHRINK),
+            Shortcut::Agents | Shortcut::Collapse | Shortcut::Swap => None,
         }
     }
 }
@@ -349,6 +347,8 @@ actions! {
     ViewDown,
     ViewUp,
     ViewRight,
+    NormalMode,
+    LockMode,
     Menu,
     Palette,
     Dictate,
@@ -744,13 +744,7 @@ impl Action {
                 "Wake",
                 &["resume", "unhibernate", "start"],
             ),
-            Action::Agents => sub_chord(
-                Domain::Agent,
-                's',
-                AGENTS,
-                "Switch",
-                &["finder", "jump", "claude"],
-            ),
+            Action::Agents => sub(Domain::Agent, 's', "Switch", &["finder", "jump", "claude"]),
             Action::SearchSkills => sub(
                 Domain::Agent,
                 '/',
@@ -831,20 +825,8 @@ impl Action {
                 &["arrange", "terminals"],
             ),
             Action::ShowPanes => sub(Domain::Layout, 'p', "Show as panes", &["arrange", "split"]),
-            Action::Collapse => sub_chord(
-                Domain::Layout,
-                'c',
-                COLLAPSE,
-                "Collapse sidebar",
-                &["hide", "fold"],
-            ),
-            Action::Swap => sub_chord(
-                Domain::Layout,
-                's',
-                SWAP,
-                "Swap focus",
-                &["sidebar", "switch"],
-            ),
+            Action::Collapse => sub(Domain::Layout, 'c', "Collapse sidebar", &["hide", "fold"]),
+            Action::Swap => sub(Domain::Layout, 's', "Swap focus", &["sidebar", "switch"]),
             Action::Grow => sub_chord(Domain::Layout, '+', GROW, "Grow", &["resize", "bigger"]),
             Action::Shrink => sub_chord(
                 Domain::Layout,
@@ -916,7 +898,9 @@ impl Action {
             Action::ViewDown => global("Focus below", &["move", "pane"], DOWN),
             Action::ViewUp => global("Focus above", &["move", "pane"], UP),
             Action::ViewRight => global("Focus right, or next worktree", &["move", "pane"], RIGHT),
-            Action::Menu => global("Commands menu", &["which-key", "actions"], MENU),
+            Action::NormalMode => global("Normal mode", &["leave", "insert", "escape"], NORMAL),
+            Action::LockMode => global("Lock or unlock view", &["toggle", "vim", "pass"], LOCK),
+            Action::Menu => global("Commands menu", &["which-key", "actions", "leader"], LEADER),
             Action::Palette => global("Command palette", &["actions", "run"], PALETTE),
             Action::Dictate => global("Hold to dictate", &["voice", "speech"], dictation::KEY),
         }
@@ -1194,13 +1178,14 @@ const _: () = {
             assert!(pasted_key(key), "a pasted action uses a Pasted key");
         }
         if let Some(shortcut) = action.shortcut() {
-            let Some(chord) = action.chord() else {
-                panic!("every shortcut action lists its chord");
-            };
-            assert!(
-                chord_eq(chord, shortcut.chord()),
-                "action shortcut matches its listed chord"
-            );
+            match (action.chord(), shortcut.chord()) {
+                (Some(chord), Some(expected)) => assert!(
+                    chord_eq(chord, expected),
+                    "action shortcut matches its listed chord"
+                ),
+                (None, None) => {}
+                _ => panic!("action chord matches its shortcut chord"),
+            }
         } else if action.domain().is_some() {
             assert!(
                 action.chord().is_none(),

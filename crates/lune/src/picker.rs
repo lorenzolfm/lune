@@ -237,7 +237,6 @@ impl List {
         match chord {
             actions::PALETTE => Some(List::Actions),
             actions::WORKTREES => Some(List::Worktrees),
-            actions::AGENTS => Some(List::Agents),
             actions::PROJECTS => Some(List::Projects),
             _ => None,
         }
@@ -7380,12 +7379,12 @@ mod tests {
         );
         assert!(shown[0].ends_with('▸'), "groups end with ▸: {}", shown[0]);
         assert!(
-            shown[5].ends_with("Alt a a"),
+            shown[5].ends_with("Space a"),
             "direct leaves show their shortcut: {}",
             shown[5]
         );
         assert!(
-            shown[14].ends_with("Alt a q"),
+            shown[14].ends_with("Space q"),
             "Quit is a direct leaf: {}",
             shown[14]
         );
@@ -7420,7 +7419,7 @@ mod tests {
         );
         assert_eq!(
             keyed_action(&picker),
-            ("Open".to_owned(), "Alt a t o".to_owned())
+            ("Open".to_owned(), "Space t o".to_owned())
         );
 
         typed(&mut picker, "rev");
@@ -7460,7 +7459,7 @@ mod tests {
     #[test]
     fn sub_actions_show_origin_shortcuts_and_direct_leaves_execute_immediately() {
         for (origin, expected_open, expected_quit) in [
-            (Origin::Views, "Alt a t o", "Alt a q"),
+            (Origin::Views, "Space t o", "Space q"),
             (Origin::Sidebar, "Space t o", "q"),
         ] {
             let mut picker = palette(origin);
@@ -7786,7 +7785,7 @@ mod tests {
 
     #[test]
     fn from_a_view_the_palette_lists_unread_pr_actions_and_open_unopened_with_origin_keys() {
-        for (origin, expected_unread) in [(Origin::Views, "Alt a t m"), (Origin::Sidebar, "u")] {
+        for (origin, expected_unread) in [(Origin::Views, "Space t m"), (Origin::Sidebar, "u")] {
             let mut picker = palette(origin);
             typed(&mut picker, "unread");
             let (_, lit) = shown_actions(&picker);

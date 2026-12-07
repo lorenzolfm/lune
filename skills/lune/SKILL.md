@@ -108,9 +108,12 @@ terminal instead.
 Past what `start` and `rebase` open, the worktrees `prune` deletes, and what
 `terminate` ends and forgets, no command opens, closes, moves or renames a terminal,
 a worktree's row or a project, and only `start` takes the user anywhere.
-The user does those in lune, whose which-key menu (`Alt a`, or `Space` in the
-sidebar) and two-step command palette (`Super k`) share the same domain-first
-commands. When they ask you for one, tell them which:
+The user does those in lune, whose which-key menu (`Space` in the sidebar, or
+in Normal on a view, review, diff panel or log after `Ctrl Space`) and two-step
+command palette (`Super k`) share the same domain-first commands. `Ctrl g`
+locks or unlocks a terminal view so only `Ctrl g` and Super chords reach lune,
+and `Space l c` collapses the sidebar. When they ask you for one, tell them
+which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
   first, then the clones `wt clone` made that are no project yet, and takes a
@@ -128,7 +131,7 @@ commands. When they ask you for one, tell them which:
 - "Agent" (`c`) opens "New" (`c n`), a terminal running the picked agent with
   no prompt where "Open" (`t o`) would open a shell, starts "/tigerstyle"
   (`c t`) or "/make-illegal-states-unrepresentable" (`c m`), searches any
-  other skill with "Search skills…" (`c /`), switches agents (`Ctrl b` /
+  other skill with "Search skills…" (`c /`), switches agents (`Space c s` /
   `c s`), or runs "Fix last command" (`c f`) / "Explain last command" (`c e`).
   `Tab` in the group picks another agent for all of these but Switch.
   "Review" (`r`) opens "Diff" (`r d`), runs "/thermo-nuclear-review" (`r t`),

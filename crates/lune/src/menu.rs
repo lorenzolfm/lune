@@ -195,7 +195,7 @@ pub(crate) const MOVES: [(Label, &str); 12] = [
     (Label::code(KeyCode::Enter), "Go to the row"),
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
-    (Label::code(KeyCode::Esc), "Back to the terminal"),
+    (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -2191,6 +2191,8 @@ impl Context {
             | Action::ViewDown
             | Action::ViewUp
             | Action::ViewRight
+            | Action::NormalMode
+            | Action::LockMode
             | Action::Menu
             | Action::Palette
             | Action::Dictate => return None,
@@ -2353,7 +2355,7 @@ pub fn spelled(action: Action, origin: Origin) -> String {
     {
         return key.to_string();
     }
-    let (code, modifiers) = actions::MENU;
+    let (code, modifiers) = actions::LEADER;
     let menu = Label::Key(code, modifiers);
     let sidebar_menu = Label::char(SIDEBAR_MENU);
     match (action.placement(), origin) {
@@ -2383,7 +2385,7 @@ pub fn spelled_leaf(domain: Domain, action: Action, origin: Origin) -> String {
     {
         return key.to_string();
     }
-    let (code, modifiers) = actions::MENU;
+    let (code, modifiers) = actions::LEADER;
     let menu = Label::Key(code, modifiers);
     let sidebar_menu = Label::char(SIDEBAR_MENU);
     match origin {
@@ -5147,7 +5149,7 @@ impl KeysRow {
 }
 
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 5] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 6] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -5155,6 +5157,31 @@ impl AllKeys {
             };
             keys.iter().map(row).collect()
         };
+        let chord_row = |(code, modifiers): actions::Chord, does: &str| KeysRow {
+            keys: Label::Key(code, modifiers).to_string(),
+            does: does.to_owned(),
+        };
+        let modes = vec![
+            chord_row(actions::NORMAL, "Insert to Normal"),
+            chord_row(actions::LOCK, "Insert / Locked (per view)"),
+            KeysRow {
+                keys: "i / a / Enter".to_owned(),
+                does: "Normal on view to Insert (or Locked)".to_owned(),
+            },
+            KeysRow {
+                keys: "Ctrl w h/j/k/l".to_owned(),
+                does: "Move views or sidebar (Normal)".to_owned(),
+            },
+            KeysRow {
+                keys: "Ctrl h/j/k/l".to_owned(),
+                does: "Move views or sidebar (Normal)".to_owned(),
+            },
+            chord_row(actions::LEADER, "Commands menu (views, diff, log)"),
+            chord_row(actions::GROW, "Layout: Grow (Normal)"),
+            chord_row(actions::SHRINK, "Layout: Shrink (Normal)"),
+            chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
+            chord_row(crate::images::KEY, "Paste image (Insert)"),
+        ];
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: command.key().to_string(),
             does: command.name().to_owned(),
@@ -5175,17 +5202,34 @@ impl AllKeys {
         }
         commands.extend(named(&MENU_MOVES));
         let pasted = Action::pasted().map(|(action, key)| KeysRow::of(action, key.to_string()));
-        let anywhere = Action::anywhere().map(|(action, (code, modifiers))| {
-            let does = match action.domain() {
-                Some(domain) => format!("{}: {}", domain.name(), action.name()),
-                None => action.name().to_owned(),
-            };
-            KeysRow {
-                keys: Label::Key(code, modifiers).to_string(),
-                does,
-            }
-        });
+        let anywhere = Action::anywhere()
+            .filter(|(action, _)| {
+                !matches!(
+                    action,
+                    Action::NormalMode
+                        | Action::LockMode
+                        | Action::Menu
+                        | Action::ViewLeft
+                        | Action::ViewDown
+                        | Action::ViewUp
+                        | Action::ViewRight
+                        | Action::Grow
+                        | Action::Shrink
+                        | Action::StopAloud
+                )
+            })
+            .map(|(action, (code, modifiers))| {
+                let does = match action.domain() {
+                    Some(domain) => format!("{}: {}", domain.name(), action.name()),
+                    None => action.name().to_owned(),
+                };
+                KeysRow {
+                    keys: Label::Key(code, modifiers).to_string(),
+                    does,
+                }
+            });
         [
+            ("Modes", modes),
             ("Move", named(&MOVES)),
             ("Sidebar", sidebar.collect()),
             ("Commands", commands),

@@ -430,6 +430,14 @@ impl Layout {
         self.reviews.values().any(ReviewPane::is_loading)
     }
 
+    fn review_searching(&self) -> bool {
+        self.reviews()
+            && self
+                .focused()
+                .and_then(|view| self.reviews.get(&view))
+                .is_some_and(ReviewPane::is_searching)
+    }
+
     fn closes(&mut self, key: &KeyEvent, input: u64) -> Option<ViewId> {
         assert!(
             self.welcomes() || self.reviews(),
@@ -1721,6 +1729,10 @@ impl Viewed {
         self.layout.review_needs_load()
     }
 
+    pub fn review_searching(&self) -> bool {
+        self.layout.review_searching()
+    }
+
     #[must_use]
     pub fn focused_sleeping(&self) -> Option<ViewId> {
         let view = self.layout.laid()?.focused()?;
@@ -1899,6 +1911,9 @@ impl Viewed {
     }
 
     fn reach(&self) -> Result<Reach, String> {
+        let Some(folder) = self.folder.as_ref() else {
+            return Err(NO_LUNED.to_owned());
+        };
         let destination = match self.at() {
             Where::Here { runs_in } => {
                 let socket = luned::mux::own::server::socket();
@@ -1906,9 +1921,6 @@ impl Viewed {
                 return Ok(Reach::Mux { socket, runs_in });
             }
             Where::On(destination) => destination,
-        };
-        let Some(folder) = self.folder.as_ref() else {
-            return Err(NO_LUNED.to_owned());
         };
         match folder::open(folder.as_path()) {
             Ok(Some(luned)) => Ok(Reach::On { luned, destination }),
@@ -2246,6 +2258,22 @@ impl Viewed {
         if self.layout.phone_controlled().is_none() {
             self.type_focused(typed::Event::Focus(api::Focus { focused }));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_unsent_keys(&mut self) -> Vec<api::Key> {
+        self.layout
+            .take_unsent(Some(()), Instant::now())
+            .map(|((), _, events)| {
+                events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        typed::Event::Key(key) => Some(key),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, at: Spot, width: u16) -> Option<WorktreeId> {
