@@ -177,8 +177,10 @@ fn collect_ports(
     by_pid: &std::collections::HashMap<u32, Vec<ListeningSocket>>,
     mut comm_of: impl FnMut(u32) -> Option<String>,
 ) -> Vec<ListeningPort> {
+    assert!(terminal_pids.len() <= TERMINALS_SCAN_MAX);
     let mut dedup: BTreeMap<(Port, TerminalKey), ListeningPort> = BTreeMap::new();
     for (terminal, pids) in terminal_pids {
+        assert!(pids.len() <= PROCESSES_PER_TERMINAL_MAX);
         for &pid in pids {
             let Some(sockets) = by_pid.get(&pid.get()) else {
                 continue;

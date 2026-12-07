@@ -34,9 +34,11 @@ use crate::log;
 use crate::remote::{Bridges, Destination};
 use crate::tasks::AbortOnDrop;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
+
+const TUNNEL_GATE_RETRIES_MAX: usize = 8;
 
 const CONNECTION_CHANNEL_FRAMES_MAX: usize = TUNNEL_PENDING_FRAMES_MAX + 1;
 
@@ -45,8 +47,9 @@ const TUNNEL_OUTGOING_FRAMES_MAX: usize = TUNNEL_PENDING_FRAMES_MAX * 2;
 const TUNNEL_CONTROL_FRAMES_MAX: usize = TUNNEL_CONNECTIONS_MAX * 3;
 
 const _: () = {
-    assert!(!CONNECT_TIMEOUT.is_zero());
-    assert!(OPEN_TIMEOUT.as_millis() > CONNECT_TIMEOUT.as_millis());
+    assert!(!TUNNEL_CONNECT_TIMEOUT.is_zero());
+    assert!(TUNNEL_OPEN_TIMEOUT.as_millis() > TUNNEL_CONNECT_TIMEOUT.as_millis());
+    assert!(TUNNEL_GATE_RETRIES_MAX > 0);
     assert!(CONNECTION_CHANNEL_FRAMES_MAX > TUNNEL_PENDING_FRAMES_MAX);
     assert!(TUNNEL_OUTGOING_FRAMES_MAX >= TUNNEL_PENDING_FRAMES_MAX);
     assert!(TUNNEL_CONTROL_FRAMES_MAX >= TUNNEL_CONNECTIONS_MAX * 2);
@@ -64,6 +67,32 @@ pub struct OpenSpec {
 }
 
 impl OpenSpec {
+    pub fn parse_api(raw: &OpenForwardRequest) -> Result<Self, String> {
+        let destination: Destination = raw.destination.parse()?;
+        let remote_port = Port::of_api(raw.remote_port)?;
+        let remote_host = match raw.remote_host.as_deref() {
+            Some(host) => RemoteHost::parse(host)?,
+            None => RemoteHost::localhost(),
+        };
+        let local_port = raw.local_port.map(Port::of_api).transpose()?;
+        let bind_address = raw
+            .bind_address
+            .as_deref()
+            .map(BindAddress::parse)
+            .transpose()?;
+        let process_name = raw.process_name.as_deref().and_then(SafeLabel::clean);
+        let terminal = raw.terminal.as_ref().map(TerminalKey::of).transpose()?;
+        Ok(Self {
+            destination,
+            remote_host,
+            remote_port,
+            local_port,
+            bind_address,
+            process_name,
+            terminal,
+        })
+    }
+
     #[must_use]
     pub fn to_api(&self) -> OpenForwardRequest {
         OpenForwardRequest {
@@ -122,17 +151,49 @@ pub enum CloseTarget {
 }
 
 impl CloseTarget {
+    pub fn parse_api(raw: &crate::api::CloseForwardRequest) -> Result<Self, String> {
+        use crate::api::close_forward_request::Target;
+        match raw.target.as_ref() {
+            Some(Target::Id(id)) => {
+                let id = NonZeroU64::new(*id).ok_or_else(|| "forward id cannot be 0".to_owned())?;
+                Ok(CloseTarget::Id(id))
+            }
+            Some(Target::ByPort(by_port)) => {
+                let destination = by_port
+                    .destination
+                    .as_deref()
+                    .map(str::parse::<Destination>)
+                    .transpose()?;
+                let port = Port::of_api(by_port.port)?;
+                Ok(CloseTarget::ByPort { destination, port })
+            }
+            Some(Target::All(all)) => {
+                let destination = all
+                    .destination
+                    .as_deref()
+                    .map(str::parse::<Destination>)
+                    .transpose()?;
+                Ok(CloseTarget::All { destination })
+            }
+            None => Err("close_forward target is required".to_owned()),
+        }
+    }
+
     #[must_use]
     pub fn to_api(&self) -> crate::api::CloseForwardRequest {
         use crate::api::close_forward_request::{All, ByPort, Target};
         let target = match self {
             CloseTarget::Id(id) => Target::Id(id.get()),
             CloseTarget::ByPort { destination, port } => Target::ByPort(ByPort {
-                destination: destination.as_ref().map(|dest| dest.as_str().to_owned()),
+                destination: destination
+                    .as_ref()
+                    .map(|destination| destination.as_str().to_owned()),
                 port: port.to_api(),
             }),
             CloseTarget::All { destination } => Target::All(All {
-                destination: destination.as_ref().map(|dest| dest.as_str().to_owned()),
+                destination: destination
+                    .as_ref()
+                    .map(|destination| destination.as_str().to_owned()),
             }),
         };
         crate::api::CloseForwardRequest {
@@ -314,6 +375,15 @@ pub struct PrioritizedStream<T> {
     data: mpsc::Receiver<T>,
     control_closed: bool,
     data_closed: bool,
+    driver: Option<AbortOnDrop<()>>,
+}
+
+impl<T> PrioritizedStream<T> {
+    fn with_driver(mut self, driver: AbortOnDrop<()>) -> Self {
+        assert!(self.driver.is_none());
+        self.driver = Some(driver);
+        self
+    }
 }
 
 impl<T> Stream for PrioritizedStream<T> {
@@ -338,6 +408,8 @@ impl<T> Stream for PrioritizedStream<T> {
         if this.control_closed && this.data_closed {
             Poll::Ready(None)
         } else {
+            assert!(!this.control_closed);
+            assert!(this.data_closed);
             Poll::Pending
         }
     }
@@ -377,16 +449,19 @@ impl<T> TunnelSender<T> {
                 data: data_rx,
                 control_closed: false,
                 data_closed: false,
+                driver: None,
             },
         )
     }
 
-    async fn send_data(&self, frame: T) -> Result<(), ()> {
-        self.data.send(frame).await.map_err(|_| ())
+    #[must_use]
+    async fn send_data(&self, frame: T) -> bool {
+        self.data.send(frame).await.is_ok()
     }
 
-    async fn send_control(&self, frame: T) -> Result<(), ()> {
-        self.control.send(frame).await.map_err(|_| ())
+    #[must_use]
+    async fn send_control(&self, frame: T) -> bool {
+        self.control.send(frame).await.is_ok()
     }
 
     fn try_send_control(&self, frame: T) -> Result<(), ControlSendError> {
@@ -530,11 +605,11 @@ enum ClientInput {
     HalfClose,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ClientWriterEnd {
     RemoteHalfClosed,
     RemoteClosed,
-    LocalWriteFailed,
+    LocalWriteFailed(String),
 }
 
 enum ClientWriterTask {
@@ -564,6 +639,7 @@ impl ClientWriterTask {
 
 enum ClientReadLoopEnd {
     Done,
+    Failed(String),
     AbortWriter,
     DrainWriter,
     LocalHalfClosed,
@@ -636,7 +712,7 @@ fn parse_server_frame(message: TunnelFromServer) -> Result<ParsedServerFrame, Fr
                     connection_id: None,
                     reason,
                 })?;
-            let error = closed.error.filter(|msg| !msg.is_empty());
+            let error = closed.error.filter(|message| !message.is_empty());
             Ok(ParsedServerFrame::Close {
                 connection_id,
                 error,
@@ -830,9 +906,100 @@ impl State {
     }
 }
 
+#[derive(Default)]
+struct PendingPublish {
+    latest: Option<ForwardsSnapshot>,
+    flushing: bool,
+}
+
+struct CorePublisher {
+    core: SyncSender<CoreCommand>,
+    pending: Mutex<PendingPublish>,
+}
+
+impl CorePublisher {
+    fn new(core: SyncSender<CoreCommand>) -> Self {
+        Self {
+            core,
+            pending: Mutex::new(PendingPublish::default()),
+        }
+    }
+
+    fn publish(self: &Arc<Self>, snapshot: ForwardsSnapshot) {
+        assert!(snapshot.revision > 0);
+        assert!(snapshot.forwards.len() <= FORWARDS_MAX);
+        let needs_flush = {
+            let mut pending = locked(&self.pending);
+            if !pending.flushing && pending.latest.is_none() {
+                match self.core.try_send(CoreCommand::Forwards(snapshot)) {
+                    Ok(()) => return,
+                    Err(SyncTrySendError::Full(command)) => {
+                        let CoreCommand::Forwards(returned) = command else {
+                            unreachable!("try_send was given CoreCommand::Forwards");
+                        };
+                        pending.latest = Some(returned);
+                        pending.flushing = true;
+                        true
+                    }
+                    Err(SyncTrySendError::Disconnected(_)) => {
+                        log::say("forwards: failed to notify core: channel disconnected");
+                        return;
+                    }
+                }
+            } else {
+                if pending
+                    .latest
+                    .as_ref()
+                    .is_none_or(|existing| snapshot.revision > existing.revision)
+                {
+                    pending.latest = Some(snapshot);
+                }
+                if pending.flushing {
+                    false
+                } else {
+                    pending.flushing = true;
+                    true
+                }
+            }
+        };
+        if !needs_flush {
+            return;
+        }
+        let publisher = Arc::clone(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || publisher.flush_pending());
+        } else {
+            publisher.flush_pending();
+        }
+    }
+
+    fn flush_pending(&self) {
+        loop {
+            let next = {
+                let mut pending = locked(&self.pending);
+                assert!(pending.flushing);
+                let Some(snapshot) = pending.latest.take() else {
+                    pending.flushing = false;
+                    return;
+                };
+                snapshot
+            };
+            assert!(next.revision > 0);
+            assert!(next.forwards.len() <= FORWARDS_MAX);
+            if let Err(error) = self.core.send(CoreCommand::Forwards(next)) {
+                let mut pending = locked(&self.pending);
+                pending.latest = None;
+                pending.flushing = false;
+                log::say(&format!("forwards: failed to notify core: {error}"));
+                return;
+            }
+        }
+    }
+}
+
 pub struct Forwards {
     bridges: Arc<Bridges>,
-    core: SyncSender<CoreCommand>,
+    publisher: Arc<CorePublisher>,
     active: Arc<AtomicBool>,
     open_gate: tokio::sync::Mutex<()>,
     state: Mutex<State>,
@@ -847,7 +1014,7 @@ impl Forwards {
     ) -> Self {
         Self {
             bridges,
-            core,
+            publisher: Arc::new(CorePublisher::new(core)),
             active,
             open_gate: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
@@ -948,7 +1115,11 @@ impl Forwards {
         let (closed, snapshot) = {
             let mut state = locked(&self.state);
             let closed = state.retain_forwards(|entry| !matches_close_target(entry, target));
+            assert!(closed <= FORWARDS_MAX);
             let snapshot = (closed > 0).then(|| self.commit_locked(&mut state));
+            if closed > 0 {
+                assert!(snapshot.is_some());
+            }
             (
                 u32::try_from(closed).expect("closed count is bounded by FORWARDS_MAX"),
                 snapshot,
@@ -1011,68 +1182,66 @@ impl Forwards {
             .revision
             .checked_add(1)
             .expect("forwards revision never overflows u64");
-        self.active
-            .store(!state.by_destination.is_empty(), Ordering::Release);
+        let forwards = snapshot_locked(state);
+        let has_forwards = !state.by_destination.is_empty();
+        assert!(state.revision > 0);
+        assert_eq!(has_forwards, !forwards.is_empty());
+        self.active.store(has_forwards, Ordering::Release);
         ForwardsSnapshot {
             revision: state.revision,
-            forwards: snapshot_locked(state),
+            forwards,
         }
     }
 
     fn publish(&self, snapshot: ForwardsSnapshot) {
-        assert!(snapshot.forwards.len() <= FORWARDS_MAX);
-        match self.core.try_send(CoreCommand::Forwards(snapshot)) {
-            Ok(()) => {}
-            Err(SyncTrySendError::Full(command)) => {
-                let core = self.core.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn_blocking(move || {
-                        if let Err(error) = core.send(command) {
-                            log::say(&format!("forwards: failed to notify core: {error}"));
-                        }
-                    });
-                } else if let Err(error) = core.send(command) {
-                    log::say(&format!("forwards: failed to notify core: {error}"));
-                }
-            }
-            Err(SyncTrySendError::Disconnected(_)) => {
-                log::say("forwards: failed to notify core: channel disconnected");
-            }
-        }
+        self.publisher.publish(snapshot);
     }
 
     async fn tunnel_for(
         self: &Arc<Self>,
         destination: &Destination,
     ) -> Result<Arc<TunnelHandle>, String> {
-        let tunnel_gate = {
-            let state = locked(&self.state);
-            let Some(slot) = state.by_destination.get(destination) else {
-                return Err(format!(
-                    "{destination}: forward closed before tunnel opened"
-                ));
+        let mut acquired_gate = None;
+        for _ in 0..TUNNEL_GATE_RETRIES_MAX {
+            let tunnel_gate = {
+                let state = locked(&self.state);
+                let Some(slot) = state.by_destination.get(destination) else {
+                    return Err(format!(
+                        "{destination}: forward closed before tunnel opened"
+                    ));
+                };
+                if let Some(existing) = slot.tunnel.as_ref()
+                    && !existing.is_closed()
+                {
+                    return Ok(Arc::clone(existing));
+                }
+                Arc::clone(&slot.tunnel_gate)
             };
-            if let Some(existing) = slot.tunnel.as_ref()
-                && !existing.is_closed()
-            {
-                return Ok(Arc::clone(existing));
-            }
-            Arc::clone(&slot.tunnel_gate)
-        };
-        let _opening_tunnel = tunnel_gate.lock().await;
-        {
-            let state = locked(&self.state);
-            let Some(slot) = state.by_destination.get(destination) else {
-                return Err(format!(
-                    "{destination}: forward closed before tunnel opened"
-                ));
+            let guard = tunnel_gate.clone().lock_owned().await;
+            let matches_current_slot = {
+                let state = locked(&self.state);
+                let Some(slot) = state.by_destination.get(destination) else {
+                    return Err(format!(
+                        "{destination}: forward closed before tunnel opened"
+                    ));
+                };
+                if let Some(existing) = slot.tunnel.as_ref()
+                    && !existing.is_closed()
+                {
+                    return Ok(Arc::clone(existing));
+                }
+                Arc::ptr_eq(&slot.tunnel_gate, &tunnel_gate)
             };
-            if let Some(existing) = slot.tunnel.as_ref()
-                && !existing.is_closed()
-            {
-                return Ok(Arc::clone(existing));
+            if matches_current_slot {
+                acquired_gate = Some(guard);
+                break;
             }
         }
+        let Some(_opening_tunnel) = acquired_gate else {
+            return Err(format!(
+                "{destination}: forward reopened too many times while opening tunnel"
+            ));
+        };
         let bridging = self
             .bridges
             .to(destination)
@@ -1125,6 +1294,7 @@ impl Forwards {
                 "{destination}: forward closed before tunnel opened"
             ));
         };
+        assert!(!slot.forwards.is_empty());
         if let Some(existing) = slot.tunnel.as_ref()
             && !existing.is_closed()
         {
@@ -1133,8 +1303,16 @@ impl Forwards {
         if handle.is_closed() {
             return Err(format!("{destination}: tunnel stream closed before ready"));
         }
+        if ready_tx.send(()).is_err() {
+            return Err(format!("{destination}: tunnel reader exited before ready"));
+        }
+        assert!(
+            slot.tunnel
+                .as_ref()
+                .is_none_or(|existing| existing.is_closed())
+        );
+        assert!(!handle.is_closed());
         slot.tunnel = Some(Arc::clone(&handle));
-        let _ = ready_tx.send(());
         Ok(handle)
     }
 
@@ -1197,7 +1375,7 @@ async fn bind_local(
             let fallback = SocketAddr::new(bind.ip(), 0);
             TcpListener::bind(fallback)
                 .await
-                .map_err(|err| OpenError::BindFailed(format!("cannot bind {fallback}: {err}")))
+                .map_err(|error| OpenError::BindFailed(format!("cannot bind {fallback}: {error}")))
         }
         Err(error) => Err(OpenError::BindFailed(format!(
             "cannot bind {preferred}: {error}"
@@ -1379,7 +1557,7 @@ async fn proxy_local_connection(
             port: remote_port.to_api(),
         })),
     };
-    if tunnel.to_remote.send_control(open_frame).await.is_err() {
+    if !tunnel.to_remote.send_control(open_frame).await {
         guard.mark_closed();
         return Err("tunnel stream closed before open".to_owned());
     }
@@ -1387,7 +1565,7 @@ async fn proxy_local_connection(
         mut from_remote,
         mut remote_abort,
         send_window,
-    } = match timeout(OPEN_TIMEOUT, opened_rx).await {
+    } = match timeout(TUNNEL_OPEN_TIMEOUT, opened_rx).await {
         Ok(Ok(Ok(handles))) => handles,
         Ok(Ok(Err(why))) => {
             guard.mark_closed();
@@ -1409,6 +1587,7 @@ async fn proxy_local_connection(
     let to_remote = tunnel.to_remote.clone();
     let to_remote_for_writer = tunnel.to_remote.clone();
     let writer_context = format!("{destination}:{remote_port} writer");
+    let writer_shutdown_context = writer_context.clone();
     let mut write_task = ClientWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move {
         let mut consumed_frames: usize = 0;
         let end = loop {
@@ -1418,16 +1597,17 @@ async fn proxy_local_connection(
             };
             match input {
                 ClientInput::Data(chunk) => {
-                    if tcp_write.write_all(&chunk.into_bytes()).await.is_err() {
-                        break ClientWriterEnd::LocalWriteFailed;
+                    if let Err(error) = tcp_write.write_all(&chunk.into_bytes()).await {
+                        break ClientWriterEnd::LocalWriteFailed(format!(
+                            "local write failed: {error}"
+                        ));
                     }
                     consumed_frames += 1;
                     if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
                         let credit = WindowCredit::from_consumed(consumed_frames);
-                        if to_remote_for_writer
+                        if !to_remote_for_writer
                             .send_data(client_window_update(connection_id, credit))
                             .await
-                            .is_err()
                         {
                             break ClientWriterEnd::RemoteClosed;
                         }
@@ -1435,19 +1615,31 @@ async fn proxy_local_connection(
                     }
                 }
                 ClientInput::HalfClose => {
-                    if tcp_write.shutdown().await.is_err() {
-                        break ClientWriterEnd::LocalWriteFailed;
+                    if let Err(error) = tcp_write.shutdown().await {
+                        break ClientWriterEnd::LocalWriteFailed(format!(
+                            "local shutdown failed: {error}"
+                        ));
                     }
                     break ClientWriterEnd::RemoteHalfClosed;
                 }
             }
         };
-        drop(tcp_write.shutdown().await);
+        if matches!(end, ClientWriterEnd::RemoteClosed)
+            && let Err(error) = tcp_write.shutdown().await
+            && !matches!(
+                error.kind(),
+                ErrorKind::NotConnected | ErrorKind::BrokenPipe
+            )
+        {
+            log::say(&format!("{writer_shutdown_context}: shutdown: {error}"));
+        }
         end
     })));
 
     let mut buffer = vec![0_u8; TUNNEL_CHUNK_BYTES];
     let loop_end = loop {
+        assert!(guard.state == CloseState::NeedsClose);
+        assert_eq!(buffer.len(), TUNNEL_CHUNK_BYTES);
         let permit = tokio::select! {
             aborted = &mut remote_abort => {
                 guard.mark_closed();
@@ -1463,6 +1655,10 @@ async fn proxy_local_connection(
                     ClientWriterOutcome::Done => {
                         guard.mark_closed();
                         break ClientReadLoopEnd::Done;
+                    }
+                    ClientWriterOutcome::Failed(why) => {
+                        guard.mark_closed();
+                        break ClientReadLoopEnd::Failed(why);
                     }
                 }
             }
@@ -1491,13 +1687,17 @@ async fn proxy_local_connection(
                         guard.mark_closed();
                         break ClientReadLoopEnd::Done;
                     }
+                    ClientWriterOutcome::Failed(why) => {
+                        guard.mark_closed();
+                        break ClientReadLoopEnd::Failed(why);
+                    }
                 }
             }
             result = tcp_read.read(&mut buffer) => {
                 match result {
                     Ok(0) => {
                         drop(permit);
-                        if to_remote.send_data(client_half_close(connection_id)).await.is_err() {
+                        if !to_remote.send_data(client_half_close(connection_id)).await {
                             guard.mark_closed();
                             break ClientReadLoopEnd::AbortWriter;
                         }
@@ -1513,41 +1713,55 @@ async fn proxy_local_connection(
                             })),
                         };
                         send_window.consume(permit);
-                        if to_remote.send_data(frame).await.is_err() {
+                        if !to_remote.send_data(frame).await {
                             guard.mark_closed();
                             break ClientReadLoopEnd::AbortWriter;
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         drop(permit);
-                        let _ = to_remote.send_control(client_close(connection_id)).await;
+                        if !to_remote.send_control(client_close(connection_id)).await {
+                            log::say(&format!(
+                                "{destination}:{remote_port}: tunnel closed before reporting local read failure"
+                            ));
+                        }
                         guard.mark_closed();
-                        break ClientReadLoopEnd::AbortWriter;
+                        break ClientReadLoopEnd::Failed(format!("local read failed: {error}"));
                     }
                 }
             }
         }
     };
     match loop_end {
-        ClientReadLoopEnd::Done => {}
+        ClientReadLoopEnd::Done => Ok(()),
+        ClientReadLoopEnd::Failed(why) => {
+            drop(write_task);
+            Err(why)
+        }
         ClientReadLoopEnd::AbortWriter => {
             drop(write_task);
+            Ok(())
         }
         ClientReadLoopEnd::DrainWriter | ClientReadLoopEnd::LocalHalfClosed => {
-            if let Some(joined) = write_task.drain().await {
-                let _ =
-                    finish_client_writer(&writer_context, joined, &to_remote, connection_id).await;
-            }
+            let outcome = if let Some(joined) = write_task.drain().await {
+                Some(finish_client_writer(&writer_context, joined, &to_remote, connection_id).await)
+            } else {
+                None
+            };
             guard.mark_closed();
+            match outcome {
+                Some(ClientWriterOutcome::Failed(why)) => Err(why),
+                Some(ClientWriterOutcome::KeepReading | ClientWriterOutcome::Done) | None => Ok(()),
+            }
         }
     }
-    Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ClientWriterOutcome {
     KeepReading,
     Done,
+    Failed(String),
 }
 
 async fn finish_client_writer(
@@ -1559,11 +1773,27 @@ async fn finish_client_writer(
     match check_client_writer_join(context, joined) {
         ClientWriterEnd::RemoteHalfClosed => ClientWriterOutcome::KeepReading,
         ClientWriterEnd::RemoteClosed => ClientWriterOutcome::Done,
-        ClientWriterEnd::LocalWriteFailed => {
-            let _ = to_remote.send_control(client_close(connection_id)).await;
-            ClientWriterOutcome::Done
+        ClientWriterEnd::LocalWriteFailed(why) => {
+            if !to_remote.send_control(client_close(connection_id)).await {
+                log::say(&format!(
+                    "{context}: tunnel closed before reporting write failure"
+                ));
+            }
+            ClientWriterOutcome::Failed(why)
         }
     }
+}
+
+enum ClientDataTarget {
+    Send(mpsc::Sender<ClientInput>),
+    Invalid(&'static str),
+    Missing,
+}
+
+enum ClientWindowTarget {
+    Grant(Arc<SendWindow>),
+    BeforeOpened,
+    Missing,
 }
 
 async fn drive_client_tunnel<S>(
@@ -1614,10 +1844,7 @@ async fn drive_client_tunnel<S>(
                     log::say(&format!(
                         "{destination}: closing unexpected Opened for tunnel connection {connection_id}"
                     ));
-                    if matches!(
-                        to_remote.try_send_control(client_close(connection_id)),
-                        Err(ControlSendError::Full)
-                    ) {
+                    if !send_client_close_nonblocking(&to_remote, connection_id) {
                         break;
                     }
                     continue;
@@ -1637,21 +1864,21 @@ async fn drive_client_tunnel<S>(
                         );
                         assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
                         drop(guard);
-                        if opened
-                            .send(Ok(ActiveClientHandles {
-                                from_remote: input_rx,
-                                remote_abort: abort_rx,
-                                send_window,
-                            }))
-                            .is_err()
-                            && !close_client_connection_nonblocking(
+                        let delivered = opened.send(Ok(ActiveClientHandles {
+                            from_remote: input_rx,
+                            remote_abort: abort_rx,
+                            send_window,
+                        }));
+                        if delivered.is_err() {
+                            let keep_going = close_client_connection_nonblocking(
                                 &connections,
                                 &to_remote,
                                 connection_id,
                                 Some("client dropped before Opened".to_owned()),
-                            )
-                        {
-                            break;
+                            );
+                            if !keep_going {
+                                break;
+                            }
                         }
                     }
                     ClientConnection::Open { .. } | ClientConnection::RemoteHalfClosed { .. } => {
@@ -1660,10 +1887,7 @@ async fn drive_client_tunnel<S>(
                             "{destination}: closing tunnel connection {connection_id} after duplicate Opened"
                         ));
                         existing.close(Some("duplicate Opened frame".to_owned()));
-                        if matches!(
-                            to_remote.try_send_control(client_close(connection_id)),
-                            Err(ControlSendError::Full)
-                        ) {
+                        if !send_client_close_nonblocking(&to_remote, connection_id) {
                             break;
                         }
                     }
@@ -1677,18 +1901,20 @@ async fn drive_client_tunnel<S>(
                     let guard = locked(&connections);
                     assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
                     match guard.get(&connection_id) {
-                        Some(ClientConnection::Open { input, .. }) => Ok(Some(input.clone())),
+                        Some(ClientConnection::Open { input, .. }) => {
+                            ClientDataTarget::Send(input.clone())
+                        }
                         Some(ClientConnection::Opening { .. }) => {
-                            Err("received data before Opened")
+                            ClientDataTarget::Invalid("received data before Opened")
                         }
                         Some(ClientConnection::RemoteHalfClosed { .. }) => {
-                            Err("received data after HalfClose")
+                            ClientDataTarget::Invalid("received data after HalfClose")
                         }
-                        None => Ok(None),
+                        None => ClientDataTarget::Missing,
                     }
                 };
                 match target {
-                    Err(reason) => {
+                    ClientDataTarget::Invalid(reason) => {
                         log::say(&format!(
                             "{destination}: closing tunnel connection {connection_id}: {reason}"
                         ));
@@ -1701,33 +1927,35 @@ async fn drive_client_tunnel<S>(
                             break;
                         }
                     }
-                    Ok(Some(sender)) => match sender.try_send(ClientInput::Data(payload)) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            log::say(&format!(
-                                "{destination}: closing tunnel connection {connection_id} after window overflow"
-                            ));
-                            if !close_client_connection_nonblocking(
-                                &connections,
-                                &to_remote,
-                                connection_id,
-                                Some("tunnel receive window overflow".to_owned()),
-                            ) {
-                                break;
+                    ClientDataTarget::Send(sender) => {
+                        match sender.try_send(ClientInput::Data(payload)) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                log::say(&format!(
+                                    "{destination}: closing tunnel connection {connection_id} after window overflow"
+                                ));
+                                if !close_client_connection_nonblocking(
+                                    &connections,
+                                    &to_remote,
+                                    connection_id,
+                                    Some("tunnel receive window overflow".to_owned()),
+                                ) {
+                                    break;
+                                }
+                            }
+                            Err(TrySendError::Closed(_)) => {
+                                if !close_client_connection_nonblocking(
+                                    &connections,
+                                    &to_remote,
+                                    connection_id,
+                                    Some("local connection writer closed".to_owned()),
+                                ) {
+                                    break;
+                                }
                             }
                         }
-                        Err(TrySendError::Closed(_)) => {
-                            if !close_client_connection_nonblocking(
-                                &connections,
-                                &to_remote,
-                                connection_id,
-                                Some("local connection writer closed".to_owned()),
-                            ) {
-                                break;
-                            }
-                        }
-                    },
-                    Ok(None) => {}
+                    }
+                    ClientDataTarget::Missing => {}
                 }
             }
             ParsedServerFrame::HalfClose(connection_id) => {
@@ -1770,13 +1998,7 @@ async fn drive_client_tunnel<S>(
                     log::say(&format!(
                         "{destination}: closing tunnel connection {connection_id}: {reason}"
                     ));
-                    if matches!(
-                        to_remote.try_send_control(client_close(connection_id)),
-                        Err(ControlSendError::Full)
-                    ) {
-                        log::say(&format!(
-                            "tunnel client control queue full while closing connection {connection_id}; resetting tunnel"
-                        ));
+                    if !send_client_close_nonblocking(&to_remote, connection_id) {
                         break;
                     }
                 }
@@ -1805,13 +2027,13 @@ async fn drive_client_tunnel<S>(
                         Some(
                             ClientConnection::Open { send_window, .. }
                             | ClientConnection::RemoteHalfClosed { send_window, .. },
-                        ) => Ok(Some(Arc::clone(send_window))),
-                        Some(ClientConnection::Opening { .. }) => Err(()),
-                        None => Ok(None),
+                        ) => ClientWindowTarget::Grant(Arc::clone(send_window)),
+                        Some(ClientConnection::Opening { .. }) => ClientWindowTarget::BeforeOpened,
+                        None => ClientWindowTarget::Missing,
                     }
                 };
                 match target {
-                    Err(()) => {
+                    ClientWindowTarget::BeforeOpened => {
                         log::say(&format!(
                             "{destination}: closing tunnel connection {connection_id} after WindowUpdate before Opened"
                         ));
@@ -1824,7 +2046,7 @@ async fn drive_client_tunnel<S>(
                             break;
                         }
                     }
-                    Ok(Some(window)) => {
+                    ClientWindowTarget::Grant(window) => {
                         if let Err(reason) = window.grant(frames) {
                             log::say(&format!(
                                 "{destination}: closing tunnel connection {connection_id}: {reason}"
@@ -1839,7 +2061,7 @@ async fn drive_client_tunnel<S>(
                             }
                         }
                     }
-                    Ok(None) => {}
+                    ClientWindowTarget::Missing => {}
                 }
             }
         }
@@ -1853,6 +2075,23 @@ async fn drive_client_tunnel<S>(
 }
 
 #[must_use]
+fn send_client_close_nonblocking(
+    to_remote: &TunnelSender<TunnelFromClient>,
+    connection_id: ConnectionId,
+) -> bool {
+    if matches!(
+        to_remote.try_send_control(client_close(connection_id)),
+        Err(ControlSendError::Full)
+    ) {
+        log::say(&format!(
+            "tunnel client control queue full while closing connection {connection_id}; resetting tunnel"
+        ));
+        return false;
+    }
+    true
+}
+
+#[must_use]
 fn close_client_connection_nonblocking(
     connections: &Mutex<HashMap<ConnectionId, ClientConnection>>,
     to_remote: &TunnelSender<TunnelFromClient>,
@@ -1861,15 +2100,7 @@ fn close_client_connection_nonblocking(
 ) -> bool {
     if let Some(connection) = locked(connections).remove(&connection_id) {
         connection.close(error);
-        if matches!(
-            to_remote.try_send_control(client_close(connection_id)),
-            Err(ControlSendError::Full)
-        ) {
-            log::say(&format!(
-                "tunnel client control queue full while closing connection {connection_id}; resetting tunnel"
-            ));
-            return false;
-        }
+        return send_client_close_nonblocking(to_remote, connection_id);
     }
     true
 }
@@ -1879,8 +2110,8 @@ where
     S: Stream<Item = Result<TunnelFromClient, Status>> + Send + Unpin + 'static,
 {
     let (to_client, outgoing) = TunnelSender::channel();
-    tokio::spawn(run_server_tunnel(incoming, to_client));
-    outgoing
+    let driver = AbortOnDrop::new(tokio::spawn(run_server_tunnel(incoming, to_client)));
+    outgoing.with_driver(driver)
 }
 
 enum ServerConnection {
@@ -1922,11 +2153,11 @@ enum ServerConnectionInput {
     HalfClose,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ServerWriterEnd {
     ClientHalfClosed,
     ClientClosed,
-    TcpWriteFailed,
+    TcpWriteFailed(String),
 }
 
 enum ServerWriterTask {
@@ -2015,13 +2246,13 @@ fn handle_dial_outcome(
         port,
         result,
     } = dial;
-    if !matches!(
-        connections.get(&connection_id),
-        Some(ServerConnection::Opening {
-            dial_id: expected,
-            ..
-        }) if *expected == dial_id
-    ) {
+    let Some(ServerConnection::Opening {
+        dial_id: expected, ..
+    }) = connections.get(&connection_id)
+    else {
+        return true;
+    };
+    if *expected != dial_id {
         return true;
     }
     let stream = match result {
@@ -2082,6 +2313,7 @@ fn handle_client_item(
     to_client: &TunnelSender<Result<TunnelFromServer, Status>>,
     dial_tx: &mpsc::Sender<DialOutcome>,
 ) -> bool {
+    assert!(connections.len() <= TUNNEL_CONNECTIONS_MAX);
     let message = match item {
         Ok(message) => message,
         Err(status) => {
@@ -2135,7 +2367,7 @@ fn handle_client_item(
             let dial_id = *next_dial_id;
             let dial_tx = dial_tx.clone();
             let dial_task = AbortOnDrop::new(tokio::spawn(async move {
-                let connected = timeout(CONNECT_TIMEOUT, connect_remote(&host, port)).await;
+                let connected = timeout(TUNNEL_CONNECT_TIMEOUT, connect_remote(&host, port)).await;
                 let result = match connected {
                     Ok(Ok(stream)) => Ok(stream),
                     Ok(Err(error)) => Err(format!("{}: {error}", host.format_endpoint(port))),
@@ -2307,6 +2539,7 @@ async fn run_server_open_connection(
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let to_client_for_writer = to_client.clone();
     let writer_context = format!("tunnel server {} writer", host.format_endpoint(port));
+    let writer_shutdown_context = writer_context.clone();
     let mut writer = ServerWriterTask::Running(AbortOnDrop::new(tokio::spawn(async move {
         let mut consumed_frames: usize = 0;
         let end = loop {
@@ -2316,16 +2549,15 @@ async fn run_server_open_connection(
             };
             match input {
                 ServerConnectionInput::Data(chunk) => {
-                    if tcp_write.write_all(&chunk.into_bytes()).await.is_err() {
-                        break ServerWriterEnd::TcpWriteFailed;
+                    if let Err(error) = tcp_write.write_all(&chunk.into_bytes()).await {
+                        break ServerWriterEnd::TcpWriteFailed(format!("write failed: {error}"));
                     }
                     consumed_frames += 1;
                     if consumed_frames >= TUNNEL_WINDOW_REFILL_FRAMES {
                         let credit = WindowCredit::from_consumed(consumed_frames);
-                        if to_client_for_writer
+                        if !to_client_for_writer
                             .send_data(Ok(server_window_update(connection_id, credit)))
                             .await
-                            .is_err()
                         {
                             break ServerWriterEnd::ClientClosed;
                         }
@@ -2333,17 +2565,30 @@ async fn run_server_open_connection(
                     }
                 }
                 ServerConnectionInput::HalfClose => {
+                    if let Err(error) = tcp_write.shutdown().await {
+                        break ServerWriterEnd::TcpWriteFailed(format!("shutdown failed: {error}"));
+                    }
                     break ServerWriterEnd::ClientHalfClosed;
                 }
             }
         };
-        drop(tcp_write.shutdown().await);
+        if matches!(end, ServerWriterEnd::ClientClosed)
+            && let Err(error) = tcp_write.shutdown().await
+            && !matches!(
+                error.kind(),
+                ErrorKind::NotConnected | ErrorKind::BrokenPipe
+            )
+        {
+            log::say(&format!("{writer_shutdown_context}: shutdown: {error}"));
+        }
         end
     })));
 
     let mut buffer = vec![0_u8; TUNNEL_CHUNK_BYTES];
     let mut sent_close = false;
     loop {
+        assert!(!sent_close);
+        assert_eq!(buffer.len(), TUNNEL_CHUNK_BYTES);
         let permit = tokio::select! {
             joined = writer.finished() => {
                 match finish_server_writer(
@@ -2395,7 +2640,7 @@ async fn run_server_open_connection(
                 match result {
                     Ok(0) => {
                         drop(permit);
-                        if to_client.send_data(Ok(server_half_close(connection_id))).await.is_err() {
+                        if !to_client.send_data(Ok(server_half_close(connection_id))).await {
                             writer.abort();
                             sent_close = true;
                         }
@@ -2411,7 +2656,7 @@ async fn run_server_open_connection(
                             })),
                         };
                         send_window.consume(permit);
-                        if to_client.send_data(Ok(frame)).await.is_err() {
+                        if !to_client.send_data(Ok(frame)).await {
                             writer.abort();
                             sent_close = true;
                             break;
@@ -2419,12 +2664,17 @@ async fn run_server_open_connection(
                     }
                     Err(error) => {
                         drop(permit);
-                        let _ = to_client
+                        if !to_client
                             .send_control(Ok(server_close(
                                 connection_id,
                                 Some(error.to_string()),
                             )))
-                            .await;
+                            .await
+                        {
+                            log::say(&format!(
+                                "{writer_context}: tunnel closed before reporting read error"
+                            ));
+                        }
                         writer.abort();
                         sent_close = true;
                         break;
@@ -2447,10 +2697,14 @@ async fn run_server_open_connection(
     {
         sent_close = true;
     }
-    if !sent_close {
-        let _ = to_client
+    if !sent_close
+        && !to_client
             .send_data(Ok(server_close(connection_id, None)))
-            .await;
+            .await
+    {
+        log::say(&format!(
+            "{writer_context}: tunnel closed before final Close frame"
+        ));
     }
 }
 
@@ -2471,13 +2725,18 @@ async fn finish_server_writer(
     match check_server_writer_join(context, joined) {
         ServerWriterEnd::ClientHalfClosed => ServerWriterOutcome::KeepReading,
         ServerWriterEnd::ClientClosed => ServerWriterOutcome::CloseSent,
-        ServerWriterEnd::TcpWriteFailed => {
-            let _ = to_client
+        ServerWriterEnd::TcpWriteFailed(why) => {
+            if !to_client
                 .send_control(Ok(server_close(
                     connection_id,
-                    Some(format!("{}: write failed", host.format_endpoint(port))),
+                    Some(format!("{}: {why}", host.format_endpoint(port))),
                 )))
-                .await;
+                .await
+            {
+                log::say(&format!(
+                    "{context}: tunnel closed before reporting write error"
+                ));
+            }
             ServerWriterOutcome::CloseSent
         }
     }
@@ -2769,7 +3028,7 @@ mod tests {
     async fn prioritized_stream_drains_control_close_ahead_of_saturated_data_queue() {
         let (sender, mut stream) = TunnelSender::<u32>::channel();
         for n in 0..TUNNEL_OUTGOING_FRAMES_MAX {
-            sender.send_data(u32::try_from(n).unwrap()).await.unwrap();
+            assert!(sender.send_data(u32::try_from(n).unwrap()).await);
         }
         assert_eq!(sender.try_send_control(999_999), Ok(()));
         assert_eq!(stream.next().await, Some(999_999));
@@ -3456,5 +3715,99 @@ mod tests {
             delivered,
             CoreCommand::Forwards(s) if s.revision == 1 && s.forwards.len() == 1
         ));
+    }
+
+    #[tokio::test]
+    async fn publish_coalesces_superseded_snapshots_while_core_channel_is_full() {
+        let (core_tx, core_rx) = std::sync::mpsc::sync_channel(1);
+        core_tx
+            .try_send(CoreCommand::Forwards(ForwardsSnapshot {
+                revision: 99,
+                forwards: Vec::new(),
+            }))
+            .unwrap();
+        let publisher = Arc::new(CorePublisher::new(core_tx));
+        publisher.publish(ForwardsSnapshot {
+            revision: 1,
+            forwards: Vec::new(),
+        });
+        publisher.publish(ForwardsSnapshot {
+            revision: 2,
+            forwards: Vec::new(),
+        });
+        publisher.publish(ForwardsSnapshot {
+            revision: 3,
+            forwards: Vec::new(),
+        });
+
+        let sentinel = core_rx.recv().unwrap();
+        assert!(matches!(sentinel, CoreCommand::Forwards(s) if s.revision == 99));
+
+        let delivered = tokio::task::spawn_blocking(move || {
+            let mut revisions = Vec::new();
+            while let Ok(CoreCommand::Forwards(snapshot)) =
+                core_rx.recv_timeout(Duration::from_millis(50))
+            {
+                revisions.push(snapshot.revision);
+            }
+            revisions
+        })
+        .await
+        .unwrap();
+        assert_eq!(delivered.last().copied(), Some(3));
+        assert!(
+            delivered.len() <= 2,
+            "superseded revisions should coalesce: {delivered:?}"
+        );
+    }
+
+    #[test]
+    fn open_spec_and_close_target_parse_api_round_trip_and_reject_invalid() {
+        let spec = OpenSpec {
+            destination: "vps".parse().unwrap(),
+            remote_host: RemoteHost::parse("127.0.0.2").unwrap(),
+            remote_port: Port::new(3000).unwrap(),
+            local_port: Some(Port::new(8080).unwrap()),
+            bind_address: Some(BindAddress::localhost()),
+            process_name: SafeLabel::clean("vite"),
+            terminal: None,
+        };
+        assert_eq!(OpenSpec::parse_api(&spec.to_api()).unwrap(), spec);
+
+        let mut bad_open = spec.to_api();
+        bad_open.remote_port = 0;
+        assert!(OpenSpec::parse_api(&bad_open).is_err());
+
+        let by_id = CloseTarget::Id(NonZeroU64::new(7).unwrap());
+        assert_eq!(CloseTarget::parse_api(&by_id.to_api()).unwrap(), by_id);
+
+        let by_port = CloseTarget::ByPort {
+            destination: Some("vps".parse().unwrap()),
+            port: Port::new(3000).unwrap(),
+        };
+        assert_eq!(CloseTarget::parse_api(&by_port.to_api()).unwrap(), by_port);
+
+        let all = CloseTarget::All { destination: None };
+        assert_eq!(CloseTarget::parse_api(&all.to_api()).unwrap(), all);
+
+        assert!(CloseTarget::parse_api(&crate::api::CloseForwardRequest { target: None }).is_err());
+        assert!(
+            CloseTarget::parse_api(&crate::api::CloseForwardRequest {
+                target: Some(crate::api::close_forward_request::Target::Id(0)),
+            })
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_serve_tunnel_stream_aborts_driver_even_while_incoming_stays_open() {
+        let (client_tx, client_rx) = mpsc::channel::<Result<TunnelFromClient, Status>>(4);
+        let server_stream = serve_tunnel(ReceiverStream::new(client_rx));
+        drop(server_stream);
+        tokio::task::yield_now().await;
+        // client_tx should be closed once the aborted run_server_tunnel drops client_rx.
+        timeout(Duration::from_secs(2), client_tx.closed())
+            .await
+            .expect("dropping PrioritizedStream aborts run_server_tunnel");
     }
 }

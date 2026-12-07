@@ -2168,48 +2168,7 @@ impl Daemon for Host {
         &self,
         request: Request<OpenForwardRequest>,
     ) -> Result<Response<OpenForwardResponse>, Status> {
-        use lune_protocol::forwards::{BindAddress, Port, RemoteHost, SafeLabel};
-        let open_request = request.into_inner();
-        let destination: Destination = open_request
-            .destination
-            .parse()
-            .map_err(|why: String| Status::invalid_argument(why))?;
-        let remote_port =
-            Port::of_api(open_request.remote_port).map_err(Status::invalid_argument)?;
-        let remote_host = match open_request.remote_host {
-            Some(host) => RemoteHost::parse(&host).map_err(Status::invalid_argument)?,
-            None => RemoteHost::localhost(),
-        };
-        let local_port = open_request
-            .local_port
-            .map(Port::of_api)
-            .transpose()
-            .map_err(Status::invalid_argument)?;
-        let bind_address = open_request
-            .bind_address
-            .as_deref()
-            .map(BindAddress::parse)
-            .transpose()
-            .map_err(Status::invalid_argument)?;
-        let process_name = open_request
-            .process_name
-            .as_deref()
-            .and_then(SafeLabel::clean);
-        let terminal = open_request
-            .terminal
-            .as_ref()
-            .map(TerminalKey::of)
-            .transpose()
-            .map_err(Status::invalid_argument)?;
-        let spec = OpenSpec {
-            destination,
-            remote_host,
-            remote_port,
-            local_port,
-            bind_address,
-            process_name,
-            terminal,
-        };
+        let spec = OpenSpec::parse_api(&request.into_inner()).map_err(Status::invalid_argument)?;
         let opened = self
             .forwards
             .open(spec)
@@ -2226,35 +2185,8 @@ impl Daemon for Host {
         &self,
         request: Request<CloseForwardRequest>,
     ) -> Result<Response<CloseForwardResponse>, Status> {
-        use std::num::NonZeroU64;
-
-        use crate::api::close_forward_request::Target;
-        use lune_protocol::forwards::Port;
-        let target = match request.into_inner().target {
-            Some(Target::Id(id)) => {
-                let id = NonZeroU64::new(id)
-                    .ok_or_else(|| Status::invalid_argument("forward id cannot be 0"))?;
-                CloseTarget::Id(id)
-            }
-            Some(Target::ByPort(by_port)) => {
-                let destination = by_port
-                    .destination
-                    .map(|raw| raw.parse::<Destination>())
-                    .transpose()
-                    .map_err(Status::invalid_argument)?;
-                let port = Port::of_api(by_port.port).map_err(Status::invalid_argument)?;
-                CloseTarget::ByPort { destination, port }
-            }
-            Some(Target::All(all)) => {
-                let destination = all
-                    .destination
-                    .map(|raw| raw.parse::<Destination>())
-                    .transpose()
-                    .map_err(Status::invalid_argument)?;
-                CloseTarget::All { destination }
-            }
-            None => return Err(Status::invalid_argument("close_forward target is required")),
-        };
+        let target =
+            CloseTarget::parse_api(&request.into_inner()).map_err(Status::invalid_argument)?;
         let closed = self.forwards.close(&target);
         Ok(Response::new(CloseForwardResponse { closed }))
     }

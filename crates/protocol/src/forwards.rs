@@ -17,11 +17,17 @@ pub const TUNNEL_WINDOW_REFILL_FRAMES: usize = TUNNEL_PENDING_FRAMES_MAX / 4;
 
 pub const REMOTE_HOST_BYTES_MAX: usize = 255;
 
+pub const REMOTE_HOST_INPUT_BYTES_MAX: usize = REMOTE_HOST_BYTES_MAX + 2;
+
+pub const BIND_ADDRESS_BYTES_MAX: usize = 64;
+
 pub const PROCESS_NAME_BYTES_MAX: usize = 64;
 
 pub const PROCESS_NAME_SCAN_CHARS_MAX: usize = PROCESS_NAME_BYTES_MAX * 4;
 
 pub const URL_PATH_BYTES_MAX: usize = 2048;
+
+pub const FORWARD_SPEC_BYTES_MAX: usize = REMOTE_HOST_INPUT_BYTES_MAX + URL_PATH_BYTES_MAX + 32;
 
 pub const BIND_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -38,9 +44,12 @@ const _: () = {
     assert!(TUNNEL_WINDOW_REFILL_FRAMES > 0);
     assert!(TUNNEL_WINDOW_REFILL_FRAMES < TUNNEL_PENDING_FRAMES_MAX);
     assert!(REMOTE_HOST_BYTES_MAX > 0);
+    assert!(REMOTE_HOST_INPUT_BYTES_MAX >= REMOTE_HOST_BYTES_MAX + 2);
+    assert!(BIND_ADDRESS_BYTES_MAX > 0);
     assert!(PROCESS_NAME_BYTES_MAX > 0);
     assert!(PROCESS_NAME_SCAN_CHARS_MAX >= PROCESS_NAME_BYTES_MAX);
     assert!(URL_PATH_BYTES_MAX > 0);
+    assert!(FORWARD_SPEC_BYTES_MAX > REMOTE_HOST_INPUT_BYTES_MAX + URL_PATH_BYTES_MAX);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,6 +163,11 @@ impl RemoteHost {
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.len() > REMOTE_HOST_INPUT_BYTES_MAX {
+            return Err(format!(
+                "remote host exceeds {REMOTE_HOST_INPUT_BYTES_MAX} bytes"
+            ));
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("remote host cannot be empty".to_owned());
@@ -229,6 +243,11 @@ impl BindAddress {
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.len() > BIND_ADDRESS_BYTES_MAX {
+            return Err(format!(
+                "bind address exceeds {BIND_ADDRESS_BYTES_MAX} bytes"
+            ));
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("bind address cannot be empty".to_owned());
@@ -384,6 +403,11 @@ pub struct ForwardSpec {
 
 impl ForwardSpec {
     pub fn parse(input: &str) -> Result<Self, String> {
+        if input.len() > FORWARD_SPEC_BYTES_MAX {
+            return Err(format!(
+                "forward specification exceeds {FORWARD_SPEC_BYTES_MAX} bytes"
+            ));
+        }
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err("enter a port number (e.g. 3000 or 8080:3000)".to_owned());
@@ -643,5 +667,20 @@ mod tests {
                 .map(SafeLabel::as_str),
             Some("node[31m")
         );
+    }
+
+    #[test]
+    fn rejects_over_length_remote_host_bind_address_and_forward_spec() {
+        let long_host = format!("[{}]", "a".repeat(REMOTE_HOST_INPUT_BYTES_MAX));
+        assert!(RemoteHost::parse(&long_host).is_err());
+
+        let long_bind = format!("{}127.0.0.1", " ".repeat(BIND_ADDRESS_BYTES_MAX));
+        assert!(BindAddress::parse(&long_bind).is_err());
+
+        let long_spec = format!(
+            "http://localhost:3000/{}",
+            "a".repeat(FORWARD_SPEC_BYTES_MAX)
+        );
+        assert!(ForwardSpec::parse(&long_spec).is_err());
     }
 }

@@ -565,8 +565,14 @@ pub fn process_comm(pid: u32) -> Option<String> {
 fn read_proc_net_tcp(path: &Path, ipv6: bool, out: &mut HashMap<u64, ListeningSocket>) {
     use std::io::{BufRead as _, BufReader};
 
-    let Ok(file) = fs::File::open(path) else {
-        return;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                crate::log::say(&format!("ports: {}: {error}", path.display()));
+            }
+            return;
+        }
     };
     let reader = BufReader::new(file);
     for line in reader.lines().skip(1).take(PROC_NET_LINES_MAX) {

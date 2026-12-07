@@ -3033,9 +3033,27 @@ impl Layouts {
             worktree: Option<SafeLabel>,
             terminal: Option<SafeLabel>,
         }
+        let mut selected: Vec<(TerminalKey, crate::process::AgentPid)> =
+            Vec::with_capacity(self.listed.len().min(crate::ports::TERMINALS_SCAN_MAX));
+        for (&key, listed) in self.listed.iter().take(VIEWS_MAX) {
+            if selected.len() >= crate::ports::TERMINALS_SCAN_MAX {
+                break;
+            }
+            let Is::Running { root, .. } = &listed.is else {
+                continue;
+            };
+            selected.push((key, *root));
+        }
+        assert!(selected.len() <= crate::ports::TERMINALS_SCAN_MAX);
+        if selected.is_empty() {
+            return Vec::new();
+        }
         let mut by_key: BTreeMap<TerminalKey, Labels> = BTreeMap::new();
         if let Some(projects) = self.store.projects() {
-            for (terminal_view, known) in &self.known {
+            for (terminal_view, known) in self.known.iter().take(VIEWS_MAX) {
+                if !selected.iter().any(|(key, _)| *key == known.key) {
+                    continue;
+                }
                 let Some((worktree, held)) = projects.holding_terminal(terminal_view.view()) else {
                     continue;
                 };
@@ -3069,18 +3087,13 @@ impl Layouts {
                 );
             }
         }
-        let mut out = Vec::with_capacity(self.listed.len().min(crate::ports::TERMINALS_SCAN_MAX));
-        for (&key, listed) in &self.listed {
-            if out.len() >= crate::ports::TERMINALS_SCAN_MAX {
-                break;
-            }
-            let Is::Running { root, .. } = &listed.is else {
-                continue;
-            };
+        assert!(by_key.len() <= selected.len());
+        let mut out = Vec::with_capacity(selected.len());
+        for (key, root_pid) in selected {
             let labels = by_key.remove(&key).unwrap_or_default();
             out.push(RunningTerminal {
                 key,
-                root_pid: *root,
+                root_pid,
                 project_name: labels.project,
                 worktree_name: labels.worktree,
                 terminal_name: labels.terminal,

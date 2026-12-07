@@ -907,10 +907,19 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
         command
             .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-F", "tpn", "-p"])
             .arg(&joined);
-        let Ok((crate::program::Ran::Ended { status, stdout, .. }, _)) =
-            crate::program::run_prefix(&mut command, LSOF_TIMEOUT, limit)
-        else {
-            continue;
+        let (status, stdout) = match crate::program::run_prefix(&mut command, LSOF_TIMEOUT, limit) {
+            Ok((crate::program::Ran::Ended { status, stdout, .. }, _)) => (status, stdout),
+            Ok((crate::program::Ran::TimedOut, _)) => {
+                crate::log::say(&format!(
+                    "ports: lsof timed out after {}s",
+                    LSOF_TIMEOUT.as_secs()
+                ));
+                continue;
+            }
+            Err(error) => {
+                crate::log::say(&format!("ports: lsof failed: {error}"));
+                continue;
+            }
         };
         if !should_parse_lsof_output(status, stdout.len()) {
             continue;

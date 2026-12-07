@@ -4829,9 +4829,10 @@ impl App {
                     Ok(1) => self
                         .sidebar
                         .notify(Level::Info, format!("closed forward on {destination}")),
-                    Ok(n) => self
-                        .sidebar
-                        .notify(Level::Info, format!("closed {n} forwards on {destination}")),
+                    Ok(closed) => self.sidebar.notify(
+                        Level::Info,
+                        format!("closed {closed} forwards on {destination}"),
+                    ),
                     Err(why) => {
                         self.sidebar
                             .notify(Level::Error, format!("close forward: {why}"));

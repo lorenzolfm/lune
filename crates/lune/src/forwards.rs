@@ -158,7 +158,11 @@ impl SelectedRemotes {
         }
         let previous = self.current().clone();
         self.items = items;
-        if let Some(index) = self.items.iter().position(|dest| *dest == previous) {
+        if let Some(index) = self
+            .items
+            .iter()
+            .position(|destination| *destination == previous)
+        {
             self.selected = index;
             assert!(self.selected < self.items.len());
             RemotesUpdate::Kept
@@ -398,12 +402,13 @@ impl ForwardsModal {
     fn clamp_cursor_to(&mut self, row_count: usize) {
         if row_count == 0 {
             self.cursor = 0;
-        } else if self.cursor >= row_count {
-            self.cursor = row_count - 1;
+            return;
         }
-        if row_count > 0 {
-            assert!(self.cursor < row_count);
+        if self.cursor < row_count {
+            return;
         }
+        self.cursor = row_count - 1;
+        assert!(self.cursor < row_count);
     }
 
     fn activate(&self, kind: ActivateKind, close_modal: bool) -> Keyed {
@@ -508,7 +513,12 @@ impl ForwardsModal {
             }) || detected.iter().any(|port| {
                 port.port == spec.remote_port && port.bind_address.remote_host() == spec.remote_host
             });
-            if !already_listed || spec.local_port.is_some() {
+            let show_manual = if spec.local_port.is_some() {
+                true
+            } else {
+                !already_listed
+            };
+            if show_manual {
                 let endpoint = spec.remote_host.format_endpoint(spec.remote_port);
                 let label = match spec.local_port {
                     Some(local) => format!("Forward localhost:{local} → {endpoint}"),
