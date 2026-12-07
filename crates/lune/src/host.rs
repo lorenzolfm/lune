@@ -4618,30 +4618,33 @@ impl App {
                 }
                 self.configured_remotes = configured;
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
-                let remotes = self.watched_remote_destinations();
-                let mut refetch_ports = None;
-                let mut close_modal = false;
-                if let Some(Over::Forwards(modal)) = &mut self.over {
-                    modal.update_active(self.active_forwards.clone());
-                    match modal.update_remotes(remotes) {
-                        forwards::RemotesUpdate::Kept => {}
-                        forwards::RemotesUpdate::Switched { destination, token } => {
-                            refetch_ports = Some((destination, token));
-                        }
-                        forwards::RemotesUpdate::Empty => {
-                            close_modal = true;
-                        }
-                    }
-                }
-                if close_modal {
-                    self.give(self.pane.side(), None, now.system);
-                } else if let Some((on, token)) = refetch_ports {
-                    self.queue_effect(Effect::FetchPorts { on, token });
-                }
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
                 self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                if matches!(self.over, Some(Over::Forwards(_))) {
+                    let remotes = self.watched_remote_destinations();
+                    let mut refetch_ports = None;
+                    let mut close_modal = false;
+                    if let Some(Over::Forwards(modal)) = &mut self.over {
+                        modal.update_active(self.active_forwards.clone());
+                        match modal.update_remotes(remotes) {
+                            forwards::RemotesUpdate::Kept => {}
+                            forwards::RemotesUpdate::Switched { destination, token } => {
+                                refetch_ports = Some((destination, token));
+                            }
+                            forwards::RemotesUpdate::Empty => {
+                                close_modal = true;
+                            }
+                        }
+                    }
+                    if close_modal {
+                        self.give(self.pane.side(), None, now.system);
+                        changed = true;
+                    } else if let Some((on, token)) = refetch_ports {
+                        self.queue_effect(Effect::FetchPorts { on, token });
+                    }
+                }
                 self.seat(now.system);
                 if let Some(going) = self.unheard_goes.take() {
                     changed |= self.goes(going, now.system);
@@ -17342,6 +17345,71 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             matches!(app.take_dictation_target(), Some(Where::Session(_))),
             "take_dictation_target accepts an unlocked terminal view"
+        );
+    }
+
+    #[test]
+    fn forwards_modal_tracks_remote_removals_on_the_same_daemon_update() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+
+        let host_with_remotes = |destinations: &[&str]| {
+            let mut host = busy_host(2, "work");
+            host.remotes = destinations
+                .iter()
+                .map(|destination| luned::api::Remote {
+                    destination: (*destination).to_owned(),
+                    reached: None,
+                })
+                .collect();
+            host
+        };
+
+        app.handle_at(
+            Event::Daemon(Ok(host_with_remotes(&["vps.example", "box.example"]))),
+            now,
+        );
+        app.open_forwards(now.system);
+        assert!(matches!(
+            &app.over,
+            Some(Over::Forwards(modal)) if modal.destination().as_str() == "vps.example"
+        ));
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Daemon(Ok(host_with_remotes(&["box.example"]))), now);
+        assert!(matches!(
+            &app.over,
+            Some(Over::Forwards(modal)) if modal.destination().as_str() == "box.example"
+        ));
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::FetchPorts { on, .. } if on.as_str() == "box.example"
+            )),
+            "switching away from removed remote queues FetchPorts for remaining remote: {effects:?}"
+        );
+
+        app.draw_at(&mut terminal, now).unwrap();
+        app.pacing = Pacing::Drawn {
+            dirty: false,
+            painted: Box::new(Painted {
+                at: now,
+                cadence: Cadence::default(),
+                sidebar_view: app.sidebar.view(),
+                status_bar: app.status_bar_snapshot(now.system),
+            }),
+        };
+        assert!(app.pacing.clean().is_some());
+        app.handle_at(Event::Daemon(Ok(host_with_remotes(&[]))), now);
+        assert!(
+            app.over.is_none(),
+            "removing last remote closes forwards modal"
+        );
+        assert!(
+            app.pacing.clean().is_none(),
+            "closing forwards modal marks frame dirty"
         );
     }
 }

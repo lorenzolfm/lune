@@ -578,29 +578,7 @@ impl ForwardsModal {
             .filter(|forward| forward.destination == *destination)
             .collect();
 
-        if !query.is_empty()
-            && let Ok(spec) = ForwardSpec::parse(&self.input)
-        {
-            let already_listed = active_here.iter().any(|forward| {
-                forward.remote_port == spec.remote_port && forward.remote_host == spec.remote_host
-            }) || detected.iter().any(|port| {
-                port.port == spec.remote_port && port.bind_address.remote_host() == spec.remote_host
-            });
-            let show_manual = if spec.local_port.is_some() {
-                true
-            } else {
-                !already_listed
-            };
-            if show_manual {
-                let endpoint = spec.remote_host.format_endpoint(spec.remote_port);
-                let label = match spec.local_port {
-                    Some(local) => format!("Forward localhost:{local} → {endpoint}"),
-                    None => format!("Forward {endpoint}"),
-                };
-                rows.push(Row::Manual { spec, label });
-            }
-        }
-
+        let mut active_rows = Vec::new();
         for forward in &active_here {
             let matched_port = detected.iter().find(|port| {
                 port.port == forward.remote_port
@@ -614,16 +592,18 @@ impl ForwardsModal {
                     .map_or_else(String::new, |label| label.as_str().to_owned()),
             };
             let remote_host = forward.remote_host.to_string();
+            let remote_endpoint = forward.remote_host.format_endpoint(forward.remote_port);
             if matches_query(
                 &query,
                 &[
                     &forward.local_port.to_string(),
                     &forward.remote_port.to_string(),
                     &remote_host,
+                    &remote_endpoint,
                     &detail,
                 ],
             ) {
-                rows.push(Row::Active {
+                active_rows.push(Row::Active {
                     forward: (*forward).clone(),
                     detail,
                 });
@@ -648,19 +628,69 @@ impl ForwardsModal {
             });
             (!same_terminal, !same_worktree, port.port)
         });
+        let mut listening_rows = Vec::new();
         for port in listening {
             let detail = port_detail(port);
             let process_name = port
                 .process_name
                 .as_ref()
                 .map_or("", |label| label.as_str());
-            if matches_query(&query, &[&port.port.to_string(), process_name, &detail]) {
-                rows.push(Row::Listening {
+            let bind_address = port.bind_address.to_string();
+            let remote_endpoint = port.bind_address.remote_host().format_endpoint(port.port);
+            if matches_query(
+                &query,
+                &[
+                    &port.port.to_string(),
+                    &bind_address,
+                    &remote_endpoint,
+                    process_name,
+                    &detail,
+                ],
+            ) {
+                listening_rows.push(Row::Listening {
                     port: (*port).clone(),
                     detail,
                 });
             }
         }
+
+        if !query.is_empty()
+            && let Ok(spec) = ForwardSpec::parse(&self.input)
+        {
+            let already_visible = active_rows.iter().any(|row| {
+                matches!(
+                    row,
+                    Row::Active { forward, .. }
+                        if forward.remote_port == spec.remote_port
+                            && forward.remote_host == spec.remote_host
+                )
+            }) || listening_rows.iter().any(|row| {
+                matches!(
+                    row,
+                    Row::Listening { port, .. }
+                        if port.port == spec.remote_port
+                            && port.bind_address.remote_host() == spec.remote_host
+                )
+            });
+            let has_url_override = spec.scheme != UrlScheme::Http || spec.path.is_some();
+            if spec.local_port.is_some() || has_url_override || !already_visible {
+                let endpoint = spec.remote_host.format_endpoint(spec.remote_port);
+                let target = if has_url_override {
+                    let path = spec.path.as_ref().map_or("", UrlPath::as_str);
+                    format!("{}://{endpoint}{path}", spec.scheme)
+                } else {
+                    endpoint
+                };
+                let label = match spec.local_port {
+                    Some(local) => format!("Forward localhost:{local} → {target}"),
+                    None => format!("Forward {target}"),
+                };
+                rows.push(Row::Manual { spec, label });
+            }
+        }
+
+        rows.extend(active_rows);
+        rows.extend(listening_rows);
         rows
     }
 
@@ -1397,6 +1427,105 @@ mod tests {
         assert!(matches!(
             modal.key(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
             Keyed::FetchPorts { destination: ref d, .. } if *d == destination("vps")
+        ));
+    }
+
+    #[test]
+    fn typing_endpoint_or_url_for_detected_or_active_port_remains_actionable() {
+        let (mut modal, token) = ForwardsModal::open(
+            vec![destination("vps")],
+            Some(&destination("vps")),
+            None,
+            None,
+            vec![ForwardEntry {
+                id: ForwardId::new(1).unwrap(),
+                destination: destination("vps"),
+                bind_address: BindAddress::localhost(),
+                local_port: Port::new(3000).unwrap(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                process_name: SafeLabel::clean("node"),
+                terminal: None,
+            }],
+        )
+        .unwrap();
+        modal.heard_ports(
+            &destination("vps"),
+            token,
+            Ok(vec![
+                ListeningPort {
+                    port: Port::new(5173).unwrap(),
+                    bind_address: "::1".parse().unwrap(),
+                    pid: AgentPid::new(10).unwrap(),
+                    process_name: SafeLabel::clean("vite"),
+                    terminal: terminal_key(1),
+                    project_name: None,
+                    worktree_name: None,
+                    terminal_name: None,
+                },
+                ListeningPort {
+                    port: Port::new(8080).unwrap(),
+                    bind_address: "10.0.0.5".parse().unwrap(),
+                    pid: AgentPid::new(11).unwrap(),
+                    process_name: SafeLabel::clean("api"),
+                    terminal: terminal_key(2),
+                    project_name: None,
+                    worktree_name: None,
+                    terminal_name: None,
+                },
+            ]),
+        );
+
+        let clear = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+        for ch in "[::1]:5173".chars() {
+            assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
+        }
+        assert!(matches!(
+            modal.key(&enter),
+            Keyed::OpenForward {
+                spec: OpenSpec { remote_port, ref remote_host, .. },
+                ..
+            } if remote_port.get() == 5173 && *remote_host == RemoteHost::parse("::1").unwrap()
+        ));
+
+        assert_eq!(modal.key(&clear), Keyed::Nothing);
+        for ch in "10.0.0.5:8080".chars() {
+            assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
+        }
+        assert!(matches!(
+            modal.key(&enter),
+            Keyed::OpenForward {
+                spec: OpenSpec { remote_port, ref remote_host, .. },
+                ..
+            } if remote_port.get() == 8080 && *remote_host == RemoteHost::parse("10.0.0.5").unwrap()
+        ));
+
+        assert_eq!(modal.key(&clear), Keyed::Nothing);
+        for ch in "127.0.0.1:3000".chars() {
+            assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
+        }
+        assert_eq!(
+            modal.key(&enter),
+            Keyed::OpenUrl(BindAddress::localhost().url(Port::new(3000).unwrap()))
+        );
+
+        assert_eq!(modal.key(&clear), Keyed::Nothing);
+        for ch in "https://127.0.0.1:3000/admin".chars() {
+            assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
+        }
+        assert!(matches!(
+            modal.key(&enter),
+            Keyed::OpenForward {
+                spec: OpenSpec { remote_port, .. },
+                then: AfterOpen {
+                    action: AfterOpenAction::OpenBrowser,
+                    scheme: UrlScheme::Https,
+                    path: Some(ref path),
+                },
+                ..
+            } if remote_port.get() == 3000 && path.as_str() == "/admin"
         ));
     }
 }

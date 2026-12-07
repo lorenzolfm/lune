@@ -161,6 +161,11 @@ impl HostName {
         if !valid_chars {
             return Err(format!("remote host {raw:?} has invalid characters"));
         }
+        if is_numeric_host(trimmed) {
+            return Err(format!(
+                "remote host {raw:?} is a numeric address shorthand, not a hostname"
+            ));
+        }
         let normalized = trimmed.to_ascii_lowercase();
         assert_ne!(normalized, "");
         assert!(normalized.len() <= REMOTE_HOST_BYTES_MAX);
@@ -173,6 +178,27 @@ impl HostName {
         assert!(self.0.len() <= REMOTE_HOST_BYTES_MAX);
         &self.0
     }
+}
+
+fn is_numeric_host(host: &str) -> bool {
+    let without_trailing_dot = host.strip_suffix('.').unwrap_or(host);
+    if without_trailing_dot.is_empty() {
+        return true;
+    }
+    without_trailing_dot.split('.').all(is_numeric_label)
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    label.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 impl fmt::Display for HostName {
@@ -525,7 +551,9 @@ impl ForwardSpec {
         }
         if let Some((left, right)) = trimmed.rsplit_once(':') {
             let remote_port: Port = right.parse()?;
-            if let Ok(local_port) = left.parse::<Port>() {
+            let left_trimmed = left.trim();
+            if !left_trimmed.is_empty() && left_trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                let local_port: Port = left_trimmed.parse()?;
                 return Ok(Self {
                     local_port: Some(local_port),
                     remote_host: RemoteHost::localhost(),
@@ -612,8 +640,11 @@ impl SafeLabel {
     #[must_use]
     pub fn clean(raw: &str) -> Option<Self> {
         let mut cleaned = String::new();
-        for ch in raw.trim().chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
+        for ch in raw.chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
             if ch.is_control() {
+                continue;
+            }
+            if cleaned.is_empty() && ch.is_whitespace() {
                 continue;
             }
             if cleaned.len() + ch.len_utf8() > PROCESS_NAME_BYTES_MAX {
@@ -621,13 +652,20 @@ impl SafeLabel {
             }
             cleaned.push(ch);
         }
+        let trimmed_len = cleaned.trim_end().len();
+        cleaned.truncate(trimmed_len);
+        if cleaned.is_empty() {
+            return None;
+        }
+        assert_eq!(cleaned.trim(), cleaned);
         assert!(cleaned.len() <= PROCESS_NAME_BYTES_MAX);
-        (!cleaned.is_empty()).then_some(Self(cleaned))
+        Some(Self(cleaned))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         assert_ne!(self.0, "");
+        assert_eq!(self.0.trim(), self.0);
         assert!(self.0.len() <= PROCESS_NAME_BYTES_MAX);
         &self.0
     }
@@ -814,5 +852,39 @@ mod tests {
             "a".repeat(FORWARD_SPEC_BYTES_MAX)
         );
         assert!(ForwardSpec::parse(&long_spec).is_err());
+    }
+
+    #[test]
+    fn safe_label_clean_preserves_parse_invariant_across_controls_and_truncation() {
+        let truncated_at_space = format!("{} extra", "a".repeat(PROCESS_NAME_BYTES_MAX - 1));
+        let cleaned = SafeLabel::clean(&truncated_at_space).expect("non-empty cleaned label");
+        assert_eq!(cleaned.as_str(), "a".repeat(PROCESS_NAME_BYTES_MAX - 1));
+        assert_eq!(SafeLabel::parse(cleaned.as_str()), Ok(cleaned));
+
+        for sample in ["\x01  node", "node  \x01", "\x01  node  \x02"] {
+            let cleaned = SafeLabel::clean(sample).expect("non-empty cleaned label");
+            assert_eq!(cleaned.as_str(), "node");
+            assert_eq!(SafeLabel::parse(cleaned.as_str()), Ok(cleaned));
+        }
+
+        assert_eq!(SafeLabel::clean("\x01   \t\x02"), None);
+    }
+
+    #[test]
+    fn rejects_invalid_numeric_local_ports_and_numeric_host_shorthands() {
+        assert!(ForwardSpec::parse("0:3000").is_err());
+        assert!(ForwardSpec::parse("70000:3000").is_err());
+        assert!(ForwardSpec::parse("0:127.0.0.1:3000").is_err());
+        for numeric in ["0", "0.", "0.0", "127.1", "2130706433", "0x0", "0x7f000001"] {
+            assert!(
+                RemoteHost::parse(numeric).is_err(),
+                "{numeric:?} must be rejected as a numeric shorthand"
+            );
+        }
+        assert_eq!(RemoteHost::parse("web-1").unwrap().to_string(), "web-1");
+        assert_eq!(
+            RemoteHost::parse("service.1").unwrap().to_string(),
+            "service.1"
+        );
     }
 }
