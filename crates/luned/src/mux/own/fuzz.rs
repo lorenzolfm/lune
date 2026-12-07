@@ -492,6 +492,8 @@ fn assert_frame_bounds(frame: &Frame, wire_len: usize) {
     let (columns, rows) = frame.size().get();
     assert!((1..=SIDE_MAX).contains(&columns));
     assert!((1..=SIDE_MAX).contains(&rows));
+    assert!(frame.scrolled_back() <= frame.scrollback());
+    assert!(frame.scrollback().checked_add(u32::from(rows)).is_some());
     match frame.rows() {
         Rows::Whole(lines) => {
             assert_eq!(lines.len(), usize::from(rows));
@@ -662,6 +664,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
             let (columns, rows) = read.size.get();
             assert!((1..=SIDE_MAX).contains(&columns));
             assert!((1..=SIDE_MAX).contains(&rows));
+            assert!(read.scrollback.checked_add(u32::from(rows)).is_some());
             assert!(read.lines.len() <= usize::try_from(lune_protocol::MUX_READ_ROWS_MAX).unwrap());
             for line in &read.lines {
                 assert_line_bounds(line, read.size.columns.get(), wire_len);

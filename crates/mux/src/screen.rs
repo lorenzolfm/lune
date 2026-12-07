@@ -63,6 +63,13 @@ pub const SCROLLBACK_BYTES_MAX: usize = 50_000_000;
 
 pub const SCROLLBACK_BYTES_NONE: usize = 0;
 
+pub const READ_ROWS_MAX: usize = lune_protocol::MUX_READ_ROWS_MAX as usize;
+
+const GRAPHEME_CHARS_MAX: usize = 4096;
+
+const _: () = assert!(READ_ROWS_MAX > 0);
+const _: () = assert!(GRAPHEME_CHARS_MAX >= 16);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glyph {
     Blank,
@@ -614,6 +621,10 @@ impl Screen {
     }
 
     pub fn read_rows(&self, from: usize, count: usize) -> Result<Vec<Line>, Error> {
+        assert!(
+            count <= READ_ROWS_MAX,
+            "read_rows count {count} exceeds READ_ROWS_MAX ({READ_ROWS_MAX})"
+        );
         let scrollback = self.scrollback();
         let (columns, rows) = self.size.get();
         let total = scrollback.saturating_add(usize::from(rows));
@@ -622,6 +633,7 @@ impl Screen {
         }
         let end = from.saturating_add(count).min(total);
         let expected = end - from;
+        assert!(expected <= READ_ROWS_MAX);
         let terminal = self.answering.terminal();
         let mut lines = Vec::with_capacity(expected);
         for row_index in from..end {
@@ -811,6 +823,7 @@ fn lines(
 
 enum CellGlyph {
     None,
+    Padding,
     One(Glyph),
     TwoBlanks,
 }
@@ -833,15 +846,14 @@ fn classify_cell(
     text: String,
     column: usize,
     column_count: usize,
-    spacer_owed: &mut bool,
-    padded: &mut bool,
+    spacer_owed: bool,
 ) -> CellGlyph {
+    assert!(column < column_count, "column {column} past {column_count}");
     assert_eq!(
-        *spacer_owed,
+        spacer_owed,
         wide == CellWide::SpacerTail,
         "{wide:?} in column {column}"
     );
-    *spacer_owed = wide == CellWide::Wide;
     match wide {
         CellWide::Narrow => match Grapheme::sanitized(text) {
             None => CellGlyph::One(Glyph::Blank),
@@ -861,8 +873,7 @@ fn classify_cell(
         CellWide::SpacerHead => {
             assert_eq!(column + 1, column_count, "padding in column {column}");
             assert!(text.is_empty(), "padding that shows {text:?}");
-            *padded = true;
-            CellGlyph::None
+            CellGlyph::Padding
         }
     }
 }
@@ -896,38 +907,39 @@ fn finish_line(
 }
 
 fn read_row(terminal: &Terminal<'_, '_>, columns: u16, y: u32) -> Result<Line, Error> {
+    assert!(columns > 0);
+    assert!(columns <= crate::asked::SIDE_MAX);
     let column_count = usize::from(columns);
     let mut kept = Vec::with_capacity(column_count);
+    let mut visited = 0usize;
     let mut spacer_owed = false;
     let mut padded = false;
     let mut wraps = false;
-    let mut stack_buf = ['\0'; 16];
+    let mut stack_buffer = ['\0'; 16];
     for x in 0..columns {
         let grid_ref = terminal.grid_ref(Point::Screen(Coordinate { x, y }))?;
         if x == 0 {
             wraps = grid_ref.row()?.is_wrapped()?;
         }
         let wide = grid_ref.cell()?.wide()?;
-        let text = match grid_ref.graphemes(&mut stack_buf) {
+        let text = match grid_ref.graphemes(&mut stack_buffer) {
             Ok(0) => String::new(),
-            Ok(len) => stack_buf[..len].iter().collect(),
+            Ok(len) => stack_buffer[..len].iter().collect(),
             Err(Error::OutOfSpace { required }) => {
-                let mut heap_buf = vec!['\0'; required];
-                let len = grid_ref.graphemes(&mut heap_buf)?;
-                heap_buf[..len].iter().collect()
+                if required > GRAPHEME_CHARS_MAX {
+                    return Err(Error::InvalidValue);
+                }
+                let mut heap_buffer = vec!['\0'; required];
+                let len = grid_ref.graphemes(&mut heap_buffer)?;
+                heap_buffer[..len].iter().collect()
             }
             Err(error) => return Err(error),
         };
-        let glyph = classify_cell(
-            wide,
-            text,
-            usize::from(x),
-            column_count,
-            &mut spacer_owed,
-            &mut padded,
-        );
+        let glyph = classify_cell(wide, text, visited, column_count, spacer_owed);
+        spacer_owed = wide == CellWide::Wide;
         match glyph {
             CellGlyph::None => {}
+            CellGlyph::Padding => padded = true,
             CellGlyph::One(glyph) => kept.push(Cell {
                 glyph,
                 style: Style::default(),
@@ -943,8 +955,10 @@ fn read_row(terminal: &Terminal<'_, '_>, columns: u16, y: u32) -> Result<Line, E
                 });
             }
         }
+        visited += 1;
     }
-    Ok(finish_line(kept, column_count, column_count, wraps, padded))
+    assert!(!spacer_owed, "row ends with an unresolved wide spacer");
+    Ok(finish_line(kept, visited, column_count, wraps, padded))
 }
 
 fn line(
@@ -961,16 +975,11 @@ fn line(
         let mut text = String::new();
         cell.graphemes_utf8(&mut text)?;
         let wide = cell.raw_cell()?.wide()?;
-        let glyph = classify_cell(
-            wide,
-            text,
-            column,
-            column_count,
-            &mut spacer_owed,
-            &mut padded,
-        );
+        let glyph = classify_cell(wide, text, column, column_count, spacer_owed);
+        spacer_owed = wide == CellWide::Wide;
         match glyph {
             CellGlyph::None => {}
+            CellGlyph::Padding => padded = true,
             CellGlyph::One(glyph) => {
                 let style = cell_style(cell)?;
                 kept.push(Cell { glyph, style });
@@ -989,6 +998,7 @@ fn line(
         }
         column += 1;
     }
+    assert!(!spacer_owed, "line ends with an unresolved wide spacer");
     Ok(finish_line(kept, column, column_count, wraps, padded))
 }
 

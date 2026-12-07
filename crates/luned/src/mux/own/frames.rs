@@ -311,6 +311,12 @@ impl Copied {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scrollback {
+    pub kept: u32,
+    pub back: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowsRead {
     pub size: Size,
@@ -330,10 +336,17 @@ impl RowsRead {
                 response.lines.len()
             ));
         }
-        let total_rows = u64::from(response.scrollback) + u64::from(size.rows.get());
+        let Some(total_rows) = response.scrollback.checked_add(u32::from(size.rows.get())) else {
+            return Err(format!(
+                "read rows scrollback {} plus {} rows exceeds u32",
+                response.scrollback,
+                size.rows.get()
+            ));
+        };
         if !response.lines.is_empty() {
-            let end = u64::from(response.from) + (response.lines.len() as u64);
-            if end > total_rows {
+            let line_count = u64::try_from(response.lines.len()).expect("lines len fits in u64");
+            let end = u64::from(response.from) + line_count;
+            if end > u64::from(total_rows) {
                 return Err(format!(
                     "read rows returned {}..{end}, past {total_rows} total rows",
                     response.from
@@ -346,6 +359,12 @@ impl RowsRead {
             .map(|line| Line::heard(Some(line), size.columns))
             .collect::<Result<Vec<_>, _>>()?;
         assert!(lines.len() <= max);
+        assert!(
+            response
+                .scrollback
+                .checked_add(u32::from(size.rows.get()))
+                .is_some()
+        );
         Ok(RowsRead {
             size,
             scrollback: response.scrollback,
@@ -435,14 +454,32 @@ impl Frame {
         })
     }
 
-    pub fn with_scrollback(mut self, scrolled_back: u32, scrollback: u32) -> Result<Frame, String> {
-        if scrolled_back > scrollback {
+    pub fn with_scrollback(mut self, scrollback: Scrollback) -> Result<Frame, String> {
+        if scrollback.back > scrollback.kept {
             return Err(format!(
-                "a frame is {scrolled_back} lines back of the {scrollback} it keeps"
+                "a frame is {} lines back of the {} it keeps",
+                scrollback.back, scrollback.kept
             ));
         }
-        self.scrolled_back = scrolled_back;
-        self.scrollback = scrollback;
+        if scrollback
+            .kept
+            .checked_add(u32::from(self.size.rows.get()))
+            .is_none()
+        {
+            return Err(format!(
+                "a frame's {} scrollback lines plus {} rows exceeds u32",
+                scrollback.kept,
+                self.size.rows.get()
+            ));
+        }
+        self.scrolled_back = scrollback.back;
+        self.scrollback = scrollback.kept;
+        assert!(self.scrolled_back <= self.scrollback);
+        assert!(
+            self.scrollback
+                .checked_add(u32::from(self.size.rows.get()))
+                .is_some()
+        );
         Ok(self)
     }
 
@@ -501,6 +538,17 @@ impl Frame {
             return Err(format!(
                 "a frame is {} lines back of the {} it keeps",
                 frame.scrolled_back, frame.scrollback
+            ));
+        }
+        if frame
+            .scrollback
+            .checked_add(u32::from(size.rows.get()))
+            .is_none()
+        {
+            return Err(format!(
+                "a frame's {} scrollback lines plus {} rows exceeds u32",
+                frame.scrollback,
+                size.rows.get()
             ));
         }
         let rows = match frame.rows.ok_or("a frame has no rows")? {

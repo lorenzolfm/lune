@@ -5,24 +5,22 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 
-use hyper_util::rt::TokioIo;
 use lune::visual::{
     Badge, FlashOutcome, Motion, PagedRows, Pos, RowSource as _, SelectionKind, TextFlash,
     Viewport, VisualCursor, slice_row_text,
 };
-use lune_domain::mux::TerminalKey;
-use lune_mux::api::{self, mux_client::MuxClient};
+use lune_domain::projects::{Dir, Size};
 use lune_protocol::MUX_READ_ROWS_MAX;
+use lune_protocol::env::MuxEnv;
+use lune_protocol::tag::Tag;
 use lune_waits::Patience;
+use luned::mux::Runs;
 use luned::mux::own::api::typed;
 use luned::mux::own::frames::{Frame, Line, Rows, Shows};
 use luned::mux::own::server::Terminals;
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen};
 use tempfile::TempDir;
-use tokio::net::UnixStream;
 use tokio::sync::mpsc;
-use tonic::transport::{Channel, Endpoint, Uri};
-use tower::service_fn;
 
 fn lune_mux_bin() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_lune")).with_file_name("lune-mux")
@@ -65,18 +63,6 @@ impl MuxServer {
 
     fn socket(&self) -> PathBuf {
         self.runtime.path().join("lune/mux.sock")
-    }
-
-    async fn client(&self) -> MuxClient<Channel> {
-        let socket = self.socket();
-        let channel = Endpoint::from_static("http://lune-mux")
-            .connect_with_connector(service_fn(move |_: Uri| {
-                let socket = socket.clone();
-                async move { UnixStream::connect(socket).await.map(TokioIo::new) }
-            }))
-            .await
-            .expect("connect to lune-mux socket");
-        MuxClient::new(channel).max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX)
     }
 }
 
@@ -162,7 +148,6 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     lune_protocol::stamp!();
     let server = MuxServer::start();
     let socket = server.socket();
-    let runtime = luned::tasks::shared();
 
     let script = concat!(
         "i=1; ",
@@ -176,33 +161,30 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         "read x"
     );
 
-    let wire_key = runtime.block_on(async {
-        let mut client = server.client().await;
-        let opens = api::Opens {
-            cwd: "/".to_owned(),
-            launch: Some(api::opens::Launch::Direct(api::opens::Direct {
-                program: Some(api::Program {
-                    argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
-                }),
-                ends: api::Ends::Holds.into(),
-                env: Vec::new(),
-            })),
-        };
-        let response = client
-            .new_terminal(api::NewTerminalRequest {
-                opens: Some(opens),
-                tag: b"visual-test".to_vec(),
-                size: Some(api::Size {
-                    columns: 28,
-                    rows: 5,
-                }),
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        response.terminal.unwrap()
-    });
-    let key = TerminalKey::read(Some(wire_key)).unwrap();
+    let cwd = Dir::parse(
+        server
+            .runtime
+            .path()
+            .to_str()
+            .expect("temp runtime path is utf-8"),
+    )
+    .unwrap();
+    let args = vec!["-c".to_owned(), script.to_owned()];
+    let env = MuxEnv::default();
+    let tag = Tag::parse(b"visual-test".to_vec()).unwrap();
+    let size = Size::of(28, 5).unwrap();
+    let key = Terminals::made_at(
+        &socket,
+        &cwd,
+        Runs::Command {
+            program: "/bin/sh",
+            args: &args,
+            env: &env,
+        },
+        tag,
+        size,
+    )
+    .unwrap();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let viewer = viewer::start(
@@ -229,13 +211,13 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
 
     let total_rows = live.scrollback + 5;
     let paged = PagedRows::new(28, total_rows, MUX_READ_ROWS_MAX, |from, count| {
-        let read = Terminals::read_rows_at(&socket, key, from, count).ok()?;
-        Some(
-            read.lines
-                .into_iter()
-                .map(|line| line.glyphs().iter().map(|g| g.shows.clone()).collect())
-                .collect(),
-        )
+        let read = Terminals::read_rows_at(&socket, key, from, count)
+            .map_err(|failure| failure.to_string())?;
+        Ok(read
+            .lines
+            .into_iter()
+            .map(|line| line.glyphs().iter().map(|g| g.shows.clone()).collect())
+            .collect())
     })
     .unwrap();
 
@@ -253,36 +235,36 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         assert_eq!(live.scrolled_back, expected_back);
     };
 
-    let top = cursor.motion(Motion::Top, &paged);
+    let top = cursor.motion(Motion::Top, &paged).unwrap();
     assert_eq!(top.pos, Pos::new(0, 0));
     sync_scroll(top.scroll_event(), top.scrolled_back, &mut live);
     assert_eq!(live.scrolled_back, live.scrollback);
     assert_eq!(live.row_text(0), "row01 word01 tail");
 
-    let down = cursor.motion(Motion::Down, &paged);
+    let down = cursor.motion(Motion::Down, &paged).unwrap();
     assert_eq!(down.pos, Pos::new(1, 0));
     assert_eq!(down.scroll_delta, 0);
-    let right = cursor.motion(Motion::Right, &paged);
+    let right = cursor.motion(Motion::Right, &paged).unwrap();
     assert_eq!(right.pos, Pos::new(1, 1));
-    let left = cursor.motion(Motion::Left, &paged);
+    let left = cursor.motion(Motion::Left, &paged).unwrap();
     assert_eq!(left.pos, Pos::new(1, 0));
-    let up = cursor.motion(Motion::Up, &paged);
+    let up = cursor.motion(Motion::Up, &paged).unwrap();
     assert_eq!(up.pos, Pos::new(0, 0));
 
-    let word_next = cursor.motion(Motion::WordNext, &paged);
+    let word_next = cursor.motion(Motion::WordNext, &paged).unwrap();
     assert_eq!(word_next.pos, Pos::new(0, 6));
-    let word_prev = cursor.motion(Motion::WordPrev, &paged);
+    let word_prev = cursor.motion(Motion::WordPrev, &paged).unwrap();
     assert_eq!(word_prev.pos, Pos::new(0, 0));
 
-    let half_down = cursor.motion(Motion::HalfPageDown, &paged);
+    let half_down = cursor.motion(Motion::HalfPageDown, &paged).unwrap();
     assert_eq!(half_down.pos, Pos::new(2, 0));
     sync_scroll(half_down.scroll_event(), half_down.scrolled_back, &mut live);
 
-    let half_up = cursor.motion(Motion::HalfPageUp, &paged);
+    let half_up = cursor.motion(Motion::HalfPageUp, &paged).unwrap();
     assert_eq!(half_up.pos, Pos::new(0, 0));
     sync_scroll(half_up.scroll_event(), half_up.scrolled_back, &mut live);
 
-    let found1 = cursor.search_forward("needle", &paged).unwrap();
+    let found1 = cursor.search_forward("needle", &paged).unwrap().unwrap();
     assert_eq!(found1.pos, Pos::new(4, 6));
     sync_scroll(found1.scroll_event(), found1.scrolled_back, &mut live);
     assert_eq!(
@@ -290,7 +272,7 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         "row05 needle alpha"
     );
 
-    let found2 = cursor.search_next(&paged).unwrap();
+    let found2 = cursor.search_next(&paged).unwrap().unwrap();
     assert_eq!(found2.pos, Pos::new(24, 6));
     sync_scroll(found2.scroll_event(), found2.scrolled_back, &mut live);
     assert_eq!(
@@ -298,7 +280,7 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
         "row25 needle end"
     );
 
-    let found_prev = cursor.search_prev(&paged).unwrap();
+    let found_prev = cursor.search_prev(&paged).unwrap().unwrap();
     assert_eq!(found_prev.pos, Pos::new(4, 6));
     sync_scroll(
         found_prev.scroll_event(),
@@ -311,13 +293,13 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     );
 
     cursor.start_selection(SelectionKind::Char);
-    let jumped_next = cursor.search_next(&paged).unwrap();
+    let jumped_next = cursor.search_next(&paged).unwrap().unwrap();
     sync_scroll(
         jumped_next.scroll_event(),
         jumped_next.scrolled_back,
         &mut live,
     );
-    let selected_char = cursor.selected_text(&paged).unwrap();
+    let selected_char = cursor.selected_text(&paged).unwrap().unwrap();
     assert!(
         selected_char.starts_with("needle alpha\nrow06 word06 tail\n"),
         "unexpected selection start: {selected_char:?}"
@@ -329,17 +311,17 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     assert_eq!(selected_char.lines().count(), 21);
 
     cursor.toggle_selection(SelectionKind::Line);
-    let selected_lines = cursor.selected_text(&paged).unwrap();
+    let selected_lines = cursor.selected_text(&paged).unwrap().unwrap();
     let expected_lines: Vec<String> = (4u32..=24)
-        .map(|row| slice_row_text(paged.row(row).unwrap().as_ref(), 0, u16::MAX))
+        .map(|row| slice_row_text(paged.row(row).unwrap().unwrap().as_ref(), 0, u16::MAX))
         .collect();
     assert_eq!(selected_lines, expected_lines.join("\n"));
 
-    let bottom = cursor.motion(Motion::Bottom, &paged);
+    let bottom = cursor.motion(Motion::Bottom, &paged).unwrap();
     sync_scroll(bottom.scroll_event(), bottom.scrolled_back, &mut live);
     assert_eq!(live.scrolled_back, 0);
 
-    let top_again = cursor.motion(Motion::Top, &paged);
+    let top_again = cursor.motion(Motion::Top, &paged).unwrap();
     sync_scroll(top_again.scroll_event(), top_again.scrolled_back, &mut live);
     assert!(live.scrolled_back > 0);
     let reset = cursor.to_bottom();
@@ -372,12 +354,5 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     );
 
     drop(viewer);
-    runtime.block_on(async {
-        let mut client = server.client().await;
-        let _ = client
-            .close_terminal(api::CloseTerminalRequest {
-                terminal: Some(wire_key),
-            })
-            .await;
-    });
+    let _ = Terminals::closed_at(&socket, key);
 }

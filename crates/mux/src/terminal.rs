@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use libghostty_vt::Error;
 use libghostty_vt::key::{Action, Key, Mods};
-use lune_protocol::MUX_READ_ROWS_BYTES_MAX;
 use lune_protocol::clipboard::ClipboardText;
 use lune_protocol::shell::Doing;
+use lune_protocol::{MUX_READ_ROWS_BYTES_MAX, MUX_READ_ROWS_MAX, RPC_MESSAGE_BYTES_MAX};
 use prost::Message as _;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use tokio::sync::mpsc::{self, error::TryRecvError, error::TrySendError};
@@ -1260,20 +1260,31 @@ impl Thread {
     }
 
     fn read_rows(&self, from: u32, count: u32) -> Result<api::ReadRowsResponse, Status> {
+        const { assert!(size_of::<usize>() >= size_of::<u32>()) };
+        assert!(
+            (1..=MUX_READ_ROWS_MAX).contains(&count),
+            "read_rows count {count} out of 1..={MUX_READ_ROWS_MAX}"
+        );
         let failed = |error: Error| Status::internal(format!("reading rows failed: {error}"));
         let scrollback = u32::try_from(self.screen.scrollback())
             .map_err(|_| Status::internal("scrollback exceeds u32"))?;
-        let from_index = usize::try_from(from).unwrap_or(usize::MAX);
-        let count_index = usize::try_from(count).unwrap_or(usize::MAX);
+        let first_row = usize::try_from(from).expect("u32 fits in usize");
+        let row_count = usize::try_from(count).expect("u32 fits in usize");
         let raw_lines = self
             .screen
-            .read_rows(from_index, count_index)
+            .read_rows(first_row, row_count)
             .map_err(failed)?;
+        assert!(raw_lines.len() <= row_count);
         let mut lines = Vec::with_capacity(raw_lines.len());
         let mut bytes: usize = 0;
         for line in &raw_lines {
             let wire = frame::line_said(line);
             let wire_len = wire.encoded_len();
+            if wire_len >= RPC_MESSAGE_BYTES_MAX {
+                return Err(Status::resource_exhausted(format!(
+                    "row exceeds RPC message limit of {RPC_MESSAGE_BYTES_MAX} bytes"
+                )));
+            }
             if !lines.is_empty() && bytes.saturating_add(wire_len) > MUX_READ_ROWS_BYTES_MAX {
                 break;
             }
@@ -1281,6 +1292,7 @@ impl Thread {
             lines.push(wire);
         }
         assert!(lines.len() <= raw_lines.len());
+        assert!(lines.len() <= row_count);
         Ok(api::ReadRowsResponse {
             size: Some(self.screen.size().said()),
             scrollback,
