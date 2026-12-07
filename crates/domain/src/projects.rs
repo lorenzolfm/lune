@@ -502,11 +502,12 @@ impl AskedFolder {
     pub fn parse(text: &str) -> Result<AskedFolder, String> {
         if let Some(below) = Dir::below_home(text) {
             let trimmed = below.strip_prefix('/').unwrap_or(below);
-            let normalized = if trimmed.ends_with('/') && !trimmed.ends_with("//") {
-                &trimmed[..trimmed.len() - 1]
-            } else {
-                trimmed
-            };
+            let normalized =
+                if trimmed.len() > 1 && trimmed.ends_with('/') && !trimmed.ends_with("//") {
+                    &trimmed[..trimmed.len() - 1]
+                } else {
+                    trimmed
+                };
             return Below::parse(normalized).map(AskedFolder::Home);
         }
         Dir::parse_normalized(text).map(AskedFolder::At)
@@ -3124,7 +3125,8 @@ mod tests {
             Ok(AskedFolder::At(lune.clone()))
         );
         for refused in [
-            "", "   ", "/", "//", "relative", "~me/lune", "~/../etc", "~/a//",
+            "", "   ", "/", "//", "relative", "~me/lune", "~//", "~///", "~//a", "~//a/",
+            "~/../etc", "~/a//",
         ] {
             assert!(AskedFolder::parse(refused).is_err(), "{refused:?}");
         }

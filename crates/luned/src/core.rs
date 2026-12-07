@@ -2012,15 +2012,15 @@ fn resolve_osc_process(
     } else {
         process_cwd_or_trouble(pid, troubles)
     };
+    let cwd = parsed_cwd.or_else(|| process_cwd.clone())?;
     cache.insert(
         (key, pid),
         CachedProcess {
             id: id.clone(),
             started_at,
-            cwd: process_cwd.clone(),
+            cwd: process_cwd,
         },
     );
-    let cwd = parsed_cwd.or(process_cwd)?;
     Some((id, started_at, cwd))
 }
 
