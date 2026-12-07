@@ -45,7 +45,8 @@ use crate::resume::store::{
     OwnedResumeRecord, RecordSource, ResumeAttempt, ResumeStore, StoredResume,
 };
 use crate::resume::synthesize::{
-    LiveTerminal, SynthesizedResume, Synthesizer, primary_agent_in_terminal,
+    LiveTerminal, SynthesizedResume, Synthesizer, is_agent_in_foreground,
+    primary_agent_in_terminal, terminal_agents,
 };
 use crate::resume::{self, trust};
 use crate::shells::Shell;
@@ -2000,6 +2001,7 @@ impl Layouts {
             return Err(format!("no layout holds view {pane}"));
         };
         let worktree = worktree_ref.id();
+        let exited_full = self.layout(worktree)?.full().is_some_and(|full| full != pane);
         self.relaid(Relaid::Focus { view: pane })?;
         for client in self.clients.values_mut() {
             if let ClientPlace::Showing {
@@ -2017,7 +2019,11 @@ impl Layouts {
             Ok(Some(pane)),
             "focused pane becomes the worktree's last focus"
         );
-        self.wake_visible_in(worktree, Some(pane));
+        if exited_full {
+            self.wake_visible_in(worktree, Some(pane));
+        } else {
+            self.wake_focused_view(pane);
+        }
         Ok(())
     }
 
@@ -2215,6 +2221,7 @@ impl Layouts {
                     laid_said: None,
                 };
                 self.went(to);
+                self.wake_visible_in(to, focus);
                 return;
             }
             Ok(_) => format!("worktree {left} is gone: go to another"),
@@ -2463,22 +2470,42 @@ impl Layouts {
             }
         }
         let view = terminal.view();
-        let heir = self
+        let before = self
             .store
             .projects()
             .and_then(|projects| projects.holding_view(view))
-            .and_then(|(held_in, _)| held_in.layout().tree().heir(view));
+            .map(|(held_in, _)| {
+                (
+                    held_in.id(),
+                    held_in.layout().tree().heir(view),
+                    held_in.layout().full() == Some(view),
+                )
+            });
+        let heir = before.and_then(|(_, heir, _)| heir);
         if let Err(why) = self.followed(Change::Unopen { terminal }) {
             self.troubles
                 .say(format!("terminal {terminal} stays lost: {why}"));
             return;
         }
         self.homes.forget(terminal);
+        let mut focus_moved = false;
         for client in self.clients.values_mut() {
             if let ClientPlace::Showing { focus, .. } = &mut client.place
                 && *focus == Some(view)
             {
                 *focus = heir;
+                focus_moved = true;
+            }
+        }
+        if let Some((worktree, heir, was_full)) = before {
+            let shown = self
+                .clients
+                .values()
+                .any(|client| client.showing_worktree(worktree));
+            if was_full && shown {
+                self.wake_visible_in(worktree, heir);
+            } else if focus_moved && let Some(heir) = heir {
+                self.wake_focused_view(heir);
             }
         }
     }
@@ -2796,9 +2823,12 @@ impl Layouts {
             self.troubles
                 .say(format!("saved resume records were not removed: {why}"));
         }
-        if let Err(why) = self.sleep_store.remove_many(&views) {
-            self.troubles
-                .say(format!("saved sleep records were not removed: {why}"));
+        match self.sleep_store.remove_many(&views) {
+            Ok(sleep::store::Removed::Persisted) => {}
+            Ok(sleep::store::Removed::InMemoryOnly(why)) | Err(why) => {
+                self.troubles
+                    .say(format!("saved sleep records were not removed: {why}"));
+            }
         }
         let projects = self
             .store
@@ -3233,6 +3263,7 @@ impl Layouts {
         let (worktree, _) = self.clients[&client]
             .showing()
             .expect("a showing client focuses");
+        let exited_full = self.layout(worktree)?.full().is_some_and(|full| full != view);
         self.relaid(Relaid::Focus { view })?;
         let ClientPlace::Showing { focus, .. } = &mut self.client(client).place else {
             unreachable!("a showing client focuses");
@@ -3249,7 +3280,11 @@ impl Layouts {
             full.is_none_or(|full| full == view),
             "a focus on view {view} tiles the rest"
         );
-        self.wake_visible_in(worktree, Some(view));
+        if exited_full {
+            self.wake_visible_in(worktree, Some(view));
+        } else {
+            self.wake_focused_view(view);
+        }
         Ok(())
     }
 
@@ -4079,6 +4114,8 @@ impl Layouts {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (held_in, held_view) = projects.holding_view(view).ok_or_else(unheld)?;
+        let worktree = held_in.id();
+        let was_full = held_in.layout().full() == Some(view);
         let heir = held_in.layout().tree().heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
@@ -4098,16 +4135,21 @@ impl Layouts {
                 self.troubles
                     .say(format!("terminal {terminal}'s resume record: {why}"));
             }
-            if let Err(why) = self.sleep_store.remove(view) {
-                self.troubles
-                    .say(format!("terminal {terminal}'s sleep record: {why}"));
+            match self.sleep_store.remove(view) {
+                Ok(sleep::store::Removed::Persisted) => {}
+                Ok(sleep::store::Removed::InMemoryOnly(why)) | Err(why) => {
+                    self.troubles
+                        .say(format!("terminal {terminal}'s sleep record: {why}"));
+                }
             }
         }
+        let mut focus_moved = false;
         for client in self.clients.values_mut() {
             if let ClientPlace::Showing { focus, .. } = &mut client.place
                 && *focus == Some(view)
             {
                 *focus = heir;
+                focus_moved = true;
             }
         }
         let projects = self.kept().map_err(Failed::NotKept)?;
@@ -4131,6 +4173,15 @@ impl Layouts {
                 history_count,
                 "a forgotten close leaves the undo-close history alone"
             );
+        }
+        let shown = self
+            .clients
+            .values()
+            .any(|client| client.showing_worktree(worktree));
+        if was_full && shown {
+            self.wake_visible_in(worktree, heir);
+        } else if focus_moved && let Some(heir) = heir {
+            self.wake_focused_view(heir);
         }
         Ok(())
     }
@@ -4787,9 +4838,14 @@ impl Layouts {
             }
             if self.sleep_store.contains(view) {
                 match self.sleep_store.remove(view) {
-                    Ok(()) => {
+                    Ok(sleep::store::Removed::Persisted) => {
                         self.troubles.say(format!(
                             "terminal {terminal} is live in lune-mux; cleared stale sleep record"
+                        ));
+                    }
+                    Ok(sleep::store::Removed::InMemoryOnly(why)) => {
+                        self.troubles.say(format!(
+                            "terminal {terminal} is live in lune-mux; cleared stale sleep record in memory only: {why}"
                         ));
                     }
                     Err(why) => {
@@ -5145,15 +5201,36 @@ impl Layouts {
             else {
                 continue;
             };
+            let front_pid = front.as_ref().map(|f| f.pid.get());
             let Some(agent) = primary_agent_in_terminal(
                 known.key,
                 root.get(),
-                front.as_ref().map(|f| f.pid.get()),
+                front_pid,
                 &facts.agents,
                 &mut parent_cache,
             ) else {
                 continue;
             };
+            let in_foreground =
+                is_agent_in_foreground(agent.pid.get(), root.get(), front_pid, &mut parent_cache);
+            let sibling_active =
+                terminal_agents(known.key, root.get(), &facts.agents, &mut parent_cache)
+                    .into_iter()
+                    .any(|other| {
+                        other.pid != agent.pid
+                            && (!matches!(
+                                other.status.status(),
+                                Some(
+                                    ActiveStatus::Done { .. }
+                                        | ActiveStatus::Idle
+                                        | ActiveStatus::Stopped
+                                )
+                            ) || other
+                                .status
+                                .subagents()
+                                .iter()
+                                .any(sleep::is_subagent_active))
+                    });
             let can_resume = self.resume_store.unkept().is_none()
                 && self.sleep_store.unkept().is_none()
                 && self
@@ -5197,6 +5274,10 @@ impl Layouts {
                 Some(sleep::SleepBlocker::FlowOwned)
             } else if !can_resume {
                 Some(sleep::SleepBlocker::NotResumable)
+            } else if !in_foreground {
+                Some(sleep::SleepBlocker::NotForeground)
+            } else if sibling_active {
+                Some(sleep::SleepBlocker::SiblingAgentActive)
             } else if subagents_active {
                 Some(sleep::SleepBlocker::SubagentsActive)
             } else {
@@ -5279,10 +5360,6 @@ impl Layouts {
             return Err(calls::UNCALLED.to_owned());
         }
         let since = ReportedAt::from_system_time(SystemTime::now())?;
-        if stored.attempt.is_tried() {
-            self.resume_store
-                .upsert(terminal.view(), stored.source, stored.record)?;
-        }
         let asleep = Asleep {
             harness,
             topic,
@@ -5436,6 +5513,23 @@ impl Layouts {
         Ok(Changing::Done(Outcome::Done))
     }
 
+    fn wake_focused_view(&mut self, view: ViewId) {
+        let terminal = self
+            .store
+            .projects()
+            .and_then(|projects| projects.holding_terminal(view))
+            .map(|(_, held)| held.id());
+        let Some(terminal) = terminal else {
+            return;
+        };
+        if (self.sleep_store.contains(view) || self.awaiting.sleeps(terminal))
+            && let Err(why) = self.wake_terminal(terminal)
+        {
+            self.troubles
+                .say(format!("terminal {terminal} did not wake: {why}"));
+        }
+    }
+
     fn wake_visible_in(&mut self, worktree: WorktreeId, focus: Option<ViewId>) {
         let sleeping: Vec<TerminalViewId> = {
             let Some(projects) = self.store.projects() else {
@@ -5477,7 +5571,14 @@ impl Layouts {
         if self.awaiting.makes(terminal) || self.awaiting.closes(terminal) {
             return Ok(());
         }
-        self.sleep_store.remove(terminal.view())?;
+        match self.sleep_store.remove(terminal.view())? {
+            sleep::store::Removed::Persisted => {}
+            sleep::store::Removed::InMemoryOnly(why) => {
+                self.troubles.say(format!(
+                    "terminal {terminal} woke, but sleep store is read-only: {why}"
+                ));
+            }
+        }
         assert!(!self.sleep_store.contains(terminal.view()));
         self.wake_now(terminal)
     }
@@ -8332,5 +8433,119 @@ mod tests {
             "reconciling a live PTY clears the stale sleep record so known and sleep_store stay disjoint"
         );
         layouts.tell_core();
+    }
+
+    #[test]
+    fn wake_triggers_on_close_stranded_go_and_tiled_focus() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let work_dir = scratch.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.store = projects::store_at(Ok(file), core);
+        layouts.sleep_store = SleepStore::in_memory();
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let first = layouts.store.fresh_terminal().unwrap();
+        let second = layouts.store.fresh_terminal().unwrap();
+        let (placed_first, _) = placement(
+            layouts.layout(worktree).unwrap(),
+            None,
+            BesideLaid::Largest,
+            first.view(),
+            UNSHOWN_SIZE,
+        )
+        .unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(first, home.clone(), Runs::Shell)),
+                placed: placed_first,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let (placed_second, _) = placement(
+            layouts.layout(worktree).unwrap(),
+            Some(first.view()),
+            BesideLaid::Focused,
+            second.view(),
+            UNSHOWN_SIZE,
+        )
+        .unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(second, home, Runs::Shell)),
+                placed: placed_second,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        layouts
+            .changed(Change::Arrange {
+                worktree,
+                arranged: Arranged::Panes,
+            })
+            .unwrap();
+
+        let (out, _rx) = answers::channel(8);
+        let client = layouts
+            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .unwrap();
+
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        layouts.sleep_store.insert(first.view(), asleep.clone()).unwrap();
+
+        // Focusing the sibling pane in a tiled layout must not wake the manually-slept pane.
+        layouts.focus(client, second.view()).unwrap();
+        assert!(
+            layouts.sleep_store.contains(first.view()),
+            "focusing a sibling pane in a tiled layout must not wake a sleeping pane"
+        );
+        assert!(!layouts.awaiting.makes(first));
+
+        // Closing the focused pane shifts focus to the sleeping heir and wakes it.
+        layouts
+            .closed_as(second.view(), Recalled::Forgotten)
+            .unwrap();
+        assert!(
+            !layouts.sleep_store.contains(first.view()),
+            "closing the focused pane must wake the sleeping heir that receives focus"
+        );
+        assert!(layouts.awaiting.makes(first) || layouts.restore_round.contains(&first));
+
+        // Navigating from a stranded client to a worktree with a sleeping view must wake it.
+        layouts.awaiting.making.clear();
+        layouts.restore_round.clear();
+        layouts.sleep_store.insert(first.view(), asleep).unwrap();
+        layouts.client(client).place = ClientPlace::Stranded { left: worktree };
+        layouts.asked_stranded(client, None, Ok(Asked::Go(worktree)));
+        assert!(
+            !layouts.sleep_store.contains(first.view()),
+            "stranded client navigating to a worktree must wake visible sleeping views"
+        );
+        assert!(layouts.awaiting.makes(first) || layouts.restore_round.contains(&first));
     }
 }

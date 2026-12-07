@@ -267,13 +267,30 @@ fn parent_of<S: std::hash::BuildHasher>(
     parent
 }
 
-pub fn primary_agent_in_terminal<'a, S: std::hash::BuildHasher>(
-    key: TerminalKey,
+pub fn is_agent_in_foreground<S: std::hash::BuildHasher>(
+    agent_pid: u32,
     root_pid: u32,
     front_pid: Option<u32>,
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> bool {
+    let Some(front) = front_pid else {
+        return false;
+    };
+    if front == agent_pid {
+        return true;
+    }
+    if is_in_terminal(front, agent_pid, parent_cache) {
+        return true;
+    }
+    front != root_pid && is_in_terminal(agent_pid, front, parent_cache)
+}
+
+pub fn terminal_agents<'a, S: std::hash::BuildHasher>(
+    key: TerminalKey,
+    root_pid: u32,
     agents: &'a [Agent],
     parent_cache: &mut HashMap<u32, Option<u32>, S>,
-) -> Option<&'a Agent> {
+) -> Vec<&'a Agent> {
     assert!(agents.len() <= crate::statuses::AGENTS_MAX);
     agents
         .iter()
@@ -282,14 +299,25 @@ pub fn primary_agent_in_terminal<'a, S: std::hash::BuildHasher>(
                 && (agent.pid.get() == root_pid
                     || is_in_terminal(agent.pid.get(), root_pid, parent_cache))
         })
-        .min_by_key(|agent| {
-            let is_front = front_pid == Some(agent.pid.get());
-            let is_sdk = agent
-                .entrypoint
-                .as_ref()
-                .is_some_and(|e| e.as_str().to_ascii_lowercase().starts_with("sdk-"));
-            (!is_front, is_sdk, agent.pid.get())
-        })
+        .collect()
+}
+
+pub fn primary_agent_in_terminal<'a, S: std::hash::BuildHasher>(
+    key: TerminalKey,
+    root_pid: u32,
+    front_pid: Option<u32>,
+    agents: &'a [Agent],
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> Option<&'a Agent> {
+    let candidates = terminal_agents(key, root_pid, agents, parent_cache);
+    candidates.into_iter().min_by_key(|agent| {
+        let is_front = is_agent_in_foreground(agent.pid.get(), root_pid, front_pid, parent_cache);
+        let is_sdk = agent
+            .entrypoint
+            .as_ref()
+            .is_some_and(|e| e.as_str().to_ascii_lowercase().starts_with("sdk-"));
+        (!is_front, is_sdk, agent.pid.get())
+    })
 }
 
 fn is_in_terminal<S: std::hash::BuildHasher>(
@@ -487,5 +515,45 @@ mod tests {
             now + EXIT_GRACE,
         );
         assert_eq!(synth.state(terminal), None);
+    }
+
+    #[test]
+    fn is_agent_in_foreground_distinguishes_wrappers_children_and_siblings() {
+        // Process tree:
+        //   shell (100)
+        //     ├── wrapper (200) -> agent (201) -> child (202)
+        //     └── vim (300)
+        let mut cache = HashMap::from([
+            (100, Some(1)),
+            (200, Some(100)),
+            (201, Some(200)),
+            (202, Some(201)),
+            (300, Some(100)),
+        ]);
+        assert!(is_agent_in_foreground(201, 100, Some(201), &mut cache));
+        assert!(
+            is_agent_in_foreground(201, 100, Some(200), &mut cache),
+            "non-shell launcher process group leader counts as foreground for its child agent"
+        );
+        assert!(
+            is_agent_in_foreground(201, 100, Some(202), &mut cache),
+            "child of the agent counts as foreground"
+        );
+        assert!(
+            !is_agent_in_foreground(201, 100, Some(100), &mut cache),
+            "shell root in foreground means the agent is suspended/backgrounded"
+        );
+        assert!(
+            !is_agent_in_foreground(201, 100, Some(300), &mut cache),
+            "sibling process (e.g. vim) in foreground must block sleep"
+        );
+        assert!(
+            !is_agent_in_foreground(201, 100, None, &mut cache),
+            "unknown foreground fails safe"
+        );
+        assert!(
+            is_agent_in_foreground(100, 100, Some(100), &mut cache),
+            "direct root agent owns foreground when front == root == agent"
+        );
     }
 }

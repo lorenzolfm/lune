@@ -109,6 +109,12 @@ enum StoreState {
     Unopened(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removed {
+    Persisted,
+    InMemoryOnly(String),
+}
+
 enum PersistError {
     Changed(String),
     Io(String),
@@ -271,19 +277,26 @@ impl SleepStore {
         self.persist(next).map_err(PersistError::into_string)
     }
 
-    pub fn remove(&mut self, view: ViewId) -> Result<(), String> {
+    pub fn remove(&mut self, view: ViewId) -> Result<Removed, String> {
         let next = match &mut self.state {
-            StoreState::ReadOnly { why, .. } | StoreState::Unopened(why) => {
+            StoreState::Unopened(why) => {
                 return Err(why.clone());
+            }
+            StoreState::ReadOnly { views, why } => {
+                return if views.remove(&view).is_some() {
+                    Ok(Removed::InMemoryOnly(why.clone()))
+                } else {
+                    Ok(Removed::Persisted)
+                };
             }
             #[cfg(test)]
             StoreState::Memory(views) => {
                 views.remove(&view);
-                return Ok(());
+                return Ok(Removed::Persisted);
             }
             StoreState::Kept { views, .. } => {
                 if !views.contains_key(&view) {
-                    return Ok(());
+                    return Ok(Removed::Persisted);
                 }
                 let mut next = views.clone();
                 let removed = next.remove(&view);
@@ -291,14 +304,36 @@ impl SleepStore {
                 next
             }
         };
-        self.persist(next).map_err(PersistError::into_string)
+        match self.persist(next) {
+            Ok(()) => Ok(Removed::Persisted),
+            Err(PersistError::Changed(why)) => {
+                if let StoreState::ReadOnly { views, .. } = &mut self.state {
+                    let removed = views.remove(&view);
+                    assert!(removed.is_some());
+                }
+                Ok(Removed::InMemoryOnly(why))
+            }
+            Err(PersistError::Io(why)) => Err(why),
+        }
     }
 
-    pub fn remove_many(&mut self, target: &[ViewId]) -> Result<(), String> {
+    pub fn remove_many(&mut self, target: &[ViewId]) -> Result<Removed, String> {
         assert!(target.len() <= VIEWS_MAX);
         let next = match &mut self.state {
-            StoreState::ReadOnly { why, .. } | StoreState::Unopened(why) => {
+            StoreState::Unopened(why) => {
                 return Err(why.clone());
+            }
+            StoreState::ReadOnly { views, why } => {
+                assert!(views.len() <= VIEWS_MAX);
+                let mut removed_any = false;
+                for view in target {
+                    removed_any |= views.remove(view).is_some();
+                }
+                return if removed_any {
+                    Ok(Removed::InMemoryOnly(why.clone()))
+                } else {
+                    Ok(Removed::Persisted)
+                };
             }
             #[cfg(test)]
             StoreState::Memory(views) => {
@@ -306,12 +341,12 @@ impl SleepStore {
                 for view in target {
                     views.remove(view);
                 }
-                return Ok(());
+                return Ok(Removed::Persisted);
             }
             StoreState::Kept { views, .. } => {
                 assert!(views.len() <= VIEWS_MAX);
                 if !target.iter().any(|view| views.contains_key(view)) {
-                    return Ok(());
+                    return Ok(Removed::Persisted);
                 }
                 let mut next = views.clone();
                 for view in target {
@@ -321,7 +356,18 @@ impl SleepStore {
                 next
             }
         };
-        self.persist(next).map_err(PersistError::into_string)
+        match self.persist(next) {
+            Ok(()) => Ok(Removed::Persisted),
+            Err(PersistError::Changed(why)) => {
+                if let StoreState::ReadOnly { views, .. } = &mut self.state {
+                    for view in target {
+                        views.remove(view);
+                    }
+                }
+                Ok(Removed::InMemoryOnly(why))
+            }
+            Err(PersistError::Io(why)) => Err(why),
+        }
     }
 
     pub fn retain_views(&mut self, live: &BTreeSet<ViewId>) -> Result<usize, String> {
@@ -719,6 +765,18 @@ mod tests {
             "previously sleeping view must remain visible in read-only mode so it is not mass-woken"
         );
         assert!(!store.contains(second));
+
+        let removed = store.remove(first).unwrap();
+        assert!(
+            matches!(removed, Removed::InMemoryOnly(ref why) if why.contains("changed since luned read it")),
+            "waking/removing from a read-only store must succeed in memory: {removed:?}"
+        );
+        assert!(!store.contains(first));
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            br#"{"version":1,"views":{}}"#,
+            "read-only removal must not overwrite externally modified file"
+        );
     }
 
     #[test]

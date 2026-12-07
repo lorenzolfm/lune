@@ -19,6 +19,8 @@ pub enum SleepBlocker {
     HostTerminal,
     FlowOwned,
     NotResumable,
+    NotForeground,
+    SiblingAgentActive,
     SubagentsActive,
 }
 
@@ -79,6 +81,12 @@ pub fn can_sleep_manually(observation: &Observation, saw_working: bool) -> Resul
                 "{} cannot resume this session",
                 observation.harness.program()
             ));
+        }
+        Some(SleepBlocker::NotForeground) => {
+            return Err("agent is not in the foreground".to_owned());
+        }
+        Some(SleepBlocker::SiblingAgentActive) => {
+            return Err("another agent in this terminal is active".to_owned());
         }
         Some(SleepBlocker::SubagentsActive) => {
             return Err("agent has active subagents".to_owned());
@@ -339,6 +347,14 @@ mod tests {
             },
             Observation {
                 blocker: Some(SleepBlocker::NotResumable),
+                ..base.clone()
+            },
+            Observation {
+                blocker: Some(SleepBlocker::NotForeground),
+                ..base.clone()
+            },
+            Observation {
+                blocker: Some(SleepBlocker::SiblingAgentActive),
                 ..base.clone()
             },
         ];

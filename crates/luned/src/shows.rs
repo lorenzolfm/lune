@@ -282,6 +282,14 @@ impl Laid {
         self.views().filter_map(View::key).collect()
     }
 
+    #[must_use]
+    pub fn drawn_keys(&self) -> BTreeSet<TerminalKey> {
+        self.drawn()
+            .into_iter()
+            .filter_map(|(view, _)| view.key())
+            .collect()
+    }
+
     pub fn heard(laid: show_response::Laid) -> Result<Laid, String> {
         use show_response::laid::Shown as Said;
         let worktree = WorktreeId::of(laid.worktree).ok_or("a layout of worktree 0")?;

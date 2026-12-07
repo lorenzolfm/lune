@@ -745,7 +745,7 @@ impl Layout {
     }
 
     fn wanted(&self) -> BTreeSet<TerminalKey> {
-        let mut keys = self.laid().map_or_default(Laid::keys);
+        let mut keys = self.laid().map_or_default(Laid::drawn_keys);
         if let Some(runs_in) = self.runs_in {
             keys.remove(&runs_in);
         }
@@ -4378,6 +4378,48 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(
             rendered.contains("sleeping (claude) — press Enter to wake"),
             "rendered:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn wanted_only_watches_drawn_terminals_in_tabs_and_fullscreen() {
+        use show_response::laid::Shown as Said;
+        let mut layout = Layout::new(worktree(1), None);
+        let tabs = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 20,
+                rows: 4,
+            }),
+            views: vec![
+                view(11, (0, 0, 20, 4), Some(1)),
+                view(12, (0, 0, 20, 4), Some(2)),
+            ],
+            shown: Some(Said::Tabbed(12)),
+            version: None,
+        })
+        .unwrap();
+        assert_eq!(layout.laid_out(tabs), LaidOut::Shown);
+        assert_eq!(
+            layout.wanted(),
+            BTreeSet::from([key(2)]),
+            "hidden background tabs must not be watched in lune-mux"
+        );
+
+        let full = laid(halves(), 11, true);
+        assert_eq!(layout.laid_out(full), LaidOut::Shown);
+        assert_eq!(
+            layout.wanted(),
+            BTreeSet::from([key(1)]),
+            "panes hidden behind a fullscreen view must not be watched in lune-mux"
+        );
+
+        let tiled = laid(halves(), 11, false);
+        assert_eq!(layout.laid_out(tiled), LaidOut::Shown);
+        assert_eq!(
+            layout.wanted(),
+            BTreeSet::from([key(1), key(2)]),
+            "all visible panes in a tiled layout remain watched"
         );
     }
 }
