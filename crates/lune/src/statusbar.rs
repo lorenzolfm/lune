@@ -909,6 +909,7 @@ fn build_view(
         Some(LiveMark::Waiting) => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
         Some(
             LiveMark::Idle
+            | LiveMark::Sleeping
             | LiveMark::Busy
             | LiveMark::Error
             | LiveMark::Shell

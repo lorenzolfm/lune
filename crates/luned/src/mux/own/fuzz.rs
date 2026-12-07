@@ -207,6 +207,8 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
             ran: Some(ran),
             resumes: Some(resumes),
             statuses: running_statuses,
+            viewers: 0,
+            last_input_at: None,
         })
     } else {
         api::terminal::Program::Ended(api::Exit {
@@ -319,6 +321,8 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
                 ran: Some(ended),
                 resumes: None,
                 statuses: None,
+                viewers: 0,
+                last_input_at: None,
             })),
             ..api::Terminal::default()
         }],
@@ -340,6 +344,8 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
                 ran: Some(going),
                 resumes: None,
                 statuses: None,
+                viewers: 0,
+                last_input_at: None,
             })),
             ..api::Terminal::default()
         }],

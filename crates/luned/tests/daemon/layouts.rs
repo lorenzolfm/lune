@@ -347,7 +347,13 @@ fn full_of(laid: &Laid) -> Option<u64> {
 fn key(view: &View) -> Option<TerminalKey> {
     match &view.found {
         Some(Found::Key(key)) => Some(*key),
-        Some(Found::Lost(()) | Found::Looking(()) | Found::Welcome(()) | Found::Review(()))
+        Some(
+            Found::Lost(())
+            | Found::Looking(())
+            | Found::Welcome(())
+            | Found::Review(())
+            | Found::Sleeping(_),
+        )
         | None => None,
     }
 }

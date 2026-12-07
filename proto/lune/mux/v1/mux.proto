@@ -298,6 +298,8 @@ message Running {
   Ran ran = 3;
   optional TerminalResumes resumes = 4;
   ProgramStatuses statuses = 5;
+  uint32 viewers = 6;
+  optional google.protobuf.Timestamp last_input_at = 7;
 }
 
 message Foreground {

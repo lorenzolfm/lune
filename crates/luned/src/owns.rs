@@ -182,6 +182,8 @@ mod tests {
                 doing: None,
                 resumes: None,
                 statuses,
+                viewers: 0,
+                last_input_at: None,
             },
         };
         BTreeMap::from([(key, terminal)])

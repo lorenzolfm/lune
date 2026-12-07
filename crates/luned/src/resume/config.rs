@@ -71,19 +71,7 @@ impl BuiltinRule {
             BuiltinRule::Claude => claude_builtin_rule(),
             BuiltinRule::Pi => pi_builtin_rule(),
             BuiltinRule::Agy => agy_builtin_rule(),
-            BuiltinRule::Codex => TrustRule {
-                name: "codex".to_owned(),
-                origin: RuleOrigin::Builtin {
-                    overrides: Vec::new(),
-                },
-                program: RuleProgram::bare("codex"),
-                args: vec![
-                    CommandElement::Literal("resume".to_owned()),
-                    CommandElement::Uuid,
-                ],
-                dirs: None,
-                flags: None,
-            },
+            BuiltinRule::Codex => codex_builtin_rule(),
             BuiltinRule::Opencode => TrustRule {
                 name: "opencode".to_owned(),
                 origin: RuleOrigin::Builtin {
@@ -1243,6 +1231,8 @@ fn agy_builtin_rule() -> TrustRule {
         &[
             "--dangerously-skip-permissions",
             "--no-sandbox",
+            "--remote-agent",
+            "--remote-control",
             "--sandbox",
             "--verbose",
             "--yolo",
@@ -1255,11 +1245,16 @@ fn agy_builtin_rule() -> TrustRule {
         &[
             "-m",
             "--add-dir",
+            "--agent",
             "--append-system-prompt",
             "--effort",
+            "--log-file",
+            "--mode",
             "--model",
             "--permission-mode",
             "--profile",
+            "--project",
+            "--settings",
             "--system-prompt",
             "--workspace",
         ],
@@ -1274,7 +1269,7 @@ fn agy_builtin_rule() -> TrustRule {
     );
     insert_flags(
         &mut flags,
-        &["-c", "--continue"],
+        &["-c", "--continue", "--new-project"],
         FlagAction::Drop,
         FlagValues::None,
     );
@@ -1301,6 +1296,79 @@ fn agy_builtin_rule() -> TrustRule {
         args: vec![
             CommandElement::Literal("--resume".to_owned()),
             CommandElement::Id,
+        ],
+        dirs: None,
+        flags: Some(flags),
+    }
+}
+
+fn codex_builtin_rule() -> TrustRule {
+    let mut flags = BTreeMap::new();
+    insert_flags(
+        &mut flags,
+        &[
+            "--approve-for-me",
+            "--cloud",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-bypass-hook-trust",
+            "--full-auto",
+            "--no-alt-screen",
+            "--no-daemon",
+            "--oss",
+            "--search",
+            "--strict-config",
+        ],
+        FlagAction::Keep,
+        FlagValues::None,
+    );
+    insert_flags(
+        &mut flags,
+        &[
+            "-C",
+            "-a",
+            "-c",
+            "-m",
+            "-p",
+            "-s",
+            "--add-dir",
+            "--ask-for-approval",
+            "--cd",
+            "--config",
+            "--disable",
+            "--enable",
+            "--env",
+            "--local-provider",
+            "--model",
+            "--profile",
+            "--remote",
+            "--remote-auth-token-env",
+            "--sandbox",
+        ],
+        FlagAction::Keep,
+        FlagValues::One,
+    );
+    insert_flags(
+        &mut flags,
+        &["--all", "--include-non-interactive", "--last", "--worktree"],
+        FlagAction::Drop,
+        FlagValues::None,
+    );
+    insert_flags(
+        &mut flags,
+        &["-i", "--image"],
+        FlagAction::Drop,
+        FlagValues::Many,
+    );
+    assert!(flags.len() <= FLAGS_PER_RULE_MAX);
+    TrustRule {
+        name: "codex".to_owned(),
+        origin: RuleOrigin::Builtin {
+            overrides: Vec::new(),
+        },
+        program: RuleProgram::bare("codex"),
+        args: vec![
+            CommandElement::Literal("resume".to_owned()),
+            CommandElement::Uuid,
         ],
         dirs: None,
         flags: Some(flags),

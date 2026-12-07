@@ -21,6 +21,8 @@ mod git;
 #[cfg(test)]
 mod host;
 #[cfg(test)]
+mod idle_sleep;
+#[cfg(test)]
 mod layouts;
 #[cfg(test)]
 mod own;

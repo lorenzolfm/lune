@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lune_protocol::program_resume::{TOKEN_VAR, TerminalResumes};
 use lune_protocol::shell::Doing;
@@ -193,7 +194,11 @@ impl Mux {
         change: impl FnOnce(&mut model::Holding) -> T,
     ) -> T {
         let mut model = self.model.lock();
-        model.change_viewers(when_ended, change)
+        let (changed, viewers_changed) = model.change_viewers(when_ended, change);
+        if viewers_changed {
+            self.publish(&model);
+        }
+        changed
     }
 
     fn change_terminal_meta<E>(
@@ -345,6 +350,13 @@ impl Mux {
         let _ = self.change_terminal_meta(
             |model| model.terminal_of_id_mut(terminal).ok_or(()),
             |meta| meta.set_program_resumes(resumes),
+        );
+    }
+
+    pub fn input_seen(&self, terminal: TerminalId, at: SystemTime) {
+        let _ = self.change_terminal_meta(
+            |model| model.terminal_of_id_mut(terminal).ok_or(()),
+            |meta| meta.set_last_input_at(at),
         );
     }
 
@@ -506,6 +518,10 @@ mod model {
             self.0.iter()
         }
 
+        fn iter_mut(&mut self) -> impl Iterator<Item = (&TerminalId, &mut Slot)> {
+            self.0.iter_mut()
+        }
+
         fn take_slot(mut self, id: TerminalId) -> (Option<Slot>, Option<ActiveSlots>) {
             let removed = self.0.remove(&id);
             let remaining = (!self.0.is_empty()).then_some(self);
@@ -657,6 +673,8 @@ mod model {
             ran: Option<Doing>,
             statuses: ProgramStatuses,
             resumes: Option<Box<TerminalResumes>>,
+            viewers: u32,
+            last_input_at: Option<SystemTime>,
         },
         Ended {
             exit: Exit,
@@ -804,6 +822,20 @@ mod model {
             *was = resumes;
             self.modified = true;
         }
+
+        pub(super) fn set_last_input_at(&mut self, at: SystemTime) {
+            let Program::Runs {
+                last_input_at: was, ..
+            } = &mut self.terminal.program
+            else {
+                return;
+            };
+            if *was == Some(at) {
+                return;
+            }
+            *was = Some(at);
+            self.modified = true;
+        }
     }
 
     impl Terminal {
@@ -829,6 +861,8 @@ mod model {
                     ran: None,
                     statuses: ProgramStatuses::default(),
                     resumes: None,
+                    viewers: 0,
+                    last_input_at: None,
                 },
                 control,
             }
@@ -861,18 +895,23 @@ mod model {
                     ran,
                     statuses,
                     resumes,
+                    viewers,
+                    last_input_at,
                     ..
                 } => {
                     let foreground = foreground.as_ref().map(Foreground::said);
                     let ran = ran.as_ref().map(Doing::to_mux);
                     let resumes = resumes.as_deref().map(TerminalResumes::to_mux);
                     let said_statuses = statuses.to_mux();
+                    let last_input_at = last_input_at.map(Into::into);
                     let program = api::terminal::Program::Runs(api::Running {
                         pid: pid.get(),
                         foreground,
                         ran,
                         resumes,
                         statuses: said_statuses.clone(),
+                        viewers: *viewers,
+                        last_input_at,
                     });
                     (program, said_statuses)
                 }
@@ -899,9 +938,9 @@ mod model {
             Model::Holds(Holding::default())
         }
 
-        pub(super) fn settle(&self) {
+        pub(super) fn settle(&mut self) {
             if let Model::Holds(holding) = self {
-                holding.settle();
+                let _ = holding.settle();
             }
         }
 
@@ -909,14 +948,14 @@ mod model {
             &mut self,
             when_ended: impl FnOnce(&Ending) -> T,
             change: impl FnOnce(&mut Holding) -> T,
-        ) -> T {
+        ) -> (T, bool) {
             match self {
                 Model::Holds(holding) => {
                     let changed = change(holding);
-                    holding.settle();
-                    changed
+                    let viewers_changed = holding.settle();
+                    (changed, viewers_changed)
                 }
-                Model::Ended(ending) => when_ended(ending),
+                Model::Ended(ending) => (when_ended(ending), false),
             }
         }
 
@@ -1170,6 +1209,19 @@ mod model {
             iter.into_iter().flatten()
         }
 
+        fn placed_iter_mut(&mut self) -> impl Iterator<Item = (TerminalId, &mut Terminal)> {
+            let iter = match &mut self.slots {
+                Slots::WaitingFirst(_) => None,
+                Slots::Active(active) => {
+                    Some(active.iter_mut().filter_map(|(&id, slot)| match slot {
+                        Slot::Placed(terminal) => Some((id, terminal.as_mut())),
+                        Slot::Starting | Slot::Abandoned => None,
+                    }))
+                }
+            };
+            iter.into_iter().flatten()
+        }
+
         fn placed_mut(&mut self, terminal: TerminalId) -> Option<&mut Terminal> {
             let Slots::Active(active) = &mut self.slots else {
                 return None;
@@ -1354,7 +1406,7 @@ mod model {
             Ok(terminal.sender())
         }
 
-        fn settle(&self) {
+        fn settle(&mut self) -> bool {
             assert!(self.viewers.viewing.len() <= CLIENTS_MAX);
             assert!(self.terminals.slots.len() <= TERMINALS_MAX);
             match &self.terminals.slots {
@@ -1404,8 +1456,16 @@ mod model {
                     by_terminal.entry(*key).or_default().push(viewer);
                 }
             }
-            for (id, terminal) in self.terminals.placed() {
+            let mut viewers_changed = false;
+            for (id, terminal) in self.terminals.placed_iter_mut() {
                 let viewers = by_terminal.remove(&terminal.key(id)).unwrap_or_default();
+                let count = u32::try_from(viewers.len()).expect("viewer count fits u32");
+                if let Program::Runs { viewers: held, .. } = &mut terminal.program
+                    && *held != count
+                {
+                    *held = count;
+                    viewers_changed = true;
+                }
                 terminal.control.want(Wanted {
                     size: terminal.size,
                     viewers: viewers.into(),
@@ -1415,6 +1475,7 @@ mod model {
                 by_terminal.is_empty(),
                 "every shown terminal is the model's"
             );
+            viewers_changed
         }
     }
 
@@ -1813,6 +1874,8 @@ pub(crate) mod tests {
                         others,
                     }),
                     statuses: None,
+                    viewers: 0,
+                    last_input_at: None,
                 })),
                 ..api::Terminal::default()
             };
@@ -1918,6 +1981,8 @@ pub(crate) mod tests {
                     ran: None,
                     resumes: None,
                     statuses: Some(statuses.clone()),
+                    viewers: 0,
+                    last_input_at: None,
                 })),
                 statuses: Some(statuses),
                 ..api::Terminal::default()
@@ -2049,9 +2114,12 @@ pub(crate) mod tests {
         assert!(!watched.has_changed().unwrap());
         let shown = ShownKeys::try_from_set(BTreeSet::from([key])).unwrap();
         assert!(mux.show(client, &shown).unwrap().is_empty());
+        assert!(watched.has_changed().unwrap());
+        let _ = watched.borrow_and_update();
+        assert!(mux.show(client, &shown).unwrap().is_empty());
         assert!(!watched.has_changed().unwrap());
         mux.unview(client);
-        assert!(!watched.has_changed().unwrap());
+        assert!(watched.has_changed().unwrap());
 
         mux.titled(key.id, MetaUpdate::Cwd(cwd("/tmp")));
         assert!(watched.has_changed().unwrap());

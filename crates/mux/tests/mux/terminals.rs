@@ -979,3 +979,64 @@ fn direct_command_receives_opens_env_variables() {
             .await;
     });
 }
+
+#[test]
+fn listing_tracks_viewers_and_last_input_at() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let mut watch = mux.watch(api::WatchRequest {}).await.unwrap().into_inner();
+        let key = new_terminal(&mut mux, shell(), b"v", size(40, 6)).await;
+
+        let initial = watched_until(&mut watch, "terminal starts with zero viewers", |listing| {
+            terminal(listing, &key).is_some_and(|term| {
+                matches!(
+                    &term.program,
+                    Some(api::terminal::Program::Runs(running))
+                        if running.viewers == 0 && running.last_input_at.is_none()
+                )
+            })
+        })
+        .await;
+        assert!(terminal(&initial, &key).is_some());
+
+        let viewer = Viewer::new(&mut mux).await;
+        viewer.show(&[key]).await;
+        watched_until(&mut watch, "viewer count increments to 1", |listing| {
+            terminal(listing, &key).is_some_and(|term| {
+                matches!(
+                    &term.program,
+                    Some(api::terminal::Program::Runs(running)) if running.viewers == 1
+                )
+            })
+        })
+        .await;
+
+        viewer.press_enter(key).await;
+        watched_until(&mut watch, "input updates last_input_at", |listing| {
+            terminal(listing, &key).is_some_and(|term| {
+                matches!(
+                    &term.program,
+                    Some(api::terminal::Program::Runs(running))
+                        if running.viewers == 1 && running.last_input_at.is_some()
+                )
+            })
+        })
+        .await;
+
+        drop(viewer);
+        watched_until(
+            &mut watch,
+            "viewer count returns to 0 on disconnect",
+            |listing| {
+                terminal(listing, &key).is_some_and(|term| {
+                    matches!(
+                        &term.program,
+                        Some(api::terminal::Program::Runs(running)) if running.viewers == 0
+                    )
+                })
+            },
+        )
+        .await;
+    });
+}

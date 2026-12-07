@@ -255,7 +255,10 @@ fn synthesized_builtin(harness: Harness) -> Option<BuiltinRule> {
     }
 }
 
-fn parent_of(pid: u32, cache: &mut HashMap<u32, Option<u32>>) -> Option<u32> {
+fn parent_of<S: std::hash::BuildHasher>(
+    pid: u32,
+    cache: &mut HashMap<u32, Option<u32>, S>,
+) -> Option<u32> {
     if let Some(&cached) = cache.get(&pid) {
         return cached;
     }
@@ -264,7 +267,64 @@ fn parent_of(pid: u32, cache: &mut HashMap<u32, Option<u32>>) -> Option<u32> {
     parent
 }
 
-fn is_in_terminal(pid: u32, root_pid: u32, parent_cache: &mut HashMap<u32, Option<u32>>) -> bool {
+pub fn is_agent_in_foreground<S: std::hash::BuildHasher>(
+    agent_pid: u32,
+    root_pid: u32,
+    front_pid: Option<u32>,
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> bool {
+    let Some(front) = front_pid else {
+        return false;
+    };
+    if front == agent_pid {
+        return true;
+    }
+    if is_in_terminal(front, agent_pid, parent_cache) {
+        return true;
+    }
+    front != root_pid && is_in_terminal(agent_pid, front, parent_cache)
+}
+
+pub fn terminal_agents<'a, S: std::hash::BuildHasher>(
+    key: TerminalKey,
+    root_pid: u32,
+    agents: &'a [Agent],
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> Vec<&'a Agent> {
+    assert!(agents.len() <= crate::statuses::AGENTS_MAX);
+    agents
+        .iter()
+        .filter(|agent| {
+            agent.terminal.is_none_or(|terminal| terminal == key)
+                && (agent.pid.get() == root_pid
+                    || is_in_terminal(agent.pid.get(), root_pid, parent_cache))
+        })
+        .collect()
+}
+
+pub fn primary_agent_in_terminal<'a, S: std::hash::BuildHasher>(
+    key: TerminalKey,
+    root_pid: u32,
+    front_pid: Option<u32>,
+    agents: &'a [Agent],
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> Option<&'a Agent> {
+    let candidates = terminal_agents(key, root_pid, agents, parent_cache);
+    candidates.into_iter().min_by_key(|agent| {
+        let is_front = is_agent_in_foreground(agent.pid.get(), root_pid, front_pid, parent_cache);
+        let is_sdk = agent
+            .entrypoint
+            .as_ref()
+            .is_some_and(|e| e.as_str().to_ascii_lowercase().starts_with("sdk-"));
+        (!is_front, is_sdk, agent.pid.get())
+    })
+}
+
+fn is_in_terminal<S: std::hash::BuildHasher>(
+    pid: u32,
+    root_pid: u32,
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> bool {
     if pid == root_pid {
         return true;
     }
@@ -455,5 +515,51 @@ mod tests {
             now + EXIT_GRACE,
         );
         assert_eq!(synth.state(terminal), None);
+    }
+
+    #[test]
+    fn is_agent_in_foreground_distinguishes_wrappers_children_and_siblings() {
+        let shell = 100;
+        let wrapper = 200;
+        let agent = 201;
+        let child = 202;
+        let vim = 300;
+        let mut cache = HashMap::from([
+            (shell, Some(1)),
+            (wrapper, Some(shell)),
+            (agent, Some(wrapper)),
+            (child, Some(agent)),
+            (vim, Some(shell)),
+        ]);
+        assert!(is_agent_in_foreground(
+            agent,
+            shell,
+            Some(agent),
+            &mut cache
+        ));
+        assert!(
+            is_agent_in_foreground(agent, shell, Some(wrapper), &mut cache),
+            "non-shell launcher process group leader counts as foreground for its child agent"
+        );
+        assert!(
+            is_agent_in_foreground(agent, shell, Some(child), &mut cache),
+            "child of the agent counts as foreground"
+        );
+        assert!(
+            !is_agent_in_foreground(agent, shell, Some(shell), &mut cache),
+            "shell root in foreground means the agent is suspended/backgrounded"
+        );
+        assert!(
+            !is_agent_in_foreground(agent, shell, Some(vim), &mut cache),
+            "sibling process (e.g. vim) in foreground must block sleep"
+        );
+        assert!(
+            !is_agent_in_foreground(agent, shell, None, &mut cache),
+            "unknown foreground fails safe"
+        );
+        assert!(
+            is_agent_in_foreground(shell, shell, Some(shell), &mut cache),
+            "direct root agent owns foreground when front == root == agent"
+        );
     }
 }

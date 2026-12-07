@@ -2820,6 +2820,11 @@ impl Picker {
                 let named = in_project(project, &worktree.name);
                 format!("{named} · terminal {}", view.key.id)
             }
+            Focus::Sleeping { worktree, view, .. } => {
+                let project = worktree.place.project.listed().name();
+                let named = in_project(project, &worktree.name);
+                format!("{named} · sleeping {}", view.get())
+            }
             Focus::Worktree { worktree, .. } => {
                 in_project(worktree.place.project.listed().name(), &worktree.name)
             }
@@ -5101,6 +5106,7 @@ mod tests {
                     pull_request: None,
                     issue: None,
                 }),
+                has_agent: false,
             }),
         }
     }

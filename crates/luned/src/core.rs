@@ -165,8 +165,16 @@ impl MuxTerminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Located {
     Shown(Shown),
+    Sleeping(crate::sleep::Asleep),
     Lost,
     Looking,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SleepFacts {
+    pub agents: Vec<Agent>,
+    pub topics: BTreeMap<AgentPid, Said>,
+    pub flow_views: BTreeSet<ViewId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -270,6 +278,7 @@ pub enum Command {
     Branches(oneshot::Sender<BTreeMap<Dir, Said>>),
     Tracking(oneshot::Sender<BTreeMap<Dir, Branch>>),
     AllAgents(oneshot::Sender<Vec<Agent>>),
+    SleepFacts(oneshot::Sender<SleepFacts>),
     List(oneshot::Sender<api::ListAgentsResponse>),
     HostAll(oneshot::Sender<AllSnapshot>),
     HostLocal(oneshot::Sender<LocalSnapshot>),
@@ -1010,6 +1019,10 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 let _ = answer.send(known.all_agents());
                 continue;
             }
+            Command::SleepFacts(answer) => {
+                let _ = answer.send(known.sleep_facts());
+                continue;
+            }
             Command::List(answer) => {
                 let (unread, unread_files) = known.unread();
                 let agents = known.agents();
@@ -1081,6 +1094,7 @@ impl Known {
                 }
                 | Shown::Unlisted(_),
             )
+            | Located::Sleeping(_)
             | Located::Lost
             | Located::Looking => None,
         });
@@ -1318,6 +1332,43 @@ impl Known {
             .collect()
     }
 
+    fn sleep_facts(&self) -> SleepFacts {
+        let agents = self.all_agents();
+        assert!(agents.len() <= crate::statuses::AGENTS_MAX);
+        let mut topics = BTreeMap::new();
+        for agent in &agents {
+            let topic = TranscriptHarness::of(agent.harness)
+                .and_then(|harness| {
+                    let id = agent.session_id.as_ref()?.as_str();
+                    self.topics[harness.index()]
+                        .get(id)
+                        .and_then(|said| crate::sleep::store::clean_topic(said.as_str()))
+                })
+                .or_else(|| {
+                    agent
+                        .name
+                        .as_ref()
+                        .and_then(|name| name.given().or_else(|| name.auto()))
+                        .and_then(crate::sleep::store::clean_topic)
+                });
+            if let Some(topic) = topic {
+                topics.insert(agent.pid, topic);
+            }
+        }
+        assert!(topics.len() <= agents.len());
+        let flow_views: BTreeSet<ViewId> = self
+            .flows
+            .values()
+            .filter_map(|summary| summary.active_view.and_then(ViewId::of))
+            .collect();
+        assert!(flow_views.len() <= self.flows.len());
+        SleepFacts {
+            agents,
+            topics,
+            flow_views,
+        }
+    }
+
     fn claude_telemetry_for(
         &self,
         id: &AgentId,
@@ -1429,7 +1480,7 @@ impl Known {
                         Some(Located::Shown(Shown::Unlisted(key))) => {
                             (Some(*key), Cwd::Folder(terminal.folder().clone()))
                         }
-                        Some(Located::Lost | Located::Looking) | None => {
+                        Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => {
                             (None, Cwd::Folder(terminal.folder().clone()))
                         }
                     };
@@ -1600,6 +1651,19 @@ impl Known {
                     false,
                 )
             }
+            Located::Sleeping(asleep) => (
+                Told::Lost(()),
+                State::Sleeping(api::terminal::Sleeping {
+                    harness: asleep.harness.to_api().into(),
+                    topic: asleep.topic.as_ref().map(|topic| topic.as_str().to_owned()),
+                    since: Some(asleep.since.to_timestamp()),
+                }),
+                terminal.folder(),
+                None,
+                None,
+                None,
+                false,
+            ),
             Located::Lost => (
                 Told::Lost(()),
                 State::StateLost(()),
@@ -2100,6 +2164,8 @@ mod tests {
                 doing: None,
                 resumes: None,
                 statuses: screen.program_statuses(),
+                viewers: 0,
+                last_input_at: None,
             },
         }
     }
@@ -2242,6 +2308,8 @@ mod tests {
                         doing: None,
                         resumes: None,
                         statuses,
+                        viewers: 0,
+                        last_input_at: None,
                     },
                 },
             )
@@ -2429,6 +2497,8 @@ mod tests {
                             title: None,
                             at: Some(recorded_at),
                         }),
+                        viewers: 0,
+                        last_input_at: None,
                     },
                 },
             )
@@ -2504,6 +2574,8 @@ mod tests {
                         title: None,
                         at: Some(SystemTime::now()),
                     }),
+                    viewers: 0,
+                    last_input_at: None,
                 },
             };
             Command::MuxTerminals(mux_terminals([(key(11), terminal)]))
@@ -2698,6 +2770,8 @@ mod tests {
                             title: None,
                             at: Some(at(20)),
                         }),
+                        viewers: 0,
+                        last_input_at: None,
                     },
                 },
             )
@@ -2822,6 +2896,8 @@ mod tests {
                             children,
                         )
                         .unwrap(),
+                        viewers: 0,
+                        last_input_at: None,
                     },
                 },
             ));
@@ -3030,6 +3106,8 @@ mod tests {
             doing: Some(Doing::Ready),
             resumes: None,
             statuses: ProgramStatuses::default(),
+            viewers: 0,
+            last_input_at: None,
         };
         let unlisted = Shown::unlisted(term_key);
         let first = Shown::listed(

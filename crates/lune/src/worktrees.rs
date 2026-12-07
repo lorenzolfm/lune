@@ -15,7 +15,9 @@ use lune_protocol::status::RefusalScope;
 use luned::api::ChangeProjectsResponse;
 use luned::api::change_projects_request::RenameProject;
 use luned::api::change_projects_request::{AddProject, AddWorktree, Change, CloseProject};
-use luned::api::change_projects_request::{Bring, Join, RenameTerminal, ReviveView};
+use luned::api::change_projects_request::{
+    Bring, Join, RenameTerminal, ReviveView, SleepView, WakeView,
+};
 use luned::api::change_projects_request::{CloseView, CloseWorktree, Pull, Start};
 use luned::api::change_projects_request::{ReorderProjects, ReorderWorktrees};
 use luned::api::change_projects_response::Made;
@@ -437,6 +439,16 @@ pub struct Revived {
 pub fn revive_view(path: &Path, machine: &Machine) -> Result<Revived, Unchanged> {
     let change = Change::ReviveView(ReviveView {});
     change_answered(path, on(machine), change, Unchanged::of_asked).and_then(revived_of)
+}
+
+pub fn sleep_view(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Unchanged> {
+    let change = Change::SleepView(SleepView { view: view.get() });
+    changed_on(path, on(machine), change).map(drop)
+}
+
+pub fn wake_view(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Unchanged> {
+    let change = Change::WakeView(WakeView { view: view.get() });
+    changed_on(path, on(machine), change).map(drop)
 }
 
 fn revived_of(answered: ChangeProjectsResponse) -> Result<Revived, Unchanged> {

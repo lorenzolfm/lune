@@ -68,6 +68,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 const LOOK_WHILE_GOING: Duration = Duration::from_secs(1);
 
+const INPUT_REPORT_GAP: Duration = Duration::from_secs(1);
+
 const INITIAL_LOOK_RETRIES_MAX: u8 = 10;
 
 const WHEEL_ROWS: isize = 3;
@@ -439,6 +441,7 @@ pub fn start(
                     host: host(),
                     statuses_version: 0,
                     resumes: Resumes::new(ProgramResumes::new(token, pid.get(), pty_device)),
+                    last_input_told: None,
                 };
                 let failed = match panics::contained(|| thread.run()) {
                     Ok(Ok(())) => None,
@@ -525,6 +528,7 @@ struct Thread {
     host: String,
     statuses_version: u64,
     resumes: Resumes,
+    last_input_told: Option<Instant>,
 }
 
 struct Resumes {
@@ -1348,13 +1352,18 @@ impl Thread {
             let ended = format!("terminal {terminal}'s program ended");
             return Err(Status::failed_precondition(ended));
         };
-        type_into(terminal, &running.pty, &mut running.unread, &bytes).map_err(|refused| {
-            let told = refused_text(terminal, refused);
-            match refused {
-                Refused::Behind { .. } => Status::resource_exhausted(told),
-                Refused::Larger { .. } => Status::invalid_argument(told),
-            }
-        })
+        let wrote =
+            type_into(terminal, &running.pty, &mut running.unread, &bytes).map_err(|refused| {
+                let told = refused_text(terminal, refused);
+                match refused {
+                    Refused::Behind { .. } => Status::resource_exhausted(told),
+                    Refused::Larger { .. } => Status::invalid_argument(told),
+                }
+            });
+        if wrote.is_ok() {
+            self.note_input();
+        }
+        wrote
     }
 
     fn exited(&mut self, exit: Exit) -> io::Result<bool> {
@@ -1411,21 +1420,40 @@ impl Thread {
         Ok(())
     }
 
+    fn note_input(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_input_told
+            .is_some_and(|told| now.saturating_duration_since(told) < INPUT_REPORT_GAP)
+        {
+            return;
+        }
+        self.last_input_told = Some(now);
+        self.mux.input_seen(self.key.id, SystemTime::now());
+    }
+
     fn input(&mut self, client: ClientId, input: Input) -> io::Result<()> {
-        if input.types() {
+        let typed = input.types();
+        if typed {
             self.back(client, None);
         }
         match self.does(input).map_err(io::Error::other)? {
             Does::Write(bytes) => {
                 let terminal = self.key.id;
-                if let Program::Runs(running) = &mut self.program
-                    && let Err(refused) =
-                        type_into(terminal, &running.pty, &mut running.unread, &bytes)
-                {
-                    eprintln!(
-                        "lune-mux: {}: input dropped",
-                        refused_text(terminal, refused)
-                    );
+                let mut wrote = false;
+                if let Program::Runs(running) = &mut self.program {
+                    match type_into(terminal, &running.pty, &mut running.unread, &bytes) {
+                        Ok(()) => wrote = true,
+                        Err(refused) => {
+                            eprintln!(
+                                "lune-mux: {}: input dropped",
+                                refused_text(terminal, refused)
+                            );
+                        }
+                    }
+                }
+                if typed && wrote {
+                    self.note_input();
                 }
             }
             Does::Scroll(rows) => self.back(client, Some(rows)),

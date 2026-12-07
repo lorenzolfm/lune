@@ -3,6 +3,7 @@ use std::iter;
 use std::num::NonZeroU64;
 use std::pin::pin;
 
+use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Arranged, Opens, Size, ViewId, WorktreeId};
 use lune_domain::projects::{FRAME_CELLS, LAYOUT_VIEWS_MAX};
@@ -142,6 +143,9 @@ pub enum Found {
     },
     Lost,
     Looking,
+    Sleeping {
+        harness: Harness,
+    },
     Welcome,
     Review,
 }
@@ -158,7 +162,11 @@ impl View {
     pub fn key(&self) -> Option<TerminalKey> {
         match &self.found {
             Found::Key { key, .. } => Some(*key),
-            Found::Lost | Found::Looking | Found::Welcome | Found::Review => None,
+            Found::Lost
+            | Found::Looking
+            | Found::Sleeping { .. }
+            | Found::Welcome
+            | Found::Review => None,
         }
     }
 
@@ -166,7 +174,11 @@ impl View {
     pub fn phone_size(&self) -> Option<Size> {
         match &self.found {
             Found::Key { phone_size, .. } => *phone_size,
-            Found::Lost | Found::Looking | Found::Welcome | Found::Review => None,
+            Found::Lost
+            | Found::Looking
+            | Found::Sleeping { .. }
+            | Found::Welcome
+            | Found::Review => None,
         }
     }
 }
@@ -270,6 +282,14 @@ impl Laid {
         self.views().filter_map(View::key).collect()
     }
 
+    #[must_use]
+    pub fn drawn_keys(&self) -> BTreeSet<TerminalKey> {
+        self.drawn()
+            .into_iter()
+            .filter_map(|(view, _)| view.key())
+            .collect()
+    }
+
     pub fn heard(laid: show_response::Laid) -> Result<Laid, String> {
         use show_response::laid::Shown as Said;
         let worktree = WorktreeId::of(laid.worktree).ok_or("a layout of worktree 0")?;
@@ -368,6 +388,10 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
             match other {
                 Said::Lost(()) => Found::Lost,
                 Said::Looking(()) => Found::Looking,
+                Said::Sleeping(sleeping) => Found::Sleeping {
+                    harness: Harness::said(Some(sleeping.harness))
+                        .map_err(|why| format!("view {id}: {why}"))?,
+                },
                 Said::Welcome(()) => Found::Welcome,
                 Said::Review(()) => Found::Review,
                 Said::Key(_) => unreachable!("live terminal handled above"),

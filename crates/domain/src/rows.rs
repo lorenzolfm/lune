@@ -1,8 +1,12 @@
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
+use lune_protocol::program_resume::ReportedAt;
 use lune_protocol::said::Said;
 use lune_protocol::shell::Doing;
 use lune_protocol::v1::{self as api, terminal};
+
+use crate::agent::Harness;
 
 use crate::flows::{
     BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, SessionId,
@@ -171,6 +175,11 @@ pub enum Found {
         titled: Option<Titled>,
     },
     Unlisted(TerminalKey),
+    Sleeping {
+        harness: Harness,
+        topic: Option<Said>,
+        since: SystemTime,
+    },
     Lost,
     Looking,
 }
@@ -229,7 +238,7 @@ impl Terminal {
             Found::Running { key, .. } | Found::Ended { key, .. } | Found::Unlisted(key) => {
                 Some(*key)
             }
-            Found::Lost | Found::Looking => None,
+            Found::Lost | Found::Looking | Found::Sleeping { .. } => None,
         }
     }
 }
@@ -396,6 +405,28 @@ fn found_of(terminal: &api::Terminal) -> Result<Found, String> {
             terminal::State::Unlisted(key) => Ok(Found::Unlisted(TerminalKey::of(key)?)),
             terminal::State::StateLost(()) => Ok(Found::Lost),
             terminal::State::StateLooking(()) => Ok(Found::Looking),
+            terminal::State::Sleeping(sleeping) => {
+                let harness = Harness::said(Some(sleeping.harness))?;
+                let topic = match &sleeping.topic {
+                    None => None,
+                    Some(topic) => {
+                        if topic.trim().is_empty() {
+                            return Err("sleeping: an empty topic".to_owned());
+                        }
+                        let topic = Said::new(topic.clone()).ok_or("sleeping: an empty topic")?;
+                        Some(topic)
+                    }
+                };
+                let since = sleeping.since.ok_or("sleeping: missing timestamp")?;
+                let since = ReportedAt::of_timestamp(since)
+                    .map_err(|_| "sleeping: bad timestamp")?
+                    .system_time();
+                Ok(Found::Sleeping {
+                    harness,
+                    topic,
+                    since,
+                })
+            }
         };
     }
     let reject_unfound_fields = |what: &str| {
@@ -1279,5 +1310,62 @@ mod tests {
         ));
         let refused = read(&overlong_unopened).unwrap_err();
         assert!(refused.contains("longer than"), "{refused}");
+    }
+
+    #[test]
+    fn sleeping_terminal_requires_timestamp_valid_harness_and_non_blank_topic() {
+        let sleeping_row = |sleeping: terminal::Sleeping| {
+            let mut project = kept();
+            let mut term = api::Terminal {
+                id: 21,
+                folder: "/w/lune".to_owned(),
+                state: Some(terminal::State::Sleeping(sleeping)),
+                ..api::Terminal::default()
+            };
+            term.found = Some(terminal::Found::Lost(()));
+            rows(&mut project)[0].terminals = vec![term];
+            project
+        };
+
+        let missing_since = sleeping_row(terminal::Sleeping {
+            harness: api::Harness::ClaudeCode.into(),
+            topic: Some("Ready".to_owned()),
+            since: None,
+        });
+        assert!(
+            read(&missing_since)
+                .unwrap_err()
+                .contains("missing timestamp")
+        );
+
+        let negative_since = sleeping_row(terminal::Sleeping {
+            harness: api::Harness::ClaudeCode.into(),
+            topic: None,
+            since: Some(prost_types::Timestamp {
+                seconds: -1,
+                nanos: 0,
+            }),
+        });
+        assert!(read(&negative_since).unwrap_err().contains("bad timestamp"));
+
+        let blank_topic = sleeping_row(terminal::Sleeping {
+            harness: api::Harness::ClaudeCode.into(),
+            topic: Some("   ".to_owned()),
+            since: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+        });
+        assert!(read(&blank_topic).unwrap_err().contains("empty topic"));
+
+        let valid = sleeping_row(terminal::Sleeping {
+            harness: api::Harness::Codex.into(),
+            topic: Some("Idle refactor".to_owned()),
+            since: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+        });
+        assert!(read(&valid).is_ok());
     }
 }

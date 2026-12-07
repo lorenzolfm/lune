@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs};
 
 use hyper_util::rt::TokioIo;
@@ -978,6 +978,8 @@ pub enum Is {
         doing: Option<Doing>,
         resumes: Option<Box<TerminalResumes>>,
         statuses: ProgramStatuses,
+        viewers: u32,
+        last_input_at: Option<SystemTime>,
     },
 }
 
@@ -1090,12 +1092,22 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
             let (statuses, status_warnings) =
                 ProgramStatuses::of_mux(runs.statuses.or(terminal.statuses), key.id.get())?;
             warnings.extend(status_warnings);
+            let last_input_at = runs.last_input_at.and_then(|ts| {
+                if let Ok(at) = SystemTime::try_from(ts) {
+                    Some(at)
+                } else {
+                    warnings.push(format!("terminal {}'s last_input_at is invalid", key.id));
+                    None
+                }
+            });
             Is::Running {
                 root,
                 front,
                 doing,
                 resumes: resumes.map(Box::new),
                 statuses,
+                viewers: runs.viewers,
+                last_input_at,
             }
         }
     };
@@ -2030,6 +2042,8 @@ mod tests {
                 ran,
                 resumes: None,
                 statuses: None,
+                viewers: 0,
+                last_input_at: None,
             })),
             ..api::Terminal::default()
         });
@@ -2149,6 +2163,8 @@ mod tests {
             ran: None,
             resumes: None,
             statuses: None,
+            viewers: 0,
+            last_input_at: None,
         }));
         let working = |progress| api::ProgramStatus {
             phase: Some(Phase::Working(api::ProgramStatusWorking { progress })),
@@ -2290,6 +2306,8 @@ mod tests {
                     others: Vec::new(),
                 }),
                 statuses: None,
+                viewers: 0,
+                last_input_at: None,
             })),
             ..api::Terminal::default()
         };
@@ -2351,6 +2369,8 @@ mod tests {
                 ran: None,
                 resumes: None,
                 statuses: None,
+                viewers: 0,
+                last_input_at: None,
             })),
             ..api::Terminal::default()
         });

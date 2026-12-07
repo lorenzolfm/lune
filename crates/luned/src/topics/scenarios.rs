@@ -468,6 +468,8 @@ mod tests {
                     title: None,
                     at: None,
                 }),
+                viewers: 0,
+                last_input_at: None,
             },
         })
         .unwrap();

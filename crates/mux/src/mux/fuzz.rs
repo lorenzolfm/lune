@@ -1091,6 +1091,13 @@ impl Harness {
                     ..
                 } => {
                     let said_statuses = statuses.to_mux();
+                    let viewers = u32::try_from(
+                        self.viewers
+                            .values()
+                            .filter(|viewer| viewer.shows.contains_key(&placed.key))
+                            .count(),
+                    )
+                    .expect("viewer count fits u32");
                     (
                         api::terminal::Program::Runs(api::Running {
                             pid: pid.get(),
@@ -1098,6 +1105,8 @@ impl Harness {
                             ran: ran.as_ref().map(Doing::to_mux),
                             resumes: resumes.as_deref().map(TerminalResumes::to_mux),
                             statuses: said_statuses.clone(),
+                            viewers,
+                            last_input_at: None,
                         }),
                         said_statuses,
                     )

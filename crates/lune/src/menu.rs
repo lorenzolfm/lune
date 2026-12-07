@@ -1315,6 +1315,8 @@ impl Chain {
             | Offer::FixChecks(_)
             | Offer::OpenTerminal(_)
             | Offer::NewAgent(_)
+            | Offer::SleepView(_)
+            | Offer::WakeView(_)
             | Offer::NewWelcome(..)
             | Offer::NewReview(..)
             | Offer::DiffPanel(_)
@@ -1526,6 +1528,11 @@ pub enum Focus {
         worktree: WorktreeRow,
         view: Box<ViewRow>,
     },
+    Sleeping {
+        project_dir: Dir,
+        worktree: WorktreeRow,
+        view: ViewId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1624,6 +1631,8 @@ enum Offer<'t> {
     FixChecks(ChecksIn<'t>),
     OpenTerminal(OpenPlace<'t>),
     NewAgent(OpenPlace<'t>),
+    SleepView(ViewId),
+    WakeView(ViewId),
     NewWelcome(WorktreeId, Option<ViewKey>),
     NewReview(WorktreeId, Option<ViewKey>),
     DiffPanel(WorktreeId),
@@ -1675,6 +1684,7 @@ pub struct WorktreeRow {
 pub struct ShelvedTerminal {
     pub id: ViewId,
     pub folder: Box<Folder>,
+    pub has_agent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1771,6 +1781,25 @@ impl Context {
     }
 
     #[must_use]
+    pub fn of_sleeping(
+        machine: Machine,
+        project_dir: Dir,
+        worktree: WorktreeRow,
+        view: ViewId,
+        origin: Origin,
+    ) -> Context {
+        Context {
+            machine,
+            focus: Focus::Sleeping {
+                project_dir,
+                worktree,
+                view,
+            },
+            origin,
+        }
+    }
+
+    #[must_use]
     pub fn machine(&self) -> &Machine {
         &self.machine
     }
@@ -1795,7 +1824,9 @@ impl Context {
     #[must_use]
     pub fn worktree_row(&self) -> Option<&WorktreeRow> {
         match &self.focus {
-            Focus::Worktree { worktree, .. } | Focus::View { worktree, .. } => Some(worktree),
+            Focus::Worktree { worktree, .. }
+            | Focus::View { worktree, .. }
+            | Focus::Sleeping { worktree, .. } => Some(worktree),
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -1804,7 +1835,10 @@ impl Context {
     pub fn view_row(&self) -> Option<&ViewRow> {
         match &self.focus {
             Focus::View { view, .. } => Some(view),
-            Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => None,
+            Focus::Machine
+            | Focus::Project(_)
+            | Focus::Worktree { .. }
+            | Focus::Sleeping { .. } => None,
         }
     }
 
@@ -1813,21 +1847,29 @@ impl Context {
     pub fn view_place(&self) -> Option<ViewPlace> {
         match &self.focus {
             Focus::View { worktree, view, .. } => Some(ViewPlace::of(&worktree.place, view.view())),
-            Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => None,
+            Focus::Machine
+            | Focus::Project(_)
+            | Focus::Worktree { .. }
+            | Focus::Sleeping { .. } => None,
         }
     }
 
     fn view_at(&self) -> Option<ViewAt<'_>> {
         match &self.focus {
             Focus::View { worktree, view, .. } => Some(ViewAt { worktree, view }),
-            Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => None,
+            Focus::Machine
+            | Focus::Project(_)
+            | Focus::Worktree { .. }
+            | Focus::Sleeping { .. } => None,
         }
     }
 
     fn open_place(&self) -> Option<OpenPlace<'_>> {
         match &self.focus {
             Focus::View { worktree, view, .. } => Some(OpenPlace::View(ViewAt { worktree, view })),
-            Focus::Worktree { worktree, .. } => Some(OpenPlace::Worktree(worktree.place.worktree)),
+            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                Some(OpenPlace::Worktree(worktree.place.worktree))
+            }
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -1836,9 +1878,9 @@ impl Context {
         match &self.focus {
             Focus::Machine => None,
             Focus::Project(target) => Some(&target.project),
-            Focus::Worktree { worktree, .. } | Focus::View { worktree, .. } => {
-                Some(&worktree.place.project)
-            }
+            Focus::Worktree { worktree, .. }
+            | Focus::View { worktree, .. }
+            | Focus::Sleeping { worktree, .. } => Some(&worktree.place.project),
         }
     }
 
@@ -1846,9 +1888,9 @@ impl Context {
         match &self.focus {
             Focus::Machine => None,
             Focus::Project(target) => Some(&target.dir),
-            Focus::Worktree { project_dir, .. } | Focus::View { project_dir, .. } => {
-                Some(project_dir)
-            }
+            Focus::Worktree { project_dir, .. }
+            | Focus::View { project_dir, .. }
+            | Focus::Sleeping { project_dir, .. } => Some(project_dir),
         }
     }
 
@@ -1896,11 +1938,18 @@ impl Context {
         let offer = match action {
             Action::OpenTerminal => Offer::OpenTerminal(self.open_place()?),
             Action::CloseTerminal => Offer::CloseView(self.view_at()?),
-            Action::RenameTerminal => match self.view_row() {
-                Some(ViewRow {
-                    shelved: Some(shelved),
-                    ..
-                }) => Offer::Typed(Typing::Rename(Renames::Terminal(shelved.id))),
+            Action::RenameTerminal => match &self.focus {
+                Focus::View { view, .. }
+                    if let ViewRow {
+                        shelved: Some(shelved),
+                        ..
+                    } = &**view =>
+                {
+                    Offer::Typed(Typing::Rename(Renames::Terminal(shelved.id)))
+                }
+                Focus::Sleeping { view, .. } => {
+                    Offer::Typed(Typing::Rename(Renames::Terminal(*view)))
+                }
                 _ => return None,
             },
             Action::ReviveTerminal => Offer::Shortcut(Shortcut::Revive),
@@ -1908,7 +1957,7 @@ impl Context {
                 Focus::View { worktree, view, .. } => {
                     Offer::NewWelcome(worktree.place.worktree, Some(view.view()))
                 }
-                Focus::Worktree { worktree, .. } => {
+                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
                     Offer::NewWelcome(worktree.place.worktree, None)
                 }
                 Focus::Machine | Focus::Project(_) => return None,
@@ -2004,13 +2053,15 @@ impl Context {
                 Focus::View { worktree, view, .. } => {
                     Offer::NewReview(worktree.place.worktree, Some(view.view()))
                 }
-                Focus::Worktree { worktree, .. } => Offer::NewReview(worktree.place.worktree, None),
+                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                    Offer::NewReview(worktree.place.worktree, None)
+                }
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::DiffPanel => match &self.focus {
-                Focus::View { worktree, .. } | Focus::Worktree { worktree, .. } => {
-                    Offer::DiffPanel(worktree.place.worktree)
-                }
+                Focus::View { worktree, .. }
+                | Focus::Worktree { worktree, .. }
+                | Focus::Sleeping { worktree, .. } => Offer::DiffPanel(worktree.place.worktree),
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::Review | Action::IllegalStates | Action::TigerStyle => {
@@ -2027,12 +2078,26 @@ impl Context {
                 from: self.link_dir(),
             }),
             Action::NewAgent => Offer::NewAgent(self.open_place()?),
+            Action::SleepAgent => match self.view_row() {
+                Some(ViewRow {
+                    shelved: Some(shelved),
+                    ..
+                }) if shelved.has_agent => Offer::SleepView(shelved.id),
+                _ => return None,
+            },
+            Action::WakeAgent => match &self.focus {
+                Focus::Sleeping { view, .. } => Offer::WakeView(*view),
+                Focus::Machine
+                | Focus::Project(_)
+                | Focus::Worktree { .. }
+                | Focus::View { .. } => return None,
+            },
             Action::Agents => Offer::Shortcut(Shortcut::Agents),
             Action::SearchSkills => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     Offer::SearchSkills(SkillsIn::View(ViewAt { worktree, view }))
                 }
-                Focus::Worktree { worktree, .. } => {
+                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
                     Offer::SearchSkills(SkillsIn::Worktree(worktree))
                 }
                 Focus::Machine | Focus::Project(_) => return None,
@@ -2052,9 +2117,10 @@ impl Context {
                     let session = worktree.place.project.listed().name().session().clone();
                     Offer::Brief(Briefed::Agent(self.machine.clone(), session, view.key))
                 }
-                Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => {
-                    Offer::Brief(self.brief_session())
-                }
+                Focus::Machine
+                | Focus::Project(_)
+                | Focus::Worktree { .. }
+                | Focus::Sleeping { .. } => Offer::Brief(self.brief_session()),
             },
             Action::NewMachine => Offer::Typed(Typing::Machine),
             Action::ForgetMachine => match &self.machine {
@@ -2082,7 +2148,9 @@ impl Context {
                 Focus::View { worktree, view, .. } => {
                     Offer::FixChecks(ChecksIn::View(ViewAt { worktree, view }))
                 }
-                Focus::Worktree { worktree, .. } => Offer::FixChecks(ChecksIn::Worktree(worktree)),
+                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                    Offer::FixChecks(ChecksIn::Worktree(worktree))
+                }
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::ReadAloud => Offer::Shortcut(Shortcut::ReadAloud),
@@ -2172,7 +2240,9 @@ impl Context {
                 .cwd()
                 .and_then(|folder| folder.pull_request.as_ref())
                 .or(worktree.pull_request.as_ref()),
-            Focus::Worktree { worktree, .. } => worktree.pull_request.as_ref(),
+            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                worktree.pull_request.as_ref()
+            }
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2183,7 +2253,9 @@ impl Context {
                 .cwd()
                 .and_then(|folder| folder.issue.as_ref())
                 .or(worktree.issue.as_ref()),
-            Focus::Worktree { worktree, .. } => worktree.issue.as_ref(),
+            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                worktree.issue.as_ref()
+            }
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2197,7 +2269,9 @@ impl Context {
     pub fn cwd(&self) -> Option<&Dir> {
         match &self.focus {
             Focus::View { view, .. } => view.cwd().map(|folder| &folder.dir),
-            Focus::Worktree { worktree, .. } => Some(&worktree.folder),
+            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                Some(&worktree.folder)
+            }
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2245,7 +2319,9 @@ impl Context {
     pub fn branch(&self) -> Option<&str> {
         match &self.focus {
             Focus::View { view, .. } => view.cwd()?.branch.as_ref().map(Said::as_str),
-            Focus::Worktree { worktree, .. } => worktree.branch.as_ref().map(Said::as_str),
+            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                worktree.branch.as_ref().map(Said::as_str)
+            }
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2675,6 +2751,8 @@ pub enum Done {
     },
     Said(String),
     Rename(Machine, Rename),
+    SleepView(Machine, ViewId),
+    WakeView(Machine, ViewId),
     Log(LogCommand),
     Quit,
 }
@@ -3198,6 +3276,12 @@ impl InteractiveMenu {
             Offer::NewAgent(place) => {
                 let opens = Opens::Command(Argv::bare(keys.agent.harness()));
                 InteractiveDid::Closed(place.resolves().open(context.machine(), opens))
+            }
+            Offer::SleepView(view) => {
+                InteractiveDid::Closed(Done::SleepView(context.machine().clone(), view))
+            }
+            Offer::WakeView(view) => {
+                InteractiveDid::Closed(Done::WakeView(context.machine().clone(), view))
             }
             Offer::NewWelcome(worktree, view) => InteractiveDid::Closed(Done::Welcome {
                 on: context.machine().clone(),
@@ -5510,6 +5594,7 @@ mod tests {
             shelved: Some(ShelvedTerminal {
                 id: terminal(),
                 folder: Box::new(folder),
+                has_agent: false,
             }),
         }
     }
@@ -6111,9 +6196,27 @@ mod tests {
             flowing,
             Origin::Sidebar,
         );
+        let mut agent_row = row();
+        agent_row.shelved.as_mut().unwrap().has_agent = true;
+        let agent_view = Context::of_view(
+            Machine::Local,
+            directory("/w/lune"),
+            worktree_row_data(),
+            agent_row,
+            Origin::Sidebar,
+        );
+        let sleeping_view = Context::of_sleeping(
+            Machine::Local,
+            directory("/w/lune"),
+            worktree_row_data(),
+            terminal(),
+            Origin::Sidebar,
+        );
         let contexts = [
             own_view(),
             view_row(),
+            agent_view,
+            sleeping_view,
             worktree_on(Machine::Local),
             flowing_ctx,
             project_on(Machine::Local),
@@ -9006,5 +9109,65 @@ mod tests {
             prompt.as_deref(),
             Some("Tackle https://linear.app/acme/issue/ENG-123")
         );
+    }
+
+    #[test]
+    fn sleep_and_wake_actions_fit_only_their_matching_contexts() {
+        let project_dir = directory("/w/lune");
+        let worktree = worktree_row_data();
+
+        let shell_ctx = Context::of_view(
+            Machine::Local,
+            project_dir.clone(),
+            worktree.clone(),
+            row(),
+            Origin::Sidebar,
+        );
+        assert!(!shell_ctx.fits(Action::SleepAgent));
+        assert!(!shell_ctx.fits(Action::WakeAgent));
+
+        let mut agent_row = row();
+        agent_row.shelved.as_mut().unwrap().has_agent = true;
+        let agent_ctx = Context::of_view(
+            Machine::Local,
+            project_dir.clone(),
+            worktree.clone(),
+            agent_row,
+            Origin::Sidebar,
+        );
+        assert!(agent_ctx.fits(Action::SleepAgent));
+        assert!(!agent_ctx.fits(Action::WakeAgent));
+        let did = Menu::acting(
+            MenuId::first(),
+            &agent_ctx,
+            Action::SleepAgent,
+            Picked::ByView(Harness::ClaudeCode),
+            Begun::Menu,
+        );
+        assert!(matches!(
+            did,
+            InteractiveDid::Closed(Done::SleepView(Machine::Local, id)) if id == terminal()
+        ));
+
+        let sleeping_ctx = Context::of_sleeping(
+            Machine::Local,
+            project_dir,
+            worktree,
+            terminal(),
+            Origin::Sidebar,
+        );
+        assert!(!sleeping_ctx.fits(Action::SleepAgent));
+        assert!(sleeping_ctx.fits(Action::WakeAgent));
+        let did = Menu::acting(
+            MenuId::first(),
+            &sleeping_ctx,
+            Action::WakeAgent,
+            Picked::ByView(Harness::ClaudeCode),
+            Begun::Menu,
+        );
+        assert!(matches!(
+            did,
+            InteractiveDid::Closed(Done::WakeView(Machine::Local, id)) if id == terminal()
+        ));
     }
 }

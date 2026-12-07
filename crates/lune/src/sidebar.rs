@@ -267,6 +267,7 @@ pub enum Place {
     Session(Listed),
     Worktree(WorktreePlace),
     View(ViewPlace),
+    Sleeping(SleepingPlace),
 }
 
 impl Place {
@@ -279,6 +280,7 @@ impl Place {
             Place::Session(session) => session,
             Place::Worktree(place) => place.project.listed(),
             Place::View(place) => place.listed(),
+            Place::Sleeping(place) => place.worktree.project.listed(),
         }
     }
 
@@ -288,7 +290,21 @@ impl Place {
             Place::Session(a) => matches!(other, Place::Session(b) if a.project() == b.project()),
             Place::Worktree(a) => matches!(other, Place::Worktree(b) if a.same(b)),
             Place::View(a) => matches!(other, Place::View(b) if a.same(b)),
+            Place::Sleeping(a) => matches!(other, Place::Sleeping(b) if a.same(b)),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SleepingPlace {
+    pub worktree: WorktreePlace,
+    pub view: ViewId,
+}
+
+impl SleepingPlace {
+    #[must_use]
+    pub fn same(&self, other: &SleepingPlace) -> bool {
+        self.worktree.same(&other.worktree) && self.view == other.view
     }
 }
 
@@ -620,6 +636,10 @@ impl Spot {
                 &self.machine(),
                 Place::Worktree(place.worktree.clone()),
             )),
+            Place::Sleeping(place) => Some(Spot::on(
+                &self.machine(),
+                Place::Worktree(place.worktree.clone()),
+            )),
         }
     }
 
@@ -629,6 +649,7 @@ impl Spot {
             Some(Place::Session(session)) => Folding::Project(session.project()),
             Some(Place::Worktree(place)) => Folding::Worktree(place.worktree),
             Some(Place::View(place)) => Folding::Worktree(place.worktree.worktree),
+            Some(Place::Sleeping(place)) => Folding::Worktree(place.worktree.worktree),
         }
     }
 
@@ -706,6 +727,7 @@ pub enum LiveMark {
     Busy,
     Error,
     Shell,
+    Sleeping,
     Other(char),
     Unreported,
 }
@@ -739,6 +761,7 @@ impl From<LiveMark> for Mark {
             LiveMark::Busy => Mark::Busy,
             LiveMark::Error => Mark::Error,
             LiveMark::Shell => Mark::Shell,
+            LiveMark::Sleeping => Mark::Sleeping,
             LiveMark::Other(letter) => Mark::Other(letter),
             LiveMark::Unreported => Mark::Unreported,
         }
@@ -753,6 +776,7 @@ pub enum Mark {
     Busy,
     Error,
     Shell,
+    Sleeping,
     Other(char),
     Unreported,
     Passed,
@@ -785,6 +809,7 @@ impl Mark {
             Mark::Busy => (spinner_frame.glyph().to_owned(), style.fg(TAG)),
             Mark::Error | Mark::Failed => ("✗".to_owned(), Look::Failed.label()),
             Mark::Shell => ("$".to_owned(), style.add_modifier(Modifier::DIM)),
+            Mark::Sleeping => ("☾".to_owned(), Look::Seen.label()),
             Mark::Other(letter) => (letter.to_string(), style.fg(TAG)),
             Mark::Unreported => ("?".to_owned(), style.add_modifier(Modifier::DIM)),
             Mark::Ran => ("$".to_owned(), style),
@@ -818,7 +843,7 @@ impl Look {
             }
             Some(Mark::Busy) => Look::Working,
             Some(Mark::Shell | Mark::Other(_) | Mark::Unreported) => Look::Plain,
-            Some(Mark::Idle | Mark::Error) | None => Look::Seen,
+            Some(Mark::Idle | Mark::Error | Mark::Sleeping) | None => Look::Seen,
         }
     }
 
@@ -1177,6 +1202,14 @@ enum Row {
         label: String,
         hits: Vec<usize>,
     },
+    Sleeping {
+        machine: Machine,
+        place: SleepingPlace,
+        icon: &'static str,
+        label: String,
+        since: SystemTime,
+        hits: Vec<usize>,
+    },
     Making {
         machine: Machine,
         menu: MenuId,
@@ -1418,6 +1451,9 @@ impl Row {
                 Spot::on(machine, Place::Worktree(place.clone()))
             }
             Row::View { machine, place, .. } => Spot::on(machine, Place::View(place.clone())),
+            Row::Sleeping { machine, place, .. } => {
+                Spot::on(machine, Place::Sleeping(place.clone()))
+            }
             Row::Making { machine, menu, .. } => Spot::Making(machine.clone(), *menu),
         }
     }
@@ -1441,6 +1477,10 @@ impl Row {
                 spot.is_on(machine)
                     && matches!(spot.place(), Some(Place::View(other)) if other.same(place))
             }
+            Row::Sleeping { machine, place, .. } => {
+                spot.is_on(machine)
+                    && matches!(spot.place(), Some(Place::Sleeping(other)) if other.same(place))
+            }
             Row::Making { machine, menu, .. } => {
                 matches!(spot, Spot::Making(on, of) if on == machine && of == menu)
             }
@@ -1450,7 +1490,11 @@ impl Row {
     fn own(&self) -> usize {
         match self {
             Row::Worktree { named, flow, .. } => named.height() + usize::from(flow.is_some()),
-            Row::Machine { .. } | Row::Project { .. } | Row::View { .. } | Row::Making { .. } => 1,
+            Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::View { .. }
+            | Row::Sleeping { .. }
+            | Row::Making { .. } => 1,
         }
     }
 
@@ -1466,7 +1510,8 @@ impl Row {
             Row::Machine {
                 heads: Heads::Nothing,
                 ..
-            } => false,
+            }
+            | Row::Sleeping { .. } => false,
             Row::View { marked, .. } => marked
                 .as_ref()
                 .is_some_and(|marked| marked.mark == Mark::Busy),
@@ -1483,7 +1528,8 @@ impl Row {
             Row::Machine {
                 heads: Heads::Nothing,
                 ..
-            } => false,
+            }
+            | Row::Sleeping { .. } => false,
             Row::Project { under, .. } => under.hidden().is_some_and(Look::needs_you),
             Row::Worktree { under, flow, .. } => {
                 under.hidden().is_some_and(Look::needs_you)
@@ -1500,6 +1546,7 @@ impl Row {
         match self {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
             Row::View { marked, .. } => marked.as_ref().and_then(|marked| marked.since),
+            Row::Sleeping { since, .. } => Some(*since),
             Row::Project { .. } | Row::Worktree { .. } | Row::Making { .. } => None,
         }
     }
@@ -1611,6 +1658,10 @@ impl KnownWorktree {
         self.terminals.iter().filter_map(KnownTerminal::found)
     }
 
+    fn sleeping(&self) -> impl Iterator<Item = &SleepingTerminal> {
+        self.terminals.iter().filter_map(KnownTerminal::sleeping)
+    }
+
     fn terminal_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
         self.terminals.iter().map(KnownTerminal::id)
     }
@@ -1619,6 +1670,7 @@ impl KnownWorktree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KnownTerminal {
     Found(FoundTerminal),
+    Sleeping(SleepingTerminal),
     Unfound(ViewId),
 }
 
@@ -1663,6 +1715,17 @@ impl KnownTerminal {
                 told: Told::Unhooked,
                 ended: false,
             }),
+            rows::Found::Sleeping {
+                harness,
+                topic,
+                since,
+            } => KnownTerminal::Sleeping(SleepingTerminal {
+                id: terminal.id,
+                cwd: terminal.cwd.clone(),
+                harness: *harness,
+                topic: topic.clone(),
+                since: *since,
+            }),
             rows::Found::Lost | rows::Found::Looking => KnownTerminal::Unfound(terminal.id),
         }
     }
@@ -1670,6 +1733,7 @@ impl KnownTerminal {
     fn id(&self) -> ViewId {
         match self {
             KnownTerminal::Found(view) => view.id,
+            KnownTerminal::Sleeping(view) => view.id,
             KnownTerminal::Unfound(id) => *id,
         }
     }
@@ -1677,8 +1741,33 @@ impl KnownTerminal {
     fn found(&self) -> Option<&FoundTerminal> {
         match self {
             KnownTerminal::Found(view) => Some(view),
-            KnownTerminal::Unfound(_) => None,
+            KnownTerminal::Sleeping(_) | KnownTerminal::Unfound(_) => None,
         }
+    }
+
+    fn sleeping(&self) -> Option<&SleepingTerminal> {
+        match self {
+            KnownTerminal::Sleeping(view) => Some(view),
+            KnownTerminal::Found(_) | KnownTerminal::Unfound(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SleepingTerminal {
+    id: ViewId,
+    cwd: Dir,
+    harness: lune_domain::agent::Harness,
+    topic: Option<Said>,
+    since: SystemTime,
+}
+
+impl SleepingTerminal {
+    fn label(&self) -> String {
+        self.topic.as_ref().map_or_else(
+            || self.harness.program().to_owned(),
+            |topic| topic.as_str().to_owned(),
+        )
     }
 }
 
@@ -2182,6 +2271,14 @@ pub enum Asked {
     },
     NewWorktreeIn {
         on: Machine,
+    },
+    SleepView {
+        on: Machine,
+        view: ViewId,
+    },
+    WakeView {
+        on: Machine,
+        view: ViewId,
     },
     Welcome {
         asking: Held,
@@ -3050,7 +3147,7 @@ mod row_list {
         match row {
             Row::Machine { .. } => usize::from(!at_top),
             Row::Project { .. } | Row::Making { .. } => 1,
-            Row::Worktree { .. } | Row::View { .. } => 0,
+            Row::Worktree { .. } | Row::View { .. } | Row::Sleeping { .. } => 0,
         }
     }
 
@@ -3246,7 +3343,7 @@ impl Closable {
         let closes = match focus {
             Focus::View { view, .. } => Closes::View(view.view()),
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
-            Focus::Machine | Focus::Project(_) => return None,
+            Focus::Machine | Focus::Project(_) | Focus::Sleeping { .. } => return None,
         };
         Some(Closable { spot, closes })
     }
@@ -3472,7 +3569,7 @@ impl Movable {
             Spot::Local(place) | Spot::Remote(_, place) => match place {
                 Place::Session(session) => Some(Movable::Project(machine, ProjectRow::of(session))),
                 Place::Worktree(place) => Some(Movable::Worktree(machine, place)),
-                Place::View(_) => None,
+                Place::View(_) | Place::Sleeping(_) => None,
             },
         }
     }
@@ -4101,6 +4198,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn sleeping_context(&self, view: ViewId) -> Context {
+        self.state().sleeping_context(view)
+    }
+
+    #[must_use]
     pub fn worktree_context(&self) -> Context {
         self.state().worktree_context()
     }
@@ -4660,6 +4762,9 @@ impl SidebarState {
             Place::View(ViewPlace { view, .. }) => {
                 format!("menu: {session}:{view} has it; nobody went")
             }
+            Place::Sleeping(place) => {
+                format!("menu: {session}:{} has it; nobody went", place.view.get())
+            }
             Place::Session(_) | Place::Worktree(_) => {
                 format!("menu: {session} has it; nobody went")
             }
@@ -4825,6 +4930,37 @@ impl SidebarState {
                             .map(|since| age(since, wall)),
                     });
                 }
+                Row::Sleeping {
+                    machine,
+                    place,
+                    label,
+                    since,
+                    ..
+                } => {
+                    let worktree = worktrees
+                        .last_mut()
+                        .expect("a sleeping row comes after its worktree's row");
+                    assert_eq!(
+                        worktree.on, *machine,
+                        "a sleeping row follows its machine's"
+                    );
+                    assert_eq!(
+                        worktree.project,
+                        place.worktree.project.id(),
+                        "a sleeping row follows its project's"
+                    );
+                    assert_eq!(
+                        worktree.id, place.worktree.worktree,
+                        "a sleeping row follows its own worktree's row"
+                    );
+                    worktree.views.push(tray::View {
+                        id: place.view,
+                        mark: Some(Mark::Sleeping.glyph(SpinnerFrame::REST).0),
+                        new: false,
+                        label: label.clone(),
+                        age: Some(age(*since, wall)),
+                    });
+                }
             }
         }
         let waiting: usize = worktrees.iter().map(|worktree| worktree.waiting).sum();
@@ -4860,11 +4996,17 @@ impl SidebarState {
         let Some(view) = going.view else {
             return Some(Place::Worktree(worktree.place.clone()));
         };
-        let shown = worktree.found().find(|shown| shown.id == view)?;
-        Some(Place::View(ViewPlace::of(
-            &worktree.place,
-            ViewKey::of(shown.key),
-        )))
+        if let Some(shown) = worktree.found().find(|shown| shown.id == view) {
+            return Some(Place::View(ViewPlace::of(
+                &worktree.place,
+                ViewKey::of(shown.key),
+            )));
+        }
+        let sleeping = worktree.sleeping().find(|shown| shown.id == view)?;
+        Some(Place::Sleeping(SleepingPlace {
+            worktree: worktree.place.clone(),
+            view: sleeping.id,
+        }))
     }
 
     fn listed_of(&self, project: ProjectId) -> Option<Listed> {
@@ -5651,6 +5793,14 @@ impl SidebarState {
                             "each view in a worktree has a distinct id"
                         );
                     }
+                    for sleeping in worktree.sleeping() {
+                        counts.views += 1;
+                        let replaced = titles.insert(sleeping.id, sleeping.label());
+                        assert!(
+                            replaced.is_none(),
+                            "each view in a worktree has a distinct id"
+                        );
+                    }
                     let replaced = machine_titles.insert(worktree.place.worktree, titles);
                     assert!(
                         replaced.is_none(),
@@ -5738,6 +5888,41 @@ impl SidebarState {
                                 hits: hits.unwrap_or_default(),
                             };
                             shown.push((row, found));
+                        }
+                        if !worktree_folded {
+                            for sleeping in worktree.sleeping() {
+                                let label = sleeping.label();
+                                let dir = sleeping.cwd.as_str();
+                                let (found, hits) = finder
+                                    .as_ref()
+                                    .and_then(|finder| {
+                                        finder.view(&label, None, &worktree.name, dir)
+                                    })
+                                    .unzip();
+                                if finder.is_some()
+                                    && found.is_none()
+                                    && worktree_found.is_none()
+                                    && named.is_none()
+                                {
+                                    continue;
+                                }
+                                let place = SleepingPlace {
+                                    worktree: worktree.place.clone(),
+                                    view: sleeping.id,
+                                };
+                                let found = found.map(|fit| {
+                                    (Spot::on(&machine, Place::Sleeping(place.clone())), fit)
+                                });
+                                let row = Row::Sleeping {
+                                    machine: machine.clone(),
+                                    place,
+                                    icon: icons::harness(sleeping.harness),
+                                    label,
+                                    since: sleeping.since,
+                                    hits: hits.unwrap_or_default(),
+                                };
+                                shown.push((row, found));
+                            }
                         }
                         if finder.is_some()
                             && named.is_none()
@@ -5950,15 +6135,17 @@ impl SidebarState {
                 away,
                 heads,
             } => (of == machine).then_some((name.as_str(), away.as_ref(), *heads)),
-            Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } | Row::Making { .. } => {
-                None
-            }
+            Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::View { .. }
+            | Row::Sleeping { .. }
+            | Row::Making { .. } => None,
         })
     }
 
     fn home_row(&self, at: usize) -> Option<usize> {
         let row = &self.rows[at];
-        if !matches!(row, Row::View { .. }) {
+        if !matches!(row, Row::View { .. } | Row::Sleeping { .. }) {
             return None;
         }
         let home = self.row_of(&row.spot().worktree()?)?;
@@ -6011,6 +6198,7 @@ impl SidebarState {
                         ..
                     }
                     | Row::View { .. }
+                    | Row::Sleeping { .. }
                     | Row::Making { .. } => true,
                 }
             }
@@ -6033,6 +6221,7 @@ impl SidebarState {
             Place::Session(_) => return None,
             Place::Worktree(place) => place.worktree,
             Place::View(place) => place.worktree.worktree,
+            Place::Sleeping(place) => place.worktree.worktree,
         };
         Some((machine, worktree))
     }
@@ -6126,7 +6315,7 @@ impl SidebarState {
             Row::Worktree {
                 under: Under::Rows, ..
             } => match self.rows.get(at + 1) {
-                Some(Row::View { .. }) => at + 1,
+                Some(Row::View { .. } | Row::Sleeping { .. }) => at + 1,
                 below => {
                     assert!(
                         below.is_none() && self.rows.len() == ROWS_MAX,
@@ -6140,6 +6329,7 @@ impl SidebarState {
             | Row::Project { .. }
             | Row::Worktree { .. }
             | Row::View { .. }
+            | Row::Sleeping { .. }
             | Row::Making { .. } => at,
         };
         assert!(self.stops(stop), "a row that needs you leads to a stop");
@@ -6574,7 +6764,7 @@ impl SidebarState {
                     let after = self.rows.iter().enumerate().skip(start + 1);
                     let mut after = after.filter(|(_, row)| match row {
                         Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => true,
-                        Row::Worktree { .. } | Row::View { .. } => false,
+                        Row::Worktree { .. } | Row::View { .. } | Row::Sleeping { .. } => false,
                     });
                     after.next().map_or(self.rows.len(), |(at, _)| at)
                 };
@@ -6588,7 +6778,7 @@ impl SidebarState {
                 let first = self.row_of(&project).map_or(self.rows.len(), |at| at + 1);
                 let rows = self.rows.iter().enumerate().skip(first);
                 let rows = rows.take_while(|(_, row)| match row {
-                    Row::Worktree { .. } | Row::View { .. } => true,
+                    Row::Worktree { .. } | Row::View { .. } | Row::Sleeping { .. } => true,
                     Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => false,
                 });
                 let rows: Vec<(usize, &Row)> = rows.collect();
@@ -6810,6 +7000,18 @@ impl SidebarState {
             .unwrap_or_else(|| self.worktree_context())
     }
 
+    pub(crate) fn sleeping_context(&self, view: ViewId) -> Context {
+        self.here_worktree()
+            .and_then(|worktree| {
+                self.context_at(
+                    self.on(),
+                    Place::Sleeping(SleepingPlace { worktree, view }),
+                    Origin::Views,
+                )
+            })
+            .unwrap_or_else(|| self.worktree_context())
+    }
+
     fn worktree_context(&self) -> Context {
         self.here_worktree()
             .and_then(|place| self.context_at(self.on(), Place::Worktree(place), Origin::Views))
@@ -6858,12 +7060,26 @@ impl SidebarState {
                     origin,
                 ))
             }
+            Place::Sleeping(place) => {
+                let project = self.project_target_of(machine, place.worktree.project.listed())?;
+                let worktree = self.worktree_row_of(machine, &place.worktree)?;
+                Some(Context::of_sleeping(
+                    machine.clone(),
+                    project.dir,
+                    worktree,
+                    place.view,
+                    origin,
+                ))
+            }
         }
     }
 
     fn view_row_of(&self, machine: &Machine, place: &ViewPlace) -> ViewRow {
         let (session, key) = (place.listed(), place.view.key());
         let seen = self.seen(machine);
+        let has_agent = seen
+            .as_ref()
+            .is_some_and(|seen| seen.seated().contains_key(&key));
         let folder_of = |dir: Dir| {
             let (branch, repository) = git_in(seen.as_ref(), &dir);
             let pull_request = seen
@@ -6886,6 +7102,7 @@ impl SidebarState {
             .map(|shown| ShelvedTerminal {
                 id: shown.id,
                 folder: folder_of(shown.cwd.clone()),
+                has_agent,
             });
         ViewRow { key, ran, shelved }
     }
@@ -7645,6 +7862,8 @@ impl SidebarState {
                 Asked::Nothing
             }
             Done::Rename(on, rename) => Asked::Rename { on, rename },
+            Done::SleepView(on, view) => Asked::SleepView { on, view },
+            Done::WakeView(on, view) => Asked::WakeView { on, view },
             Done::Go(on, place) if taken.held() == Held::Open => Asked::Go { on, place },
             Done::Go(_, place) => {
                 let said = Self::went_said(&place);
@@ -8488,7 +8707,10 @@ impl SidebarState {
                             },
                         });
                     }
-                    Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => {}
+                    Row::Machine { .. }
+                    | Row::Project { .. }
+                    | Row::Sleeping { .. }
+                    | Row::Making { .. } => {}
                 }
             }
         }
@@ -8817,7 +9039,9 @@ impl SidebarState {
         let triangle = match row {
             Row::Project { .. } => Some(2),
             Row::Worktree { .. } => Some(3),
-            Row::Machine { .. } | Row::View { .. } | Row::Making { .. } => None,
+            Row::Machine { .. } | Row::View { .. } | Row::Sleeping { .. } | Row::Making { .. } => {
+                None
+            }
         };
         if let Spot::Making(_, menu) = spot {
             self.light(spot);
@@ -9195,7 +9419,10 @@ impl SidebarState {
                     Row::View {
                         machine, view_id, ..
                     } => Some(flash::TargetId::View(machine.clone(), *view_id)),
-                    Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => None,
+                    Row::Machine { .. }
+                    | Row::Project { .. }
+                    | Row::Sleeping { .. }
+                    | Row::Making { .. } => None,
                 };
                 match id {
                     Some(id) => session.row_lookup(&id),
@@ -9653,7 +9880,7 @@ impl SidebarState {
                 let found = self
                     .rows
                     .iter()
-                    .filter(|row| matches!(row, Row::View { .. }));
+                    .filter(|row| matches!(row, Row::View { .. } | Row::Sleeping { .. }));
                 (
                     term.as_str(),
                     format!("{}/{}", found.count(), self.counts.views),
@@ -10146,6 +10373,22 @@ fn build_view_status(
             Some(icons::GIT),
             title.clone(),
         )),
+        FocusedView::Sleeping { id, harness } => {
+            let sleeping = worktree?.sleeping().find(|term| term.id == *id);
+            let label =
+                sleeping.map_or_else(|| harness.program().to_owned(), SleepingTerminal::label);
+            let since = sleeping.map(|term| term.since);
+            Some(statusbar::ViewInfo {
+                marked: Some(statusbar::ViewMarked {
+                    mark: LiveMark::Sleeping,
+                    since,
+                }),
+                icon: Some(icons::harness(*harness)),
+                label,
+                harness: Some(*harness),
+                telemetry: None,
+            })
+        }
         FocusedView::Terminal { id, key } => {
             let terminal = worktree?
                 .found()
@@ -11046,6 +11289,41 @@ fn row_lines(
                 numbers: Vec::new(),
                 cuts,
                 spinner_visible,
+            }
+        }
+        Row::Sleeping {
+            icon,
+            label,
+            since,
+            hits,
+            ..
+        } => {
+            let age = age(*since, now);
+            let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
+            let look = Look::Seen;
+            let label_style = look.label();
+            let (glyph, glyph_style) = Mark::Sleeping.glyph(spinner_frame);
+            let mut spans = vec![
+                margin(false),
+                Span::raw(INDENT),
+                Span::raw(" "),
+                Span::styled(glyph, glyph_style),
+                Span::raw(" "),
+                Span::styled(*icon, label_style),
+                Span::raw(" "),
+            ];
+            let room = width.saturating_sub(LABEL + reserve + 1);
+            let (shown, wide) = lit(label, room, Keep::Start, hits, label_style);
+            let cuts: Vec<CutAt> = cut_at(0, LABEL, label, room).into_iter().collect();
+            let gap = width.saturating_sub(LABEL + wide + age.width() + 1);
+            spans.extend(shown);
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(age, look.age()));
+            RowLines {
+                lines: vec![Line::from(spans)],
+                numbers: Vec::new(),
+                cuts,
+                spinner_visible: false,
             }
         }
         Row::Making {
@@ -19070,6 +19348,7 @@ mod tests {
                         pull_request: None,
                         issue: None,
                     }),
+                    has_agent: true,
                 }),
             })
         );
@@ -21371,6 +21650,7 @@ mod tests {
             shelved: Some(ShelvedTerminal {
                 id: view_id_in(20, 1),
                 folder,
+                has_agent: true,
             }),
         };
         let menu = sidebar.open().expect("the menu");
