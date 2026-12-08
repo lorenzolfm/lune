@@ -2305,6 +2305,13 @@ pub enum FlashReturn {
     Collapse,
 }
 
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MakingFocus {
+    KeepSidebar,
+    TakeRight,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Nothing,
@@ -2500,7 +2507,10 @@ pub enum Asked {
         menu: MenuId,
         then: MakingFirst,
     },
-    ShowMaking(MenuId),
+    ShowMaking {
+        menu: MenuId,
+        focus: MakingFocus,
+    },
     Quit,
 }
 
@@ -3535,7 +3545,6 @@ pub struct SidebarState {
     keys: Keys,
     here_row: Option<Spot>,
     lit: Option<Lit>,
-    worktree_focus_pending: Option<(Machine, WorktreeId)>,
     modes: ModeStore,
     viewport: Viewport,
     revealed: Option<Spot>,
@@ -3554,6 +3563,11 @@ pub struct SidebarState {
 #[derive(Debug)]
 enum Lit {
     On(Spot),
+    AwaitingWorktree {
+        spot: Spot,
+        on: Machine,
+        worktree: WorktreeId,
+    },
     Closing {
         spot: Spot,
         ticket: u64,
@@ -3564,10 +3578,12 @@ enum Lit {
 impl Lit {
     fn spot(&self) -> &Spot {
         match self {
-            Lit::On(spot) | Lit::Closing { spot, .. } => spot,
+            Lit::On(spot) | Lit::AwaitingWorktree { spot, .. } | Lit::Closing { spot, .. } => spot,
         }
     }
 }
+
+struct StopRow(Spot);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChordWait {
@@ -4207,6 +4223,10 @@ impl Sidebar {
         self.edit(|state| state.light_place(on, place));
     }
 
+    pub fn light_making(&mut self, menu: MenuId) {
+        self.edit(|state| state.light_making(menu));
+    }
+
     pub fn holding(&self) -> Holding {
         self.state().holding()
     }
@@ -4685,7 +4705,6 @@ impl SidebarState {
             keys: Keys::default(),
             here_row: None,
             lit: None,
-            worktree_focus_pending: None,
             modes: ModeStore::new(),
             viewport: Viewport::Collapsed {
                 area: Rect::default(),
@@ -4715,6 +4734,7 @@ impl SidebarState {
     }
 
     fn collapse_rows(&mut self, area: Rect) {
+        self.clear_pending_worktree_focus();
         let top = self.viewport.top();
         self.viewport = Viewport::Collapsed { area, top };
     }
@@ -4943,7 +4963,7 @@ impl SidebarState {
     }
 
     fn focus(&mut self, keys: Keys, wall: SystemTime) {
-        self.worktree_focus_pending = None;
+        self.clear_pending_worktree_focus();
         if self.modes.is_afloat() {
             self.end_mode();
         }
@@ -5099,61 +5119,37 @@ impl SidebarState {
     }
 
     fn resolve_worktree_focus_pending(&mut self, sitting: Sitting) {
-        let Some((pending_on, pending_worktree)) = self.worktree_focus_pending.as_ref() else {
+        let Some((spot, on, worktree)) = self.take_awaiting_worktree() else {
             return;
         };
         assert!(
-            self.keys.held(),
+            self.has_keys(),
             "pending worktree focus requires sidebar focus"
         );
-        let same_worktree = match sitting {
-            Sitting::Worktree { worktree, layout }
-                if self.on() == pending_on && worktree == *pending_worktree =>
-            {
-                Some(layout)
-            }
+        let resolved = match sitting {
+            Sitting::Worktree {
+                worktree: seated,
+                layout,
+            } if *self.on() == on && seated == worktree => match layout {
+                SeatedLayout::Unlaid => {
+                    self.lit = Some(Lit::AwaitingWorktree { spot, on, worktree });
+                    return;
+                }
+                SeatedLayout::Live { view: Some(_), .. } | SeatedLayout::Disconnected(_) => {
+                    self.here_stop_in_worktree(&on, worktree)
+                }
+                SeatedLayout::Live { view: None, .. } => None,
+            },
             Sitting::Worktree { .. } | Sitting::Home => None,
         };
-        let Some(layout) = same_worktree else {
-            self.worktree_focus_pending = None;
-            return;
-        };
-        match layout {
-            SeatedLayout::Unlaid => {
-                assert!(
-                    self.worktree_focus_pending.is_some(),
-                    "unlaid worktree keeps pending focus"
-                );
-            }
-            SeatedLayout::Live { view, .. } => {
-                let (on, worktree) = self
-                    .worktree_focus_pending
-                    .take()
-                    .expect("pending worktree focus checked above");
-                if view.is_some()
-                    && let Some(here) = self.here_stop_in_worktree(&on, worktree)
-                {
-                    self.light(here);
-                    let lit = self.lit_index().expect("resolved focus lit a listed row");
-                    assert!(self.stops(lit), "resolved focus stops on a focusable row");
-                }
-            }
-            SeatedLayout::Disconnected(_) => {
-                let (on, worktree) = self
-                    .worktree_focus_pending
-                    .take()
-                    .expect("pending worktree focus checked above");
-                if let Some(here) = self.here_stop_in_worktree(&on, worktree) {
-                    self.light(here);
-                    let lit = self.lit_index().expect("resolved focus lit a listed row");
-                    assert!(self.stops(lit), "resolved focus stops on a focusable row");
-                }
-            }
+        match resolved {
+            Some(stop) => self.light_stop(stop),
+            None => self.lit = Some(Lit::On(spot)),
         }
     }
 
     fn unseat(&mut self, now: SystemTime) -> bool {
-        self.worktree_focus_pending = None;
+        self.clear_pending_worktree_focus();
         let had = self.seat.take().is_some();
         if had {
             self.rebuild(now);
@@ -6423,6 +6419,18 @@ impl SidebarState {
         {
             self.lit = landing.clone().map(Lit::On);
         }
+        if let Some(Lit::AwaitingWorktree { spot, on, worktree }) = &self.lit {
+            let listed = self.rows.iter().any(|row| {
+                matches!(
+                    row,
+                    Row::Worktree { machine, place, .. }
+                        if machine == on && place.worktree == *worktree
+                )
+            });
+            if !listed {
+                self.lit = Some(Lit::On(spot.clone()));
+            }
+        }
         self.due = due;
         let best = best.and_then(|(at, _)| {
             let found = self.row_of(&at);
@@ -6436,7 +6444,7 @@ impl SidebarState {
     }
 
     fn kin_of_gone(&self, rows: &[Row]) -> Option<Spot> {
-        let Some(Lit::On(spot)) = &self.lit else {
+        let Some(Lit::On(spot) | Lit::AwaitingWorktree { spot, .. }) = &self.lit else {
             return None;
         };
         let Some(Place::View(gone)) = spot.place() else {
@@ -6520,7 +6528,16 @@ impl SidebarState {
             .chain((0..at).rev())
             .find(|index| self.stops(*index));
         match stop {
-            Some(index) => self.light(self.rows[index].spot()),
+            Some(index) => {
+                let spot = self.rows[index].spot();
+                if matches!(
+                    &self.lit,
+                    Some(Lit::AwaitingWorktree { spot: current, .. }) if *current == spot
+                ) {
+                    return;
+                }
+                self.light(spot);
+            }
             None => self.lit = None,
         }
     }
@@ -6583,7 +6600,47 @@ impl SidebarState {
         Some((machine, worktree))
     }
 
-    fn here_stop_in_worktree(&self, on: &Machine, worktree: WorktreeId) -> Option<Spot> {
+    fn stop_at(&self, index: usize) -> Option<StopRow> {
+        self.stops(index).then(|| StopRow(self.rows[index].spot()))
+    }
+
+    fn light_stop(&mut self, stop: StopRow) {
+        self.light(stop.0);
+    }
+
+    fn light_awaiting_worktree(&mut self, stop: StopRow, on: Machine, worktree: WorktreeId) {
+        self.lit = Some(Lit::AwaitingWorktree {
+            spot: stop.0,
+            on,
+            worktree,
+        });
+    }
+
+    fn take_awaiting_worktree(&mut self) -> Option<(Spot, Machine, WorktreeId)> {
+        match self.lit.take() {
+            Some(Lit::AwaitingWorktree { spot, on, worktree }) => Some((spot, on, worktree)),
+            other => {
+                self.lit = other;
+                None
+            }
+        }
+    }
+
+    fn clear_pending_worktree_focus(&mut self) {
+        if let Some((spot, _, _)) = self.take_awaiting_worktree() {
+            self.lit = Some(Lit::On(spot));
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_worktree_focus(&self) -> Option<(Machine, WorktreeId)> {
+        match &self.lit {
+            Some(Lit::AwaitingWorktree { on, worktree, .. }) => Some((on.clone(), *worktree)),
+            Some(Lit::On(_) | Lit::Closing { .. }) | None => None,
+        }
+    }
+
+    fn here_stop_in_worktree(&self, on: &Machine, worktree: WorktreeId) -> Option<StopRow> {
         let here = self.here_row.as_ref()?;
         let same_worktree = match here.place()? {
             Place::Worktree(place) => here.machine() == *on && place.worktree == worktree,
@@ -6595,39 +6652,33 @@ impl SidebarState {
             return None;
         }
         let index = self.row_of(here)?;
-        if !self.stops(index) {
-            return None;
-        }
-        Some(here.clone())
+        self.stop_at(index)
     }
 
     fn light_place(&mut self, on: &Machine, place: &Place) {
         assert!(
-            self.keys.held(),
-            "light_place runs while the sidebar holds focus"
+            self.has_keys(),
+            "light_place runs while the sidebar holds keys"
         );
-        self.worktree_focus_pending = None;
+        self.clear_pending_worktree_focus();
+        if !self.modes.is_idle() {
+            return;
+        }
         let spot = Spot::on(on, place.clone());
         let Some(at) = self.row_of(&spot) else {
             return;
         };
-        if self.stops(at) {
-            self.light(spot);
-            let lit = self.lit_index().expect("light_place lit a listed row");
-            assert!(self.stops(lit), "light_place stops on a focusable row");
+        if let Some(stop) = self.stop_at(at) {
+            self.light_stop(stop);
             return;
         }
         if let Place::Worktree(worktree) = place
             && let Some(here) = self.here_stop_in_worktree(on, worktree.worktree)
         {
-            self.light(here);
-            let lit = self.lit_index().expect("light_place lit a listed row");
-            assert!(self.stops(lit), "light_place stops on a focusable row");
+            self.light_stop(here);
             return;
         }
-        if let Some(stop) = (at + 1..self.rows.len()).find(|index| self.stops(*index)) {
-            assert!(stop > at, "fallback stop sits below the unfocusable row");
-            assert!(self.stops(stop), "fallback row is a valid stop");
+        if let Some(stop) = (at + 1..self.rows.len()).find_map(|index| self.stop_at(index)) {
             if let Place::Worktree(worktree) = place
                 && self.seat.as_ref().is_some_and(|seat| {
                     seat.on == *on
@@ -6640,11 +6691,28 @@ impl SidebarState {
                         )
                 })
             {
-                self.worktree_focus_pending = Some((on.clone(), worktree.worktree));
+                self.light_awaiting_worktree(stop, on.clone(), worktree.worktree);
+            } else {
+                self.light_stop(stop);
             }
-            self.light(self.rows[stop].spot());
-            let lit = self.lit_index().expect("light_place lit a listed row");
-            assert!(self.stops(lit), "light_place stops on a focusable row");
+        }
+    }
+
+    fn light_making(&mut self, menu: MenuId) {
+        assert!(
+            self.has_keys(),
+            "light_making runs while the sidebar holds keys"
+        );
+        self.clear_pending_worktree_focus();
+        if !self.modes.is_idle() {
+            return;
+        }
+        let at = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Making { menu: listed, .. } if *listed == menu));
+        if let Some(stop) = at.and_then(|index| self.stop_at(index)) {
+            self.light_stop(stop);
         }
     }
 
@@ -6654,7 +6722,7 @@ impl SidebarState {
                 *closing = spot;
             }
             Some(Lit::On(current)) if *current == spot => {}
-            Some(Lit::On(_) | Lit::Closing { .. }) | None => {
+            Some(Lit::On(_) | Lit::AwaitingWorktree { .. } | Lit::Closing { .. }) | None => {
                 self.lit = Some(Lit::On(spot));
             }
         }
@@ -6824,7 +6892,7 @@ impl SidebarState {
     }
 
     fn key_from(&mut self, key: &KeyEvent, now: Moment, came: Came) -> Asked {
-        self.worktree_focus_pending = None;
+        self.clear_pending_worktree_focus();
         self.notices.clock(now);
         if self.pressed() {
             if key.code == KeyCode::Esc {
@@ -7364,7 +7432,7 @@ impl SidebarState {
     }
 
     fn lit_closable(&self) -> Option<(Closable, Context)> {
-        let Some(Lit::On(spot)) = &self.lit else {
+        let Some(Lit::On(spot) | Lit::AwaitingWorktree { spot, .. }) = &self.lit else {
             return None;
         };
         let context = self.row_context();
@@ -7615,6 +7683,7 @@ impl SidebarState {
     }
 
     fn float_menu(&mut self, context: Context) {
+        self.clear_pending_worktree_focus();
         let agent = self.agent_for(&context);
         let _ = self.let_go();
         let _ = self.modes.open_fresh(Placed::Afloat, |number| {
@@ -7816,7 +7885,10 @@ impl SidebarState {
             Ok(then) => then,
             Err(why) => {
                 self.fail_in_view_of(number, making, why);
-                return Asked::ShowMaking(number);
+                return Asked::ShowMaking {
+                    menu: number,
+                    focus: MakingFocus::TakeRight,
+                };
             }
         };
         let replaced = self.making.insert(number, ActiveMaking { making, menu });
@@ -8078,7 +8150,10 @@ impl SidebarState {
             .values()
             .map(|active| &active.menu)
             .find(|menu| is(menu))
-            .map_or(Asked::Nothing, |menu| Asked::ShowMaking(menu.number()))
+            .map_or(Asked::Nothing, |menu| Asked::ShowMaking {
+                menu: menu.number(),
+                focus: MakingFocus::TakeRight,
+            })
     }
 
     fn shown_making_of(&self, work: &Work) -> Asked {
@@ -8538,7 +8613,7 @@ impl SidebarState {
             self.clear_making_here(number);
             self.notify(Level::Info, notice);
             return match self.shown_making_of(&work) {
-                shown @ Asked::ShowMaking(_) if here => shown,
+                shown @ Asked::ShowMaking { .. } if here => shown,
                 _ => Asked::Nothing,
             };
         }
@@ -9038,7 +9113,7 @@ impl SidebarState {
             return false;
         }
         let session = flash::Session::open(targets);
-        self.worktree_focus_pending = None;
+        self.clear_pending_worktree_focus();
         self.modes.enter(NonMenu::Flash(Box::new(ActiveFlash::new(
             session,
             tiles.clone(),
@@ -9297,7 +9372,10 @@ impl SidebarState {
         };
         if let Spot::Making(_, menu) = spot {
             self.close_search(now);
-            return Asked::ShowMaking(menu);
+            return Asked::ShowMaking {
+                menu,
+                focus: MakingFocus::KeepSidebar,
+            };
         }
         let Some((on, place)) = spot.placed() else {
             self.toggle(now);
@@ -9307,10 +9385,16 @@ impl SidebarState {
     }
 
     fn go_lit(&mut self, now: SystemTime) -> Asked {
-        let Some((on, place)) = self.lit_spot().cloned().and_then(Spot::placed) else {
+        let Some(spot) = self.lit_spot().cloned() else {
             return Asked::Nothing;
         };
-        self.go_to(on, place, now)
+        match spot {
+            Spot::Machine(_) | Spot::Making(..) => Asked::Nothing,
+            Spot::Local(place) => self.go_to(Machine::Local, place, now),
+            Spot::Remote(destination, place) => {
+                self.go_to(Machine::Remote(destination), place, now)
+            }
+        }
     }
 
     fn show(&mut self, on: Machine, place: Place, now: SystemTime) -> Asked {
@@ -9338,7 +9422,7 @@ impl SidebarState {
             self.unpend();
         }
         if matches!(mouse.kind, MouseEventKind::Down(_)) {
-            self.worktree_focus_pending = None;
+            self.clear_pending_worktree_focus();
         }
         match mouse.kind {
             MouseEventKind::ScrollDown => {
@@ -9488,7 +9572,6 @@ impl SidebarState {
         };
         let index = self.row_of(&spot).expect("a pressed row stays listed");
         let row = &self.rows[index];
-        let stops = self.stops(index);
         let triangle = match row {
             Row::Project { .. } => Some(2),
             Row::Worktree { .. } => Some(3),
@@ -9497,8 +9580,11 @@ impl SidebarState {
             }
         };
         if let Spot::Making(_, menu) = spot {
-            self.light(spot);
-            return Asked::ShowMaking(menu);
+            self.close_search(wall);
+            return Asked::ShowMaking {
+                menu,
+                focus: MakingFocus::KeepSidebar,
+            };
         }
         let typed = self.typed();
         let Some((on, place)) = spot.clone().placed() else {
@@ -9513,9 +9599,6 @@ impl SidebarState {
             self.light(spot);
             self.toggle(wall);
             return Asked::Take;
-        }
-        if stops {
-            self.light(spot);
         }
         self.show(on, place, wall)
     }
@@ -13234,7 +13317,7 @@ mod tests {
         assert_eq!(asked, close_here(act, 1));
         let landing = match &sidebar.lit {
             Some(Lit::Closing { landing, .. }) => landing.clone(),
-            Some(Lit::On(_)) | None => None,
+            Some(Lit::On(_) | Lit::AwaitingWorktree { .. }) | None => None,
         };
         let past = "the highlight lands past the worktree's views";
         let next = ViewPlace::new(lune_worktree(32), ViewKey::terminal(3));
@@ -18729,12 +18812,24 @@ mod tests {
             panic!("no job for the key");
         };
         assert!(sidebar.making.contains_key(&number));
-        assert_eq!(sidebar.paste(page, test_wall()), Asked::ShowMaking(number));
+        assert_eq!(
+            sidebar.paste(page, test_wall()),
+            Asked::ShowMaking {
+                menu: number,
+                focus: MakingFocus::TakeRight,
+            }
+        );
         assert!(sidebar.open().is_none());
         assert_eq!(sidebar.notices.newest(), Some("!5 is on its way"));
         sidebar.dismiss_every_notice();
         sidebar.focus(Keys::Terminal, test_wall());
-        assert_eq!(sidebar.paste(page, test_wall()), Asked::ShowMaking(number));
+        assert_eq!(
+            sidebar.paste(page, test_wall()),
+            Asked::ShowMaking {
+                menu: number,
+                focus: MakingFocus::TakeRight,
+            }
+        );
         assert!(sidebar.open().is_none());
         assert_eq!(sidebar.notices.newest(), Some("!5 is on its way"));
         assert_eq!(
@@ -18777,7 +18872,13 @@ mod tests {
             sidebar.pull_in_menu(context.clone(), work.clone(), Pulls::Agent(harness))
         };
         assert_eq!(pull(&mut picked), keyed);
-        assert_eq!(pull(&mut picked), Asked::ShowMaking(*menu));
+        assert_eq!(
+            pull(&mut picked),
+            Asked::ShowMaking {
+                menu: *menu,
+                focus: MakingFocus::TakeRight,
+            }
+        );
         assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
     }
 
@@ -18816,7 +18917,10 @@ mod tests {
         assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
         assert_eq!(
             sidebar.issue_resolved(menu, Ok(link)),
-            Asked::ShowMaking(first),
+            Asked::ShowMaking {
+                menu: first,
+                focus: MakingFocus::TakeRight,
+            },
             "the second goes to the first's view"
         );
         assert_eq!(sidebar.notices.newest(), Some("#892 is on its way"));
@@ -22375,7 +22479,11 @@ mod tests {
             Asked::Nothing
         );
         assert!(sidebar.open().is_some());
-        let Asked::ShowMaking(menu) = sidebar.key(&char('w'), moment(160_000)) else {
+        let Asked::ShowMaking {
+            menu,
+            focus: MakingFocus::TakeRight,
+        } = sidebar.key(&char('w'), moment(160_000))
+        else {
             panic!("the failed making is shown, and nothing is asked of luned");
         };
         assert!(sidebar.open().is_none());
@@ -24156,7 +24264,10 @@ mod tests {
         let enter = KeyEvent::from(KeyCode::Enter);
         assert_eq!(
             sidebar.key(&enter, moment(160_000)),
-            Asked::ShowMaking(menu)
+            Asked::ShowMaking {
+                menu,
+                focus: MakingFocus::KeepSidebar,
+            }
         );
 
         assert_eq!(
@@ -24820,7 +24931,10 @@ mod tests {
         }
         assert_eq!(
             sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(160_013)),
-            Asked::ShowMaking(menu)
+            Asked::ShowMaking {
+                menu,
+                focus: MakingFocus::TakeRight,
+            }
         );
         let toast = sidebar
             .notices()
@@ -25575,7 +25689,7 @@ mod tests {
         );
         sidebar.light_place(&Machine::Local, &fix_place);
         assert_eq!(
-            sidebar.worktree_focus_pending,
+            sidebar.pending_worktree_focus(),
             Some((Machine::Local, fix_id))
         );
         let lit_after_show = lit_place(&sidebar);
@@ -25595,7 +25709,7 @@ mod tests {
             },
             wall,
         );
-        assert_eq!(sidebar.worktree_focus_pending, None);
+        assert_eq!(sidebar.pending_worktree_focus(), None);
         assert_eq!(lit_place(&sidebar), lit_after_show);
 
         sidebar.sit(
@@ -25611,7 +25725,7 @@ mod tests {
         );
         sidebar.light_place(&Machine::Local, &fix_place);
         assert_eq!(
-            sidebar.worktree_focus_pending,
+            sidebar.pending_worktree_focus(),
             Some((Machine::Local, fix_id))
         );
         sidebar.sit(
@@ -25629,11 +25743,58 @@ mod tests {
             },
             wall,
         );
-        assert_eq!(sidebar.worktree_focus_pending, None);
+        assert_eq!(sidebar.pending_worktree_focus(), None);
         let lit_index = sidebar.lit_index().expect("a row stays lit");
         assert!(
             sidebar.stops(lit_index),
             "resolving pending focus never lands on a non-stopping row"
         );
+    }
+
+    #[test]
+    fn pending_worktree_focus_clears_on_daemon_drop_float_menu_and_collapse() {
+        let wall = test_wall();
+        let project = ProjectId::of(7).unwrap();
+        let fix_id = WorktreeId::of(31).unwrap();
+        let fix_place = Place::Worktree(lune_worktree(31));
+        let arm = |sidebar: &mut Sidebar| {
+            sidebar.focus(Keys::Sidebar, wall);
+            sidebar.sit(
+                Seat {
+                    on: Machine::Local,
+                    project,
+                    at: Sitting::Worktree {
+                        worktree: fix_id,
+                        layout: SeatedLayout::Unlaid,
+                    },
+                },
+                wall,
+            );
+            sidebar.light_place(&Machine::Local, &fix_place);
+            assert_eq!(
+                sidebar.pending_worktree_focus(),
+                Some((Machine::Local, fix_id))
+            );
+        };
+
+        let mut dropped = two_worktrees();
+        arm(&mut dropped);
+        dropped.heard(Host::default(), wall);
+        assert_eq!(dropped.pending_worktree_focus(), None);
+
+        let mut floated = two_worktrees();
+        arm(&mut floated);
+        let lit_before_float = lit_place(&floated);
+        let context = floated.row_context();
+        floated.float_menu(context);
+        assert_eq!(floated.pending_worktree_focus(), None);
+        assert_eq!(lit_place(&floated), lit_before_float);
+
+        let mut collapsed = two_worktrees();
+        arm(&mut collapsed);
+        let lit_before_collapse = lit_place(&collapsed);
+        collapsed.collapse(Rect::new(0, 0, 2, 14));
+        assert_eq!(collapsed.pending_worktree_focus(), None);
+        assert_eq!(lit_place(&collapsed), lit_before_collapse);
     }
 }

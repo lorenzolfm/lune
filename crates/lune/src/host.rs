@@ -99,8 +99,8 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
-    self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder,
-    RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
+    self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place,
+    Reorder, RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
     SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
@@ -866,6 +866,13 @@ impl<'a> Holder<'a> {
             OpenHolder::DiffPanel(beneath) => Holder::DiffPanel(beneath),
         }
     }
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Navigated {
+    Shown,
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5742,8 +5749,9 @@ impl App {
             return false;
         }
         self.queue_effect(Effect::RaiseWindow(self.title.clone()));
-        self.go(&key.on, &Place::View(place), now);
-        self.enter_insert(now);
+        if let Navigated::Shown = self.go(&key.on, &Place::View(place), now) {
+            self.enter_insert(now);
+        }
         true
     }
 
@@ -5763,8 +5771,9 @@ impl App {
             return true;
         };
         self.queue_effect(Effect::RaiseWindow(self.title.clone()));
-        self.go(&going.on, &place, now);
-        self.enter_insert(now);
+        if let Navigated::Shown = self.go(&going.on, &place, now) {
+            self.enter_insert(now);
+        }
         true
     }
 
@@ -6766,7 +6775,7 @@ impl App {
         true
     }
 
-    fn show_making(&mut self, menu: MenuId, wall: SystemTime) {
+    fn show_making(&mut self, menu: MenuId, focus: MakingFocus, wall: SystemTime) {
         let making = self.sidebar.making(menu);
         let on = making.expect("lune shows a making there is").on().clone();
         if self.pane.right().and_then(Right::making) != Some(menu) {
@@ -6784,7 +6793,23 @@ impl App {
             "the sidebar marks the making lune shows"
         );
         self.seat(wall);
-        self.let_new_view_hold(wall);
+        match focus {
+            MakingFocus::KeepSidebar => {
+                self.give(SplitSide::Sidebar, None, wall);
+                assert_eq!(
+                    self.pane.side(),
+                    SplitSide::Sidebar,
+                    "sidebar ShowMaking keeps focus in the sidebar"
+                );
+                assert_eq!(
+                    self.mode(),
+                    statusbar::Mode::Normal,
+                    "sidebar ShowMaking keeps Normal mode"
+                );
+                self.sidebar.light_making(menu);
+            }
+            MakingFocus::TakeRight => self.let_new_view_hold(wall),
+        }
     }
 
     fn let_new_view_hold(&mut self, now: SystemTime) {
@@ -7600,7 +7625,7 @@ impl App {
             }
             Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
             Asked::Show { on, place } => {
-                let shown = self.go(&on, &place, wall);
+                let navigated = self.go(&on, &place, wall);
                 self.give(SplitSide::Sidebar, None, wall);
                 assert_eq!(
                     self.pane.side(),
@@ -7612,24 +7637,26 @@ impl App {
                     statusbar::Mode::Normal,
                     "Asked::Show keeps Normal mode"
                 );
-                if shown {
+                if let Navigated::Shown = navigated {
                     self.sidebar.light_place(&on, &place);
                 }
             }
             Asked::Go { on, place } => {
-                self.go(&on, &place, wall);
-                self.enter_insert(wall);
-            }
-            Asked::Flash => self.open_flash(wall),
-            Asked::FlashGo { on, place, restore } => {
-                self.go(&on, &place, wall);
-                match restore {
-                    FlashReturn::Collapse => {
-                        self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
-                    }
-                    FlashReturn::Keep => self.enter_insert(wall),
+                if let Navigated::Shown = self.go(&on, &place, wall) {
+                    self.enter_insert(wall);
                 }
             }
+            Asked::Flash => self.open_flash(wall),
+            Asked::FlashGo { on, place, restore } => match (self.go(&on, &place, wall), restore) {
+                (Navigated::Shown, FlashReturn::Collapse) => {
+                    self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
+                }
+                (Navigated::Shown, FlashReturn::Keep) => self.enter_insert(wall),
+                (Navigated::Refused, FlashReturn::Collapse) => {
+                    self.give(SplitSide::Collapsed(ViewMode::Normal), None, wall);
+                }
+                (Navigated::Refused, FlashReturn::Keep) => {}
+            },
             Asked::FocusTile {
                 on,
                 worktree,
@@ -7764,8 +7791,9 @@ impl App {
                 prompt,
                 go,
             } => {
-                if let Some(place) = go {
-                    self.go(&on, &place, wall);
+                if let Some(place) = go
+                    && let Navigated::Shown = self.go(&on, &place, wall)
+                {
                     self.enter_insert(wall);
                 }
                 self.start_flow(on, worktree, mode, harness, prompt);
@@ -7795,7 +7823,7 @@ impl App {
                 self.queue_effect(Effect::Pull { menu, asking });
             }
             Asked::Making { menu, then } => {
-                self.show_making(menu, wall);
+                self.show_making(menu, MakingFocus::TakeRight, wall);
                 match then {
                     MakingFirst::Pull(asking) => self.queue_effect(Effect::Pull { menu, asking }),
                     MakingFirst::ResolveIssue { on, dir, number } => {
@@ -7883,7 +7911,7 @@ impl App {
             Asked::Checks { menu, on, page } => {
                 self.queue_effect(Effect::Checks { menu, on, page });
             }
-            Asked::ShowMaking(menu) => self.show_making(menu, wall),
+            Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
                 let number = self.next_brief();
@@ -8507,10 +8535,14 @@ impl App {
             Picked::Nothing => {}
             Picked::Close => self.give(self.pane.side(), None, wall),
             Picked::KeepAgent(harness) => self.sidebar.keep_agent(harness),
-            Picked::Go { on, place } => {
-                self.go(&on, &place, wall);
-                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
-            }
+            Picked::Go { on, place } => match self.go(&on, &place, wall) {
+                Navigated::Shown => {
+                    self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+                }
+                Navigated::Refused => {
+                    self.give(self.pane.side(), None, wall);
+                }
+            },
             Picked::Add {
                 on,
                 project,
@@ -9081,12 +9113,14 @@ impl App {
         }
     }
 
-    fn go(&mut self, machine: &Machine, place: &Place, now: SystemTime) -> bool {
-        let gone = self.go_project(machine, place, now);
-        if let Err(why) = &gone {
-            self.sidebar.notify(Level::Error, why.clone());
+    fn go(&mut self, machine: &Machine, place: &Place, now: SystemTime) -> Navigated {
+        match self.go_project(machine, place, now) {
+            Ok(()) => Navigated::Shown,
+            Err(why) => {
+                self.sidebar.notify(Level::Error, why);
+                Navigated::Refused
+            }
         }
-        gone.is_ok()
     }
 
     fn go_project(
@@ -11204,7 +11238,13 @@ mod tests {
             panic!("a pull makes a worktree");
         };
         assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
-        app.follow(Asked::ShowMaking(menu), now);
+        app.follow(
+            Asked::ShowMaking {
+                menu,
+                focus: MakingFocus::TakeRight,
+            },
+            now,
+        );
         menu
     }
 
@@ -20367,8 +20407,172 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 app.sidebar.lit_place(),
                 Some(Place::View(view)) if view.view() == ViewKey::terminal(1)
             ),
-            "failed Asked::Show does not light the failed row: {:?}",
+            "failed Asked::Show from Insert does not light the failed row: {:?}",
             app.sidebar.lit_place()
         );
+
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(1)
+            ),
+            "failed Asked::Show from sidebar Normal does not light the failed row: {:?}",
+            app.sidebar.lit_place()
+        );
+    }
+
+    #[test]
+    fn asked_go_failure_stays_in_sidebar_normal_instead_of_entering_insert_on_previous_view() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            now,
+        );
+        app.projected = Projected::default();
+
+        for key in [KeyCode::Char('i'), KeyCode::Char('a')] {
+            press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
+            assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+            assert_eq!(
+                app.pane.side(),
+                SplitSide::Sidebar,
+                "failed {key:?} keeps focus in sidebar"
+            );
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Normal,
+                "failed {key:?} does not enter Insert on the previous terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_enter_and_click_on_making_row_keep_focus_in_sidebar_normal() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+
+        let menu = start_test_pull(
+            &mut app,
+            "https://github.com/lorenzolfm/lune/pull/5",
+            menu::Pull::Worktree,
+            Origin::Sidebar,
+            now,
+        );
+        assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
+
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        app.give(SplitSide::Sidebar, None, now.system);
+
+        let making_y = sidebar_row_y(&mut app, now, "!5");
+        let click_x = app.layout().sidebar.x + 8;
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: making_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: making_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('G'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('i'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
     }
 }
