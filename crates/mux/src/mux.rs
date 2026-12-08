@@ -1603,12 +1603,13 @@ pub(crate) mod tests {
     use tokio::runtime::{self, Runtime};
     use tonic::Code;
 
-    use super::model::{bound_listing_children, bound_listing_resumes};
+    use super::model::{Terminal, bound_listing_children, bound_listing_resumes};
     use super::{AfterExit, Ending, FinalMeta, Listed, MetaUpdate, Mux, Reserved, spawned};
     use crate::api::{self, Listing};
-    use crate::asked::{AbsoluteCwd, Ends, Launch, Opens, ShownKeys, Size, Tag};
+    use crate::asked::{AbsoluteCwd, Ends, Launch, Opens, ShownKeys, Size, Tag, TerminalKey};
+    use crate::process::ProcessId;
     use crate::program_status::EndedProgramStatuses;
-    use crate::terminal::Exit;
+    use crate::terminal::{Exit, PlacedState, StandIn, StandInWake};
 
     pub(crate) fn panic_holding_the_model() {
         Mux::new().change(|_| panic!("the model's assertion fails"));
@@ -1658,6 +1659,22 @@ pub(crate) mod tests {
         let (reserved, asker) = mux.reserve_terminal().unwrap();
         let _ = asker.answered();
         reserved
+    }
+
+    fn place_stand_in(
+        mux: &std::sync::Arc<Mux>,
+        wake: &StandInWake,
+        ends: Ends,
+    ) -> (TerminalKey, StandIn) {
+        let reserved = reserve_untracked(mux);
+        let key = reserved.key();
+        let pid = ProcessId::new(key.id.said()).expect("terminal id is a valid test pid");
+        let (control, placing, stand_in) = wake.terminal(size());
+        let terminal = Terminal::running(key.made, tag(), size(), cwd("/"), pid, ends, control);
+        let placed = reserved.place(Ok((terminal, placing))).unwrap();
+        assert_eq!(placed, key);
+        assert_eq!(stand_in.take_placed(), PlacedState::Signalled);
+        (key, stand_in)
     }
 
     fn tag() -> Tag {
@@ -2080,9 +2097,8 @@ pub(crate) mod tests {
         use crate::asked::{Colours, Greeting};
 
         let mux = Mux::new();
-        let key = reserve_untracked(&mux)
-            .start(&opens(), tag(), size())
-            .unwrap();
+        let wake = StandInWake::new();
+        let (key, stand_in) = place_stand_in(&mux, &wake, Ends::Holds);
         let mut watched = mux.watched();
         let _ = watched.borrow_and_update();
 
@@ -2171,29 +2187,15 @@ pub(crate) mod tests {
         assert_eq!(listing.terminals[0].cwd, "/var");
 
         mux.close_terminal(key).unwrap();
+        assert!(stand_in.is_closed());
     }
 
     #[test]
     fn closing_terminal_ended_removes_it_without_applying_final_metadata() {
         let mux = Mux::new();
-        let keeper = reserve_untracked(&mux)
-            .start(&opens(), tag(), size())
-            .unwrap();
-        let closing_opens = Opens {
-            cwd: cwd("/"),
-            launch: Launch::Direct {
-                program: crate::asked::DirectProgram::parse(
-                    "argv",
-                    vec!["/bin/sh".to_owned(), "-c".to_owned(), "read x".to_owned()],
-                )
-                .unwrap(),
-                ends: Ends::Closes,
-                env: lune_protocol::env::MuxEnv::new(),
-            },
-        };
-        let closing = reserve_untracked(&mux)
-            .start(&closing_opens, tag(), size())
-            .unwrap();
+        let wake = StandInWake::new();
+        let (keeper, keeper_stand_in) = place_stand_in(&mux, &wake, Ends::Holds);
+        let (closing, closing_stand_in) = place_stand_in(&mux, &wake, Ends::Closes);
         let mut watched = mux.watched();
         let _ = watched.borrow_and_update();
 
@@ -2209,6 +2211,7 @@ pub(crate) mod tests {
             ),
             AfterExit::Closed
         );
+        assert!(closing_stand_in.is_closed());
         assert!(watched.has_changed().unwrap());
         let Listed::Holds(listing) = watched.borrow_and_update().clone() else {
             panic!("keeper holds the mux open");
@@ -2217,5 +2220,6 @@ pub(crate) mod tests {
         assert_eq!(listing.terminals[0].key.unwrap().id, keeper.id.said());
 
         mux.close_terminal(keeper).unwrap();
+        assert!(keeper_stand_in.is_closed());
     }
 }
