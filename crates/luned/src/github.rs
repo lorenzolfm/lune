@@ -192,31 +192,55 @@ pub struct Pulled {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepositoryName {
-    pub host: String,
-    pub owner: String,
-    pub name: String,
+    host: said::Said,
+    repository: NameWithOwner,
 }
 
 impl RepositoryName {
+    pub fn parse(host: &str, owner: &str, name: &str) -> Result<RepositoryName, String> {
+        let host = said::Said::new(host.to_owned())
+            .filter(|host| {
+                !host.contains('/') && !host.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .ok_or_else(|| format!("{host:?} names no host"))?;
+        let repository = NameWithOwner::parse(owner, name)?;
+        Ok(RepositoryName { host, repository })
+    }
+
     #[must_use]
     pub fn of_page(page: &PullPage) -> RepositoryName {
-        let repository = page.repository();
+        let host =
+            said::Said::new(page.host().to_owned()).expect("a PullPage host is always non-empty");
         RepositoryName {
-            host: page.host().to_owned(),
-            owner: repository.owner().to_owned(),
-            name: repository.name().to_owned(),
+            host,
+            repository: page.repository().clone(),
         }
     }
 
     #[must_use]
+    pub fn host(&self) -> &str {
+        self.host.as_str()
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        self.repository.owner()
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.repository.name()
+    }
+
+    #[must_use]
     pub fn is_at(&self, url: &str) -> bool {
-        links::remote_is_of(url, (&self.host, &self.owner, &self.name))
+        links::remote_is_of(url, (self.host(), self.owner(), self.name()))
     }
 }
 
 impl fmt::Display for RepositoryName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}/{}", self.host, self.owner, self.name)
+        write!(f, "{}/{}", self.host, self.repository)
     }
 }
 
@@ -242,13 +266,11 @@ pub(crate) fn parse(said: &[u8]) -> Result<Pulled, String> {
         Stands::Closed => State::Closed,
     };
     let page = PullPage::parse(&viewed.url)?;
-    let host = page.host().to_owned();
+    let host = page.host();
     let owner = viewed.head_repository_owner.map(|owner| owner.login);
     let name = viewed.head_repository.map(|repository| repository.name);
     let head_repository = match (owner, name) {
-        (Some(owner), Some(name)) if !owner.is_empty() && !name.is_empty() => {
-            Some(RepositoryName { host, owner, name })
-        }
+        (Some(owner), Some(name)) => RepositoryName::parse(host, &owner, &name).ok(),
         _ => None,
     };
     let mergeable = flow_mergeable(viewed.mergeable);
@@ -360,14 +382,10 @@ fn fork_of(said: &[u8]) -> Result<Option<Fork>, String> {
     else {
         return Ok(None);
     };
-    NameWithOwner::parse(&login, &name)?;
     let host = host_of(&repository.url).ok_or_else(|| format!("{} is no page", repository.url))?;
+    let parent = RepositoryName::parse(host, &login, &name)?;
     Ok(Some(Fork {
-        parent: RepositoryName {
-            host: host.to_owned(),
-            owner: login,
-            name,
-        },
+        parent,
         default_branch: repository.default_branch_ref.name,
     }))
 }
@@ -385,58 +403,73 @@ const BRANCH_NAME_BYTES_MAX: usize = {
 const _: () = assert!(BRANCH_NAME_BYTES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Selector<'a> {
-    CheckedOut,
-    Named(&'a str),
+enum SelectorError {
+    TooLong { len: usize },
+    Ambiguous,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BranchView {
-    CheckedOut,
-    Rebasing,
+struct BranchSelector<'a>(&'a str);
+
+impl<'a> BranchSelector<'a> {
+    fn parse(branch: &'a said::Said) -> Result<Self, SelectorError> {
+        let name = branch.as_str();
+        if name.len() > BRANCH_NAME_BYTES_MAX {
+            return Err(SelectorError::TooLong { len: name.len() });
+        }
+        if ambiguous_branch_selector(name) {
+            return Err(SelectorError::Ambiguous);
+        }
+        Ok(Self(name))
+    }
+
+    fn as_str(self) -> &'a str {
+        self.0
+    }
 }
 
-impl BranchView {
-    fn selector(self, branch: &str) -> Selector<'_> {
-        assert!(!branch.is_empty(), "a branch name is non-empty");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchTarget<'a> {
+    CheckedOut(&'a said::Said),
+    Rebasing(BranchSelector<'a>),
+}
+
+impl<'a> BranchTarget<'a> {
+    fn branch(self) -> &'a str {
         match self {
-            BranchView::CheckedOut => Selector::CheckedOut,
-            BranchView::Rebasing => Selector::Named(branch),
+            BranchTarget::CheckedOut(branch) => branch.as_str(),
+            BranchTarget::Rebasing(selector) => selector.as_str(),
         }
     }
 
-    fn stays(self, dir: &Dir, branch: &str) -> Result<bool, String> {
-        assert!(!branch.is_empty(), "a branch name is non-empty");
+    fn selector(self) -> Option<BranchSelector<'a>> {
         match self {
-            BranchView::CheckedOut => Ok(git::branch(dir)?.as_deref() == Some(branch)),
-            BranchView::Rebasing => Ok(git::branch_or_rebasing(dir)?
-                .is_some_and(|worktree| worktree.name().as_str() == branch)),
+            BranchTarget::CheckedOut(_) => None,
+            BranchTarget::Rebasing(selector) => Some(selector),
+        }
+    }
+
+    fn stays(self, dir: &Dir) -> Result<bool, String> {
+        match self {
+            BranchTarget::CheckedOut(branch) => {
+                Ok(git::branch(dir)?.as_deref() == Some(branch.as_str()))
+            }
+            BranchTarget::Rebasing(selector) => Ok(git::branch_or_rebasing(dir)?
+                .is_some_and(|worktree| worktree.name().as_str() == selector.as_str())),
         }
     }
 }
 
 fn find(
     dir: &Dir,
-    selector: Selector<'_>,
+    selector: Option<BranchSelector<'_>>,
     base: Option<&RepositoryName>,
 ) -> Result<Option<Pulled>, String> {
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", "--json", VIEWED]).current_dir(dir));
-    let target = match selector {
-        Selector::CheckedOut => None,
-        Selector::Named(target) => {
-            assert!(!target.is_empty(), "a named branch target is non-empty");
-            assert!(
-                !ambiguous_branch_selector(target),
-                "ambiguous branch selector {target:?} must be rejected before gh pr view"
-            );
-            gh.args(["--", target]);
-            Some(target)
-        }
-    };
-    if let Some(base) = base {
-        assert!(!base.owner.is_empty(), "a repository owner is non-empty");
-        assert!(!base.name.is_empty(), "a repository name is non-empty");
+    let target = selector.map(BranchSelector::as_str);
+    if let Some(target) = target {
+        gh.args(["--", target]);
     }
     let asked = match (target, base) {
         (Some(target), Some(base)) => {
@@ -494,13 +527,10 @@ fn fork(dir: &Dir, repository: &OsDir, forks: &Forks) -> Result<Option<Fork>, St
 }
 
 fn ambiguous_branch_selector(name: &str) -> bool {
-    assert!(!name.is_empty(), "a branch selector is non-empty");
-    assert!(
-        name.len() <= BRANCH_NAME_BYTES_MAX,
-        "branch selector length {} exceeds bound {BRANCH_NAME_BYTES_MAX}",
-        name.len()
-    );
-    if name.contains("://") {
+    // `gh pr view` parses `<url>`, `<owner>:<branch>`, and `[#][+-]?<digits>`
+    // before falling back to a branch name; git forbids `:` and control chars
+    // in branch names anyway.
+    if name.contains(':') || name.chars().any(char::is_control) {
         return true;
     }
     let without_hash = name.strip_prefix('#').unwrap_or(name);
@@ -517,11 +547,10 @@ fn ambiguous_branch_selector(name: &str) -> bool {
 fn in_parent(
     dir: &Dir,
     repository: &OsDir,
-    branch: &str,
-    mode: BranchView,
+    target: BranchTarget<'_>,
     forks: &Forks,
 ) -> Result<Option<Pulled>, String> {
-    assert!(!branch.is_empty(), "a branch name is non-empty");
+    let branch = target.branch();
     let Some(head) = git::named_head(dir, branch)? else {
         return Ok(None);
     };
@@ -531,36 +560,28 @@ fn in_parent(
     };
     let done = |found: &Pulled| !found.pull_request.is_open();
     let stale = |found: &Pulled| done(found) && branch == fork.default_branch;
-    Ok(find(dir, mode.selector(branch), Some(&fork.parent))?.filter(|found| !stale(found)))
+    Ok(find(dir, target.selector(), Some(&fork.parent))?.filter(|found| !stale(found)))
 }
 
 fn view_branch(
     dir: &Dir,
     repository: &OsDir,
-    branch: &str,
-    mode: BranchView,
+    target: BranchTarget<'_>,
     forks: &Forks,
 ) -> Result<Answer, String> {
-    assert!(!branch.is_empty(), "a branch name is non-empty");
-    if mode == BranchView::Rebasing {
-        assert!(
-            !ambiguous_branch_selector(branch),
-            "ambiguous branch selector {branch:?} must be rejected before view_branch"
-        );
-    }
-    if !mode.stays(dir, branch)? {
+    if !target.stays(dir)? {
         return Ok(Answer::Moved);
     }
-    let own = find(dir, mode.selector(branch), None)?;
+    let own = find(dir, target.selector(), None)?;
     let settled = own
         .as_ref()
         .is_some_and(|found| found.pull_request.state != State::Closed);
     let beyond = if settled {
         Ok(None)
     } else {
-        in_parent(dir, repository, branch, mode, forks)
+        in_parent(dir, repository, target, forks)
     };
-    if !mode.stays(dir, branch)? {
+    if !target.stays(dir)? {
         return Ok(Answer::Moved);
     }
     Ok(match beyond {
@@ -569,9 +590,13 @@ fn view_branch(
     })
 }
 
-fn view(dir: &Dir, repository: &OsDir, branch: &str, forks: &Forks) -> Result<Answer, String> {
-    assert!(!branch.is_empty(), "a branch name is non-empty");
-    view_branch(dir, repository, branch, BranchView::CheckedOut, forks)
+fn view(
+    dir: &Dir,
+    repository: &OsDir,
+    branch: &said::Said,
+    forks: &Forks,
+) -> Result<Answer, String> {
+    view_branch(dir, repository, BranchTarget::CheckedOut(branch), forks)
 }
 
 fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRequest> {
@@ -583,6 +608,14 @@ fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRe
 
 type Branch = (OsDir, said::Said);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PullLookup {
+    Found(Box<Pulled>),
+    None,
+    Moved,
+    UnreadableSelector,
+}
+
 #[derive(Default)]
 pub struct Asker {
     forks: Forks,
@@ -593,7 +626,7 @@ impl Asker {
         &mut self,
         dir: &Dir,
         repository: &OsDir,
-        branch: &str,
+        branch: &said::Said,
     ) -> Result<Option<Pulled>, String> {
         match view(dir, repository, branch, &self.forks)? {
             Answer::Stayed(found) => Ok(found),
@@ -602,28 +635,29 @@ impl Asker {
         }
     }
 
-    pub fn pull_of_rebasing(
+    pub(crate) fn pull_of_worktree(
         &mut self,
         dir: &Dir,
         repository: &OsDir,
-        branch: &said::Said,
-    ) -> Result<Option<Pulled>, String> {
-        let branch = branch.as_str();
-        assert!(!branch.is_empty(), "Said is always non-empty");
-        assert!(
-            branch.len() <= BRANCH_NAME_BYTES_MAX,
-            "rebasing branch length {} exceeds bound {BRANCH_NAME_BYTES_MAX}",
-            branch.len()
-        );
-        if ambiguous_branch_selector(branch) {
-            return Err(format!(
-                "gh pr view would not read rebasing branch {branch:?} as a branch"
-            ));
-        }
-        match view_branch(dir, repository, branch, BranchView::Rebasing, &self.forks)? {
-            Answer::Stayed(found) => Ok(found),
+        branch: &git::WorktreeBranch,
+    ) -> Result<PullLookup, String> {
+        let target = match branch {
+            git::WorktreeBranch::CheckedOut(branch) => BranchTarget::CheckedOut(branch),
+            git::WorktreeBranch::Rebasing(branch) => match BranchSelector::parse(branch) {
+                Ok(selector) => BranchTarget::Rebasing(selector),
+                Err(SelectorError::Ambiguous) => return Ok(PullLookup::UnreadableSelector),
+                Err(SelectorError::TooLong { len }) => {
+                    return Err(format!(
+                        "rebasing branch length {len} exceeds bound {BRANCH_NAME_BYTES_MAX}"
+                    ));
+                }
+            },
+        };
+        match view_branch(dir, repository, target, &self.forks)? {
+            Answer::Stayed(Some(found)) => Ok(PullLookup::Found(Box::new(found))),
+            Answer::Stayed(None) => Ok(PullLookup::None),
             Answer::Partly { why, .. } => Err(why),
-            Answer::Moved => Err(format!("{dir} is not on {branch}")),
+            Answer::Moved => Ok(PullLookup::Moved),
         }
     }
 
@@ -631,10 +665,14 @@ impl Asker {
         &mut self,
         dir: &Dir,
         repository: &OsDir,
-        branch: &str,
+        branch: &said::Said,
     ) -> Result<Option<PullNumber>, String> {
-        assert!(!branch.is_empty(), "a branch name is non-empty");
-        let found = in_parent(dir, repository, branch, BranchView::CheckedOut, &self.forks)?;
+        let found = in_parent(
+            dir,
+            repository,
+            BranchTarget::CheckedOut(branch),
+            &self.forks,
+        )?;
         let open = |found: &Pulled| found.pull_request.is_open();
         Ok(found.filter(open).map(|found| found.pull_request.number()))
     }
@@ -1576,11 +1614,10 @@ pub fn follow(
                     let asks = thread::Builder::new()
                         .name("gh ask".to_owned())
                         .spawn(move || {
-                            let said =
-                                panics::contained(|| view(&dir, &of.0, of.1.as_str(), &forks))
-                                    .unwrap_or_else(|Panicked| {
-                                        Err(format!("gh's ask about {} panicked", of.1))
-                                    });
+                            let said = panics::contained(|| view(&dir, &of.0, &of.1, &forks))
+                                .unwrap_or_else(|Panicked| {
+                                    Err(format!("gh's ask about {} panicked", of.1))
+                                });
                             let (name, head_now) = (of.1.clone(), head_said(&said).cloned());
                             let told = Answered::Pull {
                                 branch: of,
@@ -1800,16 +1837,18 @@ mod tests {
     use lune_protocol::linear::LinearIssuePage;
 
     use super::{
-        Answer, Asked, CLOSES_MAX, Closes, GitHubHeard, GitHubKept, Heads, IssueAsking, IssueHeard,
-        IssueStep, Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said,
-        ambiguous_branch_selector, answered, checks_changed, closes_of, closes_wanted, fork_of,
-        head_said, issue_step, issue_viewed, issued_local, moved_past_tracking, next_of, parse,
-        remember_issue, shown, standing, stored_issue, unpoisoned,
+        Answer, Asked, BRANCH_NAME_BYTES_MAX, BranchSelector, CLOSES_MAX, Closes, GitHubHeard,
+        GitHubKept, Heads, IssueAsking, IssueHeard, IssueStep, Lineage, Others, PullRequestAt,
+        Pulled, RepositoryName, Rests, Said, SelectorError, answered, checks_changed, closes_of,
+        closes_wanted, fork_of, head_said, issue_step, issue_viewed, issued_local,
+        moved_past_tracking, next_of, parse, remember_issue, shown, standing, stored_issue,
+        unpoisoned,
     };
     use crate::git;
 
     #[test]
-    fn numeric_and_url_branch_names_are_not_passed_as_gh_pr_view_selectors() {
+    fn branch_selector_rejects_ambiguous_oversized_and_colon_names() {
+        let said = |name: &str| lune_protocol::said::Said::new(name.to_owned()).unwrap();
         for ambiguous in [
             "123",
             "#42",
@@ -1819,9 +1858,23 @@ mod tests {
             "-1",
             "0",
             "https://github.com/o/r/pull/1",
+            "a:b",
+            "feat\nmain",
         ] {
-            assert!(ambiguous_branch_selector(ambiguous), "{ambiguous:?}");
+            let branch = said(ambiguous);
+            assert_eq!(
+                BranchSelector::parse(&branch),
+                Err(SelectorError::Ambiguous),
+                "{ambiguous:?}"
+            );
         }
+        let oversized = said(&"a".repeat(BRANCH_NAME_BYTES_MAX + 1));
+        assert_eq!(
+            BranchSelector::parse(&oversized),
+            Err(SelectorError::TooLong {
+                len: BRANCH_NAME_BYTES_MAX + 1
+            })
+        );
         for clear in [
             "feat",
             "issue-1067",
@@ -1833,10 +1886,24 @@ mod tests {
             "-",
             "#+",
             "#-",
-            "a:b",
         ] {
-            assert!(!ambiguous_branch_selector(clear), "{clear:?}");
+            let branch = said(clear);
+            assert_eq!(
+                BranchSelector::parse(&branch).map(BranchSelector::as_str),
+                Ok(clear),
+                "{clear:?}"
+            );
         }
+    }
+
+    #[test]
+    fn repository_name_rejects_empty_or_invalid_parts() {
+        assert!(RepositoryName::parse("github.com", "owner", "repo").is_ok());
+        assert!(RepositoryName::parse("", "owner", "repo").is_err());
+        assert!(RepositoryName::parse("github.com/x", "owner", "repo").is_err());
+        assert!(RepositoryName::parse("github.com", "", "repo").is_err());
+        assert!(RepositoryName::parse("github.com", "owner", "").is_err());
+        assert!(RepositoryName::parse("github.com", "bad/owner", "repo").is_err());
     }
 
     #[test]
@@ -2256,11 +2323,8 @@ mod tests {
             ("fix", "abcabcabcabcabcabcabcabcabcabcabcabcabca")
         );
         assert_eq!(author.as_deref(), Some("me"));
-        let name = |host: &str, owner: &str, name: &str| RepositoryName {
-            host: host.to_owned(),
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-        };
+        let name =
+            |host: &str, owner: &str, name: &str| RepositoryName::parse(host, owner, name).unwrap();
         assert_eq!(head_repository, Some(name("git.example.com", "me", "repo")));
         let gone = viewed(r#"{"login":""}"#, "null", "null");
         assert_eq!((gone.author, gone.head_repository), (None, None));

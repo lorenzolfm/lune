@@ -1661,9 +1661,7 @@ fn opened_worktree(folder: Dir, worked: &[Worked], work: Readied) -> Result<Read
 
 fn branch_of(dir: &Dir) -> Result<Option<Said>, Unready> {
     let unread = |why| Unready::InDoubt(format!("no branch read {why}"));
-    Ok(git::branch_within(dir, ANSWER)
-        .map_err(unread)?
-        .and_then(Said::new))
+    git::branch_within(dir, ANSWER).map_err(unread)
 }
 
 fn opened_in(folder: &Dir, worked: &[Worked]) -> At<usize> {
@@ -3214,7 +3212,7 @@ mod tests {
         assert_eq!(base(&clone, ORIGIN, "issue-2"), Ok(()));
         let at = |command| Git::at(&clone, command);
         let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
-        assert_eq!(pointed, Ok(Some("trunk".to_owned())));
+        assert_eq!(pointed, Ok(Said::new("trunk".to_owned())));
         let renamed = path("renamed");
         assert!(
             git(
@@ -3304,7 +3302,7 @@ mod tests {
         assert_eq!(git(&clone, &["rev-parse", "--verify", "-q", issue]), None);
         let at = |command| Git::at(&clone, command);
         let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
-        assert_eq!(pointed, Ok(Some("main".to_owned())));
+        assert_eq!(pointed, Ok(Said::new("main".to_owned())));
     }
 
     #[test]
@@ -3386,7 +3384,7 @@ mod tests {
         assert_eq!(branched(earlier), Ok(()));
         let at = |command| Git::at(&clone, command);
         let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
-        assert_eq!(pointed, Ok(Some("trunk".to_owned())));
+        assert_eq!(pointed, Ok(Said::new("trunk".to_owned())));
     }
 
     #[test]

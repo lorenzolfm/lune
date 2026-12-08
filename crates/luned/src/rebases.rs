@@ -227,7 +227,7 @@ fn ready(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<Ready, St
             "{top} has changes not committed: commit or stash them first"
         ));
     }
-    let onto = onto(top, branch.as_str(), until)?;
+    let onto = onto(top, &branch, until)?;
     if let Some((remote, branch)) = onto.to_fetch() {
         sync::fetch(top, remote, branch, left(until, FETCHING)?)?;
     }
@@ -239,20 +239,20 @@ fn ready(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<Ready, St
     })
 }
 
-fn onto(top: &Dir, branch: &str, until: Instant) -> Result<Onto, String> {
+fn onto(top: &Dir, branch: &Said, until: Instant) -> Result<Onto, String> {
     let listed = links::remotes(top)?.unwrap_or_default();
     if links::any_on_github(&listed)
         && let Some(pulled) = pulled(top, branch, until)?
     {
-        return based(top, branch, &listed, &pulled, until);
+        return based(top, branch.as_str(), &listed, &pulled, until);
     }
     let default = git::default_branch(top, left(until, GIT_SAYS)?)
         .map_err(|why| format!("{top} has no default branch to rebase onto: {why}"))?;
     Ok(Onto::Default(default))
 }
 
-fn pulled(top: &Dir, branch: &str, until: Instant) -> Result<Option<Pulled>, String> {
-    if git::named_head(top, branch)?.is_none() {
+fn pulled(top: &Dir, branch: &Said, until: Instant) -> Result<Option<Pulled>, String> {
+    if git::named_head(top, branch.as_str())?.is_none() {
         return Ok(None);
     }
     let repository = match git::common_within(top, left(until, GIT_SAYS)?) {

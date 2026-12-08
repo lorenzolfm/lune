@@ -469,10 +469,14 @@ impl WorktreeBranch {
 
 pub(crate) fn branch_or_rebasing(dir: &Dir) -> Result<Option<WorktreeBranch>, String> {
     if let Some(branch) = branch(dir)? {
-        let branch = Said::new(branch).expect("git::branch returns a non-empty branch name");
         return Ok(Some(WorktreeBranch::CheckedOut(branch)));
     }
-    Ok(rebasing(dir)?.map(WorktreeBranch::Rebasing))
+    if let Some(branch) = rebasing(dir)? {
+        return Ok(Some(WorktreeBranch::Rebasing(branch)));
+    }
+    // A rebase may have finished between `branch(dir)` and `rebasing(dir)`,
+    // removing `.git/rebase-*/head-name` and re-attaching HEAD to the branch.
+    Ok(branch(dir)?.map(WorktreeBranch::CheckedOut))
 }
 
 pub(crate) fn rebasing(dir: &Dir) -> Result<Option<Said>, String> {
@@ -619,11 +623,11 @@ pub fn holder(common: &str) -> Option<String> {
     holder.to_str().map(str::to_owned)
 }
 
-pub fn branch(dir: &Dir) -> Result<Option<String>, String> {
+pub fn branch(dir: &Dir) -> Result<Option<Said>, String> {
     branch_within(dir, LIMIT)
 }
 
-pub fn branch_within(dir: &Dir, limit: Duration) -> Result<Option<String>, String> {
+pub fn branch_within(dir: &Dir, limit: Duration) -> Result<Option<Said>, String> {
     pointed(|command| Git::at(dir, command), Symbolic::Head, limit)
         .map_err(|why| format!("in {dir}: {why}"))
 }
@@ -651,37 +655,42 @@ impl Symbolic<'_> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ShortBranch(String);
+pub struct ShortBranch(Said);
 
 impl ShortBranch {
     pub fn parse(raw: &str) -> Result<Self, String> {
-        if raw.is_empty() {
+        let Some(said) = Said::new(raw.to_owned()) else {
             return Err("branch name is empty".to_owned());
-        }
-        if raw
+        };
+        if said
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == ':')
         {
             return Err(format!("{raw:?} is no branch name"));
         }
-        Ok(Self(raw.to_owned()))
+        Ok(Self(said))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[must_use]
+    pub fn as_said(&self) -> &Said {
         &self.0
     }
 }
 
 impl fmt::Display for ShortBranch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl From<ShortBranch> for String {
     fn from(branch: ShortBranch) -> Self {
-        branch.0
+        String::from(branch.0)
     }
 }
 
@@ -797,7 +806,7 @@ pub fn pointed(
     git: impl FnOnce(&'static str) -> Git,
     symbolic: Symbolic<'_>,
     limit: Duration,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Said>, String> {
     let name = symbolic.name();
     let mut git = git("symbolic-ref");
     git.arg("--quiet");
@@ -813,8 +822,8 @@ pub fn pointed(
     let said = one_line(said).ok_or_else(|| format!("{asked} said no one line"))?;
     let pointed = said
         .strip_prefix(&symbolic.folder())
-        .filter(|pointed| !pointed.is_empty());
-    Ok(pointed.map(str::to_owned))
+        .and_then(|pointed| Said::new(pointed.to_owned()));
+    Ok(pointed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -900,7 +909,7 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
             .map_err(|error| format!("git could not be run: {error}"))
     };
     let head_branch = match branch(dir)? {
-        Some(branch) => Said::new(branch),
+        Some(branch) => Some(branch),
         None => rebasing(dir).unwrap_or_else(|why| {
             log::say(&format!(
                 "git in {dir} did not say which branch is being rebased, so the view compares with HEAD: {why}"
@@ -5952,7 +5961,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| git(dir.path(), args);
         let at = &Dir::parse(dir.path().to_str().unwrap()).unwrap();
-        let named = |name: &str| Ok(Some(name.to_owned()));
+        let named = |name: &str| Ok(lune_protocol::said::Said::new(name.to_owned()));
         assert!(git(&["init", "-q", "-b", "x"]));
         assert_eq!(branch(at), named("x"));
         assert!(git(&["commit", "-q", "--allow-empty", "-m", "x"]));
@@ -5988,7 +5997,7 @@ mod tests {
         ));
         assert_eq!(
             remote(),
-            Ok(Some("main".to_owned())),
+            Ok(lune_protocol::said::Said::new("main".to_owned())),
             "it points at origin's main"
         );
     }

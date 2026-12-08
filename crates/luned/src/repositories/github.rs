@@ -868,7 +868,7 @@ fn stage_bare_clone(
         Symbolic::Head,
         head_step,
     )?
-    .unwrap_or_else(|| "main".to_owned());
+    .map_or_else(|| "main".to_owned(), String::from);
     let branch_step = remaining_within(deadline, GIT_STEP_MAX, "git check-ref-format")?;
     let branch = NamedBranch::parse_of(&bare_dir, &default, branch_step)?.ok_or_else(|| {
         format!("the HEAD of origin is {default}, and it is not a valid branch name")
