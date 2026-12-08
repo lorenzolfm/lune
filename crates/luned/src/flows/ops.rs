@@ -2913,20 +2913,20 @@ mod tests {
             skill: lune_domain::flows::FlowLabel::parse("review skill", "audit").unwrap(),
         };
 
-        let (impl_prompt, impl_followup) =
+        let (implement_turn1, implement_followup) =
             stage_prompts(&dir, FlowHarness::ClaudeCode, &implement, None);
-        assert!(impl_followup.is_none());
+        assert!(implement_followup.is_none());
         let (review_turn1, review_followup) =
             stage_prompts(&dir, FlowHarness::ClaudeCode, &review, None);
         let review_followup = review_followup.expect("review stage has a followup prompt");
-        let continue_impl = continue_stage_prompt(&UnattendedStage::Ship(implement), None);
+        let continue_implement = continue_stage_prompt(&UnattendedStage::Ship(implement), None);
         let continue_review = continue_stage_prompt(&UnattendedStage::Ship(review), None);
 
         for prompt in [
-            impl_prompt.as_str(),
+            implement_turn1.as_str(),
             review_turn1.as_str(),
             review_followup.as_str(),
-            continue_impl.as_str(),
+            continue_implement.as_str(),
             continue_review.as_str(),
         ] {
             let lower = prompt.to_ascii_lowercase();
@@ -2934,7 +2934,7 @@ mod tests {
             assert!(!lower.contains("verify everything"), "{prompt}");
         }
 
-        for prompt in [impl_prompt.as_str(), continue_impl.as_str()] {
+        for prompt in [implement_turn1.as_str(), continue_implement.as_str()] {
             let lower = prompt.to_ascii_lowercase();
             assert!(lower.contains("commit your changes"), "{prompt}");
             assert!(lower.contains("push the branch"), "{prompt}");
