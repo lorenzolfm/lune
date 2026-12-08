@@ -109,7 +109,7 @@ impl Kept {
 pub enum Keyed {
     Nothing,
     Draft,
-    CancelDraft,
+    CancelDraft(DraftId),
     File,
     Close,
 }
@@ -128,7 +128,6 @@ impl Drafting {
         self.number
     }
 
-    #[cfg(test)]
     #[must_use]
     pub fn attempt(&self) -> DraftId {
         self.attempt
@@ -252,6 +251,7 @@ pub fn draft(
             let drafted = match Luned::at(&luned, &on, reach::ANSWER) {
                 Ok(mut luned) => {
                     let Some(drafted) = luned.draft_issue(&filing, wanted) else {
+                        due.forgone();
                         return;
                     };
                     drafted
@@ -304,31 +304,152 @@ pub fn start(
 }
 
 #[derive(Debug)]
+struct Remotes {
+    list: Vec<Remote>,
+    at: usize,
+}
+
+impl Remotes {
+    fn new(list: Vec<Remote>, at: usize) -> Remotes {
+        assert!(!list.is_empty(), "Remotes must contain at least one remote");
+        assert!(
+            list.len() <= issues::REMOTES_MAX,
+            "Remotes must stay within REMOTES_MAX"
+        );
+        assert!(at < list.len(), "selected remote index must be in bounds");
+        Remotes { list, at }
+    }
+
+    fn selected(&self) -> &OnGitHub {
+        assert!(
+            self.at < self.list.len(),
+            "selected remote index must be in bounds"
+        );
+        &self.list[self.at].on
+    }
+
+    fn multiple(&self) -> bool {
+        assert!(!self.list.is_empty(), "Remotes must remain non-empty");
+        self.list.len() > 1
+    }
+
+    fn step_up(&mut self) {
+        assert!(self.at < self.list.len());
+        self.at = self.at.saturating_sub(1);
+        assert!(self.at < self.list.len());
+    }
+
+    fn step_down(&mut self) {
+        assert!(self.at < self.list.len());
+        let last = self.list.len() - 1;
+        self.at = (self.at + 1).min(last);
+        assert!(self.at < self.list.len());
+    }
+
+    fn select_number(&mut self, number: usize) -> bool {
+        assert!(self.at < self.list.len());
+        if number >= 1 && number <= self.list.len() {
+            self.at = number - 1;
+            assert!(self.at < self.list.len());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewScroll {
+    Offset(usize),
+    Bottom,
+}
+
+#[derive(Debug)]
+struct ReviewState {
+    draft: DraftIssue,
+    scroll: ReviewScroll,
+    scroll_max: usize,
+    page_lines: usize,
+    drawn: bool,
+}
+
+impl ReviewState {
+    fn new(draft: DraftIssue) -> ReviewState {
+        ReviewState {
+            draft,
+            scroll: ReviewScroll::Offset(0),
+            scroll_max: 0,
+            page_lines: 1,
+            drawn: false,
+        }
+    }
+
+    fn current_offset(&self) -> usize {
+        match self.scroll {
+            ReviewScroll::Offset(offset) => offset,
+            ReviewScroll::Bottom => self.scroll_max,
+        }
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        let next = self.current_offset().saturating_sub(lines);
+        self.scroll = ReviewScroll::Offset(next);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        if self.drawn {
+            let next = self
+                .current_offset()
+                .saturating_add(lines)
+                .min(self.scroll_max);
+            self.scroll = ReviewScroll::Offset(next);
+        } else {
+            match self.scroll {
+                ReviewScroll::Offset(offset) => {
+                    self.scroll = ReviewScroll::Offset(offset.saturating_add(lines));
+                }
+                ReviewScroll::Bottom => {}
+            }
+        }
+    }
+
+    fn half_page_lines(&self) -> usize {
+        assert!(self.page_lines >= 1, "review page height is at least one");
+        self.page_lines.div_ceil(2)
+    }
+
+    fn clamp_for_draw(&mut self, body_len: usize, body_room: usize) -> (usize, usize) {
+        self.page_lines = body_room.max(1);
+        self.scroll_max = body_len.saturating_sub(body_room);
+        self.drawn = true;
+        let start = match self.scroll {
+            ReviewScroll::Offset(offset) => {
+                let clamped = offset.min(self.scroll_max);
+                self.scroll = ReviewScroll::Offset(clamped);
+                clamped
+            }
+            ReviewScroll::Bottom => self.scroll_max,
+        };
+        let end = start.saturating_add(body_room).min(body_len);
+        assert!(start <= end);
+        assert!(end <= body_len);
+        (start, end)
+    }
+}
+
+#[derive(Debug)]
+enum FoundStep {
+    Picking,
+    Typing { error: Option<String> },
+    Writing { attempt: DraftId },
+    Review(ReviewState),
+}
+
+#[derive(Debug)]
 enum Stage {
     Listing,
     Nowhere(String),
-    Picking {
-        remotes: Vec<Remote>,
-        at: usize,
-    },
-    Typing {
-        remotes: Vec<Remote>,
-        at: usize,
-        error: Option<String>,
-    },
-    Writing {
-        remotes: Vec<Remote>,
-        at: usize,
-        attempt: DraftId,
-    },
-    Review {
-        remotes: Vec<Remote>,
-        at: usize,
-        draft: DraftIssue,
-        scroll: usize,
-        max_scroll: usize,
-        page: usize,
-    },
+    Found { remotes: Remotes, step: FoundStep },
 }
 
 #[derive(Debug)]
@@ -371,17 +492,43 @@ impl Issue {
     #[cfg(test)]
     #[must_use]
     pub fn turning(&self) -> bool {
-        matches!(self.stage, Stage::Listing | Stage::Writing { .. })
+        matches!(
+            self.stage,
+            Stage::Listing
+                | Stage::Found {
+                    step: FoundStep::Writing { .. },
+                    ..
+                }
+        )
     }
 
     #[must_use]
+    pub fn writing_attempt(&self) -> Option<DraftId> {
+        match &self.stage {
+            Stage::Found {
+                step: FoundStep::Writing { attempt },
+                ..
+            } => Some(*attempt),
+            Stage::Listing | Stage::Nowhere(_) | Stage::Found { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub fn writing(&self) -> bool {
-        matches!(self.stage, Stage::Writing { .. })
+        self.writing_attempt().is_some()
     }
 
     #[must_use]
     pub fn accepts_dictation(&self) -> bool {
-        matches!(self.stage, Stage::Listing | Stage::Typing { .. })
+        matches!(
+            self.stage,
+            Stage::Listing
+                | Stage::Found {
+                    step: FoundStep::Typing { .. },
+                    ..
+                }
+        )
     }
 
     pub fn listed(&mut self, remotes: Result<ListedRemotes, String>) {
@@ -398,63 +545,58 @@ impl Issue {
                 let sent_to = self.sent_to.as_ref();
                 let sent = |remote: &Remote| sent_to == Some(&remote.on);
                 let at = remotes.iter().position(sent).unwrap_or(0);
-                if remotes.len() > 1 {
-                    Stage::Picking { remotes, at }
+                let remotes = Remotes::new(remotes, at);
+                let step = if remotes.multiple() {
+                    FoundStep::Picking
                 } else {
-                    Stage::Typing {
-                        remotes,
-                        at,
-                        error: None,
-                    }
-                }
+                    FoundStep::Typing { error: None }
+                };
+                Stage::Found { remotes, step }
             }
         };
     }
 
     pub fn drafted(&mut self, attempt: DraftId, drafted: Result<DraftIssue, String>) -> bool {
-        let Stage::Writing {
-            attempt: current, ..
-        } = &self.stage
-        else {
+        let Stage::Found { step, .. } = &mut self.stage else {
             return false;
         };
-        if *current != attempt {
+        let FoundStep::Writing { attempt: current } = *step else {
+            return false;
+        };
+        if current != attempt {
             return false;
         }
-        let Stage::Writing { remotes, at, .. } = std::mem::replace(&mut self.stage, Stage::Listing)
-        else {
-            unreachable!("Writing stage was just matched");
-        };
-        self.stage = match drafted {
-            Ok(draft) => Stage::Review {
-                remotes,
-                at,
-                draft,
-                scroll: 0,
-                max_scroll: 0,
-                page: 1,
-            },
-            Err(why) => Stage::Typing {
-                remotes,
-                at,
-                error: Some(why),
-            },
+        *step = match drafted {
+            Ok(draft) => FoundStep::Review(ReviewState::new(draft)),
+            Err(why) => FoundStep::Typing { error: Some(why) },
         };
         true
     }
 
     fn picked(&self) -> Option<&OnGitHub> {
         match &self.stage {
-            Stage::Typing { remotes, at, .. }
-            | Stage::Writing { remotes, at, .. }
-            | Stage::Review { remotes, at, .. } => Some(&remotes[*at].on),
-            Stage::Listing | Stage::Nowhere(_) | Stage::Picking { .. } => None,
+            Stage::Found {
+                remotes,
+                step: FoundStep::Typing { .. } | FoundStep::Writing { .. } | FoundStep::Review(_),
+            } => Some(remotes.selected()),
+            Stage::Listing
+            | Stage::Nowhere(_)
+            | Stage::Found {
+                step: FoundStep::Picking,
+                ..
+            } => None,
         }
     }
 
     #[must_use]
     pub fn ready(&self) -> bool {
-        matches!(self.stage, Stage::Typing { .. }) && !self.typed.trim().is_empty()
+        matches!(
+            self.stage,
+            Stage::Found {
+                step: FoundStep::Typing { .. },
+                ..
+            }
+        ) && !self.typed.trim().is_empty()
     }
 
     pub fn close(self, kept: &mut Kept) {
@@ -484,172 +626,125 @@ impl Issue {
                 }
                 Keyed::Nothing
             }
-            Stage::Picking { .. } => {
-                if key.code == KeyCode::Esc && bare {
-                    return Keyed::Close;
-                }
-                let Stage::Picking { remotes, at } = &mut self.stage else {
-                    unreachable!("Picking stage was just matched");
-                };
-                let last = remotes.len() - 1;
-                let mut picked = false;
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') if bare => *at = at.saturating_sub(1),
-                    KeyCode::Char('p') if control => *at = at.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') if bare => *at = (*at + 1).min(last),
-                    KeyCode::Char('n') if control => *at = (*at + 1).min(last),
-                    KeyCode::Enter if bare => picked = true,
-                    KeyCode::Char(digit @ '1'..='9') if bare => {
-                        let number = digit
-                            .to_digit(10)
-                            .and_then(|digit| usize::try_from(digit).ok());
-                        if let Some(number) = number.filter(|number| *number <= remotes.len()) {
-                            *at = number - 1;
-                            picked = true;
+            Stage::Found { remotes, step } => match step {
+                FoundStep::Picking => {
+                    if key.code == KeyCode::Esc && bare {
+                        return Keyed::Close;
+                    }
+                    let mut picked = false;
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') if bare => remotes.step_up(),
+                        KeyCode::Char('p') if control => remotes.step_up(),
+                        KeyCode::Down | KeyCode::Char('j') if bare => remotes.step_down(),
+                        KeyCode::Char('n') if control => remotes.step_down(),
+                        KeyCode::Enter if bare => picked = true,
+                        KeyCode::Char(digit @ '1'..='9') if bare => {
+                            let number = digit
+                                .to_digit(10)
+                                .and_then(|digit| usize::try_from(digit).ok());
+                            if let Some(number) = number {
+                                picked = remotes.select_number(number);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    if picked {
+                        *step = FoundStep::Typing { error: None };
+                    }
+                    Keyed::Nothing
                 }
-                if picked {
-                    let Stage::Picking { remotes, at } =
-                        std::mem::replace(&mut self.stage, Stage::Listing)
-                    else {
-                        unreachable!("Picking stage was just matched");
-                    };
-                    self.stage = Stage::Typing {
-                        remotes,
-                        at,
-                        error: None,
-                    };
+                FoundStep::Typing { error } => {
+                    if key.code == KeyCode::Esc && bare {
+                        return Keyed::Close;
+                    }
+                    let ready = !self.typed.trim().is_empty();
+                    match key.code {
+                        KeyCode::Enter if bare && ready => return Keyed::Draft,
+                        KeyCode::Tab if bare && remotes.multiple() => *step = FoundStep::Picking,
+                        KeyCode::Backspace if bare => {
+                            *error = None;
+                            self.typed.pop();
+                        }
+                        KeyCode::Char('u') if control => {
+                            *error = None;
+                            self.typed.clear();
+                        }
+                        KeyCode::Char(c) if bare => {
+                            *error = None;
+                            self.typed.push(c);
+                        }
+                        _ => {}
+                    }
+                    Keyed::Nothing
                 }
-                Keyed::Nothing
-            }
-            Stage::Typing { .. } => {
-                if key.code == KeyCode::Esc && bare {
-                    return Keyed::Close;
+                FoundStep::Writing { attempt } => {
+                    if key.code == KeyCode::Esc && bare {
+                        let cancelled = *attempt;
+                        *step = FoundStep::Typing { error: None };
+                        return Keyed::CancelDraft(cancelled);
+                    }
+                    Keyed::Nothing
                 }
-                let ready = self.ready();
-                let Stage::Typing { remotes, at, error } = &mut self.stage else {
-                    unreachable!("Typing stage was just matched");
-                };
-                match key.code {
-                    KeyCode::Enter if bare && ready => return Keyed::Draft,
-                    KeyCode::Tab if bare && remotes.len() > 1 => {
-                        let Stage::Typing { remotes, at, .. } =
-                            std::mem::replace(&mut self.stage, Stage::Listing)
-                        else {
-                            unreachable!("Typing stage was just matched");
-                        };
-                        self.stage = Stage::Picking { remotes, at };
+                FoundStep::Review(review) => {
+                    if key.code == KeyCode::Esc && bare {
+                        *step = FoundStep::Typing { error: None };
+                        return Keyed::Nothing;
                     }
-                    KeyCode::Backspace if bare => {
-                        *error = None;
-                        self.typed.pop();
+                    if key.code == KeyCode::Enter && bare {
+                        return Keyed::File;
                     }
-                    KeyCode::Char('u') if control => {
-                        *error = None;
-                        self.typed.clear();
+                    let half_page = review.half_page_lines();
+                    let page = review.page_lines;
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') if bare => review.scroll_up(1),
+                        KeyCode::Char('p') if control => review.scroll_up(1),
+                        KeyCode::Down | KeyCode::Char('j') if bare => review.scroll_down(1),
+                        KeyCode::Char('n') if control => review.scroll_down(1),
+                        KeyCode::PageUp if bare => review.scroll_up(page),
+                        KeyCode::PageDown if bare => review.scroll_down(page),
+                        KeyCode::Char('u') if control => review.scroll_up(half_page),
+                        KeyCode::Char('d') if control => review.scroll_down(half_page),
+                        KeyCode::Home | KeyCode::Char('g') if bare => {
+                            review.scroll = ReviewScroll::Offset(0);
+                        }
+                        KeyCode::End | KeyCode::Char('G') if bare => {
+                            review.scroll = ReviewScroll::Bottom;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char(c) if bare => {
-                        *error = None;
-                        self.typed.push(c);
-                    }
-                    _ => {
-                        let _ = at;
-                    }
+                    Keyed::Nothing
                 }
-                Keyed::Nothing
-            }
-            Stage::Writing { .. } => {
-                if key.code == KeyCode::Esc && bare {
-                    let Stage::Writing { remotes, at, .. } =
-                        std::mem::replace(&mut self.stage, Stage::Listing)
-                    else {
-                        unreachable!("Writing stage was just matched");
-                    };
-                    self.stage = Stage::Typing {
-                        remotes,
-                        at,
-                        error: None,
-                    };
-                    return Keyed::CancelDraft;
-                }
-                Keyed::Nothing
-            }
-            Stage::Review {
-                scroll,
-                max_scroll,
-                page,
-                ..
-            } => {
-                if key.code == KeyCode::Esc && bare {
-                    let Stage::Review { remotes, at, .. } =
-                        std::mem::replace(&mut self.stage, Stage::Listing)
-                    else {
-                        unreachable!("Review stage was just matched");
-                    };
-                    self.stage = Stage::Typing {
-                        remotes,
-                        at,
-                        error: None,
-                    };
-                    return Keyed::Nothing;
-                }
-                if key.code == KeyCode::Enter && bare {
-                    return Keyed::File;
-                }
-                let half = (*page / 2).max(1);
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') if bare => *scroll = scroll.saturating_sub(1),
-                    KeyCode::Char('p') if control => *scroll = scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') if bare => {
-                        *scroll = scroll.saturating_add(1).min(*max_scroll);
-                    }
-                    KeyCode::Char('n') if control => {
-                        *scroll = scroll.saturating_add(1).min(*max_scroll);
-                    }
-                    KeyCode::PageUp if bare => *scroll = scroll.saturating_sub(*page),
-                    KeyCode::PageDown if bare => {
-                        *scroll = scroll.saturating_add(*page).min(*max_scroll);
-                    }
-                    KeyCode::Char('u') if control => *scroll = scroll.saturating_sub(half),
-                    KeyCode::Char('d') if control => {
-                        *scroll = scroll.saturating_add(half).min(*max_scroll);
-                    }
-                    KeyCode::Home | KeyCode::Char('g') if bare => *scroll = 0,
-                    KeyCode::End | KeyCode::Char('G') if bare => *scroll = *max_scroll,
-                    _ => {}
-                }
-                Keyed::Nothing
-            }
+            },
         }
     }
 
     pub fn scroll(&mut self, delta: isize) {
-        let Stage::Review {
-            scroll, max_scroll, ..
+        let Stage::Found {
+            step: FoundStep::Review(review),
+            ..
         } = &mut self.stage
         else {
             return;
         };
+        let lines = delta.unsigned_abs();
         if delta < 0 {
-            *scroll = scroll.saturating_sub(delta.unsigned_abs());
+            review.scroll_up(lines);
         } else {
-            *scroll = scroll.saturating_add(delta.unsigned_abs()).min(*max_scroll);
+            review.scroll_down(lines);
         }
     }
 
     pub fn paste(&mut self, text: &str) {
         match &mut self.stage {
             Stage::Listing => self.typed.push_str(&plain(text)),
-            Stage::Typing { error, .. } => {
+            Stage::Found {
+                step: FoundStep::Typing { error },
+                ..
+            } => {
                 *error = None;
                 self.typed.push_str(&plain(text));
             }
-            Stage::Nowhere(_)
-            | Stage::Picking { .. }
-            | Stage::Writing { .. }
-            | Stage::Review { .. } => {}
+            Stage::Nowhere(_) | Stage::Found { .. } => {}
         }
     }
 
@@ -657,7 +752,11 @@ impl Issue {
         if !self.accepts_dictation() {
             return;
         }
-        if let Stage::Typing { error, .. } = &mut self.stage {
+        if let Stage::Found {
+            step: FoundStep::Typing { error },
+            ..
+        } = &mut self.stage
+        {
             *error = None;
         }
         let text = plain(text);
@@ -672,21 +771,21 @@ impl Issue {
             return None;
         }
         let words = self.typed.trim();
-        let to = self.picked()?.clone();
+        assert!(!words.is_empty(), "ready() guarantees non-empty words");
+        let Stage::Found { remotes, step } = &mut self.stage else {
+            unreachable!("ready() implies Stage::Found");
+        };
+        assert!(
+            matches!(step, FoundStep::Typing { .. }),
+            "ready() implies FoundStep::Typing"
+        );
+        let to = remotes.selected().clone();
         let filing = Filing::new(self.repository.dir.clone(), to, words)
-            .ok()?
+            .expect("ready() guarantees valid non-empty words for Filing")
             .run_in(self.harness);
         let attempt = DraftId::next(self.drafts);
         self.drafts = Some(attempt);
-        let Stage::Typing { remotes, at, .. } = std::mem::replace(&mut self.stage, Stage::Listing)
-        else {
-            unreachable!("ready() implies Typing stage");
-        };
-        self.stage = Stage::Writing {
-            remotes,
-            at,
-            attempt,
-        };
+        *step = FoundStep::Writing { attempt };
         Some(Drafting {
             number: self.number,
             attempt,
@@ -696,15 +795,16 @@ impl Issue {
     }
 
     pub fn prepare(self, kept: &mut Kept) -> Option<Prepared> {
-        let Stage::Review {
-            remotes, at, draft, ..
+        let Stage::Found {
+            remotes,
+            step: FoundStep::Review(review),
         } = self.stage
         else {
             self.close(kept);
             return None;
         };
-        let to = remotes[at].on.clone();
-        let creation = Creation::new(self.repository.dir.clone(), to, draft);
+        let to = remotes.selected().clone();
+        let creation = Creation::new(self.repository.dir.clone(), to, review.draft);
         if let Some(number) = self.kept {
             kept.0.remove(&number);
         }
@@ -724,7 +824,6 @@ impl Issue {
         };
         let dim = Style::new().add_modifier(Modifier::DIM);
         let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-        let typed_dim = menu::wrap(&format!("› {}", self.typed), inner, dim);
         let footer_lines = 2;
         let content_room = room.saturating_sub(footer_lines);
         let mut lines = Vec::new();
@@ -734,19 +833,23 @@ impl Issue {
             None => named_target(&self.repository.on, &self.repository.name),
         };
         let machine = &self.repository.on;
-        let repo_name = &self.repository.name;
+        let repository_name = &self.repository.name;
         let gh_user = self.gh_user.as_ref();
         let harness = self.harness;
         let typed = &self.typed;
+        let append_typed_dim = |body: &mut Vec<Line<'static>>| {
+            if !typed.is_empty() {
+                body.push(Line::default());
+                body.extend(menu::wrap(&format!("› {typed}"), inner, dim));
+            }
+        };
         let keys: Vec<(Hint, &'static str)> = match &mut self.stage {
             Stage::Listing => {
-                let header = menu::wrap(&named_target(machine, repo_name), inner, accent_bold);
+                let header =
+                    menu::wrap(&named_target(machine, repository_name), inner, accent_bold);
                 let mut body = menu::waiting(LISTING, inner, dim, sidebar::frame(wall));
                 let spinner = (!body.is_empty()).then_some(0);
-                if !typed.is_empty() {
-                    body.push(Line::default());
-                    body.extend(typed_dim);
-                }
+                append_typed_dim(&mut body);
                 let (drawn_header, drawn_body, drained) = fit_tail(header, body, content_room);
                 spinner_visible =
                     inner > 0 && !drawn_body.is_empty() && spinner.is_some_and(|at| at >= drained);
@@ -755,118 +858,113 @@ impl Issue {
                 vec![(Hint::Esc, "Close")]
             }
             Stage::Nowhere(why) => {
-                let header = menu::wrap(&named_target(machine, repo_name), inner, accent_bold);
+                let header =
+                    menu::wrap(&named_target(machine, repository_name), inner, accent_bold);
                 let body = brief::paragraphs(why, inner, Style::new());
                 let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
                 lines.extend(drawn_header);
                 lines.extend(drawn_body);
                 vec![(Hint::Esc, "Close")]
             }
-            Stage::Picking { remotes, at } => {
-                let header = brief::paragraphs(WHICH, inner, dim);
-                let mut body = Vec::new();
-                for (number, remote) in remotes.iter().enumerate() {
-                    let named = format!("{} {}  {}", number + 1, remote.on, remote.name);
-                    let named = menu::wrap(&named, inner, Style::new()).into_iter();
-                    let lit = |line: Line<'static>| line.patch_style(Style::new().bg(LIT));
-                    body.extend(named.map(|line| if number == *at { lit(line) } else { line }));
+            Stage::Found { remotes, step } => match step {
+                FoundStep::Picking => {
+                    let header = brief::paragraphs(WHICH, inner, dim);
+                    let mut body = Vec::new();
+                    assert!(remotes.list.len() <= issues::REMOTES_MAX);
+                    for (number, remote) in remotes.list.iter().enumerate() {
+                        let named = format!("{} {}  {}", number + 1, remote.on, remote.name);
+                        let named = menu::wrap(&named, inner, Style::new()).into_iter();
+                        let lit = |line: Line<'static>| line.patch_style(Style::new().bg(LIT));
+                        body.extend(named.map(|line| {
+                            if number == remotes.at {
+                                lit(line)
+                            } else {
+                                line
+                            }
+                        }));
+                    }
+                    append_typed_dim(&mut body);
+                    let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
+                    lines.extend(drawn_header);
+                    lines.extend(drawn_body);
+                    vec![
+                        (Hint::Moves, "Move"),
+                        (Hint::Enter, "Pick"),
+                        (Hint::Esc, "Close"),
+                    ]
                 }
-                if !typed.is_empty() {
+                FoundStep::Typing { error } => {
+                    let on = remotes.selected();
+                    let multiple = remotes.multiple();
+                    let header = target_header(machine, gh_user, on, inner);
+                    let says = format!(
+                        "{} writes a draft as {on} does; review before gh files it.",
+                        headless::writer(harness, issues::MODEL),
+                    );
+                    let mut body = brief::paragraphs(&says, inner, dim);
+                    if let Some(why) = error {
+                        body.push(Line::default());
+                        body.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
+                    }
                     body.push(Line::default());
-                    body.extend(typed_dim);
+                    let typing = format!("› {typed}_");
+                    body.extend(menu::wrap(&typing, inner, Style::new().fg(ACCENT)));
+                    let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
+                    lines.extend(drawn_header);
+                    lines.extend(drawn_body);
+                    let mut keys = vec![(Hint::Enter, "Draft"), (Hint::Alt('r'), "Dictate")];
+                    if multiple {
+                        keys.push((Hint::Tab, "Remote"));
+                    }
+                    keys.push((Hint::Esc, "Close"));
+                    keys
                 }
-                let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
-                lines.extend(drawn_header);
-                lines.extend(drawn_body);
-                vec![
-                    (Hint::Moves, "Move"),
-                    (Hint::Enter, "Pick"),
-                    (Hint::Esc, "Close"),
-                ]
-            }
-            Stage::Typing { remotes, at, error } => {
-                let on = &remotes[*at].on;
-                let multiple = remotes.len() > 1;
-                let header = target_header(machine, gh_user, on, inner);
-                let says = format!(
-                    "{} writes a draft as {on} does; review before gh files it.",
-                    headless::writer(harness, issues::MODEL),
-                );
-                let mut body = brief::paragraphs(&says, inner, dim);
-                if let Some(why) = error {
-                    body.push(Line::default());
-                    body.extend(brief::paragraphs(why, inner, Style::new().fg(ERROR)));
+                FoundStep::Writing { .. } => {
+                    let on = remotes.selected();
+                    let header = target_header(machine, gh_user, on, inner);
+                    let writing = format!(
+                        "{} is writing the issue…",
+                        headless::writer(harness, issues::MODEL),
+                    );
+                    let mut body = menu::waiting(&writing, inner, dim, sidebar::frame(wall));
+                    let spinner = (!body.is_empty()).then_some(0);
+                    append_typed_dim(&mut body);
+                    let (drawn_header, drawn_body, drained) = fit_tail(header, body, content_room);
+                    spinner_visible = inner > 0
+                        && !drawn_body.is_empty()
+                        && spinner.is_some_and(|at| at >= drained);
+                    lines.extend(drawn_header);
+                    lines.extend(drawn_body);
+                    vec![(Hint::Esc, "Back")]
                 }
-                body.push(Line::default());
-                let typing = format!("› {typed}_");
-                body.extend(menu::wrap(&typing, inner, Style::new().fg(ACCENT)));
-                let (drawn_header, drawn_body, _) = fit_tail(header, body, content_room);
-                lines.extend(drawn_header);
-                lines.extend(drawn_body);
-                let mut keys = vec![(Hint::Enter, "Draft"), (Hint::Alt('r'), "Dictate")];
-                if multiple {
-                    keys.push((Hint::Tab, "Remote"));
+                FoundStep::Review(review) => {
+                    let on = remotes.selected();
+                    let mut header = target_header(machine, gh_user, on, inner);
+                    header.push(Line::default());
+                    let title_style = Style::new().add_modifier(Modifier::BOLD);
+                    let mut body = menu::wrap(review.draft.title(), inner, title_style);
+                    if let Some(label) = review.draft.label() {
+                        body.extend(menu::wrap(&format!("label: {label}"), inner, dim));
+                    }
+                    if !review.draft.body().is_empty() {
+                        body.push(Line::default());
+                        body.extend(brief::paragraphs(review.draft.body(), inner, Style::new()));
+                    }
+                    let header_room = header.len().min(content_room);
+                    header.truncate(header_room);
+                    let body_room = content_room.saturating_sub(header.len());
+                    let (start, end) = review.clamp_for_draw(body.len(), body_room);
+                    let scrollable = review.scroll_max > 0;
+                    lines.extend(header);
+                    lines.extend(body.drain(start..end));
+                    let mut keys = vec![(Hint::Enter, "File")];
+                    if scrollable {
+                        keys.push((Hint::Moves, "Scroll"));
+                    }
+                    keys.push((Hint::Esc, "Back"));
+                    keys
                 }
-                keys.push((Hint::Esc, "Close"));
-                keys
-            }
-            Stage::Writing { remotes, at, .. } => {
-                let on = &remotes[*at].on;
-                let header = target_header(machine, gh_user, on, inner);
-                let writing = format!(
-                    "{} is writing the issue…",
-                    headless::writer(harness, issues::MODEL),
-                );
-                let mut body = menu::waiting(&writing, inner, dim, sidebar::frame(wall));
-                let spinner = (!body.is_empty()).then_some(0);
-                if !typed.is_empty() {
-                    body.push(Line::default());
-                    body.extend(typed_dim);
-                }
-                let (drawn_header, drawn_body, drained) = fit_tail(header, body, content_room);
-                spinner_visible =
-                    inner > 0 && !drawn_body.is_empty() && spinner.is_some_and(|at| at >= drained);
-                lines.extend(drawn_header);
-                lines.extend(drawn_body);
-                vec![(Hint::Esc, "Back")]
-            }
-            Stage::Review {
-                remotes,
-                at,
-                draft,
-                scroll,
-                max_scroll,
-                page,
-            } => {
-                let on = &remotes[*at].on;
-                let mut header = target_header(machine, gh_user, on, inner);
-                header.push(Line::default());
-                let title_style = Style::new().add_modifier(Modifier::BOLD);
-                let mut body = menu::wrap(draft.title(), inner, title_style);
-                if let Some(label) = draft.label() {
-                    body.extend(menu::wrap(&format!("label: {label}"), inner, dim));
-                }
-                if !draft.body().is_empty() {
-                    body.push(Line::default());
-                    body.extend(brief::paragraphs(draft.body(), inner, Style::new()));
-                }
-                let header_room = header.len().min(content_room);
-                header.truncate(header_room);
-                let body_room = content_room.saturating_sub(header.len());
-                *page = body_room.max(1);
-                *max_scroll = body.len().saturating_sub(body_room);
-                *scroll = (*scroll).min(*max_scroll);
-                let end = (*scroll + body_room).min(body.len());
-                let scrollable = *max_scroll > 0;
-                lines.extend(header);
-                lines.extend(body.drain(*scroll..end));
-                let mut keys = vec![(Hint::Enter, "File")];
-                if scrollable {
-                    keys.push((Hint::Moves, "Scroll"));
-                }
-                keys.push((Hint::Esc, "Back"));
-                keys
-            }
+            },
         };
         lines.push(Line::default());
         lines.push(menu::keys_line(inner, &keys));
@@ -917,6 +1015,8 @@ fn fit_tail(
     if drained > 0 {
         body.drain(..drained);
     }
+    assert!(header.len() <= room);
+    assert!(header.len() + body.len() <= room);
     (header, body, drained)
 }
 
@@ -1251,7 +1351,10 @@ mod tests {
         let mut issue = open(1, &repository(Machine::Local), &Kept::default(), only);
         typed(&mut issue, "keep these words");
         let first = issue.start_draft().unwrap();
-        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::CancelDraft);
+        assert_eq!(
+            issue.key(&key(KeyCode::Esc)),
+            Keyed::CancelDraft(first.attempt())
+        );
         assert!(!issue.writing());
         assert_eq!(issue.typed, "keep these words");
         assert!(!issue.drafted(first.attempt(), Ok(sample_draft())));
@@ -1528,5 +1631,26 @@ mod tests {
         assert_eq!(cleared.key(&line_back), Keyed::Nothing);
         cleared.close(&mut kept);
         assert_eq!(typed_in(&open(10, &here, &kept, fork())), "");
+    }
+
+    #[test]
+    fn review_scroll_before_first_draw_is_not_dropped() {
+        let only = vec![remote("origin", "org/lune")];
+        let mut issue = open(1, &repository(Machine::Local), &Kept::default(), only);
+        typed(&mut issue, "scroll before draw");
+        let attempt = issue.start_draft().unwrap().attempt();
+        let long_body = (1..=20)
+            .map(|i| format!("Body line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let draft = DraftIssue::new("Title", &long_body, None).unwrap();
+        assert!(issue.drafted(attempt, Ok(draft)));
+
+        assert_eq!(issue.key(&key(KeyCode::Char('G'))), Keyed::Nothing);
+        let bottom = shown(&mut issue, 54, 10);
+        assert!(
+            bottom.iter().any(|line| line.contains("Body line 20")),
+            "pressing G before first draw should scroll to bottom: {bottom:?}"
+        );
     }
 }

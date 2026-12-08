@@ -49,6 +49,11 @@ use crate::machines::Machine;
 
 pub const ANSWER: Answer = Answer::of(Duration::from_secs(6));
 
+const _: () = assert!(
+    issues::GH_USER_LIMIT.as_secs() < ANSWER.waits().as_secs(),
+    "gh_user lookup must finish well inside the IssueRepositories RPC deadline"
+);
+
 const SLOW: Duration = Duration::from_secs(1);
 
 enum AnswerError {

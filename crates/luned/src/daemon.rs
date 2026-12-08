@@ -1417,9 +1417,13 @@ impl Daemon for Host {
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let answer = late(move || {
-            let draft = filing.draft().map_err(PreconditionFailed::new)?;
-            Ok::<_, PreconditionFailed>(draft.answer())
+        let answer = late_cancellable(move |wanted| {
+            let draft = filing.draft_while(wanted)?;
+            Some(
+                draft
+                    .map(issues::DraftIssue::answer)
+                    .map_err(PreconditionFailed::new),
+            )
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -2526,6 +2530,53 @@ where
     J: FnOnce() -> Result<T, E> + Send + 'static,
 {
     late_telling(|_untold| job())
+}
+
+fn late_cancellable<T, E, J>(job: J) -> ReceiverStream<Result<T, Status>>
+where
+    T: Send + 'static,
+    E: Into<DaemonError> + Send + 'static,
+    J: FnOnce(&program::Wanted) -> Option<Result<T, E>> + Send + 'static,
+{
+    let (answer, answered) = tokio::sync::mpsc::channel(1);
+    let (cancel, wanted) = program::cancel();
+    let (done, mut finished) = oneshot::channel::<()>();
+    let closed = answer.clone();
+    task::spawn(async move {
+        let mut closing = std::pin::pin!(closed.closed());
+        std::future::poll_fn(|cx| {
+            if closing.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            if Pin::new(&mut finished).poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+        cancel.give_up();
+    });
+    task::spawn(async move {
+        let running = task::spawn_blocking(move || {
+            let result = job(&wanted);
+            match done.send(()) {
+                Ok(()) | Err(()) => {}
+            }
+            result
+        });
+        let outcome = match running.await {
+            Ok(Some(Ok(value))) => Some(Ok(value)),
+            Ok(Some(Err(error))) => Some(Err(Status::from(error.into()))),
+            Ok(None) => None,
+            Err(error) => Some(Err(Status::from(InternalError::TaskLost(error)))),
+        };
+        if let Some(outcome) = outcome {
+            match answer.send(outcome).await {
+                Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+            }
+        }
+    });
+    ReceiverStream::new(answered)
 }
 
 fn late_telling<T, E, J>(job: J) -> ReceiverStream<Result<T, Status>>

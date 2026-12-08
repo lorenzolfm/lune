@@ -1680,7 +1680,7 @@ enum Effect {
         dir: Dir,
     },
     DraftIssue(issue::Drafting),
-    CancelDraftIssue(IssueId),
+    CancelDraftIssue(IssueId, issue::DraftId),
     FileIssue(issue::Prepared),
     Picker {
         number: u64,
@@ -1771,7 +1771,7 @@ const EFFECTS_QUEUE_FULL: &str = "lune has too many pending effects already";
 struct Effects {
     cancel_briefs: Vec<BriefId>,
     cancel_asks: Vec<ask::TurnId>,
-    cancel_issue_drafts: Vec<IssueId>,
+    cancel_issue_drafts: Vec<(IssueId, issue::DraftId)>,
     retire_remotes: Option<HashSet<Destination>>,
     keep_width: bool,
     panel_watch: Option<PanelWatch>,
@@ -1789,8 +1789,8 @@ impl Effects {
                 self.cancel_ask(turn);
                 Ok(())
             }
-            Effect::CancelDraftIssue(number) => {
-                self.cancel_issue_draft(number);
+            Effect::CancelDraftIssue(number, attempt) => {
+                self.cancel_issue_draft(number, attempt);
                 Ok(())
             }
             Effect::RetireRemotes(configured) => {
@@ -1843,15 +1843,29 @@ impl Effects {
         }
     }
 
-    fn cancel_issue_draft(&mut self, number: IssueId) {
-        if let Some(at) = self.queued.iter().position(
-            |effect| matches!(effect, Effect::DraftIssue(drafting) if drafting.number() == number),
-        ) {
-            let _ = self.queued.remove(at);
+    fn cancel_issue_draft(&mut self, number: IssueId, attempt: issue::DraftId) {
+        if let Some(at) = self.queued.iter().position(|effect| {
+            matches!(
+                effect,
+                Effect::DraftIssue(drafting)
+                    if drafting.number() == number && drafting.attempt() == attempt
+            )
+        }) {
+            let removed = self.queued.remove(at);
+            assert!(
+                removed.is_some(),
+                "matched queued DraftIssue index must be removable"
+            );
             return;
         }
-        if !self.cancel_issue_drafts.contains(&number) {
-            self.cancel_issue_drafts.push(number);
+        let target = (number, attempt);
+        if !self.cancel_issue_drafts.contains(&target) {
+            if self.cancel_issue_drafts.len() == EFFECTS_MAX {
+                let _dropped = self.cancel_issue_drafts.remove(0);
+            }
+            assert!(self.cancel_issue_drafts.len() < EFFECTS_MAX);
+            self.cancel_issue_drafts.push(target);
+            assert!(self.cancel_issue_drafts.len() <= EFFECTS_MAX);
         }
     }
 
@@ -1874,7 +1888,7 @@ impl Effects {
         taken.extend(
             self.cancel_issue_drafts
                 .drain(..)
-                .map(Effect::CancelDraftIssue),
+                .map(|(number, attempt)| Effect::CancelDraftIssue(number, attempt)),
         );
         if mem::take(&mut self.keep_width) {
             taken.push(Effect::KeepWidth);
@@ -2223,7 +2237,7 @@ struct Runner {
     browser: Browser,
     brief: Option<(BriefId, Asking)>,
     asks: HashMap<ask::TurnId, Asking>,
-    issue_draft: Option<(IssueId, Asking)>,
+    issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
     #[cfg_attr(
         not(test),
         expect(
@@ -2280,11 +2294,14 @@ impl Runner {
             } => {
                 self.asks.remove(turn);
             }
-            Event::Drafted { number, .. }
-                if self
-                    .issue_draft
-                    .as_ref()
-                    .is_some_and(|(held, _)| held == number) =>
+            Event::Drafted {
+                number, attempt, ..
+            } if self
+                .issue_draft
+                .as_ref()
+                .is_some_and(|(held_number, held_attempt, _)| {
+                    held_number == number && held_attempt == attempt
+                }) =>
             {
                 self.issue_draft = None;
             }
@@ -2707,19 +2724,21 @@ impl Runner {
                         return Ok(());
                     }
                 };
-                let number = drafting.number();
+                let (number, attempt) = (drafting.number(), drafting.attempt());
                 match issue::draft(drafting, luned, &self.events) {
-                    Ok(asking) => self.issue_draft = Some((number, asking)),
+                    Ok(asking) => self.issue_draft = Some((number, attempt, asking)),
                     Err((drafting, busy)) => {
                         app.apply_at(drafting.into_failed(busy.to_string()), now);
                     }
                 }
             }
-            Effect::CancelDraftIssue(number) => {
+            Effect::CancelDraftIssue(number, attempt) => {
                 if self
                     .issue_draft
                     .as_ref()
-                    .is_some_and(|(held, _)| *held == number)
+                    .is_some_and(|(held_number, held_attempt, _)| {
+                        *held_number == number && *held_attempt == attempt
+                    })
                 {
                     self.issue_draft = None;
                 }
@@ -4012,7 +4031,9 @@ impl App {
             }
             Effect::CancelBrief(number) => self.effects.cancel_brief(number),
             Effect::CancelAsk(turn) => self.effects.cancel_ask(turn),
-            Effect::CancelDraftIssue(number) => self.effects.cancel_issue_draft(number),
+            Effect::CancelDraftIssue(number, attempt) => {
+                self.effects.cancel_issue_draft(number, attempt);
+            }
             Effect::RetireRemotes(configured) => {
                 self.effects.retire_remotes = Some(configured);
             }
@@ -5883,8 +5904,8 @@ impl App {
                     match issue.key(key) {
                         issue::Keyed::Nothing => {}
                         issue::Keyed::Draft => self.draft_issue(),
-                        issue::Keyed::CancelDraft => {
-                            self.effects.cancel_issue_draft(number);
+                        issue::Keyed::CancelDraft(attempt) => {
+                            self.effects.cancel_issue_draft(number, attempt);
                         }
                         issue::Keyed::File => self.file_issue(now.system),
                         issue::Keyed::Close => self.close_issue(now.system),
@@ -8520,8 +8541,8 @@ impl App {
     fn close_issue(&mut self, now: SystemTime) {
         let open = self.over.take_if(|over| matches!(over, Over::Issue(_)));
         if let Some(Over::Issue(issue)) = open {
-            if issue.writing() {
-                self.effects.cancel_issue_draft(issue.number());
+            if let Some(attempt) = issue.writing_attempt() {
+                self.effects.cancel_issue_draft(issue.number(), attempt);
             }
             issue.close(&mut self.unfiled);
         }
@@ -9443,11 +9464,12 @@ impl App {
                     self.sidebar.keep_waiting(slot, waiting);
                 }
             }
-            Some(Over::Issue(issue)) if issue.writing() => {
-                self.effects.cancel_issue_draft(issue.number());
+            Some(Over::Issue(issue)) => {
+                if let Some(attempt) = issue.writing_attempt() {
+                    self.effects.cancel_issue_draft(issue.number(), attempt);
+                }
             }
-            Some(Over::Brief(_) | Over::Issue(_) | Over::Forwards(_) | Over::Dictation(..))
-            | None => {}
+            Some(Over::Brief(_) | Over::Forwards(_) | Over::Dictation(..)) | None => {}
         }
     }
 
@@ -18987,6 +19009,54 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 .iter()
                 .any(|effect| matches!(effect, Effect::Rebase { .. })),
             "Rebase is admitted again once a tucked wait finishes"
+        );
+    }
+
+    #[test]
+    fn stale_draft_reply_does_not_drop_active_retry_handle() {
+        let (events, _rx) = crate::host::events();
+        let mut runner = Runner::new(None, events.clone(), None, Vec::new());
+        let number = IssueId::of(1);
+        let first = issue::DraftId::of(1);
+        let second = issue::DraftId::of(2);
+
+        let slot = crate::jobs::try_slot().unwrap();
+        let asking = brief::Asking::on_slot_due(
+            slot,
+            &events,
+            move |drafted: Result<(), String>| Event::Drafted {
+                number,
+                attempt: second,
+                drafted: drafted.and_then(|()| Err("unused".to_owned())),
+            },
+            |wanted, due| {
+                let _ = wanted.wait_for(Duration::from_secs(5));
+                due.forgone();
+            },
+        );
+        runner.issue_draft = Some((number, second, asking));
+
+        runner.on_event(&Event::Drafted {
+            number,
+            attempt: first,
+            drafted: Err("stale".to_owned()),
+        });
+        assert!(
+            matches!(
+                runner.issue_draft,
+                Some((held_number, held_attempt, _)) if held_number == number && held_attempt == second
+            ),
+            "stale attempt reply must not drop the live retry handle"
+        );
+
+        runner.on_event(&Event::Drafted {
+            number,
+            attempt: second,
+            drafted: Ok(test_draft()),
+        });
+        assert!(
+            runner.issue_draft.is_none(),
+            "matching attempt reply clears the held draft handle"
         );
     }
 }

@@ -1400,9 +1400,15 @@ struct IssueAsk {
 }
 
 pub fn logged_in(host: &str) -> Result<String, String> {
+    logged_in_within(host, LIMIT)
+}
+
+pub fn logged_in_within(host: &str, limit: Duration) -> Result<String, String> {
+    assert!(!host.is_empty(), "github host name must be non-empty");
+    assert!(!limit.is_zero(), "gh login timeout must be positive");
     let mut gh = Command::new("gh");
     git::local(gh.args(["api", "user", "--hostname", host, "--jq", ".login"]));
-    let ran = program::run(&mut gh, LIMIT)
+    let ran = program::run(&mut gh, limit)
         .map_err(|error| format!("gh api user could not be run: {error}"))?;
     let said = ran.answer().map_err(|why| format!("gh api user: {why}"))?;
     let login = String::from_utf8_lossy(&said).trim().to_owned();

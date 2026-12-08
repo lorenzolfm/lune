@@ -21,7 +21,7 @@ use crate::api::{
 use crate::headless::{self, Harness, NonEmpty};
 use crate::links::{self, Link, Remotes};
 use crate::mux;
-use crate::program::{self, Ran};
+use crate::program::{self, Ran, Wanted};
 use crate::{asks, git, github, log};
 
 pub const MODEL: NonEmpty<'static> = asks::MODEL;
@@ -32,6 +32,10 @@ const _: () = assert!(WRITING.as_secs() > 0);
 const _: () = assert!(WRITING.as_secs().is_multiple_of(60));
 
 pub const GH: Duration = Duration::from_mins(1);
+
+pub const GH_USER_LIMIT: Duration = Duration::from_secs(2);
+
+pub const REMOTES_MAX: usize = 64;
 
 const GIT: Duration = Duration::from_secs(30);
 
@@ -45,6 +49,9 @@ pub const AT_MOST: Duration = WRITING
     .saturating_add(GH.saturating_mul(3))
     .saturating_add(GIT);
 
+const _: () = assert!(GH_USER_LIMIT.as_secs() > 0);
+const _: () = assert!(GH_USER_LIMIT.as_secs() < GH.as_secs());
+const _: () = assert!(REMOTES_MAX > 0);
 const _: () = assert!(DRAFTING.as_secs() <= AT_MOST.as_secs());
 const _: () = assert!(CREATING.as_secs() > GH.as_secs());
 
@@ -183,10 +190,17 @@ impl ListedRemotes {
             repositories,
             gh_user,
         } = answer;
+        if repositories.len() > REMOTES_MAX {
+            return Err(format!(
+                "luned returned {} GitHub remotes, over the limit of {REMOTES_MAX}",
+                repositories.len()
+            ));
+        }
         let remotes = repositories
             .into_iter()
             .map(Remote::of)
             .collect::<Result<Vec<_>, _>>()?;
+        assert!(remotes.len() <= REMOTES_MAX);
         let gh_user = gh_user
             .map(|user| GitHubOwner::parse(&user))
             .transpose()
@@ -377,10 +391,22 @@ impl Remote {
 }
 
 pub(crate) fn gh_user() -> Option<String> {
-    let login = github::logged_in("github.com").ok()?;
-    GitHubOwner::parse(&login)
-        .ok()
-        .map(|owner| owner.to_string())
+    let login = match github::logged_in_within("github.com", GH_USER_LIMIT) {
+        Ok(login) => login,
+        Err(why) => {
+            log::say(&format!("issues: could not read signed-in gh user: {why}"));
+            return None;
+        }
+    };
+    match GitHubOwner::parse(&login) {
+        Ok(owner) => Some(owner.to_string()),
+        Err(why) => {
+            log::say(&format!(
+                "issues: ignoring invalid gh login {login:?}: {why}"
+            ));
+            None
+        }
+    }
 }
 
 pub(crate) fn remotes(dir: &Dir) -> Result<Vec<Remote>, String> {
@@ -419,15 +445,20 @@ fn on_github(listed: &str, mut ssh_host: impl FnMut(&str) -> Option<String>) -> 
     urls.sort_by_key(|(name, _)| rank(name));
     let mut remotes: Vec<Remote> = Vec::new();
     for (name, url) in urls {
+        if remotes.len() == REMOTES_MAX {
+            break;
+        }
         let Some(on) = links::github_repository_of(url, &mut ssh_host).map(OnGitHub) else {
             continue;
         };
         if remotes.iter().all(|remote| remote.on != on)
             && let Some(name) = Said::new(name.to_owned())
         {
+            assert!(remotes.len() < REMOTES_MAX);
             remotes.push(Remote { name, on });
         }
     }
+    assert!(remotes.len() <= REMOTES_MAX);
     remotes
 }
 
@@ -517,16 +548,36 @@ impl Filing {
         }
     }
 
-    pub(crate) fn draft(&self) -> Result<DraftIssue, String> {
+    pub(crate) fn draft_while(&self, wanted: &Wanted) -> Option<Result<DraftIssue, String>> {
+        if !wanted.still() {
+            return None;
+        }
         let listing = ["label", "list", "--limit", "100", "--json", "name"];
-        let listed = self.listed(&listing)?;
-        let labels = names(&listed)?;
+        let listed = match self.listed_while(&listing, wanted)? {
+            Ok(listed) => listed,
+            Err(why) => return Some(Err(why)),
+        };
+        let labels = match names(&listed) {
+            Ok(labels) => labels,
+            Err(why) => return Some(Err(why)),
+        };
         let mine = [
             "issue", "list", "--author", "@me", "--state", "all", "--limit", SHOWN,
         ];
-        let issues = self.listed(&[&mine[..], &["--json", "title,body,labels"]].concat())?;
+        let issues = match self.listed_while(
+            &[&mine[..], &["--json", "title,body,labels"]].concat(),
+            wanted,
+        )? {
+            Ok(issues) => issues,
+            Err(why) => return Some(Err(why)),
+        };
         let told = told(&self.words, &listed, &issues);
-        self.write(&told, &labels)
+        self.write_while(&told, &labels, wanted)
+    }
+
+    pub(crate) fn draft(&self) -> Result<DraftIssue, String> {
+        self.draft_while(&Wanted::always())
+            .expect("Wanted::always() never cancels issue drafting")
     }
 
     pub(crate) fn file(&self) -> Result<Filed, Unfiled> {
@@ -534,80 +585,137 @@ impl Filing {
         create_in(&self.dir, &self.on, &written)
     }
 
-    fn listed(&self, args: &[&str]) -> Result<String, String> {
+    fn listed_while(&self, args: &[&str], wanted: &Wanted) -> Option<Result<String, String>> {
         let mut gh = self.gh(args);
-        let ran = program::run(&mut gh, GH).map_err(|error| unrun("gh", &gh, &error))?;
-        let said = answered(ran)?;
-        Ok(String::from_utf8_lossy(&said).trim().to_owned())
+        let ran = match program::run_while(&mut gh, GH, wanted) {
+            Ok(Some(ran)) => ran,
+            Ok(None) => return None,
+            Err(error) => return Some(Err(unrun("gh", &gh, &error))),
+        };
+        Some(answered(ran).map(|said| String::from_utf8_lossy(&said).trim().to_owned()))
     }
 
     fn gh(&self, args: &[&str]) -> Command {
         gh_in(&self.dir, &self.on, args)
     }
 
-    fn write(&self, told: &str, labels: &[String]) -> Result<DraftIssue, String> {
+    fn write_while(
+        &self,
+        told: &str,
+        labels: &[String],
+        wanted: &Wanted,
+    ) -> Option<Result<DraftIssue, String>> {
+        if !wanted.still() {
+            return None;
+        }
         match self.harness {
             Harness::ClaudeCode => {
-                let settings = settings(&unread(&self.dir)).map_err(|error| {
-                    format!("the settings of claude could not be written: {error}")
-                })?;
+                let settings = match settings(&unread(&self.dir)) {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        return Some(Err(format!(
+                            "the settings of claude could not be written: {error}"
+                        )));
+                    }
+                };
                 let mut claude = self.claude(labels, settings.path());
-                let stdin = program::saying(told).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut claude, stdin)?;
-                parse_claude_issue(&ended, labels)
+                let stdin = match program::saying(told) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut claude, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
+                Some(parse_claude_issue(&ended, labels))
             }
             Harness::Pi => {
-                let bare = bare_folder()?;
+                let bare = match bare_folder() {
+                    Ok(bare) => bare,
+                    Err(why) => return Some(Err(why)),
+                };
                 let mut pi = Self::pi(&bare);
-                let stdin = program::saying(told).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut pi, stdin)?;
+                let stdin = match program::saying(told) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut pi, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
                 if !ended.status.success() {
-                    return Err(unwritten(self.harness, &ended, Unwritten::NonZeroOutput));
+                    return Some(Err(unwritten(
+                        self.harness,
+                        &ended,
+                        Unwritten::NonZeroOutput,
+                    )));
                 }
                 let said = String::from_utf8_lossy(&ended.stdout);
-                DraftIssue::parse(
-                    self.harness,
-                    said_as_issue(self.harness, said.trim())?,
-                    labels,
+                Some(
+                    said_as_issue(self.harness, said.trim())
+                        .and_then(|value| DraftIssue::parse(self.harness, value, labels)),
                 )
             }
             Harness::Antigravity => {
-                let bare = bare_folder()?;
+                let bare = match bare_folder() {
+                    Ok(bare) => bare,
+                    Err(why) => return Some(Err(why)),
+                };
                 let mut agy = Self::agy(labels, &bare);
                 let system = system(Harness::Antigravity);
                 let message = headless::agy_message(&format!("{system}\n\n{told}"));
-                let stdin =
-                    program::saying(&message).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut agy, stdin)?;
-                parse_agy_issue(&ended, labels)
+                let stdin = match program::saying(&message) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut agy, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
+                Some(parse_agy_issue(&ended, labels))
             }
             Harness::Codex => {
-                let bare = bare_folder()?;
+                let bare = match bare_folder() {
+                    Ok(bare) => bare,
+                    Err(why) => return Some(Err(why)),
+                };
                 let mut codex = Self::codex(&bare);
                 let message = format!("{}\n\n{told}", system(Harness::Codex));
-                let stdin =
-                    program::saying(&message).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut codex, stdin)?;
+                let stdin = match program::saying(&message) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut codex, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
                 if !ended.status.success() {
                     let why = headless::codex_failure(&ended.stderr, ended.status);
-                    return Err(format!("codex wrote no issue: {why}"));
+                    return Some(Err(format!("codex wrote no issue: {why}")));
                 }
                 let said = String::from_utf8_lossy(&ended.stdout);
-                DraftIssue::parse(
-                    self.harness,
-                    said_as_issue(self.harness, said.trim())?,
-                    labels,
+                Some(
+                    said_as_issue(self.harness, said.trim())
+                        .and_then(|value| DraftIssue::parse(self.harness, value, labels)),
                 )
             }
         }
     }
 
-    fn ran(&self, agent: &mut Command, stdin: Stdio) -> Result<Ended, String> {
+    fn ran_while(
+        &self,
+        agent: &mut Command,
+        stdin: Stdio,
+        wanted: &Wanted,
+    ) -> Option<Result<Ended, String>> {
         let program = self.harness.program();
-        let ran = program::run_reading(agent, WRITING, stdin)
-            .map_err(|error| unrun(program, agent, &error))?;
+        let ran = match program::run_while_reading(agent, WRITING, wanted, stdin) {
+            Ok(Some(ran)) => ran,
+            Ok(None) => return None,
+            Err(error) => return Some(Err(unrun(program, agent, &error))),
+        };
         let minutes = WRITING.as_secs() / 60;
-        match ran {
+        Some(match ran {
             Ran::Stuck => Err(format!(
                 "{program} was still writing after {minutes} minutes"
             )),
@@ -620,7 +728,7 @@ impl Filing {
                 stdout,
                 stderr,
             }),
-        }
+        })
     }
 
     fn claude(&self, labels: &[String], settings: &Path) -> Command {
@@ -1708,5 +1816,32 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    #[test]
+    fn listed_remotes_respects_remotes_max_bound() {
+        use std::fmt::Write as _;
+
+        let repositories: Vec<IssueRepository> = (0..=REMOTES_MAX)
+            .map(|index| IssueRepository {
+                remote: format!("remote-{index}"),
+                repository: format!("owner/repo-{index}"),
+            })
+            .collect();
+        let over = IssueRepositoriesResponse {
+            repositories,
+            gh_user: None,
+        };
+        assert!(ListedRemotes::of(over).is_err());
+
+        let mut config = String::new();
+        for index in 0..=(REMOTES_MAX + 4) {
+            writeln!(
+                config,
+                "remote.r{index}.url https://github.com/o/repo-{index}.git"
+            )
+            .unwrap();
+        }
+        assert_eq!(on_github(&config, |_| None).len(), REMOTES_MAX);
     }
 }

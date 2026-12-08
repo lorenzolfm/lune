@@ -1965,17 +1965,20 @@ impl Picker {
                 Picked::Nothing,
             );
         };
-        if purpose == ProjectPurpose::FileIssue {
-            let repository = self.issue_repository_for(key);
-            return (
-                CommandStage::PickProject {
-                    purpose,
-                    query,
-                    back,
-                    error: None,
-                },
-                Picked::Issue(repository),
-            );
+        match purpose {
+            ProjectPurpose::FileIssue => {
+                let repository = self.issue_repository_for(key);
+                return (
+                    CommandStage::PickProject {
+                        purpose,
+                        query,
+                        back,
+                        error: None,
+                    },
+                    Picked::Issue(repository),
+                );
+            }
+            ProjectPurpose::NewWorktree => {}
         }
         let (on, target) = match key {
             ProjectKey::Housed { on, goes, .. } => {
@@ -2040,7 +2043,6 @@ impl Picker {
                         .repository()
                         .filter(|repo| {
                             repo.home == housed.dir.as_str()
-                                || repo.dir == housed.dir
                                 || repo.dir.as_path().starts_with(housed.dir.as_path())
                         })
                         .map(|repo| repo.dir)
@@ -4184,9 +4186,9 @@ impl Picker {
             .flatten();
         let mut machines = self.machines();
         if let Some((focused_on, _)) = &focused
-            && let Some(pos) = machines.iter().position(|on| on == focused_on)
+            && let Some(index) = machines.iter().position(|on| on == focused_on)
         {
-            let machine = machines.remove(pos);
+            let machine = machines.remove(index);
             machines.insert(0, machine);
         }
         let ruled = machines.len() > 1;
