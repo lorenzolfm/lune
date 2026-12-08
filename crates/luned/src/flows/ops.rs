@@ -299,8 +299,20 @@ pub fn poll_pr(dir: &Dir) -> Result<Option<PrSnapshot>, String> {
     Ok(pulled(dir, &mut github::Asker::default())?.map(snapshot_of_pulled))
 }
 
+enum PolledBranch {
+    CheckedOut(String),
+    Rebasing(Said),
+}
+
+fn polled_branch(dir: &Dir) -> Result<Option<PolledBranch>, String> {
+    if let Some(branch) = git::branch(dir)? {
+        return Ok(Some(PolledBranch::CheckedOut(branch)));
+    }
+    Ok(git::rebasing(dir)?.map(PolledBranch::Rebasing))
+}
+
 fn pulled(dir: &Dir, asker: &mut github::Asker) -> Result<Option<Pulled>, String> {
-    let Some(branch) = git::branch(dir)? else {
+    let Some(branch) = polled_branch(dir)? else {
         return Ok(None);
     };
     let repository = match git::common(dir) {
@@ -310,7 +322,10 @@ fn pulled(dir: &Dir, asker: &mut github::Asker) -> Result<Option<Pulled>, String
         Common::BareUnread(bare) => return Err(Common::bare_unread(&bare)),
         Common::Unsaid(why) => return Err(why),
     };
-    asker.pull_of(dir, &repository, &branch)
+    match branch {
+        PolledBranch::CheckedOut(branch) => asker.pull_of(dir, &repository, &branch),
+        PolledBranch::Rebasing(branch) => asker.pull_of_rebasing(dir, &repository, branch.as_str()),
+    }
 }
 
 #[must_use]
@@ -938,5 +953,133 @@ mod tests {
             prompt: "add a feature".to_owned(),
         };
         check_start(&work_dir, &implement).unwrap();
+    }
+
+    #[test]
+    fn poll_pr_mid_rebase_returns_the_pr_of_the_branch_being_rebased() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const INNER: &str = "LUNE_TEST_POLL_PR_MID_REBASE";
+        if let Some(work_and_log) = env::var_os(INNER) {
+            let work_and_log = work_and_log.to_str().unwrap();
+            let (work_str, log_str) = work_and_log.split_once('\n').unwrap();
+            let work = Path::new(work_str);
+            let work_dir = Dir::parse(work_str).unwrap();
+            let log = Path::new(log_str);
+            let expected_url = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
+            let expected_head = GitOid::parse(&"a".repeat(40)).unwrap();
+
+            let before = poll_pr(&work_dir).unwrap().unwrap();
+            assert_eq!(before.url, expected_url);
+            assert_eq!(before.state, PrState::Open);
+            assert_eq!(before.head_oid, expected_head);
+
+            assert!(git::scratch(work, &["rebase", "main"]).is_err());
+            assert_eq!(git::branch(&work_dir).unwrap(), None);
+            assert!(git::rebase_in_progress(&work_dir).unwrap());
+
+            let during_merge = poll_pr(&work_dir).unwrap().unwrap();
+            assert_eq!(during_merge.url, expected_url);
+            assert_eq!(during_merge.state, PrState::Open);
+            assert_eq!(during_merge.head_oid, expected_head);
+
+            git::scratch(work, &["rebase", "--abort"]).unwrap();
+            assert!(git::scratch(work, &["rebase", "--apply", "main"]).is_err());
+            assert_eq!(git::branch(&work_dir).unwrap(), None);
+            assert!(git::rebase_in_progress(&work_dir).unwrap());
+
+            let during_apply = poll_pr(&work_dir).unwrap().unwrap();
+            assert_eq!(during_apply.url, expected_url);
+            assert_eq!(during_apply.state, PrState::Open);
+            assert_eq!(during_apply.head_oid, expected_head);
+
+            git::scratch(work, &["rebase", "--abort"]).unwrap();
+            git::scratch(work, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
+            assert_eq!(poll_pr(&work_dir).unwrap(), None);
+
+            assert!(git::scratch(work, &["rebase", "main"]).is_err());
+            assert!(git::rebase_in_progress(&work_dir).unwrap());
+            assert_eq!(poll_pr(&work_dir).unwrap(), None);
+
+            let recorded = std::fs::read_to_string(log).unwrap();
+            assert_eq!(
+                recorded.lines().collect::<Vec<_>>(),
+                ["checked-out feat", "by-branch feat", "by-branch feat"]
+            );
+            return;
+        }
+
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(scratch_dir.path()).unwrap();
+        let work = root.join("work");
+        let bin = root.join("bin");
+        let log = root.join("gh.log");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+
+        git::scratch(&work, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(work.join("file.txt"), "base\n").unwrap();
+        git::scratch(&work, &["add", "file.txt"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "-m", "base"]).unwrap();
+
+        git::scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        std::fs::write(work.join("file.txt"), "feat\n").unwrap();
+        git::scratch(&work, &["add", "file.txt"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "-m", "feat"]).unwrap();
+
+        git::scratch(&work, &["switch", "-q", "main"]).unwrap();
+        std::fs::write(work.join("file.txt"), "main\n").unwrap();
+        git::scratch(&work, &["add", "file.txt"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "-m", "main"]).unwrap();
+
+        git::scratch(&work, &["switch", "-q", "feat"]).unwrap();
+
+        let head = "a".repeat(40);
+        let gh_script = format!(
+            "#!/bin/sh\n\
+             log='{log}'\n\
+             if [ \"$#\" = 4 ] && [ \"$1 $2 $3\" = 'pr view --json' ]; then\n\
+                 IFS= read -r head < .git/HEAD || exit 1\n\
+                 case \"$head\" in\n\
+                     'ref: refs/heads/'*) branch=${{head#'ref: refs/heads/'}} ;;\n\
+                     *) exit 1 ;;\n\
+                 esac\n\
+                 printf 'checked-out %s\\n' \"$branch\" >> \"$log\"\n\
+             elif [ \"$#\" = 6 ] && [ \"$1 $2 $3\" = 'pr view --json' ] && [ \"$5\" = -- ]; then\n\
+                 branch=$6\n\
+                 printf 'by-branch %s\\n' \"$branch\" >> \"$log\"\n\
+             else\n\
+                 printf 'unexpected gh args: %s\\n' \"$*\" >&2\n\
+                 exit 2\n\
+             fi\n\
+             if [ \"$branch\" = feat ]; then\n\
+                 printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/42\",\"baseRefName\":\"main\",\"headRefName\":\"feat\",\"headRefOid\":\"{head}\"}}'\n\
+                 exit 0\n\
+             fi\n\
+             printf 'no pull requests found for branch \"%s\"\\n' \"$branch\" >&2\n\
+             exit 1\n",
+            log = log.display()
+        );
+        let gh = bin.join("gh");
+        std::fs::write(&gh, gh_script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let current_path = env::var_os("PATH").unwrap_or_default();
+        let path =
+            env::join_paths(std::iter::once(bin).chain(env::split_paths(&current_path))).unwrap();
+        let name =
+            "flows::ops::tests::poll_pr_mid_rebase_returns_the_pr_of_the_branch_being_rebased";
+        let ran = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("PATH", path)
+            .env(INNER, format!("{}\n{}", work.display(), log.display()))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(
+            ran.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }

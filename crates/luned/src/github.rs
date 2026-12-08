@@ -378,15 +378,24 @@ enum Answer {
     Moved,
 }
 
-fn find(dir: &Dir, base: Option<&str>) -> Result<Option<Pulled>, String> {
+fn find(dir: &Dir, target: Option<&str>, base: Option<&str>) -> Result<Option<Pulled>, String> {
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", "--json", VIEWED]).current_dir(dir));
-    let asked = match base {
-        Some(base) => {
+    if let Some(target) = target {
+        assert!(!target.is_empty(), "a named branch target is non-empty");
+        gh.args(["--", target]);
+    }
+    let asked = match (target, base) {
+        (Some(target), Some(base)) => {
+            gh.env("GH_REPO", base);
+            format!("gh pr view {target} of {base} in {dir}")
+        }
+        (Some(target), None) => format!("gh pr view {target} in {dir}"),
+        (None, Some(base)) => {
             gh.env("GH_REPO", base);
             format!("gh pr view of {base} in {dir}")
         }
-        None => format!("gh pr view in {dir}"),
+        (None, None) => format!("gh pr view in {dir}"),
     };
     let ran = program::run(&mut gh, LIMIT)
         .map_err(|error| format!("{asked} could not be run: {error}"))?;
@@ -431,10 +440,27 @@ fn fork(dir: &Dir, repository: &OsDir, forks: &Forks) -> Result<Option<Fork>, St
     Ok(fork)
 }
 
+fn ambiguous_branch_selector(name: &str) -> bool {
+    let digits = name
+        .strip_prefix('#')
+        .or_else(|| name.strip_prefix('+'))
+        .or_else(|| name.strip_prefix('-'))
+        .unwrap_or(name);
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())) || name.contains("://")
+}
+
+fn on_or_rebasing(dir: &Dir, branch: &str) -> Result<bool, String> {
+    if let Some(on) = git::branch(dir)? {
+        return Ok(on == branch);
+    }
+    Ok(git::rebasing(dir)?.as_ref().map(said::Said::as_str) == Some(branch))
+}
+
 fn in_parent(
     dir: &Dir,
     repository: &OsDir,
     branch: &str,
+    target: Option<&str>,
     forks: &Forks,
 ) -> Result<Option<Pulled>, String> {
     let Some(head) = git::named_head(dir, branch)? else {
@@ -446,29 +472,41 @@ fn in_parent(
     };
     let done = |found: &Pulled| !found.pull_request.is_open();
     let stale = |found: &Pulled| done(found) && branch == fork.default_branch;
-    Ok(find(dir, Some(&fork.parent.to_string()))?.filter(|found| !stale(found)))
+    Ok(find(dir, target, Some(&fork.parent.to_string()))?.filter(|found| !stale(found)))
 }
 
-fn view(dir: &Dir, repository: &OsDir, branch: &str, forks: &Forks) -> Result<Answer, String> {
-    if git::branch(dir)?.as_deref() != Some(branch) {
+fn view_branch(
+    dir: &Dir,
+    repository: &OsDir,
+    branch: &str,
+    target: Option<&str>,
+    forks: &Forks,
+    stays: impl Fn(&Dir, &str) -> Result<bool, String>,
+) -> Result<Answer, String> {
+    if !stays(dir, branch)? {
         return Ok(Answer::Moved);
     }
-    let own = find(dir, None)?;
+    let own = find(dir, target, None)?;
     let settled = own
         .as_ref()
         .is_some_and(|found| found.pull_request.state != State::Closed);
     let beyond = if settled {
         Ok(None)
     } else {
-        in_parent(dir, repository, branch, forks)
+        in_parent(dir, repository, branch, target, forks)
     };
-    if git::branch(dir)?.as_deref() != Some(branch) {
+    if !stays(dir, branch)? {
         return Ok(Answer::Moved);
     }
     Ok(match beyond {
         Ok(beyond) => Answer::Stayed(beyond.or(own)),
         Err(why) => Answer::Partly { own, why },
     })
+}
+
+fn view(dir: &Dir, repository: &OsDir, branch: &str, forks: &Forks) -> Result<Answer, String> {
+    let on_branch = |dir: &Dir, branch: &str| Ok(git::branch(dir)?.as_deref() == Some(branch));
+    view_branch(dir, repository, branch, None, forks, on_branch)
 }
 
 fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRequest> {
@@ -499,13 +537,38 @@ impl Asker {
         }
     }
 
+    pub fn pull_of_rebasing(
+        &mut self,
+        dir: &Dir,
+        repository: &OsDir,
+        branch: &str,
+    ) -> Result<Option<Pulled>, String> {
+        if ambiguous_branch_selector(branch) {
+            return Err(format!(
+                "gh pr view would not read rebasing branch {branch:?} as a branch"
+            ));
+        }
+        match view_branch(
+            dir,
+            repository,
+            branch,
+            Some(branch),
+            &self.forks,
+            on_or_rebasing,
+        )? {
+            Answer::Stayed(found) => Ok(found),
+            Answer::Partly { why, .. } => Err(why),
+            Answer::Moved => Err(format!("{dir} is not on {branch}")),
+        }
+    }
+
     pub fn open_on_parent(
         &mut self,
         dir: &Dir,
         repository: &OsDir,
         branch: &str,
     ) -> Result<Option<PullNumber>, String> {
-        let found = in_parent(dir, repository, branch, &self.forks)?;
+        let found = in_parent(dir, repository, branch, None, &self.forks)?;
         let open = |found: &Pulled| found.pull_request.is_open();
         Ok(found.filter(open).map(|found| found.pull_request.number()))
     }
@@ -1672,12 +1735,29 @@ mod tests {
 
     use super::{
         Answer, Asked, CLOSES_MAX, Closes, GitHubHeard, GitHubKept, Heads, IssueAsking, IssueHeard,
-        IssueStep, Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said, answered,
-        checks_changed, closes_of, closes_wanted, fork_of, head_said, issue_step, issue_viewed,
-        issued_local, moved_past_tracking, next_of, parse, remember_issue, shown, standing,
-        stored_issue, unpoisoned,
+        IssueStep, Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said,
+        ambiguous_branch_selector, answered, checks_changed, closes_of, closes_wanted, fork_of,
+        head_said, issue_step, issue_viewed, issued_local, moved_past_tracking, next_of, parse,
+        remember_issue, shown, standing, stored_issue, unpoisoned,
     };
     use crate::git;
+
+    #[test]
+    fn numeric_and_url_branch_names_are_not_passed_as_gh_pr_view_selectors() {
+        for ambiguous in [
+            "123",
+            "#42",
+            "+7",
+            "-1",
+            "0",
+            "https://github.com/o/r/pull/1",
+        ] {
+            assert!(ambiguous_branch_selector(ambiguous), "{ambiguous:?}");
+        }
+        for clear in ["feat", "issue-1067", "123-fix", "fix/123", "#feat", "a:b"] {
+            assert!(!ambiguous_branch_selector(clear), "{clear:?}");
+        }
+    }
 
     #[test]
     fn rests_refuse_pending_longer_than_settled() {
