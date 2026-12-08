@@ -225,6 +225,8 @@ pub struct StepArgs {
     pub stop_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub output_file: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub text_out: Option<PathBuf>,
     #[arg(
         long,
         default_value_t = TIMEOUT_SECS_DEFAULT,
@@ -391,6 +393,9 @@ pub fn run(args: &StepArgs) -> ExitCode {
     let mut renderer = Renderer::new(io::stdout().lock());
     if let Some(path) = &args.output_file {
         renderer.keep_in(path);
+    }
+    if let Some(path) = &args.text_out {
+        renderer.keep_text_in(path);
     }
     let result = execute(&step, &stopping, &mut renderer);
     match result {
@@ -1193,7 +1198,9 @@ impl KeptOutput {
 struct Renderer<W: Write> {
     out: W,
     kept: Option<KeptOutput>,
+    kept_text: Option<KeptOutput>,
     mid_line: bool,
+    text_mid_line: bool,
     streamed_delta: bool,
     failed: Option<io::Error>,
 }
@@ -1203,7 +1210,9 @@ impl<W: Write> Renderer<W> {
         Renderer {
             out,
             kept: None,
+            kept_text: None,
             mid_line: false,
+            text_mid_line: false,
             streamed_delta: false,
             failed: None,
         }
@@ -1217,6 +1226,43 @@ impl<W: Write> Renderer<W> {
                 "lune _step: the output is not kept in {}: {error}",
                 path.display()
             )),
+        }
+    }
+
+    fn keep_text_in(&mut self, path: &Path) {
+        assert!(
+            self.kept_text.is_none(),
+            "a step keeps its text output in one file"
+        );
+        match KeptOutput::create(path) {
+            Ok(kept) => self.kept_text = Some(kept),
+            Err(error) => self.note(&format!(
+                "lune _step: the text output is not kept in {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    fn keep_text(&mut self, text: &str) {
+        let shown = printable(text);
+        if let Some(kept) = self.kept_text.as_mut() {
+            match kept.keep(&shown) {
+                Ok(Room::Left) => {
+                    if let Some(last) = shown.chars().next_back() {
+                        self.text_mid_line = last != '\n';
+                    }
+                }
+                Ok(Room::Full) | Err(_) => {
+                    self.kept_text = None;
+                    self.text_mid_line = false;
+                }
+            }
+        }
+    }
+
+    fn end_kept_text_line(&mut self) {
+        if self.text_mid_line {
+            self.keep_text("\n");
         }
     }
 
@@ -1300,6 +1346,7 @@ impl<W: Write> Renderer<W> {
             return;
         }
         self.text(delta);
+        self.keep_text(delta);
         self.streamed_delta = true;
     }
 
@@ -1310,15 +1357,20 @@ impl<W: Write> Renderer<W> {
         if self.streamed_delta {
             self.streamed_delta = false;
             self.end_line();
+            self.end_kept_text_line();
             return;
         }
         self.end_line();
-        self.text(&format!("{text}\n"));
+        self.end_kept_text_line();
+        let line = format!("{text}\n");
+        self.text(&line);
+        self.keep_text(&line);
     }
 
     fn tool(&mut self, name: &str, detail: Option<&str>) {
         self.streamed_delta = false;
         self.end_line();
+        self.end_kept_text_line();
         match detail {
             Some(detail) if !detail.is_empty() => self.text(&format!("▸ {name}: {detail}\n")),
             _ => self.text(&format!("▸ {name}\n")),
@@ -1328,11 +1380,13 @@ impl<W: Write> Renderer<W> {
     fn note(&mut self, note: &str) {
         self.streamed_delta = false;
         self.end_line();
+        self.end_kept_text_line();
         self.text(&format!("{note}\n"));
     }
 
     fn finish(&mut self) {
         self.end_line();
+        self.end_kept_text_line();
     }
 }
 
@@ -2612,11 +2666,40 @@ mod tests {
             failure_out: None,
             stop_file: None,
             output_file: None,
+            text_out: None,
             timeout_secs: TIMEOUT_SECS_DEFAULT,
             idle_secs: IDLE_SECS_DEFAULT,
         };
         let err = started(&args).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
+    }
+
+    #[test]
+    fn text_out_keeps_assistant_markdown_without_tool_or_note_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("output.txt");
+        let text_path = dir.path().join("text.md");
+        let mut terminal = Vec::new();
+        {
+            let mut renderer = Renderer::new(&mut terminal);
+            renderer.keep_in(&out_path);
+            renderer.keep_text_in(&text_path);
+            renderer.note("═══ illegal-states (claude) ═══");
+            renderer.tool("Read", Some("src/lib.rs"));
+            renderer.delta("## Findings\n\n");
+            renderer.delta("- `src/lib.rs:12`: missing invariant");
+            renderer.block("## Findings\n\n- `src/lib.rs:12`: missing invariant");
+            renderer.tool("Bash", Some("cargo test"));
+            renderer.block("All checked.");
+            renderer.finish();
+        }
+        let kept_all = fs::read_to_string(&out_path).unwrap();
+        assert!(kept_all.contains("▸ Read: src/lib.rs"), "{kept_all}");
+        let kept_text = fs::read_to_string(&text_path).unwrap();
+        assert_eq!(
+            kept_text,
+            "## Findings\n\n- `src/lib.rs:12`: missing invariant\nAll checked.\n"
+        );
     }
 }

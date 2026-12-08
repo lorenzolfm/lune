@@ -138,6 +138,16 @@ impl Link {
     }
 
     #[must_use]
+    pub fn pull_page(&self) -> Option<PullPage> {
+        match self.number {
+            WorkNumber::Pull(_) => {
+                Some(PullPage::parse(&self.url()).expect("a pull link formats as a valid PullPage"))
+            }
+            WorkNumber::Issue(_) => None,
+        }
+    }
+
+    #[must_use]
     pub fn parse(text: &str) -> Option<Link> {
         let rest = on_github(text)?;
         let path = rest.split(['?', '#']).next().unwrap_or_default();

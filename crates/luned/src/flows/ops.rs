@@ -1,5 +1,7 @@
 use std::env;
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -8,11 +10,17 @@ use std::time::{Duration, Instant};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, MergeMethod,
-    MergeOutcome, PrSnapshot, PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
+    MergeOutcome, PrSnapshot, PrState, RebaseOutcome, ReviewContext, SessionId, StageGateFailure,
+    StepLimits,
 };
 use lune_domain::projects::{Argv, Dir};
+use lune_domain::reviews::{
+    FINDINGS_FILE, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX, REVIEW_JSON_BYTES_MAX,
+    REVIEW_JSON_FILE, ReviewArtifact, ReviewReport, THERMO_NUCLEAR_FILE,
+};
 use lune_protocol::github::{PullPage, State};
 use lune_protocol::said::Said;
+use serde::Deserialize;
 
 use crate::checks::{self, Failing, Log};
 use crate::git::{self, Common, ShortBranch};
@@ -23,7 +31,21 @@ use crate::rebases::{self, Came};
 
 const MERGE_LIMIT: Duration = Duration::from_mins(2);
 
-pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
+pub const STEP_FILES_TRANSIENT_MAX: usize = 6;
+
+const REVIEW_BODY_BYTES_MAX: usize = 16 * 1024;
+const REVIEW_ISSUE_BODY_BYTES_MAX: usize = 8 * 1024;
+const REVIEW_ISSUES_MAX: usize = 16;
+const REVIEW_COMMENTS_MAX: usize = 100;
+const REVIEW_COMMENT_BODY_BYTES_MAX: usize = 2048;
+const REVIEW_DIFF_INLINE_BYTES_MAX: usize = 64 * 1024;
+
+const _: () = assert!(REVIEW_BODY_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_ISSUE_BODY_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_ISSUES_MAX > 0);
+const _: () = assert!(REVIEW_COMMENTS_MAX > 0);
+const _: () = assert!(REVIEW_COMMENT_BODY_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_DIFF_INLINE_BYTES_MAX > 0);
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -68,6 +90,16 @@ const CONTINUE_REVIEW_PROMPT: &str = "Your previous run stopped because it hit a
     recommended findings cleanly, run local checks and tests to verify everything passes, commit \
     all changes, and push to the branch. If there were no actionable findings, make no changes \
     and report that the review is clean.";
+
+const CONTINUE_AUDIT_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
+    limit. Continue from where you left off: finish auditing the pull request changes and write \
+    your complete findings report to the target markdown file. Do not edit repository files, \
+    commit, push, or post anything to GitHub.";
+
+const CONTINUE_TRIAGE_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
+    limit. Continue from where you left off: finish triaging the findings and write both \
+    `findings.md` and valid `review.json` in the review folder. Do not edit repository files, \
+    commit, push, or post anything to GitHub.";
 
 const MERGE_RACE_MARKERS: [&str; 6] = [
     "base branch was modified",
@@ -134,6 +166,15 @@ pub fn check_stage_post_conditions(
 }
 
 pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
+    if let FlowEntry::ReviewPullRequest(review) = entry {
+        if !review.pr.is_on_github() {
+            return Err(format!(
+                "only pull requests on github.com can be reviewed, not {}",
+                review.pr.url()
+            ));
+        }
+        return Ok(());
+    }
     let branch = refuse_default_branch(dir)?;
     if *entry == FlowEntry::PullRequest {
         let open = match poll_pr(dir)? {
@@ -158,6 +199,540 @@ pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
+
+pub fn prepare_review_start(dir: &Dir, pr: PullPage) -> Result<ReviewContext, String> {
+    if !pr.is_on_github() {
+        return Err(format!(
+            "only pull requests on github.com can be reviewed, not {}",
+            pr.url()
+        ));
+    }
+    let head_sha = git::head_oid(dir)?;
+    Ok(ReviewContext { pr, head_sha })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhReviewPr {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    base_ref_name: String,
+    #[serde(default)]
+    closing_issues_references: Vec<GhClosingIssue>,
+    #[serde(default)]
+    comments: Vec<GhConversationComment>,
+    #[serde(default)]
+    reviews: Vec<GhReviewSummary>,
+}
+
+#[derive(Deserialize)]
+struct GhClosingIssue {
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct GhAuthor {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct GhConversationComment {
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct GhReviewSummary {
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct GhInlineComment {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default)]
+    original_line: Option<u64>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    user: Option<GhAuthor>,
+    #[serde(default)]
+    in_reply_to_id: Option<u64>,
+    #[serde(default)]
+    body: String,
+}
+
+struct ReviewPullContext {
+    pr: Option<GhReviewPr>,
+    pr_error: Option<String>,
+    inline_comments: Vec<GhInlineComment>,
+    inline_error: Option<String>,
+    diff: Option<String>,
+    diff_error: Option<String>,
+}
+
+fn clamp_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn run_gh_read(dir: &Dir, args: &[&str]) -> Result<String, String> {
+    let mut gh = Command::new("gh");
+    git::local(gh.args(args).current_dir(dir));
+    let ran = program::run(&mut gh, github::LIMIT)
+        .map_err(|error| format!("gh could not be run: {error}"))?;
+    let stdout = ran.answer().map_err(|why| format!("gh: {why}"))?;
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn fetch_review_base(dir: &Dir, pr: &PullPage) -> String {
+    let number = pr.number().get().to_string();
+    let repo = pr.repository().to_string();
+    if let Ok(raw) = run_gh_read(
+        dir,
+        &["pr", "view", &number, "-R", &repo, "--json", "baseRefName"],
+    ) && let Ok(parsed) = serde_json::from_str::<GhReviewPr>(&raw)
+        && !parsed.base_ref_name.trim().is_empty()
+    {
+        return parsed.base_ref_name.trim().to_owned();
+    }
+    match git::default_branch(dir, DEFAULT_BRANCH_TIMEOUT) {
+        Ok(branch) => branch.to_string(),
+        Err(_) => "main".to_owned(),
+    }
+}
+
+fn parse_inline_comments(raw: &str) -> Result<Vec<GhInlineComment>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut comments = Vec::new();
+    let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Vec<GhInlineComment>>();
+    for page in stream {
+        let page =
+            page.map_err(|error| format!("inline review comments did not parse: {error}"))?;
+        for comment in page {
+            if comments.len() >= REVIEW_COMMENTS_MAX {
+                return Ok(comments);
+            }
+            comments.push(comment);
+        }
+    }
+    Ok(comments)
+}
+
+fn fetch_review_context(dir: &Dir, pr: &PullPage) -> ReviewPullContext {
+    let number = pr.number().get().to_string();
+    let repo = pr.repository().to_string();
+    let (pr_meta, pr_error) = match run_gh_read(
+        dir,
+        &[
+            "pr",
+            "view",
+            &number,
+            "-R",
+            &repo,
+            "--json",
+            "title,body,baseRefName,headRefOid,closingIssuesReferences,comments,reviews",
+        ],
+    ) {
+        Ok(raw) => match serde_json::from_str::<GhReviewPr>(&raw) {
+            Ok(parsed) => (Some(parsed), None),
+            Err(error) => (
+                None,
+                Some(format!("gh pr view JSON did not parse: {error}")),
+            ),
+        },
+        Err(why) => (None, Some(why)),
+    };
+
+    let endpoint = format!("repos/{repo}/pulls/{number}/comments");
+    let (inline_comments, inline_error) = match run_gh_read(dir, &["api", "--paginate", &endpoint])
+    {
+        Ok(raw) => match parse_inline_comments(&raw) {
+            Ok(comments) => (comments, None),
+            Err(why) => (Vec::new(), Some(why)),
+        },
+        Err(why) => (Vec::new(), Some(why)),
+    };
+
+    let pull_endpoint = format!("repos/{repo}/pulls/{number}");
+    let (diff, diff_error) = match run_gh_read(
+        dir,
+        &[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.v3.diff",
+            &pull_endpoint,
+        ],
+    ) {
+        Ok(raw) => (Some(raw), None),
+        Err(why) => (None, Some(why)),
+    };
+
+    ReviewPullContext {
+        pr: pr_meta,
+        pr_error,
+        inline_comments,
+        inline_error,
+        diff,
+        diff_error,
+    }
+}
+
+fn format_triage_prompt(
+    dir: &Dir,
+    harness: FlowHarness,
+    review: &ReviewContext,
+    review_dir: &Path,
+) -> String {
+    let my_voice = spelled_skill(harness, "my-voice");
+    let illegal_path = review_dir.join(ILLEGAL_STATES_FILE);
+    let thermo_path = review_dir.join(THERMO_NUCLEAR_FILE);
+    let findings_path = review_dir.join(FINDINGS_FILE);
+    let json_path = review_dir.join(REVIEW_JSON_FILE);
+    let number = review.pr.number().get();
+    let repo = review.pr.repository().to_string();
+    let ctx = fetch_review_context(dir, &review.pr);
+
+    let mut prompt = String::new();
+    let _ = writeln!(
+        prompt,
+        "{my_voice} Triage the review findings for pull request {} (head {}).",
+        review.pr.url(),
+        review.head_sha
+    );
+    prompt.push_str(
+        "\nIMPORTANT RULES:\n\
+         - Do NOT post anything to GitHub (never run `gh pr review`, `gh pr comment`, or `gh api --method POST`).\n\
+         - Do NOT edit any files in the repository worktree, do NOT commit, and do NOT push.\n\
+         - Only write the two output files in the review folder listed below.\n\n",
+    );
+
+    let _ = writeln!(prompt, "## Input findings files");
+    let _ = writeln!(
+        prompt,
+        "- illegal-states: {} ({})",
+        illegal_path.display(),
+        if illegal_path.is_file() {
+            "present"
+        } else {
+            "not present (step skipped)"
+        }
+    );
+    let _ = writeln!(
+        prompt,
+        "- thermo-nuclear: {} ({})",
+        thermo_path.display(),
+        if thermo_path.is_file() {
+            "present"
+        } else {
+            "not present (step skipped)"
+        }
+    );
+    prompt.push('\n');
+
+    let _ = writeln!(prompt, "## Output files to write");
+    let _ = writeln!(prompt, "- Markdown report: {}", findings_path.display());
+    let _ = writeln!(prompt, "- Structured JSON: {}", json_path.display());
+    prompt.push('\n');
+
+    let _ = writeln!(prompt, "## Pull Request Context");
+    let _ = writeln!(prompt, "- URL: {}", review.pr.url());
+    let _ = writeln!(prompt, "- Repository: {repo}");
+    let _ = writeln!(prompt, "- Number: {number}");
+    let _ = writeln!(prompt, "- Reviewed head SHA: {}", review.head_sha);
+
+    if let Some(pr) = &ctx.pr {
+        if !pr.base_ref_name.trim().is_empty() {
+            let _ = writeln!(prompt, "- Base branch: {}", pr.base_ref_name.trim());
+        }
+        let _ = writeln!(prompt, "- Title: {}", pr.title.trim());
+        let (body, truncated) = clamp_utf8(pr.body.trim(), REVIEW_BODY_BYTES_MAX);
+        if !body.is_empty() {
+            prompt.push_str("\n### PR Description\n");
+            prompt.push_str(body);
+            if truncated {
+                prompt.push_str("\n[truncated]");
+            }
+            prompt.push('\n');
+        }
+        if !pr.closing_issues_references.is_empty() {
+            prompt.push_str("\n### Closing Issues\n");
+            for issue in pr.closing_issues_references.iter().take(REVIEW_ISSUES_MAX) {
+                let heading = match issue.number {
+                    Some(n) => format!("#{n} {} ({})", issue.title.trim(), issue.url.trim()),
+                    None => format!("{} ({})", issue.title.trim(), issue.url.trim()),
+                };
+                let _ = writeln!(prompt, "- {heading}");
+                let (ibody, itrunc) = clamp_utf8(issue.body.trim(), REVIEW_ISSUE_BODY_BYTES_MAX);
+                if !ibody.is_empty() {
+                    let _ = writeln!(prompt, "  {}", ibody.replace('\n', "\n  "));
+                    if itrunc {
+                        prompt.push_str("  [truncated]\n");
+                    }
+                }
+            }
+        }
+        if !pr.reviews.is_empty() || !pr.comments.is_empty() {
+            prompt.push_str("\n### Existing PR Discussion & Reviews\n");
+            for rev in pr.reviews.iter().take(REVIEW_COMMENTS_MAX) {
+                let body = rev.body.trim();
+                if body.is_empty() {
+                    continue;
+                }
+                let who = rev.author.as_ref().map_or("unknown", |a| a.login.as_str());
+                let (text, _) = clamp_utf8(body, REVIEW_COMMENT_BODY_BYTES_MAX);
+                let _ = writeln!(prompt, "- @{who} ({}): {text}", rev.state);
+            }
+            for c in pr.comments.iter().take(REVIEW_COMMENTS_MAX) {
+                let body = c.body.trim();
+                if body.is_empty() {
+                    continue;
+                }
+                let who = c.author.as_ref().map_or("unknown", |a| a.login.as_str());
+                let (text, _) = clamp_utf8(body, REVIEW_COMMENT_BODY_BYTES_MAX);
+                let _ = writeln!(prompt, "- @{who}: {text}");
+            }
+        }
+    } else if let Some(err) = &ctx.pr_error {
+        let _ = writeln!(
+            prompt,
+            "- Note: `gh pr view` failed ({err}); inspect with `gh pr view {number} -R {repo} --comments` if needed."
+        );
+    }
+
+    if !ctx.inline_comments.is_empty() {
+        prompt.push_str("\n### Existing Inline Review Threads\n");
+        for c in &ctx.inline_comments {
+            let who = c.user.as_ref().map_or("unknown", |u| u.login.as_str());
+            let line = c.line.or(c.original_line).unwrap_or(0);
+            let side = c.side.as_deref().unwrap_or("RIGHT");
+            let reply = match c.in_reply_to_id {
+                Some(parent) => format!(" (reply to {parent})"),
+                None => String::new(),
+            };
+            let id = c.id.map_or(String::new(), |id| format!("#{id} "));
+            let (text, _) = clamp_utf8(c.body.trim(), REVIEW_COMMENT_BODY_BYTES_MAX);
+            let _ = writeln!(
+                prompt,
+                "- {id}{}:{line} [{side}] @{who}{reply}: {text}",
+                c.path
+            );
+        }
+    } else if let Some(err) = &ctx.inline_error {
+        let _ = writeln!(
+            prompt,
+            "\nNote: fetching inline review threads failed ({err}); check `gh api --paginate repos/{repo}/pulls/{number}/comments` if needed."
+        );
+    }
+
+    if let Some(diff) = &ctx.diff {
+        let (excerpt, truncated) = clamp_utf8(diff, REVIEW_DIFF_INLINE_BYTES_MAX);
+        prompt.push_str("\n### PR Diff\n```diff\n");
+        prompt.push_str(excerpt);
+        if !excerpt.ends_with('\n') {
+            prompt.push('\n');
+        }
+        prompt.push_str("```\n");
+        if truncated {
+            let _ = writeln!(
+                prompt,
+                "(Diff truncated to {REVIEW_DIFF_INLINE_BYTES_MAX} bytes; run `gh pr diff {number} -R {repo}` or inspect files in the worktree for the rest.)"
+            );
+        }
+    } else if let Some(err) = &ctx.diff_error {
+        let _ = writeln!(
+            prompt,
+            "\nNote: `gh pr diff` failed ({err}); inspect the diff with `gh pr diff {number} -R {repo}` or `git diff`."
+        );
+    }
+
+    prompt.push_str(
+        "\n## Instructions\n\
+         Read both findings files above and evaluate every finding against what this PR sets out \
+         to do (its title, description, closing issue(s), diff, and existing review threads).\n\n\
+         Tag each finding with exactly one of:\n\
+         - `comment`: in scope for this PR and worth saying. Draft the inline comment in `/my-voice` \
+           (short, lowercase, mostly a question pointing at the fix, anchored to a diff hunk line on `RIGHT` or `LEFT`).\n\
+         - `follow-up`: real, but outside what this PR sets out to do (the illegal-states skill often \
+           proposes these). Write a one-line follow-up suggestion, not a review comment.\n\
+         - `drop`: wrong, already raised by someone else on the PR, or noise. Write one line on why.\n\n",
+    );
+
+    let _ = writeln!(
+        prompt,
+        "1. Write `{}` for human reading: start with a few lines on what the PR does, then list \
+         every finding with its `path:line`, one-line summary, skill (`illegal-states`, \
+         `thermo-nuclear`, or `both`), tag (`comment`, `follow-up`, or `drop`), and its draft \
+         comment / one-line follow-up suggestion / one-line drop reason.",
+        findings_path.display()
+    );
+    let _ = writeln!(
+        prompt,
+        "2. Write `{}` as valid JSON matching this exact schema (no unknown fields):",
+        json_path.display()
+    );
+    let _ = writeln!(
+        prompt,
+        "```json\n\
+         {{\n\
+           \"head_sha\": \"{}\",\n\
+           \"summary\": \"short summary of what the PR does\",\n\
+           \"findings\": [\n\
+             {{\n\
+               \"id\": \"f1\",\n\
+               \"tag\": \"comment\",\n\
+               \"skill\": \"thermo-nuclear\",\n\
+               \"path\": \"relative/path/to/file.rs\",\n\
+               \"line\": 42,\n\
+               \"side\": \"RIGHT\",\n\
+               \"summary\": \"one-line summary of the finding\",\n\
+               \"body\": \"draft comment in /my-voice\"\n\
+             }}\n\
+           ]\n\
+         }}\n\
+         ```\n\
+         Schema rules:\n\
+         - `head_sha` must be exactly `{}`.\n\
+         - `id` must be unique and non-empty (e.g. `f1`, `f2`, ...).\n\
+         - `tag` must be `\"comment\"`, `\"follow-up\"`, or `\"drop\"`.\n\
+         - `skill` must be `\"illegal-states\"`, `\"thermo-nuclear\"`, or `\"both\"`.\n\
+         - `path` must be a relative POSIX path from the repo root (no leading `/`, no `..`).\n\
+         - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
+         - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
+         - `body` is required and non-empty for every `comment` finding; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
+         - If there are zero findings, write `\"findings\": []`.",
+        review.head_sha, review.head_sha
+    );
+
+    prompt
+}
+
+fn read_text_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let limit = u64::try_from(bytes_max).expect("usize fits u64");
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() > bytes_max {
+        return Err(format!("{}: exceeds {bytes_max} bytes", path.display()));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| format!("{}: not valid UTF-8: {error}", path.display()))
+}
+
+fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result.map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn check_review_audit(
+    review_dir: &Path,
+    artifact: ReviewArtifact,
+    text_out: Option<&Path>,
+) -> Result<(), StageGateFailure> {
+    let target = review_dir.join(artifact.file_name());
+    match read_text_bounded(&target, MARKDOWN_BYTES_MAX) {
+        Ok(Some(existing)) if !existing.trim().is_empty() => return Ok(()),
+        Ok(Some(_) | None) => {}
+        Err(why) => return Err(StageGateFailure::Failed(why)),
+    }
+    if let Some(fallback) = text_out {
+        match read_text_bounded(fallback, MARKDOWN_BYTES_MAX) {
+            Ok(Some(captured)) if !captured.trim().is_empty() => {
+                write_file_atomic(&target, &captured).map_err(StageGateFailure::Failed)?;
+                return Ok(());
+            }
+            Ok(Some(_) | None) => {}
+            Err(why) => return Err(StageGateFailure::Failed(why)),
+        }
+    }
+    Err(StageGateFailure::Failed(format!(
+        "{} was not written and the step produced no text output",
+        artifact.file_name()
+    )))
+}
+
+pub fn check_review_triage(
+    review_dir: &Path,
+    expected_head: &GitOid,
+) -> Result<(), StageGateFailure> {
+    let findings_path = review_dir.join(FINDINGS_FILE);
+    match read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX) {
+        Ok(Some(text)) if !text.trim().is_empty() => {}
+        Ok(Some(_) | None) => {
+            return Err(StageGateFailure::Failed(format!(
+                "{FINDINGS_FILE} was not written or is empty"
+            )));
+        }
+        Err(why) => return Err(StageGateFailure::Failed(why)),
+    }
+
+    let json_path = review_dir.join(REVIEW_JSON_FILE);
+    let raw = match read_text_bounded(&json_path, REVIEW_JSON_BYTES_MAX) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            return Err(StageGateFailure::Failed(format!(
+                "{REVIEW_JSON_FILE} was not written"
+            )));
+        }
+        Err(why) => return Err(StageGateFailure::Failed(why)),
+    };
+    let report = ReviewReport::parse(&raw).map_err(StageGateFailure::Failed)?;
+    report
+        .validate_for_head(expected_head)
+        .map_err(StageGateFailure::Failed)?;
     Ok(())
 }
 
@@ -600,6 +1175,7 @@ pub fn stage_prompts(
     harness: FlowHarness,
     stage: &AgentStage,
     pr_url: Option<&PullPage>,
+    review: Option<(&ReviewContext, &Path)>,
 ) -> (String, Option<String>) {
     match stage {
         AgentStage::Implement { prompt } => {
@@ -615,6 +1191,29 @@ pub fn stage_prompts(
             );
             (turn1, Some(REVIEW_FOLLOWUP.to_owned()))
         }
+        AgentStage::AuditPullRequest { skill, output_file } => {
+            let (review, review_dir) =
+                review.expect("AuditPullRequest requires a review context and directory");
+            let spelled = spelled_skill(harness, skill.as_str());
+            let base = fetch_review_base(dir, &review.pr);
+            let target = review_dir.join(output_file.file_name());
+            let number = review.pr.number().get();
+            let repo = review.pr.repository().to_string();
+            let turn1 = format!(
+                "{spelled} Review the pull request changes for {base}..HEAD ({}, or `gh pr diff \
+                 {number} -R {repo}`). Write your complete findings report (with `path:line` \
+                 references for every finding) to {}. Do NOT edit any files in the repository, \
+                 do NOT commit, do NOT push, and do NOT post anything to GitHub.",
+                review.pr.url(),
+                target.display()
+            );
+            (turn1, None)
+        }
+        AgentStage::TriagePullRequest => {
+            let (review, review_dir) =
+                review.expect("TriagePullRequest requires a review context and directory");
+            (format_triage_prompt(dir, harness, review, review_dir), None)
+        }
     }
 }
 
@@ -623,6 +1222,8 @@ pub fn continue_stage_prompt(stage: &AgentStage) -> String {
     match stage {
         AgentStage::Implement { .. } => CONTINUE_IMPLEMENT_PROMPT.to_owned(),
         AgentStage::ReviewSkill { .. } => CONTINUE_REVIEW_PROMPT.to_owned(),
+        AgentStage::AuditPullRequest { .. } => CONTINUE_AUDIT_PR_PROMPT.to_owned(),
+        AgentStage::TriagePullRequest => CONTINUE_TRIAGE_PR_PROMPT.to_owned(),
     }
 }
 
@@ -637,7 +1238,7 @@ pub fn interactive_stage_argv(
             assert_ne!(prompt.trim(), "");
             Argv::on_words(harness.harness(), prompt.clone(), &[])
         }
-        AgentStage::ReviewSkill { skill } => {
+        AgentStage::ReviewSkill { skill } | AgentStage::AuditPullRequest { skill, .. } => {
             let spelled = spelled_skill(harness, skill.as_str());
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
             let prompt = format!("{spelled} {scope}");
@@ -651,6 +1252,9 @@ pub fn interactive_stage_argv(
             };
             Argv::parse(words)
         }
+        AgentStage::TriagePullRequest => {
+            Err("triage runs only as an unattended review stage".to_owned())
+        }
     }
 }
 
@@ -662,6 +1266,7 @@ pub struct StepFiles {
     pub failure_out: PathBuf,
     pub stop: PathBuf,
     pub output: PathBuf,
+    pub text_out: Option<PathBuf>,
 }
 
 impl StepFiles {
@@ -674,6 +1279,7 @@ impl StepFiles {
             self.output.clone(),
         ];
         files.extend(self.followup.clone());
+        files.extend(self.text_out.clone());
         assert!(files.len() <= STEP_FILES_TRANSIENT_MAX);
         files
     }
@@ -743,6 +1349,10 @@ pub fn unattended_step_argv(
         words.push("--followup-file".to_owned());
         words.push(path(followup)?);
     }
+    if let Some(text_out) = &files.text_out {
+        words.push("--text-out".to_owned());
+        words.push(path(text_out)?);
+    }
     match runner {
         StepRunner::ClaudeCode(Some(session_id))
         | StepRunner::Antigravity(Some(session_id))
@@ -783,6 +1393,7 @@ mod tests {
             failure_out: PathBuf::from("/tmp/failure.json"),
             stop: PathBuf::from("/tmp/stop"),
             output: PathBuf::from("/tmp/output.txt"),
+            text_out: None,
         };
         let limits = StepLimits::of(
             lune_domain::flows::StepTimeout::of(1800).unwrap(),
@@ -1369,5 +1980,73 @@ mod tests {
             stdout.contains("1 passed"),
             "stdout:\n{stdout}\nstderr:\n{stderr}"
         );
+    }
+
+    #[test]
+    fn check_review_audit_prefers_written_file_and_falls_back_to_text_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let review_dir = dir.path().join("review");
+        std::fs::create_dir_all(&review_dir).unwrap();
+        let fallback = dir.path().join("text.md");
+
+        assert!(
+            check_review_audit(&review_dir, ReviewArtifact::IllegalStates, None).is_err(),
+            "missing file and no fallback fails"
+        );
+
+        std::fs::write(&fallback, "# Findings\n- src/lib.rs:10 bug\n").unwrap();
+        assert_eq!(
+            check_review_audit(&review_dir, ReviewArtifact::IllegalStates, Some(&fallback)),
+            Ok(())
+        );
+        assert_eq!(
+            std::fs::read_to_string(review_dir.join(ILLEGAL_STATES_FILE)).unwrap(),
+            "# Findings\n- src/lib.rs:10 bug\n"
+        );
+
+        let direct = review_dir.join(THERMO_NUCLEAR_FILE);
+        std::fs::write(&direct, "# Direct report\n").unwrap();
+        std::fs::write(&fallback, "# Fallback text\n").unwrap();
+        assert_eq!(
+            check_review_audit(&review_dir, ReviewArtifact::ThermoNuclear, Some(&fallback)),
+            Ok(())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&direct).unwrap(),
+            "# Direct report\n",
+            "agent-written report is preserved over fallback"
+        );
+    }
+
+    #[test]
+    fn check_review_triage_validates_findings_md_and_review_json_head_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let other = GitOid::parse(&"b".repeat(40)).unwrap();
+
+        assert!(check_review_triage(dir.path(), &head).is_err());
+
+        std::fs::write(dir.path().join(FINDINGS_FILE), "# Summary\nAll good.\n").unwrap();
+        assert!(check_review_triage(dir.path(), &head).is_err());
+
+        let wrong_head = format!(r#"{{"head_sha":"{other}","findings":[]}}"#);
+        std::fs::write(dir.path().join(REVIEW_JSON_FILE), wrong_head).unwrap();
+        assert!(check_review_triage(dir.path(), &head).is_err());
+
+        let valid = format!(
+            r#"{{"head_sha":"{head}","summary":"Small fix","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":"checked_add?"}}]}}"#
+        );
+        std::fs::write(dir.path().join(REVIEW_JSON_FILE), valid).unwrap();
+        assert_eq!(check_review_triage(dir.path(), &head), Ok(()));
+    }
+
+    #[test]
+    fn parse_inline_comments_handles_single_and_paginated_arrays() {
+        assert!(parse_inline_comments("").unwrap().is_empty());
+        let two_pages = r#"[{"id":1,"path":"a.rs","line":10,"side":"RIGHT","user":{"login":"alice"},"body":"nit"}][{"id":2,"path":"b.rs","line":20,"side":"LEFT","user":{"login":"bob"},"body":"why?"}]"#;
+        let comments = parse_inline_comments(two_pages).unwrap();
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0].path, "a.rs");
+        assert_eq!(comments[1].path, "b.rs");
     }
 }

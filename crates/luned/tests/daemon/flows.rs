@@ -861,3 +861,433 @@ fn waiting_flows_pause_and_release_turn_on_unreadable_selector_or_detached_head(
     said(&lune(&owned.host, &numeric, &["flow", "abort"]));
     said(&lune(&owned.host, &third, &["flow", "abort"]));
 }
+
+fn setup_review_pr_repo(scratch: &Path) -> (PathBuf, PathBuf, PathBuf, String) {
+    let (up, clone) = (scratch.join("up"), scratch.join("widget"));
+    cloned_as_wt(scratch, &up, &clone);
+    let bare = clone.join(".bare");
+    let main = clone.join("main");
+    let github = "git@github.com:acme/widget.git";
+    git(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(&bare, &["fetch", "-q", "origin"]);
+    git(&bare, &["remote", "set-url", "origin", github]);
+    let ssh = scratch.join("ssh-to-github");
+    script(
+        &ssh,
+        &format!("exec git upload-pack \"{}\"\n", up.display()),
+    );
+    git(
+        &bare,
+        &["config", "core.sshCommand", &ssh.display().to_string()],
+    );
+    git(&bare, &["config", "ssh.variant", "simple"]);
+
+    git(&up, &["checkout", "-q", "-b", "pr-42"]);
+    fs::write(
+        up.join("retry.rs"),
+        "pub fn retry(n: u32) -> u64 { 1 << n }\n",
+    )
+    .unwrap();
+    git(&up, &["add", "retry.rs"]);
+    git(&up, &["commit", "-q", "-m", "Add retry backoff"]);
+    let head = head_oid(&up);
+    git(&up, &["update-ref", "refs/pull/42/head", &head]);
+    git(&up, &["checkout", "-q", "main"]);
+    (up, clone, main, head)
+}
+
+fn install_fake_review_gh(bin: &Path, state_dir: &Path) {
+    let gh_log = state_dir.join("gh.log");
+    let head_file = state_dir.join("head.sha");
+    let script_body = format!(
+        r#"printf '%s\n' "$*" >> '{gh_log}'
+case "$*" in
+  *--method*POST*|*--method*PUT*|*--method*PATCH*|*--method*DELETE*|"pr review"*|"pr comment"*|"pr merge"*|"pr edit"*|"issue create"*)
+    echo "FORBIDDEN WRITE CALL: $*" >&2
+    exit 99
+    ;;
+esac
+head_sha=$(cat '{head_file}')
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  cat <<JSON
+{{"title":"Add retry backoff","body":"Closes #100. Adds exponential backoff.","baseRefName":"main","headRefName":"pr-42","headRefOid":"$head_sha","state":"OPEN","isDraft":false,"url":"https://github.com/acme/widget/pull/42","closingIssuesReferences":[{{"number":100,"title":"Retry transient errors","body":"Backoff should cap at 30s.","url":"https://github.com/acme/widget/issues/100"}}],"comments":[{{"author":{{"login":"carol"}},"body":"thanks for the PR!"}}],"reviews":[]}}
+JSON
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  case "$*" in
+    *application/vnd.github.v3.diff*)
+      cat <<'DIFF'
+diff --git a/retry.rs b/retry.rs
+new file mode 100644
+--- /dev/null
++++ b/retry.rs
+@@ -0,0 +1 @@
++pub fn retry(n: u32) -> u64 {{ 1 << n }}
+DIFF
+      exit 0
+      ;;
+  esac
+  printf '%s\n' '[{{"id":501,"path":"retry.rs","line":1,"side":"RIGHT","user":{{"login":"alice"}},"body":"already raised: check n == 0"}}]'
+  exit 0
+fi
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{{"defaultBranchRef":{{"name":"main"}},"parent":null,"url":"https://github.com/acme/widget"}}'
+  exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+        gh_log = gh_log.display(),
+        head_file = head_file.display(),
+    );
+    script(&bin.join("gh"), &script_body);
+}
+
+#[test]
+fn lune_review_runs_three_steps_saves_files_under_state_dir_and_never_posts_to_github() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, _clone, main, head1) = setup_review_pr_repo(&scratch);
+    let state_dir = scratch.join("fake-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let head_file = state_dir.join("head.sha");
+    fs::write(&head_file, &head1).unwrap();
+    install_fake_review_gh(owned.host.bin(), &state_dir);
+
+    let triage_prompts_log = state_dir.join("triage-prompt.txt");
+    let claude_script = format!(
+        r###"prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+head_sha=$(cat '{head_file}')
+review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
+case "$prompt" in
+  "/make-illegal-states-unrepresentable "*)
+    # Print findings without writing illegal-states.md directly to exercise --text-out fallback.
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-illegal"}}'
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"## Illegal states\n- retry.rs:1 make retry attempt bounded"}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+    ;;
+  "/thermo-nuclear-review "*)
+    # Write thermo-nuclear.md directly to the review folder.
+    mkdir -p "$review_dir"
+    cat > "$review_dir/thermo-nuclear.md" <<'MD'
+## Thermo nuclear
+- retry.rs:1 shift overflow when n >= 64
+- retry.rs:1 check n == 0
+MD
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-thermo"}}'
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"Wrote thermo-nuclear.md"}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+    ;;
+  "/my-voice "*)
+    printf '%s' "$prompt" > '{triage_prompt}'
+    mkdir -p "$review_dir"
+    cat > "$review_dir/findings.md" <<'MD'
+Adds exponential backoff in `retry.rs`.
+
+- `retry.rs:1` (`thermo-nuclear`, `comment`): shift overflow on `n >= 64` -> `should we cap n or use checked_shl?`
+- `retry.rs:1` (`illegal-states`, `follow-up`): bound retry attempts in a newtype
+- `retry.rs:1` (`thermo-nuclear`, `drop`): already raised by @alice
+MD
+    cat > "$review_dir/review.json" <<JSON
+{{
+  "head_sha": "$head_sha",
+  "summary": "Adds exponential backoff in retry.rs.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "shift overflow on n >= 64",
+      "body": "should we cap n or use checked_shl?"
+    }},
+    {{
+      "id": "f2",
+      "tag": "follow-up",
+      "skill": "illegal-states",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "bound retry attempts in a newtype",
+      "body": "follow-up: introduce a bounded RetryAttempt type"
+    }},
+    {{
+      "id": "f3",
+      "tag": "drop",
+      "skill": "thermo-nuclear",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "already raised by @alice",
+      "body": "already commented by @alice"
+    }}
+  ]
+}}
+JSON
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-triage"}}'
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"Triaged findings."}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+    ;;
+  *)
+    echo "unexpected prompt: $prompt" >&2
+    exit 1
+    ;;
+esac
+"###,
+        head_file = head_file.display(),
+        lune_state = owned.host.home.path().join(".local/state/lune").display(),
+        triage_prompt = triage_prompts_log.display(),
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    let bad_link = lune(
+        &owned.host,
+        &main,
+        &["review", "https://github.com/acme/widget/issues/100"],
+    );
+    assert!(!bad_link.status.success());
+
+    let lune_state_dir = owned.host.home.path().join(".local/state/lune");
+    fs::create_dir_all(&lune_state_dir).unwrap();
+    fs::write(lune_state_dir.join("agent"), "codex\n").unwrap();
+    let codex_refused = lune(
+        &owned.host,
+        &main,
+        &["review", "https://github.com/acme/widget/pull/42"],
+    );
+    assert!(!codex_refused.status.success());
+
+    let out = said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "review",
+            "https://github.com/acme/widget/pull/42",
+            "--harness",
+            "claude",
+        ],
+    ));
+    let worktree = PathBuf::from(out.trim());
+    assert!(worktree.is_dir(), "worktree should exist: {out}");
+
+    eventually("review flow completes all three steps", || {
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        status.contains("status: reviewed").then_some(status)
+    });
+
+    let review_dir_1 = lune_state_dir
+        .join("reviews")
+        .join("acme")
+        .join("widget")
+        .join("42")
+        .join(&head1);
+    let illegal_md = fs::read_to_string(review_dir_1.join("illegal-states.md")).unwrap();
+    assert!(
+        illegal_md.contains("make retry attempt bounded"),
+        "{illegal_md}"
+    );
+    let thermo_md = fs::read_to_string(review_dir_1.join("thermo-nuclear.md")).unwrap();
+    assert!(thermo_md.contains("shift overflow"), "{thermo_md}");
+    let findings_md = fs::read_to_string(review_dir_1.join("findings.md")).unwrap();
+    assert!(
+        findings_md.contains("should we cap n or use checked_shl?"),
+        "{findings_md}"
+    );
+    let json_raw = fs::read_to_string(review_dir_1.join("review.json")).unwrap();
+    let report = lune_domain::reviews::ReviewReport::parse(&json_raw).unwrap();
+    assert_eq!(report.head_sha.as_str(), head1);
+    assert_eq!(report.findings.len(), 3);
+    assert_eq!(
+        report.findings[0].tag,
+        lune_domain::reviews::FindingTag::Comment
+    );
+
+    let triage_prompt = fs::read_to_string(&triage_prompts_log).unwrap();
+    assert!(triage_prompt.starts_with("/my-voice "), "{triage_prompt}");
+    assert!(
+        triage_prompt.contains("Add retry backoff"),
+        "{triage_prompt}"
+    );
+    assert!(
+        triage_prompt.contains("Retry transient errors"),
+        "{triage_prompt}"
+    );
+    assert!(
+        triage_prompt.contains("already raised: check n == 0"),
+        "{triage_prompt}"
+    );
+    assert!(
+        triage_prompt.contains("pub fn retry(n: u32)"),
+        "{triage_prompt}"
+    );
+    assert!(
+        triage_prompt.contains(&review_dir_1.join("illegal-states.md").display().to_string()),
+        "{triage_prompt}"
+    );
+    assert!(
+        triage_prompt.contains(&review_dir_1.join("thermo-nuclear.md").display().to_string()),
+        "{triage_prompt}"
+    );
+
+    let git_status = Command::new("git")
+        .current_dir(&worktree)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        git_status.stdout.is_empty(),
+        "worktree must remain clean: {}",
+        String::from_utf8_lossy(&git_status.stdout)
+    );
+    assert_eq!(head_oid(&worktree), head1);
+
+    fs::write(lune_state_dir.join("agent"), "claude\n").unwrap();
+    git(&up, &["checkout", "-q", "pr-42"]);
+    fs::write(
+        up.join("retry.rs"),
+        "pub fn retry(n: u32) -> u64 { 1_u64.checked_shl(n).unwrap_or(u64::MAX) }\n",
+    )
+    .unwrap();
+    git(&up, &["add", "retry.rs"]);
+    git(&up, &["commit", "-q", "-m", "Cap retry shift"]);
+    let head2 = head_oid(&up);
+    assert_ne!(head1, head2);
+    git(&up, &["update-ref", "refs/pull/42/head", &head2]);
+    git(&up, &["checkout", "-q", "main"]);
+    fs::write(&head_file, &head2).unwrap();
+
+    said(&lune(
+        &owned.host,
+        &main,
+        &["review", "https://github.com/acme/widget/pull/42"],
+    ));
+    eventually("second review completes on new head sha", || {
+        let dir2 = lune_state_dir
+            .join("reviews/acme/widget/42")
+            .join(&head2)
+            .join("review.json");
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        (dir2.is_file() && status.contains("status: reviewed")).then_some(())
+    });
+
+    let review_dir_2 = lune_state_dir.join("reviews/acme/widget/42").join(&head2);
+    let report2 = lune_domain::reviews::ReviewReport::parse(
+        &fs::read_to_string(review_dir_2.join("review.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report2.head_sha.as_str(), head2);
+    assert!(
+        review_dir_1.join("review.json").is_file(),
+        "first head's review folder stays intact"
+    );
+
+    let gh_calls = fs::read_to_string(state_dir.join("gh.log")).unwrap();
+    assert!(!gh_calls.contains("POST"), "{gh_calls}");
+    assert!(!gh_calls.contains("pr review"), "{gh_calls}");
+    assert!(!gh_calls.contains("pr comment"), "{gh_calls}");
+}
+
+#[test]
+fn lune_review_pauses_on_invalid_review_json_and_finishes_on_resume() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, _clone, main, head) = setup_review_pr_repo(&scratch);
+    let state_dir = scratch.join("fake-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let head_file = state_dir.join("head.sha");
+    fs::write(&head_file, &head).unwrap();
+    install_fake_review_gh(owned.host.bin(), &state_dir);
+
+    let lune_state_dir = owned.host.home.path().join(".local/state/lune");
+    let claude_script = format!(
+        r#"prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+head_sha=$(cat '{head_file}')
+review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
+mkdir -p "$review_dir"
+case "$prompt" in
+  "/make-illegal-states-unrepresentable "*)
+    printf '%s\n' '# Illegal states' > "$review_dir/illegal-states.md"
+    ;;
+  "/thermo-nuclear-review "*)
+    printf '%s\n' '# Thermo nuclear' > "$review_dir/thermo-nuclear.md"
+    ;;
+  "/my-voice "*)
+    printf '%s\n' '# Findings' > "$review_dir/findings.md"
+    printf '{{"head_sha":"%s","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"retry.rs","line":1,"side":"RIGHT","summary":"bug"}}]}}' "$head_sha" > "$review_dir/review.json"
+    ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-bad"}}'
+printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+"#,
+        head_file = head_file.display(),
+        lune_state = lune_state_dir.display(),
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    let out = said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "review",
+            "https://github.com/acme/widget/pull/42",
+            "--harness",
+            "claude",
+        ],
+    ));
+    let worktree = PathBuf::from(out.trim());
+
+    let paused = eventually("triage pauses on invalid review.json", || {
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        (status.contains("stage: 3/3 triage") && status.contains("non-empty draft body"))
+            .then_some(status)
+    });
+    assert!(paused.contains("status: step failed"), "{paused}");
+
+    let review_json = lune_state_dir
+        .join("reviews/acme/widget/42")
+        .join(&head)
+        .join("review.json");
+    fs::write(
+        &review_json,
+        format!(
+            r#"{{"head_sha":"{head}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"retry.rs","line":1,"side":"RIGHT","summary":"bug","body":"checked_shl?"}}]}}"#
+        ),
+    )
+    .unwrap();
+    said(&lune(&owned.host, &worktree, &["flow", "resume"]));
+    eventually("resumed review validates and finishes", || {
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        status.contains("status: reviewed").then_some(status)
+    });
+}

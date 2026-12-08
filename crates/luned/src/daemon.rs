@@ -2105,6 +2105,10 @@ impl Daemon for Host {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
+        enum ParsedStartEntry {
+            Ship(FlowEntry),
+            Review(lune_protocol::github::PullPage),
+        }
         let StartFlowRequest {
             on,
             worktree,
@@ -2126,13 +2130,35 @@ impl Daemon for Host {
             Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
         };
         let parsed_entry = match &entry {
-            Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
-                prompt: prompt.clone(),
-            },
-            Some(api::start_flow_request::Entry::PullRequest(())) => FlowEntry::PullRequest,
+            Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => {
+                ParsedStartEntry::Ship(FlowEntry::Implement {
+                    prompt: prompt.clone(),
+                })
+            }
+            Some(api::start_flow_request::Entry::PullRequest(())) => {
+                ParsedStartEntry::Ship(FlowEntry::PullRequest)
+            }
+            Some(api::start_flow_request::Entry::ReviewPullRequest(raw_url)) => {
+                let pr = lune_protocol::github::PullPage::parse(raw_url)
+                    .map_err(|why| InvalidRequest::new(format!("review_pull_request: {why}")))?;
+                if !pr.is_on_github() {
+                    return Err(InvalidRequest::new(format!(
+                        "review_pull_request: only github.com pull requests are supported, not {}",
+                        pr.url()
+                    ))
+                    .into());
+                }
+                if parsed_mode != lune_domain::flows::FlowMode::Unattended {
+                    return Err(InvalidRequest::new(
+                        "mode: a pull request review flow runs unattended",
+                    )
+                    .into());
+                }
+                ParsedStartEntry::Review(pr)
+            }
             None => {
                 return Err(InvalidRequest::new(
-                    "entry: say whether the flow implements a prompt or starts from the pull request",
+                    "entry: say whether the flow implements a prompt, starts from the pull request, or reviews a pull request",
                 )
                 .into());
             }
@@ -2154,14 +2180,25 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            flows::ops::check_start(&folder.dir, &parsed_entry).map_err(PreconditionFailed::new)?;
+            let flow_entry = match parsed_entry {
+                ParsedStartEntry::Ship(entry) => {
+                    flows::ops::check_start(&folder.dir, &entry)
+                        .map_err(PreconditionFailed::new)?;
+                    entry
+                }
+                ParsedStartEntry::Review(pr) => {
+                    let review = flows::ops::prepare_review_start(&folder.dir, pr)
+                        .map_err(PreconditionFailed::new)?;
+                    FlowEntry::ReviewPullRequest(review)
+                }
+            };
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
                 flow_name,
                 mode: parsed_mode,
                 harness: flow_harness,
-                entry: parsed_entry,
+                entry: flow_entry,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())

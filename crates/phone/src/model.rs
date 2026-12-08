@@ -796,7 +796,8 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
                 })
             }
             api::flow_summary::Status::Merged(()) => Ok(FlowState::Merged),
-            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowState::ReadyToMerge),
+            api::flow_summary::Status::ReadyToMerge(())
+            | api::flow_summary::Status::Reviewed(()) => Ok(FlowState::ReadyToMerge),
         };
     }
     let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
@@ -822,7 +823,7 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
             notice_dismissed: said.notice_dismissed,
         },
         FlowBadgeKind::Merged => FlowState::Merged,
-        FlowBadgeKind::ReadyToMerge => FlowState::ReadyToMerge,
+        FlowBadgeKind::ReadyToMerge | FlowBadgeKind::Reviewed => FlowState::ReadyToMerge,
     })
 }
 

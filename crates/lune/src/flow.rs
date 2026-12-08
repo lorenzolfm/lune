@@ -8,9 +8,10 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows;
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::{FlowRow, Project};
+use lune_protocol::github::PullPage;
 use luned::api::{
     ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
-    SetFlowLimitsRequest,
+    SetFlowLimitsRequest, StartFlowRequest,
 };
 
 use crate::agents;
@@ -226,6 +227,34 @@ fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUp
     Ok((dir, update))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowStart {
+    Ship {
+        mode: flows::FlowMode,
+        prompt: Option<String>,
+    },
+    Review {
+        pr: PullPage,
+    },
+}
+
+impl FlowStart {
+    #[must_use]
+    pub fn to_request(
+        &self,
+        worktree: WorktreeId,
+        harness: FlowHarness,
+        flow_name: Option<String>,
+    ) -> StartFlowRequest {
+        match self {
+            FlowStart::Ship { mode, prompt } => {
+                flows::start_request(worktree, *mode, harness, flow_name, prompt.clone())
+            }
+            FlowStart::Review { pr } => flows::start_review_request(worktree, harness, pr),
+        }
+    }
+}
+
 pub fn start_on(
     folder: &Path,
     worktree: WorktreeId,
@@ -235,6 +264,16 @@ pub fn start_on(
     prompt: Option<String>,
 ) -> Result<Option<FlowSummary>, String> {
     let request = flows::start_request(worktree, mode, harness, flow_name, prompt);
+    Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
+}
+
+pub fn start_review_on(
+    folder: &Path,
+    worktree: WorktreeId,
+    harness: FlowHarness,
+    pr: &PullPage,
+) -> Result<Option<FlowSummary>, String> {
+    let request = flows::start_review_request(worktree, harness, pr);
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
 }
 

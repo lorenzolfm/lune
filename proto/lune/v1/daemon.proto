@@ -1656,6 +1656,7 @@ enum FlowBadgeKind {
   FLOW_BADGE_KIND_MERGED = 4;
   FLOW_BADGE_KIND_READY_TO_MERGE = 5;
   FLOW_BADGE_KIND_CONFIRM_MERGE = 6;
+  FLOW_BADGE_KIND_REVIEWED = 7;
 }
 
 enum FlowPauseReason {
@@ -1722,6 +1723,7 @@ message FlowSummary {
     google.protobuf.Empty merged = 23;
     google.protobuf.Empty ready_to_merge = 24;
     google.protobuf.Empty stopping_take_over = 27;
+    google.protobuf.Empty reviewed = 28;
   }
   optional FlowStepLimits step_limits = 25;
   bool stopping_for_take_over = 26;
@@ -1741,6 +1743,7 @@ message StartFlowRequest {
   oneof entry {
     string implement_prompt = 6;
     google.protobuf.Empty pull_request = 7;
+    string review_pull_request = 8;
   }
 }
 

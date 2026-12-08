@@ -140,6 +140,38 @@ pub enum Command {
         harness: Option<start::StartHarness>,
     },
     #[command(
+        about = "Review a pull request from its GitHub link: open its worktree synced to head, \
+                 run /make-illegal-states-unrepresentable and /thermo-nuclear-review unattended, \
+                 then triage their findings and draft comments in /my-voice under lune's state \
+                 directory (nothing is edited, committed, pushed, or posted to GitHub; run in a \
+                 terminal of lune's, it takes the lune on that terminal to the worktree). With \
+                 `--ack`, read its current head commit from GitHub, warn if this worktree is on \
+                 another commit, and post a COMMENT review whose last line is `ACK <sha>` or \
+                 `utACK <sha>` once confirmed"
+    )]
+    Review {
+        #[arg(
+            long,
+            conflicts_with = "harness",
+            help = "Post an ACK (or utACK) COMMENT review with the pull request's current head commit"
+        )]
+        ack: bool,
+        #[arg(
+            value_name = "PR_LINK",
+            value_parser = luned::ack::parse_pull_link,
+            help = "The link of a pull request on GitHub, with or without its `https://`"
+        )]
+        link: PullPage,
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with = "ack",
+            help = "Agent harness: claude, pi, or agy (defaults to the harness picked last in \
+                    lune's menu; codex is not supported). Applies to this run only"
+        )]
+        harness: Option<crate::step::StepHarness>,
+    },
+    #[command(
         about = "Hand a task to an agent of another harness, in a view of its own, and say its \
                  answer. Run in a terminal of lune's, it opens the agent in a new view of that \
                  terminal's worktree, beside the view focused last, types the brief there, waits for the agent's turn to end, and \
@@ -376,25 +408,6 @@ pub enum Command {
         #[command(subcommand)]
         action: forward_cli::Action,
     },
-    #[command(
-        about = "Review a pull request from its GitHub link. With `--ack`, read its current head \
-                 commit from GitHub, warn if this worktree is on another commit, and post a \
-                 COMMENT review whose last line is `ACK <sha>` or `utACK <sha>` once confirmed"
-    )]
-    Review {
-        #[arg(
-            long,
-            required = true,
-            help = "Post an ACK (or utACK) COMMENT review with the pull request's current head commit"
-        )]
-        ack: bool,
-        #[arg(
-            value_name = "PR",
-            value_parser = luned::ack::parse_pull_link,
-            help = "The pull request's GitHub link, with or without `https://`"
-        )]
-        link: PullPage,
-    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -467,6 +480,13 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 }
             }
         }
+        Command::Review { ack, link, harness } => {
+            if *ack {
+                review_cli::run(link)
+            } else {
+                start::review(link.url(), *harness, folder)
+            }
+        }
         Command::Ask {
             words,
             to,
@@ -508,7 +528,6 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
-        Command::Review { ack: _, link } => review_cli::run(link),
     }
 }
 

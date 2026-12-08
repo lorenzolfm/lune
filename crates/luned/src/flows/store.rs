@@ -3,9 +3,12 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
-    FLOWS_MAX, FlowRegistry, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId, StepFailure,
+    FLOWS_MAX, FlowRegistry, GitOid, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId,
+    StepFailure,
 };
 use lune_domain::projects::WorktreeId;
+use lune_domain::reviews;
+use lune_protocol::github::PullPage;
 
 use crate::log;
 use crate::state;
@@ -31,6 +34,7 @@ const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 6);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 
 pub struct FlowStore {
+    state_dir: Option<PathBuf>,
     file: Option<PathBuf>,
     run_dir: Option<PathBuf>,
     pi_dir: Option<PathBuf>,
@@ -45,11 +49,13 @@ impl FlowStore {
                     file: Some(folder.join(FILE)),
                     run_dir: Some(folder.join(RUN_DIR)),
                     pi_dir: Some(folder.join(PI_DIR)),
+                    state_dir: Some(folder),
                 },
                 None,
             ),
             Err(unset) => (
                 FlowStore {
+                    state_dir: None,
                     file: None,
                     run_dir: None,
                     pi_dir: None,
@@ -63,6 +69,7 @@ impl FlowStore {
     #[must_use]
     pub fn at(folder: &Path) -> FlowStore {
         FlowStore {
+            state_dir: Some(folder.to_path_buf()),
             file: Some(folder.join(FILE)),
             run_dir: Some(folder.join(RUN_DIR)),
             pi_dir: Some(folder.join(PI_DIR)),
@@ -161,6 +168,15 @@ impl FlowStore {
         };
         fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         Ok(dir.clone())
+    }
+
+    pub fn review_dir(&self, pr: &PullPage, head_sha: &GitOid) -> Result<PathBuf, String> {
+        let Some(state_dir) = &self.state_dir else {
+            return Err("reviews have no state folder to keep their files in".to_owned());
+        };
+        let dir = reviews::review_dir(state_dir, pr, head_sha)?;
+        fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        Ok(dir)
     }
 
     pub fn clear_run_dir(&self) -> Result<usize, String> {

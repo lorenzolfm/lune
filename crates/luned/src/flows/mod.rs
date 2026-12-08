@@ -17,10 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
-    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, SessionId, StepFailure, StepLimits,
-    StepLimitsUpdate, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit, step_and_skill,
+    AgentStage, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry,
+    FlowEvent, FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSpec, FlowSummary, LateView,
+    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, ReviewContext,
+    ReviewStageCheck, SessionId, StepFailure, StepLimits, StepLimitsUpdate, StepSaid,
+    TakeOverConfirmed, TakeOverOpens, TerminalExit, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_protocol::env::MuxEnv;
@@ -502,6 +503,7 @@ fn entry_said(entry: &FlowEntry) -> &'static str {
     match entry {
         FlowEntry::Implement { .. } => "from a prompt",
         FlowEntry::PullRequest => "on its pull request",
+        FlowEntry::ReviewPullRequest(_) => "to review its pull request",
     }
 }
 
@@ -558,6 +560,7 @@ enum StepWork {
         dir: Dir,
         stage: AgentStage,
         pr_url: Option<PullPage>,
+        review: Option<Box<(ReviewContext, PathBuf)>>,
     },
     FreshHelper(String),
     Continue {
@@ -571,6 +574,7 @@ enum StepPrompt {
         dir: Dir,
         stage: AgentStage,
         pr_url: Option<PullPage>,
+        review: Option<Box<(ReviewContext, PathBuf)>>,
     },
     Text(String),
 }
@@ -578,9 +582,20 @@ enum StepPrompt {
 impl StepPrompt {
     fn texts(self, harness: FlowHarness) -> (String, Option<String>) {
         match self {
-            StepPrompt::Stage { dir, stage, pr_url } => {
-                ops::stage_prompts(&dir, harness, &stage, pr_url.as_ref())
-            }
+            StepPrompt::Stage {
+                dir,
+                stage,
+                pr_url,
+                review,
+            } => ops::stage_prompts(
+                &dir,
+                harness,
+                &stage,
+                pr_url.as_ref(),
+                review
+                    .as_deref()
+                    .map(|(ctx, review_dir)| (ctx, review_dir.as_path())),
+            ),
             StepPrompt::Text(prompt) => (prompt, None),
         }
     }
@@ -888,22 +903,45 @@ impl Actor {
         if self.opens_a_step(worktree) {
             return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
         }
-        let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
-        let Some(spec) = self.config.get(name).cloned() else {
-            return Err(format!("unknown flow {name:?}"));
-        };
-        let stages: Vec<&str> = spec
-            .stages
-            .iter()
-            .map(|stage| stage.label.as_str())
-            .collect();
+        let (name, spec, stage_labels): (&str, FlowSpec, Vec<String>) =
+            if let FlowEntry::ReviewPullRequest(review) = &entry {
+                self.store.review_dir(&review.pr, &review.head_sha)?;
+                let default_policy = self
+                    .config
+                    .get(FLOW_NAME_DEFAULT)
+                    .map_or_else(lune_domain::flows::FlowPolicy::default_policy, |s| {
+                        s.policy.clone()
+                    });
+                let mut spec = FlowSpec::default_spec();
+                spec.policy = default_policy;
+                (
+                    FLOW_NAME_REVIEW,
+                    spec,
+                    vec![
+                        "illegal-states".to_owned(),
+                        "thermo-nuclear".to_owned(),
+                        "triage".to_owned(),
+                    ],
+                )
+            } else {
+                let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
+                let Some(spec) = self.config.get(name).cloned() else {
+                    return Err(format!("unknown flow {name:?}"));
+                };
+                let labels = spec
+                    .stages
+                    .iter()
+                    .map(|stage| stage.label.clone())
+                    .collect();
+                (name, spec, labels)
+            };
         let started = format!(
             "{name} starts {} {}, on {}, through {}; a step without you stops when it prints \
              nothing for {}s, or after {}s",
             mode_word(mode),
             entry_said(&entry),
             harness.program(),
-            stages.join(", "),
+            stage_labels.join(", "),
             spec.policy.step_idle.secs(),
             spec.policy.step_timeout.secs(),
         );
@@ -1655,6 +1693,23 @@ impl Actor {
                         .registry
                         .get(worktree)
                         .and_then(|run| run.last_pr_url().cloned());
+                    let review_ctx = self
+                        .registry
+                        .get(worktree)
+                        .and_then(|run| run.review().cloned());
+                    let review = match review_ctx {
+                        Some(ctx) => match self.store.review_dir(&ctx.pr, &ctx.head_sha) {
+                            Ok(review_dir) => Some(Box::new((ctx, review_dir))),
+                            Err(why) => {
+                                self.close_step_view(replaces);
+                                self.dirty = true;
+                                return self
+                                    .registry
+                                    .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                            }
+                        },
+                        None => None,
+                    };
                     let dir = match self.worktree_dir(worktree) {
                         Ok(dir) => dir,
                         Err(why) => {
@@ -1665,7 +1720,12 @@ impl Actor {
                                 .handle(worktree, FlowEvent::ViewOpenFailed { why });
                         }
                     };
-                    StepWork::FreshStage { dir, stage, pr_url }
+                    StepWork::FreshStage {
+                        dir,
+                        stage,
+                        pr_url,
+                        review,
+                    }
                 };
                 let step = UnattendedStep {
                     opening: Opening {
@@ -1777,6 +1837,40 @@ impl Actor {
                     move || {
                         let result = match dir {
                             Ok(dir) => ops::check_stage_post_conditions(&dir, require_open_pr),
+                            Err(why) => Err(lune_domain::flows::StageGateFailure::Failed(why)),
+                        };
+                        FlowEvent::StagePostConditionsChecked(result)
+                    },
+                )
+            }
+            FlowEffect::CheckReviewStage {
+                worktree,
+                review,
+                check,
+            } => {
+                let generation = self.current_generation(worktree);
+                let review_dir = self.store.review_dir(&review.pr, &review.head_sha);
+                let text_out = self
+                    .step_files
+                    .get(&worktree)
+                    .and_then(|run| run.files.text_out.clone());
+                self.spawn_worker(
+                    worktree,
+                    generation,
+                    WorkerReport::Operation,
+                    worker_tx,
+                    move || {
+                        let result = match review_dir {
+                            Ok(review_dir) => match check {
+                                ReviewStageCheck::Audit(artifact) => ops::check_review_audit(
+                                    &review_dir,
+                                    artifact,
+                                    text_out.as_deref(),
+                                ),
+                                ReviewStageCheck::Triage => {
+                                    ops::check_review_triage(&review_dir, &review.head_sha)
+                                }
+                            },
                             Err(why) => Err(lune_domain::flows::StageGateFailure::Failed(why)),
                         };
                         FlowEvent::StagePostConditionsChecked(result)
@@ -2004,10 +2098,34 @@ impl Actor {
         self.cleanup_step_files(worktree);
         self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
         let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
-        let (prompt, resume_session) = match work {
-            StepWork::FreshStage { dir, stage, pr_url } => {
-                (StepPrompt::Stage { dir, stage, pr_url }, None)
+        let wants_text_out = matches!(
+            &work,
+            StepWork::FreshStage {
+                stage: AgentStage::AuditPullRequest { .. },
+                ..
             }
+        ) || (matches!(&work, StepWork::Continue { .. })
+            && self.registry.get(worktree).is_some_and(|run| {
+                matches!(
+                    run.current_stage().kind,
+                    lune_domain::flows::RunStageKind::Agent(AgentStage::AuditPullRequest { .. })
+                )
+            }));
+        let (prompt, resume_session) = match work {
+            StepWork::FreshStage {
+                dir,
+                stage,
+                pr_url,
+                review,
+            } => (
+                StepPrompt::Stage {
+                    dir,
+                    stage,
+                    pr_url,
+                    review,
+                },
+                None,
+            ),
             StepWork::FreshHelper(prompt) => (StepPrompt::Text(prompt), None),
             StepWork::Continue { prompt, session } => (StepPrompt::Text(prompt), Some(session)),
         };
@@ -2037,6 +2155,7 @@ impl Actor {
             failure_out: run_dir.join(format!("failure-{stamp}.json")),
             stop: run_dir.join(format!("stop-{stamp}")),
             output: run_dir.join(format!("output-{stamp}.txt")),
+            text_out: wants_text_out.then(|| run_dir.join(format!("text-{stamp}.md"))),
         };
         let opening_line = match runner.resumed_session() {
             Some(session_id) => format!(
