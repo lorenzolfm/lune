@@ -122,7 +122,10 @@ impl DaemonError {
             )
             | DaemonError::Flows(flows::Unreached::Stopped | flows::Unreached::TimedOut)
             | DaemonError::Hardware(
-                hardware::Unread::CpuNotANumber(_) | hardware::Unread::NoMemory,
+                hardware::Unread::CpuNotANumber(_)
+                | hardware::Unread::NoMemory
+                | hardware::Unread::Disk(_)
+                | hardware::Unread::NoDisk,
             )
             | DaemonError::Relay(Unrelayed::Unreached(_)) => ErrorCode::Unavailable,
 
@@ -1122,6 +1125,16 @@ mod tests {
                 hardware::Unread::NoMemory.into(),
                 Code::Unavailable,
                 "the machine has no memory to read".to_owned(),
+            ),
+            (
+                hardware::Unread::Disk("permission denied".to_owned()).into(),
+                Code::Unavailable,
+                "the disk use was not read: permission denied".to_owned(),
+            ),
+            (
+                hardware::Unread::NoDisk.into(),
+                Code::Unavailable,
+                "the machine has no disk space to read".to_owned(),
             ),
             (
                 Unrelayed::Full.into(),

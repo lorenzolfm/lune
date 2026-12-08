@@ -171,7 +171,7 @@ frames from lune-mux itself. For one on another machine, and for the phone,
 luned relays them (`Frames`).
 
 The hardware in use on the status bar comes another way too. Every 3s, lune
-asks luned for the share of CPU and memory in use on the machine it shows
+asks luned for the share of CPU, memory and disk in use on the machine it shows
 (`Hardware`). For another machine, luned asks that machine's luned over the
 bridge. A luned reads its machine only when asked, so the reading costs nothing
 while no lune shows it.

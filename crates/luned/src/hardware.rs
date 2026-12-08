@@ -1,10 +1,14 @@
+use std::env;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_protocol::telemetry::UsedPermille;
+use rustix::fs::StatVfs;
+use rustix::io::Errno;
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, MemoryRefreshKind, System};
 
 use crate::api;
@@ -17,6 +21,8 @@ const _: () = assert!(MINIMUM_CPU_UPDATE_INTERVAL.as_millis() < SPAN_MAX.as_mill
 pub enum Unread {
     CpuNotANumber(String),
     NoMemory,
+    Disk(String),
+    NoDisk,
 }
 
 impl fmt::Display for Unread {
@@ -24,6 +30,8 @@ impl fmt::Display for Unread {
         match self {
             Unread::CpuNotANumber(busy) => write!(f, "the cpu use read, {busy}, is no number"),
             Unread::NoMemory => f.write_str("the machine has no memory to read"),
+            Unread::Disk(why) => write!(f, "the disk use was not read: {why}"),
+            Unread::NoDisk => f.write_str("the machine has no disk space to read"),
         }
     }
 }
@@ -34,6 +42,7 @@ impl std::error::Error for Unread {}
 pub struct Use {
     pub cpu: UsedPermille,
     pub memory: UsedPermille,
+    pub disk: Option<UsedPermille>,
 }
 
 impl Use {
@@ -42,6 +51,7 @@ impl Use {
         api::HardwareResponse {
             cpu_permille: u32::from(self.cpu.get()),
             memory_permille: u32::from(self.memory.get()),
+            disk_permille: self.disk.map(|disk| u32::from(disk.get())),
         }
     }
 
@@ -53,6 +63,10 @@ impl Use {
         Ok(Use {
             cpu: permille("cpu", said.cpu_permille)?,
             memory: permille("memory", said.memory_permille)?,
+            disk: said
+                .disk_permille
+                .map(|disk| permille("disk", disk))
+                .transpose()?,
         })
     }
 }
@@ -116,7 +130,51 @@ fn measure(system: &mut System) -> Result<Use, Unread> {
     let memory = NonZeroU64::new(system.total_memory())
         .map(|total| UsedPermille::of_ratio(system.used_memory(), total))
         .ok_or(Unread::NoMemory)?;
-    Ok(Use { cpu, memory })
+    let disk = read_disk()?;
+    Ok(Use {
+        cpu,
+        memory,
+        disk: Some(disk),
+    })
+}
+
+fn read_disk() -> Result<UsedPermille, Unread> {
+    let stat = stat_disk(home_dir().as_deref())?;
+    disk_permille(stat.f_blocks, stat.f_bfree, stat.f_bavail).ok_or(Unread::NoDisk)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn stat_disk(home: Option<&Path>) -> Result<StatVfs, Unread> {
+    if let Some(home) = home {
+        assert!(
+            home.is_absolute(),
+            "home directory for disk stat is absolute"
+        );
+        match rustix::fs::statvfs(home) {
+            Ok(stat) => return Ok(stat),
+            Err(Errno::NOENT | Errno::NOTDIR) => {}
+            Err(err) => return Err(Unread::Disk(err.to_string())),
+        }
+    }
+    rustix::fs::statvfs("/").map_err(|err| Unread::Disk(err.to_string()))
+}
+
+fn disk_permille(blocks: u64, free: u64, available: u64) -> Option<UsedPermille> {
+    let free = free.min(blocks);
+    let available = available.min(free);
+    let used = blocks - free;
+    let usable = used
+        .checked_add(available)
+        .expect("used plus non-root available blocks stays within total blocks");
+    assert!(used <= usable);
+    assert!(usable <= blocks);
+    let usable = NonZeroU64::new(usable)?;
+    Some(UsedPermille::of_ratio(used, usable))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,19 +207,43 @@ mod tests {
 
     #[test]
     fn a_use_crosses_the_wire_whole_and_one_over_the_full_share_is_refused() {
-        let used = Use {
-            cpu: permille(123),
-            memory: permille(1000),
-        };
-        assert_eq!(Use::parse_api(&used.to_api()), Ok(used));
-        let over = api::HardwareResponse {
+        for disk in [Some(permille(750)), None] {
+            let used = Use {
+                cpu: permille(123),
+                memory: permille(1000),
+                disk,
+            };
+            assert_eq!(Use::parse_api(&used.to_api()), Ok(used));
+        }
+        let over_cpu = api::HardwareResponse {
             cpu_permille: 1001,
             memory_permille: 0,
+            disk_permille: None,
         };
         assert_eq!(
-            Use::parse_api(&over),
+            Use::parse_api(&over_cpu),
             Err("its cpu use, 1001‰, is over 1000‰".to_owned())
         );
+        let over_disk = api::HardwareResponse {
+            cpu_permille: 0,
+            memory_permille: 0,
+            disk_permille: Some(1001),
+        };
+        assert_eq!(
+            Use::parse_api(&over_disk),
+            Err("its disk use, 1001‰, is over 1000‰".to_owned())
+        );
+    }
+
+    #[test]
+    fn disk_share_counts_only_usable_non_root_space_and_rejects_empty_filesystems() {
+        assert_eq!(disk_permille(1000, 300, 250), Some(permille(737)));
+        assert_eq!(disk_permille(1000, 50, 0), Some(UsedPermille::FULL));
+        assert_eq!(disk_permille(1000, 1000, 1000), Some(UsedPermille::ZERO));
+        assert_eq!(disk_permille(0, 0, 0), None);
+        assert_eq!(disk_permille(100, 100, 0), None);
+        assert_eq!(disk_permille(100, 120, 150), Some(UsedPermille::ZERO));
+        assert_eq!(disk_permille(100, 40, 80), Some(permille(600)));
     }
 
     #[test]
@@ -185,5 +267,9 @@ mod tests {
     fn this_machine_s_use_is_read() {
         let used = Gauge::default().read().unwrap();
         assert_ne!(used.memory, UsedPermille::ZERO);
+        assert!(used.disk.is_some());
+        let missing = Path::new("/nonexistent-lune-disk-probe");
+        let fallback = stat_disk(Some(missing)).unwrap();
+        assert!(disk_permille(fallback.f_blocks, fallback.f_bfree, fallback.f_bavail).is_some());
     }
 }

@@ -127,6 +127,7 @@ mod tests {
         Use {
             cpu: UsedPermille::try_new(cpu).unwrap(),
             memory: UsedPermille::try_new(memory).unwrap(),
+            disk: Some(UsedPermille::try_new(640).unwrap()),
         }
     }
 
