@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
@@ -711,21 +712,20 @@ command = ["nvim", "-S", { under = "~/sessions" }]
 
 struct FailingNvimFixture {
     owned: Owned,
-    work: PathBuf,
-    work_canon: PathBuf,
-    sess_file: PathBuf,
+    work_directory: PathBuf,
+    session_file: PathBuf,
     runs_file: PathBuf,
 }
 
 fn setup_failing_nvim() -> FailingNvimFixture {
     let owned = Owned::new();
-    let work = owned.host.home.path().join("work");
-    let sessions_dir = owned.host.home.path().join("sessions");
-    fs::create_dir_all(&work).unwrap();
-    fs::create_dir_all(&sessions_dir).unwrap();
-    let work_canon = fs::canonicalize(&work).unwrap();
-    let sess_file = fs::canonicalize(&sessions_dir).unwrap().join("s.vim");
-    fs::write(&sess_file, "s").unwrap();
+    let work_path = owned.host.home.path().join("work");
+    let sessions_directory = owned.host.home.path().join("sessions");
+    fs::create_dir_all(&work_path).unwrap();
+    fs::create_dir_all(&sessions_directory).unwrap();
+    let work_directory = fs::canonicalize(&work_path).unwrap();
+    let session_file = fs::canonicalize(&sessions_directory).unwrap().join("s.vim");
+    fs::write(&session_file, "s").unwrap();
 
     write_config(
         &owned,
@@ -769,19 +769,27 @@ command = ["nvim", "-S", { under = "~/sessions" }]
     fs::write(&fake_nvim, nvim_js).unwrap();
     fs::set_permissions(&fake_nvim, fs::Permissions::from_mode(0o755)).unwrap();
 
+    assert!(work_directory.is_dir());
+    assert!(work_directory.is_absolute());
+    assert!(session_file.is_file());
+    assert!(!runs_file.exists());
+
     FailingNvimFixture {
         owned,
-        work,
-        work_canon,
-        sess_file,
+        work_directory,
+        session_file,
         runs_file,
     }
 }
 
 fn explicit_cwd(record: &api::ResumeRecordInfo) -> Option<&str> {
     match &record.cwd {
-        Some(api::resume_record_info::Cwd::ExplicitCwd(dir)) => Some(dir.as_str()),
-        _ => None,
+        Some(api::resume_record_info::Cwd::ExplicitCwd(dir)) => {
+            assert_ne!(dir, "");
+            assert!(Path::new(dir).is_absolute());
+            Some(dir.as_str())
+        }
+        Some(api::resume_record_info::Cwd::InferredCwd(_)) | None => None,
     }
 }
 
@@ -789,12 +797,15 @@ fn explicit_cwd(record: &api::ResumeRecordInfo) -> Option<&str> {
 fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
     {
         let mut fixture = setup_failing_nvim();
-        let ephemeral = fixture.owned.host.home.path().join("ephemeral");
-        fs::create_dir_all(&ephemeral).unwrap();
-        let eph_canon = fs::canonicalize(&ephemeral).unwrap();
+        let ephemeral_path = fixture.owned.host.home.path().join("ephemeral");
+        fs::create_dir_all(&ephemeral_path).unwrap();
+        let ephemeral_directory = fs::canonicalize(&ephemeral_path).unwrap();
+        let expected_cwd = ephemeral_directory
+            .to_str()
+            .expect("canonical ephemeral directory is valid UTF-8");
 
-        let wt = open_worktree(&fixture.owned, &fixture.work);
-        let mut shown = Shown::new(&fixture.owned.host, &fixture.owned.runtime, wt);
+        let worktree = open_worktree(&fixture.owned, &fixture.work_directory);
+        let mut shown = Shown::new(&fixture.owned.host, &fixture.owned.runtime, worktree);
         let key = shown.open_shell();
 
         run_in_shell(
@@ -802,8 +813,8 @@ fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
             key,
             &format!(
                 "nvim --emit '{}' '{}'",
-                fixture.sess_file.display(),
-                eph_canon.display()
+                fixture.session_file.display(),
+                expected_cwd
             ),
         );
         eventually("ephemeral-cwd record saved", || {
@@ -813,12 +824,16 @@ fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
                 .first()?
                 .records
                 .first()
-                .filter(|r| is_saved(r) && explicit_cwd(r) == eph_canon.to_str())
+                .filter(|r| {
+                    r.persistence() == ResumePersistence::Saved
+                        && explicit_cwd(r) == Some(expected_cwd)
+                })
                 .map(|_| ())
         });
 
-        fs::remove_dir_all(&ephemeral).unwrap();
-        let _laid2 = kill_and_restore(&mut fixture.owned.mux, &mut shown);
+        fs::remove_dir_all(&ephemeral_directory).unwrap();
+        let restored = kill_and_restore(&mut fixture.owned.mux, &mut shown);
+        assert_eq!(restored.views.len(), 1);
         eventually("missing explicit cwd skipped", || {
             logged(&fixture.owned)
                 .contains("reason=dir_gone")
@@ -832,8 +847,12 @@ fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
 
     {
         let mut fixture = setup_failing_nvim();
-        let wt = open_worktree(&fixture.owned, &fixture.work);
-        let mut shown = Shown::new(&fixture.owned.host, &fixture.owned.runtime, wt);
+        let expected_cwd = fixture
+            .work_directory
+            .to_str()
+            .expect("canonical work directory is valid UTF-8");
+        let worktree = open_worktree(&fixture.owned, &fixture.work_directory);
+        let mut shown = Shown::new(&fixture.owned.host, &fixture.owned.runtime, worktree);
         let key = shown.open_shell();
 
         run_in_shell(
@@ -841,8 +860,8 @@ fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
             key,
             &format!(
                 "nvim --emit '{}' '{}'",
-                fixture.sess_file.display(),
-                fixture.work_canon.display()
+                fixture.session_file.display(),
+                expected_cwd
             ),
         );
         eventually("failing-resume record saved", || {
@@ -854,29 +873,45 @@ fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
                 .first()
                 .filter(|r| {
                     r.persistence() == ResumePersistence::Saved
-                        && explicit_cwd(r) == fixture.work_canon.to_str()
+                        && explicit_cwd(r) == Some(expected_cwd)
                 })
                 .map(|_| ())
         });
 
-        let _laid2 = kill_and_restore(&mut fixture.owned.mux, &mut shown);
-        eventually("first resume ran once and failed", || {
-            fs::read_to_string(&fixture.runs_file)
-                .ok()
-                .filter(|s| s.lines().count() == 1)
-        });
+        let first_restored = kill_and_restore(&mut fixture.owned.mux, &mut shown);
+        assert_eq!(first_restored.views.len(), 1);
+        eventually(
+            "first resume ran once and failed",
+            || match fs::read_to_string(&fixture.runs_file) {
+                Ok(contents) => {
+                    let run_count = contents.lines().count();
+                    if run_count > 0 {
+                        assert_eq!(
+                            run_count, 1,
+                            "first restore must run resume program exactly once"
+                        );
+                        Some(())
+                    } else {
+                        None
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => panic!("failed to read {}: {err}", fixture.runs_file.display()),
+            },
+        );
 
-        let _laid3 = kill_and_restore(&mut fixture.owned.mux, &mut shown);
+        let second_restored = kill_and_restore(&mut fixture.owned.mux, &mut shown);
+        assert_eq!(second_restored.views.len(), 1);
         eventually("second restore skips because already_tried", || {
             logged(&fixture.owned)
                 .contains("reason=already_tried")
                 .then_some(())
         });
-        let count = fs::read_to_string(&fixture.runs_file)
+        let run_count = fs::read_to_string(&fixture.runs_file)
             .unwrap()
             .lines()
             .count();
-        assert_eq!(count, 1, "failed resume must never retry automatically");
+        assert_eq!(run_count, 1, "failed resume must never retry automatically");
     }
 }
 

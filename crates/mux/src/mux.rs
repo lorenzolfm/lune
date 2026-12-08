@@ -1671,9 +1671,12 @@ pub(crate) mod tests {
         let pid = ProcessId::new(key.id.said()).expect("terminal id is a valid test pid");
         let (control, placing, stand_in) = wake.terminal(size());
         let terminal = Terminal::running(key.made, tag(), size(), cwd("/"), pid, ends, control);
-        let placed = reserved.place(Ok((terminal, placing))).unwrap();
+        let placed = reserved
+            .place(Ok((terminal, placing)))
+            .expect("stand-in terminal places into live mux");
         assert_eq!(placed, key);
         assert_eq!(stand_in.take_placed(), PlacedState::Signalled);
+        assert!(!stand_in.is_closed());
         (key, stand_in)
     }
 
@@ -2153,6 +2156,7 @@ pub(crate) mod tests {
             ),
             AfterExit::Holds
         );
+        assert!(!stand_in.is_closed());
         assert!(watched.has_changed().unwrap());
         let listed = watched.borrow_and_update().clone();
         let Listed::Holds(listing) = listed else {
@@ -2212,6 +2216,7 @@ pub(crate) mod tests {
             AfterExit::Closed
         );
         assert!(closing_stand_in.is_closed());
+        assert!(!keeper_stand_in.is_closed());
         assert!(watched.has_changed().unwrap());
         let Listed::Holds(listing) = watched.borrow_and_update().clone() else {
             panic!("keeper holds the mux open");
