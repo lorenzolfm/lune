@@ -2325,18 +2325,14 @@ impl Daemon for Host {
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
         let parsed_reason = StepSaid::parse(&reason).map_err(InvalidRequest::new)?;
-        let parsed_stamp = step_stamp
-            .as_deref()
-            .map(StepStamp::parse)
-            .transpose()
-            .map_err(InvalidRequest::new)?;
+        let parsed_stamp = StepStamp::parse(&step_stamp).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .report_flow_step(ReportFlowStepRequest {
                     on: None,
                     worktree,
                     reason: parsed_reason.as_str().to_owned(),
-                    step_stamp: parsed_stamp.as_ref().map(|stamp| stamp.as_str().to_owned()),
+                    step_stamp: parsed_stamp.as_str().to_owned(),
                 })
                 .await;
         }

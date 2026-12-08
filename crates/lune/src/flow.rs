@@ -537,6 +537,22 @@ fn set_limits(
     Ok(())
 }
 
+fn parse_step_stamp_env(raw: Result<String, env::VarError>) -> Result<flows::StepStamp, String> {
+    let raw = match raw {
+        Ok(raw) => raw,
+        Err(env::VarError::NotPresent) => {
+            return Err(format!(
+                "`lune flow report` only runs inside an unattended flow step ({} is not set)",
+                flows::STEP_STAMP_ENV
+            ));
+        }
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(format!("{} is not valid UTF-8", flows::STEP_STAMP_ENV));
+        }
+    };
+    flows::StepStamp::parse(&raw).map_err(|why| format!("invalid {}: {why}", flows::STEP_STAMP_ENV))
+}
+
 fn report_step(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
@@ -544,17 +560,15 @@ fn report_step(
     dir: Option<&Path>,
     reason: &flows::StepSaid,
 ) -> Result<(), String> {
+    let step_stamp = parse_step_stamp_env(env::var(flows::STEP_STAMP_ENV))?;
     let projects = worktrees::kept(folder)?;
     let worktree = resolve_worktree(&projects, dir)?;
     let folders = Folders::of(&projects);
-    let step_stamp = env::var(flows::STEP_STAMP_ENV)
-        .ok()
-        .filter(|raw| !raw.is_empty());
     let request = ReportFlowStepRequest {
         on: None,
         worktree: worktree.get(),
         reason: reason.as_str().to_owned(),
-        step_stamp,
+        step_stamp: step_stamp.as_str().to_owned(),
     };
     let response = tasks
         .block_on(daemon.report_flow_step(luned::ANSWER, request))
@@ -894,5 +908,17 @@ mod tests {
             idle_secs: None,
         };
         assert!(resolve_action(&status_with_extra).is_err());
+
+        assert!(parse_step_stamp_env(Err(env::VarError::NotPresent)).is_err());
+        assert!(
+            parse_step_stamp_env(Err(env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad"
+            ))))
+            .is_err()
+        );
+        assert!(parse_step_stamp_env(Ok(String::new())).is_err());
+        assert!(parse_step_stamp_env(Ok("not-a-stamp".to_owned())).is_err());
+        let valid = parse_step_stamp_env(Ok("42-7-3".to_owned())).unwrap();
+        assert_eq!(valid.as_str(), "42-7-3");
     }
 }

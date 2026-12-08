@@ -324,21 +324,36 @@ pub fn write_step_report(path: &Path, reason: &StepSaid) -> Result<(), String> {
         encoded.len() <= STEP_FAILURE_BYTES_MAX,
         "a step report fits the step failure bound"
     );
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     assert_ne!(tmp, path, "temp report file differs from destination");
+    let mut linked = false;
     let write_result = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(encoded.as_bytes())?;
         file.sync_all()?;
         fs::hard_link(&tmp, path)?;
-        if let Some(parent) = path.parent() {
+        linked = true;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             File::open(parent)?.sync_all()?;
         }
         Ok(())
     })();
+    if write_result.is_err() && linked {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                log::say(&format!("flows cleanup {}: {error}", path.display()));
+            }
+        }
+    }
     match fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}

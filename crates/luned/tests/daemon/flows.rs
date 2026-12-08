@@ -1334,6 +1334,12 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
              if LUNE_FLOW_STEP_STAMP=\"$old_stamp\" lune flow report \"stale report from stage 1\"; then\n\
                exit 98\n\
              fi\n\
+             if LUNE_FLOW_STEP_STAMP=\"\" lune flow report \"empty stamp bypass\"; then\n\
+               exit 96\n\
+             fi\n\
+             if env -u LUNE_FLOW_STEP_STAMP lune flow report \"unset stamp bypass\"; then\n\
+               exit 95\n\
+             fi\n\
              lune flow report \"missing cargo clippy component\" || exit 99\n\
              ;;\n\
            *)\n\
@@ -1390,7 +1396,20 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     let refused = lune(&owned.host, &feat, &["flow", "report", "too late"]);
     assert!(
         !refused.status.success(),
-        "reporting on a paused flow must be refused"
+        "reporting without LUNE_FLOW_STEP_STAMP must be refused"
+    );
+    let stage1_stamp = fs::read_to_string(&stamp_file).unwrap();
+    let mut paused_report = owned.host.vars().command(&LUNE);
+    luned::local_git(&mut paused_report);
+    let refused_paused = paused_report
+        .current_dir(&feat)
+        .env(lune_domain::flows::STEP_STAMP_ENV, &stage1_stamp)
+        .args(["flow", "report", "too late"])
+        .output()
+        .unwrap();
+    assert!(
+        !refused_paused.status.success(),
+        "reporting on a paused flow with its prior stamp must be refused"
     );
 
     said(&lune(&owned.host, &feat, &["flow", "skip"]));

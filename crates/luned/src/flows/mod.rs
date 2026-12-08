@@ -177,7 +177,7 @@ pub enum Command {
         worktree: WorktreeId,
         folder: Rooted,
         reason: StepSaid,
-        step_stamp: Option<StepStamp>,
+        step_stamp: StepStamp,
         answer: oneshot::Sender<Result<api::ReportFlowStepResponse, String>>,
     },
     List {
@@ -1176,14 +1176,13 @@ impl Actor {
         &mut self,
         worktree: WorktreeId,
         reason: &StepSaid,
-        step_stamp: Option<&StepStamp>,
+        step_stamp: &StepStamp,
     ) -> Result<api::ReportFlowStepResponse, String> {
         self.read_session_file_for(worktree);
-        if let Some(supplied) = step_stamp
-            && self
-                .step_files
-                .get(&worktree)
-                .is_none_or(|run| run.stamp != *supplied)
+        if self
+            .step_files
+            .get(&worktree)
+            .is_none_or(|run| run.stamp != *step_stamp)
         {
             let why =
                 "step report does not match the currently running step on this flow".to_owned();
@@ -1498,7 +1497,7 @@ impl Actor {
                         self.say(worktree, &format!("report refused: {why}"));
                         Err(why)
                     }
-                    Seen::Known => self.report_flow_step(worktree, &reason, step_stamp.as_ref()),
+                    Seen::Known => self.report_flow_step(worktree, &reason, &step_stamp),
                 };
                 let _caller_dropped = answer.send(result);
             }
@@ -5084,7 +5083,7 @@ mod tests {
                 .report_flow_step(
                     wt(1),
                     &StepSaid::parse("stale step report").unwrap(),
-                    Some(&stale_stamp),
+                    &stale_stamp,
                 )
                 .is_err(),
             "a report from a stale step stamp must be refused"
@@ -5097,7 +5096,7 @@ mod tests {
                 .report_flow_step(
                     wt(1),
                     &StepSaid::parse("blocked while unreadable").unwrap(),
-                    Some(&stamp),
+                    &stamp,
                 )
                 .is_err(),
             "reporting while persistence is blocked must fail and revert"
@@ -5110,10 +5109,7 @@ mod tests {
         h.actor.persist_blocked = false;
 
         let reason = StepSaid::parse("gh login expired").unwrap();
-        let response = h
-            .actor
-            .report_flow_step(wt(1), &reason, Some(&stamp))
-            .unwrap();
+        let response = h.actor.report_flow_step(wt(1), &reason, &stamp).unwrap();
         assert_eq!(response.step_name, "tigerstyle");
         assert_eq!(response.reason, "gh login expired");
         assert_eq!(
@@ -5125,9 +5121,7 @@ mod tests {
             Some(lune_domain::flows::StepReport::new(reason.clone()))
         );
         assert!(
-            h.actor
-                .report_flow_step(wt(1), &reason, Some(&stamp))
-                .is_ok(),
+            h.actor.report_flow_step(wt(1), &reason, &stamp).is_ok(),
             "repeating the exact same report is idempotent"
         );
         assert!(
@@ -5135,7 +5129,7 @@ mod tests {
                 .report_flow_step(
                     wt(1),
                     &StepSaid::parse("conflicting second report").unwrap(),
-                    Some(&stamp),
+                    &stamp,
                 )
                 .is_err(),
             "a conflicting second report on the same step must be refused"
@@ -5182,11 +5176,7 @@ mod tests {
 
         let err = h
             .actor
-            .report_flow_step(
-                wt(1),
-                &StepSaid::parse("gh login expired").unwrap(),
-                Some(&stamp),
-            )
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
             .unwrap_err();
         assert!(err.contains("step report file not written"), "{err}");
         assert!(
