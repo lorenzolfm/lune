@@ -194,47 +194,47 @@ const CLAUDE_REVIEW_DISALLOWED_TOOLS: &str = "Edit,NotebookEdit,\
         .required(true)
         .args(["prompt", "prompt_file"])
 ))]
-pub struct StepArgs {
+pub(crate) struct StepArgs {
     #[arg(long, value_enum)]
-    pub harness: StepHarness,
+    harness: StepHarness,
     #[arg(long)]
-    pub stage: String,
+    stage: String,
     #[arg(long)]
-    pub prompt: Option<String>,
+    prompt: Option<String>,
     #[arg(long, value_name = "PATH")]
-    pub prompt_file: Option<PathBuf>,
+    prompt_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
-    pub pi_session: Option<PathBuf>,
+    pi_session: Option<PathBuf>,
     #[arg(
         long = "resume",
         value_name = "SESSION_ID",
         conflicts_with = "pi_session"
     )]
-    pub resume_session: Option<String>,
+    resume_session: Option<String>,
     #[arg(long, value_name = "PATH")]
-    pub session_out: Option<PathBuf>,
+    session_out: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
-    pub failure_out: Option<PathBuf>,
+    failure_out: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
-    pub stop_file: Option<PathBuf>,
+    stop_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
-    pub output_file: Option<PathBuf>,
+    output_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
-    pub text_out: Option<PathBuf>,
+    text_out: Option<PathBuf>,
     #[arg(long)]
-    pub review_only: bool,
+    review_only: bool,
     #[arg(
         long,
         default_value_t = TIMEOUT_SECS_DEFAULT,
         value_parser = clap::value_parser!(u64).range(TIMEOUT_SECS_MIN..=TIMEOUT_SECS_MAX)
     )]
-    pub timeout_secs: u64,
+    timeout_secs: u64,
     #[arg(
         long,
         default_value_t = IDLE_SECS_DEFAULT,
         value_parser = clap::value_parser!(u64).range(IDLE_SECS_MIN..=IDLE_SECS_MAX)
     )]
-    pub idle_secs: u64,
+    idle_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,22 +260,7 @@ pub enum StreamEvent {
     Retried,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Prompt(String);
-
-impl Prompt {
-    pub fn parse(raw: String) -> Result<Prompt, String> {
-        if raw.trim().is_empty() {
-            return Err("prompt must not be empty".to_owned());
-        }
-        Ok(Prompt(raw))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+pub use lune_domain::flows::StepPromptText as Prompt;
 
 enum LineItem {
     Line(String),
@@ -371,7 +356,7 @@ impl fmt::Display for Unfinished {
 }
 
 #[must_use]
-pub fn run(args: &StepArgs) -> ExitCode {
+pub(crate) fn run(args: &StepArgs) -> ExitCode {
     let (stopping, step) = match started(args) {
         Ok(started) => started,
         Err(why) => {
@@ -408,29 +393,39 @@ pub fn run(args: &StepArgs) -> ExitCode {
     }
 }
 
+fn parse_secs_bounded(flag: &str, raw: u64, min: u64, max: u64) -> Result<NonZeroU64, String> {
+    if !(min..=max).contains(&raw) {
+        return Err(format!("{flag} {raw} must be in {min}..={max}"));
+    }
+    NonZeroU64::new(raw).ok_or_else(|| format!("{flag} must be above zero"))
+}
+
 fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
     let stage = args.stage.trim();
     if stage.is_empty() {
         return Err("stage name must not be empty".to_owned());
     }
-    let timeout_secs = NonZeroU64::new(args.timeout_secs)
-        .ok_or_else(|| "timeout_secs must be above zero".to_owned())?;
-    let idle_secs =
-        NonZeroU64::new(args.idle_secs).ok_or_else(|| "idle_secs must be above zero".to_owned())?;
-    let prompt = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?;
+    let timeout_secs = parse_secs_bounded(
+        "timeout_secs",
+        args.timeout_secs,
+        TIMEOUT_SECS_MIN,
+        TIMEOUT_SECS_MAX,
+    )?;
+    let idle_secs = parse_secs_bounded("idle_secs", args.idle_secs, IDLE_SECS_MIN, IDLE_SECS_MAX)?;
+    let prompt_source = PromptSource::parse(args.prompt.as_deref(), args.prompt_file.as_deref())?;
+    let prompt = read_prompt(prompt_source)?;
     let pi_session = parse_pi_session(args.harness, args.pi_session.as_deref())?;
     let resume_session = args
         .resume_session
         .as_deref()
         .map(|raw| SessionId::parse(raw).map_err(|why| format!("--resume: {why}")))
         .transpose()?;
-    let initial_session = match (pi_session, resume_session) {
-        (Some(_), Some(_)) => {
-            return Err("--pi-session and --resume cannot be used together".to_owned());
-        }
-        (Some(session), None) | (None, Some(session)) => Some(session),
-        (None, None) => None,
-    };
+    let session = parse_step_session(
+        args.harness,
+        pi_session,
+        resume_session,
+        args.session_out.as_deref(),
+    )?;
     let signalled = Arc::new(AtomicBool::new(false));
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&signalled))
@@ -444,18 +439,13 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         harness: args.harness,
         stage,
         prompt,
-        initial_session,
-        session_out: args.session_out.as_deref(),
+        session,
         timeout_secs,
         deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
         review_only: args.review_only,
     };
     assert!(!step.stage.is_empty(), "stage label is non-empty");
-    assert!(
-        !step.prompt.as_str().trim().is_empty(),
-        "step prompt is non-empty"
-    );
     Ok((stopping, step))
 }
 
@@ -486,30 +476,35 @@ fn parse_pi_session(
     }
 }
 
-fn read_prompt(inline: Option<&str>, file: Option<&Path>) -> Result<Prompt, String> {
-    let raw = match (inline, file) {
-        (Some(text), None) => {
-            if text.len() > STEP_PROMPT_BYTES_MAX {
-                return Err(format!("--prompt exceeds {STEP_PROMPT_BYTES_MAX} bytes"));
+#[derive(Clone, Copy)]
+enum PromptSource<'a> {
+    Inline(&'a str),
+    File(&'a Path),
+}
+
+impl<'a> PromptSource<'a> {
+    fn parse(inline: Option<&'a str>, file: Option<&'a Path>) -> Result<PromptSource<'a>, String> {
+        match (inline, file) {
+            (Some(text), None) => Ok(PromptSource::Inline(text)),
+            (None, Some(path)) => Ok(PromptSource::File(path)),
+            (None, None) => Err("prompt must not be empty".to_owned()),
+            (Some(_), Some(_)) => {
+                Err("--prompt and --prompt-file cannot be used together".to_owned())
             }
-            text.to_owned()
         }
-        (None, Some(path)) => read_file_bounded(path, STEP_PROMPT_BYTES_MAX)?,
-        (None, None) => return Err("prompt must not be empty".to_owned()),
-        (Some(_), Some(_)) => {
-            return Err("--prompt and --prompt-file cannot be used together".to_owned());
+    }
+}
+
+fn read_prompt(source: PromptSource<'_>) -> Result<Prompt, String> {
+    match source {
+        PromptSource::Inline(text) => {
+            Prompt::parse(text.to_owned()).map_err(|why| format!("--prompt: {why}"))
         }
-    };
-    let prompt = Prompt::parse(raw)?;
-    assert!(
-        !prompt.as_str().trim().is_empty(),
-        "step prompt is non-empty"
-    );
-    assert!(
-        prompt.as_str().len() <= STEP_PROMPT_BYTES_MAX,
-        "step prompt fits STEP_PROMPT_BYTES_MAX"
-    );
-    Ok(prompt)
+        PromptSource::File(path) => {
+            let raw = read_file_bounded(path, STEP_PROMPT_BYTES_MAX)?;
+            Prompt::parse(raw).map_err(|why| format!("{}: {why}", path.display()))
+        }
+    }
 }
 
 fn read_file_bounded(path: &Path, limit: usize) -> Result<String, String> {
@@ -525,22 +520,106 @@ fn read_file_bounded(path: &Path, limit: usize) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+enum InitialSessionOut<'a> {
+    None,
+    Fixed(&'a Path),
+    UpdateFromStream(&'a Path),
+}
+
+enum StepSession<'a> {
+    Fresh {
+        stream_out: Option<&'a Path>,
+    },
+    Initial {
+        id: SessionId,
+        out: InitialSessionOut<'a>,
+    },
+}
+
+enum StreamSessionCapture<'a> {
+    Done,
+    Waiting(&'a Path),
+}
+
+impl<'a> StepSession<'a> {
+    const fn resume_handle(&self) -> Option<&SessionId> {
+        match self {
+            StepSession::Fresh { .. } => None,
+            StepSession::Initial { id, .. } => Some(id),
+        }
+    }
+
+    const fn prewrite(&self) -> Option<(&'a Path, &SessionId)> {
+        match self {
+            StepSession::Fresh { .. }
+            | StepSession::Initial {
+                out: InitialSessionOut::None,
+                ..
+            } => None,
+            StepSession::Initial {
+                id,
+                out: InitialSessionOut::Fixed(path) | InitialSessionOut::UpdateFromStream(path),
+            } => Some((path, id)),
+        }
+    }
+
+    const fn stream_capture(&self) -> StreamSessionCapture<'a> {
+        match self {
+            StepSession::Fresh {
+                stream_out: Some(path),
+            }
+            | StepSession::Initial {
+                out: InitialSessionOut::UpdateFromStream(path),
+                ..
+            } => StreamSessionCapture::Waiting(path),
+            StepSession::Fresh { stream_out: None }
+            | StepSession::Initial {
+                out: InitialSessionOut::None | InitialSessionOut::Fixed(_),
+                ..
+            } => StreamSessionCapture::Done,
+        }
+    }
+}
+
+fn parse_step_session(
+    harness: StepHarness,
+    pi_session: Option<SessionId>,
+    resume_session: Option<SessionId>,
+    session_out: Option<&Path>,
+) -> Result<StepSession<'_>, String> {
+    let initial = match (pi_session, resume_session) {
+        (Some(_), Some(_)) => {
+            return Err("--pi-session and --resume cannot be used together".to_owned());
+        }
+        (Some(session), None) | (None, Some(session)) => Some(session),
+        (None, None) => None,
+    };
+    Ok(match initial {
+        None => StepSession::Fresh {
+            stream_out: session_out,
+        },
+        Some(id) => {
+            let out = match (harness, session_out) {
+                (_, None) => InitialSessionOut::None,
+                (StepHarness::Pi, Some(path)) => InitialSessionOut::Fixed(path),
+                (StepHarness::Claude | StepHarness::Agy, Some(path)) => {
+                    InitialSessionOut::UpdateFromStream(path)
+                }
+            };
+            StepSession::Initial { id, out }
+        }
+    })
+}
+
 struct StepPlan<'a> {
     harness: StepHarness,
     stage: &'a str,
     prompt: Prompt,
-    initial_session: Option<SessionId>,
-    session_out: Option<&'a Path>,
+    session: StepSession<'a>,
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
     review_only: bool,
-}
-
-impl StepPlan<'_> {
-    const fn record_stream_session(&self) -> bool {
-        !matches!(self.harness, StepHarness::Pi) || self.initial_session.is_none()
-    }
 }
 
 fn execute(
@@ -550,11 +629,7 @@ fn execute(
 ) -> Result<(), Unfinished> {
     let harness = step.harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
-    assert!(
-        !step.prompt.as_str().trim().is_empty(),
-        "step prompt is non-empty"
-    );
-    if let (Some(out_path), Some(session)) = (step.session_out, step.initial_session.as_ref()) {
+    if let Some((out_path, session)) = step.session.prewrite() {
         write_session_id(out_path, session).map_err(Unfinished::Said)?;
     }
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
@@ -725,8 +800,8 @@ enum ParsedLine<'a> {
     PlainText(&'a str),
 }
 
-struct Heard {
-    session_recorded: bool,
+struct Heard<'a> {
+    session_capture: StreamSessionCapture<'a>,
     verdict: Option<Verdict>,
     unparsed_lines: u64,
     parser: TurnParser,
@@ -741,7 +816,7 @@ fn run_turn(
     let mut command = build_command(
         step.harness,
         &step.prompt,
-        step.initial_session.as_ref(),
+        step.session.resume_handle(),
         step.review_only,
     );
     if step.harness == StepHarness::Agy {
@@ -790,7 +865,7 @@ fn run_turn(
     });
 
     let mut heard = Heard {
-        session_recorded: false,
+        session_capture: step.session.stream_capture(),
         verdict: None,
         unparsed_lines: 0,
         parser: TurnParser::new(step.harness),
@@ -904,7 +979,7 @@ fn run_turn(
 fn heard_line(
     step: &StepPlan<'_>,
     line: &str,
-    heard: &mut Heard,
+    heard: &mut Heard<'_>,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<(), String> {
     match heard.parser.parse_line(line)? {
@@ -916,19 +991,15 @@ fn heard_line(
             for event in events {
                 match event {
                     StreamEvent::SessionId(raw) => {
-                        if !heard.session_recorded {
+                        if let StreamSessionCapture::Waiting(path) = heard.session_capture {
                             let id = SessionId::parse(&raw).map_err(|why| {
                                 format!(
                                     "{} reported an unusable session id: {why}",
                                     step.harness.into_harness().program()
                                 )
                             })?;
-                            if step.record_stream_session()
-                                && let Some(path) = step.session_out
-                            {
-                                write_session_id(path, &id)?;
-                            }
-                            heard.session_recorded = true;
+                            write_session_id(path, &id)?;
+                            heard.session_capture = StreamSessionCapture::Done;
                         }
                     }
                     StreamEvent::TextDelta(delta) => renderer.delta(&delta),
@@ -2721,14 +2792,14 @@ mod tests {
     }
 
     #[test]
-    fn started_rejects_both_pi_session_and_resume_without_panicking() {
-        let args = StepArgs {
+    fn started_rejects_conflicting_session_flags_and_out_of_range_timers() {
+        let base = StepArgs {
             harness: StepHarness::Pi,
             stage: "review".to_owned(),
             prompt: Some("check it".to_owned()),
             prompt_file: None,
-            pi_session: Some(PathBuf::from("/tmp/pi.jsonl")),
-            resume_session: Some("existing-session".to_owned()),
+            pi_session: None,
+            resume_session: None,
             session_out: None,
             failure_out: None,
             stop_file: None,
@@ -2738,31 +2809,91 @@ mod tests {
             timeout_secs: TIMEOUT_SECS_DEFAULT,
             idle_secs: IDLE_SECS_DEFAULT,
         };
-        let err = started(&args).err().unwrap();
+
+        let mut both_sessions = base.clone();
+        both_sessions.pi_session = Some(PathBuf::from("/tmp/pi.jsonl"));
+        both_sessions.resume_session = Some("existing-session".to_owned());
+        let err = started(&both_sessions).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
+
+        let mut over_timeout = base.clone();
+        over_timeout.timeout_secs = u64::MAX;
+        let err = started(&over_timeout).err().unwrap();
+        assert!(err.contains("timeout_secs"), "{err}");
+
+        let mut over_idle = base;
+        over_idle.idle_secs = IDLE_SECS_MAX + 1;
+        let err = started(&over_idle).err().unwrap();
+        assert!(err.contains("idle_secs"), "{err}");
     }
 
     #[test]
-    fn read_prompt_rejects_missing_conflicting_empty_and_oversized_inputs() {
-        let missing = read_prompt(None, None).err().unwrap();
+    fn prompt_source_and_read_prompt_reject_missing_conflicting_empty_oversized_and_nul() {
+        let missing = PromptSource::parse(None, None).err().unwrap();
         assert!(missing.contains("prompt must not be empty"), "{missing}");
 
-        let conflicting = read_prompt(Some("hi"), Some(Path::new("/tmp/p.txt")))
+        let conflicting = PromptSource::parse(Some("hi"), Some(Path::new("/tmp/p.txt")))
             .err()
             .unwrap();
         assert!(conflicting.contains("--prompt"), "{conflicting}");
         assert!(conflicting.contains("--prompt-file"), "{conflicting}");
 
-        let whitespace = read_prompt(Some("   \n\t "), None).err().unwrap();
+        let whitespace = read_prompt(PromptSource::Inline("   \n\t ")).err().unwrap();
         assert!(
             whitespace.contains("prompt must not be empty"),
             "{whitespace}"
         );
 
         let huge = "x".repeat(STEP_PROMPT_BYTES_MAX + 1);
-        let oversized = read_prompt(Some(&huge), None).err().unwrap();
+        let oversized = read_prompt(PromptSource::Inline(&huge)).err().unwrap();
         assert!(oversized.contains("exceeds"), "{oversized}");
+
+        let nul = read_prompt(PromptSource::Inline("hello\0world"))
+            .err()
+            .unwrap();
+        assert!(nul.contains("NUL"), "{nul}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("prompt.txt");
+        fs::write(&file, "from\0file").unwrap();
+        let file_nul = read_prompt(PromptSource::File(&file)).err().unwrap();
+        assert!(file_nul.contains("NUL"), "{file_nul}");
+    }
+
+    #[test]
+    fn fixed_pi_session_ignores_unusable_stream_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_out = dir.path().join("session.id");
+        let pi_path = dir.path().join("pi.jsonl");
+        let pi_id = SessionId::parse(pi_path.to_str().unwrap()).unwrap();
+        let step = StepPlan {
+            harness: StepHarness::Pi,
+            stage: "review",
+            prompt: Prompt::parse("check it".to_owned()).unwrap(),
+            session: StepSession::Initial {
+                id: pi_id,
+                out: InitialSessionOut::Fixed(&session_out),
+            },
+            timeout_secs: NonZeroU64::new(TIMEOUT_SECS_DEFAULT).unwrap(),
+            deadline: Instant::now() + Duration::from_secs(TIMEOUT_SECS_DEFAULT),
+            idle_secs: NonZeroU64::new(IDLE_SECS_DEFAULT).unwrap(),
+            review_only: false,
+        };
+        let mut heard = Heard {
+            session_capture: step.session.stream_capture(),
+            verdict: None,
+            unparsed_lines: 0,
+            parser: TurnParser::new(step.harness),
+        };
+        let mut terminal = Vec::new();
+        let mut renderer = Renderer::new(&mut terminal);
+        let bad_id_line = r#"{"type":"session","version":3,"id":"-unusable-flag","cwd":"/w"}"#;
+        assert_eq!(
+            heard_line(&step, bad_id_line, &mut heard, &mut renderer),
+            Ok(())
+        );
+        assert!(!session_out.exists());
     }
 
     #[test]

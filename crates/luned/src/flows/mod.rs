@@ -20,8 +20,8 @@ use lune_domain::flows::{
     AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
-    ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, StepFailure,
-    StepLimits, StepLimitsUpdate, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit,
+    ReviewAuditOutcomes, ReviewContext, ReviewStage, SessionId, StepFailure, StepLimits,
+    StepLimitsUpdate, StepPromptText, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit,
     UnattendedStage, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
@@ -611,8 +611,8 @@ enum StepPrompt {
 }
 
 impl StepPrompt {
-    fn text(self, harness: FlowHarness) -> Result<String, String> {
-        let prompt = match self {
+    fn text(self, harness: FlowHarness) -> Result<StepPromptText, String> {
+        match self {
             StepPrompt::ShipStage { dir, stage, pr_url } => {
                 ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref())
             }
@@ -633,16 +633,12 @@ impl StepPrompt {
                         }
                     }
                 }
-                ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?
+                let raw =
+                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?;
+                StepPromptText::parse(raw)
             }
-            StepPrompt::Text(prompt) => prompt,
-        };
-        assert!(!prompt.trim().is_empty(), "step prompt is non-empty");
-        assert!(
-            prompt.len() <= STEP_PROMPT_BYTES_MAX,
-            "step prompt fits STEP_PROMPT_BYTES_MAX"
-        );
-        Ok(prompt)
+            StepPrompt::Text(prompt) => StepPromptText::parse(prompt),
+        }
     }
 }
 
@@ -2367,8 +2363,7 @@ impl Actor {
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
             let prompt = prompt.text(harness)?;
-            fs::write(&files.prompt, &prompt)
-                .map_err(|error| format!("{}: {error}", files.prompt.display()))?;
+            ops::write_step_prompt(&files.prompt, &prompt)?;
             ops::unattended_step_argv(
                 &lune_bin,
                 runner.as_runner(),
@@ -4549,5 +4544,23 @@ mod tests {
         assert!(detail.contains("--force-with-lease"), "{detail}");
         assert!(detail.contains("stale info"), "{detail}");
         assert_eq!(remote_feat(), peer_head);
+    }
+
+    #[test]
+    fn step_prompt_text_returns_err_instead_of_panicking_on_invalid_prompts() {
+        let empty = StepPrompt::Text("   \n\t ".to_owned())
+            .text(FlowHarness::ClaudeCode)
+            .unwrap_err();
+        assert!(empty.contains("empty"), "{empty}");
+
+        let huge = StepPrompt::Text("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX + 1))
+            .text(FlowHarness::ClaudeCode)
+            .unwrap_err();
+        assert!(huge.contains("exceeds"), "{huge}");
+
+        let nul = StepPrompt::Text("hi\0there".to_owned())
+            .text(FlowHarness::ClaudeCode)
+            .unwrap_err();
+        assert!(nul.contains("NUL"), "{nul}");
     }
 }

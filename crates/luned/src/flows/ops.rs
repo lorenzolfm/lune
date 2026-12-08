@@ -13,7 +13,7 @@ use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
     MergeMethod, MergeOutcome, PrSnapshot, PrState, RebaseOutcome, ReviewAuditOutcomes,
     ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, StageGateFailure, StepLimits,
-    UnattendedStage,
+    StepPromptText, UnattendedStage,
 };
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
@@ -102,6 +102,15 @@ const FIXED_ON_GITHUB_FAILURES_MAX: u32 = 3;
 
 const ALSO_FAILED_NAMED_MAX: usize = 4;
 
+const CHECKS_PROMPT_LISTED_MAX: usize = 64;
+
+const CHECKS_PROMPT_FIELD_BYTES_MAX: usize = 512;
+
+const CHECKS_PROMPT_WORST_CASE_BYTES: usize = 2048
+    + REVIEW_URL_BYTES_MAX
+    + CHECKS_PROMPT_FIELD_BYTES_MAX
+    + CHECKS_PROMPT_LISTED_MAX * (CHECKS_PROMPT_FIELD_BYTES_MAX * 2 + REVIEW_URL_BYTES_MAX + 64);
+
 const _: () = assert!(MERGE_LIMIT.as_secs() > 0);
 const _: () = assert!(STEP_FILES_TRANSIENT_MAX > 0);
 const _: () = assert!(FIXED_ON_GITHUB_PAUSE.as_secs() > 0);
@@ -111,6 +120,9 @@ const _: () = assert!(
 const _: () = assert!(FIXED_ON_GITHUB_LOOKS_MAX > 1);
 const _: () = assert!(FIXED_ON_GITHUB_FAILURES_MAX > 0);
 const _: () = assert!(ALSO_FAILED_NAMED_MAX > 0);
+const _: () = assert!(CHECKS_PROMPT_LISTED_MAX > 0);
+const _: () = assert!(CHECKS_PROMPT_FIELD_BYTES_MAX > 0);
+const _: () = assert!(CHECKS_PROMPT_WORST_CASE_BYTES <= STEP_PROMPT_BYTES_MAX);
 const _: () = assert!(DEFAULT_BRANCH_TIMEOUT.as_secs() > 0);
 
 const REVIEW_SUFFIX: &str = "Fix the findings you agree with cleanly, commit all changes, and \
@@ -1101,6 +1113,10 @@ fn read_text_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, St
         .map_err(|error| format!("{}: not valid UTF-8: {error}", path.display()))
 }
 
+pub(crate) fn write_step_prompt(path: &Path, prompt: &StepPromptText) -> Result<(), String> {
+    write_file_atomic(path, prompt.as_str())
+}
+
 fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
     assert!(path.file_name().is_some(), "atomic write target has a name");
     assert!(!contents.is_empty(), "atomic write target has contents");
@@ -1552,32 +1568,60 @@ fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
     FetchedChecks::NeverStarted { detail }
 }
 
+fn sanitize_prompt_field(text: &str, bytes_max: usize) -> String {
+    let cleaned = text.replace('\0', "");
+    clamp_utf8(&cleaned, bytes_max).0.to_owned()
+}
+
 fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
     assert!(
         !failing.failed.is_empty(),
         "failing checks list is non-empty"
     );
     assert!(!pr_url.is_empty(), "PR URL is non-empty");
+    let pr_url = sanitize_prompt_field(pr_url, REVIEW_URL_BYTES_MAX);
+    let head = sanitize_prompt_field(&failing.head, CHECKS_PROMPT_FIELD_BYTES_MAX);
     let mut lines = vec![format!(
-        "Fix the failing CI checks on {pr_url} (commit {}).",
-        failing.head
+        "Fix the failing CI checks on {pr_url} (commit {head})."
     )];
     lines.push(String::new());
     lines.push("Failing checks:".to_owned());
-    for check in &failing.failed {
+    for check in failing.failed.iter().take(CHECKS_PROMPT_LISTED_MAX) {
+        let name = sanitize_prompt_field(&check.name, CHECKS_PROMPT_FIELD_BYTES_MAX);
         let log_note = match &check.log {
-            Log::Kept(kept) => format!("log saved at {}", kept.file),
-            Log::Unkept(why) => format!("log unavailable: {why}"),
-            Log::NeverStarted(why) => format!("it never started: {why}"),
-        };
-        match check.link.as_deref() {
-            Some(link) if !link.is_empty() => {
-                lines.push(format!("- {} ({link}): {log_note}", check.name));
+            Log::Kept(kept) => {
+                let file = sanitize_prompt_field(&kept.file, CHECKS_PROMPT_FIELD_BYTES_MAX);
+                format!("log saved at {file}")
             }
-            _ => {
-                lines.push(format!("- {}: {log_note}", check.name));
+            Log::Unkept(why) => {
+                let why = sanitize_prompt_field(why, CHECKS_PROMPT_FIELD_BYTES_MAX);
+                format!("log unavailable: {why}")
+            }
+            Log::NeverStarted(why) => {
+                let why = sanitize_prompt_field(why.as_str(), CHECKS_PROMPT_FIELD_BYTES_MAX);
+                format!("it never started: {why}")
+            }
+        };
+        let link = check
+            .link
+            .as_deref()
+            .map(|raw| sanitize_prompt_field(raw, REVIEW_URL_BYTES_MAX))
+            .filter(|cleaned| !cleaned.is_empty());
+        match link {
+            Some(link) => {
+                lines.push(format!("- {name} ({link}): {log_note}"));
+            }
+            None => {
+                lines.push(format!("- {name}: {log_note}"));
             }
         }
+    }
+    let omitted = failing
+        .failed
+        .len()
+        .saturating_sub(CHECKS_PROMPT_LISTED_MAX);
+    if omitted > 0 {
+        lines.push(format!("- ... and {omitted} more failing checks."));
     }
     lines.push(String::new());
     lines.push(
@@ -1591,7 +1635,12 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
          once the pull request is edited."
             .to_owned(),
     );
-    Said::new(lines.join("\n")).expect("a CI fix is asked for in words")
+    let body = lines.join("\n");
+    assert!(
+        StepPromptText::parse(body.clone()).is_ok(),
+        "bounded checks prompt fits StepPromptText"
+    );
+    Said::new(body).expect("a CI fix is asked for in words")
 }
 
 #[must_use]
@@ -1654,17 +1703,15 @@ pub fn pr_scope(dir: &Dir, pr_url: Option<&str>) -> String {
     }
 }
 
-#[must_use]
 pub fn stage_prompt(
     dir: &Dir,
     harness: FlowHarness,
     stage: &AgentStage,
     pr_url: Option<&PullPage>,
-) -> String {
+) -> Result<StepPromptText, String> {
     let text = match stage {
         AgentStage::Implement { prompt } => {
-            assert_ne!(prompt.trim(), "");
-            format!("{prompt}\n\n{IMPLEMENT_SUFFIX}")
+            format!("{}\n\n{IMPLEMENT_SUFFIX}", prompt.as_str())
         }
         AgentStage::ReviewSkill { skill } => {
             let spelled = spelled_skill(harness, skill.as_str());
@@ -1672,12 +1719,7 @@ pub fn stage_prompt(
             format!("{spelled} Review the full PR diff for {scope}. {REVIEW_SUFFIX}")
         }
     };
-    assert!(!text.trim().is_empty(), "stage prompt is non-empty");
-    assert!(
-        text.len() <= STEP_PROMPT_BYTES_MAX,
-        "stage prompt fits STEP_PROMPT_BYTES_MAX"
-    );
-    text
+    StepPromptText::parse(text)
 }
 
 pub fn review_stage_prompt(
@@ -1741,8 +1783,7 @@ pub fn interactive_stage_argv(
 ) -> Result<Argv, String> {
     match stage {
         AgentStage::Implement { prompt } => {
-            assert_ne!(prompt.trim(), "");
-            Argv::on_words(harness.harness(), prompt.clone(), &[])
+            Argv::on_words(harness.harness(), prompt.as_str().to_owned(), &[])
         }
         AgentStage::ReviewSkill { skill } => {
             let spelled = spelled_skill(harness, skill.as_str());
@@ -2909,14 +2950,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (dir, _head) = init_clean_git_repo(tmp.path());
         let implement = AgentStage::Implement {
-            prompt: "Fix issue #1".to_owned(),
+            prompt: lune_domain::flows::ImplementPrompt::parse("Fix issue #1".to_owned()).unwrap(),
         };
         let review = AgentStage::ReviewSkill {
             skill: lune_domain::flows::FlowLabel::parse("review skill", "audit").unwrap(),
         };
 
-        let implement_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &implement, None);
-        let review_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &review, None);
+        let implement_prompt =
+            stage_prompt(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
+        let review_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &review, None).unwrap();
         let continue_implement = continue_stage_prompt(&UnattendedStage::Ship(implement), None);
         let continue_review = continue_stage_prompt(&UnattendedStage::Ship(review), None);
 
@@ -2953,7 +2995,8 @@ mod tests {
         let skill = lune_domain::flows::FlowLabel::parse("skill", "tigerstyle").unwrap();
         let stage = AgentStage::ReviewSkill { skill };
 
-        let claude = stage_prompt(&dir, FlowHarness::ClaudeCode, &stage, Some(&pr));
+        let claude = stage_prompt(&dir, FlowHarness::ClaudeCode, &stage, Some(&pr)).unwrap();
+        let claude = claude.as_str();
         assert!(
             claude.starts_with("/tigerstyle Review the full PR diff for "),
             "{claude}"
@@ -2973,10 +3016,12 @@ mod tests {
             "{claude}"
         );
 
-        let pi = stage_prompt(&dir, FlowHarness::Pi, &stage, None);
+        let pi = stage_prompt(&dir, FlowHarness::Pi, &stage, None).unwrap();
         assert!(
-            pi.starts_with("/skill:tigerstyle Review the full PR diff for "),
-            "{pi}"
+            pi.as_str()
+                .starts_with("/skill:tigerstyle Review the full PR diff for "),
+            "{}",
+            pi.as_str()
         );
 
         let continued = continue_stage_prompt(&UnattendedStage::Ship(stage), None);
@@ -2992,6 +3037,42 @@ mod tests {
         assert!(
             !continued.contains("act on the recommended findings"),
             "{continued}"
+        );
+    }
+
+    #[test]
+    fn format_checks_prompt_bounds_many_huge_checks_and_strips_nul() {
+        let url = "https://github.com/acme/widget/pull/42";
+        let failed: Vec<checks::Failed> = (0..CHECKS_PROMPT_LISTED_MAX + 10)
+            .map(|i| checks::Failed {
+                name: format!(
+                    "check-{i}-\0{}",
+                    "n".repeat(CHECKS_PROMPT_FIELD_BYTES_MAX * 2)
+                ),
+                link: Some(format!(
+                    "https://example.com/\0{}",
+                    "u".repeat(REVIEW_URL_BYTES_MAX * 2)
+                )),
+                log: Log::Unkept(format!(
+                    "err\0{}",
+                    "e".repeat(CHECKS_PROMPT_FIELD_BYTES_MAX * 4)
+                )),
+            })
+            .collect();
+        let failing = Failing {
+            head: "deadbeef\0bad".to_owned(),
+            failed,
+            pending: 0,
+            passed: 0,
+        };
+        let prompt = format_checks_prompt(&failing, url);
+        let parsed = StepPromptText::parse(prompt.as_str().to_owned()).unwrap();
+        assert!(parsed.as_str().len() <= STEP_PROMPT_BYTES_MAX);
+        assert!(!parsed.as_str().as_bytes().contains(&0));
+        assert!(
+            parsed.as_str().contains("and 10 more failing checks"),
+            "{}",
+            parsed.as_str()
         );
     }
 }
