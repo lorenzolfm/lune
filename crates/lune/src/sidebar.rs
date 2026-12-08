@@ -3199,6 +3199,12 @@ pub enum Keys {
     Lent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarDisplay {
+    Collapsed { area: Rect },
+    Expanded { area: Rect, keys: Keys },
+}
+
 impl Keys {
     fn held(self) -> bool {
         match self {
@@ -4177,6 +4183,19 @@ impl Sidebar {
 
     pub fn focus(&mut self, keys: Keys, wall: SystemTime) {
         self.edit(|state| state.focus(keys, wall));
+    }
+
+    pub fn sync_display(&mut self, display: SidebarDisplay, wall: SystemTime) {
+        self.edit_without_layout(|state| match display {
+            SidebarDisplay::Collapsed { area } => {
+                state.collapse_rows(framed_rows(area));
+                state.focus(Keys::Terminal, wall);
+            }
+            SidebarDisplay::Expanded { area, keys } => {
+                state.focus(keys, wall);
+                state.relayout_at(framed_rows(area));
+            }
+        });
     }
 
     pub fn holding(&self) -> Holding {
@@ -5304,6 +5323,23 @@ impl SidebarState {
         self.view_place(seat.project, view)
     }
 
+    fn here_spot(&self) -> Option<Spot> {
+        let seat = self.seat.as_ref()?;
+        match seat.at {
+            Sitting::Home => {
+                let listed = self.listed_of(seat.project)?;
+                Some(Spot::on(&seat.on, Place::Session(listed)))
+            }
+            Sitting::Worktree { .. } => self
+                .here_place()
+                .map(|place| Spot::on(&seat.on, Place::View(place)))
+                .or_else(|| {
+                    self.here_worktree()
+                        .map(|place| Spot::on(&seat.on, Place::Worktree(place)))
+                }),
+        }
+    }
+
     fn here_agent(&self) -> Option<HereAgent> {
         let place = self.here_place()?;
         let key = place.view.key();
@@ -6285,8 +6321,7 @@ impl SidebarState {
         self.unlisted_machines = unlisted_machines;
         self.here_key = here_key;
         self.finished = finished;
-        let here_spot = here_view.map(|place| Spot::on(self.on(), Place::View(place)));
-        self.here_row = here_spot.and_then(|spot| self.row_for(&spot));
+        self.here_row = self.here_spot().and_then(|spot| self.row_for(&spot));
         self.place_making();
         let gone = |spot: Spot| self.row_of(&spot).is_none();
         let reordered_gone =
