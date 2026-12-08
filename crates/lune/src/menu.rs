@@ -10,7 +10,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows::FlowRow;
-use lune_protocol::github::{self, Issue, PullRequest, State};
+use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::Destination;
@@ -1786,6 +1786,7 @@ impl Chain {
             | Offer::OpenIssue(_)
             | Offer::YankIssue(_)
             | Offer::AckPull(..)
+            | Offer::PostReviewComments(..)
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
@@ -2128,6 +2129,7 @@ enum Offer<'t> {
     OpenIssue(Option<&'t Issue>),
     YankIssue(Option<&'t Issue>),
     AckPull(&'t PullPage, &'t Dir),
+    PostReviewComments(GitHubPullPage, &'t Dir),
     FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -2614,6 +2616,11 @@ impl Context {
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
+            Action::PostReviewComments => {
+                let (page, dir) = self.open_pull_target()?;
+                let page = GitHubPullPage::of(page.clone()).ok()?;
+                Offer::PostReviewComments(page, dir)
+            }
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
             Action::IssueFromLink => Offer::Typed(Typing::Link {
@@ -3265,6 +3272,11 @@ pub enum Done {
         page: PullPage,
         dir: Dir,
     },
+    PostReviewComments {
+        on: Machine,
+        page: GitHubPullPage,
+        dir: Dir,
+    },
     Ssh(Destination),
     Forget(Destination),
     Worktree(Machine, ProjectId, Branch),
@@ -3881,6 +3893,13 @@ impl InteractiveMenu {
                 page: page.clone(),
                 dir: dir.clone(),
             }),
+            Offer::PostReviewComments(page, dir) => {
+                InteractiveDid::Closed(Done::PostReviewComments {
+                    on: context.machine().clone(),
+                    page,
+                    dir: dir.clone(),
+                })
+            }
             Offer::Shortcut(shortcut) => InteractiveDid::Closed(Done::Shortcut(shortcut)),
             Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => InteractiveDid::Closed(Done::StartFlow {
@@ -10124,15 +10143,15 @@ mod tests {
         };
 
         assert!(!make_ctx(None).fits(Action::AckPull));
-        assert!(!make_ctx(Some(merged_pr)).fits(Action::AckPull));
-        assert!(!make_ctx(Some(closed_pr)).fits(Action::AckPull));
+        assert!(!make_ctx(Some(merged_pr.clone())).fits(Action::AckPull));
+        assert!(!make_ctx(Some(closed_pr.clone())).fits(Action::AckPull));
 
         let open_ctx = make_ctx(Some(open_pr.clone()));
         assert!(open_ctx.fits(Action::AckPull));
 
         let menu = InteractiveMenu::new(
             MenuId::first(),
-            open_ctx,
+            open_ctx.clone(),
             Picked::ByYou(Harness::ClaudeCode),
         );
         let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
@@ -10143,7 +10162,36 @@ mod tests {
             closed(did),
             Done::AckPull {
                 on: Machine::Local,
-                page: open_pr.page,
+                page: open_pr.page.clone(),
+                dir: directory("/w/lune/feat"),
+            }
+        );
+
+        let ghe_pr = PullRequest {
+            page: PullPage::parse("https://ghe.example.com/owner/repo/pull/42").unwrap(),
+            ..open_pr.clone()
+        };
+
+        assert!(!make_ctx(None).fits(Action::PostReviewComments));
+        assert!(!make_ctx(Some(merged_pr)).fits(Action::PostReviewComments));
+        assert!(!make_ctx(Some(closed_pr)).fits(Action::PostReviewComments));
+        assert!(!make_ctx(Some(ghe_pr)).fits(Action::PostReviewComments));
+        assert!(open_ctx.fits(Action::PostReviewComments));
+
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            open_ctx,
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        let did = menu.key(&char('c'));
+        assert_eq!(
+            closed(did),
+            Done::PostReviewComments {
+                on: Machine::Local,
+                page: GitHubPullPage::of(open_pr.page).unwrap(),
                 dir: directory("/w/lune/feat"),
             }
         );

@@ -55,18 +55,19 @@ use crate::api::{
     CloseForwardResponse, ControlFlowRequest, CreateIssueRequest, DraftIssueRequest,
     DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest,
     HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
-    InspectPullAckRequest, InspectPullAckResponse, IssueRepositoriesRequest,
-    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
-    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-    ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
-    ListGithubRepositoriesResponse, ListListeningPortsRequest, ListListeningPortsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
-    PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse, PrunesRequest,
-    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
+    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
+    InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
+    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
+    ListListeningPortsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, OpenForwardRequest,
+    OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
     SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartReviewFlowRequest,
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
     WaitingRequest, WaitingResponse,
@@ -1560,6 +1561,52 @@ impl Daemon for Host {
             let _guard = guard;
             Ok::<_, Unposted>(submission.post()?.answer())
         });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type InspectReviewPostStream = Counted<Result<InspectReviewPostResponse, Status>>;
+
+    async fn inspect_review_post(
+        &self,
+        request: Request<InspectReviewPostRequest>,
+    ) -> Result<Response<Self::InspectReviewPostStream>, Status> {
+        let (on, inspection) = crate::review_post::Inspection::of(request.into_inner())
+            .map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .inspect_review_post(inspection.asked(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late_cancellable(move |wanted| {
+            let inspected = inspection.inspect_while(wanted)?;
+            Some(
+                inspected
+                    .map(crate::review_post::InspectedReviewPost::answer)
+                    .map_err(PreconditionFailed::new),
+            )
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type PostReviewCommentsStream = Counted<Result<PostReviewCommentsResponse, Status>>;
+
+    async fn post_review_comments(
+        &self,
+        request: Request<PostReviewCommentsRequest>,
+    ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
+        let (on, submission) = crate::review_post::Submission::of(request.into_inner())
+            .map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .post_review_comments(submission.asked(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer =
+            late(move || Ok::<_, crate::review_post::Unposted>(submission.post()?.answer()));
         Ok(Response::new(self.counted(answer)))
     }
 

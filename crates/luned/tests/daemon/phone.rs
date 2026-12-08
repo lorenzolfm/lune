@@ -1330,6 +1330,26 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        type InspectReviewPostStream =
+            tokio_stream::Empty<Result<api::InspectReviewPostResponse, Status>>;
+
+        async fn inspect_review_post(
+            &self,
+            _: Request<api::InspectReviewPostRequest>,
+        ) -> Result<Response<Self::InspectReviewPostStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type PostReviewCommentsStream =
+            tokio_stream::Empty<Result<api::PostReviewCommentsResponse, Status>>;
+
+        async fn post_review_comments(
+            &self,
+            _: Request<api::PostReviewCommentsRequest>,
+        ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn change_projects(
             &self,
             _: Request<ChangeProjectsRequest>,

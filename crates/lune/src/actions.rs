@@ -376,6 +376,7 @@ actions! {
     ReviewEditFinding,
     ReviewTagFinding,
     ReviewSkipFinding,
+    PostReviewComments,
     Ask,
     FileIssue,
     IssueFromLink,
@@ -833,6 +834,12 @@ impl Action {
                 'x',
                 "Skip finding",
                 &["toggle", "ignore", "mute"],
+            ),
+            Action::PostReviewComments => sub(
+                Domain::Review,
+                'c',
+                "Post comments",
+                &["pr", "pull", "github", "submit", "drafts"],
             ),
             Action::Ask => leaf(Domain::Ask, "Ask", &["question", "chat"]),
             Action::FileIssue => sub(
