@@ -906,6 +906,24 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in asks gh nothing"))
     }
 
+    type DraftIssueStream = tokio_stream::Empty<Result<api::DraftIssueResponse, Status>>;
+
+    async fn draft_issue(
+        &self,
+        _: Request<api::DraftIssueRequest>,
+    ) -> Result<Response<Self::DraftIssueStream>, Status> {
+        Err(Status::unimplemented("a stand-in asks gh nothing"))
+    }
+
+    type CreateIssueStream = tokio_stream::Empty<Result<FileIssueResponse, Status>>;
+
+    async fn create_issue(
+        &self,
+        _: Request<api::CreateIssueRequest>,
+    ) -> Result<Response<Self::CreateIssueStream>, Status> {
+        Err(Status::unimplemented("a stand-in asks gh nothing"))
+    }
+
     async fn issue_repositories(
         &self,
         _: Request<IssueRepositoriesRequest>,

@@ -1448,3 +1448,132 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         (side(&window, split) == Some(Side::Right) && window.shows("☾ LOCKED")).then_some(())
     });
 }
+
+#[test]
+fn file_issue_picks_project_warns_on_org_and_reviews_before_filing() {
+    let owned = Owned::new();
+    crate::remote::claude_that_writes_issues(&owned.host);
+    owned.host.gh.api("lorenzolfm\n");
+    let personal = work_in(&owned, "lune");
+    git(
+        &personal.path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/lorenzolfm/lune.git",
+        ],
+    );
+    let work = work_in(&owned, "blindpay");
+    git(
+        &work.path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/blindpaylabs/blindpay-v2.git",
+        ],
+    );
+    let mut window = Window::open(&owned.host, &work, &[]);
+    eventually("lune shows blindpay", || shown(&owned, &work.path));
+    window.seated("blindpay/main");
+
+    window.send(PALETTE);
+    window.spot_of("─ Commands ");
+    window.send("issue\r");
+    window.spot_of("─ Issue ");
+    window.send("\r");
+    window.spot_of("─ Project ─");
+    window.spot_of("─ File issue ");
+
+    window.send("\r");
+    eventually(
+        "File issue shows org target first with warning before drafting",
+        || {
+            (window.shows("│ blindpaylabs/blindpay-v2")
+                && window.shows("Warning: owned by blindpaylabs, not lorenzolfm."))
+            .then_some(())
+        },
+    );
+    window.send("red button\r");
+    eventually(
+        "Review shows org target, warning, written title and body without filing",
+        || {
+            (window.shows("│ blindpaylabs/blindpay-v2")
+                && window.shows("Warning: owned by blindpaylabs, not lorenzolfm.")
+                && window.shows("A red button")
+                && window.shows("It is red.")
+                && window.shows("Too red.")
+                && window.shows("<ENTER> - File"))
+            .then_some(())
+        },
+    );
+    assert_eq!(owned.host.gh.created(), None);
+
+    window.send(ESC);
+    eventually_showing(
+        "Esc from review returns to typing keeping the words",
+        || {
+            if window.shows("› red button_") && window.shows("<ENTER> - Draft") {
+                Ok(())
+            } else {
+                Err(window.screen().join("\n"))
+            }
+        },
+    );
+    assert_eq!(owned.host.gh.created(), None);
+
+    window.send(ESC);
+    eventually_showing("Esc closes File issue", || {
+        if window.shows("─ File issue ") {
+            Err(window.screen().join("\n"))
+        } else {
+            Ok(())
+        }
+    });
+
+    window.send(PALETTE);
+    window.spot_of("─ Commands ");
+    window.send("issue\r");
+    window.spot_of("─ Issue ");
+    window.send("\r");
+    window.spot_of("─ Project ─");
+    window.send("lune\r");
+    eventually_showing(
+        "File issue for own repo shows target without org warning",
+        || {
+            if window.shows("│ lorenzolfm/lune") && window.shows("<ENTER> - Draft") {
+                Ok(())
+            } else {
+                Err(window.screen().join("\n"))
+            }
+        },
+    );
+    assert!(
+        !window.shows("Warning: owned by"),
+        "{}",
+        window.screen().join("\n")
+    );
+
+    window.send("lune issue\r");
+    eventually(
+        "Review for own repo shows written draft before filing",
+        || {
+            (window.shows("│ lorenzolfm/lune")
+                && window.shows("A red button")
+                && window.shows("It is red.")
+                && window.shows("<ENTER> - File"))
+            .then_some(())
+        },
+    );
+    assert_eq!(owned.host.gh.created(), None);
+
+    window.send("\r");
+    eventually("Enter in review files the issue in lorenzolfm/lune", || {
+        owned.host.gh.created().filter(|lines| {
+            lines
+                .iter()
+                .any(|line| line.contains("--repo github.com/lorenzolfm/lune"))
+        })
+    });
+}

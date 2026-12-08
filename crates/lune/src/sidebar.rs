@@ -67,7 +67,6 @@ use crate::flash;
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
-use crate::issue::Repository;
 use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
@@ -2379,7 +2378,9 @@ pub enum Asked {
     Brief(Brief),
     Ask(Box<Context>),
     Forward,
-    Issue(Repository),
+    FileIssue {
+        on: Machine,
+    },
     Ssh(Destination),
     Forget(Destination),
     Move {
@@ -8023,7 +8024,7 @@ impl SidebarState {
             Done::Brief(briefed) => self.brief(briefed),
             Done::Ask(context) => Asked::Ask(context),
             Done::Forward => Asked::Forward,
-            Done::Issue(repository) => Asked::Issue(repository),
+            Done::FileIssue(on) => Asked::FileIssue { on },
             Done::Ssh(destination) => Asked::Ssh(destination),
             Done::Forget(destination) => Asked::Forget(destination),
             Done::Quit => Asked::Quit,

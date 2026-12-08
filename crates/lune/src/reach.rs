@@ -22,7 +22,7 @@ use luned::checks::{self, Failed, Failing, Log, PullPage};
 use luned::forwards::{CloseTarget, OpenSpec, OpenedForward};
 use luned::hardware::Use;
 use luned::images::{self, Png};
-use luned::issues::{self, Filed, Filing, Remote, Unfiled};
+use luned::issues::{self, Creation, DraftIssue, Filed, Filing, ListedRemotes, Unfiled};
 use luned::links::{Pasted, Progress, Ready, Unready};
 use luned::ports::ListeningPort;
 use luned::printed::{self, Kept, Printed};
@@ -288,7 +288,7 @@ impl Luned {
             .block_on(pasted.ready_through(&daemon, on, patience, told))
     }
 
-    pub fn issue_remotes(&mut self, dir: &Dir) -> Result<Vec<Remote>, String> {
+    pub fn issue_remotes(&mut self, dir: &Dir) -> Result<ListedRemotes, String> {
         let request = IssueRepositoriesRequest {
             on: self.asked_on(),
             dir: dir.to_string(),
@@ -296,16 +296,68 @@ impl Luned {
         let listed = self.ask(|daemon, patience| async move {
             daemon.issue_repositories(patience, request).await
         })?;
-        let remotes = listed.repositories.into_iter().map(Remote::of);
-        remotes
-            .collect::<Result<_, _>>()
-            .map_err(|why| told_by(self.on.destination(), &why))
+        ListedRemotes::of(listed).map_err(|why| told_by(self.on.destination(), &why))
     }
 
-    pub fn file_issue(&mut self, filing: &Filing) -> Result<Filed, Unfiled> {
-        let request = filing.asked(self.asked_on());
-        let answer = self.answer_or_code(issues::AT_MOST, |daemon, patience| async move {
-            daemon.file_issue(patience, request).await
+    pub fn draft_issue(
+        &mut self,
+        filing: &Filing,
+        wanted: &Wanted,
+    ) -> Option<Result<DraftIssue, String>> {
+        if !wanted.still() {
+            return None;
+        }
+        let request = filing.asked_draft(self.asked_on());
+        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
+        self.tasks.block_on(async move {
+            let mut given_up = pin!(wanted.given_up());
+            let mut answer = {
+                let ask = daemon.draft_issue(patience, request);
+                let mut ask = pin!(ask);
+                let opened = std::future::poll_fn(|cx| {
+                    if given_up.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    if let Poll::Ready(done) = ask.as_mut().poll(cx) {
+                        return Poll::Ready(Some(done));
+                    }
+                    Poll::Pending
+                })
+                .await?;
+                match opened {
+                    Ok(answer) => answer,
+                    Err(unasked) => return Some(Err(unasked.said(on))),
+                }
+            };
+            let deadline = tokio::time::Instant::now() + issues::DRAFTING;
+            let mut until = pin!(tokio::time::sleep_until(deadline));
+            let mut next = pin!(answer.message());
+            let said = std::future::poll_fn(|cx| {
+                if given_up.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                if until.as_mut().poll(cx).is_ready() {
+                    let why = format!("luned said nothing for {}s", issues::DRAFTING.as_secs());
+                    return Poll::Ready(Some(Err(told_by(on, &why))));
+                }
+                if let Poll::Ready(message) = next.as_mut().poll(cx) {
+                    return Poll::Ready(Some(match message {
+                        Ok(Some(draft)) => DraftIssue::of(draft).map_err(|why| told_by(on, &why)),
+                        Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
+                        Err(status) => Err(said_by(on, &status)),
+                    }));
+                }
+                Poll::Pending
+            })
+            .await?;
+            Some(said)
+        })
+    }
+
+    pub fn create_issue(&mut self, creation: &Creation) -> Result<Filed, Unfiled> {
+        let request = creation.asked(self.asked_on());
+        let answer = self.answer_or_code(issues::CREATING, |daemon, patience| async move {
+            daemon.create_issue(patience, request).await
         });
         let answer = answer.map_err(|error| match error {
             AnswerError::Refused(why) => Unfiled::Refused(why),

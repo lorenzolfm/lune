@@ -51,21 +51,22 @@ use crate::api::make_worktree_response::Landed;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, CloseForwardRequest,
-    CloseForwardResponse, ControlFlowRequest, FileIssueRequest, FileIssueResponse,
-    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest,
-    HoldSizeResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
-    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
-    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
-    ListListeningPortsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, OpenForwardRequest,
-    OpenForwardResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
-    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, WaitingRequest, WaitingResponse,
+    CloseForwardResponse, ControlFlowRequest, CreateIssueRequest, DraftIssueRequest,
+    DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest,
+    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
+    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse,
+    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
+    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
+    ListFlowsResponse, ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
+    ListGithubRepositoriesResponse, ListListeningPortsRequest, ListListeningPortsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
+    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
+    MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
+    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
+    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
+    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -74,7 +75,7 @@ use crate::folder::{self, Folder, LOCK, Refusal};
 use crate::forwards::{self, CloseTarget, Forwards, OpenError, OpenSpec};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
-use crate::issues::{self, Filing, Remote, Unfiled};
+use crate::issues::{self, Creation, Filing, Remote, Unfiled};
 use crate::layouts::{self, Root, Rooted};
 use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
 use crate::mux::own::api::{FromViewer, ToViewer};
@@ -1402,6 +1403,45 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(answer)))
     }
 
+    type DraftIssueStream = Counted<Result<DraftIssueResponse, Status>>;
+
+    async fn draft_issue(
+        &self,
+        request: Request<DraftIssueRequest>,
+    ) -> Result<Response<Self::DraftIssueStream>, Status> {
+        let (on, filing) = Filing::of_draft(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .draft_issue(filing.asked_draft(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late(move || {
+            let draft = filing.draft().map_err(PreconditionFailed::new)?;
+            Ok::<_, PreconditionFailed>(draft.answer())
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type CreateIssueStream = Counted<Result<FileIssueResponse, Status>>;
+
+    async fn create_issue(
+        &self,
+        request: Request<CreateIssueRequest>,
+    ) -> Result<Response<Self::CreateIssueStream>, Status> {
+        let (on, creation) = Creation::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .create_issue(creation.asked(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late(move || Ok::<_, Unfiled>(creation.create()?.answer()));
+        Ok(Response::new(self.counted(answer)))
+    }
+
     async fn issue_repositories(
         &self,
         request: Request<IssueRepositoriesRequest>,
@@ -1415,11 +1455,22 @@ impl Daemon for Host {
             };
             return daemon.issue_repositories(request).await;
         }
-        let remotes = blocking(move || issues::remotes(&dir))
-            .await?
-            .map_err(PreconditionFailed::new)?;
+        let (remotes, gh_user) = blocking(move || {
+            let remotes = issues::remotes(&dir)?;
+            let gh_user = if remotes.is_empty() {
+                None
+            } else {
+                issues::gh_user()
+            };
+            Ok::<_, String>((remotes, gh_user))
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
         let repositories = remotes.into_iter().map(Remote::answer).collect();
-        Ok(Response::new(IssueRepositoriesResponse { repositories }))
+        Ok(Response::new(IssueRepositoriesResponse {
+            repositories,
+            gh_user,
+        }))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;

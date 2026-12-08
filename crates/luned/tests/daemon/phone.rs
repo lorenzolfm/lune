@@ -1286,6 +1286,24 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        type DraftIssueStream = tokio_stream::Empty<Result<api::DraftIssueResponse, Status>>;
+
+        async fn draft_issue(
+            &self,
+            _: Request<api::DraftIssueRequest>,
+        ) -> Result<Response<Self::DraftIssueStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type CreateIssueStream = tokio_stream::Empty<Result<FileIssueResponse, Status>>;
+
+        async fn create_issue(
+            &self,
+            _: Request<api::CreateIssueRequest>,
+        ) -> Result<Response<Self::CreateIssueStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn issue_repositories(
             &self,
             _: Request<IssueRepositoriesRequest>,

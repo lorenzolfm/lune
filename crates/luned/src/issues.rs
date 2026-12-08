@@ -6,7 +6,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use lune_domain::projects::Dir;
-use lune_protocol::github::{IssueNumber, NameWithOwner, WorkNumber};
+use lune_protocol::github::{GitHubOwner, IssueNumber, NameWithOwner, WorkNumber};
 use lune_protocol::said::Said;
 use lune_protocol::status::RefusalScope;
 use serde::Deserialize;
@@ -14,12 +14,15 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use tonic::Code;
 
-use crate::api::{FileIssueRequest, FileIssueResponse, IssueRepository, On};
+use crate::api::{
+    CreateIssueRequest, DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse,
+    IssueRepositoriesResponse, IssueRepository, On,
+};
 use crate::headless::{self, Harness, NonEmpty};
 use crate::links::{self, Link, Remotes};
 use crate::mux;
 use crate::program::{self, Ran};
-use crate::{asks, git, log};
+use crate::{asks, git, github, log};
 
 pub const MODEL: NonEmpty<'static> = asks::MODEL;
 
@@ -32,9 +35,18 @@ pub const GH: Duration = Duration::from_mins(1);
 
 const GIT: Duration = Duration::from_secs(30);
 
+pub const DRAFTING: Duration = WRITING
+    .saturating_add(GH.saturating_mul(2))
+    .saturating_add(GIT);
+
+pub const CREATING: Duration = GH.saturating_mul(2);
+
 pub const AT_MOST: Duration = WRITING
     .saturating_add(GH.saturating_mul(3))
     .saturating_add(GIT);
+
+const _: () = assert!(DRAFTING.as_secs() <= AT_MOST.as_secs());
+const _: () = assert!(CREATING.as_secs() > GH.as_secs());
 
 const GH_UNAUTHENTICATED: i32 = 4;
 
@@ -159,14 +171,83 @@ struct RawWritten {
     label: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct DraftIssue {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedRemotes {
+    pub remotes: Vec<Remote>,
+    pub gh_user: Option<GitHubOwner>,
+}
+
+impl ListedRemotes {
+    pub fn of(answer: IssueRepositoriesResponse) -> Result<ListedRemotes, String> {
+        let IssueRepositoriesResponse {
+            repositories,
+            gh_user,
+        } = answer;
+        let remotes = repositories
+            .into_iter()
+            .map(Remote::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        let gh_user = gh_user
+            .map(|user| GitHubOwner::parse(&user))
+            .transpose()
+            .map_err(|why| format!("gh_user: {why}"))?;
+        Ok(ListedRemotes { remotes, gh_user })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftIssue {
     title: Said,
     body: String,
-    label: Option<String>,
+    label: Option<Said>,
 }
 
 impl DraftIssue {
+    pub fn new(title: &str, body: &str, label: Option<&str>) -> Result<Self, String> {
+        let title =
+            Said::new(one_line(title)).ok_or_else(|| "title: an issue needs a title".to_owned())?;
+        let label = label
+            .map(|label| {
+                Said::new(label.to_owned())
+                    .ok_or_else(|| "label: a label cannot be blank".to_owned())
+            })
+            .transpose()?;
+        Ok(DraftIssue {
+            title,
+            body: body.trim().to_owned(),
+            label,
+        })
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    #[must_use]
+    pub fn answer(self) -> DraftIssueResponse {
+        DraftIssueResponse {
+            title: String::from(self.title),
+            body: self.body,
+            label: self.label.map(String::from),
+        }
+    }
+
+    pub fn of(answer: DraftIssueResponse) -> Result<Self, String> {
+        let DraftIssueResponse { title, body, label } = answer;
+        DraftIssue::new(&title, &body, label.as_deref())
+    }
+
     fn parse(harness: Harness, structured: Value, labels: &[String]) -> Result<Self, String> {
         let program = harness.program();
         let RawWritten { title, body, label } = serde_json::from_value(structured)
@@ -178,11 +259,70 @@ impl DraftIssue {
                 "{program} took the label {label:?}, which the repository has not"
             ));
         }
+        let label = label
+            .map(|label| Said::new(label).ok_or_else(|| format!("{program} took an empty label")))
+            .transpose()?;
         Ok(DraftIssue {
             title,
             body: body.trim().to_owned(),
             label,
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Creation {
+    dir: Dir,
+    on: OnGitHub,
+    draft: DraftIssue,
+}
+
+impl Creation {
+    #[must_use]
+    pub fn new(dir: Dir, on: OnGitHub, draft: DraftIssue) -> Creation {
+        Creation { dir, on, draft }
+    }
+
+    #[must_use]
+    pub fn on(&self) -> &OnGitHub {
+        &self.on
+    }
+
+    #[must_use]
+    pub fn draft(&self) -> &DraftIssue {
+        &self.draft
+    }
+
+    pub fn of(request: CreateIssueRequest) -> Result<(Option<On>, Creation), String> {
+        let CreateIssueRequest {
+            on,
+            dir,
+            repository,
+            title,
+            body,
+            label,
+        } = request;
+        let dir = Dir::parse(&dir).map_err(|why| format!("dir: {why}"))?;
+        let repository =
+            OnGitHub::parse(&repository).map_err(|why| format!("repository: {why}"))?;
+        let draft = DraftIssue::new(&title, &body, label.as_deref())?;
+        Ok((on, Creation::new(dir, repository, draft)))
+    }
+
+    #[must_use]
+    pub fn asked(&self, on: Option<On>) -> CreateIssueRequest {
+        CreateIssueRequest {
+            on,
+            dir: self.dir.to_string(),
+            repository: self.on.to_string(),
+            title: self.draft.title().to_owned(),
+            body: self.draft.body().to_owned(),
+            label: self.draft.label().map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn create(&self) -> Result<Filed, Unfiled> {
+        create_in(&self.dir, &self.on, &self.draft)
     }
 }
 
@@ -192,6 +332,11 @@ impl OnGitHub {
         let (owner, name) = spelled.split_once('/').ok_or_else(unnamed)?;
         let repository = NameWithOwner::parse(owner, name).map_err(|_| unnamed())?;
         Ok(OnGitHub(repository))
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> &GitHubOwner {
+        self.0.github_owner()
     }
 
     #[must_use]
@@ -229,6 +374,13 @@ impl Remote {
             on: OnGitHub::parse(&repository)?,
         })
     }
+}
+
+pub(crate) fn gh_user() -> Option<String> {
+    let login = github::logged_in("github.com").ok()?;
+    GitHubOwner::parse(&login)
+        .ok()
+        .map(|owner| owner.to_string())
 }
 
 pub(crate) fn remotes(dir: &Dir) -> Result<Vec<Remote>, String> {
@@ -328,6 +480,21 @@ impl Filing {
         Ok((on, Filing::new(dir, repository, &words)?.run_in(harness)))
     }
 
+    pub fn of_draft(request: DraftIssueRequest) -> Result<(Option<On>, Filing), String> {
+        let DraftIssueRequest {
+            on,
+            dir,
+            words,
+            repository,
+            harness,
+        } = request;
+        let harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
+        let dir = Dir::parse(&dir).map_err(|why| format!("dir: {why}"))?;
+        let repository =
+            OnGitHub::parse(&repository).map_err(|why| format!("repository: {why}"))?;
+        Ok((on, Filing::new(dir, repository, &words)?.run_in(harness)))
+    }
+
     #[must_use]
     pub fn asked(&self, on: Option<On>) -> FileIssueRequest {
         FileIssueRequest {
@@ -339,18 +506,32 @@ impl Filing {
         }
     }
 
-    pub(crate) fn file(&self) -> Result<Filed, Unfiled> {
+    #[must_use]
+    pub fn asked_draft(&self, on: Option<On>) -> DraftIssueRequest {
+        DraftIssueRequest {
+            on,
+            dir: self.dir.to_string(),
+            words: self.words.clone(),
+            repository: self.on.to_string(),
+            harness: Some(self.harness.to_api().into()),
+        }
+    }
+
+    pub(crate) fn draft(&self) -> Result<DraftIssue, String> {
         let listing = ["label", "list", "--limit", "100", "--json", "name"];
-        let listed = self.listed(&listing).map_err(Unfiled::Refused)?;
-        let labels = names(&listed).map_err(Unfiled::Refused)?;
+        let listed = self.listed(&listing)?;
+        let labels = names(&listed)?;
         let mine = [
             "issue", "list", "--author", "@me", "--state", "all", "--limit", SHOWN,
         ];
-        let issues = self.listed(&[&mine[..], &["--json", "title,body,labels"]].concat());
-        let issues = issues.map_err(Unfiled::Refused)?;
+        let issues = self.listed(&[&mine[..], &["--json", "title,body,labels"]].concat())?;
         let told = told(&self.words, &listed, &issues);
-        let written = self.write(&told, &labels).map_err(Unfiled::Refused)?;
-        self.create(&written)
+        self.write(&told, &labels)
+    }
+
+    pub(crate) fn file(&self) -> Result<Filed, Unfiled> {
+        let written = self.draft().map_err(Unfiled::Refused)?;
+        create_in(&self.dir, &self.on, &written)
     }
 
     fn listed(&self, args: &[&str]) -> Result<String, String> {
@@ -361,11 +542,7 @@ impl Filing {
     }
 
     fn gh(&self, args: &[&str]) -> Command {
-        let mut gh = Command::new("gh");
-        gh.args(args).arg("--repo").arg(self.on.repo());
-        git::local(&mut gh);
-        gh.current_dir(self.dir.as_str());
-        gh
+        gh_in(&self.dir, &self.on, args)
     }
 
     fn write(&self, told: &str, labels: &[String]) -> Result<DraftIssue, String> {
@@ -492,49 +669,61 @@ impl Filing {
     fn placed(&self, agent: &mut Command) {
         placed_in(agent, Path::new(self.dir.as_str()));
     }
+}
 
-    fn create(&self, written: &DraftIssue) -> Result<Filed, Unfiled> {
-        let mut gh = self.gh(&[
+fn gh_in(dir: &Dir, on: &OnGitHub, args: &[&str]) -> Command {
+    let mut gh = Command::new("gh");
+    gh.args(args).arg("--repo").arg(on.repo());
+    git::local(&mut gh);
+    gh.current_dir(dir.as_str());
+    gh
+}
+
+fn create_in(dir: &Dir, on: &OnGitHub, written: &DraftIssue) -> Result<Filed, Unfiled> {
+    let mut gh = gh_in(
+        dir,
+        on,
+        &[
             "issue",
             "create",
             "--title",
             written.title.as_str(),
             "--body-file",
             "-",
-        ]);
-        if let Some(label) = &written.label {
-            gh.args(["--label", label]);
-        }
-        let stdin = program::saying(&written.body)
-            .map_err(|error| Unfiled::Refused(format!("gh could not be told: {error}")))?;
-        let ran = program::run_reading(&mut gh, GH, stdin).map_err(|error| {
-            let why = unrun("gh", &gh, &error);
-            match error.kind() {
-                io::ErrorKind::NotFound => Unfiled::Refused(why),
-                _ => Unfiled::InDoubt(why),
-            }
-        })?;
-        let said = match ran {
-            Ran::Stuck => return Err(Unfiled::InDoubt("gh: it did not answer in time".to_owned())),
-            Ran::Ended { status, stdout, .. } if status.success() => stdout,
-            Ran::Ended { status, stderr, .. } => {
-                let why = refused(&stderr, status);
-                let said = format!("gh: {why}");
-                return Err(if filed_none(&why, status) {
-                    Unfiled::Refused(said)
-                } else {
-                    Unfiled::InDoubt(said)
-                });
-            }
-        };
-        let said = String::from_utf8_lossy(&said);
-        let url = said
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .unwrap_or_default();
-        Filed::page(url, written.title.as_str()).map_err(Unfiled::InDoubt)
+        ],
+    );
+    if let Some(label) = &written.label {
+        gh.args(["--label", label.as_str()]);
     }
+    let stdin = program::saying(&written.body)
+        .map_err(|error| Unfiled::Refused(format!("gh could not be told: {error}")))?;
+    let ran = program::run_reading(&mut gh, GH, stdin).map_err(|error| {
+        let why = unrun("gh", &gh, &error);
+        match error.kind() {
+            io::ErrorKind::NotFound => Unfiled::Refused(why),
+            _ => Unfiled::InDoubt(why),
+        }
+    })?;
+    let said = match ran {
+        Ran::Stuck => return Err(Unfiled::InDoubt("gh: it did not answer in time".to_owned())),
+        Ran::Ended { status, stdout, .. } if status.success() => stdout,
+        Ran::Ended { status, stderr, .. } => {
+            let why = refused(&stderr, status);
+            let said = format!("gh: {why}");
+            return Err(if filed_none(&why, status) {
+                Unfiled::Refused(said)
+            } else {
+                Unfiled::InDoubt(said)
+            });
+        }
+    };
+    let said = String::from_utf8_lossy(&said);
+    let url = said
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or_default();
+    Filed::page(url, written.title.as_str()).map_err(Unfiled::InDoubt)
 }
 
 impl Filed {
@@ -1072,7 +1261,7 @@ mod tests {
         let red = || DraftIssue {
             title: Said::new("Red button".to_owned()).unwrap(),
             body: "It is red.".to_owned(),
-            label: Some("bug".to_owned()),
+            label: Some(Said::new("bug".to_owned()).unwrap()),
         };
         let issue = r#"{"title": " Red button ", "body": "It is red.\n", "label": "bug"}"#;
         let pi =
@@ -1304,7 +1493,7 @@ mod tests {
         };
         let wrote =
             ended(json!({"title": " Red\n button ", "body": "It is red.\n", "label": "bug"}));
-        let label = Some("bug".to_owned());
+        let label = Some(Said::new("bug".to_owned()).unwrap());
         let red = DraftIssue {
             title: Said::new("Red button".to_owned()).unwrap(),
             body: "It is red.".to_owned(),

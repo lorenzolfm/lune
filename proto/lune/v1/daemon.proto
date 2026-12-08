@@ -30,6 +30,8 @@ service Daemon {
   rpc Prune(PruneRequest) returns (stream PruneResponse);
   rpc Rebase(RebaseRequest) returns (stream RebaseResponse);
   rpc FileIssue(FileIssueRequest) returns (stream FileIssueResponse);
+  rpc DraftIssue(DraftIssueRequest) returns (stream DraftIssueResponse);
+  rpc CreateIssue(CreateIssueRequest) returns (stream FileIssueResponse);
   rpc IssueRepositories(IssueRepositoriesRequest) returns (IssueRepositoriesResponse);
   rpc ChangeProjects(ChangeProjectsRequest) returns (ChangeProjectsResponse);
   rpc MakeWorktree(MakeWorktreeRequest) returns (stream MakeWorktreeResponse);
@@ -888,6 +890,29 @@ message FileIssueResponse {
   string title = 2;
 }
 
+message DraftIssueRequest {
+  On on = 1;
+  string dir = 2;
+  string words = 3;
+  string repository = 4;
+  optional Harness harness = 5;
+}
+
+message DraftIssueResponse {
+  string title = 1;
+  string body = 2;
+  optional string label = 3;
+}
+
+message CreateIssueRequest {
+  On on = 1;
+  string dir = 2;
+  string repository = 3;
+  string title = 4;
+  string body = 5;
+  optional string label = 6;
+}
+
 message IssueRepositoriesRequest {
   On on = 1;
   string dir = 2;
@@ -895,6 +920,7 @@ message IssueRepositoriesRequest {
 
 message IssueRepositoriesResponse {
   repeated IssueRepository repositories = 1;
+  optional string gh_user = 2;
 }
 
 message IssueRepository {
