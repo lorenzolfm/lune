@@ -1487,9 +1487,9 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         (window.shows("☾ NORMAL") && window.shows("? keys") && window.cursor().is_none())
             .then_some(())
     });
-    window.send("\r");
+    window.send("i");
     eventually(
-        "Enter in the sidebar returns to the left pane in INSERT",
+        "i in the sidebar returns to the left pane in INSERT",
         || (side(&window, split) == Some(Side::Left) && window.shows("☾ INSERT")).then_some(()),
     );
     window.send(NORMAL);

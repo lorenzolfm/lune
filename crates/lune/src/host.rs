@@ -18628,14 +18628,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Enter,
+            KeyCode::Char('i'),
             KeyModifiers::NONE,
             now,
         );
         assert_eq!(
             app.pane.side(),
             SplitSide::Session(ViewMode::Insert),
-            "Enter on the lit row returns straight back in Insert"
+            "i on the lit row returns straight back in Insert"
         );
         assert_eq!(
             app.viewed().and_then(Viewed::focused),
@@ -18845,14 +18845,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Enter,
+            KeyCode::Char('i'),
             KeyModifiers::NONE,
             now,
         );
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         assert!(
             app.home().is_some(),
-            "Enter from the landed project row returns to Home in Insert"
+            "i from the landed project row returns to Home in Insert"
         );
 
         app.go_worktree(&Machine::Local, worktree, None, now.system);
