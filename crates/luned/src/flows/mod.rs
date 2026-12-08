@@ -611,10 +611,10 @@ enum StepPrompt {
 }
 
 impl StepPrompt {
-    fn texts(self, harness: FlowHarness) -> Result<(String, Option<String>), String> {
+    fn text(self, harness: FlowHarness) -> Result<String, String> {
         match self {
             StepPrompt::ShipStage { dir, stage, pr_url } => {
-                Ok(ops::stage_prompts(&dir, harness, &stage, pr_url.as_ref()))
+                Ok(ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref()))
             }
             StepPrompt::ReviewStage {
                 dir,
@@ -633,12 +633,9 @@ impl StepPrompt {
                         }
                     }
                 }
-                Ok((
-                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?,
-                    None,
-                ))
+                ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)
             }
-            StepPrompt::Text(prompt) => Ok((prompt, None)),
+            StepPrompt::Text(prompt) => Ok(prompt),
         }
     }
 }
@@ -2315,7 +2312,6 @@ impl Actor {
         };
         let files = ops::StepFiles {
             prompt: run_dir.join(format!("prompt-{stamp}.txt")),
-            followup: Some(run_dir.join(format!("followup-{stamp}.txt"))),
             session_out: run_dir.join(format!("session-{stamp}.id")),
             failure_out: run_dir.join(format!("failure-{stamp}.json")),
             stop: run_dir.join(format!("stop-{stamp}")),
@@ -2364,22 +2360,9 @@ impl Actor {
         let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let (prompt, followup) = prompt.texts(harness)?;
-            let written = |path: &PathBuf, text: &str| {
-                fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
-            };
-            written(&files.prompt, &prompt)?;
-            let followup_file = match (&files.followup, followup) {
-                (Some(path), Some(text)) => {
-                    written(path, &text)?;
-                    Some(path.clone())
-                }
-                _ => None,
-            };
-            let files = ops::StepFiles {
-                followup: followup_file,
-                ..files
-            };
+            let prompt = prompt.text(harness)?;
+            fs::write(&files.prompt, &prompt)
+                .map_err(|error| format!("{}: {error}", files.prompt.display()))?;
             ops::unattended_step_argv(
                 &lune_bin,
                 runner.as_runner(),
@@ -4102,7 +4085,22 @@ mod tests {
         h.start(&spec, FlowMode::Unattended);
         let step_view = h.open_the_step();
         let first_argv = lune_waits::heard("the first step opens", &h.opened_argv);
-        assert!(!first_argv.words().contains(&"--resume".to_owned()));
+        let first_words = first_argv.words();
+        assert!(!first_words.contains(&"--resume".to_owned()));
+        assert!(!first_words.contains(&"--followup-file".to_owned()));
+        let first_prompt_path = first_words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
+            .expect("step argv has --prompt-file");
+        let first_prompt = fs::read_to_string(first_prompt_path).unwrap();
+        assert!(
+            first_prompt.contains("Fix the findings you agree with cleanly"),
+            "{first_prompt}"
+        );
+        assert!(
+            !first_prompt.contains("stop without changing code yet"),
+            "{first_prompt}"
+        );
 
         let update = StepLimitsUpdate::of(Some(7200), Some(1800)).unwrap();
         assert!(h.actor.set_flow_limits(wt(1), update).is_err());
@@ -4166,6 +4164,20 @@ mod tests {
             "{words:?}"
         );
         assert!(!words.contains(&"--followup-file".to_owned()), "{words:?}");
+        let resumed_prompt_path = words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
+            .expect("resumed step argv has --prompt-file");
+        let resumed_prompt = fs::read_to_string(resumed_prompt_path).unwrap();
+        assert!(
+            resumed_prompt.contains("fix the findings you agree with cleanly"),
+            "{resumed_prompt}"
+        );
+        assert!(
+            resumed_prompt
+                .contains("Report what you fixed and what findings you left unaddressed and why."),
+            "{resumed_prompt}"
+        );
     }
 
     #[test]

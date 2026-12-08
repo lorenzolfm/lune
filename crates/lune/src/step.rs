@@ -40,8 +40,6 @@ pub const IDLE_SECS_MIN: u64 = 1;
 
 pub const IDLE_SECS_MAX: u64 = TIMEOUT_SECS_MAX;
 
-pub const ACTING_DIVIDER: &str = "─── Acting on findings ───";
-
 const LINE_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 const LINE_QUEUE_MAX: usize = 32;
@@ -196,11 +194,6 @@ const CLAUDE_REVIEW_DISALLOWED_TOOLS: &str = "Edit,NotebookEdit,\
         .required(true)
         .args(["prompt", "prompt_file"])
 ))]
-#[command(group(
-    ArgGroup::new("followup_source")
-        .required(false)
-        .args(["followup", "followup_file"])
-))]
 pub struct StepArgs {
     #[arg(long, value_enum)]
     pub harness: StepHarness,
@@ -210,10 +203,6 @@ pub struct StepArgs {
     pub prompt: Option<String>,
     #[arg(long, value_name = "PATH")]
     pub prompt_file: Option<PathBuf>,
-    #[arg(long)]
-    pub followup: Option<String>,
-    #[arg(long, value_name = "PATH")]
-    pub followup_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub pi_session: Option<PathBuf>,
     #[arg(
@@ -286,12 +275,6 @@ impl Prompt {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Turn {
-    session_id: Option<SessionId>,
-    summary: Option<String>,
 }
 
 enum LineItem {
@@ -434,9 +417,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         .ok_or_else(|| "timeout_secs must be above zero".to_owned())?;
     let idle_secs =
         NonZeroU64::new(args.idle_secs).ok_or_else(|| "idle_secs must be above zero".to_owned())?;
-    let prompt = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?
-        .ok_or_else(|| "prompt must not be empty".to_owned())?;
-    let followup = read_prompt(args.followup.as_deref(), args.followup_file.as_deref())?;
+    let prompt = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?;
     let pi_session = parse_pi_session(args.harness, args.pi_session.as_deref())?;
     let resume_session = args
         .resume_session
@@ -463,7 +444,6 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         harness: args.harness,
         stage,
         prompt,
-        followup,
         initial_session,
         session_out: args.session_out.as_deref(),
         timeout_secs,
@@ -501,17 +481,14 @@ fn parse_pi_session(
     }
 }
 
-fn read_prompt(inline: Option<&str>, file: Option<&Path>) -> Result<Option<Prompt>, String> {
+fn read_prompt(inline: Option<&str>, file: Option<&Path>) -> Result<Prompt, String> {
     let raw = match (inline, file) {
         (Some(text), None) => text.to_owned(),
         (None, Some(path)) => read_file_bounded(path, STEP_PROMPT_BYTES_MAX)?,
-        (None, None) => return Ok(None),
+        (None, None) => return Err("prompt must not be empty".to_owned()),
         (Some(_), Some(_)) => unreachable!("clap rejects both inline text and file"),
     };
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    Prompt::parse(raw).map(Some)
+    Prompt::parse(raw)
 }
 
 fn read_file_bounded(path: &Path, limit: usize) -> Result<String, String> {
@@ -531,7 +508,6 @@ struct StepPlan<'a> {
     harness: StepHarness,
     stage: &'a str,
     prompt: Prompt,
-    followup: Option<Prompt>,
     initial_session: Option<SessionId>,
     session_out: Option<&'a Path>,
     timeout_secs: NonZeroU64,
@@ -564,28 +540,8 @@ fn execute(
     renderer.raw(&osc_7501_working(harness, step.stage));
     renderer.failure().map_err(Unfinished::Said)?;
 
-    let first = run_turn(&turns, &step.prompt, initial_session, stopping, renderer)?;
-    let summary = match &step.followup {
-        None => first.summary,
-        Some(followup) => {
-            let resume = if step.harness == StepHarness::Pi {
-                initial_session.or(first.session_id.as_ref())
-            } else {
-                first.session_id.as_ref().or(initial_session)
-            };
-            let Some(handle) = resume else {
-                return Err(Unfinished::Said(format!(
-                    "{} emitted no session_id on turn 1; cannot resume for turn 2",
-                    harness.program()
-                )));
-            };
-            renderer.note(&format!("\n{ACTING_DIVIDER}"));
-            renderer.raw(&osc_7501_working(harness, step.stage));
-            renderer.failure().map_err(Unfinished::Said)?;
-            run_turn(&turns, followup, Some(handle), stopping, renderer)?.summary
-        }
-    };
-    let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
+    let summary = run_turn(&turns, &step.prompt, initial_session, stopping, renderer)?
+        .unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
     renderer.failure().map_err(Unfinished::Said)
 }
@@ -771,7 +727,7 @@ fn run_turn(
     resume_handle: Option<&SessionId>,
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
-) -> Result<Turn, Unfinished> {
+) -> Result<Option<String>, Unfinished> {
     let harness = plan.harness.into_harness();
     let mut command = build_command(plan.harness, prompt, resume_handle, plan.review_only);
     if plan.harness == StepHarness::Agy {
@@ -928,10 +884,7 @@ fn run_turn(
             Unfinished::Said(why)
         }
     })?;
-    Ok(Turn {
-        session_id: heard.session_id,
-        summary,
-    })
+    Ok(summary)
 }
 
 fn heard_line(
@@ -2760,8 +2713,6 @@ mod tests {
             stage: "review".to_owned(),
             prompt: Some("check it".to_owned()),
             prompt_file: None,
-            followup: None,
-            followup_file: None,
             pi_session: Some(PathBuf::from("/tmp/pi.jsonl")),
             resume_session: Some("existing-session".to_owned()),
             session_out: None,

@@ -5,7 +5,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use lune::step::ACTING_DIVIDER;
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowRegistry, FlowSpec, PauseReason,
@@ -32,25 +31,16 @@ fn write_script(dir: &Path, name: &str, body: &str) {
 }
 
 #[test]
-fn two_turn_claude_resumes_captured_session_and_emits_divider_and_osc() {
+fn claude_captures_session_and_emits_osc() {
     let dir = tempfile::tempdir().unwrap();
     let log_file = dir.path().join("invocations.log");
     let session_out = dir.path().join("session.id");
     let body = format!(
         "#!/bin/sh\n\
          echo \"$*\" >> \"{}\"\n\
-         case \"$*\" in\n\
-           *--resume*)\n\
-             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-77\"}}'\n\
-             printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Fixed and pushed.\"}}]}} }}'\n\
-             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Turn 2 ok\"}}'\n\
-             ;;\n\
-           *)\n\
-             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-77\"}}'\n\
-             printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Found 1 issue.\"}}]}} }}'\n\
-             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Turn 1 ok\"}}'\n\
-             ;;\n\
-         esac\n",
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-77\"}}'\n\
+         printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Fixed and pushed.\"}}]}} }}'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Turn 1 ok\"}}'\n",
         log_file.display()
     );
     write_script(dir.path(), "claude", &body);
@@ -65,8 +55,6 @@ fn two_turn_claude_resumes_captured_session_and_emits_divider_and_osc() {
             "tigerstyle",
             "--prompt",
             "/tigerstyle main..HEAD",
-            "--followup",
-            "Act on findings and push",
             "--session-out",
         ])
         .arg(&session_out)
@@ -79,8 +67,6 @@ fn two_turn_claude_resumes_captured_session_and_emits_divider_and_osc() {
         String::from_utf8_lossy(&output.stdout)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Found 1 issue."), "{stdout}");
-    assert!(stdout.contains(ACTING_DIVIDER), "{stdout}");
     assert!(stdout.contains("Fixed and pushed."), "{stdout}");
     assert!(
         stdout.contains("7501;state=working:app=claude-code"),
@@ -93,13 +79,12 @@ fn two_turn_claude_resumes_captured_session_and_emits_divider_and_osc() {
     assert_eq!(fs::read_to_string(&session_out).unwrap().trim(), "sess-77");
     let calls = fs::read_to_string(&log_file).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
-    assert_eq!(lines.len(), 2, "{calls}");
+    assert_eq!(lines.len(), 1, "{calls}");
     assert!(!lines[0].contains("--resume"), "{calls}");
-    assert!(lines[1].contains("--resume sess-77"), "{calls}");
 }
 
 #[test]
-fn two_turn_agy_attaches_prompt_resumes_session_and_renders_stream() {
+fn agy_attaches_prompt_captures_session_and_renders_stream() {
     let dir = tempfile::tempdir().unwrap();
     let log_file = dir.path().join("agy-invocations.log");
     let session_out = dir.path().join("agy-session.id");
@@ -107,26 +92,15 @@ fn two_turn_agy_attaches_prompt_resumes_session_and_renders_stream() {
         "#!/bin/sh\n\
          for arg in \"$@\"; do printf '%s|' \"$arg\"; done >> \"{}\"\n\
          printf '\\n' >> \"{}\"\n\
-         case \"$*\" in\n\
-           *--resume*)\n\
-             printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-88\",\"init\":{{\"cwd\":\"/w\",\"permission_mode\":\"always-proceed\"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":4,\"state\":\"DONE\",\"step_type\":\"user_input\"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":5,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"tool_info\":{{\"name\":\"read_file\",\"parameters\":{{\"Path\":\"/w/missing.rs\"}}}}}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":5,\"state\":\"ERROR\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"tool_info\":{{\"name\":\"read_file\",\"parameters\":{{\"Path\":\"/w/missing.rs\"}},\"error\":{{\"type\":\"TOOL_ERROR\",\"message\":\"file does not exist\"}}}}}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":6,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Fixed and \"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":6,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"pushed.\\n\"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-88\",\"status\":\"SUCCESS\",\"response\":\"Fixed and pushed.\\n\",\"num_turns\":2}}}}'\n\
-             ;;\n\
-           *)\n\
-             printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-88\",\"init\":{{\"cwd\":\"/w\",\"permission_mode\":\"always-proceed\"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"user_input\"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{{\"name\":\"run_command\",\"parameters\":{{\"CommandLine\":\"git diff main..HEAD\"}}}}}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{{\"name\":\"run_command\",\"parameters\":{{\"CommandLine\":\"git diff main..HEAD\"}},\"output\":\"ok\"}}}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Found 1 issue.\"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":2,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"\\n\"}}}}'\n\
-             printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-88\",\"status\":\"SUCCESS\",\"response\":\"Found 1 issue.\\n\",\"num_turns\":1}}}}'\n\
-             ;;\n\
-         esac\n",
+         printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-88\",\"init\":{{\"cwd\":\"/w\",\"permission_mode\":\"always-proceed\"}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"user_input\"}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{{\"name\":\"run_command\",\"parameters\":{{\"CommandLine\":\"git diff main..HEAD\"}}}}}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{{\"name\":\"run_command\",\"parameters\":{{\"CommandLine\":\"git diff main..HEAD\"}},\"output\":\"ok\"}}}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"tool_info\":{{\"name\":\"read_file\",\"parameters\":{{\"Path\":\"/w/missing.rs\"}}}}}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":2,\"state\":\"ERROR\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"tool_info\":{{\"name\":\"read_file\",\"parameters\":{{\"Path\":\"/w/missing.rs\"}},\"error\":{{\"type\":\"TOOL_ERROR\",\"message\":\"file does not exist\"}}}}}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":3,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Fixed and \"}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-88\",\"step_index\":3,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"pushed.\\n\"}}}}'\n\
+         printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-88\",\"status\":\"SUCCESS\",\"response\":\"Fixed and pushed.\\n\",\"num_turns\":1}}}}'\n",
         log_file.display(),
         log_file.display()
     );
@@ -143,8 +117,6 @@ fn two_turn_agy_attaches_prompt_resumes_session_and_renders_stream() {
             "tigerstyle",
             "--prompt",
             "/tigerstyle main..HEAD",
-            "--followup",
-            "Act on findings and push",
             "--session-out",
         ])
         .arg(&session_out)
@@ -162,8 +134,6 @@ fn two_turn_agy_attaches_prompt_resumes_session_and_renders_stream() {
         1,
         "{stdout}"
     );
-    assert!(stdout.contains("Found 1 issue."), "{stdout}");
-    assert!(stdout.contains(ACTING_DIVIDER), "{stdout}");
     assert_eq!(
         stdout.matches("▸ read_file: /w/missing.rs").count(),
         1,
@@ -184,47 +154,12 @@ fn two_turn_agy_attaches_prompt_resumes_session_and_renders_stream() {
     let lines: Vec<&str> = calls.lines().collect();
     assert_eq!(
         lines,
-        [
-            "--output-format|stream-json|--dangerously-skip-permissions|-p=/tigerstyle main..HEAD|",
-            "--output-format|stream-json|--dangerously-skip-permissions|--resume|conv-88|-p=Act on findings and push|",
-        ]
+        ["--output-format|stream-json|--dangerously-skip-permissions|-p=/tigerstyle main..HEAD|"]
     );
 }
 
 #[test]
-fn missing_session_id_fails_before_turn_2_and_emits_osc_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let body = "#!/bin/sh\n\
-        printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"No session\"}}'\n";
-    write_script(dir.path(), "agy", body);
-
-    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
-        .env("PATH", path_with_front(dir.path()))
-        .env("HOME", dir.path())
-        .args([
-            "_step",
-            "--harness",
-            "agy",
-            "--stage",
-            "illegal-states",
-            "--prompt",
-            "/make-illegal-states-unrepresentable",
-            "--followup",
-            "Act on findings",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("emitted no session_id"), "{stdout}");
-    assert!(
-        stdout.contains("7501;state=error:app=antigravity"),
-        "{stdout}"
-    );
-}
-
-#[test]
-fn pi_two_turn_uses_provided_session_file_and_writes_session_out() {
+fn pi_uses_provided_session_file_and_writes_session_out() {
     let dir = tempfile::tempdir().unwrap();
     let log_file = dir.path().join("pi.log");
     let session_file = dir.path().join("pi-session.jsonl");
@@ -249,8 +184,6 @@ fn pi_two_turn_uses_provided_session_file_and_writes_session_out() {
             "thermo-nuclear",
             "--prompt",
             "/skill:thermo-nuclear-review",
-            "--followup",
-            "Act on findings",
             "--pi-session",
         ])
         .arg(&session_file)
@@ -270,10 +203,9 @@ fn pi_two_turn_uses_provided_session_file_and_writes_session_out() {
     );
     let calls = fs::read_to_string(&log_file).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
-    assert_eq!(lines.len(), 2, "{calls}");
+    assert_eq!(lines.len(), 1, "{calls}");
     let expected_flag = format!("--session {}", session_file.display());
     assert!(lines[0].contains(&expected_flag), "{calls}");
-    assert!(lines[1].contains(&expected_flag), "{calls}");
 }
 
 fn step_command(dir: &Path, harness: &str) -> Command {

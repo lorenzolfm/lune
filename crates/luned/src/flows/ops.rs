@@ -34,7 +34,7 @@ use crate::rebases::{self, Came};
 
 const MERGE_LIMIT: Duration = Duration::from_mins(2);
 
-pub const STEP_FILES_TRANSIENT_MAX: usize = 6;
+pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
 
 pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 
@@ -112,9 +112,9 @@ const _: () = assert!(FIXED_ON_GITHUB_FAILURES_MAX > 0);
 const _: () = assert!(ALSO_FAILED_NAMED_MAX > 0);
 const _: () = assert!(DEFAULT_BRANCH_TIMEOUT.as_secs() > 0);
 
-const REVIEW_FOLLOWUP: &str = "Act on the recommended findings from your audit above. Make the \
-    fixes cleanly, commit all changes, and push to the branch. If there were no actionable \
-    findings, make no changes and report that the review is clean.";
+const REVIEW_SUFFIX: &str = "Fix the findings you agree with cleanly, commit all changes, and \
+    push to the branch. Report what you fixed and what findings you left unaddressed and why. \
+    If there are no actionable findings, make no changes and report that the review is clean.";
 
 const IMPLEMENT_SUFFIX: &str = "Implement this end-to-end in this worktree. Commit your changes \
     cleanly, push the branch, and open a pull request with `gh pr create`.";
@@ -125,9 +125,10 @@ const CONTINUE_IMPLEMENT_PROMPT: &str = "Your previous run stopped because it hi
     `gh pr create`.";
 
 const CONTINUE_REVIEW_PROMPT: &str = "Your previous run stopped because it hit a step time limit. \
-    Continue from where you left off: finish the review if you have not yet, act on the \
-    recommended findings cleanly, commit all changes, and push to the branch. If there were no \
-    actionable findings, make no changes and report that the review is clean.";
+    Continue from where you left off: finish the review if you have not yet, fix the findings you \
+    agree with cleanly, commit all changes, and push to the branch. Report what you fixed and \
+    what findings you left unaddressed and why. If there are no actionable findings, make no \
+    changes and report that the review is clean.";
 
 const CONTINUE_AUDIT_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
     limit. Continue from where you left off: finish auditing the pull request changes and write \
@@ -1653,25 +1654,21 @@ pub fn pr_scope(dir: &Dir, pr_url: Option<&str>) -> String {
 }
 
 #[must_use]
-pub fn stage_prompts(
+pub fn stage_prompt(
     dir: &Dir,
     harness: FlowHarness,
     stage: &AgentStage,
     pr_url: Option<&PullPage>,
-) -> (String, Option<String>) {
+) -> String {
     match stage {
         AgentStage::Implement { prompt } => {
             assert_ne!(prompt.trim(), "");
-            (format!("{prompt}\n\n{IMPLEMENT_SUFFIX}"), None)
+            format!("{prompt}\n\n{IMPLEMENT_SUFFIX}")
         }
         AgentStage::ReviewSkill { skill } => {
             let spelled = spelled_skill(harness, skill.as_str());
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
-            let turn1 = format!(
-                "{spelled} Review the full PR diff for {scope}. Report your findings and stop \
-                 without changing code yet."
-            );
-            (turn1, Some(REVIEW_FOLLOWUP.to_owned()))
+            format!("{spelled} Review the full PR diff for {scope}. {REVIEW_SUFFIX}")
         }
     }
 }
@@ -1760,7 +1757,6 @@ pub fn interactive_stage_argv(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepFiles {
     pub prompt: PathBuf,
-    pub followup: Option<PathBuf>,
     pub session_out: PathBuf,
     pub failure_out: PathBuf,
     pub stop: PathBuf,
@@ -1777,7 +1773,6 @@ impl StepFiles {
             self.failure_out.clone(),
             self.output.clone(),
         ];
-        files.extend(self.followup.clone());
         files.extend(self.text_out.clone());
         assert!(files.len() <= STEP_FILES_TRANSIENT_MAX);
         files
@@ -1851,10 +1846,6 @@ pub fn unattended_step_argv(
         "--idle-secs".to_owned(),
         limits.idle.secs().to_string(),
     ];
-    if let Some(followup) = &files.followup {
-        words.push("--followup-file".to_owned());
-        words.push(path(followup)?);
-    }
     if let Some(text_out) = &files.text_out {
         words.push("--text-out".to_owned());
         words.push(path(text_out)?);
@@ -1897,7 +1888,6 @@ mod tests {
     fn unattended_step_argv_encodes_session_flags_by_runner_variant() {
         let files = StepFiles {
             prompt: PathBuf::from("/tmp/prompt.txt"),
-            followup: None,
             session_out: PathBuf::from("/tmp/session.id"),
             failure_out: PathBuf::from("/tmp/failure.json"),
             stop: PathBuf::from("/tmp/stop"),
@@ -2913,19 +2903,14 @@ mod tests {
             skill: lune_domain::flows::FlowLabel::parse("review skill", "audit").unwrap(),
         };
 
-        let (implement_turn1, implement_followup) =
-            stage_prompts(&dir, FlowHarness::ClaudeCode, &implement, None);
-        assert!(implement_followup.is_none());
-        let (review_turn1, review_followup) =
-            stage_prompts(&dir, FlowHarness::ClaudeCode, &review, None);
-        let review_followup = review_followup.expect("review stage has a followup prompt");
+        let implement_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &implement, None);
+        let review_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &review, None);
         let continue_implement = continue_stage_prompt(&UnattendedStage::Ship(implement), None);
         let continue_review = continue_stage_prompt(&UnattendedStage::Ship(review), None);
 
         for prompt in [
-            implement_turn1.as_str(),
-            review_turn1.as_str(),
-            review_followup.as_str(),
+            implement_prompt.as_str(),
+            review_prompt.as_str(),
             continue_implement.as_str(),
             continue_review.as_str(),
         ] {
@@ -2934,17 +2919,67 @@ mod tests {
             assert!(!lower.contains("verify everything"), "{prompt}");
         }
 
-        for prompt in [implement_turn1.as_str(), continue_implement.as_str()] {
+        for prompt in [implement_prompt.as_str(), continue_implement.as_str()] {
             let lower = prompt.to_ascii_lowercase();
             assert!(lower.contains("commit your changes"), "{prompt}");
             assert!(lower.contains("push the branch"), "{prompt}");
             assert!(prompt.contains("`gh pr create`"), "{prompt}");
         }
 
-        for prompt in [review_followup.as_str(), continue_review.as_str()] {
+        for prompt in [review_prompt.as_str(), continue_review.as_str()] {
             assert!(prompt.contains("commit all changes"), "{prompt}");
             assert!(prompt.contains("push to the branch"), "{prompt}");
             assert!(prompt.contains("review is clean"), "{prompt}");
         }
+    }
+
+    #[test]
+    fn ship_review_stage_and_continue_prompt_use_one_turn_with_matching_guidance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, _) = init_clean_git_repo(tmp.path());
+        let pr = PullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let skill = lune_domain::flows::FlowLabel::parse("skill", "tigerstyle").unwrap();
+        let stage = AgentStage::ReviewSkill { skill };
+
+        let claude = stage_prompt(&dir, FlowHarness::ClaudeCode, &stage, Some(&pr));
+        assert!(
+            claude.starts_with("/tigerstyle Review the full PR diff for "),
+            "{claude}"
+        );
+        assert!(claude.contains(pr.url()), "{claude}");
+        assert!(
+            claude.contains("Fix the findings you agree with cleanly"),
+            "{claude}"
+        );
+        assert!(
+            claude
+                .contains("Report what you fixed and what findings you left unaddressed and why."),
+            "{claude}"
+        );
+        assert!(
+            !claude.contains("stop without changing code yet"),
+            "{claude}"
+        );
+
+        let pi = stage_prompt(&dir, FlowHarness::Pi, &stage, None);
+        assert!(
+            pi.starts_with("/skill:tigerstyle Review the full PR diff for "),
+            "{pi}"
+        );
+
+        let continued = continue_stage_prompt(&UnattendedStage::Ship(stage), None);
+        assert!(
+            continued.contains("fix the findings you agree with cleanly"),
+            "{continued}"
+        );
+        assert!(
+            continued
+                .contains("Report what you fixed and what findings you left unaddressed and why."),
+            "{continued}"
+        );
+        assert!(
+            !continued.contains("act on the recommended findings"),
+            "{continued}"
+        );
     }
 }
