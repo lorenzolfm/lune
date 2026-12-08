@@ -459,7 +459,10 @@ fn a_view_opened_from_the_sidebar_or_its_menu_takes_the_keys() {
     let mut before = tops(&window);
     let empty = (35, 10);
     let click_sidebar = [mouse(0, empty, 'M'), mouse(0, empty, 'm')].concat();
-    for (keys, count) in [(format!("{click_sidebar} to"), 2), (format!("{MENU}to"), 3)] {
+    for (keys, count) in [
+        (format!("{click_sidebar} to"), 2),
+        (format!("{NORMAL}{RIGHT} to"), 3),
+    ] {
         window.send(&keys);
         let drawn = eventually(&format!("{count} terminals are drawn"), || {
             let terminals = shown(&owned, &dir.path)?.terminals;
