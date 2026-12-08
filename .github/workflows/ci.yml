@@ -228,18 +228,20 @@ jobs:
           fi
           urls=()
           priority=1
-          for dir in "${cache_dirs[@]}"; do
-            if [[ ! -d $dir ]]; then
-              echo "collect-nix-caches: expected directory at $dir" >&2
-              exit 1
-            fi
-            if [[ -f $dir/nix-cache-info ]]; then
-              urls+=("file://$dir?trusted=1&priority=$priority")
-              priority=$((priority + 1))
-            else
-              echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
-            fi
-          done
+          if (( ${#cache_dirs[@]} > 0 )); then
+            for dir in "${cache_dirs[@]}"; do
+              if [[ ! -d $dir ]]; then
+                echo "collect-nix-caches: expected directory at $dir" >&2
+                exit 1
+              fi
+              if [[ -f $dir/nix-cache-info ]]; then
+                urls+=("file://$dir?trusted=1&priority=$priority")
+                priority=$((priority + 1))
+              else
+                echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
+              fi
+            done
+          fi
           if [[ ${USE_ATTIC:-true} == true && ${IS_FORK:-} != true ]]; then
             urls+=("https://attic.tail174781.ts.net/main")
           fi
@@ -333,13 +335,13 @@ jobs:
             export_args=(--substitute)
           fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group toolchain "${export_args[@]}"
+            nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
           fi
           if [[ ${HIT_CHECKS:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group checks "${export_args[@]}"
+            nix run .#dev.commands.ci-cache-export -- --group checks ${export_args[@]+"${export_args[@]}"}
           fi
           if [[ ${HIT_LINT:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group lint-linux "${export_args[@]}"
+            nix run .#dev.commands.ci-cache-export -- --group lint-linux ${export_args[@]+"${export_args[@]}"}
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
@@ -422,7 +424,7 @@ jobs:
           if [[ ${TAILSCALE:-} == success ]]; then
             export_args=(--substitute)
           fi
-          nix run .#dev.commands.ci-cache-export -- --group lint-cross "${export_args[@]}"
+          nix run .#dev.commands.ci-cache-export -- --group lint-cross ${export_args[@]+"${export_args[@]}"}
 
       - name: actions/cache/save v6.1.0, Nix cross lint deps cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_lint_cross == 'true' }}
@@ -646,10 +648,10 @@ jobs:
             export_args=(--substitute)
           fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group toolchain "${export_args[@]}"
+            nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
           fi
           if [[ ${HIT_CHECKS:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group checks "${export_args[@]}"
+            nix run .#dev.commands.ci-cache-export -- --group checks ${export_args[@]+"${export_args[@]}"}
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
@@ -769,10 +771,10 @@ jobs:
             export_args=(--substitute)
           fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group toolchain "${export_args[@]}"
+            nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
           fi
           if [[ ${HIT_RELEASE:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group release "${export_args[@]}"
+            nix run .#dev.commands.ci-cache-export -- --group release ${export_args[@]+"${export_args[@]}"}
           fi
           if [[ ${WARM_CHECKS:-} == true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group checks --substitute
@@ -885,7 +887,7 @@ jobs:
 
       - name: actions/upload-artifact v7, xcodebuild's whole output
         if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f4646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: xcodebuild-logs
           path: ios/build/logs
