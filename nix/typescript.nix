@@ -16,6 +16,7 @@ let
         readonly size: number;
         isDirectory(): boolean;
         isFile(): boolean;
+        isSymbolicLink(): boolean;
       }
       export function appendFileSync(path: string, data: string): void;
       export function lstatSync(path: string): Stats;
@@ -24,13 +25,20 @@ let
         options?: { readonly mode?: number; readonly recursive?: boolean },
       ): string | undefined;
       export function readFileSync(path: string, encoding: "utf8"): string;
+      export function readlinkSync(path: string): string;
+      export function realpathSync(path: string): string;
       export function renameSync(oldPath: string, newPath: string): void;
       export function rmSync(path: string, options?: { readonly force?: boolean }): void;
       export function writeFileSync(path: string, data: string): void;
     }
 
     declare module "node:path" {
+      export function basename(path: string): string;
+      export function dirname(path: string): string;
+      export function isAbsolute(path: string): boolean;
       export function join(...paths: string[]): string;
+      export function resolve(...paths: string[]): string;
+      export const sep: string;
     }
 
     declare namespace NodeJS {
@@ -39,6 +47,7 @@ let
         readonly env: Record<string, string | undefined>;
         readonly pid: number;
         readonly getuid?: () => number;
+        cwd(): string;
       }
     }
 

@@ -83,7 +83,7 @@ pub use daemon::{
     parked_watch, serve,
 };
 pub use folder::Refusal;
-pub use git::{REPOSITORY_VARS as GIT_REPOSITORY_VARS, local as local_git};
+pub use git::{REPOSITORY_VARS as GIT_REPOSITORY_VARS, ReviewWorktreeSnapshot, local as local_git};
 pub use headless::{AnswerWith, NonEmpty, OneAnswer, one_answer};
 pub use keeps::KEPT;
 pub use layouts::RESTORE_PAUSE;

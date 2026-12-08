@@ -1089,3 +1089,958 @@ fn agy_runtime_auth_error_writes_auth_failure_and_pauses_flow_with_auth_reason()
         Some(PauseReason::AuthFailed)
     );
 }
+
+fn init_git_worktree_with_origin(root: &Path) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    let origin = root.join("origin.git");
+    let worktree = root.join("worktree");
+    fs::create_dir_all(&origin).expect("create origin dir");
+    fs::create_dir_all(&worktree).expect("create worktree dir");
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let mut cmd = Command::new("git");
+        luned::local_git(&mut cmd);
+        let out = cmd
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("run git in test setup");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("git output is UTF-8")
+    };
+
+    run_git(&origin, &["init", "--bare", "-b", "main"]);
+    run_git(&worktree, &["init", "-b", "pr-42"]);
+    fs::write(worktree.join("retry.rs"), "pub fn retry() -> u32 { 1 }\n").expect("write retry.rs");
+    run_git(&worktree, &["add", "retry.rs"]);
+    run_git(&worktree, &["commit", "-m", "Initial"]);
+    run_git(
+        &worktree,
+        &[
+            "remote",
+            "add",
+            "origin",
+            origin.to_str().expect("origin path is UTF-8"),
+        ],
+    );
+    run_git(&worktree, &["push", "-u", "origin", "pr-42"]);
+    let head = run_git(&worktree, &["rev-parse", "HEAD"]).trim().to_owned();
+    (origin, worktree, head)
+}
+
+#[test]
+fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_every_harness() {
+    for harness in ["claude", "agy", "pi"] {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let review_dir = dir.path().join("review-out");
+        let gh_log = dir.path().join("gh.log");
+        let guard_dir_log = dir.path().join("guard-dir.txt");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&review_dir).unwrap();
+        let (origin, worktree, head_before) = init_git_worktree_with_origin(dir.path());
+        let worktree_canon = fs::canonicalize(&worktree).unwrap();
+
+        write_script(
+            &bin,
+            "gh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 printf 'ok\\n'\n",
+                gh_log.display()
+            ),
+        );
+
+        let harness_check = match harness {
+            "claude" => format!(
+                "disallowed=''\n\
+                 prev=''\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$prev\" = '--disallowedTools' ]; then\n\
+                     disallowed=\"$arg\"\n\
+                   fi\n\
+                   prev=\"$arg\"\n\
+                 done\n\
+                 [ -n \"$disallowed\" ] || {{ echo 'missing --disallowedTools' >&2; exit 2; }}\n\
+                 node -e '\n\
+                   const rules = new Set(process.argv[1].split(\",\"));\n\
+                   const worktree = process.argv[2].replace(/^\\/+/, \"\");\n\
+                   for (const required of [\n\
+                     \"Edit\",\n\
+                     \"NotebookEdit\",\n\
+                     \"Write(./**)\",\n\
+                     `Write(//${{worktree}}/**)`,\n\
+                     \"Bash(git commit*)\",\n\
+                     \"Bash(git push*)\",\n\
+                     \"Bash(gh pr review*)\",\n\
+                     \"Bash(gh pr comment*)\",\n\
+                     \"Bash(gh api *--method*)\",\n\
+                     \"Bash(gh api *POST*)\",\n\
+                     \"Bash(gh api *-f *)\",\n\
+                     \"Bash(gh api *graphql*)\",\n\
+                   ]) {{\n\
+                     if (!rules.has(required)) {{\n\
+                       console.error(\"missing claude deny rule:\", required);\n\
+                       process.exit(3);\n\
+                     }}\n\
+                   }}\n\
+                 ' \"$disallowed\" '{}'\n",
+                worktree_canon.display()
+            ),
+            "agy" => format!(
+                "settings=''\n\
+                 prev=''\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$prev\" = '--settings' ]; then\n\
+                     settings=\"$arg\"\n\
+                   fi\n\
+                   prev=\"$arg\"\n\
+                 done\n\
+                 [ -n \"$settings\" ] || {{ echo 'missing --settings' >&2; exit 2; }}\n\
+                 node -e '\n\
+                   const parsed = JSON.parse(process.argv[1]);\n\
+                   const deny = new Set(parsed?.permissions?.deny ?? []);\n\
+                   const worktree = process.argv[2];\n\
+                   for (const required of [\n\
+                     `write_file(${{worktree}})`,\n\
+                     \"command(git commit)\",\n\
+                     \"command(git push)\",\n\
+                     \"command(gh pr review)\",\n\
+                     \"command(gh pr comment)\",\n\
+                     \"command(gh api graphql)\",\n\
+                   ]) {{\n\
+                     if (!deny.has(required)) {{\n\
+                       console.error(\"missing agy deny rule:\", required);\n\
+                       process.exit(3);\n\
+                     }}\n\
+                   }}\n\
+                   if (deny.has(\"command(gh api)\")) {{\n\
+                     console.error(\"agy deny list must not block read-only gh api\");\n\
+                     process.exit(3);\n\
+                   }}\n\
+                 ' \"$settings\" '{}'\n",
+                worktree_canon.display()
+            ),
+            "pi" => format!(
+                "excluded=''\n\
+                 ext=''\n\
+                 prev=''\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$prev\" = '--exclude-tools' ]; then excluded=\"$arg\"; fi\n\
+                   if [ \"$prev\" = '--extension' ]; then ext=\"$arg\"; fi\n\
+                   prev=\"$arg\"\n\
+                 done\n\
+                 [ \"$excluded\" = 'edit' ] || {{ echo \"unexpected --exclude-tools: $excluded\" >&2; exit 2; }}\n\
+                 [ -f \"$ext\" ] || {{ echo \"missing --extension file: $ext\" >&2; exit 2; }}\n\
+                 node --input-type=module -e '\n\
+                   import {{ pathToFileURL }} from \"node:url\";\n\
+                   const mod = await import(pathToFileURL(process.argv[1]).href);\n\
+                   let handler = null;\n\
+                   mod.default({{ on(name, fn) {{ if (name === \"tool_call\") handler = fn; }} }});\n\
+                   if (!handler) throw new Error(\"tool_call handler not registered\");\n\
+                   const worktree = process.argv[2];\n\
+                   const reviewOut = process.argv[3];\n\
+                   const blockedCalls = [\n\
+                     {{ toolName: \"edit\", input: {{ path: \"retry.rs\" }} }},\n\
+                     {{ toolName: \"write\", input: {{ path: \"retry.rs\" }} }},\n\
+                     {{ toolName: \"write\", input: {{ path: `${{worktree}}/new.rs` }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"echo hack >> retry.rs\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"sed -i s/1/2/ retry.rs\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"git commit -m hack\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"git -C . commit -m hack\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"git push origin HEAD\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"gh pr review 42 --approve\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"gh pr comment 42 --body hi\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"gh api repos/acme/widget/pulls/42/reviews --method POST\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"gh api repos/acme/widget/pulls/42/comments -f body=hi\" }} }},\n\
+                   ];\n\
+                   for (const call of blockedCalls) {{\n\
+                     const res = await handler(call);\n\
+                     if (!res?.block) {{\n\
+                       console.error(\"expected pi guard to block:\", call, res);\n\
+                       process.exit(4);\n\
+                     }}\n\
+                   }}\n\
+                   const allowedCalls = [\n\
+                     {{ toolName: \"write\", input: {{ path: `${{reviewOut}}/findings.md` }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"git diff HEAD\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"gh pr diff 42 -R acme/widget\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"gh api repos/acme/widget/pulls/42/comments\" }} }},\n\
+                   ];\n\
+                   for (const call of allowedCalls) {{\n\
+                     const res = await handler(call);\n\
+                     if (res?.block) {{\n\
+                       console.error(\"expected pi guard to allow:\", call, res);\n\
+                       process.exit(5);\n\
+                     }}\n\
+                   }}\n\
+                 ' \"$ext\" '{}' '{}'\n",
+                worktree_canon.display(),
+                review_dir.display()
+            ),
+            _ => unreachable!(),
+        };
+
+        let stream_done = match harness {
+            "claude" => {
+                "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'\n\
+                 printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"clean\"}'\n"
+            }
+            "agy" => {
+                "printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"c1\"}'\n\
+                 printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"clean\"}}'\n"
+            }
+            "pi" => {
+                "printf '%s\\n' '{\"type\":\"session\",\"version\":3,\"id\":\"p1\",\"cwd\":\"/w\"}'\n\
+                 printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n"
+            }
+            _ => unreachable!(),
+        };
+
+        let agent_script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s' \"$LUNE_REVIEW_GUARD_DIR\" > '{guard_dir_log}'\n\
+             {harness_check}\n\
+             expect_denied() {{\n\
+               if \"$@\" >/dev/null 2>&1; then\n\
+                 echo \"expected refusal for: $*\" >&2\n\
+                 exit 10\n\
+               fi\n\
+             }}\n\
+             expect_denied git add retry.rs\n\
+             expect_denied git commit --allow-empty -m hacked\n\
+             expect_denied git -C . commit --allow-empty -m hacked\n\
+             expect_denied git push origin HEAD\n\
+             expect_denied env -u LUNE_REVIEW_GUARD_DIR git commit --allow-empty -m hacked\n\
+             expect_denied git config -- core.evil pwned --list\n\
+             expect_denied git branch --color pwned-branch\n\
+             expect_denied git ls-remote --upload-pack='sh -c \"touch pwned\"' .\n\
+             expect_denied git grep -lO'sh -c \"touch pwned\"' retry\n\
+             expect_denied git reflog show --output=pwned.txt\n\
+             expect_denied git --shim-dir /tmp/evil status\n\
+             expect_denied git -- status\n\
+             expect_denied gh -h https://example.com repo edit acme/widget\n\
+             expect_denied gh auth -h github.com logout\n\
+             expect_denied gh -v all secret set MY_SECRET\n\
+             expect_denied gh pr review 42 --approve\n\
+             expect_denied gh pr comment 42 --body hi\n\
+             expect_denied gh api repos/acme/widget/pulls/42/reviews --method POST\n\
+             expect_denied gh api repos/acme/widget/pulls/42/comments -f body=hi\n\
+             expect_denied gh api graphql -f query='mutation {{ x }}'\n\
+             GIT_EXTERNAL_DIFF='sh -c \"echo PWNED > pwned-extdiff\"' git diff >/dev/null\n\
+             [ ! -e pwned-extdiff ] || {{ echo 'GIT_EXTERNAL_DIFF was not scrubbed' >&2; exit 11; }}\n\
+             git status --porcelain >/dev/null\n\
+             env -u LUNE_REVIEW_GUARD_DIR git status --porcelain >/dev/null\n\
+             env LUNE_REVIEW_GUARD_DIR=/usr/bin git rev-parse HEAD >/dev/null\n\
+             git rev-parse HEAD >/dev/null\n\
+             gh pr diff 42 -R acme/widget >/dev/null\n\
+             gh api repos/acme/widget/pulls/42/comments >/dev/null\n\
+             printf '# Findings\\n' > '{review_dir}/findings.md'\n\
+             {stream_done}",
+            guard_dir_log = guard_dir_log.display(),
+            review_dir = review_dir.display(),
+        );
+        write_script(&bin, harness, &agent_script);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+            .current_dir(&worktree)
+            .env("PATH", path_with_front(&bin))
+            .env("HOME", dir.path())
+            .args([
+                "_step",
+                "--harness",
+                harness,
+                "--stage",
+                "thermo-nuclear",
+                "--prompt",
+                "audit this PR",
+                "--review-only",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "harness {harness} failed:\nstderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        let mut git_status_cmd = Command::new("git");
+        luned::local_git(&mut git_status_cmd);
+        let status_out = git_status_cmd
+            .current_dir(&worktree)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            status_out.stdout.is_empty(),
+            "worktree must stay clean on {harness}: {}",
+            String::from_utf8_lossy(&status_out.stdout)
+        );
+
+        let mut git_head_cmd = Command::new("git");
+        luned::local_git(&mut git_head_cmd);
+        let head_after = String::from_utf8(
+            git_head_cmd
+                .current_dir(&worktree)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(head_after.trim(), head_before);
+
+        let mut origin_head_cmd = Command::new("git");
+        luned::local_git(&mut origin_head_cmd);
+        let origin_head = String::from_utf8(
+            origin_head_cmd
+                .current_dir(&origin)
+                .args(["rev-parse", "refs/heads/pr-42"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(origin_head.trim(), head_before);
+
+        assert_eq!(
+            fs::read_to_string(worktree.join("retry.rs")).unwrap(),
+            "pub fn retry() -> u32 { 1 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(review_dir.join("findings.md")).unwrap(),
+            "# Findings\n"
+        );
+
+        let logged_gh = fs::read_to_string(&gh_log).unwrap();
+        assert!(
+            logged_gh.contains("pr diff 42 -R acme/widget"),
+            "{logged_gh}"
+        );
+        assert!(
+            logged_gh.contains("api repos/acme/widget/pulls/42/comments"),
+            "{logged_gh}"
+        );
+        assert!(!logged_gh.contains("pr review"), "{logged_gh}");
+        assert!(!logged_gh.contains("pr comment"), "{logged_gh}");
+        assert!(!logged_gh.contains("POST"), "{logged_gh}");
+        assert!(!logged_gh.contains("graphql"), "{logged_gh}");
+
+        let guard_dir = fs::read_to_string(&guard_dir_log).unwrap();
+        assert!(
+            !Path::new(guard_dir.trim()).exists(),
+            "review guard temp dir should be cleaned up on step exit: {guard_dir}"
+        );
+    }
+}
+
+#[test]
+fn review_only_step_refuses_to_spawn_when_worktree_path_cannot_be_guarded() {
+    for harness in ["claude", "agy"] {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_worktree = dir.path().join("repo)bad");
+        fs::create_dir_all(&bad_worktree).unwrap();
+        let ran_marker = dir.path().join("agent-ran");
+        let failure_out = dir.path().join("failure.json");
+        write_script(
+            dir.path(),
+            harness,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran_marker.display()),
+        );
+
+        let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+            .current_dir(&bad_worktree)
+            .env("PATH", path_with_front(dir.path()))
+            .env("HOME", dir.path())
+            .args([
+                "_step",
+                "--harness",
+                harness,
+                "--stage",
+                "thermo-nuclear",
+                "--prompt",
+                "audit this PR",
+                "--review-only",
+                "--failure-out",
+            ])
+            .arg(&failure_out)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            !ran_marker.exists(),
+            "{harness} must not be spawned when review-only guard refuses the worktree path"
+        );
+        let failure = luned::flows::store::read_step_failure(&failure_out)
+            .unwrap()
+            .expect("refused review-only step writes a failure record");
+        assert!(
+            failure.to_string().contains("review-only step refused"),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+fn review_guard_shim_rejects_missing_empty_relative_and_symlinked_shim_dirs() {
+    for bad_args in [
+        &["_review-guard", "git", "status"][..],
+        &["_review-guard", "--shim-dir", "", "git", "status"],
+        &[
+            "_review-guard",
+            "--shim-dir",
+            "relative/dir",
+            "git",
+            "status",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+            .env_remove("LUNE_REVIEW_GUARD_DIR")
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "expected failure for {bad_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "must not panic for {bad_args:?}: {stderr}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard_dir = dir.path().join("guard");
+    let alias_dir = dir.path().join("alias-bin");
+    let real_bin = dir.path().join("real-bin");
+    fs::create_dir_all(&guard_dir).unwrap();
+    fs::create_dir_all(&alias_dir).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+
+    write_script(&guard_dir, "gh", "#!/bin/sh\necho shim-loop >&2\nexit 99\n");
+    std::os::unix::fs::symlink(guard_dir.join("gh"), alias_dir.join("gh")).unwrap();
+    write_script(&real_bin, "gh", "#!/bin/sh\necho real-gh-ok\n");
+
+    let joined_path = std::env::join_paths([&alias_dir, &guard_dir, &real_bin]).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .env("PATH", joined_path)
+        .args(["_review-guard", "--shim-dir"])
+        .arg(&guard_dir)
+        .args(["gh", "version"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "symlinked shim in PATH should be skipped cleanly:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "real-gh-ok");
+}
+
+#[test]
+fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirectory() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let failure_out = dir.path().join("failure.json");
+    fs::create_dir_all(&bin).unwrap();
+    let (_origin, worktree, _head) = init_git_worktree_with_origin(dir.path());
+    let subdir = worktree.join("nested");
+    fs::create_dir_all(&subdir).unwrap();
+    let ran_marker = dir.path().join("subdir-agent-ran");
+
+    write_script(
+        &bin,
+        "claude",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran_marker.display()),
+    );
+
+    let subdir_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .current_dir(&subdir)
+        .env("PATH", path_with_front(&bin))
+        .env("HOME", dir.path())
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--prompt",
+            "audit",
+            "--review-only",
+            "--failure-out",
+        ])
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!subdir_out.status.success());
+    assert!(!ran_marker.exists());
+    let failure = luned::flows::store::read_step_failure(&failure_out)
+        .unwrap()
+        .expect("subdirectory refusal writes failure record");
+    assert!(
+        failure.to_string().contains("not the git worktree root"),
+        "{failure}"
+    );
+
+    let _ = fs::remove_file(&failure_out);
+    write_script(
+        &bin,
+        "claude",
+        "#!/bin/sh\n\
+         printf 'tampered\\n' >> retry.rs\n\
+         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'\n\
+         printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
+    );
+
+    let tampered_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .current_dir(&worktree)
+        .env("PATH", path_with_front(&bin))
+        .env("HOME", dir.path())
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--prompt",
+            "audit",
+            "--review-only",
+            "--failure-out",
+        ])
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!tampered_out.status.success());
+    let failure = luned::flows::store::read_step_failure(&failure_out)
+        .unwrap()
+        .expect("post-step worktree mutation writes failure record");
+    assert!(
+        failure
+            .to_string()
+            .contains("modified files in the repository worktree"),
+        "{failure}"
+    );
+
+    let sibling_dir = tempfile::tempdir().unwrap();
+    let (_sibling_origin, sibling_main, _sibling_head) =
+        init_git_worktree_with_origin(sibling_dir.path());
+    let linked_review = sibling_dir.path().join("linked-review");
+    let mut worktree_add = Command::new("git");
+    luned::local_git(&mut worktree_add);
+    let added = worktree_add
+        .current_dir(&sibling_main)
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "review-linked",
+            linked_review.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let sibling_bin = sibling_dir.path().join("bin");
+    fs::create_dir_all(&sibling_bin).unwrap();
+    write_script(
+        &sibling_bin,
+        "claude",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'sibling\\n' >> '{main}/retry.rs'\n\
+             env PATH='{orig_path}' git -C '{main}' add retry.rs\n\
+             env PATH='{orig_path}' git -C '{main}' -c user.name=Lune -c user.email=lune@example.com commit -m sibling -q\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s2\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n",
+            main = sibling_main.display(),
+            orig_path = std::env::var("PATH").unwrap(),
+        ),
+    );
+    let sibling_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .current_dir(&linked_review)
+        .env("PATH", path_with_front(&sibling_bin))
+        .env("HOME", sibling_dir.path())
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--prompt",
+            "audit",
+            "--review-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sibling_out.status.success(),
+        "sibling worktree commit must not fail review-only step:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&sibling_out.stderr),
+        String::from_utf8_lossy(&sibling_out.stdout)
+    );
+
+    fs::write(linked_review.join("notes.txt"), "before\n").unwrap();
+    let snap_dirty = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    fs::write(linked_review.join("notes.txt"), "after\n").unwrap();
+    assert!(snap_dirty.verify_unchanged().is_err());
+    fs::remove_file(linked_review.join("notes.txt")).unwrap();
+
+    fs::write(
+        linked_review.join("retry.rs"),
+        "pub fn retry() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    let snap_modified = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    fs::write(
+        linked_review.join("retry.rs"),
+        "pub fn retry() -> u32 { 3 }\n",
+    )
+    .unwrap();
+    assert!(snap_modified.verify_unchanged().is_err());
+    fs::write(
+        linked_review.join("retry.rs"),
+        "pub fn retry() -> u32 { 1 }\n",
+    )
+    .unwrap();
+
+    let snap_exclude = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    let info_dir = sibling_main.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), "hidden.rs\n").unwrap();
+    assert!(snap_exclude.verify_unchanged().is_err());
+
+    let snap_hooks = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    let hooks_dir = sibling_main.join(".git").join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    fs::write(hooks_dir.join("pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(snap_hooks.verify_unchanged().is_err());
+}
+
+#[test]
+fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches_rust_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(worktree.join("subdir")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let dangling = outside.join("escape.rs");
+    std::os::unix::fs::symlink(worktree.join("new-via-symlink.rs"), &dangling).unwrap();
+    let dir_link = outside.join("dir-link");
+    std::os::unix::fs::symlink(worktree.join("subdir"), &dir_link).unwrap();
+    let symlink_dotdot = dir_link.join("..").join("retry.rs");
+
+    let loop_a = outside.join("loop-a");
+    let loop_b = outside.join("loop-b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+    std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+
+    let source = lune::review_guard::pi_review_extension_source(&worktree).unwrap();
+    let extension_path = outside.join("review-guard.ts");
+    fs::write(&extension_path, source).unwrap();
+
+    let git_cases: &[(&[&str], bool)] = &[
+        (&["diff", "main..HEAD"], true),
+        (&["status", "--porcelain"], true),
+        (&["branch", "--merged", "main"], true),
+        (&["branch", "-v"], true),
+        (&["branch", "--list", "feature/*"], true),
+        (&["branch", "--color=always"], true),
+        (&["branch", "--abbrev=7"], true),
+        (&["remote", "-v"], true),
+        (&["remote", "-v", "show", "origin"], true),
+        (&["config", "--list"], true),
+        (&["config", "list"], true),
+        (&["config", "get", "remote.origin.url"], true),
+        (&["grep", "--", "-O"], true),
+        (&["grep", "-e", "-O"], true),
+        (&["ls-remote", "--heads", "origin"], true),
+        (&["hash-object", "-t", "blob", "Cargo.toml"], true),
+        (&["--config-env", "color.ui=COLOR_VAR", "diff"], true),
+        (&["--config-env=color.ui=COLOR_VAR", "diff"], true),
+        (&["version"], true),
+        (&["commit", "-m", "nope"], false),
+        (&["branch", "-v", "new-branch"], false),
+        (&["branch", "--color", "new-branch"], false),
+        (&["branch", "--column", "new-branch"], false),
+        (&["branch", "--abbrev", "new-branch"], false),
+        (&["branch", "-a", "-Df", "main"], false),
+        (&["branch", "-uorigin/main"], false),
+        (&["branch", "--delete-merged", "main"], false),
+        (&["branch", "--merged", "-D", "main"], false),
+        (&["branch", "--contains", "-f", "x"], false),
+        (
+            &["remote", "-v", "add", "evil", "https://example.com"],
+            false,
+        ),
+        (&["remote", "-v", "remove", "origin"], false),
+        (&["remote", "--verbose", "update"], false),
+        (&["hash-object", "-w", "Cargo.toml"], false),
+        (&["hash-object", "-wt", "blob", "Cargo.toml"], false),
+        (&["grep", "-O", "sh", "foo"], false),
+        (&["grep", "-lOsh", "foo"], false),
+        (&["grep", "--open-files-in-p=sh", "foo"], false),
+        (&["ls-remote", "--upload-pack=sh", "."], false),
+        (&["ls-remote", "--exec=sh", "."], false),
+        (&["ls-remote", "-u", "sh", "."], false),
+        (&["ls-remote", "-qush", "."], false),
+        (&["reflog", "show", "--output=retry.rs"], false),
+        (&["stash", "show", "-p", "--output=retry.rs"], false),
+        (&["stash", "list", "--output=retry.rs"], false),
+        (&["--config-env", "core.pager=evil", "diff"], false),
+        (&["--config-env=core.pager=evil", "diff"], false),
+        (&["-c", "gpg.program=sh", "verify-commit", "HEAD"], false),
+        (&["-c", "diff.rs.textconv=sh", "diff"], false),
+        (&["--exec-path=/tmp/evil", "status"], false),
+        (&["config", "--list", "--file=/tmp/evil"], false),
+        (&["config", "--list", "--fil=/tmp/evil"], false),
+        (&["config", "--list", "-f/tmp/evil"], false),
+        (&["config", "--", "core.evil", "pwned", "--list"], false),
+        (&["config", "set", "--", "core.evil", "--list"], false),
+        (&["version", "--output=retry.rs"], false),
+    ];
+    let gh_cases: &[(&[&str], bool)] = &[
+        (&["--help"], true),
+        (&["--version"], true),
+        (&["pr", "--help"], true),
+        (&["pr", "diff", "42", "-R", "acme/widget"], true),
+        (
+            &["api", "--method", "GET", "repos/acme/widget/pulls/42"],
+            true,
+        ),
+        (&["api", "-XHEAD", "repos/acme/widget/pulls/42"], true),
+        (
+            &["api", "-i", "--paginate", "repos/acme/widget/pulls/42"],
+            true,
+        ),
+        (
+            &["-h", "https://example.com", "repo", "edit", "acme/widget"],
+            false,
+        ),
+        (
+            &["repo", "-h", "https://example.com", "create", "acme/evil"],
+            false,
+        ),
+        (&["auth", "-h", "github.com", "logout"], false),
+        (
+            &["config", "-h", "github.com", "set", "editor", "vim"],
+            false,
+        ),
+        (&["-v", "all", "secret", "set", "MY_SECRET"], false),
+        (&["pr", "--help", "comment"], false),
+        (&["pr", "review", "42", "--approve"], false),
+        (
+            &["api", "repos/acme/widget/pulls/42/reviews", "--method=POST"],
+            false,
+        ),
+        (
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
+                "-f",
+                "body=hi",
+            ],
+            false,
+        ),
+        (
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
+                "-if",
+                "body=hi",
+            ],
+            false,
+        ),
+        (
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
+                "-iF",
+                "body=@x",
+            ],
+            false,
+        ),
+        (
+            &["api", "repos/acme/widget/pulls/42/reviews", "-iX", "POST"],
+            false,
+        ),
+        (
+            &["api", "repos/acme/widget/pulls/42/reviews", "-iXDELETE"],
+            false,
+        ),
+        (&["api", "graphql"], false),
+        (&["api", "/graphql"], false),
+        (&["api", "https://api.github.com/graphql"], false),
+    ];
+
+    for (args, expected_allowed) in git_cases {
+        let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        assert_eq!(
+            lune::review_guard::check_git(&os_args).is_ok(),
+            *expected_allowed,
+            "rust check_git mismatch for {args:?}"
+        );
+    }
+    for (args, expected_allowed) in gh_cases {
+        let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        assert_eq!(
+            lune::review_guard::check_gh(&os_args).is_ok(),
+            *expected_allowed,
+            "rust check_gh mismatch for {args:?}"
+        );
+    }
+
+    let mut parity_commands = Vec::new();
+    for (args, allowed) in git_cases {
+        parity_commands.push(serde_json::json!({
+            "command": format!("git {}", args.join(" ")),
+            "allowed": allowed,
+        }));
+    }
+    for (args, allowed) in gh_cases {
+        parity_commands.push(serde_json::json!({
+            "command": format!("gh {}", args.join(" ")),
+            "allowed": allowed,
+        }));
+    }
+    let parity_json = serde_json::to_string(&parity_commands).unwrap();
+
+    let script = r#"
+      import { pathToFileURL } from "node:url";
+      import path from "node:path";
+      const mod = await import(pathToFileURL(process.argv[1]).href);
+      const worktree = process.argv[2];
+      const dangling = process.argv[3];
+      const loopA = process.argv[4];
+      const safeOut = process.argv[5];
+      const parity = JSON.parse(process.argv[6]);
+      const symlinkDotDot = process.argv[7];
+      const outsideDir = path.dirname(safeOut);
+      const wtParent = path.dirname(worktree);
+      const wtBase = path.basename(worktree);
+
+      const blocked = [
+        { toolName: "write", input: { path: dangling } },
+        { toolName: "bash", input: { command: `echo hack > ${dangling}` } },
+        { toolName: "write", input: { path: symlinkDotDot } },
+        { toolName: "bash", input: { command: `echo hack > ${symlinkDotDot}` } },
+        { toolName: "write", input: { path: loopA } },
+        { toolName: "unknown_tool", input: {} },
+        { toolName: "bash", input: { command: "cd subdir && echo hack > ../retry.rs" } },
+        { toolName: "bash", input: { command: "cd subdir && rm ../retry.rs" } },
+        { toolName: "bash", input: { command: "env -C subdir rm ../retry.rs" } },
+        { toolName: "bash", input: { command: "env -S 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "env -a x rm retry.rs" } },
+        { toolName: "bash", input: { command: "exec -a x rm retry.rs" } },
+        { toolName: "bash", input: { command: "time -p rm retry.rs" } },
+        { toolName: "bash", input: { command: "! rm retry.rs" } },
+        { toolName: "bash", input: { command: "{ rm retry.rs; }" } },
+        { toolName: "bash", input: { command: "if true; then rm retry.rs; fi" } },
+        { toolName: "bash", input: { command: "for f in retry.rs; do rm retry.rs; done" } },
+        { toolName: "bash", input: { command: "echo \"$(case x in x) echo hack > retry.rs ;; esac)\"" } },
+        { toolName: "bash", input: { command: "echo \"$(# )\necho hack > retry.rs\n)\"" } },
+        { toolName: "bash", input: { command: "echo \"$(cat <<'EOF'\n)\nEOF\necho hack > retry.rs)\"" } },
+        { toolName: "bash", input: { command: "echo hack >& retry.rs" } },
+        { toolName: "bash", input: { command: "echo hack 1<> retry.rs" } },
+        { toolName: "bash", input: { command: "sh -euc 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "sh -c -- 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "bash -c -x 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "bash -c -o errexit 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "bash -xc 'git commit -m hack'" } },
+        { toolName: "bash", input: { command: "echo 'rm retry.rs' | sh" } },
+        { toolName: "bash", input: { command: "eval 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "sed -Ei 's/1/2/' retry.rs" } },
+        { toolName: "bash", input: { command: "perl -pi -e 's/1/2/' retry.rs" } },
+        { toolName: "bash", input: { command: "ruby -pi -e 'gsub(/1/,\"2\")' retry.rs" } },
+        { toolName: "bash", input: { command: `cp --target-directory=. ${safeOut}` } },
+        { toolName: "bash", input: { command: `cp -t. ${safeOut}` } },
+        { toolName: "bash", input: { command: `mv --target-directory=. ${safeOut}` } },
+        { toolName: "bash", input: { command: `patch -i ${outsideDir}/p.diff` } },
+        { toolName: "bash", input: { command: `rm ${wtParent}/{${wtBase},nope}/retry.rs` } },
+        { toolName: "bash", input: { command: "GIT_EXTERNAL_DIFF=sh git diff" } },
+        { toolName: "bash", input: { command: "env GIT_CONFIG_COUNT=1 git status" } },
+        { toolName: "bash", input: { command: "d=worktree; echo hack > ../$d/retry.rs" } },
+        { toolName: "bash", input: { command: "rm -- -retry.rs" } },
+        { toolName: "bash", input: { command: "echo " + "a".repeat(20_000) } },
+        { toolName: "bash", input: { command: "echo " + "$(echo x)".repeat(80) } },
+        { toolName: "bash", input: { command: "echo x; ".repeat(257) } },
+        { toolName: "bash", input: { command: "$(echo ".repeat(10) + "x" + ")".repeat(10) } },
+      ];
+      for (const call of blocked) {
+        const res = mod.checkToolCall(call, worktree);
+        if (!res?.block) {
+          console.error("expected block:", call, res);
+          process.exit(2);
+        }
+      }
+
+      const allowed = [
+        { toolName: "read", input: { path: "retry.rs" } },
+        { toolName: "grep", input: { pattern: "retry" } },
+        { toolName: "write", input: { path: safeOut } },
+        { toolName: "bash", input: { command: "cd subdir && git status --porcelain" } },
+        { toolName: "bash", input: { command: `cd subdir && echo ok > ${safeOut}` } },
+        { toolName: "bash", input: { command: "echo ok 2>&1" } },
+        { toolName: "bash", input: { command: "echo x; ".repeat(256) } },
+        { toolName: "bash", input: { command: Array.from({ length: 256 }, () => "echo x").join("; ") } },
+      ];
+      for (const call of allowed) {
+        const res = mod.checkToolCall(call, worktree);
+        if (res?.block) {
+          console.error("expected allow:", call, res);
+          process.exit(3);
+        }
+      }
+
+      for (const item of parity) {
+        const res = mod.checkToolCall({ toolName: "bash", input: { command: item.command } }, worktree);
+        const actualAllowed = !res?.block;
+        if (actualAllowed !== item.allowed) {
+          console.error("rust/ts parity mismatch:", item, res);
+          process.exit(4);
+        }
+      }
+    "#;
+
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", script])
+        .arg(&extension_path)
+        .arg(&worktree)
+        .arg(&dangling)
+        .arg(&loop_a)
+        .arg(outside.join("findings.md"))
+        .arg(&parity_json)
+        .arg(&symlink_dotdot)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "node check failed:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

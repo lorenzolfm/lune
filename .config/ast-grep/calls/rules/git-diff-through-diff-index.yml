@@ -2,6 +2,8 @@ id: git-diff-through-diff-index
 language: rust
 files:
   - crates/*/src/**
+ignores:
+  - crates/lune/src/review_guard.rs
 message: >-
   Count a work tree's changes through luned::git::head_changed: porcelain `git
   diff` takes index.lock and rewrites the index, even with

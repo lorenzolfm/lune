@@ -59,6 +59,7 @@ mod rebase;
 mod resume;
 mod review;
 mod review_cli;
+pub mod review_guard;
 mod screen;
 mod sidebar;
 mod skills;
@@ -80,6 +81,7 @@ mod watch;
 mod width;
 mod worktrees;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -132,6 +134,21 @@ enum Command {
                  and OSC 7501 status updates"
     )]
     Step(step::StepArgs),
+    #[command(
+        name = "_review-guard",
+        hide = true,
+        disable_help_flag = true,
+        disable_version_flag = true,
+        about = "Enforce read-only git and gh access inside a review-only step"
+    )]
+    ReviewGuard {
+        #[arg(long, value_name = "PATH", value_parser = review_guard::GuardDir::parse_str)]
+        shim_dir: review_guard::GuardDir,
+        #[arg(value_enum)]
+        tool: review_guard::GuardedTool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
 }
 
 #[must_use]
@@ -152,6 +169,11 @@ pub fn main() -> ExitCode {
             };
         }
         Command::Step(args) => return step::run(&args),
+        Command::ReviewGuard {
+            shim_dir,
+            tool,
+            args,
+        } => return review_guard::run_shim(tool, &args, &shim_dir),
         Command::Asked(command) => command,
     };
     match folder {
