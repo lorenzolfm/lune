@@ -103,6 +103,7 @@ const FIXED_ON_GITHUB_FAILURES_MAX: u32 = 3;
 const ALSO_FAILED_NAMED_MAX: usize = 4;
 
 const _: () = assert!(MERGE_LIMIT.as_secs() > 0);
+const _: () = assert!(STEP_FILES_TRANSIENT_MAX > 0);
 const _: () = assert!(FIXED_ON_GITHUB_PAUSE.as_secs() > 0);
 const _: () = assert!(
     FIXED_ON_GITHUB_WAIT.as_secs() >= github::LIMIT.as_secs() + FIXED_ON_GITHUB_PAUSE.as_secs()
@@ -1660,7 +1661,7 @@ pub fn stage_prompt(
     stage: &AgentStage,
     pr_url: Option<&PullPage>,
 ) -> String {
-    match stage {
+    let text = match stage {
         AgentStage::Implement { prompt } => {
             assert_ne!(prompt.trim(), "");
             format!("{prompt}\n\n{IMPLEMENT_SUFFIX}")
@@ -1670,7 +1671,13 @@ pub fn stage_prompt(
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
             format!("{spelled} Review the full PR diff for {scope}. {REVIEW_SUFFIX}")
         }
-    }
+    };
+    assert!(!text.trim().is_empty(), "stage prompt is non-empty");
+    assert!(
+        text.len() <= STEP_PROMPT_BYTES_MAX,
+        "stage prompt fits STEP_PROMPT_BYTES_MAX"
+    );
+    text
 }
 
 pub fn review_stage_prompt(
@@ -1767,14 +1774,19 @@ pub struct StepFiles {
 impl StepFiles {
     #[must_use]
     pub fn transient(&self) -> Vec<PathBuf> {
-        let mut files = vec![
-            self.prompt.clone(),
-            self.session_out.clone(),
-            self.failure_out.clone(),
-            self.output.clone(),
-        ];
-        files.extend(self.text_out.clone());
-        assert!(files.len() <= STEP_FILES_TRANSIENT_MAX);
+        let mut files = Vec::with_capacity(STEP_FILES_TRANSIENT_MAX);
+        files.push(self.prompt.clone());
+        files.push(self.session_out.clone());
+        files.push(self.failure_out.clone());
+        files.push(self.output.clone());
+        if let Some(text_out) = &self.text_out {
+            files.push(text_out.clone());
+        }
+        if self.text_out.is_some() {
+            assert_eq!(files.len(), STEP_FILES_TRANSIENT_MAX);
+        } else {
+            assert_eq!(files.len(), STEP_FILES_TRANSIENT_MAX - 1);
+        }
         files
     }
 }

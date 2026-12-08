@@ -20,9 +20,9 @@ use lune_domain::flows::{
     AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
-    ReviewAuditOutcomes, ReviewContext, ReviewStage, SessionId, StepFailure, StepLimits,
-    StepLimitsUpdate, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
-    step_and_skill,
+    ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, StepFailure,
+    StepLimits, StepLimitsUpdate, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit,
+    UnattendedStage, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -612,9 +612,9 @@ enum StepPrompt {
 
 impl StepPrompt {
     fn text(self, harness: FlowHarness) -> Result<String, String> {
-        match self {
+        let prompt = match self {
             StepPrompt::ShipStage { dir, stage, pr_url } => {
-                Ok(ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref()))
+                ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref())
             }
             StepPrompt::ReviewStage {
                 dir,
@@ -633,10 +633,16 @@ impl StepPrompt {
                         }
                     }
                 }
-                ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)
+                ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?
             }
-            StepPrompt::Text(prompt) => Ok(prompt),
-        }
+            StepPrompt::Text(prompt) => prompt,
+        };
+        assert!(!prompt.trim().is_empty(), "step prompt is non-empty");
+        assert!(
+            prompt.len() <= STEP_PROMPT_BYTES_MAX,
+            "step prompt fits STEP_PROMPT_BYTES_MAX"
+        );
+        Ok(prompt)
     }
 }
 

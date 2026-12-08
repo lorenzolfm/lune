@@ -451,6 +451,11 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         idle_secs,
         review_only: args.review_only,
     };
+    assert!(!step.stage.is_empty(), "stage label is non-empty");
+    assert!(
+        !step.prompt.as_str().trim().is_empty(),
+        "step prompt is non-empty"
+    );
     Ok((stopping, step))
 }
 
@@ -483,12 +488,28 @@ fn parse_pi_session(
 
 fn read_prompt(inline: Option<&str>, file: Option<&Path>) -> Result<Prompt, String> {
     let raw = match (inline, file) {
-        (Some(text), None) => text.to_owned(),
+        (Some(text), None) => {
+            if text.len() > STEP_PROMPT_BYTES_MAX {
+                return Err(format!("--prompt exceeds {STEP_PROMPT_BYTES_MAX} bytes"));
+            }
+            text.to_owned()
+        }
         (None, Some(path)) => read_file_bounded(path, STEP_PROMPT_BYTES_MAX)?,
         (None, None) => return Err("prompt must not be empty".to_owned()),
-        (Some(_), Some(_)) => unreachable!("clap rejects both inline text and file"),
+        (Some(_), Some(_)) => {
+            return Err("--prompt and --prompt-file cannot be used together".to_owned());
+        }
     };
-    Prompt::parse(raw)
+    let prompt = Prompt::parse(raw)?;
+    assert!(
+        !prompt.as_str().trim().is_empty(),
+        "step prompt is non-empty"
+    );
+    assert!(
+        prompt.as_str().len() <= STEP_PROMPT_BYTES_MAX,
+        "step prompt fits STEP_PROMPT_BYTES_MAX"
+    );
+    Ok(prompt)
 }
 
 fn read_file_bounded(path: &Path, limit: usize) -> Result<String, String> {
@@ -516,6 +537,12 @@ struct StepPlan<'a> {
     review_only: bool,
 }
 
+impl StepPlan<'_> {
+    const fn record_stream_session(&self) -> bool {
+        !matches!(self.harness, StepHarness::Pi) || self.initial_session.is_none()
+    }
+}
+
 fn execute(
     step: &StepPlan<'_>,
     stopping: &Stopping,
@@ -523,25 +550,19 @@ fn execute(
 ) -> Result<(), Unfinished> {
     let harness = step.harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
-    let initial_session = step.initial_session.as_ref();
-    if let (Some(out_path), Some(session)) = (step.session_out, initial_session) {
+    assert!(
+        !step.prompt.as_str().trim().is_empty(),
+        "step prompt is non-empty"
+    );
+    if let (Some(out_path), Some(session)) = (step.session_out, step.initial_session.as_ref()) {
         write_session_id(out_path, session).map_err(Unfinished::Said)?;
     }
-    let turns = TurnPlan {
-        harness: step.harness,
-        session_out: step.session_out,
-        record_stream_session: step.harness != StepHarness::Pi || initial_session.is_none(),
-        timeout_secs: step.timeout_secs,
-        deadline: step.deadline,
-        idle_secs: step.idle_secs,
-        review_only: step.review_only,
-    };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
     renderer.failure().map_err(Unfinished::Said)?;
 
-    let summary = run_turn(&turns, &step.prompt, initial_session, stopping, renderer)?
-        .unwrap_or_else(|| format!("{} completed", step.stage));
+    let summary =
+        run_turn(step, stopping, renderer)?.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
     renderer.failure().map_err(Unfinished::Said)
 }
@@ -602,16 +623,6 @@ pub fn build_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
-}
-
-struct TurnPlan<'a> {
-    harness: StepHarness,
-    session_out: Option<&'a Path>,
-    record_stream_session: bool,
-    timeout_secs: NonZeroU64,
-    deadline: Instant,
-    idle_secs: NonZeroU64,
-    review_only: bool,
 }
 
 mod agy_tools {
@@ -715,22 +726,25 @@ enum ParsedLine<'a> {
 }
 
 struct Heard {
-    session_id: Option<SessionId>,
+    session_recorded: bool,
     verdict: Option<Verdict>,
     unparsed_lines: u64,
     parser: TurnParser,
 }
 
 fn run_turn(
-    plan: &TurnPlan<'_>,
-    prompt: &Prompt,
-    resume_handle: Option<&SessionId>,
+    step: &StepPlan<'_>,
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<Option<String>, Unfinished> {
-    let harness = plan.harness.into_harness();
-    let mut command = build_command(plan.harness, prompt, resume_handle, plan.review_only);
-    if plan.harness == StepHarness::Agy {
+    let harness = step.harness.into_harness();
+    let mut command = build_command(
+        step.harness,
+        &step.prompt,
+        step.initial_session.as_ref(),
+        step.review_only,
+    );
+    if step.harness == StepHarness::Agy {
         let extra_env = luned::agy_auth::resolve_for_step().map_err(Unfinished::Auth)?;
         for entry in extra_env {
             command.env(entry.name(), entry.value());
@@ -776,37 +790,37 @@ fn run_turn(
     });
 
     let mut heard = Heard {
-        session_id: None,
+        session_recorded: false,
         verdict: None,
         unparsed_lines: 0,
-        parser: TurnParser::new(plan.harness),
+        parser: TurnParser::new(step.harness),
     };
     let mut ended = false;
     let mut exited_at: Option<Instant> = None;
     let mut failure: Option<Unfinished> = None;
     let mut last_heard = Instant::now();
-    let idle_max = Duration::from_secs(plan.idle_secs.get());
+    let idle_max = Duration::from_secs(step.idle_secs.get());
     for _ in 0..LINES_PER_TURN_MAX + STOP_POLLS_PER_STEP_MAX {
         if let Some(stopped) = stopping.requested() {
             failure = Some(stopped);
             break;
         }
         let now = Instant::now();
-        let Some(deadline_remaining) = plan.deadline.checked_duration_since(now) else {
-            failure = Some(Unfinished::TimedOut(plan.timeout_secs));
+        let Some(deadline_remaining) = step.deadline.checked_duration_since(now) else {
+            failure = Some(Unfinished::TimedOut(step.timeout_secs));
             break;
         };
         let Some(idle_remaining) = (last_heard + idle_max).checked_duration_since(now) else {
             failure = Some(Unfinished::Idle {
                 harness,
-                limit_secs: plan.idle_secs,
+                limit_secs: step.idle_secs,
             });
             break;
         };
         match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
             Ok(LineItem::Line(line)) => {
                 last_heard = Instant::now();
-                failure = heard_line(plan, &line, &mut heard, renderer)
+                failure = heard_line(step, &line, &mut heard, renderer)
                     .err()
                     .map(Unfinished::Said);
                 if failure.is_some() {
@@ -858,7 +872,7 @@ fn run_turn(
     stdout_thread
         .join()
         .map_err(|_| Unfinished::Said(format!("{} stdout reader panicked", harness.program())))?;
-    let status = wait_child(&mut agent, plan.deadline, stopping).map_err(Unfinished::Said)?;
+    let status = wait_child(&mut agent, step.deadline, stopping).map_err(Unfinished::Said)?;
     let stderr_text = match stderr_rx.recv_timeout(CHILD_WAIT_MAX) {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
@@ -878,7 +892,7 @@ fn run_turn(
         heard.unparsed_lines,
     )
     .map_err(|why| {
-        if plan.harness == StepHarness::Agy && luned::agy_auth::is_auth_error(&why) {
+        if step.harness == StepHarness::Agy && luned::agy_auth::is_auth_error(&why) {
             Unfinished::Auth(why)
         } else {
             Unfinished::Said(why)
@@ -888,7 +902,7 @@ fn run_turn(
 }
 
 fn heard_line(
-    plan: &TurnPlan<'_>,
+    step: &StepPlan<'_>,
     line: &str,
     heard: &mut Heard,
     renderer: &mut Renderer<impl Write>,
@@ -902,19 +916,19 @@ fn heard_line(
             for event in events {
                 match event {
                     StreamEvent::SessionId(raw) => {
-                        if heard.session_id.is_none() {
+                        if !heard.session_recorded {
                             let id = SessionId::parse(&raw).map_err(|why| {
                                 format!(
                                     "{} reported an unusable session id: {why}",
-                                    plan.harness.into_harness().program()
+                                    step.harness.into_harness().program()
                                 )
                             })?;
-                            if plan.record_stream_session
-                                && let Some(path) = plan.session_out
+                            if step.record_stream_session()
+                                && let Some(path) = step.session_out
                             {
                                 write_session_id(path, &id)?;
                             }
-                            heard.session_id = Some(id);
+                            heard.session_recorded = true;
                         }
                     }
                     StreamEvent::TextDelta(delta) => renderer.delta(&delta),
@@ -2727,6 +2741,28 @@ mod tests {
         let err = started(&args).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
+    }
+
+    #[test]
+    fn read_prompt_rejects_missing_conflicting_empty_and_oversized_inputs() {
+        let missing = read_prompt(None, None).err().unwrap();
+        assert!(missing.contains("prompt must not be empty"), "{missing}");
+
+        let conflicting = read_prompt(Some("hi"), Some(Path::new("/tmp/p.txt")))
+            .err()
+            .unwrap();
+        assert!(conflicting.contains("--prompt"), "{conflicting}");
+        assert!(conflicting.contains("--prompt-file"), "{conflicting}");
+
+        let whitespace = read_prompt(Some("   \n\t "), None).err().unwrap();
+        assert!(
+            whitespace.contains("prompt must not be empty"),
+            "{whitespace}"
+        );
+
+        let huge = "x".repeat(STEP_PROMPT_BYTES_MAX + 1);
+        let oversized = read_prompt(Some(&huge), None).err().unwrap();
+        assert!(oversized.contains("exceeds"), "{oversized}");
     }
 
     #[test]
