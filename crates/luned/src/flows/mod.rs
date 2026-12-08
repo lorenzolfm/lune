@@ -1938,11 +1938,31 @@ impl Actor {
                 let polled = panics::contained(|| ops::poll_pr(&dir))
                     .unwrap_or(Err("PR poll panicked".to_owned()));
                 let event = match polled {
-                    Ok(Some(snapshot)) => Some(FlowEvent::PrSnapshot {
+                    Ok(ops::PrPoll::Found(snapshot)) => Some(FlowEvent::PrSnapshot {
                         snapshot,
                         now_secs: unix_now_secs(),
                     }),
-                    Ok(None) => Some(FlowEvent::PrMissing),
+                    Ok(ops::PrPoll::NoPullRequest) => Some(FlowEvent::PrMissing),
+                    Ok(ops::PrPoll::Detached) => {
+                        let why = "the worktree is on no branch".to_owned();
+                        flow_said(dir.as_str(), &format!("PR poll stopped: {why}"));
+                        Some(FlowEvent::WorkerFailed { why })
+                    }
+                    Ok(ops::PrPoll::Moved) => {
+                        flow_said(
+                            dir.as_str(),
+                            "PR poll skipped: worktree moved branches during poll",
+                        );
+                        None
+                    }
+                    Ok(ops::PrPoll::UnreadableSelector { branch }) => {
+                        let why = format!(
+                            "gh pr view cannot read rebasing branch {:?} as a branch",
+                            branch.as_str()
+                        );
+                        flow_said(dir.as_str(), &format!("PR poll stopped: {why}"));
+                        Some(FlowEvent::WorkerFailed { why })
+                    }
                     Err(why) => {
                         flow_said(dir.as_str(), &format!("PR poll failed: {why}"));
                         None

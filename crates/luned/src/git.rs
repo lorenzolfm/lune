@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::mem;
+use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
@@ -22,6 +23,7 @@ use lune_domain::projects::{Dir, PATH_BYTES_MAX};
 pub use lune_protocol::PATCH_BYTES_MAX;
 use lune_protocol::diff::{ReadDiff, RelativePath, UntrackedFile};
 use lune_protocol::git::{self, Changed, GitStatus, Head};
+use lune_protocol::github::PullNumber;
 use lune_protocol::said::Said;
 use lune_protocol::watch::LocalVersion;
 use lune_protocol::{UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX, UNTRACKED_TOTAL_BYTES_MAX};
@@ -451,7 +453,31 @@ fn status(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>) -> Stood {
 
 const HEAD_NAMES: [&str; 2] = ["rebase-merge/head-name", "rebase-apply/head-name"];
 
-const HEAD_NAME_BYTES_MAX: u64 = 4096;
+pub(crate) const HEAD_NAME_BYTES_MAX: u64 = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeBranch {
+    CheckedOut(Said),
+    Rebasing(Said),
+}
+
+impl WorktreeBranch {
+    pub(crate) fn name(&self) -> &Said {
+        match self {
+            WorktreeBranch::CheckedOut(branch) | WorktreeBranch::Rebasing(branch) => branch,
+        }
+    }
+}
+
+pub(crate) fn branch_or_rebasing(dir: &Dir) -> Result<Option<WorktreeBranch>, String> {
+    if let Some(branch) = branch(dir)? {
+        return Ok(Some(WorktreeBranch::CheckedOut(branch)));
+    }
+    if let Some(branch) = rebasing(dir)? {
+        return Ok(Some(WorktreeBranch::Rebasing(branch)));
+    }
+    Ok(branch(dir)?.map(WorktreeBranch::CheckedOut))
+}
 
 pub(crate) fn rebasing(dir: &Dir) -> Result<Option<Said>, String> {
     let asked = ["--git-path", HEAD_NAMES[0], "--git-path", HEAD_NAMES[1]];
@@ -597,11 +623,11 @@ pub fn holder(common: &str) -> Option<String> {
     holder.to_str().map(str::to_owned)
 }
 
-pub fn branch(dir: &Dir) -> Result<Option<String>, String> {
+pub fn branch(dir: &Dir) -> Result<Option<Said>, String> {
     branch_within(dir, LIMIT)
 }
 
-pub fn branch_within(dir: &Dir, limit: Duration) -> Result<Option<String>, String> {
+pub fn branch_within(dir: &Dir, limit: Duration) -> Result<Option<Said>, String> {
     pointed(|command| Git::at(dir, command), Symbolic::Head, limit)
         .map_err(|why| format!("in {dir}: {why}"))
 }
@@ -629,37 +655,42 @@ impl Symbolic<'_> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ShortBranch(String);
+pub struct ShortBranch(Said);
 
 impl ShortBranch {
     pub fn parse(raw: &str) -> Result<Self, String> {
-        if raw.is_empty() {
+        let Some(said) = Said::new(raw.to_owned()) else {
             return Err("branch name is empty".to_owned());
-        }
-        if raw
+        };
+        if said
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == ':')
         {
             return Err(format!("{raw:?} is no branch name"));
         }
-        Ok(Self(raw.to_owned()))
+        Ok(Self(said))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[must_use]
+    pub fn as_said(&self) -> &Said {
         &self.0
     }
 }
 
 impl fmt::Display for ShortBranch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl From<ShortBranch> for String {
     fn from(branch: ShortBranch) -> Self {
-        branch.0
+        String::from(branch.0)
     }
 }
 
@@ -775,7 +806,7 @@ pub fn pointed(
     git: impl FnOnce(&'static str) -> Git,
     symbolic: Symbolic<'_>,
     limit: Duration,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Said>, String> {
     let name = symbolic.name();
     let mut git = git("symbolic-ref");
     git.arg("--quiet");
@@ -791,8 +822,8 @@ pub fn pointed(
     let said = one_line(said).ok_or_else(|| format!("{asked} said no one line"))?;
     let pointed = said
         .strip_prefix(&symbolic.folder())
-        .filter(|pointed| !pointed.is_empty());
-    Ok(pointed.map(str::to_owned))
+        .and_then(|pointed| Said::new(pointed.to_owned()));
+    Ok(pointed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -878,7 +909,7 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
             .map_err(|error| format!("git could not be run: {error}"))
     };
     let head_branch = match branch(dir)? {
-        Some(branch) => Said::new(branch),
+        Some(branch) => Some(branch),
         None => rebasing(dir).unwrap_or_else(|why| {
             log::say(&format!(
                 "git in {dir} did not say which branch is being rebased, so the view compares with HEAD: {why}"
@@ -1265,6 +1296,97 @@ pub fn named_head(dir: &Dir, branch: &str) -> Result<Option<NamedHead>, String> 
         return Ok(Some(NamedHead::PullRef { remote_url }));
     }
     Ok((push != remote || merge == head).then_some(NamedHead::OnRemote))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BranchPush {
+    PullRef {
+        number: PullNumber,
+        remote_url: String,
+    },
+    Branch {
+        remote_branch: Said,
+        remote_url: Option<String>,
+    },
+}
+
+fn pull_ref_number(merge: &str) -> Option<PullNumber> {
+    let digits = merge.strip_prefix("refs/pull/")?.strip_suffix("/head")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse::<NonZeroU32>().ok()?;
+    Some(PullNumber::new(number))
+}
+
+fn remote_url_for(dir: &Dir, remote: &str) -> Result<String, String> {
+    let configured = says(
+        dir,
+        "config",
+        &["--default", "", "--get"],
+        &[format!("remote.{remote}.url")],
+    )?;
+    if !configured.is_empty() {
+        return Ok(configured);
+    }
+    Ok(remote.to_owned())
+}
+
+pub(crate) fn branch_push(dir: &Dir, branch: &Said) -> Result<BranchPush, String> {
+    let config = |name: &str| says(dir, "config", &["--default", "", "--get"], &[name]);
+    let merge = config(&format!("branch.{branch}.merge"))?;
+    let branch_remote = config(&format!("branch.{branch}.remote"))?;
+    if let Some(number) = pull_ref_number(&merge)
+        && !branch_remote.is_empty()
+    {
+        let remote_url = remote_url_for(dir, &branch_remote)?;
+        return Ok(BranchPush::PullRef { number, remote_url });
+    }
+    let head = format!("refs/heads/{branch}");
+    let push = says(
+        dir,
+        "for-each-ref",
+        &["--format=%(push:remotename)\t%(push:lstrip=3)"],
+        &[&head],
+    )?;
+    let (push_remote, push_branch) = push.split_once('\t').unwrap_or((push.as_str(), ""));
+    let remote_branch = if push_branch.is_empty() {
+        let push_default = config("push.default")?;
+        if matches!(push_default.as_str(), "upstream" | "tracking")
+            && let Some(upstream_branch) = merge.strip_prefix("refs/heads/")
+            && let Some(said) = Said::new(upstream_branch.to_owned())
+        {
+            said
+        } else {
+            branch.clone()
+        }
+    } else {
+        Said::new(push_branch.to_owned()).unwrap_or_else(|| branch.clone())
+    };
+    let remote = if push_remote.is_empty() {
+        let branch_push_remote = config(&format!("branch.{branch}.pushRemote"))?;
+        if branch_push_remote.is_empty() {
+            let push_default_remote = config("remote.pushDefault")?;
+            if push_default_remote.is_empty() {
+                branch_remote
+            } else {
+                push_default_remote
+            }
+        } else {
+            branch_push_remote
+        }
+    } else {
+        push_remote.to_owned()
+    };
+    let remote_url = if remote.is_empty() {
+        None
+    } else {
+        Some(remote_url_for(dir, &remote)?)
+    };
+    Ok(BranchPush::Branch {
+        remote_branch,
+        remote_url,
+    })
 }
 
 pub(crate) fn says<S: AsRef<OsStr>>(
@@ -5930,7 +6052,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| git(dir.path(), args);
         let at = &Dir::parse(dir.path().to_str().unwrap()).unwrap();
-        let named = |name: &str| Ok(Some(name.to_owned()));
+        let named = |name: &str| Ok(lune_protocol::said::Said::new(name.to_owned()));
         assert!(git(&["init", "-q", "-b", "x"]));
         assert_eq!(branch(at), named("x"));
         assert!(git(&["commit", "-q", "--allow-empty", "-m", "x"]));
@@ -5966,7 +6088,7 @@ mod tests {
         ));
         assert_eq!(
             remote(),
-            Ok(Some("main".to_owned())),
+            Ok(lune_protocol::said::Said::new("main".to_owned())),
             "it points at origin's main"
         );
     }

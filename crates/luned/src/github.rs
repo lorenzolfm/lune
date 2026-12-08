@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_protocol::github::{
-    GitHubIssuePage, Issue, IssuePage, IssueState, Mergeability, NameWithOwner, Others, PullNumber,
-    PullPage, PullRequest, State, Verdict,
+    GitHubIssuePage, GitHubOwner, Issue, IssuePage, IssueState, Mergeability, NameWithOwner,
+    Others, PullNumber, PullPage, PullRequest, State, Verdict,
 };
 use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::said;
@@ -21,7 +21,7 @@ use serde::Deserialize;
 use crate::checks;
 use crate::core;
 use crate::fetches;
-use crate::git::{self, NamedHead, OsDir};
+use crate::git::{self, BranchPush, NamedHead, OsDir};
 use crate::links::{self, Remotes};
 use crate::log;
 use crate::panics::{self, Panicked};
@@ -192,40 +192,77 @@ pub struct Pulled {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepositoryName {
-    pub host: String,
-    pub owner: String,
-    pub name: String,
+    host: said::Said,
+    repository: NameWithOwner,
 }
 
 impl RepositoryName {
+    pub fn parse(host: &str, owner: &str, name: &str) -> Result<RepositoryName, String> {
+        let host = said::Said::new(host.to_owned())
+            .filter(|host| {
+                !host.contains('/') && !host.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .ok_or_else(|| format!("{host:?} names no host"))?;
+        let repository = NameWithOwner::parse(owner, name)?;
+        Ok(RepositoryName { host, repository })
+    }
+
     #[must_use]
     pub fn of_page(page: &PullPage) -> RepositoryName {
-        let repository = page.repository();
+        let host = page.host();
+        assert!(
+            !host.contains('/') && !host.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "a PullPage host is always a valid host"
+        );
+        let host = said::Said::new(host.to_owned()).expect("a PullPage host is always non-empty");
         RepositoryName {
-            host: page.host().to_owned(),
-            owner: repository.owner().to_owned(),
-            name: repository.name().to_owned(),
+            host,
+            repository: page.repository().clone(),
         }
     }
 
     #[must_use]
+    pub fn host(&self) -> &str {
+        self.host.as_str()
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        self.repository.owner()
+    }
+
+    #[must_use]
+    pub fn github_owner(&self) -> &GitHubOwner {
+        self.repository.github_owner()
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.repository.name()
+    }
+
+    #[must_use]
     pub fn is_at(&self, url: &str) -> bool {
-        links::remote_is_of(url, (&self.host, &self.owner, &self.name))
+        links::remote_is_of(url, (self.host(), self.owner(), self.name()))
     }
 }
 
 impl fmt::Display for RepositoryName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}/{}", self.host, self.owner, self.name)
+        write!(f, "{}/{}", self.host, self.repository)
     }
 }
 
-fn host_of(url: &str) -> Option<&str> {
-    url.split_once("://")?
-        .1
-        .split('/')
-        .next()
-        .filter(|host| !host.is_empty())
+fn repository_of_url(url: &str) -> Result<RepositoryName, String> {
+    let Some((_, rest)) = url.split_once("://") else {
+        return Err(format!("{url} is no page"));
+    };
+    let rest = rest.trim_end_matches('/');
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [host, owner, name] = parts.as_slice() else {
+        return Err(format!("{url} is no page"));
+    };
+    RepositoryName::parse(host, owner, name)
 }
 
 pub(crate) fn parse(said: &[u8]) -> Result<Pulled, String> {
@@ -242,13 +279,11 @@ pub(crate) fn parse(said: &[u8]) -> Result<Pulled, String> {
         Stands::Closed => State::Closed,
     };
     let page = PullPage::parse(&viewed.url)?;
-    let host = page.host().to_owned();
+    let host = page.host();
     let owner = viewed.head_repository_owner.map(|owner| owner.login);
     let name = viewed.head_repository.map(|repository| repository.name);
     let head_repository = match (owner, name) {
-        (Some(owner), Some(name)) if !owner.is_empty() && !name.is_empty() => {
-            Some(RepositoryName { host, owner, name })
-        }
+        (Some(owner), Some(name)) => RepositoryName::parse(host, &owner, &name).ok(),
         _ => None,
     };
     let mergeable = flow_mergeable(viewed.mergeable);
@@ -351,25 +386,34 @@ impl Fork {
     }
 }
 
-fn fork_of(said: &[u8]) -> Result<Option<Fork>, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ViewedRepository {
+    own: RepositoryName,
+    fork: Option<Fork>,
+}
+
+fn repository_of(said: &[u8]) -> Result<ViewedRepository, String> {
     let repository: Repository = serde_json::from_slice(said).map_err(|error| error.to_string())?;
-    let Some(Parent {
-        name,
-        owner: Owner { login },
-    }) = repository.parent
-    else {
-        return Ok(None);
-    };
-    NameWithOwner::parse(&login, &name)?;
-    let host = host_of(&repository.url).ok_or_else(|| format!("{} is no page", repository.url))?;
-    Ok(Some(Fork {
-        parent: RepositoryName {
-            host: host.to_owned(),
-            owner: login,
+    let own = repository_of_url(&repository.url)?;
+    let fork = match repository.parent {
+        Some(Parent {
             name,
-        },
-        default_branch: repository.default_branch_ref.name,
-    }))
+            owner: Owner { login },
+        }) => {
+            let parent = RepositoryName::parse(own.host(), &login, &name)?;
+            Some(Fork {
+                parent,
+                default_branch: repository.default_branch_ref.name,
+            })
+        }
+        None => None,
+    };
+    Ok(ViewedRepository { own, fork })
+}
+
+#[cfg(test)]
+fn fork_of(said: &[u8]) -> Result<Option<Fork>, String> {
+    repository_of(said).map(|viewed| viewed.fork)
 }
 
 enum Answer {
@@ -378,15 +422,154 @@ enum Answer {
     Moved,
 }
 
-fn find(dir: &Dir, base: Option<&str>) -> Result<Option<Pulled>, String> {
+enum BranchAnswer {
+    Answer(Box<Answer>),
+    UnreadableSelector,
+}
+
+const BRANCH_NAME_BYTES_MAX: usize = {
+    assert!(git::HEAD_NAME_BYTES_MAX <= usize::MAX as u64);
+    git::HEAD_NAME_BYTES_MAX as usize
+};
+const _: () = assert!(BRANCH_NAME_BYTES_MAX > 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectorError {
+    TooLong { len: usize },
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ViewSelector {
+    Bare(String),
+    Qualified(String),
+    Pull(PullNumber),
+}
+
+impl ViewSelector {
+    fn bare(branch: &said::Said) -> Result<Self, SelectorError> {
+        let name = branch.as_str();
+        if name.len() > BRANCH_NAME_BYTES_MAX {
+            return Err(SelectorError::TooLong { len: name.len() });
+        }
+        if ambiguous_branch_selector(name) {
+            return Err(SelectorError::Ambiguous);
+        }
+        Ok(Self::Bare(name.to_owned()))
+    }
+
+    fn qualified(owner: &GitHubOwner, branch: &said::Said) -> Result<Self, SelectorError> {
+        let name = branch.as_str();
+        if name.len() > BRANCH_NAME_BYTES_MAX {
+            return Err(SelectorError::TooLong { len: name.len() });
+        }
+        if name.contains(':') || name.chars().any(char::is_control) || name.starts_with("//") {
+            return Err(SelectorError::Ambiguous);
+        }
+        Ok(Self::Qualified(format!("{}:{name}", owner.as_str())))
+    }
+
+    fn as_arg(&self) -> String {
+        match self {
+            ViewSelector::Bare(name) | ViewSelector::Qualified(name) => name.clone(),
+            ViewSelector::Pull(number) => number.get().to_string(),
+        }
+    }
+}
+
+enum TargetQuery {
+    CurrentBranch,
+    Selector(ViewSelector),
+    Skip,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RebasingTarget<'a> {
+    PullRef {
+        local_branch: &'a said::Said,
+        number: PullNumber,
+        remote_url: String,
+    },
+    Branch {
+        local_branch: &'a said::Said,
+        remote_branch: said::Said,
+        remote_url: Option<String>,
+    },
+}
+
+impl<'a> RebasingTarget<'a> {
+    fn local_branch(&self) -> &'a said::Said {
+        match self {
+            RebasingTarget::PullRef { local_branch, .. }
+            | RebasingTarget::Branch { local_branch, .. } => local_branch,
+        }
+    }
+
+    fn remote_branch(&self) -> &str {
+        match self {
+            RebasingTarget::PullRef { local_branch, .. } => local_branch.as_str(),
+            RebasingTarget::Branch { remote_branch, .. } => remote_branch.as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BranchTarget<'a> {
+    CheckedOut(&'a said::Said),
+    Rebasing(RebasingTarget<'a>),
+}
+
+impl<'a> BranchTarget<'a> {
+    fn branch(&self) -> &'a str {
+        match self {
+            BranchTarget::CheckedOut(branch) => branch.as_str(),
+            BranchTarget::Rebasing(rebasing) => rebasing.local_branch().as_str(),
+        }
+    }
+
+    fn remote_branch(&self) -> &str {
+        match self {
+            BranchTarget::CheckedOut(branch) => branch.as_str(),
+            BranchTarget::Rebasing(rebasing) => rebasing.remote_branch(),
+        }
+    }
+
+    fn stays(&self, dir: &Dir) -> Result<bool, String> {
+        match self {
+            BranchTarget::CheckedOut(branch) => {
+                Ok(git::branch(dir)?.as_deref() == Some(branch.as_str()))
+            }
+            BranchTarget::Rebasing(rebasing) => {
+                Ok(git::branch_or_rebasing(dir)?.is_some_and(|worktree| {
+                    worktree.name().as_str() == rebasing.local_branch().as_str()
+                }))
+            }
+        }
+    }
+}
+
+fn find(
+    dir: &Dir,
+    selector: Option<&ViewSelector>,
+    base: Option<&RepositoryName>,
+) -> Result<Option<Pulled>, String> {
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", "--json", VIEWED]).current_dir(dir));
-    let asked = match base {
-        Some(base) => {
-            gh.env("GH_REPO", base);
+    let target = selector.map(ViewSelector::as_arg);
+    if let Some(target) = target.as_deref() {
+        gh.args(["--", target]);
+    }
+    let asked = match (target.as_deref(), base) {
+        (Some(target), Some(base)) => {
+            gh.env("GH_REPO", base.to_string());
+            format!("gh pr view {target} of {base} in {dir}")
+        }
+        (Some(target), None) => format!("gh pr view {target} in {dir}"),
+        (None, Some(base)) => {
+            gh.env("GH_REPO", base.to_string());
             format!("gh pr view of {base} in {dir}")
         }
-        None => format!("gh pr view in {dir}"),
+        (None, None) => format!("gh pr view in {dir}"),
     };
     let ran = program::run(&mut gh, LIMIT)
         .map_err(|error| format!("{asked} could not be run: {error}"))?;
@@ -399,7 +582,11 @@ fn find(dir: &Dir, base: Option<&str>) -> Result<Option<Pulled>, String> {
     }
 }
 
-fn fork(dir: &Dir, repository: &OsDir, forks: &Forks) -> Result<Option<Fork>, String> {
+fn viewed_repository(
+    dir: &Dir,
+    repository: &OsDir,
+    forks: &Forks,
+) -> Result<Option<ViewedRepository>, String> {
     let remotes = match links::remotes_gh_reads(dir) {
         Remotes::Listed(listed) | Remotes::InBare(listed) => listed,
         Remotes::Unlisted => return Ok(None),
@@ -410,7 +597,7 @@ fn fork(dir: &Dir, repository: &OsDir, forks: &Forks) -> Result<Option<Fork>, St
     if let Some(known) = lineage.as_ref()
         && known.remotes == remotes
     {
-        return Ok(known.fork.clone());
+        return Ok(Some(known.viewed.clone()));
     }
     let mut gh = Command::new("gh");
     git::local(
@@ -422,53 +609,223 @@ fn fork(dir: &Dir, repository: &OsDir, forks: &Forks) -> Result<Option<Fork>, St
     let said = ran
         .answer()
         .map_err(|why| format!("gh repo view in {dir}: {why}"))?;
-    let fork = fork_of(&said)
+    let viewed = repository_of(&said)
         .map_err(|why| format!("gh repo view in {dir} said what does not read: {why}"))?;
     *lineage = Some(Lineage {
         remotes,
-        fork: fork.clone(),
+        viewed: viewed.clone(),
     });
-    Ok(fork)
+    Ok(Some(viewed))
+}
+
+fn ambiguous_branch_selector(name: &str) -> bool {
+    if name.contains(':') || name.chars().any(char::is_control) {
+        return true;
+    }
+    let without_hash = name.strip_prefix('#').unwrap_or(name);
+    let digits = without_hash
+        .strip_prefix('+')
+        .or_else(|| without_hash.strip_prefix('-'))
+        .unwrap_or(without_hash);
+    if digits.is_empty() {
+        return false;
+    }
+    digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn selector_too_long(len: usize) -> String {
+    format!("rebasing branch length {len} exceeds bound {BRANCH_NAME_BYTES_MAX}")
+}
+
+fn own_query(
+    dir: &Dir,
+    repository: &OsDir,
+    target: &BranchTarget<'_>,
+    forks: &Forks,
+) -> Result<Result<TargetQuery, SelectorError>, String> {
+    let BranchTarget::Rebasing(rebasing) = target else {
+        return Ok(Ok(TargetQuery::CurrentBranch));
+    };
+    match rebasing {
+        RebasingTarget::PullRef {
+            number, remote_url, ..
+        } => match viewed_repository(dir, repository, forks)? {
+            Some(viewed) if !viewed.own.is_at(remote_url) => Ok(Ok(TargetQuery::Skip)),
+            Some(_) | None => Ok(Ok(TargetQuery::Selector(ViewSelector::Pull(*number)))),
+        },
+        RebasingTarget::Branch {
+            remote_branch,
+            remote_url: None,
+            ..
+        } => Ok(ViewSelector::bare(remote_branch).map(TargetQuery::Selector)),
+        RebasingTarget::Branch {
+            remote_branch,
+            remote_url: Some(url),
+            ..
+        } => {
+            if let Remotes::Listed(listed) | Remotes::InBare(listed) = links::remotes_gh_reads(dir)
+                && links::single_remote_url(&listed) == Some(url.as_str())
+            {
+                return Ok(ViewSelector::bare(remote_branch).map(TargetQuery::Selector));
+            }
+            match viewed_repository(dir, repository, forks)? {
+                None => Ok(ViewSelector::bare(remote_branch).map(TargetQuery::Selector)),
+                Some(viewed) if viewed.own.is_at(url) => {
+                    Ok(ViewSelector::bare(remote_branch).map(TargetQuery::Selector))
+                }
+                Some(_) => {
+                    let Some(owner) = links::remote_owner_of(url) else {
+                        return Ok(Ok(TargetQuery::Skip));
+                    };
+                    Ok(ViewSelector::qualified(&owner, remote_branch).map(TargetQuery::Selector))
+                }
+            }
+        }
+    }
+}
+
+fn parent_query(
+    target: &BranchTarget<'_>,
+    viewed: &ViewedRepository,
+    fork: &Fork,
+) -> Result<TargetQuery, SelectorError> {
+    let BranchTarget::Rebasing(rebasing) = target else {
+        return Ok(TargetQuery::CurrentBranch);
+    };
+    match rebasing {
+        RebasingTarget::PullRef { number, .. } => {
+            Ok(TargetQuery::Selector(ViewSelector::Pull(*number)))
+        }
+        RebasingTarget::Branch {
+            remote_branch,
+            remote_url,
+            ..
+        } => {
+            if remote_url
+                .as_deref()
+                .is_some_and(|url| fork.parent.is_at(url))
+            {
+                return ViewSelector::bare(remote_branch).map(TargetQuery::Selector);
+            }
+            let owner = remote_url
+                .as_deref()
+                .and_then(links::remote_owner_of)
+                .unwrap_or_else(|| viewed.own.github_owner().clone());
+            ViewSelector::qualified(&owner, remote_branch).map(TargetQuery::Selector)
+        }
+    }
+}
+
+fn run_query(
+    dir: &Dir,
+    query: TargetQuery,
+    base: Option<&RepositoryName>,
+) -> Result<Option<Pulled>, String> {
+    match query {
+        TargetQuery::CurrentBranch => find(dir, None, base),
+        TargetQuery::Selector(selector) => find(dir, Some(&selector), base),
+        TargetQuery::Skip => Ok(None),
+    }
+}
+
+enum ParentLookup {
+    Found(Box<Pulled>),
+    None,
+    UnreadableSelector,
 }
 
 fn in_parent(
     dir: &Dir,
     repository: &OsDir,
-    branch: &str,
+    target: &BranchTarget<'_>,
     forks: &Forks,
-) -> Result<Option<Pulled>, String> {
-    let Some(head) = git::named_head(dir, branch)? else {
-        return Ok(None);
+) -> Result<ParentLookup, String> {
+    let head = match target {
+        BranchTarget::Rebasing(RebasingTarget::PullRef { remote_url, .. }) => {
+            Some(NamedHead::PullRef {
+                remote_url: remote_url.clone(),
+            })
+        }
+        BranchTarget::CheckedOut(_) | BranchTarget::Rebasing(RebasingTarget::Branch { .. }) => {
+            git::named_head(dir, target.branch())?
+        }
     };
-    let Some(fork) = fork(dir, repository, forks)?.filter(|fork| fork.parent_may_have(&head))
+    let Some(head) = head else {
+        return Ok(ParentLookup::None);
+    };
+    let Some(viewed) = viewed_repository(dir, repository, forks)? else {
+        return Ok(ParentLookup::None);
+    };
+    let Some(fork) = viewed
+        .fork
+        .as_ref()
+        .filter(|fork| fork.parent_may_have(&head))
     else {
-        return Ok(None);
+        return Ok(ParentLookup::None);
+    };
+    let query = match parent_query(target, &viewed, fork) {
+        Ok(query) => query,
+        Err(SelectorError::Ambiguous) => return Ok(ParentLookup::UnreadableSelector),
+        Err(SelectorError::TooLong { len }) => return Err(selector_too_long(len)),
     };
     let done = |found: &Pulled| !found.pull_request.is_open();
-    let stale = |found: &Pulled| done(found) && branch == fork.default_branch;
-    Ok(find(dir, Some(&fork.parent.to_string()))?.filter(|found| !stale(found)))
+    let stale = |found: &Pulled| done(found) && target.remote_branch() == fork.default_branch;
+    Ok(
+        match run_query(dir, query, Some(&fork.parent))?.filter(|found| !stale(found)) {
+            Some(found) => ParentLookup::Found(Box::new(found)),
+            None => ParentLookup::None,
+        },
+    )
 }
 
-fn view(dir: &Dir, repository: &OsDir, branch: &str, forks: &Forks) -> Result<Answer, String> {
-    if git::branch(dir)?.as_deref() != Some(branch) {
-        return Ok(Answer::Moved);
+fn view_branch(
+    dir: &Dir,
+    repository: &OsDir,
+    target: &BranchTarget<'_>,
+    forks: &Forks,
+) -> Result<BranchAnswer, String> {
+    if !target.stays(dir)? {
+        return Ok(BranchAnswer::Answer(Box::new(Answer::Moved)));
     }
-    let own = find(dir, None)?;
+    let query = match own_query(dir, repository, target, forks)? {
+        Ok(query) => query,
+        Err(SelectorError::Ambiguous) => return Ok(BranchAnswer::UnreadableSelector),
+        Err(SelectorError::TooLong { len }) => return Err(selector_too_long(len)),
+    };
+    let own = run_query(dir, query, None)?;
     let settled = own
         .as_ref()
         .is_some_and(|found| found.pull_request.state != State::Closed);
     let beyond = if settled {
-        Ok(None)
+        Ok(ParentLookup::None)
     } else {
-        in_parent(dir, repository, branch, forks)
+        in_parent(dir, repository, target, forks)
     };
-    if git::branch(dir)?.as_deref() != Some(branch) {
-        return Ok(Answer::Moved);
+    if !target.stays(dir)? {
+        return Ok(BranchAnswer::Answer(Box::new(Answer::Moved)));
     }
     Ok(match beyond {
-        Ok(beyond) => Answer::Stayed(beyond.or(own)),
-        Err(why) => Answer::Partly { own, why },
+        Ok(ParentLookup::Found(beyond)) => {
+            BranchAnswer::Answer(Box::new(Answer::Stayed(Some(*beyond))))
+        }
+        Ok(ParentLookup::None) => BranchAnswer::Answer(Box::new(Answer::Stayed(own))),
+        Ok(ParentLookup::UnreadableSelector) => BranchAnswer::UnreadableSelector,
+        Err(why) => BranchAnswer::Answer(Box::new(Answer::Partly { own, why })),
     })
+}
+
+fn view(
+    dir: &Dir,
+    repository: &OsDir,
+    branch: &said::Said,
+    forks: &Forks,
+) -> Result<Answer, String> {
+    match view_branch(dir, repository, &BranchTarget::CheckedOut(branch), forks)? {
+        BranchAnswer::Answer(answer) => Ok(*answer),
+        BranchAnswer::UnreadableSelector => {
+            unreachable!("checked-out lookups take no branch selector")
+        }
+    }
 }
 
 fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRequest> {
@@ -480,6 +837,14 @@ fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRe
 
 type Branch = (OsDir, said::Said);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PullLookup {
+    Found(Box<Pulled>),
+    None,
+    Moved,
+    UnreadableSelector,
+}
+
 #[derive(Default)]
 pub struct Asker {
     forks: Forks,
@@ -490,7 +855,7 @@ impl Asker {
         &mut self,
         dir: &Dir,
         repository: &OsDir,
-        branch: &str,
+        branch: &said::Said,
     ) -> Result<Option<Pulled>, String> {
         match view(dir, repository, branch, &self.forks)? {
             Answer::Stayed(found) => Ok(found),
@@ -499,13 +864,61 @@ impl Asker {
         }
     }
 
+    pub(crate) fn pull_of_worktree(
+        &mut self,
+        dir: &Dir,
+        repository: &OsDir,
+        branch: &git::WorktreeBranch,
+    ) -> Result<PullLookup, String> {
+        let target = match branch {
+            git::WorktreeBranch::CheckedOut(branch) => BranchTarget::CheckedOut(branch),
+            git::WorktreeBranch::Rebasing(branch) => match git::branch_push(dir, branch)? {
+                BranchPush::PullRef { number, remote_url } => {
+                    BranchTarget::Rebasing(RebasingTarget::PullRef {
+                        local_branch: branch,
+                        number,
+                        remote_url,
+                    })
+                }
+                BranchPush::Branch {
+                    remote_branch,
+                    remote_url,
+                } => BranchTarget::Rebasing(RebasingTarget::Branch {
+                    local_branch: branch,
+                    remote_branch,
+                    remote_url,
+                }),
+            },
+        };
+        match view_branch(dir, repository, &target, &self.forks)? {
+            BranchAnswer::Answer(answer) => match *answer {
+                Answer::Stayed(Some(found)) => Ok(PullLookup::Found(Box::new(found))),
+                Answer::Stayed(None) => Ok(PullLookup::None),
+                Answer::Partly { why, .. } => Err(why),
+                Answer::Moved => Ok(PullLookup::Moved),
+            },
+            BranchAnswer::UnreadableSelector => Ok(PullLookup::UnreadableSelector),
+        }
+    }
+
     pub fn open_on_parent(
         &mut self,
         dir: &Dir,
         repository: &OsDir,
-        branch: &str,
+        branch: &said::Said,
     ) -> Result<Option<PullNumber>, String> {
-        let found = in_parent(dir, repository, branch, &self.forks)?;
+        let found = match in_parent(
+            dir,
+            repository,
+            &BranchTarget::CheckedOut(branch),
+            &self.forks,
+        )? {
+            ParentLookup::Found(found) => Some(*found),
+            ParentLookup::None => None,
+            ParentLookup::UnreadableSelector => {
+                unreachable!("checked-out lookups take no branch selector")
+            }
+        };
         let open = |found: &Pulled| found.pull_request.is_open();
         Ok(found.filter(open).map(|found| found.pull_request.number()))
     }
@@ -1001,7 +1414,7 @@ pub fn logged_in(host: &str) -> Result<String, String> {
 
 struct Lineage {
     remotes: String,
-    fork: Option<Fork>,
+    viewed: ViewedRepository,
 }
 
 #[derive(Default)]
@@ -1447,11 +1860,10 @@ pub fn follow(
                     let asks = thread::Builder::new()
                         .name("gh ask".to_owned())
                         .spawn(move || {
-                            let said =
-                                panics::contained(|| view(&dir, &of.0, of.1.as_str(), &forks))
-                                    .unwrap_or_else(|Panicked| {
-                                        Err(format!("gh's ask about {} panicked", of.1))
-                                    });
+                            let said = panics::contained(|| view(&dir, &of.0, &of.1, &forks))
+                                .unwrap_or_else(|Panicked| {
+                                    Err(format!("gh's ask about {} panicked", of.1))
+                                });
                             let (name, head_now) = (of.1.clone(), head_said(&said).cloned());
                             let told = Answered::Pull {
                                 branch: of,
@@ -1664,20 +2076,118 @@ mod tests {
 
     use lune_domain::flows::GitOid;
     use lune_domain::projects::Dir;
-    use lune_protocol::github::{Checks, Mergeability, PullPage, PullRequest, State};
+    use lune_protocol::github::{
+        Checks, GitHubOwner, Mergeability, PullNumber, PullPage, PullRequest, State,
+    };
     use lune_protocol::said;
 
     use lune_protocol::github::{GitHubIssuePage, Issue, IssueKind, IssuePage, IssueState};
     use lune_protocol::linear::LinearIssuePage;
 
     use super::{
-        Answer, Asked, CLOSES_MAX, Closes, GitHubHeard, GitHubKept, Heads, IssueAsking, IssueHeard,
-        IssueStep, Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said, answered,
-        checks_changed, closes_of, closes_wanted, fork_of, head_said, issue_step, issue_viewed,
-        issued_local, moved_past_tracking, next_of, parse, remember_issue, shown, standing,
-        stored_issue, unpoisoned,
+        Answer, Asked, BRANCH_NAME_BYTES_MAX, CLOSES_MAX, Closes, GitHubHeard, GitHubKept, Heads,
+        IssueAsking, IssueHeard, IssueStep, Lineage, Others, PullRequestAt, Pulled, RepositoryName,
+        Rests, Said, SelectorError, ViewSelector, ViewedRepository, answered, checks_changed,
+        closes_of, closes_wanted, fork_of, head_said, issue_step, issue_viewed, issued_local,
+        moved_past_tracking, next_of, parse, remember_issue, shown, standing, stored_issue,
+        unpoisoned,
     };
     use crate::git;
+
+    #[test]
+    fn view_selector_validates_bare_qualified_and_pull_selectors() {
+        let said = |name: &str| lune_protocol::said::Said::new(name.to_owned()).unwrap();
+        let owner = GitHubOwner::parse("me").unwrap();
+        for ambiguous in [
+            "123",
+            "#42",
+            "#+42",
+            "#-1",
+            "+7",
+            "-1",
+            "0",
+            "https://github.com/o/r/pull/1",
+            "a:b",
+            "feat\nmain",
+        ] {
+            let branch = said(ambiguous);
+            assert_eq!(
+                ViewSelector::bare(&branch),
+                Err(SelectorError::Ambiguous),
+                "{ambiguous:?}"
+            );
+        }
+        let oversized = said(&"a".repeat(BRANCH_NAME_BYTES_MAX + 1));
+        assert_eq!(
+            ViewSelector::bare(&oversized),
+            Err(SelectorError::TooLong {
+                len: BRANCH_NAME_BYTES_MAX + 1
+            })
+        );
+        assert_eq!(
+            ViewSelector::qualified(&owner, &oversized),
+            Err(SelectorError::TooLong {
+                len: BRANCH_NAME_BYTES_MAX + 1
+            })
+        );
+        for clear in [
+            "feat",
+            "issue-1067",
+            "123-fix",
+            "fix/123",
+            "#feat",
+            "#",
+            "+",
+            "-",
+            "#+",
+            "#-",
+        ] {
+            let branch = said(clear);
+            assert_eq!(
+                ViewSelector::bare(&branch).map(|selector| selector.as_arg()),
+                Ok(clear.to_owned()),
+                "{clear:?}"
+            );
+        }
+        for valid_qualified in ["feat", "123", "#42", "fix/123"] {
+            let branch = said(valid_qualified);
+            assert_eq!(
+                ViewSelector::qualified(&owner, &branch).map(|selector| selector.as_arg()),
+                Ok(format!("me:{valid_qualified}")),
+                "{valid_qualified:?}"
+            );
+        }
+        for invalid_qualified in ["a:b", "feat\nmain", "//github.com/o/r/pull/1"] {
+            let branch = said(invalid_qualified);
+            assert_eq!(
+                ViewSelector::qualified(&owner, &branch),
+                Err(SelectorError::Ambiguous),
+                "{invalid_qualified:?}"
+            );
+        }
+        assert_eq!(
+            ViewSelector::Pull(PullNumber::of(42).unwrap()).as_arg(),
+            "42"
+        );
+    }
+
+    #[test]
+    fn repository_name_rejects_empty_or_invalid_parts() {
+        assert!(RepositoryName::parse("github.com", "owner", "repo").is_ok());
+        assert!(RepositoryName::parse("", "owner", "repo").is_err());
+        assert!(RepositoryName::parse("github.com/x", "owner", "repo").is_err());
+        assert!(RepositoryName::parse("github .com", "owner", "repo").is_err());
+        assert!(RepositoryName::parse("github.com", "", "repo").is_err());
+        assert!(RepositoryName::parse("github.com", "owner", "").is_err());
+        assert!(RepositoryName::parse("github.com", "bad/owner", "repo").is_err());
+        assert!(PullPage::parse("https://bad host/owner/repo/pull/1").is_err());
+        assert!(PullPage::parse("https://bad\thost/owner/repo/pull/1").is_err());
+        let page = PullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
+        assert_eq!(
+            RepositoryName::of_page(&page),
+            RepositoryName::parse("github.com", "owner", "repo").unwrap()
+        );
+    }
 
     #[test]
     fn rests_refuse_pending_longer_than_settled() {
@@ -1703,7 +2213,10 @@ mod tests {
             let mut known = unpoisoned(&lineage);
             *known = Some(Lineage {
                 remotes: "origin".to_owned(),
-                fork: None,
+                viewed: ViewedRepository {
+                    own: RepositoryName::parse("github.com", "o", "r").unwrap(),
+                    fork: None,
+                },
             });
             panic!("gh's answer about the fork does not read");
         });
@@ -2096,11 +2609,8 @@ mod tests {
             ("fix", "abcabcabcabcabcabcabcabcabcabcabcabcabca")
         );
         assert_eq!(author.as_deref(), Some("me"));
-        let name = |host: &str, owner: &str, name: &str| RepositoryName {
-            host: host.to_owned(),
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-        };
+        let name =
+            |host: &str, owner: &str, name: &str| RepositoryName::parse(host, owner, name).unwrap();
         assert_eq!(head_repository, Some(name("git.example.com", "me", "repo")));
         let gone = viewed(r#"{"login":""}"#, "null", "null");
         assert_eq!((gone.author, gone.head_repository), (None, None));

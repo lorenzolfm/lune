@@ -1,13 +1,14 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 use lune_waits::eventually;
+use serde_json::json;
 
 use crate::host::{Host, LUNE, script};
 use crate::own::Owned;
-use crate::worktree::cloned_as_wt;
+use crate::worktree::{cloned_as_wt, git};
 
 const SAID: &str = "The fix is in.";
 
@@ -429,4 +430,434 @@ fn a_step_that_runs_past_its_limit_raises_its_limit_and_resumes_the_same_session
     assert!(lines[1].contains("--resume sess-1006"), "{recorded}");
 
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
+}
+
+fn head_oid(dir: &Path) -> String {
+    let mut command = Command::new("git");
+    luned::local_git(&mut command)
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"]);
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "git rev-parse HEAD failed: {stderr}"
+    );
+    let oid = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    assert_eq!(oid.len(), 40, "unexpected HEAD oid: {oid:?}");
+    assert!(
+        oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "unexpected HEAD oid: {oid:?}"
+    );
+    oid
+}
+
+#[test]
+fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let bare = clone.join(".bare");
+    let origin_url = "git@github.com:owner/repo.git";
+    git(&bare, &["config", "remote.origin.url", origin_url]);
+    git(
+        &bare,
+        &[
+            "config",
+            "--add",
+            &format!("url.{}.insteadOf", up.display()),
+            origin_url,
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@t"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&bare, &["config", key, value]);
+    }
+    fs::write(up.join("conflict.txt"), "base\n").unwrap();
+    git(&up, &["add", "conflict.txt"]);
+    git(&up, &["commit", "-q", "-m", "base"]);
+    git(&bare, &["fetch", "-q", "origin"]);
+    git(
+        &bare,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let main = clone.join("main");
+    git(&main, &["merge", "-q", "--ff-only", "origin/main"]);
+
+    said(&lune(&owned.host, &main, &["start", "first"]));
+    said(&lune(&owned.host, &main, &["start", "second"]));
+    let (first, second) = (clone.join("first"), clone.join("second"));
+
+    fs::write(first.join("first.txt"), "first\n").unwrap();
+    git(&first, &["add", "first.txt"]);
+    git(&first, &["commit", "-q", "-m", "first"]);
+    git(&first, &["push", "-q", "-u", "origin", "first"]);
+    let first_head = head_oid(&first);
+
+    fs::write(second.join("conflict.txt"), "second\n").unwrap();
+    git(&second, &["add", "conflict.txt"]);
+    git(&second, &["commit", "-q", "-m", "second"]);
+    git(&second, &["push", "-q", "-u", "origin", "second"]);
+    let second_head = head_oid(&second);
+
+    fs::write(up.join("conflict.txt"), "main\n").unwrap();
+    git(&up, &["add", "conflict.txt"]);
+    git(&up, &["commit", "-q", "-m", "main conflict"]);
+
+    fake_claude(owned.host.bin());
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+
+    owned.host.gh.open(
+        "first",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/1",
+            "baseRefName": "main",
+            "headRefName": "first",
+            "headRefOid": first_head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "ci",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS"
+                }
+            ]
+        }),
+    );
+    owned.host.gh.open(
+        "second",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/2",
+            "baseRefName": "main",
+            "headRefName": "second",
+            "headRefOid": second_head,
+            "mergeable": "CONFLICTING",
+            "mergeStateStatus": "DIRTY"
+        }),
+    );
+
+    said(&lune(
+        &owned.host,
+        &second,
+        &["flow", "start", "--flow", "land", "--harness", "claude"],
+    ));
+    let second_dir = second.display().to_string();
+    let second_said = |what: &str| format!("flow {second_dir}: {what}");
+    eventually(
+        "second hits a rebase conflict and pauses on ResolveRebase",
+        || {
+            let out = said(&lune(&owned.host, &second, &["flow", "status"]));
+            out.contains("rebase state (.git/rebase-merge or rebase-apply) still remains")
+                .then_some(out)
+        },
+    );
+    let pauses_before = logged(&owned.host)
+        .matches(&second_said("Flow paused"))
+        .count();
+    assert_eq!(pauses_before, 1);
+
+    said(&lune(
+        &owned.host,
+        &first,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--interactive",
+        ],
+    ));
+    eventually(
+        "first holds the repository turn awaiting merge confirmation",
+        || {
+            let out = said(&lune(&owned.host, &first, &["flow", "status"]));
+            out.contains("ready to merge").then_some(out)
+        },
+    );
+
+    said(&lune(&owned.host, &second, &["flow", "resume"]));
+    let waiting = eventually("second waits in line for its turn while mid-rebase", || {
+        let out = said(&lune(&owned.host, &second, &["flow", "status"]));
+        out.contains("waiting its turn to land").then_some(out)
+    });
+    assert!(!waiting.contains("no pull request"), "{waiting}");
+
+    said(&lune(&owned.host, &first, &["flow", "abort"]));
+    let after = eventually(
+        "second polls its PR mid-rebase and checks the rebase instead of pausing as NoPullRequest",
+        || {
+            let log = logged(&owned.host);
+            let pauses_now = log.matches(&second_said("Flow paused")).count();
+            (pauses_now > pauses_before)
+                .then(|| said(&lune(&owned.host, &second, &["flow", "status"])))
+        },
+    );
+    assert!(
+        after.contains("rebase state (.git/rebase-merge or rebase-apply) still remains"),
+        "{after}"
+    );
+    assert!(!after.contains("no pull request"), "{after}");
+    let log = logged(&owned.host);
+    assert!(
+        !log.contains("the branch has no pull request to land"),
+        "{log}"
+    );
+
+    said(&lune(&owned.host, &second, &["flow", "abort"]));
+}
+
+#[test]
+fn waiting_flows_pause_and_release_turn_on_unreadable_selector_or_detached_head() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let bare = clone.join(".bare");
+    let origin_url = "git@github.com:owner/repo.git";
+    git(&bare, &["config", "remote.origin.url", origin_url]);
+    git(
+        &bare,
+        &[
+            "config",
+            "--add",
+            &format!("url.{}.insteadOf", up.display()),
+            origin_url,
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@t"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&bare, &["config", key, value]);
+    }
+    fs::write(up.join("conflict.txt"), "base\n").unwrap();
+    git(&up, &["add", "conflict.txt"]);
+    git(&up, &["commit", "-q", "-m", "base"]);
+    git(&bare, &["fetch", "-q", "origin"]);
+    git(
+        &bare,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let main = clone.join("main");
+    git(&main, &["merge", "-q", "--ff-only", "origin/main"]);
+
+    said(&lune(&owned.host, &main, &["start", "first"]));
+    said(&lune(&owned.host, &main, &["start", "123"]));
+    said(&lune(&owned.host, &main, &["start", "third"]));
+    let (first, numeric, third) = (clone.join("first"), clone.join("123"), clone.join("third"));
+
+    fs::write(first.join("first.txt"), "first\n").unwrap();
+    git(&first, &["add", "first.txt"]);
+    git(&first, &["commit", "-q", "-m", "first"]);
+    git(&first, &["push", "-q", "-u", "origin", "first"]);
+    let first_head = head_oid(&first);
+
+    fs::write(numeric.join("conflict.txt"), "numeric\n").unwrap();
+    git(&numeric, &["add", "conflict.txt"]);
+    git(&numeric, &["commit", "-q", "-m", "numeric"]);
+    git(&numeric, &["push", "-q", "-u", "origin", "123"]);
+    let numeric_head = head_oid(&numeric);
+
+    fs::write(third.join("third.txt"), "third\n").unwrap();
+    git(&third, &["add", "third.txt"]);
+    git(&third, &["commit", "-q", "-m", "third"]);
+    git(&third, &["push", "-q", "-u", "origin", "third"]);
+    let third_head = head_oid(&third);
+
+    fs::write(up.join("conflict.txt"), "main\n").unwrap();
+    git(&up, &["add", "conflict.txt"]);
+    git(&up, &["commit", "-q", "-m", "main conflict"]);
+
+    fake_claude(owned.host.bin());
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+
+    owned.host.gh.open(
+        "first",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/1",
+            "baseRefName": "main",
+            "headRefName": "first",
+            "headRefOid": first_head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "ci",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS"
+                }
+            ]
+        }),
+    );
+    owned.host.gh.open(
+        "123",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/2",
+            "baseRefName": "main",
+            "headRefName": "123",
+            "headRefOid": numeric_head,
+            "mergeable": "CONFLICTING",
+            "mergeStateStatus": "DIRTY"
+        }),
+    );
+    owned.host.gh.open(
+        "third",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/3",
+            "baseRefName": "main",
+            "headRefName": "third",
+            "headRefOid": third_head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "ci",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS"
+                }
+            ]
+        }),
+    );
+
+    said(&lune(
+        &owned.host,
+        &numeric,
+        &["flow", "start", "--flow", "land", "--harness", "claude"],
+    ));
+    eventually(
+        "numeric hits a rebase conflict and pauses on ResolveRebase",
+        || {
+            let out = said(&lune(&owned.host, &numeric, &["flow", "status"]));
+            out.contains("rebase state (.git/rebase-merge or rebase-apply) still remains")
+                .then_some(out)
+        },
+    );
+
+    said(&lune(
+        &owned.host,
+        &first,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--interactive",
+        ],
+    ));
+    eventually(
+        "first holds the repository turn awaiting merge confirmation",
+        || {
+            let out = said(&lune(&owned.host, &first, &["flow", "status"]));
+            out.contains("ready to merge").then_some(out)
+        },
+    );
+
+    said(&lune(&owned.host, &numeric, &["flow", "resume"]));
+    eventually(
+        "numeric pauses on unreadable selector instead of hanging in WaitingTurn",
+        || {
+            let out = said(&lune(&owned.host, &numeric, &["flow", "status"]));
+            out.contains("gh pr view cannot read rebasing branch \"123\" as a branch")
+                .then_some(out)
+        },
+    );
+
+    said(&lune(
+        &owned.host,
+        &third,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--interactive",
+        ],
+    ));
+    let waiting_third = eventually("third waits behind first, not blocked by numeric", || {
+        let out = said(&lune(&owned.host, &third, &["flow", "status"]));
+        out.contains("waiting its turn to land: !1 lands first")
+            .then_some(out)
+    });
+    assert!(!waiting_third.contains("more"), "{waiting_third}");
+
+    git(&third, &["checkout", "-q", "--detach", "HEAD"]);
+    eventually(
+        "detached third pauses instead of hanging in WaitingPr",
+        || {
+            let out = said(&lune(&owned.host, &third, &["flow", "status"]));
+            out.contains("the worktree is on no branch").then_some(out)
+        },
+    );
+
+    said(&lune(&owned.host, &first, &["flow", "abort"]));
+    said(&lune(&owned.host, &numeric, &["flow", "abort"]));
+    said(&lune(&owned.host, &third, &["flow", "abort"]));
 }

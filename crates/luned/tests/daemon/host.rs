@@ -324,16 +324,24 @@ if [ "$1 $2 $3" = "pr list --base" ]; then
     echo '[]'
     exit 0
 fi
-if [ "$*" != "pr view --json state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences" ]; then
+viewed="state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences"
+if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ]; then
+    if [ -f "$pulls/switch" ]; then
+        git switch -q "$(cat "$pulls/switch")" || exit 1
+        rm "$pulls/switch"
+    fi
+    branch=$(git symbolic-ref --quiet HEAD) || exit 1
+    branch=${branch#refs/heads/}
+elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ] && [ "$5" = -- ] && [ -n "$6" ]; then
+    if [ -f "$pulls/switch" ]; then
+        git switch -q "$(cat "$pulls/switch")" || exit 1
+        rm "$pulls/switch"
+    fi
+    branch=$6
+else
     echo "this gh only views a pull request, and was asked: $*" >&2
     exit 2
 fi
-if [ -f "$pulls/switch" ]; then
-    git switch -q "$(cat "$pulls/switch")" || exit 1
-    rm "$pulls/switch"
-fi
-branch=$(git symbolic-ref --quiet HEAD) || exit 1
-branch=${branch#refs/heads/}
 echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/asked"
 while [ -f "$pulls/$branch.hung" ]; do sleep 0.05; done
 if [ -f "$pulls/$branch.fails" ]; then

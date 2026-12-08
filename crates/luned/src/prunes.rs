@@ -812,10 +812,10 @@ impl Remotes<'_> {
             }
             Err(why) => return Pushed::Stays(format!("git did not say where {remote} is: {why}")),
         }
-        let host = &repository.host;
+        let host = repository.host();
         let login = self
             .logins
-            .entry(host.clone())
+            .entry(host.to_owned())
             .or_insert_with(|| github::logged_in(host));
         match login {
             Ok(login) if pulled.author.as_deref() == Some(login.as_str()) => {
@@ -858,7 +858,7 @@ pub(crate) fn plan(
         .filter_map(OnBranch::of)
         .collect();
     let answers = at_once(&askable, Asker::default, |asker, on: &OnBranch<'_>| {
-        asker.pull_of(on.folder, &common, on.branch.as_str())
+        asker.pull_of(on.folder, &common, on.branch.as_said())
     });
     let answers = answers
         .into_iter()
@@ -986,7 +986,7 @@ fn others_of(
     pulled: &Pulled,
 ) -> Result<Others, String> {
     let dir = on.folder;
-    if let Some(open) = asker.open_on_parent(dir, common, on.branch.as_str())? {
+    if let Some(open) = asker.open_on_parent(dir, common, on.branch.as_said())? {
         return Ok(Others::Need(format!("{open} is open on its parent")));
     }
     let Some(repository) = &pulled.head_repository else {
@@ -1990,11 +1990,7 @@ mod tests {
             head_name: "origin-branch".to_owned(),
             head: GitOid::parse(head).unwrap(),
             author: author.map(str::to_owned),
-            head_repository: Some(RepositoryName {
-                host: "github.com".to_owned(),
-                owner: "o".to_owned(),
-                name: "n".to_owned(),
-            }),
+            head_repository: Some(RepositoryName::parse("github.com", "o", "n").unwrap()),
             mergeable: lune_domain::flows::Mergeable::Unknown,
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
             closes: crate::github::Closes::default(),
