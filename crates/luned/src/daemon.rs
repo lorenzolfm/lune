@@ -75,7 +75,7 @@ use crate::folder::{self, Folder, LOCK, Refusal};
 use crate::forwards::{self, CloseTarget, Forwards, OpenError, OpenSpec};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
-use crate::issues::{self, Creation, Filing, Remote, Unfiled};
+use crate::issues::{self, Creation, Filing, Unfiled};
 use crate::layouts::{self, Root, Rooted};
 use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
 use crate::mux::own::api::{FromViewer, ToViewer};
@@ -1459,22 +1459,13 @@ impl Daemon for Host {
             };
             return daemon.issue_repositories(request).await;
         }
-        let (remotes, gh_user) = blocking(move || {
+        let listed = blocking(move || {
             let remotes = issues::remotes(&dir)?;
-            let gh_user = if remotes.is_empty() {
-                None
-            } else {
-                issues::gh_user()
-            };
-            Ok::<_, String>((remotes, gh_user))
+            Ok::<_, String>(issues::ListedRemotes::resolve(remotes, issues::gh_user))
         })
         .await?
         .map_err(PreconditionFailed::new)?;
-        let repositories = remotes.into_iter().map(Remote::answer).collect();
-        Ok(Response::new(IssueRepositoriesResponse {
-            repositories,
-            gh_user,
-        }))
+        Ok(Response::new(listed.answer()))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;

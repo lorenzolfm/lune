@@ -95,13 +95,12 @@ pub fn resolve_issue(
 }
 
 fn issue_link(luned: &Path, on: &Machine, dir: &Dir, number: IssueNumber) -> Result<Link, String> {
-    let listed = Luned::at(luned, on, reach::ANSWER)?.issue_remotes(dir)?;
-    let remote = listed
-        .remotes
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("no GitHub remote in {dir} for {number}"))?;
-    Ok(remote.on.issue(number))
+    match Luned::at(luned, on, reach::ANSWER)?.issue_remotes(dir)? {
+        luned::issues::ListedRemotes::None => {
+            Err(format!("no GitHub remote in {dir} for {number}"))
+        }
+        luned::issues::ListedRemotes::Found { remotes, .. } => Ok(remotes.first().on.issue(number)),
+    }
 }
 
 fn asked(

@@ -179,17 +179,88 @@ struct RawWritten {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ListedRemotes {
-    pub remotes: Vec<Remote>,
-    pub gh_user: Option<GitHubOwner>,
+pub struct NonEmptyRemotes(Vec<Remote>);
+
+impl NonEmptyRemotes {
+    pub fn try_new(remotes: Vec<Remote>) -> Result<Self, String> {
+        if remotes.is_empty() {
+            return Err("remotes: expected at least one GitHub remote".to_owned());
+        }
+        if remotes.len() > REMOTES_MAX {
+            return Err(format!(
+                "luned returned {} GitHub remotes, over the limit of {REMOTES_MAX}",
+                remotes.len()
+            ));
+        }
+        Ok(Self(remotes))
+    }
+
+    #[must_use]
+    pub fn first(&self) -> &Remote {
+        &self.0[0]
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Remote] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_vec(self) -> Vec<Remote> {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListedRemotes {
+    None,
+    Found {
+        remotes: NonEmptyRemotes,
+        gh_user: Option<GitHubOwner>,
+    },
 }
 
 impl ListedRemotes {
+    pub(crate) fn resolve(
+        remotes: Vec<Remote>,
+        gh_user: impl FnOnce() -> Option<GitHubOwner>,
+    ) -> Self {
+        assert!(remotes.len() <= REMOTES_MAX);
+        if remotes.is_empty() {
+            ListedRemotes::None
+        } else {
+            ListedRemotes::Found {
+                remotes: NonEmptyRemotes(remotes),
+                gh_user: gh_user(),
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn answer(self) -> IssueRepositoriesResponse {
+        match self {
+            ListedRemotes::None => IssueRepositoriesResponse {
+                repositories: Vec::new(),
+                gh_user: None,
+            },
+            ListedRemotes::Found { remotes, gh_user } => IssueRepositoriesResponse {
+                repositories: remotes.into_vec().into_iter().map(Remote::answer).collect(),
+                gh_user: gh_user.map(|owner| owner.to_string()),
+            },
+        }
+    }
+
     pub fn of(answer: IssueRepositoriesResponse) -> Result<ListedRemotes, String> {
         let IssueRepositoriesResponse {
             repositories,
             gh_user,
         } = answer;
+        if repositories.is_empty() {
+            if gh_user.is_some() {
+                return Err("gh_user: unexpected without any GitHub remote".to_owned());
+            }
+            return Ok(ListedRemotes::None);
+        }
         if repositories.len() > REMOTES_MAX {
             return Err(format!(
                 "luned returned {} GitHub remotes, over the limit of {REMOTES_MAX}",
@@ -200,13 +271,23 @@ impl ListedRemotes {
             .into_iter()
             .map(Remote::of)
             .collect::<Result<Vec<_>, _>>()?;
-        assert!(remotes.len() <= REMOTES_MAX);
+        let remotes = NonEmptyRemotes::try_new(remotes)?;
         let gh_user = gh_user
             .map(|user| GitHubOwner::parse(&user))
             .transpose()
             .map_err(|why| format!("gh_user: {why}"))?;
-        Ok(ListedRemotes { remotes, gh_user })
+        Ok(ListedRemotes::Found { remotes, gh_user })
     }
+}
+
+fn validate_label(raw: &str) -> Result<Said, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("label: a label cannot contain control characters".to_owned());
+    }
+    if raw.trim().is_empty() {
+        return Err("label: a label cannot be blank".to_owned());
+    }
+    Said::new(raw.to_owned()).ok_or_else(|| "label: a label cannot be blank".to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,12 +301,7 @@ impl DraftIssue {
     pub fn new(title: &str, body: &str, label: Option<&str>) -> Result<Self, String> {
         let title =
             Said::new(one_line(title)).ok_or_else(|| "title: an issue needs a title".to_owned())?;
-        let label = label
-            .map(|label| {
-                Said::new(label.to_owned())
-                    .ok_or_else(|| "label: a label cannot be blank".to_owned())
-            })
-            .transpose()?;
+        let label = label.map(validate_label).transpose()?;
         Ok(DraftIssue {
             title,
             body: body.trim().to_owned(),
@@ -274,7 +350,9 @@ impl DraftIssue {
             ));
         }
         let label = label
-            .map(|label| Said::new(label).ok_or_else(|| format!("{program} took an empty label")))
+            .map(|label| {
+                validate_label(&label).map_err(|_| format!("{program} took an empty label"))
+            })
             .transpose()?;
         Ok(DraftIssue {
             title,
@@ -390,7 +468,7 @@ impl Remote {
     }
 }
 
-pub(crate) fn gh_user() -> Option<String> {
+pub(crate) fn gh_user() -> Option<GitHubOwner> {
     let login = match github::logged_in_within("github.com", GH_USER_LIMIT) {
         Ok(login) => login,
         Err(why) => {
@@ -399,7 +477,7 @@ pub(crate) fn gh_user() -> Option<String> {
         }
     };
     match GitHubOwner::parse(&login) {
-        Ok(owner) => Some(owner.to_string()),
+        Ok(owner) => Some(owner),
         Err(why) => {
             log::say(&format!(
                 "issues: ignoring invalid gh login {login:?}: {why}"
@@ -1843,5 +1921,56 @@ mod tests {
             .unwrap();
         }
         assert_eq!(on_github(&config, |_| None).len(), REMOTES_MAX);
+    }
+
+    #[test]
+    fn draft_issue_rejects_blank_or_control_labels_and_listed_remotes_rejects_orphan_gh_user() {
+        for bad_label in ["", "   ", "\t", "bug\nfoo", "bug\x00"] {
+            assert!(
+                DraftIssue::new("Valid title", "body", Some(bad_label)).is_err(),
+                "{bad_label:?}"
+            );
+            let req = CreateIssueRequest {
+                on: None,
+                dir: "/w/lune/main".to_owned(),
+                repository: "o/lune".to_owned(),
+                title: "Valid title".to_owned(),
+                body: "body".to_owned(),
+                label: Some(bad_label.to_owned()),
+            };
+            assert!(Creation::of(req).is_err(), "{bad_label:?}");
+        }
+        let ok = DraftIssue::new("Valid title", "body", Some("good first issue")).unwrap();
+        assert_eq!(ok.label(), Some("good first issue"));
+
+        assert!(NonEmptyRemotes::try_new(Vec::new()).is_err());
+        let orphan_user = IssueRepositoriesResponse {
+            repositories: Vec::new(),
+            gh_user: Some("alice".to_owned()),
+        };
+        assert!(ListedRemotes::of(orphan_user).is_err());
+
+        let mut called = false;
+        assert_eq!(
+            ListedRemotes::resolve(Vec::new(), || {
+                called = true;
+                Some(GitHubOwner::parse("alice").unwrap())
+            }),
+            ListedRemotes::None
+        );
+        assert!(
+            !called,
+            "gh_user must not be queried when there are no remotes"
+        );
+
+        let found = ListedRemotes::Found {
+            remotes: NonEmptyRemotes::try_new(vec![Remote {
+                name: Said::new("origin".to_owned()).unwrap(),
+                on: on("o/lune"),
+            }])
+            .unwrap(),
+            gh_user: Some(GitHubOwner::parse("alice").unwrap()),
+        };
+        assert_eq!(ListedRemotes::of(found.clone().answer()), Ok(found));
     }
 }

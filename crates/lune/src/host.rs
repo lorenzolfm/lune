@@ -334,7 +334,7 @@ pub enum Event {
         number: IssueId,
         repository: issue::Repository,
         to: OnGitHub,
-        words: String,
+        words: Said,
         filed: Result<Filed, Unfiled>,
     },
     Picker {
@@ -8530,22 +8530,21 @@ impl App {
         let Some(Over::Issue(issue)) = open else {
             return;
         };
-        if let Some(prepared) = issue.prepare(&mut self.unfiled) {
-            self.sidebar
-                .filing(prepared.number().get(), &prepared.to().to_string());
-            self.queue_effect(Effect::FileIssue(prepared));
+        match issue.prepare(&mut self.unfiled) {
+            Ok(prepared) => {
+                self.sidebar
+                    .filing(prepared.number().get(), &prepared.to().to_string());
+                self.queue_effect(Effect::FileIssue(prepared));
+                self.give(self.pane.side(), None, now);
+            }
+            Err(issue) => {
+                self.over = Some(Over::Issue(issue));
+                self.give(self.pane.side(), None, now);
+            }
         }
-        self.give(self.pane.side(), None, now);
     }
 
     fn close_issue(&mut self, now: SystemTime) {
-        let open = self.over.take_if(|over| matches!(over, Over::Issue(_)));
-        if let Some(Over::Issue(issue)) = open {
-            if let Some(attempt) = issue.writing_attempt() {
-                self.effects.cancel_issue_draft(issue.number(), attempt);
-            }
-            issue.close(&mut self.unfiled);
-        }
         self.give(self.pane.side(), None, now);
     }
 
@@ -9468,6 +9467,10 @@ impl App {
                 if let Some(attempt) = issue.writing_attempt() {
                     self.effects.cancel_issue_draft(issue.number(), attempt);
                 }
+                issue.close(&mut self.unfiled);
+            }
+            Some(Over::Dictation(_, Where::Issue(issue))) => {
+                issue.close(&mut self.unfiled);
             }
             Some(Over::Brief(_) | Over::Forwards(_) | Over::Dictation(..)) | None => {}
         }
@@ -11929,7 +11932,7 @@ mod tests {
                 name: "lune".to_owned(),
             },
             to: OnGitHub::parse("lorenzolfm/lune").unwrap(),
-            words: "the words".to_owned(),
+            words: Said::new("the words".to_owned()).unwrap(),
             filed: Err(Unfiled::Refused("gh is not logged in".to_owned())),
         };
         let worker = {
@@ -11950,7 +11953,7 @@ mod tests {
         inbox.drained_while(|| worker.join().unwrap());
 
         let kept = inbox.try_next();
-        assert!(matches!(kept, Some(Event::Filed { words, .. }) if words == "the words"));
+        assert!(matches!(kept, Some(Event::Filed { words, .. }) if words.as_str() == "the words"));
         assert!(inbox.try_next().is_none());
     }
 
@@ -14370,8 +14373,9 @@ mod tests {
     }
 
     fn test_listed_remotes(name: &str, repo: &str) -> ListedRemotes {
-        ListedRemotes {
-            remotes: vec![test_remote(name, repo)],
+        ListedRemotes::Found {
+            remotes: luned::issues::NonEmptyRemotes::try_new(vec![test_remote(name, repo)])
+                .unwrap(),
             gh_user: None,
         }
     }
@@ -19058,5 +19062,48 @@ diff --git a/src/two.rs b/src/two.rs\n\
             runner.issue_draft.is_none(),
             "matching attempt reply clears the held draft handle"
         );
+    }
+
+    #[test]
+    fn dismissing_issue_overlay_via_give_cancels_draft_and_syncs_kept_words() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let repo = test_issue_repository();
+        app.unfiled.keep(
+            IssueId::of(1),
+            repo.clone(),
+            OnGitHub::parse("lorenzolfm/lune").unwrap(),
+            Said::new("initial words".to_owned()).unwrap(),
+        );
+        let mut issue = Issue::new(
+            IssueId::of(2),
+            repo.clone(),
+            agents::Harness::ClaudeCode,
+            &app.unfiled,
+        );
+        issue.listed(Ok(test_listed_remotes("origin", "lorenzolfm/lune")));
+        issue.dictated("edited");
+        let attempt = issue.start_draft().unwrap().attempt();
+        app.give(SplitSide::SIDEBAR, Some(Over::Issue(issue)), now.system);
+
+        app.give(SplitSide::SIDEBAR, None, now.system);
+
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::CancelDraftIssue(id, a) if *id == IssueId::of(2) && *a == attempt
+            )),
+            "dismissing via give must cancel active draft: {effects:?}"
+        );
+        let mut reopened = Issue::new(
+            IssueId::of(3),
+            repo,
+            agents::Harness::ClaudeCode,
+            &app.unfiled,
+        );
+        reopened.listed(Ok(test_listed_remotes("origin", "lorenzolfm/lune")));
+        let drafting = reopened.start_draft().unwrap();
+        assert_eq!(drafting.words(), "initial words edited");
     }
 }
