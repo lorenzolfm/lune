@@ -961,6 +961,28 @@ impl Shared {
         .await
     }
 
+    pub async fn draft_issue(
+        &self,
+        answer: Answer,
+        request: api::DraftIssueRequest,
+    ) -> Result<Held<Streaming<api::DraftIssueResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.draft_issue(request).await
+        })
+        .await
+    }
+
+    pub async fn create_issue(
+        &self,
+        answer: Answer,
+        request: api::CreateIssueRequest,
+    ) -> Result<Held<Streaming<api::FileIssueResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.create_issue(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -1882,7 +1904,8 @@ mod tests {
     use crate::api::daemon_server::{Daemon as DaemonService, DaemonServer};
     use crate::api::{
         self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
-        ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, FileIssueRequest,
+        ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
+        CreateIssueRequest, DraftIssueRequest, DraftIssueResponse, FileIssueRequest,
         FileIssueResponse, FramesRequest, InfoResponse, IssueRepositoriesRequest,
         IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
         KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
@@ -2035,6 +2058,10 @@ mod tests {
         type AskStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
         type CloneRepositoryStream =
             Pin<Box<dyn Stream<Item = Result<CloneRepositoryResponse, Status>> + Send>>;
+        type CreateIssueStream =
+            Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
+        type DraftIssueStream =
+            Pin<Box<dyn Stream<Item = Result<DraftIssueResponse, Status>> + Send>>;
         type FileIssueStream =
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
@@ -2295,6 +2322,20 @@ mod tests {
             &self,
             _: GrpcRequest<FileIssueRequest>,
         ) -> Result<GrpcResponse<Self::FileIssueStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn draft_issue(
+            &self,
+            _: GrpcRequest<DraftIssueRequest>,
+        ) -> Result<GrpcResponse<Self::DraftIssueStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn create_issue(
+            &self,
+            _: GrpcRequest<CreateIssueRequest>,
+        ) -> Result<GrpcResponse<Self::CreateIssueStream>, Status> {
             Err(unserved())
         }
 

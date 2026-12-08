@@ -1035,6 +1035,12 @@ pub enum SkillKeyed {
     Done(Done),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectPurpose {
+    NewWorktree,
+    FileIssue,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chain {
     Prompt {
@@ -1042,7 +1048,7 @@ pub enum Chain {
         on: Machine,
         aimed: ChainTarget,
     },
-    PickProject,
+    PickProject(ProjectPurpose),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1664,7 +1670,12 @@ impl Chain {
                     aimed: ChainTarget::Project(project),
                 }))
             }
-            Offer::NewWorktreeIn => ChainOffer::Chain(Box::new(Chain::PickProject)),
+            Offer::NewWorktreeIn => {
+                ChainOffer::Chain(Box::new(Chain::PickProject(ProjectPurpose::NewWorktree)))
+            }
+            Offer::FileIssue => {
+                ChainOffer::Chain(Box::new(Chain::PickProject(ProjectPurpose::FileIssue)))
+            }
             Offer::RenameProject(project) => ChainOffer::Chain(Box::new(Chain::Prompt {
                 prompt: Prompt::rename(Renames::Project(project.id())),
                 on: on.clone(),
@@ -1752,7 +1763,6 @@ impl Chain {
             | Offer::Brief(_)
             | Offer::Ask
             | Offer::Forward
-            | Offer::FileIssue(_)
             | Offer::Log(_)
             | Offer::Unread(..)
             | Offer::Quit => ChainOffer::None,
@@ -2097,7 +2107,7 @@ enum Offer<'t> {
     Shortcut(Shortcut),
     Ask,
     Forward,
-    FileIssue(Repository),
+    FileIssue,
     Log(LogCommand),
     Unread(ProjectId, ViewId),
     Quit,
@@ -2520,7 +2530,7 @@ impl Context {
                 from: self.link_dir(),
             }),
             Action::Ask => Offer::Ask,
-            Action::FileIssue => Offer::FileIssue(self.repository()?),
+            Action::FileIssue => Offer::FileIssue,
             Action::IssueFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Tackle,
                 from: self.link_dir(),
@@ -2752,7 +2762,8 @@ impl Context {
             .map_or("", |(_, home)| prunes::name_of(home))
     }
 
-    fn repository(&self) -> Option<Repository> {
+    #[must_use]
+    pub fn repository(&self) -> Option<Repository> {
         let (dir, home) = self.in_repository()?;
         let (on, name) = (self.machine.clone(), prunes::name_of(home).to_owned());
         Some(Repository {
@@ -3144,7 +3155,7 @@ pub enum Done {
     Act(Machine, Act),
     Brief(Briefed),
     Ask(Box<Context>),
-    Issue(Repository),
+    FileIssue(Machine),
     Ssh(Destination),
     Forget(Destination),
     Worktree(Machine, ProjectId, Branch),
@@ -3809,7 +3820,7 @@ impl InteractiveMenu {
             Offer::Brief(briefed) => InteractiveDid::Closed(Done::Brief(briefed)),
             Offer::Ask => InteractiveDid::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::Forward => InteractiveDid::Closed(Done::Forward),
-            Offer::FileIssue(repository) => InteractiveDid::Closed(Done::Issue(repository)),
+            Offer::FileIssue => InteractiveDid::Closed(Done::FileIssue(context.machine().clone())),
             Offer::Log(command) => InteractiveDid::Closed(Done::Log(command)),
             Offer::Unread(project, view) => {
                 InteractiveDid::Unread(context.machine().clone(), project, view)
@@ -7334,19 +7345,12 @@ mod tests {
     }
 
     #[test]
-    fn i_f_opens_the_issue_box_for_the_repository_of_the_row() {
+    fn i_f_opens_the_issue_project_picker_from_any_row() {
         let vps = Machine::Remote("vps".parse().unwrap());
         for on in [Machine::Local, vps] {
             let row = view_context_of(on.clone(), row());
-            let (home, name) = ("/w/lune".to_owned(), "lune".to_owned());
-            let repository = Repository {
-                on,
-                dir: main_dir(),
-                home,
-                name,
-            };
             let (menu, _) = stays(opened(row, Some('i')));
-            assert_eq!(closed(menu.key(&char('f'))), Done::Issue(repository));
+            assert_eq!(closed(menu.key(&char('f'))), Done::FileIssue(on));
         }
         let unrepositoried = view_context_of(
             Machine::Local,
@@ -7362,10 +7366,19 @@ mod tests {
             unrepositoried,
             nowhere,
         ] {
-            assert!(!row.fits(Action::FileIssue), "{row:?}");
+            assert!(row.fits(Action::FileIssue), "{row:?}");
+            assert!(matches!(
+                Chain::of(&row, Action::FileIssue, CLAUDE, skills::AskId::first),
+                ChainOffer::Chain(chain)
+                    if *chain == Chain::PickProject(ProjectPurpose::FileIssue)
+            ));
             let (menu, _) = stays(opened(row, Some('i')));
             let lines = text(&menu.lines(31, 12, SpinnerFrame::REST).0);
-            assert!(!lines.contains(&" f  File…".to_owned()), "{lines:?}");
+            assert!(lines.contains(&" f  File…".to_owned()), "{lines:?}");
+            assert_eq!(
+                closed(menu.key(&char('f'))),
+                Done::FileIssue(Machine::Local)
+            );
         }
     }
 
@@ -9439,7 +9452,8 @@ mod tests {
                 CLAUDE,
                 skills::AskId::first
             ),
-            ChainOffer::Chain(chain) if *chain == Chain::PickProject
+            ChainOffer::Chain(chain)
+                if *chain == Chain::PickProject(ProjectPurpose::NewWorktree)
         ));
 
         let bs = KeyEvent::from(KeyCode::Backspace);

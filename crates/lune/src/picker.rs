@@ -35,11 +35,13 @@ use crate::checks;
 use crate::close::{self, Act, Plan};
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
 use crate::host::{Event, Events, NO_LUNED};
+use crate::issue;
 use crate::machines::Machine;
 use crate::menu::{
     self, Chain, ChainOffer, ChainTarget, Context, Done, Focus, Hint, MenuId, Origin, PanelSize,
-    ProjectQuery, Prompt, Prompted, Pull, Pulls, QueryKey, Ran, SkillKeyed, SkillsChain, StartWait,
-    Swept, TYPED_BYTES_MAX, Wait, WaitPruned, WaitingMenu, WaitingWants, WorktreeTarget,
+    ProjectPurpose, ProjectQuery, Prompt, Prompted, Pull, Pulls, QueryKey, Ran, SkillKeyed,
+    SkillsChain, StartWait, Swept, TYPED_BYTES_MAX, Wait, WaitPruned, WaitingMenu, WaitingWants,
+    WorktreeTarget,
 };
 use crate::moonlight;
 use crate::printed::Printed;
@@ -425,6 +427,7 @@ pub enum Picked {
         done: Done,
         origin: Origin,
     },
+    Issue(issue::Repository),
 }
 
 pub enum Heard {
@@ -789,6 +792,112 @@ mod label {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum IssueProjectKey {
+    Housed {
+        on: Machine,
+        dir: projects::Dir,
+        goes: Goes,
+    },
+    Repository {
+        on: Machine,
+        repository: Repository,
+        name: ProjectName,
+    },
+    Absolute {
+        on: Machine,
+        dir: projects::Dir,
+    },
+}
+
+impl IssueProjectKey {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                IssueProjectKey::Housed { on, goes, .. },
+                IssueProjectKey::Housed {
+                    on: other_on,
+                    goes: other_goes,
+                    ..
+                },
+            ) => on == other_on && goes.project().id() == other_goes.project().id(),
+            (
+                IssueProjectKey::Repository { on, repository, .. },
+                IssueProjectKey::Repository {
+                    on: other_on,
+                    repository: other_repository,
+                    ..
+                },
+            ) => on == other_on && repository == other_repository,
+            (IssueProjectKey::Absolute { .. }, IssueProjectKey::Absolute { .. }) => self == other,
+            _ => false,
+        }
+    }
+
+    fn to_project_key(&self) -> ProjectKey {
+        match self {
+            IssueProjectKey::Housed { on, dir, goes } => ProjectKey::Housed {
+                on: on.clone(),
+                dir: dir.clone(),
+                goes: goes.clone(),
+            },
+            IssueProjectKey::Repository {
+                on,
+                repository,
+                name,
+            } => ProjectKey::Repository {
+                on: on.clone(),
+                repository: repository.clone(),
+                name: name.clone(),
+            },
+            IssueProjectKey::Absolute { on, dir } => ProjectKey::Folder {
+                on: on.clone(),
+                folder: Folder::At(dir.clone()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorktreeProjectKey {
+    Existing(IssueProjectKey),
+    Home { on: Machine, below: projects::Below },
+}
+
+impl WorktreeProjectKey {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (WorktreeProjectKey::Existing(left), WorktreeProjectKey::Existing(right)) => {
+                left.same(right)
+            }
+            (WorktreeProjectKey::Home { .. }, WorktreeProjectKey::Home { .. }) => self == other,
+            _ => false,
+        }
+    }
+
+    fn to_project_key(&self) -> ProjectKey {
+        match self {
+            WorktreeProjectKey::Existing(existing) => existing.to_project_key(),
+            WorktreeProjectKey::Home { on, below } => ProjectKey::Folder {
+                on: on.clone(),
+                folder: Folder::Home(below.clone()),
+            },
+        }
+    }
+}
+
+impl RowKey for IssueProjectKey {
+    fn same(&self, other: &Self) -> bool {
+        IssueProjectKey::same(self, other)
+    }
+}
+
+impl RowKey for WorktreeProjectKey {
+    fn same(&self, other: &Self) -> bool {
+        WorktreeProjectKey::same(self, other)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectKey {
     Housed {
         on: Machine,
@@ -984,7 +1093,46 @@ enum PromptBack {
     PickProject {
         query: ProjectQuery,
         back: ChainBack,
+        selected: WorktreeProjectKey,
     },
+}
+
+#[derive(Debug)]
+enum PickProjectKind {
+    NewWorktree {
+        error: Option<String>,
+        rows: Rows<WorktreeProjectKey>,
+    },
+    FileIssue {
+        rows: Rows<IssueProjectKey>,
+    },
+}
+
+impl PickProjectKind {
+    fn of(purpose: ProjectPurpose) -> Self {
+        match purpose {
+            ProjectPurpose::NewWorktree => PickProjectKind::NewWorktree {
+                error: None,
+                rows: Rows::default(),
+            },
+            ProjectPurpose::FileIssue => PickProjectKind::FileIssue {
+                rows: Rows::default(),
+            },
+        }
+    }
+
+    fn clear_error(&mut self) {
+        if let PickProjectKind::NewWorktree { error, .. } = self {
+            *error = None;
+        }
+    }
+
+    fn step(&mut self, by: isize) {
+        match self {
+            PickProjectKind::NewWorktree { rows, .. } => rows.step(by),
+            PickProjectKind::FileIssue { rows } => rows.step(by),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1042,9 +1190,9 @@ enum CommandStage {
         wait: Wait,
     },
     PickProject {
+        kind: PickProjectKind,
         query: ProjectQuery,
         back: ChainBack,
-        error: Option<String>,
     },
     Prompt {
         prompt: Prompt,
@@ -1066,7 +1214,14 @@ impl CommandStage {
 
 #[derive(Clone, Copy)]
 enum ActiveList<'a> {
-    PickProject(&'a str),
+    PickWorktreeProject {
+        rows: &'a Rows<WorktreeProjectKey>,
+        term: &'a str,
+    },
+    PickIssueProject {
+        rows: &'a Rows<IssueProjectKey>,
+        term: &'a str,
+    },
     Projects(&'a str),
     Commands {
         domain: Option<Domain>,
@@ -1082,7 +1237,8 @@ enum ActiveList<'a> {
 impl<'a> ActiveList<'a> {
     fn term(self) -> &'a str {
         match self {
-            ActiveList::PickProject(term)
+            ActiveList::PickWorktreeProject { term, .. }
+            | ActiveList::PickIssueProject { term, .. }
             | ActiveList::Projects(term)
             | ActiveList::Commands { term, .. }
             | ActiveList::Worktrees { term, .. }
@@ -1332,9 +1488,21 @@ impl Picker {
         let mode = Mode::Commands {
             domain: None,
             stage: CommandStage::PickProject {
+                kind: PickProjectKind::of(ProjectPurpose::NewWorktree),
                 query: ProjectQuery::default(),
                 back: ChainBack::Close,
-                error: None,
+            },
+        };
+        Picker::open_with(number, mode, listing, aim, palette)
+    }
+
+    pub fn file_issue(number: u64, listing: Listing, aim: Machine, palette: Palette) -> Picker {
+        let mode = Mode::Commands {
+            domain: None,
+            stage: CommandStage::PickProject {
+                kind: PickProjectKind::of(ProjectPurpose::FileIssue),
+                query: ProjectQuery::default(),
+                back: ChainBack::Close,
             },
         };
         Picker::open_with(number, mode, listing, aim, palette)
@@ -1766,10 +1934,13 @@ impl Picker {
                 Picked::KeepAgent(harness)
             }
             CommandStage::PickProject {
+                mut kind,
                 query,
                 back,
-                error: _,
-            } => self.pick_project_key(key, query, back),
+            } => {
+                kind.clear_error();
+                self.pick_project_key(key, kind, query, back)
+            }
             CommandStage::Prompt {
                 prompt,
                 on,
@@ -1797,11 +1968,18 @@ impl Picker {
                 Prompted::Back => {
                     match back {
                         PromptBack::Search => {}
-                        PromptBack::PickProject { query, back } => {
+                        PromptBack::PickProject {
+                            query,
+                            back,
+                            selected,
+                        } => {
+                            let (built, aimed) = self.worktree_project_rows(query.as_str());
+                            let mut rows = Rows::default();
+                            rows.replace(built, Some(&selected), aimed.unwrap_or(0));
                             self.set_command_stage(CommandStage::PickProject {
+                                kind: PickProjectKind::NewWorktree { error: None, rows },
                                 query,
                                 back,
-                                error: None,
                             });
                         }
                     }
@@ -1843,50 +2021,27 @@ impl Picker {
     fn pick_project_key(
         &mut self,
         key: &KeyEvent,
+        mut kind: PickProjectKind,
         mut query: ProjectQuery,
         back: ChainBack,
     ) -> Picked {
         let (stage, rebuild) = match key.code {
             KeyCode::Down => {
-                self.projects.step(1);
-                (
-                    CommandStage::PickProject {
-                        query,
-                        back,
-                        error: None,
-                    },
-                    false,
-                )
+                kind.step(1);
+                (CommandStage::PickProject { kind, query, back }, false)
             }
             KeyCode::Up => {
-                self.projects.step(-1);
-                (
-                    CommandStage::PickProject {
-                        query,
-                        back,
-                        error: None,
-                    },
-                    false,
-                )
+                kind.step(-1);
+                (CommandStage::PickProject { kind, query, back }, false)
             }
-            KeyCode::Enter if plain(key) => (self.pick_project_enter(query, back), false),
+            KeyCode::Enter if plain(key) => {
+                let (stage, picked) = self.pick_project_enter(kind, query, back);
+                self.set_command_stage(stage);
+                return picked;
+            }
             _ => match query.edit(key) {
-                QueryKey::Changed => (
-                    CommandStage::PickProject {
-                        query,
-                        back,
-                        error: None,
-                    },
-                    true,
-                ),
-                QueryKey::Unchanged => (
-                    CommandStage::PickProject {
-                        query,
-                        back,
-                        error: None,
-                    },
-                    false,
-                ),
+                QueryKey::Changed => (CommandStage::PickProject { kind, query, back }, true),
+                QueryKey::Unchanged => (CommandStage::PickProject { kind, query, back }, false),
                 QueryKey::Back => {
                     return match back {
                         ChainBack::Search => {
@@ -1900,7 +2055,6 @@ impl Picker {
                                 ),
                                 "backing out of project picking returns to search"
                             );
-                            self.rebuild_projects(true);
                             Picked::Nothing
                         }
                         ChainBack::Close => Picked::Close,
@@ -1911,56 +2065,170 @@ impl Picker {
         };
         self.set_command_stage(stage);
         if rebuild {
-            self.rebuild_projects(true);
+            self.rebuild_pick_project(true);
         }
         Picked::Nothing
     }
 
-    fn pick_project_enter(&mut self, query: ProjectQuery, back: ChainBack) -> CommandStage {
-        let Some(key) = self.projects.selected().map(|row| row.key.clone()) else {
-            return CommandStage::PickProject {
-                query,
-                back,
-                error: None,
-            };
-        };
-        let (on, target) = match key {
-            ProjectKey::Housed { on, goes, .. } => {
-                let project = goes.project().clone();
-                if let Some(why) = self.row_housed(&on, &project).refuses_new_worktree() {
-                    return CommandStage::PickProject {
+    fn pick_project_enter(
+        &mut self,
+        kind: PickProjectKind,
+        query: ProjectQuery,
+        back: ChainBack,
+    ) -> (CommandStage, Picked) {
+        match kind {
+            PickProjectKind::FileIssue { rows } => {
+                let picked = match rows.selected().map(|row| row.key.clone()) {
+                    Some(key) => Picked::Issue(self.issue_repository_for(key)),
+                    None => Picked::Nothing,
+                };
+                (
+                    CommandStage::PickProject {
+                        kind: PickProjectKind::FileIssue { rows },
                         query,
                         back,
-                        error: Some(why),
-                    };
-                }
-                (on, WorktreeTarget::Project(project))
+                    },
+                    picked,
+                )
             }
-            ProjectKey::Repository {
+            PickProjectKind::NewWorktree { rows, .. } => {
+                let Some(key) = rows.selected().map(|row| row.key.clone()) else {
+                    return (
+                        CommandStage::PickProject {
+                            kind: PickProjectKind::NewWorktree { error: None, rows },
+                            query,
+                            back,
+                        },
+                        Picked::Nothing,
+                    );
+                };
+                let selected = key.clone();
+                let (on, target) = match key {
+                    WorktreeProjectKey::Existing(IssueProjectKey::Housed { on, goes, .. }) => {
+                        let project = goes.project().clone();
+                        if let Some(why) = self.row_housed(&on, &project).refuses_new_worktree() {
+                            return (
+                                CommandStage::PickProject {
+                                    kind: PickProjectKind::NewWorktree {
+                                        error: Some(why),
+                                        rows,
+                                    },
+                                    query,
+                                    back,
+                                },
+                                Picked::Nothing,
+                            );
+                        }
+                        (on, WorktreeTarget::Project(project))
+                    }
+                    WorktreeProjectKey::Existing(IssueProjectKey::Repository {
+                        on,
+                        repository,
+                        name,
+                    }) => (
+                        on,
+                        WorktreeTarget::Folder {
+                            folder: Folder::from(repository.path()),
+                            label: name.to_string(),
+                        },
+                    ),
+                    WorktreeProjectKey::Existing(IssueProjectKey::Absolute { on, dir }) => {
+                        let folder = Folder::At(dir);
+                        let label = folder.to_string();
+                        (on, WorktreeTarget::Folder { folder, label })
+                    }
+                    WorktreeProjectKey::Home { on, below } => {
+                        let folder = Folder::Home(below);
+                        let label = folder.to_string();
+                        (on, WorktreeTarget::Folder { folder, label })
+                    }
+                };
+                let aimed = target.aimed();
+                (
+                    CommandStage::Prompt {
+                        prompt: Prompt::branch_in(target),
+                        on,
+                        aimed,
+                        back: PromptBack::PickProject {
+                            query,
+                            back,
+                            selected,
+                        },
+                    },
+                    Picked::Nothing,
+                )
+            }
+        }
+    }
+
+    fn issue_repository_for(&self, key: IssueProjectKey) -> issue::Repository {
+        match key {
+            IssueProjectKey::Housed { on, dir, goes } => {
+                let housed = self.row_housed(&on, goes.project());
+                let focused_project = self.palette.context.machine() == &on
+                    && self
+                        .palette
+                        .context
+                        .project()
+                        .is_some_and(|project| project.id() == housed.project.id());
+                let worktree_dir = if focused_project {
+                    self.palette
+                        .context
+                        .repository()
+                        .filter(|repo| {
+                            repo.home == housed.dir.as_str()
+                                || repo.dir.as_path().starts_with(housed.dir.as_path())
+                        })
+                        .map(|repo| repo.dir)
+                        .or_else(|| {
+                            let worktree = self.palette.context.worktree_id()?;
+                            housed
+                                .worktrees()
+                                .iter()
+                                .find(|it| it.id == worktree)
+                                .map(|it| it.folder.clone())
+                        })
+                } else {
+                    None
+                };
+                let dir = worktree_dir.unwrap_or_else(|| match &goes {
+                    Goes::Last(place) => self.row_worktree(&on, place).folder.clone(),
+                    Goes::Home(_) => housed
+                        .unopened_folders()
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| dir.clone()),
+                });
+                issue::Repository {
+                    on,
+                    dir,
+                    home: housed.dir.to_string(),
+                    name: housed.project.listed().name().to_string(),
+                }
+            }
+            IssueProjectKey::Repository {
                 on,
                 repository,
                 name,
-            } => (
-                on,
-                WorktreeTarget::Folder {
-                    folder: Folder::from(repository.path()),
-                    label: name.to_string(),
-                },
-            ),
-            ProjectKey::Folder { on, folder } => {
-                let label = folder.to_string();
-                (on, WorktreeTarget::Folder { folder, label })
+            } => {
+                let dir = repository.path().clone();
+                issue::Repository {
+                    on,
+                    home: dir.to_string(),
+                    dir,
+                    name: name.to_string(),
+                }
             }
-            ProjectKey::GitHub { .. } => {
-                unreachable!("PickProject does not list uncloned GitHub repositories")
+            IssueProjectKey::Absolute { on, dir } => {
+                let home = dir.to_string();
+                let name = luned::prunes::name_of(&home).to_owned();
+                issue::Repository {
+                    on,
+                    dir,
+                    home,
+                    name,
+                }
             }
-        };
-        let aimed = target.aimed();
-        CommandStage::Prompt {
-            prompt: Prompt::branch_in(target),
-            on,
-            aimed,
-            back: PromptBack::PickProject { query, back },
         }
     }
 
@@ -1979,12 +2247,12 @@ impl Picker {
                 self.edit_term(|term| term.push_str(text));
             }
             Mode::Commands {
-                stage: CommandStage::PickProject { query, error, .. },
+                stage: CommandStage::PickProject { kind, query, .. },
                 ..
             } => {
-                *error = None;
+                kind.clear_error();
                 query.paste(text);
-                self.rebuild_projects(true);
+                self.rebuild_pick_project(true);
             }
             Mode::Commands {
                 stage: CommandStage::Prompt { prompt, .. },
@@ -2059,30 +2327,50 @@ impl Picker {
         match &mut self.mode {
             Mode::Commands { stage, .. } => {
                 match std::mem::replace(stage, CommandStage::search()) {
-                    CommandStage::PickProject { query, back, error } => {
+                    CommandStage::PickProject {
+                        mut kind,
+                        query,
+                        back,
+                    } => {
                         let Pick::ProjectRow(row) = pick else {
-                            self.set_command_stage(CommandStage::PickProject {
-                                query,
-                                back,
-                                error,
-                            });
+                            self.set_command_stage(CommandStage::PickProject { kind, query, back });
                             return Picked::Nothing;
                         };
-                        let Some(at) = self.projects.rows.iter().position(|it| it.key.same(&row))
-                        else {
-                            self.set_command_stage(CommandStage::PickProject {
-                                query,
-                                back,
-                                error,
-                            });
-                            return Picked::Nothing;
+                        let matched = match &mut kind {
+                            PickProjectKind::NewWorktree { rows, .. } => {
+                                if let Some(at) = rows
+                                    .rows
+                                    .iter()
+                                    .position(|it| it.key.to_project_key().same(&row))
+                                {
+                                    rows.at = Some(at);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            PickProjectKind::FileIssue { rows } => {
+                                if let Some(at) = rows
+                                    .rows
+                                    .iter()
+                                    .position(|it| it.key.to_project_key().same(&row))
+                                {
+                                    rows.at = Some(at);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                         };
+                        if !matched {
+                            self.set_command_stage(CommandStage::PickProject { kind, query, back });
+                            return Picked::Nothing;
+                        }
                         self.aiming = false;
-                        self.projects.at = Some(at);
                         self.follow();
-                        let next = self.pick_project_enter(query, back);
+                        let (next, picked) = self.pick_project_enter(kind, query, back);
                         self.set_command_stage(next);
-                        Picked::Nothing
+                        picked
                     }
                     CommandStage::Search { error } => {
                         let Pick::Row(row) = pick else {
@@ -2758,7 +3046,9 @@ impl Picker {
         }
         let prompt = self.prompt(active, usize::from(layout.input.width.saturating_sub(2)));
         let title = match active {
-            ActiveList::PickProject(_) => "Project".to_owned(),
+            ActiveList::PickWorktreeProject { .. } | ActiveList::PickIssueProject { .. } => {
+                "Project".to_owned()
+            }
             ActiveList::Commands {
                 domain: Some(domain),
                 ..
@@ -2796,9 +3086,27 @@ impl Picker {
                 },
                 CommandStage::Swept(swept) => DrawStage::Swept { swept },
                 CommandStage::Waiting { wait, .. } => DrawStage::Waiting { wait },
-                CommandStage::PickProject { query, error, .. } => DrawStage::List {
-                    active: ActiveList::PickProject(query.as_str()),
+                CommandStage::PickProject {
+                    kind: PickProjectKind::NewWorktree { error, rows },
+                    query,
+                    ..
+                } => DrawStage::List {
+                    active: ActiveList::PickWorktreeProject {
+                        rows,
+                        term: query.as_str(),
+                    },
                     error: error.as_deref(),
+                },
+                CommandStage::PickProject {
+                    kind: PickProjectKind::FileIssue { rows },
+                    query,
+                    ..
+                } => DrawStage::List {
+                    active: ActiveList::PickIssueProject {
+                        rows,
+                        term: query.as_str(),
+                    },
+                    error: None,
                 },
                 CommandStage::Search { error } => DrawStage::List {
                     active: self.search_list(),
@@ -2850,26 +3158,11 @@ impl Picker {
         }
     }
 
-    fn project_term(&self) -> &str {
-        match &self.mode {
-            Mode::Commands {
-                stage:
-                    CommandStage::PickProject { query, .. }
-                    | CommandStage::Prompt {
-                        back: PromptBack::PickProject { query, .. },
-                        ..
-                    },
-                ..
-            } => query.as_str(),
-            _ => self.term.as_str(),
-        }
-    }
-
     fn list_count(&self, active: ActiveList<'_>) -> String {
         match active {
-            ActiveList::PickProject(_) | ActiveList::Projects(_) => {
-                count(self.projects.at, self.projects.rows.len())
-            }
+            ActiveList::PickWorktreeProject { rows, .. } => count(rows.at, rows.rows.len()),
+            ActiveList::PickIssueProject { rows, .. } => count(rows.at, rows.rows.len()),
+            ActiveList::Projects(_) => count(self.projects.at, self.projects.rows.len()),
             ActiveList::Commands { .. } => count(self.actions.at, self.actions.rows.len()),
             ActiveList::Worktrees { .. } => count(self.worktrees.at, self.worktrees.rows.len()),
             ActiveList::Agents(_) => count(self.agents.at, self.agents.rows.len()),
@@ -2913,7 +3206,8 @@ impl Picker {
 
     fn results_title(&self, active: ActiveList<'_>) -> String {
         match active {
-            ActiveList::PickProject(_) => "New worktree".to_owned(),
+            ActiveList::PickWorktreeProject { .. } => "New worktree".to_owned(),
+            ActiveList::PickIssueProject { .. } => "File issue".to_owned(),
             ActiveList::Commands {
                 domain: Some(domain),
                 ..
@@ -3078,12 +3372,12 @@ impl Picker {
     }
 
     fn step_rows(&mut self, by: isize) {
-        match &self.mode {
+        match &mut self.mode {
             Mode::Commands {
-                stage: CommandStage::PickProject { .. },
+                stage: CommandStage::PickProject { kind, .. },
                 ..
-            }
-            | Mode::Browse {
+            } => kind.step(by),
+            Mode::Browse {
                 browse: Browse::Projects,
                 ..
             } => self.projects.step(by),
@@ -3447,15 +3741,15 @@ impl Picker {
                             back: PromptBack::Search,
                         });
                     }
-                    Chain::PickProject => {
+                    Chain::PickProject(purpose) => {
                         self.set_command_stage(CommandStage::PickProject {
+                            kind: PickProjectKind::of(purpose),
                             query: ProjectQuery::default(),
                             back: ChainBack::Search,
-                            error: None,
                         });
                         self.aim = self.palette.context.machine().clone();
                         self.aiming = true;
-                        self.rebuild_projects(true);
+                        self.rebuild_pick_project(true);
                     }
                 }
                 return Picked::Nothing;
@@ -3866,6 +4160,58 @@ impl Picker {
             .filter(|_| !snap && !self.aiming);
         self.projects
             .replace(projects, held_project.as_ref(), aimed.unwrap_or(0));
+        self.rebuild_pick_project(snap);
+    }
+
+    fn rebuild_pick_project(&mut self, snap: bool) {
+        let Mode::Commands {
+            stage: CommandStage::PickProject { kind, query, .. },
+            ..
+        } = &self.mode
+        else {
+            return;
+        };
+        let term = query.as_str().to_owned();
+        match kind {
+            PickProjectKind::NewWorktree { .. } => {
+                let (built, aimed) = self.worktree_project_rows(&term);
+                let Mode::Commands {
+                    stage:
+                        CommandStage::PickProject {
+                            kind: PickProjectKind::NewWorktree { rows, .. },
+                            ..
+                        },
+                    ..
+                } = &mut self.mode
+                else {
+                    return;
+                };
+                let held = rows
+                    .selected()
+                    .map(|row| row.key.clone())
+                    .filter(|_| !snap && !self.aiming);
+                rows.replace(built, held.as_ref(), aimed.unwrap_or(0));
+            }
+            PickProjectKind::FileIssue { .. } => {
+                let (built, aimed) = self.issue_project_rows(&term);
+                let Mode::Commands {
+                    stage:
+                        CommandStage::PickProject {
+                            kind: PickProjectKind::FileIssue { rows },
+                            ..
+                        },
+                    ..
+                } = &mut self.mode
+                else {
+                    return;
+                };
+                let held = rows
+                    .selected()
+                    .map(|row| row.key.clone())
+                    .filter(|_| !snap && !self.aiming);
+                rows.replace(built, held.as_ref(), aimed.unwrap_or(0));
+            }
+        }
     }
 
     fn worktree_rows(&self, finder: Option<&Finder>) -> Vec<Row> {
@@ -3974,9 +4320,21 @@ impl Picker {
         matched(finder, agents.into_iter())
     }
 
-    fn project_rows(&self) -> (Vec<Row<ProjectKey>>, Option<usize>) {
-        let term = self.project_term();
-        let machines = self.machines();
+    fn collect_project_rows<K>(
+        &self,
+        term: &str,
+        focused: Option<&(Machine, ProjectId)>,
+        map_existing: impl Fn(IssueProjectKey) -> K,
+        map_home: impl Fn(Machine, projects::Below) -> Option<K>,
+        append_github: impl Fn(&Fuzzy, &str, &Machine, &mut Vec<Row<K>>),
+    ) -> (Vec<Row<K>>, Option<usize>) {
+        let mut machines = self.machines();
+        if let Some((focused_on, _)) = focused
+            && let Some(index) = machines.iter().position(|on| on == focused_on)
+        {
+            let machine = machines.remove(index);
+            machines.insert(0, machine);
+        }
         let ruled = machines.len() > 1;
         let typed = Folder::typed(term);
         let per_machine = Typos::found(|typos| {
@@ -3988,7 +4346,12 @@ impl Picker {
                     .iter()
                     .map(|housed| (housed, last_used(housed)))
                     .collect();
-                kept.sort_by_key(|(_, last)| Reverse(last.map(|(used, _)| used)));
+                kept.sort_by_key(|(housed, last)| {
+                    let focused_first = focused.is_some_and(|(focused_on, focused_id)| {
+                        focused_on == on && housed.project.id() == *focused_id
+                    });
+                    (!focused_first, Reverse(last.map(|(used, _)| used)))
+                });
                 let kept = kept.into_iter().map(|(housed, last)| {
                     let goes = match last {
                         Some((_, id)) => Goes::Last(housed.place(id)),
@@ -3997,11 +4360,11 @@ impl Picker {
                     let name = housed.project.listed().name().to_string();
                     let dir = housed.dir.clone();
                     (
-                        ProjectKey::Housed {
+                        map_existing(IssueProjectKey::Housed {
                             on: on.clone(),
                             dir: dir.clone(),
                             goes,
-                        },
+                        }),
                         name,
                         dir,
                     )
@@ -4015,11 +4378,11 @@ impl Picker {
                     let shown = name.to_string();
                     let (on, path) = (on.clone(), repository.path().clone());
                     (
-                        ProjectKey::Repository {
+                        map_existing(IssueProjectKey::Repository {
                             on,
                             repository: repository.clone(),
                             name,
-                        },
+                        }),
                         shown,
                         path,
                     )
@@ -4027,26 +4390,18 @@ impl Picker {
                 let mut rows = place_rows(&fuzzy, term, kept.chain(unkept));
                 let owned = self.owned_on(on);
                 if let Some(folder) = typed.as_ref().filter(|it| !it.is_in(owned)) {
-                    let key = ProjectKey::Folder {
-                        on: on.clone(),
-                        folder: folder.clone(),
+                    let key = match folder {
+                        Folder::At(dir) => Some(map_existing(IssueProjectKey::Absolute {
+                            on: on.clone(),
+                            dir: dir.clone(),
+                        })),
+                        Folder::Home(below) => map_home(on.clone(), below.clone()),
                     };
-                    rows.push(Row::plain(key, folder.to_string()));
-                }
-                if !matches!(
-                    self.mode,
-                    Mode::Commands {
-                        stage: CommandStage::PickProject { .. }
-                            | CommandStage::Prompt {
-                                back: PromptBack::PickProject { .. },
-                                ..
-                            },
-                        ..
+                    if let Some(key) = key {
+                        rows.push(Row::plain(key, folder.to_string()));
                     }
-                ) && let Some(found) = self.github_found_on(on)
-                {
-                    rows.extend(github_rows(&fuzzy, term, on, found));
                 }
+                append_github(&fuzzy, term, on, &mut rows);
                 (!rows.is_empty()).then_some((on, rows))
             });
             per_machine.collect()
@@ -4062,6 +4417,51 @@ impl Picker {
             assert!(aimed < rows.len(), "the aimed machine's first row is a row");
         }
         (rows, aimed)
+    }
+
+    fn issue_project_rows(&self, term: &str) -> (Vec<Row<IssueProjectKey>>, Option<usize>) {
+        let focused = self
+            .palette
+            .context
+            .project()
+            .map(|project| (self.palette.context.machine().clone(), project.id()));
+        self.collect_project_rows(
+            term,
+            focused.as_ref(),
+            |key| key,
+            |_, _| None,
+            |_, _, _, _| {},
+        )
+    }
+
+    fn worktree_project_rows(&self, term: &str) -> (Vec<Row<WorktreeProjectKey>>, Option<usize>) {
+        self.collect_project_rows(
+            term,
+            None,
+            WorktreeProjectKey::Existing,
+            |on, below| Some(WorktreeProjectKey::Home { on, below }),
+            |_, _, _, _| {},
+        )
+    }
+
+    fn project_rows(&self) -> (Vec<Row<ProjectKey>>, Option<usize>) {
+        let term = self.term.as_str();
+        self.collect_project_rows(
+            term,
+            None,
+            |existing| existing.to_project_key(),
+            |on, below| {
+                Some(ProjectKey::Folder {
+                    on,
+                    folder: Folder::Home(below),
+                })
+            },
+            |fuzzy, term, on, rows| {
+                if let Some(found) = self.github_found_on(on) {
+                    rows.extend(github_rows(fuzzy, term, on, found));
+                }
+            },
+        )
     }
 
     fn machine_name(&self, on: &Machine) -> String {
@@ -4158,7 +4558,9 @@ impl Picker {
         }
         match active {
             ActiveList::Commands { .. } | ActiveList::Worktrees { .. } => {}
-            ActiveList::PickProject(_) | ActiveList::Projects(_) => {
+            ActiveList::PickWorktreeProject { .. }
+            | ActiveList::PickIssueProject { .. }
+            | ActiveList::Projects(_) => {
                 let show_github = matches!(active, ActiveList::Projects(_));
                 for on in self.machines() {
                     let mut local_failed = None;
@@ -4238,7 +4640,23 @@ impl Picker {
         }
         let frame = sidebar::frame(wall);
         match active {
-            ActiveList::PickProject(_) | ActiveList::Projects(_) => {
+            ActiveList::PickWorktreeProject { rows, .. } => {
+                self.render_rows(rows, active, width, room, &mut lines, &mut spots, |shown| {
+                    (
+                        self.worktree_project_row_line(shown, width),
+                        Pick::ProjectRow(shown.key.to_project_key()),
+                    )
+                });
+            }
+            ActiveList::PickIssueProject { rows, .. } => {
+                self.render_rows(rows, active, width, room, &mut lines, &mut spots, |shown| {
+                    (
+                        self.issue_project_row_line(shown, width),
+                        Pick::ProjectRow(shown.key.to_project_key()),
+                    )
+                });
+            }
+            ActiveList::Projects(_) => {
                 self.render_rows(
                     &self.projects,
                     active,
@@ -4378,6 +4796,49 @@ impl Picker {
         }
     }
 
+    fn issue_project_row_line(&self, row: &Row<IssueProjectKey>, width: usize) -> Line<'static> {
+        match &row.key {
+            IssueProjectKey::Absolute { .. } => issue_folder_row_line(row, width),
+            IssueProjectKey::Housed { .. } | IssueProjectKey::Repository { .. } => {
+                self.existing_project_row_line(row, &row.key, width)
+            }
+        }
+    }
+
+    fn existing_project_row_line<K>(
+        &self,
+        row: &Row<K>,
+        key: &IssueProjectKey,
+        width: usize,
+    ) -> Line<'static> {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        match key {
+            IssueProjectKey::Housed { on, dir, .. } => {
+                let away = self.shelved(on).and_then(|shelved| shelved.away).is_some();
+                place_line(row, dir.as_str(), if away { dim } else { bold }, width)
+            }
+            IssueProjectKey::Repository { repository, .. } => {
+                let path = repository.path().as_str();
+                place_line(row, path, Style::new().fg(moonlight::TEXT), width)
+            }
+            IssueProjectKey::Absolute { .. } => folder_row_line(row, width),
+        }
+    }
+
+    fn worktree_project_row_line(
+        &self,
+        row: &Row<WorktreeProjectKey>,
+        width: usize,
+    ) -> Line<'static> {
+        match &row.key {
+            WorktreeProjectKey::Existing(existing) => {
+                self.existing_project_row_line(row, existing, width)
+            }
+            WorktreeProjectKey::Home { .. } => folder_row_line(row, width),
+        }
+    }
+
     fn project_row_line(&self, row: &Row<ProjectKey>, width: usize) -> Line<'static> {
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let dim = Style::new().add_modifier(Modifier::DIM);
@@ -4391,22 +4852,7 @@ impl Picker {
                 let path = repository.path().as_str();
                 place_line(row, path, Style::new().fg(moonlight::TEXT), width)
             }
-            ProjectKey::Folder { .. } => {
-                let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
-                let right = Span::styled("new project", grey);
-                let right_width = right.content.width();
-                let lead_width = lead.content.width() + 1;
-                let room =
-                    width.saturating_sub(1 + lead_width + Fill::Blank.least() + 1 + right_width);
-                let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, bold);
-                let mut spans = vec![Span::raw(" "), lead, Span::raw(" ")];
-                spans.extend(name);
-                let gap = width.saturating_sub(1 + lead_width + named + right_width + 1);
-                spans.push(Span::raw(" ".repeat(gap)));
-                spans.push(right);
-                spans.push(Span::raw(" "));
-                Line::from(spans)
-            }
+            ProjectKey::Folder { .. } => folder_row_line(row, width),
             ProjectKey::GitHub { repository, .. } => {
                 let fixed = 1 + Fill::Blank.least() + 1;
                 let usable = width.saturating_sub(fixed);
@@ -4631,7 +5077,9 @@ impl Picker {
             return format!("no match for \"{term}\"");
         }
         match active {
-            ActiveList::PickProject(_) | ActiveList::Projects(_) => {
+            ActiveList::PickWorktreeProject { .. }
+            | ActiveList::PickIssueProject { .. }
+            | ActiveList::Projects(_) => {
                 let lookups = self
                     .machines()
                     .into_iter()
@@ -4904,22 +5352,37 @@ impl Picker {
 
     fn prompt(&self, active: ActiveList<'_>, width: usize) -> Line<'static> {
         let action = match active {
-            ActiveList::PickProject(term) => {
-                let action = match self.projects.selected() {
+            ActiveList::PickWorktreeProject { rows, term } => {
+                let action = match rows.selected() {
                     Some(row) => match &row.key {
-                        ProjectKey::Housed { on, goes, .. } => {
-                            match self.row_housed(on, goes.project()).refuses_new_worktree() {
-                                Some(why) => PromptRight::Error(Cow::Owned(why)),
-                                None => PromptRight::Enter(Cow::Owned(there("Branch", on))),
-                            }
-                        }
-                        ProjectKey::Repository { on, .. } | ProjectKey::Folder { on, .. } => {
+                        WorktreeProjectKey::Existing(IssueProjectKey::Housed {
+                            on, goes, ..
+                        }) => match self.row_housed(on, goes.project()).refuses_new_worktree() {
+                            Some(why) => PromptRight::Error(Cow::Owned(why)),
+                            None => PromptRight::Enter(Cow::Owned(there("Branch", on))),
+                        },
+                        WorktreeProjectKey::Existing(
+                            IssueProjectKey::Repository { on, .. }
+                            | IssueProjectKey::Absolute { on, .. },
+                        )
+                        | WorktreeProjectKey::Home { on, .. } => {
                             PromptRight::Enter(Cow::Owned(there("Branch", on)))
                         }
-                        ProjectKey::GitHub { .. } => {
-                            unreachable!("PickProject does not list uncloned GitHub repositories")
-                        }
                     },
+                    None => PromptRight::None,
+                };
+                return typed(term, action, width);
+            }
+            ActiveList::PickIssueProject { rows, term } => {
+                let action = match rows.selected() {
+                    Some(row) => {
+                        let on = match &row.key {
+                            IssueProjectKey::Housed { on, .. }
+                            | IssueProjectKey::Repository { on, .. }
+                            | IssueProjectKey::Absolute { on, .. } => on,
+                        };
+                        PromptRight::Enter(Cow::Owned(there("File issue", on)))
+                    }
                     None => PromptRight::None,
                 };
                 return typed(term, action, width);
@@ -5492,6 +5955,40 @@ fn domain_line(row: &Row, summary: &str, right: &str, width: usize) -> Line<'sta
         spans.push(Span::raw(" ".repeat(gap)));
     }
     spans.push(Span::styled(right.to_owned(), dim));
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let grey = Style::new().fg(moonlight::MUTE);
+    let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
+    let right = Span::styled("new project", grey);
+    let right_width = right.content.width();
+    let lead_width = lead.content.width() + 1;
+    let room = width.saturating_sub(1 + lead_width + Fill::Blank.least() + 1 + right_width);
+    let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, bold);
+    let mut spans = vec![Span::raw(" "), lead, Span::raw(" ")];
+    spans.extend(name);
+    let gap = width.saturating_sub(1 + lead_width + named + right_width + 1);
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(right);
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn issue_folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let grey = Style::new().fg(moonlight::MUTE);
+    let right = Span::styled("folder", grey);
+    let right_width = right.content.width();
+    let room = width.saturating_sub(1 + Fill::Blank.least() + 1 + right_width);
+    let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, bold);
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(name);
+    let gap = width.saturating_sub(1 + named + right_width + 1);
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(right);
     spans.push(Span::raw(" "));
     Line::from(spans)
 }
@@ -9816,14 +10313,24 @@ mod tests {
         assert_eq!(press(&mut picker, KeyCode::Backspace), Picked::Close);
 
         let mut picker = Picker::new_worktree_in(1, works(), Machine::Local, at_host());
-        let notes_key = picker
-            .projects
+        let Mode::Commands {
+            stage:
+                CommandStage::PickProject {
+                    kind: PickProjectKind::NewWorktree { rows, .. },
+                    ..
+                },
+            ..
+        } = &picker.mode
+        else {
+            panic!("new_worktree_in opens in NewWorktree project picker");
+        };
+        let notes_key = rows
             .rows
             .iter()
             .find(|row| row.shown() == "notes")
             .unwrap()
             .key
-            .clone();
+            .to_project_key();
         assert_eq!(picker.click(Pick::ProjectRow(notes_key)), Picked::Nothing);
         assert!(said(&picker).contains("─ notes ─"), "{}", said(&picker));
         assert_eq!(super_k(&mut picker), Picked::Close);
@@ -10386,5 +10893,197 @@ mod tests {
                 .is_some()
         );
         let _ = picker.prunes(MenuId::of(1), Err("wrong event".to_owned()));
+    }
+
+    #[test]
+    fn file_issue_puts_focused_project_first_and_allows_picking_any_project() {
+        let recent = housed(
+            "blindpay",
+            2,
+            vec![worktree(worktree_id(2, 1), "main", Some(200), &[2])],
+        );
+        let focused = housed(
+            "lune",
+            1,
+            vec![worktree(worktree_id(1, 1), "issue-1037", Some(10), &[1])],
+        );
+        let plain = housed_folder(
+            "plain",
+            3,
+            worktree(worktree_id(3, 1), "plain", Some(150), &[3]),
+        );
+        let listing = Listing {
+            shelves: vec![shelved(Machine::Local, vec![recent, focused, plain])],
+            ..works()
+        };
+        let focused_context = Context::of_project(
+            Machine::Local,
+            menu::ProjectTarget {
+                project: project("lune", 1),
+                dir: Dir::parse("/home/you/lune").unwrap(),
+            },
+            Origin::Sidebar,
+        );
+        let palette = Palette {
+            context: focused_context,
+            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+        };
+
+        let mut picker = Picker::file_issue(1, listing, Machine::Local, palette.clone());
+        assert_eq!(
+            lit_in_palette(&picker),
+            "lune",
+            "focused project comes first even when another project was used more recently"
+        );
+        assert!(said(&picker).contains("File issue"), "{}", said(&picker));
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Issue(issue::Repository {
+                on: Machine::Local,
+                dir: Dir::parse("/home/you/issue-1037").unwrap(),
+                home: "/home/you/lune".to_owned(),
+                name: "lune".to_owned(),
+            })
+        );
+
+        let mut picker = Picker::file_issue(
+            2,
+            Listing {
+                shelves: vec![shelved(
+                    Machine::Local,
+                    vec![
+                        housed(
+                            "blindpay",
+                            2,
+                            vec![worktree(worktree_id(2, 1), "main", Some(200), &[2])],
+                        ),
+                        housed(
+                            "lune",
+                            1,
+                            vec![worktree(worktree_id(1, 1), "issue-1037", Some(10), &[1])],
+                        ),
+                        housed_folder(
+                            "plain",
+                            3,
+                            worktree(worktree_id(3, 1), "plain", Some(150), &[3]),
+                        ),
+                    ],
+                )],
+                ..works()
+            },
+            Machine::Local,
+            palette,
+        );
+        down_in_palette(&mut picker, "plain");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Issue(issue::Repository {
+                on: Machine::Local,
+                dir: Dir::parse("/home/you/plain").unwrap(),
+                home: "/home/you/plain".to_owned(),
+                name: "plain".to_owned(),
+            })
+        );
+
+        let remote_listing = Listing {
+            shelves: vec![
+                shelved(Machine::Local, vec![housed("local-app", 1, Vec::new())]),
+                shelved(
+                    nixos(),
+                    vec![
+                        housed(
+                            "other",
+                            2,
+                            vec![worktree(worktree_id(2, 1), "main", Some(200), &[2])],
+                        ),
+                        housed(
+                            "remote-api",
+                            3,
+                            vec![worktree(worktree_id(3, 1), "feat", Some(10), &[3])],
+                        ),
+                    ],
+                ),
+            ],
+            ..two_machines()
+        };
+        let remote_palette = Palette {
+            context: Context::of_project(
+                nixos(),
+                menu::ProjectTarget {
+                    project: project("remote-api", 3),
+                    dir: Dir::parse("/home/you/remote-api").unwrap(),
+                },
+                Origin::Views,
+            ),
+            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+        };
+        let mut picker = Picker::open(
+            3,
+            List::Actions,
+            remote_listing,
+            Machine::Local,
+            remote_palette,
+        );
+        typed(&mut picker, "issue");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(keyed_action(&picker).0, "File…");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(lit_in_palette(&picker), "remote-api");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Issue(issue::Repository {
+                on: nixos(),
+                dir: Dir::parse("/home/you/feat").unwrap(),
+                home: "/home/you/remote-api".to_owned(),
+                name: "remote-api".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn file_issue_picker_excludes_home_folders_and_ignores_non_issue_clicks() {
+        let mut picker = Picker::file_issue(1, works(), Machine::Local, at_host());
+        typed(&mut picker, "~/relative-only");
+        assert_eq!(
+            picker.click(Pick::ProjectRow(ProjectKey::Folder {
+                on: Machine::Local,
+                folder: crate::worktrees::Folder::typed("~/relative-only").unwrap(),
+            })),
+            Picked::Nothing
+        );
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+
+        let mut picker = Picker::file_issue(2, works(), Machine::Local, at_host());
+        typed(&mut picker, "/tmp/custom-repo");
+        let drawn = said(&picker);
+        assert!(drawn.contains("folder"), "{drawn}");
+        assert!(
+            !drawn.contains("new project"),
+            "File issue picker should not label an absolute folder as new project: {drawn}"
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Issue(issue::Repository {
+                on: Machine::Local,
+                dir: Dir::parse("/tmp/custom-repo").unwrap(),
+                home: "/tmp/custom-repo".to_owned(),
+                name: "custom-repo".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn backing_out_of_new_worktree_branch_prompt_preserves_selected_project() {
+        let mut picker = Picker::new_worktree_in(1, works(), Machine::Local, at_host());
+        down_in_palette(&mut picker, "notes");
+        assert_eq!(lit_in_palette(&picker), "notes");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(said(&picker).contains("─ notes ─"), "{}", said(&picker));
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+        assert_eq!(
+            lit_in_palette(&picker),
+            "notes",
+            "backing out of branch prompt should keep the previously selected project highlighted"
+        );
     }
 }

@@ -6,7 +6,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use lune_domain::projects::Dir;
-use lune_protocol::github::{IssueNumber, NameWithOwner, WorkNumber};
+use lune_protocol::github::{GitHubOwner, IssueNumber, NameWithOwner, WorkNumber};
 use lune_protocol::said::Said;
 use lune_protocol::status::RefusalScope;
 use serde::Deserialize;
@@ -14,12 +14,15 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use tonic::Code;
 
-use crate::api::{FileIssueRequest, FileIssueResponse, IssueRepository, On};
+use crate::api::{
+    CreateIssueRequest, DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse,
+    IssueRepositoriesResponse, IssueRepository, On,
+};
 use crate::headless::{self, Harness, NonEmpty};
 use crate::links::{self, Link, Remotes};
 use crate::mux;
-use crate::program::{self, Ran};
-use crate::{asks, git, log};
+use crate::program::{self, Ran, Wanted};
+use crate::{asks, git, github, log};
 
 pub const MODEL: NonEmpty<'static> = asks::MODEL;
 
@@ -30,11 +33,27 @@ const _: () = assert!(WRITING.as_secs().is_multiple_of(60));
 
 pub const GH: Duration = Duration::from_mins(1);
 
+pub const GH_USER_LIMIT: Duration = Duration::from_secs(2);
+
+pub const REMOTES_MAX: usize = 64;
+
 const GIT: Duration = Duration::from_secs(30);
+
+pub const DRAFTING: Duration = WRITING
+    .saturating_add(GH.saturating_mul(2))
+    .saturating_add(GIT);
+
+pub const CREATING: Duration = GH.saturating_mul(2);
 
 pub const AT_MOST: Duration = WRITING
     .saturating_add(GH.saturating_mul(3))
     .saturating_add(GIT);
+
+const _: () = assert!(GH_USER_LIMIT.as_secs() > 0);
+const _: () = assert!(GH_USER_LIMIT.as_secs() < GH.as_secs());
+const _: () = assert!(REMOTES_MAX > 0);
+const _: () = assert!(DRAFTING.as_secs() <= AT_MOST.as_secs());
+const _: () = assert!(CREATING.as_secs() > GH.as_secs());
 
 const GH_UNAUTHENTICATED: i32 = 4;
 
@@ -159,30 +178,257 @@ struct RawWritten {
     label: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct DraftIssue {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonEmptyRemotes(Vec<Remote>);
+
+impl NonEmptyRemotes {
+    pub fn try_new(remotes: Vec<Remote>) -> Result<Self, String> {
+        if remotes.is_empty() {
+            return Err("remotes: expected at least one GitHub remote".to_owned());
+        }
+        if remotes.len() > REMOTES_MAX {
+            return Err(format!(
+                "luned returned {} GitHub remotes, over the limit of {REMOTES_MAX}",
+                remotes.len()
+            ));
+        }
+        Ok(Self(remotes))
+    }
+
+    #[must_use]
+    pub fn first(&self) -> &Remote {
+        &self.0[0]
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Remote] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_vec(self) -> Vec<Remote> {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListedRemotes {
+    None,
+    Found {
+        remotes: NonEmptyRemotes,
+        gh_user: Option<GitHubOwner>,
+    },
+}
+
+impl ListedRemotes {
+    pub(crate) fn resolve(
+        remotes: Vec<Remote>,
+        gh_user: impl FnOnce() -> Option<GitHubOwner>,
+    ) -> Self {
+        assert!(remotes.len() <= REMOTES_MAX);
+        if remotes.is_empty() {
+            ListedRemotes::None
+        } else {
+            ListedRemotes::Found {
+                remotes: NonEmptyRemotes(remotes),
+                gh_user: gh_user(),
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn answer(self) -> IssueRepositoriesResponse {
+        match self {
+            ListedRemotes::None => IssueRepositoriesResponse {
+                repositories: Vec::new(),
+                gh_user: None,
+            },
+            ListedRemotes::Found { remotes, gh_user } => IssueRepositoriesResponse {
+                repositories: remotes.into_vec().into_iter().map(Remote::answer).collect(),
+                gh_user: gh_user.map(|owner| owner.to_string()),
+            },
+        }
+    }
+
+    pub fn of(answer: IssueRepositoriesResponse) -> Result<ListedRemotes, String> {
+        let IssueRepositoriesResponse {
+            repositories,
+            gh_user,
+        } = answer;
+        if repositories.is_empty() {
+            if gh_user.is_some() {
+                return Err("gh_user: unexpected without any GitHub remote".to_owned());
+            }
+            return Ok(ListedRemotes::None);
+        }
+        if repositories.len() > REMOTES_MAX {
+            return Err(format!(
+                "luned returned {} GitHub remotes, over the limit of {REMOTES_MAX}",
+                repositories.len()
+            ));
+        }
+        let remotes = repositories
+            .into_iter()
+            .map(Remote::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        let remotes = NonEmptyRemotes::try_new(remotes)?;
+        let gh_user = gh_user
+            .map(|user| GitHubOwner::parse(&user))
+            .transpose()
+            .map_err(|why| format!("gh_user: {why}"))?;
+        Ok(ListedRemotes::Found { remotes, gh_user })
+    }
+}
+
+fn validate_title(raw: &str) -> Result<Said, String> {
+    if raw.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return Err("title: a title cannot contain control characters".to_owned());
+    }
+    let title =
+        Said::new(one_line(raw)).ok_or_else(|| "title: an issue needs a title".to_owned())?;
+    assert!(!title.as_str().chars().any(char::is_control));
+    Ok(title)
+}
+
+fn validate_label(raw: &str) -> Result<Said, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("label: a label cannot contain control characters".to_owned());
+    }
+    if raw.trim().is_empty() {
+        return Err("label: a label cannot be blank".to_owned());
+    }
+    Said::new(raw.to_owned()).ok_or_else(|| "label: a label cannot be blank".to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftIssue {
     title: Said,
     body: String,
-    label: Option<String>,
+    label: Option<Said>,
 }
 
 impl DraftIssue {
-    fn parse(harness: Harness, structured: Value, labels: &[String]) -> Result<Self, String> {
-        let program = harness.program();
-        let RawWritten { title, body, label } = serde_json::from_value(structured)
-            .map_err(|error| format!("{program} wrote no issue lune reads: {error}"))?;
-        let title = Said::new(one_line(&title))
-            .ok_or_else(|| format!("{program} wrote an issue with no title"))?;
-        if let Some(label) = label.as_ref().filter(|label| !labels.contains(label)) {
-            return Err(format!(
-                "{program} took the label {label:?}, which the repository has not"
-            ));
-        }
+    pub fn new(title: &str, body: &str, label: Option<&str>) -> Result<Self, String> {
+        let title = validate_title(title)?;
+        let label = label.map(validate_label).transpose()?;
         Ok(DraftIssue {
             title,
             body: body.trim().to_owned(),
             label,
         })
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    #[must_use]
+    pub fn answer(self) -> DraftIssueResponse {
+        DraftIssueResponse {
+            title: String::from(self.title),
+            body: self.body,
+            label: self.label.map(String::from),
+        }
+    }
+
+    pub fn of(answer: DraftIssueResponse) -> Result<Self, String> {
+        let DraftIssueResponse { title, body, label } = answer;
+        DraftIssue::new(&title, &body, label.as_deref())
+    }
+
+    fn parse(harness: Harness, structured: Value, labels: &[String]) -> Result<Self, String> {
+        let program = harness.program();
+        let RawWritten { title, body, label } = serde_json::from_value(structured)
+            .map_err(|error| format!("{program} wrote no issue lune reads: {error}"))?;
+        let title = validate_title(&title).map_err(|why| {
+            if why.contains("control characters") {
+                format!("{program} wrote a title with control characters")
+            } else {
+                format!("{program} wrote an issue with no title")
+            }
+        })?;
+        if let Some(label) = label.as_ref().filter(|label| !labels.contains(label)) {
+            return Err(format!(
+                "{program} took the label {label:?}, which the repository has not"
+            ));
+        }
+        let label = label
+            .map(|label| {
+                validate_label(&label).map_err(|_| format!("{program} took an empty label"))
+            })
+            .transpose()?;
+        Ok(DraftIssue {
+            title,
+            body: body.trim().to_owned(),
+            label,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Creation {
+    dir: Dir,
+    on: OnGitHub,
+    draft: DraftIssue,
+}
+
+impl Creation {
+    #[must_use]
+    pub fn new(dir: Dir, on: OnGitHub, draft: DraftIssue) -> Creation {
+        Creation { dir, on, draft }
+    }
+
+    #[must_use]
+    pub fn on(&self) -> &OnGitHub {
+        &self.on
+    }
+
+    #[must_use]
+    pub fn draft(&self) -> &DraftIssue {
+        &self.draft
+    }
+
+    pub fn of(request: CreateIssueRequest) -> Result<(Option<On>, Creation), String> {
+        let CreateIssueRequest {
+            on,
+            dir,
+            repository,
+            title,
+            body,
+            label,
+        } = request;
+        let dir = Dir::parse(&dir).map_err(|why| format!("dir: {why}"))?;
+        let repository =
+            OnGitHub::parse(&repository).map_err(|why| format!("repository: {why}"))?;
+        let draft = DraftIssue::new(&title, &body, label.as_deref())?;
+        Ok((on, Creation::new(dir, repository, draft)))
+    }
+
+    #[must_use]
+    pub fn asked(&self, on: Option<On>) -> CreateIssueRequest {
+        CreateIssueRequest {
+            on,
+            dir: self.dir.to_string(),
+            repository: self.on.to_string(),
+            title: self.draft.title().to_owned(),
+            body: self.draft.body().to_owned(),
+            label: self.draft.label().map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn create(&self) -> Result<Filed, Unfiled> {
+        create_in(&self.dir, &self.on, &self.draft)
     }
 }
 
@@ -192,6 +438,11 @@ impl OnGitHub {
         let (owner, name) = spelled.split_once('/').ok_or_else(unnamed)?;
         let repository = NameWithOwner::parse(owner, name).map_err(|_| unnamed())?;
         Ok(OnGitHub(repository))
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> &GitHubOwner {
+        self.0.github_owner()
     }
 
     #[must_use]
@@ -231,6 +482,25 @@ impl Remote {
     }
 }
 
+pub(crate) fn gh_user() -> Option<GitHubOwner> {
+    let login = match github::logged_in_within("github.com", GH_USER_LIMIT) {
+        Ok(login) => login,
+        Err(why) => {
+            log::say(&format!("issues: could not read signed-in gh user: {why}"));
+            return None;
+        }
+    };
+    match GitHubOwner::parse(&login) {
+        Ok(owner) => Some(owner),
+        Err(why) => {
+            log::say(&format!(
+                "issues: ignoring invalid gh login {login:?}: {why}"
+            ));
+            None
+        }
+    }
+}
+
 pub(crate) fn remotes(dir: &Dir) -> Result<Vec<Remote>, String> {
     match links::remotes_gh_reads(dir) {
         Remotes::Listed(listed) | Remotes::InBare(listed) => {
@@ -267,15 +537,20 @@ fn on_github(listed: &str, mut ssh_host: impl FnMut(&str) -> Option<String>) -> 
     urls.sort_by_key(|(name, _)| rank(name));
     let mut remotes: Vec<Remote> = Vec::new();
     for (name, url) in urls {
+        if remotes.len() == REMOTES_MAX {
+            break;
+        }
         let Some(on) = links::github_repository_of(url, &mut ssh_host).map(OnGitHub) else {
             continue;
         };
         if remotes.iter().all(|remote| remote.on != on)
             && let Some(name) = Said::new(name.to_owned())
         {
+            assert!(remotes.len() < REMOTES_MAX);
             remotes.push(Remote { name, on });
         }
     }
+    assert!(remotes.len() <= REMOTES_MAX);
     remotes
 }
 
@@ -328,6 +603,21 @@ impl Filing {
         Ok((on, Filing::new(dir, repository, &words)?.run_in(harness)))
     }
 
+    pub fn of_draft(request: DraftIssueRequest) -> Result<(Option<On>, Filing), String> {
+        let DraftIssueRequest {
+            on,
+            dir,
+            words,
+            repository,
+            harness,
+        } = request;
+        let harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
+        let dir = Dir::parse(&dir).map_err(|why| format!("dir: {why}"))?;
+        let repository =
+            OnGitHub::parse(&repository).map_err(|why| format!("repository: {why}"))?;
+        Ok((on, Filing::new(dir, repository, &words)?.run_in(harness)))
+    }
+
     #[must_use]
     pub fn asked(&self, on: Option<On>) -> FileIssueRequest {
         FileIssueRequest {
@@ -339,98 +629,185 @@ impl Filing {
         }
     }
 
-    pub(crate) fn file(&self) -> Result<Filed, Unfiled> {
+    #[must_use]
+    pub fn asked_draft(&self, on: Option<On>) -> DraftIssueRequest {
+        DraftIssueRequest {
+            on,
+            dir: self.dir.to_string(),
+            words: self.words.clone(),
+            repository: self.on.to_string(),
+            harness: Some(self.harness.to_api().into()),
+        }
+    }
+
+    pub(crate) fn draft_while(&self, wanted: &Wanted) -> Option<Result<DraftIssue, String>> {
+        if !wanted.still() {
+            return None;
+        }
         let listing = ["label", "list", "--limit", "100", "--json", "name"];
-        let listed = self.listed(&listing).map_err(Unfiled::Refused)?;
-        let labels = names(&listed).map_err(Unfiled::Refused)?;
+        let listed = match self.listed_while(&listing, wanted)? {
+            Ok(listed) => listed,
+            Err(why) => return Some(Err(why)),
+        };
+        let labels = match names(&listed) {
+            Ok(labels) => labels,
+            Err(why) => return Some(Err(why)),
+        };
         let mine = [
             "issue", "list", "--author", "@me", "--state", "all", "--limit", SHOWN,
         ];
-        let issues = self.listed(&[&mine[..], &["--json", "title,body,labels"]].concat());
-        let issues = issues.map_err(Unfiled::Refused)?;
+        let issues = match self.listed_while(
+            &[&mine[..], &["--json", "title,body,labels"]].concat(),
+            wanted,
+        )? {
+            Ok(issues) => issues,
+            Err(why) => return Some(Err(why)),
+        };
         let told = told(&self.words, &listed, &issues);
-        let written = self.write(&told, &labels).map_err(Unfiled::Refused)?;
-        self.create(&written)
+        self.write_while(&told, &labels, wanted)
     }
 
-    fn listed(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn draft(&self) -> Result<DraftIssue, String> {
+        self.draft_while(&Wanted::always())
+            .expect("Wanted::always() never cancels issue drafting")
+    }
+
+    pub(crate) fn file(&self) -> Result<Filed, Unfiled> {
+        let written = self.draft().map_err(Unfiled::Refused)?;
+        create_in(&self.dir, &self.on, &written)
+    }
+
+    fn listed_while(&self, args: &[&str], wanted: &Wanted) -> Option<Result<String, String>> {
         let mut gh = self.gh(args);
-        let ran = program::run(&mut gh, GH).map_err(|error| unrun("gh", &gh, &error))?;
-        let said = answered(ran)?;
-        Ok(String::from_utf8_lossy(&said).trim().to_owned())
+        let ran = match program::run_while(&mut gh, GH, wanted) {
+            Ok(Some(ran)) => ran,
+            Ok(None) => return None,
+            Err(error) => return Some(Err(unrun("gh", &gh, &error))),
+        };
+        Some(answered(ran).map(|said| String::from_utf8_lossy(&said).trim().to_owned()))
     }
 
     fn gh(&self, args: &[&str]) -> Command {
-        let mut gh = Command::new("gh");
-        gh.args(args).arg("--repo").arg(self.on.repo());
-        git::local(&mut gh);
-        gh.current_dir(self.dir.as_str());
-        gh
+        gh_in(&self.dir, &self.on, args)
     }
 
-    fn write(&self, told: &str, labels: &[String]) -> Result<DraftIssue, String> {
+    fn write_while(
+        &self,
+        told: &str,
+        labels: &[String],
+        wanted: &Wanted,
+    ) -> Option<Result<DraftIssue, String>> {
+        if !wanted.still() {
+            return None;
+        }
         match self.harness {
             Harness::ClaudeCode => {
-                let settings = settings(&unread(&self.dir)).map_err(|error| {
-                    format!("the settings of claude could not be written: {error}")
-                })?;
+                let settings = match settings(&unread(&self.dir)) {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        return Some(Err(format!(
+                            "the settings of claude could not be written: {error}"
+                        )));
+                    }
+                };
                 let mut claude = self.claude(labels, settings.path());
-                let stdin = program::saying(told).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut claude, stdin)?;
-                parse_claude_issue(&ended, labels)
+                let stdin = match program::saying(told) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut claude, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
+                Some(parse_claude_issue(&ended, labels))
             }
             Harness::Pi => {
-                let bare = bare_folder()?;
+                let bare = match bare_folder() {
+                    Ok(bare) => bare,
+                    Err(why) => return Some(Err(why)),
+                };
                 let mut pi = Self::pi(&bare);
-                let stdin = program::saying(told).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut pi, stdin)?;
+                let stdin = match program::saying(told) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut pi, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
                 if !ended.status.success() {
-                    return Err(unwritten(self.harness, &ended, Unwritten::NonZeroOutput));
+                    return Some(Err(unwritten(
+                        self.harness,
+                        &ended,
+                        Unwritten::NonZeroOutput,
+                    )));
                 }
                 let said = String::from_utf8_lossy(&ended.stdout);
-                DraftIssue::parse(
-                    self.harness,
-                    said_as_issue(self.harness, said.trim())?,
-                    labels,
+                Some(
+                    said_as_issue(self.harness, said.trim())
+                        .and_then(|value| DraftIssue::parse(self.harness, value, labels)),
                 )
             }
             Harness::Antigravity => {
-                let bare = bare_folder()?;
+                let bare = match bare_folder() {
+                    Ok(bare) => bare,
+                    Err(why) => return Some(Err(why)),
+                };
                 let mut agy = Self::agy(labels, &bare);
                 let system = system(Harness::Antigravity);
                 let message = headless::agy_message(&format!("{system}\n\n{told}"));
-                let stdin =
-                    program::saying(&message).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut agy, stdin)?;
-                parse_agy_issue(&ended, labels)
+                let stdin = match program::saying(&message) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut agy, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
+                Some(parse_agy_issue(&ended, labels))
             }
             Harness::Codex => {
-                let bare = bare_folder()?;
+                let bare = match bare_folder() {
+                    Ok(bare) => bare,
+                    Err(why) => return Some(Err(why)),
+                };
                 let mut codex = Self::codex(&bare);
                 let message = format!("{}\n\n{told}", system(Harness::Codex));
-                let stdin =
-                    program::saying(&message).map_err(|error| untold(self.harness, &error))?;
-                let ended = self.ran(&mut codex, stdin)?;
+                let stdin = match program::saying(&message) {
+                    Ok(stdin) => stdin,
+                    Err(error) => return Some(Err(untold(self.harness, &error))),
+                };
+                let ended = match self.ran_while(&mut codex, stdin, wanted)? {
+                    Ok(ended) => ended,
+                    Err(why) => return Some(Err(why)),
+                };
                 if !ended.status.success() {
                     let why = headless::codex_failure(&ended.stderr, ended.status);
-                    return Err(format!("codex wrote no issue: {why}"));
+                    return Some(Err(format!("codex wrote no issue: {why}")));
                 }
                 let said = String::from_utf8_lossy(&ended.stdout);
-                DraftIssue::parse(
-                    self.harness,
-                    said_as_issue(self.harness, said.trim())?,
-                    labels,
+                Some(
+                    said_as_issue(self.harness, said.trim())
+                        .and_then(|value| DraftIssue::parse(self.harness, value, labels)),
                 )
             }
         }
     }
 
-    fn ran(&self, agent: &mut Command, stdin: Stdio) -> Result<Ended, String> {
+    fn ran_while(
+        &self,
+        agent: &mut Command,
+        stdin: Stdio,
+        wanted: &Wanted,
+    ) -> Option<Result<Ended, String>> {
         let program = self.harness.program();
-        let ran = program::run_reading(agent, WRITING, stdin)
-            .map_err(|error| unrun(program, agent, &error))?;
+        let ran = match program::run_while_reading(agent, WRITING, wanted, stdin) {
+            Ok(Some(ran)) => ran,
+            Ok(None) => return None,
+            Err(error) => return Some(Err(unrun(program, agent, &error))),
+        };
         let minutes = WRITING.as_secs() / 60;
-        match ran {
+        Some(match ran {
             Ran::Stuck => Err(format!(
                 "{program} was still writing after {minutes} minutes"
             )),
@@ -443,7 +820,7 @@ impl Filing {
                 stdout,
                 stderr,
             }),
-        }
+        })
     }
 
     fn claude(&self, labels: &[String], settings: &Path) -> Command {
@@ -492,49 +869,61 @@ impl Filing {
     fn placed(&self, agent: &mut Command) {
         placed_in(agent, Path::new(self.dir.as_str()));
     }
+}
 
-    fn create(&self, written: &DraftIssue) -> Result<Filed, Unfiled> {
-        let mut gh = self.gh(&[
+fn gh_in(dir: &Dir, on: &OnGitHub, args: &[&str]) -> Command {
+    let mut gh = Command::new("gh");
+    gh.args(args).arg("--repo").arg(on.repo());
+    git::local(&mut gh);
+    gh.current_dir(dir.as_str());
+    gh
+}
+
+fn create_in(dir: &Dir, on: &OnGitHub, written: &DraftIssue) -> Result<Filed, Unfiled> {
+    let mut gh = gh_in(
+        dir,
+        on,
+        &[
             "issue",
             "create",
             "--title",
             written.title.as_str(),
             "--body-file",
             "-",
-        ]);
-        if let Some(label) = &written.label {
-            gh.args(["--label", label]);
-        }
-        let stdin = program::saying(&written.body)
-            .map_err(|error| Unfiled::Refused(format!("gh could not be told: {error}")))?;
-        let ran = program::run_reading(&mut gh, GH, stdin).map_err(|error| {
-            let why = unrun("gh", &gh, &error);
-            match error.kind() {
-                io::ErrorKind::NotFound => Unfiled::Refused(why),
-                _ => Unfiled::InDoubt(why),
-            }
-        })?;
-        let said = match ran {
-            Ran::Stuck => return Err(Unfiled::InDoubt("gh: it did not answer in time".to_owned())),
-            Ran::Ended { status, stdout, .. } if status.success() => stdout,
-            Ran::Ended { status, stderr, .. } => {
-                let why = refused(&stderr, status);
-                let said = format!("gh: {why}");
-                return Err(if filed_none(&why, status) {
-                    Unfiled::Refused(said)
-                } else {
-                    Unfiled::InDoubt(said)
-                });
-            }
-        };
-        let said = String::from_utf8_lossy(&said);
-        let url = said
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .unwrap_or_default();
-        Filed::page(url, written.title.as_str()).map_err(Unfiled::InDoubt)
+        ],
+    );
+    if let Some(label) = &written.label {
+        gh.args(["--label", label.as_str()]);
     }
+    let stdin = program::saying(&written.body)
+        .map_err(|error| Unfiled::Refused(format!("gh could not be told: {error}")))?;
+    let ran = program::run_reading(&mut gh, GH, stdin).map_err(|error| {
+        let why = unrun("gh", &gh, &error);
+        match error.kind() {
+            io::ErrorKind::NotFound => Unfiled::Refused(why),
+            _ => Unfiled::InDoubt(why),
+        }
+    })?;
+    let said = match ran {
+        Ran::Stuck => return Err(Unfiled::InDoubt("gh: it did not answer in time".to_owned())),
+        Ran::Ended { status, stdout, .. } if status.success() => stdout,
+        Ran::Ended { status, stderr, .. } => {
+            let why = refused(&stderr, status);
+            let said = format!("gh: {why}");
+            return Err(if filed_none(&why, status) {
+                Unfiled::Refused(said)
+            } else {
+                Unfiled::InDoubt(said)
+            });
+        }
+    };
+    let said = String::from_utf8_lossy(&said);
+    let url = said
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or_default();
+    Filed::page(url, written.title.as_str()).map_err(Unfiled::InDoubt)
 }
 
 impl Filed {
@@ -788,7 +1177,11 @@ fn said_as_issue(harness: Harness, said: &str) -> Result<Value, String> {
 }
 
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn names(listed: &str) -> Result<Vec<String>, String> {
@@ -1072,7 +1465,7 @@ mod tests {
         let red = || DraftIssue {
             title: Said::new("Red button".to_owned()).unwrap(),
             body: "It is red.".to_owned(),
-            label: Some("bug".to_owned()),
+            label: Some(Said::new("bug".to_owned()).unwrap()),
         };
         let issue = r#"{"title": " Red button ", "body": "It is red.\n", "label": "bug"}"#;
         let pi =
@@ -1304,7 +1697,7 @@ mod tests {
         };
         let wrote =
             ended(json!({"title": " Red\n button ", "body": "It is red.\n", "label": "bug"}));
-        let label = Some("bug".to_owned());
+        let label = Some(Said::new("bug".to_owned()).unwrap());
         let red = DraftIssue {
             title: Said::new("Red button".to_owned()).unwrap(),
             body: "It is red.".to_owned(),
@@ -1519,5 +1912,126 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    #[test]
+    fn listed_remotes_respects_remotes_max_bound() {
+        use std::fmt::Write as _;
+
+        let repositories: Vec<IssueRepository> = (0..=REMOTES_MAX)
+            .map(|index| IssueRepository {
+                remote: format!("remote-{index}"),
+                repository: format!("owner/repo-{index}"),
+            })
+            .collect();
+        let over = IssueRepositoriesResponse {
+            repositories,
+            gh_user: None,
+        };
+        assert!(ListedRemotes::of(over).is_err());
+
+        let mut config = String::new();
+        for index in 0..=(REMOTES_MAX + 4) {
+            writeln!(
+                config,
+                "remote.r{index}.url https://github.com/o/repo-{index}.git"
+            )
+            .unwrap();
+        }
+        assert_eq!(on_github(&config, |_| None).len(), REMOTES_MAX);
+    }
+
+    #[test]
+    fn draft_issue_rejects_blank_or_control_labels_and_listed_remotes_rejects_orphan_gh_user() {
+        for bad_label in ["", "   ", "\t", "bug\nfoo", "bug\x00"] {
+            assert!(
+                DraftIssue::new("Valid title", "body", Some(bad_label)).is_err(),
+                "{bad_label:?}"
+            );
+            let req = CreateIssueRequest {
+                on: None,
+                dir: "/w/lune/main".to_owned(),
+                repository: "o/lune".to_owned(),
+                title: "Valid title".to_owned(),
+                body: "body".to_owned(),
+                label: Some(bad_label.to_owned()),
+            };
+            assert!(Creation::of(req).is_err(), "{bad_label:?}");
+        }
+        let ok = DraftIssue::new("Valid title", "body", Some("good first issue")).unwrap();
+        assert_eq!(ok.label(), Some("good first issue"));
+
+        for bad_title in [
+            "\x1b]52;c;abc\x07Red button",
+            "\x1b[31mRed button",
+            "\u{009b}2JRed button",
+            "Red\x00button",
+            "Red\x07button",
+            "Red\x7fbutton",
+        ] {
+            assert!(
+                DraftIssue::new(bad_title, "body", None).is_err(),
+                "{bad_title:?}"
+            );
+            assert!(
+                DraftIssue::of(DraftIssueResponse {
+                    title: bad_title.to_owned(),
+                    body: "body".to_owned(),
+                    label: None,
+                })
+                .is_err(),
+                "{bad_title:?}"
+            );
+            let req = CreateIssueRequest {
+                on: None,
+                dir: "/w/lune/main".to_owned(),
+                repository: "o/lune".to_owned(),
+                title: bad_title.to_owned(),
+                body: "body".to_owned(),
+                label: None,
+            };
+            assert!(Creation::of(req).is_err(), "{bad_title:?}");
+            assert!(
+                DraftIssue::parse(
+                    Harness::ClaudeCode,
+                    json!({"title": bad_title, "body": "body", "label": null}),
+                    &[],
+                )
+                .is_err(),
+                "{bad_title:?}"
+            );
+        }
+        let collapsed = DraftIssue::new(" Red\n\tbutton ", "body", None).unwrap();
+        assert_eq!(collapsed.title(), "Red button");
+
+        assert!(NonEmptyRemotes::try_new(Vec::new()).is_err());
+        let orphan_user = IssueRepositoriesResponse {
+            repositories: Vec::new(),
+            gh_user: Some("alice".to_owned()),
+        };
+        assert!(ListedRemotes::of(orphan_user).is_err());
+
+        let mut called = false;
+        assert_eq!(
+            ListedRemotes::resolve(Vec::new(), || {
+                called = true;
+                Some(GitHubOwner::parse("alice").unwrap())
+            }),
+            ListedRemotes::None
+        );
+        assert!(
+            !called,
+            "gh_user must not be queried when there are no remotes"
+        );
+
+        let found = ListedRemotes::Found {
+            remotes: NonEmptyRemotes::try_new(vec![Remote {
+                name: Said::new("origin".to_owned()).unwrap(),
+                on: on("o/lune"),
+            }])
+            .unwrap(),
+            gh_user: Some(GitHubOwner::parse("alice").unwrap()),
+        };
+        assert_eq!(ListedRemotes::of(found.clone().answer()), Ok(found));
     }
 }

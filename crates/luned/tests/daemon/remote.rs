@@ -19,16 +19,16 @@ use luned::api::projects::Held;
 use luned::api::remote::unreached::{self, Stopped};
 use luned::api::remote::{self, Reached};
 use luned::api::{
-    self, AskRequest, AskReviewRequest, ClientWaiter, CloneRepositoryRequest, DaemonStanding,
-    FileIssueRequest, HardwareRequest, IssueRepositoriesRequest, IssueRepository,
-    KeepChecksRequest, KeepImageRequest, ListContentsRequest, ListGithubRepositoriesRequest,
-    ListRepositoriesRequest, ListSkillsRequest, On, PasteRequest, PrintedFile as File,
-    TranscriptEndsRequest, WatchChangesRequest, WatchLocalChangesRequest,
+    self, AskRequest, AskReviewRequest, ClientWaiter, CloneRepositoryRequest, CreateIssueRequest,
+    DaemonStanding, DraftIssueRequest, FileIssueRequest, HardwareRequest, IssueRepositoriesRequest,
+    IssueRepository, KeepChecksRequest, KeepImageRequest, ListContentsRequest,
+    ListGithubRepositoriesRequest, ListRepositoriesRequest, ListSkillsRequest, On, PasteRequest,
+    PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest, WatchLocalChangesRequest,
 };
 use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
 use luned::images::{self, Png};
-use luned::issues::Filed;
+use luned::issues::{DraftIssue, Filed};
 use luned::links::{
     self, At, Link, Pasted, Progress, Readied, Ready, Telling, Unready, Wanted, Work,
 };
@@ -1622,6 +1622,66 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
             listed.repositories,
             [remote("upstream", "o/n"), remote("origin", "me/n")]
         );
+        assert_eq!(listed.gh_user, None);
+        far.gh.api("me\n");
+        let with_user = daemon
+            .issue_repositories(IssueRepositoriesRequest {
+                on: on("far"),
+                dir: dir.display().to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(with_user.gh_user.as_deref(), Some("me"));
+        let drafted = daemon
+            .draft_issue(DraftIssueRequest {
+                on: on("far"),
+                dir: dir.display().to_string(),
+                words: " a red button ".to_owned(),
+                repository: "o/n".to_owned(),
+                harness: None,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap()
+            .unwrap();
+        let drafted = DraftIssue::of(drafted).unwrap();
+        assert_eq!(drafted.title(), "A red button");
+        assert_eq!(drafted.body(), "It is red.\nToo red.");
+        assert_eq!(drafted.label(), Some("bug"));
+        assert_eq!(far.gh.created(), None);
+        fs::remove_file(far.home.path().join("wrote")).unwrap();
+        let created_from_draft = daemon
+            .create_issue(CreateIssueRequest {
+                on: on("far"),
+                dir: dir.display().to_string(),
+                repository: "o/n".to_owned(),
+                title: drafted.title().to_owned(),
+                body: drafted.body().to_owned(),
+                label: drafted.label().map(str::to_owned),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap()
+            .unwrap();
+        let created_from_draft = Filed::of(created_from_draft).unwrap();
+        assert_eq!(
+            (
+                created_from_draft.number().get().get(),
+                created_from_draft.title()
+            ),
+            (360, "A red button")
+        );
+        assert!(!far.home.path().join("wrote").exists());
+        assert!(far.gh.created().is_some());
+        fs::remove_file(far.bin().join("pulls/created")).unwrap();
+        fs::remove_file(far.bin().join("pulls/listed")).unwrap();
         let relative = IssueRepositoriesRequest {
             on: on("far"),
             dir: "w".to_owned(),

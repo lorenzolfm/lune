@@ -11,17 +11,17 @@ use crate::api::daemon_server::Daemon;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, CloneRepositoryRequest, CloseForwardRequest, CloseForwardResponse,
-    ControlFlowRequest, FileIssueRequest, FlowStateResponse, FramesRequest, HardwareRequest,
-    HardwareResponse, HoldSizeRequest, InfoResponse, IssueRepositoriesRequest,
-    IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
-    ListGithubRepositoriesRequest, ListListeningPortsRequest, ListListeningPortsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest,
-    OpenForwardRequest, OpenForwardResponse, PasteRequest, PruneRequest, PrunesRequest,
-    ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
+    ControlFlowRequest, CreateIssueRequest, DraftIssueRequest, FileIssueRequest, FlowStateResponse,
+    FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, InfoResponse,
+    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest,
+    KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
+    ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListForwardsRequest,
+    ListForwardsResponse, ListGithubRepositoriesRequest, ListListeningPortsRequest,
+    ListListeningPortsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    MakeWorktreeRequest, OpenForwardRequest, OpenForwardResponse, PasteRequest, PruneRequest,
+    PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
+    SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, WaitingRequest,
     WaitingResponse,
 };
@@ -102,6 +102,8 @@ impl Daemon for OverTailnet {
     type AskReviewStream = <Host as Daemon>::AskReviewStream;
     type AskStream = <Host as Daemon>::AskStream;
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+    type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
+    type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
     type FramesStream = <Host as Daemon>::FramesStream;
     type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
@@ -149,6 +151,20 @@ impl Daemon for OverTailnet {
         request: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
         Daemon::file_issue(&*self.0, request).await
+    }
+
+    async fn draft_issue(
+        &self,
+        _: Request<DraftIssueRequest>,
+    ) -> Result<Response<Self::DraftIssueStream>, Status> {
+        Err(unserved("DraftIssue").into())
+    }
+
+    async fn create_issue(
+        &self,
+        _: Request<CreateIssueRequest>,
+    ) -> Result<Response<Self::CreateIssueStream>, Status> {
+        Err(unserved("CreateIssue").into())
     }
 
     async fn issue_repositories(
@@ -718,6 +734,20 @@ mod tests {
                         .map(drop),
                 ),
                 (
+                    "DraftIssue",
+                    device
+                        .draft_issue(api::DraftIssueRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "CreateIssue",
+                    device
+                        .create_issue(api::CreateIssueRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
                     "AskReview",
                     device
                         .ask_review(api::AskReviewRequest::default())
@@ -936,11 +966,11 @@ mod tests {
         use crate::api::frames_request::{Event as RequestEvent, Hello};
         use crate::api::{
             AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
-            ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, FileIssueRequest,
-            FlowStateResponse, HardwareRequest, HardwareResponse, InfoResponse,
-            IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
-            KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
-            ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+            ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, CreateIssueRequest,
+            DraftIssueRequest, FileIssueRequest, FlowStateResponse, HardwareRequest,
+            HardwareResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
+            KeepChecksRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+            ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
             ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
             ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse,
             ListWorkRequest, MakeWorktreeRequest, On, PasteRequest, PruneRequest, PrunesRequest,
@@ -961,6 +991,8 @@ mod tests {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+            type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
+            type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
             type FileIssueStream = <Host as Daemon>::FileIssueStream;
             type FramesStream = NeverStream<ToViewer>;
             type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
@@ -1029,6 +1061,18 @@ mod tests {
                 &self,
                 _: Request<FileIssueRequest>,
             ) -> Result<Response<Self::FileIssueStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn draft_issue(
+                &self,
+                _: Request<DraftIssueRequest>,
+            ) -> Result<Response<Self::DraftIssueStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn create_issue(
+                &self,
+                _: Request<CreateIssueRequest>,
+            ) -> Result<Response<Self::CreateIssueStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn issue_repositories(

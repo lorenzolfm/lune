@@ -155,10 +155,12 @@ them which:
   "Advance" (`s n`), "Auto the rest" (`s u`), "Take over" (`s o`), "Resume"
   (`s r`), "Retry step" (`s t`), "Skip step" (`s s`), "Pause" (`s z`) and
   "Abort" (`s x`) control it.
-- "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`), and "Open"
-  (`i o`) or "Yank link" (`i y`) the issue a worktree works on: the one it was
-  made for (GitHub or Linear), else the one its PR closes, shown as `#299` or
-  `ENG-123` beside the PR's `!328`.
+- "Issue" (`i`) runs "File…" (`i f`, which picks a project with the focused one
+  first, shows the target repository and any non-user owner warning, and lets
+  you review the written title and body before filing) or "Tackle link…"
+  (`i l`), and "Open" (`i o`) or "Yank link" (`i y`) the issue a worktree works
+  on: the one it was made for (GitHub or Linear), else the one its PR closes,
+  shown as `#299` or `ENG-123` beside the PR's `!328`.
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.
