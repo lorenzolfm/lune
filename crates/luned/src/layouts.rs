@@ -27,8 +27,8 @@ use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
 use lune_protocol::env::MuxEnv;
 use lune_protocol::forwards::SafeLabel;
 use lune_protocol::program_resume::{
-    ReportedAt, ResumeArgv, ResumeCwdSource, ResumeRecord, ShellKind, TerminalResumes,
-    escape_for_display,
+    ReportedAt, ResumeArgv, ResumeCwdSource, ResumePersistence, ResumeRecord, ShellKind,
+    TerminalResumes, escape_for_display,
 };
 use lune_protocol::program_status::bound_fair;
 use lune_protocol::said::Said;
@@ -3811,6 +3811,9 @@ impl Layouts {
             !self.known.contains_key(&terminal),
             "restored terminal {terminal} is not already known"
         );
+        if !self.calls.room() {
+            return Err(calls::UNCALLED.to_owned());
+        }
         if let Some(stored) = stored {
             return self.remade_saved(terminal, folder, changed_folder, runs, inner, stored);
         }
@@ -3895,8 +3898,9 @@ impl Layouts {
             clear_resume: false,
             ran,
         };
-        let call = self.make(terminal, cwd, opened, inner);
-        let call = call.ok_or_else(|| calls::UNCALLED.to_owned())?;
+        let call = self
+            .make(terminal, cwd, opened, inner)
+            .expect("calls.room() was checked before issuing restore call");
         Ok(Pending {
             call,
             then: Restoring {
@@ -3917,6 +3921,9 @@ impl Layouts {
         inner: Size,
         stored: &StoredResume,
     ) -> Result<Pending<MakeCall, Restoring>, String> {
+        if !self.calls.room() {
+            return Err(calls::UNCALLED.to_owned());
+        }
         let decision = decide_saved_resume(stored, &self.resume_config, &self.shell, folder);
         let (spawn_folder, opened, restore, clear_store) = match decision {
             SavedChoice::Resume {
@@ -3945,6 +3952,7 @@ impl Layouts {
             }
             SavedChoice::Skip { reason, program } => {
                 let program = escape_for_display(&program);
+                let reason = reason.as_str();
                 log::say(&format!(
                     "terminal {terminal}: not resuming saved program {program}, starting a shell (reason={reason})"
                 ));
@@ -3976,8 +3984,9 @@ impl Layouts {
             clear_resume: clear_store,
             ran,
         };
-        let call = self.make(terminal, cwd, opened, inner);
-        let call = call.ok_or_else(|| calls::UNCALLED.to_owned())?;
+        let call = self
+            .make(terminal, cwd, opened, inner)
+            .expect("calls.room() was checked before issuing restore call");
         Ok(Pending {
             call,
             then: Restoring {
@@ -4715,6 +4724,11 @@ impl Layouts {
     }
 
     fn revive_entry(&mut self, prepared: PreparedRevive) -> Result<Revived, ReviveFailure> {
+        if matches!(prepared.kind, PreparedKind::Terminal(_)) && !self.calls.room() {
+            return Err(ReviveFailure::Requeue(Failed::Refused(
+                calls::UNCALLED.to_owned(),
+            )));
+        }
         let mut terminal_spawn: Option<(TerminalViewId, Dir, bool, Runs, Option<PendingResume>)> =
             None;
         let view = match prepared.kind {
@@ -6451,6 +6465,31 @@ enum SavedResumeMode {
     InShell(ShellKind),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipReason {
+    SettingsIncomplete,
+    ProgramResumeOff,
+    AlreadyTried,
+    InvalidDir,
+    DirGone,
+    NotTrusted,
+    ShellUnsupported,
+}
+
+impl SkipReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            SkipReason::SettingsIncomplete => "settings_incomplete",
+            SkipReason::ProgramResumeOff => "program_resume_off",
+            SkipReason::AlreadyTried => "already_tried",
+            SkipReason::InvalidDir => "invalid_dir",
+            SkipReason::DirGone => "dir_gone",
+            SkipReason::NotTrusted => "not_trusted",
+            SkipReason::ShellUnsupported => "shell_unsupported",
+        }
+    }
+}
+
 enum SavedChoice {
     Resume {
         argv: ResumeArgv,
@@ -6459,7 +6498,7 @@ enum SavedChoice {
         rule: String,
     },
     Skip {
-        reason: &'static str,
+        reason: SkipReason,
         program: String,
     },
 }
@@ -6481,11 +6520,11 @@ fn evaluate_resume_record(
                 && saved.record.as_record().argv() == record.argv() =>
         {
             match saved.attempt {
-                ResumeAttempt::Pending => api::ResumePersistence::Saved,
-                ResumeAttempt::Tried => api::ResumePersistence::Tried,
+                ResumeAttempt::Pending => ResumePersistence::Saved,
+                ResumeAttempt::Tried => ResumePersistence::Tried,
             }
         }
-        _ => api::ResumePersistence::Unsaved,
+        _ => ResumePersistence::Unsaved,
     };
     let verdict = trust::evaluate(record, config, as_root, fallback_cwd, false);
     resume::record_to_api(source, record, chosen, persistence, &verdict)
@@ -6501,7 +6540,7 @@ fn decide_saved_resume(
     let program = record.argv().program().to_owned();
     if config_state.is_incomplete() {
         return SavedChoice::Skip {
-            reason: "settings_incomplete",
+            reason: SkipReason::SettingsIncomplete,
             program,
         };
     }
@@ -6509,34 +6548,34 @@ fn decide_saved_resume(
     let allow_root = config_state.loaded().is_some_and(|cfg| cfg.allow_root);
     if as_root && !allow_root {
         return SavedChoice::Skip {
-            reason: "program_resume_off",
+            reason: SkipReason::ProgramResumeOff,
             program,
         };
     }
     if stored.attempt.is_tried() {
         return SavedChoice::Skip {
-            reason: "already_tried",
+            reason: SkipReason::AlreadyTried,
             program,
         };
     }
     let (spawn_dir, eval_record) = match record.cwd() {
         Some(ResumeCwdSource::Explicit(dir)) => {
-            let Ok(parsed) = Dir::parse(dir.as_str()) else {
+            let Ok(parsed) = Dir::parse_normalized(dir.as_str()) else {
                 return SavedChoice::Skip {
-                    reason: "dir_gone",
+                    reason: SkipReason::InvalidDir,
                     program,
                 };
             };
             if is_folder(&parsed) != Ok(true) {
                 return SavedChoice::Skip {
-                    reason: "dir_gone",
+                    reason: SkipReason::DirGone,
                     program,
                 };
             }
             (parsed, record.clone())
         }
         Some(ResumeCwdSource::Inferred(dir)) => {
-            if let Some(parsed) = Dir::parse(dir.as_str())
+            if let Some(parsed) = Dir::parse_normalized(dir.as_str())
                 .ok()
                 .filter(|d| is_folder(d) == Ok(true))
             {
@@ -6558,20 +6597,20 @@ fn decide_saved_resume(
         trust::TrustVerdict::Trusted { rule } => rule,
         trust::TrustVerdict::UntrustedGlobal(trust::GlobalUntrustedReason::ConfigIncomplete) => {
             return SavedChoice::Skip {
-                reason: "settings_incomplete",
+                reason: SkipReason::SettingsIncomplete,
                 program,
             };
         }
         trust::TrustVerdict::UntrustedGlobal(trust::GlobalUntrustedReason::Root) => {
             return SavedChoice::Skip {
-                reason: "program_resume_off",
+                reason: SkipReason::ProgramResumeOff,
                 program,
             };
         }
         trust::TrustVerdict::UntrustedGlobal(trust::GlobalUntrustedReason::NoRule)
         | trust::TrustVerdict::UntrustedRule { .. } => {
             return SavedChoice::Skip {
-                reason: "not_trusted",
+                reason: SkipReason::NotTrusted,
                 program,
             };
         }
@@ -6582,7 +6621,7 @@ fn decide_saved_resume(
         SavedResumeMode::InShell(kind)
     } else {
         return SavedChoice::Skip {
-            reason: "shell_unsupported",
+            reason: SkipReason::ShellUnsupported,
             program,
         };
     };
@@ -8639,5 +8678,211 @@ mod tests {
             "stranded client navigating to a worktree must wake visible sleeping views"
         );
         assert!(layouts.awaiting.makes(first) || layouts.restore_round.contains(&first));
+    }
+
+    #[test]
+    fn remade_saved_and_revive_entry_refuse_without_mutating_state_when_calls_are_full() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home_dir = scratch.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let home_canon = std::fs::canonicalize(&home_dir).unwrap();
+        let home = Dir::parse(home_canon.to_str().unwrap()).unwrap();
+        let session = home_canon.join("s.vim");
+        std::fs::write(&session, "s").unwrap();
+
+        let (core, _told) = mpsc::sync_channel(16);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _hold) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+        layouts.resume_store = ResumeStore::in_memory();
+        layouts.resume_config = resume_config::parse_config_toml(
+            &format!(
+                "[resume.trust.nvim]\ncommand = [\"nvim\", \"-S\", {{ under = {:?} }}]\n",
+                home.as_str()
+            ),
+            None,
+            Some(&home_canon),
+        );
+
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let terminal = layouts.store.fresh_terminal().unwrap();
+
+        let uid = rustix::process::getuid().as_raw();
+        let record = OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
+            lune_protocol::program_resume::ProcessPid::new(42).unwrap(),
+            lune_protocol::program_resume::ProcStart::parse("100".to_owned()).unwrap(),
+            uid,
+            lune_protocol::program_resume::ProcessName::from_os("nvim"),
+            None,
+            None,
+            lune_protocol::program_resume::ProcessPlacement::ShellHosted,
+            ResumeArgv::parse(vec![
+                "nvim".to_owned(),
+                "-S".to_owned(),
+                session.to_str().unwrap().to_owned(),
+            ])
+            .unwrap(),
+            Some(ResumeCwdSource::Explicit(
+                lune_protocol::program_resume::ResumeCwd::parse(home.as_str()).unwrap(),
+            )),
+            ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        ))
+        .unwrap();
+        layouts
+            .resume_store
+            .upsert(terminal.view(), RecordSource::Osc7577, record.clone())
+            .unwrap();
+
+        for _ in 0..calls::CALLS_MAX {
+            assert!(layouts.calls.tags().is_some());
+        }
+        assert!(!layouts.calls.room());
+
+        let stored = layouts.resume_store.get(terminal.view()).unwrap().clone();
+        let err = layouts
+            .remade_saved(terminal, &home, false, &Runs::Shell, UNSHOWN_SIZE, &stored)
+            .err()
+            .expect("full calls queue must refuse remade_saved");
+        assert_eq!(err, calls::UNCALLED);
+        assert_eq!(
+            layouts.resume_store.get(terminal.view()).unwrap().attempt,
+            ResumeAttempt::Pending,
+            "refused remade_saved must not burn Pending into Tried"
+        );
+
+        let prepared = PreparedRevive {
+            target: PreparedTarget::ExistingEmpty {
+                worktree,
+                size: UNSHOWN_SIZE,
+                arranged: Arranged::Panes,
+            },
+            kind: PreparedKind::Terminal(Box::new(PreparedTerminal {
+                spawn_folder: home,
+                changed_folder: false,
+                runs: Runs::Shell,
+                name: None,
+                resume: Some(PendingResume {
+                    source: RecordSource::Osc7577,
+                    record,
+                }),
+            })),
+        };
+        let revive_err = layouts.revive_entry(prepared);
+        assert!(
+            matches!(
+                revive_err,
+                Err(ReviveFailure::Requeue(Failed::Refused(ref why))) if why == calls::UNCALLED
+            ),
+            "full calls queue must requeue revive_entry without mutating projects"
+        );
+        assert_eq!(layouts.resume_store.all().unwrap().len(), 1);
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .find(worktree)
+                .unwrap()
+                .1
+                .layout()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn decide_saved_resume_separates_invalid_dir_from_dir_gone_and_normalizes_trailing_slash() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let work_canon = std::fs::canonicalize(&work_dir).unwrap();
+        let work = Dir::parse(work_canon.to_str().unwrap()).unwrap();
+        let session = work_canon.join("s.vim");
+        std::fs::write(&session, "s").unwrap();
+
+        let config = resume_config::parse_config_toml(
+            &format!(
+                "[resume.trust.nvim]\ncommand = [\"nvim\", \"-S\", {{ under = {:?} }}]\n",
+                work.as_str()
+            ),
+            None,
+            Some(&work_canon),
+        );
+        let shell = Shell::of(std::ffi::OsString::from("/bin/sh")).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let make_stored = |cwd: &str, attempt: ResumeAttempt| StoredResume {
+            source: RecordSource::Osc7577,
+            record: OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
+                lune_protocol::program_resume::ProcessPid::new(42).unwrap(),
+                lune_protocol::program_resume::ProcStart::parse("100".to_owned()).unwrap(),
+                uid,
+                lune_protocol::program_resume::ProcessName::from_os("nvim"),
+                None,
+                None,
+                lune_protocol::program_resume::ProcessPlacement::ShellHosted,
+                ResumeArgv::parse(vec![
+                    "nvim".to_owned(),
+                    "-S".to_owned(),
+                    session.to_str().unwrap().to_owned(),
+                ])
+                .unwrap(),
+                Some(ResumeCwdSource::Explicit(
+                    lune_protocol::program_resume::ResumeCwd::parse(cwd).unwrap(),
+                )),
+                ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+            ))
+            .unwrap(),
+            attempt,
+        };
+
+        let root_stored = make_stored("/", ResumeAttempt::Pending);
+        assert!(matches!(
+            decide_saved_resume(&root_stored, &config, &shell, &work),
+            SavedChoice::Skip {
+                reason: SkipReason::InvalidDir,
+                ..
+            }
+        ));
+
+        let missing_path = format!("{}/missing", work.as_str());
+        let missing_stored = make_stored(&missing_path, ResumeAttempt::Pending);
+        assert!(matches!(
+            decide_saved_resume(&missing_stored, &config, &shell, &work),
+            SavedChoice::Skip {
+                reason: SkipReason::DirGone,
+                ..
+            }
+        ));
+
+        let trailing_slash = format!("{}/", work.as_str());
+        let trailing_stored = make_stored(&trailing_slash, ResumeAttempt::Pending);
+        assert!(matches!(
+            decide_saved_resume(&trailing_stored, &config, &shell, &work),
+            SavedChoice::Resume { cwd, .. } if cwd == work
+        ));
+
+        let tried_stored = make_stored(work.as_str(), ResumeAttempt::Tried);
+        assert!(matches!(
+            decide_saved_resume(&tried_stored, &config, &shell, &work),
+            SavedChoice::Skip {
+                reason: SkipReason::AlreadyTried,
+                ..
+            }
+        ));
     }
 }

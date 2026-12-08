@@ -3,11 +3,14 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::ExitCode;
 
-use lune_protocol::program_resume::escape_for_display;
+use lune_protocol::program_resume::{
+    ProcessPid, ProcessPlacement, ResumePersistence as ParsedPersistence, ResumeSource,
+    escape_for_display,
+};
 use luned::api::{
     self, DisabledRuleInfo, GlobalTrustReason, ListResumeRequest, ListResumeResponse,
-    ReloadResumeRequest, ReloadResumeResponse, ResumePersistence, ResumePlacement,
-    ResumeRecordInfo, ResumeRecordSource, ResumeRuleInfo, RuleTrustReason, TerminalResumeRecords,
+    ReloadResumeRequest, ReloadResumeResponse, ResumeRecordInfo, ResumeRuleInfo, RuleTrustReason,
+    TerminalResumeRecords,
 };
 use luned::folder::SOCKET;
 use luned::log::causes;
@@ -278,48 +281,27 @@ fn format_terminal(out: &mut String, entry: &TerminalResumeRecords) -> Result<()
 }
 
 fn format_record(out: &mut String, record: &ResumeRecordInfo) -> Result<(), String> {
-    let source = match ResumeRecordSource::try_from(record.source) {
-        Ok(ResumeRecordSource::Osc7577) => "osc7577",
-        Ok(ResumeRecordSource::Synthesized) => "synthesized",
-        Ok(ResumeRecordSource::Unspecified) | Err(_) => {
-            return Err("resume record has unspecified source".to_owned());
-        }
-    };
-    let placement = match ResumePlacement::try_from(record.placement) {
-        Ok(ResumePlacement::Root) => ResumePlacement::Root,
-        Ok(ResumePlacement::ShellHosted) => ResumePlacement::ShellHosted,
-        Ok(ResumePlacement::Wrapped) => ResumePlacement::Wrapped,
-        Ok(ResumePlacement::Unspecified) | Err(_) => {
-            return Err("resume record has unspecified placement".to_owned());
-        }
-    };
-    let persistence = match ResumePersistence::try_from(record.persistence) {
-        Ok(ResumePersistence::Unsaved) => ResumePersistence::Unsaved,
-        Ok(ResumePersistence::Saved) => ResumePersistence::Saved,
-        Ok(ResumePersistence::Tried) => ResumePersistence::Tried,
-        Ok(ResumePersistence::Unspecified) | Err(_) => {
-            return Err("resume record has unspecified persistence".to_owned());
-        }
-    };
+    let source = ResumeSource::of_daemon(record.source)?.as_str();
+    let owner_pid = ProcessPid::parse(record.owner_pid)?;
+    let placement = ProcessPlacement::of_daemon(record.placement)?;
+    let persistence = ParsedPersistence::of_daemon(record.persistence)?;
     let trust = format_verdict(record.verdict.as_ref())?;
     let mut tags = Vec::new();
     if record.chosen {
         tags.push("chosen");
     }
     match persistence {
-        ResumePersistence::Unsaved => {}
-        ResumePersistence::Saved => tags.push("saved"),
-        ResumePersistence::Tried => {
+        ParsedPersistence::Unsaved => {}
+        ParsedPersistence::Saved => tags.push("saved"),
+        ParsedPersistence::Tried => {
             tags.push("saved");
             tags.push("tried");
         }
-        ResumePersistence::Unspecified => unreachable!("validated above"),
     }
     match placement {
-        ResumePlacement::Root => tags.push("root"),
-        ResumePlacement::ShellHosted => {}
-        ResumePlacement::Wrapped => tags.push("wrapped"),
-        ResumePlacement::Unspecified => unreachable!("validated above"),
+        ProcessPlacement::Root => tags.push("root"),
+        ProcessPlacement::ShellHosted => {}
+        ProcessPlacement::Wrapped => tags.push("wrapped"),
     }
     let tag_suffix = if tags.is_empty() {
         String::new()
@@ -330,7 +312,7 @@ fn format_record(out: &mut String, record: &ResumeRecordInfo) -> Result<(), Stri
     let _ = writeln!(
         out,
         "  [{source}] pid {} ({owner}) {trust}{tag_suffix}",
-        record.owner_pid
+        owner_pid.get()
     );
     let argv = format_argv(&record.argv);
     let _ = writeln!(out, "    argv: {argv}");
@@ -339,6 +321,9 @@ fn format_record(out: &mut String, record: &ResumeRecordInfo) -> Result<(), Stri
             api::resume_record_info::Cwd::ExplicitCwd(path) => ("explicit", path.as_str()),
             api::resume_record_info::Cwd::InferredCwd(path) => ("inferred", path.as_str()),
         };
+        if path.is_empty() {
+            return Err(format!("resume record has empty {kind} cwd"));
+        }
         let _ = writeln!(out, "    cwd ({kind}): {}", escape_for_display(path));
     }
     Ok(())
@@ -418,7 +403,9 @@ fn format_rule_reason(raw: i32) -> Result<&'static str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luned::api::{LoadedResumeConfig, TerminalKey};
+    use luned::api::{
+        LoadedResumeConfig, ResumePersistence, ResumePlacement, ResumeRecordSource, TerminalKey,
+    };
 
     #[test]
     fn displayed_resume_output_escapes_control_and_bidi_override_characters() {
@@ -530,5 +517,21 @@ mod tests {
             }],
         };
         assert!(format_list(&unspecified_source, None).is_err());
+
+        let mut zero_pid = unspecified_source.clone();
+        zero_pid.terminals[0].records[0].source = ResumeRecordSource::Osc7577.into();
+        zero_pid.terminals[0].records[0].owner_pid = 0;
+        assert!(format_list(&zero_pid, None).is_err());
+
+        let mut empty_cwd = unspecified_source.clone();
+        empty_cwd.terminals[0].records[0].source = ResumeRecordSource::Osc7577.into();
+        empty_cwd.terminals[0].records[0].cwd =
+            Some(api::resume_record_info::Cwd::ExplicitCwd(String::new()));
+        assert!(format_list(&empty_cwd, None).is_err());
+
+        let mut unknown_persistence = unspecified_source;
+        unknown_persistence.terminals[0].records[0].source = ResumeRecordSource::Osc7577.into();
+        unknown_persistence.terminals[0].records[0].persistence = 99;
+        assert!(format_list(&unknown_persistence, None).is_err());
     }
 }

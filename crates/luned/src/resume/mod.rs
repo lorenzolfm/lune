@@ -5,7 +5,9 @@ pub mod trust;
 
 use lune_domain::agent::Harness;
 use lune_domain::projects::Dir;
-use lune_protocol::program_resume::{ProcessPlacement, ResumeCwdSource, ResumeRecord};
+use lune_protocol::program_resume::{
+    ResumeCwdSource, ResumePersistence, ResumeRecord, ResumeSource,
+};
 
 use crate::api;
 use config::{ConfigState, TrustRule};
@@ -137,26 +139,15 @@ pub fn record_to_api(
     source: RecordSource,
     record: &ResumeRecord,
     chosen: bool,
-    persistence: api::ResumePersistence,
+    persistence: ResumePersistence,
     verdict: &TrustVerdict,
 ) -> api::ResumeRecordInfo {
     let source = match source {
-        RecordSource::Osc7577 => api::ResumeRecordSource::Osc7577,
-        RecordSource::Synthesized => api::ResumeRecordSource::Synthesized,
+        RecordSource::Osc7577 => ResumeSource::Osc7577,
+        RecordSource::Synthesized => ResumeSource::Synthesized,
     };
-    let cwd = record.cwd().map(|source| match source {
-        ResumeCwdSource::Explicit(dir) => {
-            api::resume_record_info::Cwd::ExplicitCwd(dir.as_str().to_owned())
-        }
-        ResumeCwdSource::Inferred(dir) => {
-            api::resume_record_info::Cwd::InferredCwd(dir.as_str().to_owned())
-        }
-    });
-    let placement = match record.placement() {
-        ProcessPlacement::Root => api::ResumePlacement::Root,
-        ProcessPlacement::ShellHosted => api::ResumePlacement::ShellHosted,
-        ProcessPlacement::Wrapped => api::ResumePlacement::Wrapped,
-    };
+    let cwd = record.cwd().map(ResumeCwdSource::to_daemon);
+    let placement = record.placement().to_daemon();
     let verdict = match verdict {
         TrustVerdict::Trusted { rule } => {
             api::resume_record_info::Verdict::TrustedRule(rule.clone())
@@ -180,14 +171,14 @@ pub fn record_to_api(
         }
     };
     api::ResumeRecordInfo {
-        source: source.into(),
+        source: source.to_daemon().into(),
         owner_pid: record.pid().get(),
         owner_name: record.process_name().as_str().to_owned(),
         argv: record.argv().words().to_vec(),
         cwd,
         placement: placement.into(),
         chosen,
-        persistence: persistence.into(),
+        persistence: persistence.to_daemon().into(),
         reported_at: Some(record.reported_at().to_timestamp()),
         verdict: Some(verdict),
     }

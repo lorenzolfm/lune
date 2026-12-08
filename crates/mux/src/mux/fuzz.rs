@@ -543,7 +543,7 @@ impl Harness {
         let size = fuzz_size(rng);
         let cwd = fuzz_cwd(rng);
         let pid = self.next_process_id();
-        let (control, placing, stand_in) = self.wake.terminal(size);
+        let (control, placing, stand_in, placement) = self.wake.terminal(size);
         let terminal =
             Terminal::running(key.made, tag.clone(), size, cwd.clone(), pid, ends, control);
         let result = reserved.place(Ok((terminal, placing)));
@@ -552,13 +552,13 @@ impl Harness {
                 result.expect_err("ended mux refuses place").code(),
                 Code::Unavailable
             );
-            assert_eq!(stand_in.take_placed(), PlacedState::Dropped);
+            assert_eq!(placement.take(), PlacedState::Dropped);
             return false;
         }
         match self.slots.get(&key.id) {
             Some(OracleSlot::Starting) => {
                 assert_eq!(result.expect("starting slot places cleanly"), key);
-                assert_eq!(stand_in.take_placed(), PlacedState::Signalled);
+                assert_eq!(placement.take(), PlacedState::Signalled);
                 let previous = self.slots.insert(
                     key.id,
                     OracleSlot::Placed(Box::new(OraclePlaced {
@@ -587,7 +587,7 @@ impl Harness {
                     result.expect_err("abandoned slot cancels place").code(),
                     Code::Cancelled
                 );
-                assert_eq!(stand_in.take_placed(), PlacedState::Dropped);
+                assert_eq!(placement.take(), PlacedState::Dropped);
                 self.oracle_unreserve(key.id);
                 false
             }
