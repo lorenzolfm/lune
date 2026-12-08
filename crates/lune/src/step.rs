@@ -662,7 +662,7 @@ pub fn build_command(
                 "--dangerously-skip-permissions",
             ]);
             if let Some(guard) = review_guard {
-                guard.apply_harness_args(&mut command);
+                guard.apply_harness_args(harness, &mut command);
             }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
@@ -676,7 +676,7 @@ pub fn build_command(
                 "--dangerously-skip-permissions",
             ]);
             if let Some(guard) = review_guard {
-                guard.apply_harness_args(&mut command);
+                guard.apply_harness_args(harness, &mut command);
             }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
@@ -686,7 +686,7 @@ pub fn build_command(
         StepHarness::Pi => {
             command.args(["--mode", "json"]);
             if let Some(guard) = review_guard {
-                guard.apply_harness_args(&mut command);
+                guard.apply_harness_args(harness, &mut command);
             }
             if let Some(session) = resume_handle {
                 command.args(["--session", session.as_str()]);

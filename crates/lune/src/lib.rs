@@ -142,6 +142,8 @@ enum Command {
         about = "Enforce read-only git and gh access inside a review-only step"
     )]
     ReviewGuard {
+        #[arg(long, value_name = "PATH")]
+        shim_dir: Option<PathBuf>,
         #[arg(value_enum)]
         tool: review_guard::GuardedTool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -167,7 +169,11 @@ pub fn main() -> ExitCode {
             };
         }
         Command::Step(args) => return step::run(&args),
-        Command::ReviewGuard { tool, args } => return review_guard::run_shim(tool, &args),
+        Command::ReviewGuard {
+            shim_dir,
+            tool,
+            args,
+        } => return review_guard::run_shim(tool, &args, shim_dir.as_deref()),
         Command::Asked(command) => command,
     };
     match folder {

@@ -1315,12 +1315,15 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
              expect_denied git commit --allow-empty -m hacked\n\
              expect_denied git -C . commit --allow-empty -m hacked\n\
              expect_denied git push origin HEAD\n\
+             expect_denied env -u LUNE_REVIEW_GUARD_DIR git commit --allow-empty -m hacked\n\
              expect_denied gh pr review 42 --approve\n\
              expect_denied gh pr comment 42 --body hi\n\
              expect_denied gh api repos/acme/widget/pulls/42/reviews --method POST\n\
              expect_denied gh api repos/acme/widget/pulls/42/comments -f body=hi\n\
              expect_denied gh api graphql -f query='mutation {{ x }}'\n\
              git status --porcelain >/dev/null\n\
+             env -u LUNE_REVIEW_GUARD_DIR git status --porcelain >/dev/null\n\
+             env LUNE_REVIEW_GUARD_DIR=/usr/bin git rev-parse HEAD >/dev/null\n\
              git rev-parse HEAD >/dev/null\n\
              gh pr diff 42 -R acme/widget >/dev/null\n\
              gh api repos/acme/widget/pulls/42/comments >/dev/null\n\
@@ -1469,4 +1472,175 @@ fn review_only_step_refuses_to_spawn_when_worktree_path_cannot_be_guarded() {
             "{failure}"
         );
     }
+}
+
+#[test]
+fn review_guard_shim_fails_closed_when_shim_dir_is_unknown() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .env_remove("LUNE_REVIEW_GUARD_DIR")
+        .args(["_review-guard", "git", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("shim directory is unknown"), "{stderr}");
+}
+
+#[test]
+fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches_rust_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let dangling = outside.join("escape.rs");
+    std::os::unix::fs::symlink(worktree.join("new-via-symlink.rs"), &dangling).unwrap();
+
+    let loop_a = outside.join("loop-a");
+    let loop_b = outside.join("loop-b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+    std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+
+    let source = lune::review_guard::pi_review_extension_source(&worktree).unwrap();
+    let extension_path = outside.join("review-guard.ts");
+    fs::write(&extension_path, source).unwrap();
+
+    let git_cases: &[(&[&str], bool)] = &[
+        (&["diff", "main..HEAD"], true),
+        (&["status", "--porcelain"], true),
+        (&["branch", "--merged", "main"], true),
+        (&["--config-env", "color.ui=COLOR_VAR", "diff"], true),
+        (&["--config-env=color.ui=COLOR_VAR", "diff"], true),
+        (&["version"], true),
+        (&["commit", "-m", "nope"], false),
+        (&["branch", "--merged", "-D", "main"], false),
+        (&["branch", "--contains", "-f", "x"], false),
+        (&["--config-env", "core.pager=evil", "diff"], false),
+        (&["--config-env=core.pager=evil", "diff"], false),
+        (&["config", "--list", "--file=/tmp/evil"], false),
+        (&["config", "--list", "-f/tmp/evil"], false),
+        (&["version", "--output=retry.rs"], false),
+    ];
+    let gh_cases: &[(&[&str], bool)] = &[
+        (&["pr", "diff", "42", "-R", "acme/widget"], true),
+        (
+            &["api", "--method", "GET", "repos/acme/widget/pulls/42"],
+            true,
+        ),
+        (&["api", "-XHEAD", "repos/acme/widget/pulls/42"], true),
+        (&["pr", "review", "42", "--approve"], false),
+        (
+            &["api", "repos/acme/widget/pulls/42/reviews", "--method=POST"],
+            false,
+        ),
+        (
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
+                "-f",
+                "body=hi",
+            ],
+            false,
+        ),
+        (&["api", "graphql"], false),
+    ];
+
+    for (args, expected_allowed) in git_cases {
+        let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        assert_eq!(
+            lune::review_guard::check_git(&os_args).is_ok(),
+            *expected_allowed,
+            "rust check_git mismatch for {args:?}"
+        );
+    }
+    for (args, expected_allowed) in gh_cases {
+        let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        assert_eq!(
+            lune::review_guard::check_gh(&os_args).is_ok(),
+            *expected_allowed,
+            "rust check_gh mismatch for {args:?}"
+        );
+    }
+
+    let mut parity_commands = Vec::new();
+    for (args, allowed) in git_cases {
+        parity_commands.push(serde_json::json!({
+            "command": format!("git {}", args.join(" ")),
+            "allowed": allowed,
+        }));
+    }
+    for (args, allowed) in gh_cases {
+        parity_commands.push(serde_json::json!({
+            "command": format!("gh {}", args.join(" ")),
+            "allowed": allowed,
+        }));
+    }
+    let parity_json = serde_json::to_string(&parity_commands).unwrap();
+
+    let script = r#"
+      import { pathToFileURL } from "node:url";
+      const mod = await import(pathToFileURL(process.argv[1]).href);
+      const worktree = process.argv[2];
+      const dangling = process.argv[3];
+      const loopA = process.argv[4];
+      const safeOut = process.argv[5];
+      const parity = JSON.parse(process.argv[6]);
+
+      const blocked = [
+        { toolName: "write", input: { path: dangling } },
+        { toolName: "bash", input: { command: `echo hack > ${dangling}` } },
+        { toolName: "write", input: { path: loopA } },
+        { toolName: "bash", input: { command: "echo " + "a".repeat(20_000) } },
+        { toolName: "bash", input: { command: "echo " + "$(echo x)".repeat(80) } },
+        { toolName: "bash", input: { command: "echo x; ".repeat(257) } },
+        { toolName: "bash", input: { command: "$(echo ".repeat(10) + "x" + ")".repeat(10) } },
+      ];
+      for (const call of blocked) {
+        const res = mod.checkToolCall(call, worktree);
+        if (!res?.block) {
+          console.error("expected block:", call, res);
+          process.exit(2);
+        }
+      }
+
+      const allowed = [
+        { toolName: "write", input: { path: safeOut } },
+        { toolName: "bash", input: { command: "echo x; ".repeat(256) } },
+        { toolName: "bash", input: { command: Array.from({ length: 256 }, () => "echo x").join("; ") } },
+      ];
+      for (const call of allowed) {
+        const res = mod.checkToolCall(call, worktree);
+        if (res?.block) {
+          console.error("expected allow:", call, res);
+          process.exit(3);
+        }
+      }
+
+      for (const item of parity) {
+        const res = mod.checkToolCall({ toolName: "bash", input: { command: item.command } }, worktree);
+        const actualAllowed = !res?.block;
+        if (actualAllowed !== item.allowed) {
+          console.error("rust/ts parity mismatch:", item, res);
+          process.exit(4);
+        }
+      }
+    "#;
+
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", script])
+        .arg(&extension_path)
+        .arg(&worktree)
+        .arg(&dangling)
+        .arg(&loop_a)
+        .arg(outside.join("findings.md"))
+        .arg(&parity_json)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "node check failed:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
