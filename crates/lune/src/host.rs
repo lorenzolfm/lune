@@ -4805,14 +4805,14 @@ impl App {
                 true
             }
             Event::Printed { menu, printed } => {
-                if let Some(Over::Picker(picker)) = &self.over
-                    && let Some((machine, session, view)) = picker.reading_view(menu)
+                if let Some(Over::Picker(picker)) = &mut self.over
+                    && picker.awaits(menu)
                 {
-                    let current = self.sidebar.ran_in(machine, session, view.key());
-                    let did = match &mut self.over {
-                        Some(Over::Picker(picker)) => picker.printed(menu, printed, &current),
-                        _ => unreachable!("matched an open picker awaiting printed output"),
+                    let Some((machine, session, view)) = picker.reading_view(menu) else {
+                        unreachable!("printed event routed to a picker not reading a view");
                     };
+                    let current = self.sidebar.ran_in(machine, session, view.key());
+                    let did = picker.printed(menu, printed, &current);
                     self.picked(did, now);
                 } else {
                     let asked = self.sidebar.printed(menu, printed);
@@ -5353,19 +5353,17 @@ impl App {
     }
 
     fn relist(&mut self) {
-        let Some(Over::Picker(picker)) = &self.over else {
+        let Some(Over::Picker(picker)) = &mut self.over else {
             return;
         };
         let ran = picker
-            .view_key()
+            .focused_view()
             .map(|(on, session, key)| self.sidebar.ran_in(on, session, key));
         let listing = self.sidebar.listing();
-        if let Some(Over::Picker(picker)) = &mut self.over {
-            if let Some(ran) = ran {
-                picker.reran(ran);
-            }
-            picker.listed(listing);
+        if let Some(ran) = ran {
+            picker.reran(ran);
         }
+        picker.listed(listing);
     }
 
     fn wait(&self, now: Moment) -> Duration {
@@ -8303,13 +8301,26 @@ impl App {
                 }
             }
             Picked::StartWait { wait, wants } => {
-                let menu = self.sidebar.next_menu();
-                let on = match &mut self.over {
-                    Some(Over::Picker(open)) => open.wait_started(menu, *wait),
-                    _ => unreachable!("Picked::StartWait came from an open picker"),
-                };
-                let asked = Sidebar::waiting_wants(menu, on, wants);
-                self.follow(asked, now);
+                assert!(
+                    wait.matches_wants(&wants),
+                    "wait stage matches its requested work"
+                );
+                match self.sidebar.next_wait_menu() {
+                    Ok(menu) => {
+                        let on = match &mut self.over {
+                            Some(Over::Picker(open)) => open.wait_started(menu, *wait),
+                            _ => unreachable!("Picked::StartWait came from an open picker"),
+                        };
+                        let asked = Sidebar::waiting_wants(menu, on, wants);
+                        self.follow(asked, now);
+                    }
+                    Err(why) => {
+                        let Some(Over::Picker(open)) = &mut self.over else {
+                            unreachable!("Picked::StartWait came from an open picker");
+                        };
+                        open.refuse(why);
+                    }
+                }
             }
             Picked::KeepWaiting {
                 menu,
@@ -18627,6 +18638,154 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             matches!(app.over, Some(Over::Picker(_))),
             "a tucked Rebase finishing does not close the open palette"
+        );
+    }
+
+    #[test]
+    fn palette_refuses_new_waits_when_working_is_full_and_recovers_after_one_finishes() {
+        use lune_domain::projects::Arranged;
+        use lune_protocol::said::Said;
+        use luned::rebases::{Came, Rebased};
+
+        use crate::actions::PALETTE;
+        use crate::sidebar::{Seat, SeatedLayout, Sitting, WORKING_MAX};
+
+        lune_protocol::stamp!();
+        let (mut terminal, _written) = test_terminal(100, 30);
+        let (mut app, _inbox, _state) = test_app(100, 30);
+        let now = Moment::now();
+
+        let host = swept_host();
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.sidebar.sit(
+            Seat {
+                on: Machine::Local,
+                project: ProjectId::of(1).unwrap(),
+                at: Sitting::Worktree {
+                    worktree,
+                    layout: SeatedLayout::Live {
+                        arranged: Arranged::Tabs,
+                        version: None,
+                        view: Some(ViewKey::terminal(2)),
+                    },
+                },
+            },
+            now.system,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+
+        press_key(&mut app, &mut terminal, PALETTE.0, PALETTE.1, now);
+        for c in "git".chars() {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        for c in "rebase".chars() {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        let _ = app.take_effects();
+
+        let mut first_menu = None;
+        for _ in 0..WORKING_MAX {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                now,
+            );
+            let menu = app
+                .take_effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Rebase { menu, .. } => Some(menu),
+                    _ => None,
+                })
+                .expect("Rebase queues Effect::Rebase while below WORKING_MAX");
+            first_menu.get_or_insert(menu);
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Rebase { .. })),
+            "Rebase past WORKING_MAX does not queue another Effect::Rebase"
+        );
+        let Some(Over::Picker(picker)) = &app.over else {
+            panic!("palette stays open with the refusal");
+        };
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = Buffer::empty(area);
+        let _ = picker.draw(&mut buffer, area, now.system);
+        let shown = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shown.contains(&format!("{WORKING_MAX} tasks are already running")),
+            "{shown}"
+        );
+
+        app.handle_at(
+            Event::Rebased {
+                menu: first_menu.unwrap(),
+                rebased: Ok(Rebased {
+                    branch: Said::new("main".to_owned()).unwrap(),
+                    onto: Said::new("origin/main".to_owned()).unwrap(),
+                    came: Came::Already,
+                }),
+            },
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Rebase { .. })),
+            "Rebase is admitted again once a tucked wait finishes"
         );
     }
 }

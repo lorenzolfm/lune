@@ -155,7 +155,9 @@ pub const SCROLL: Duration = Duration::from_millis(60);
 pub const ROWS_MAX: usize = 8192;
 const FILING_MAX: usize = 64;
 const PAUSED_NOTES_MAX: usize = 3;
-const WORKING_MAX: usize = 64;
+pub(crate) const WORKING_MAX: usize = 64;
+
+const _: () = assert!(WORKING_MAX > 0, "sidebar accepts at least one waiting task");
 
 const MAKINGS_MAX: usize = 8;
 const NOTES_SPINNERS_MAX: usize = FILING_MAX + WORKING_MAX + 1;
@@ -2896,6 +2898,10 @@ mod menu_mode {
             }
         }
 
+        pub(super) fn waiting_count(&self) -> usize {
+            self.working.len() + usize::from(matches!(self.open(), Some(Menu::Waiting(_))))
+        }
+
         pub(super) fn keep_waiting(&mut self, waiting: WaitingMenu) {
             assert!(
                 self.menus.is_some_and(|last| waiting.number() <= last),
@@ -2907,8 +2913,18 @@ mod menu_mode {
                     .is_none_or(|open| open.number() != waiting.number()),
                 "a kept waiting menu is not also open"
             );
+            assert!(
+                self.working.len() < super::WORKING_MAX,
+                "at most {} waiting menus are kept at once",
+                super::WORKING_MAX
+            );
             let replaced = self.working.insert(waiting.number(), waiting);
             assert!(replaced.is_none(), "a menu waits once");
+            assert!(
+                self.working.len() <= super::WORKING_MAX,
+                "at most {} waiting menus are kept at once",
+                super::WORKING_MAX
+            );
         }
 
         pub(super) fn working_values(&self) -> impl Iterator<Item = &WaitingMenu> {
@@ -4239,8 +4255,16 @@ impl Sidebar {
         self.edit(|state| state.chained(done, origin))
     }
 
-    pub fn next_menu(&mut self) -> MenuId {
-        self.edit_without_layout(|state| state.modes.next_menu())
+    pub fn next_wait_menu(&mut self) -> Result<MenuId, String> {
+        self.edit_without_layout(|state| {
+            if state.modes.waiting_count() < WORKING_MAX {
+                Ok(state.modes.next_menu())
+            } else {
+                Err(format!(
+                    "menu: {WORKING_MAX} tasks are already running; wait for one to finish"
+                ))
+            }
+        })
     }
 
     pub fn keep_waiting(&mut self, waiting: WaitingMenu) {
