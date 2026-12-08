@@ -52,6 +52,7 @@ const FINDING_ID_DEDUPE_ATTEMPTS_MAX: u32 = 1000;
 const _: () = assert!(REVIEW_JSON_BYTES_MAX > 0);
 const _: () = assert!(MARKDOWN_BYTES_MAX > 0);
 const _: () = assert!(FINDINGS_MAX > 0);
+const _: () = assert!(FINDINGS_MAX <= u32::MAX as usize);
 const _: () = assert!(FINDING_ID_BYTES_MAX > 0);
 const _: () = assert!(FINDING_PATH_BYTES_MAX > 0);
 const _: () = assert!(FINDING_SUMMARY_BYTES_MAX > 0);

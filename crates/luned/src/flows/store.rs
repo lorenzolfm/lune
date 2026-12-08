@@ -12,6 +12,7 @@ use lune_domain::flows::{
 use lune_domain::projects::WorktreeId;
 use lune_domain::reviews;
 use lune_protocol::github::GitHubPullPage;
+use tempfile::Builder as TempFileBuilder;
 
 use crate::log;
 use crate::state;
@@ -33,7 +34,8 @@ const FILE_BYTES_MAX: usize = 4 * 1024 * 1024;
 const RUN_FILES_MAX: usize = 4096;
 
 const _: () = assert!(FILE_BYTES_MAX > 0);
-const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 6);
+const _: () =
+    assert!(RUN_FILES_MAX >= FLOWS_MAX * (crate::flows::ops::STEP_FILES_TRANSIENT_MAX + 1));
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 
 struct StoreDirs {
@@ -398,6 +400,47 @@ pub(crate) fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<Strin
     let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     assert!(text.len() <= bytes_max);
     Ok(Some(text))
+}
+
+pub(crate) fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    bytes_max: usize,
+    temp_prefix: &str,
+) -> Result<(), String> {
+    assert!(bytes_max > 0);
+    if bytes.len() > bytes_max {
+        return Err(format!(
+            "{}: {} bytes exceed limit of {bytes_max} bytes",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    assert!(bytes.len() <= bytes_max);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let tmp = TempFileBuilder::new()
+        .prefix(temp_prefix)
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    let write_result: std::io::Result<()> = (|| {
+        let mut file: &File = tmp.as_file();
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        return Err(format!("{}: {error}", path.display()));
+    }
+    tmp.persist(path)
+        .map_err(|error| format!("{}: {}", path.display(), error.error))?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    Ok(())
 }
 
 pub fn remove_run_files(paths: &[PathBuf]) {

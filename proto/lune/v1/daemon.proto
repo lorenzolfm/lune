@@ -1979,12 +1979,18 @@ message InspectReviewPostRequest {
   optional string dir = 3;
 }
 
+enum ReviewDiffSide {
+  REVIEW_DIFF_SIDE_UNSPECIFIED = 0;
+  REVIEW_DIFF_SIDE_RIGHT = 1;
+  REVIEW_DIFF_SIDE_LEFT = 2;
+}
+
 message ReviewPostCandidate {
   string id = 1;
   string path = 2;
   uint32 line = 3;
   optional uint32 start_line = 4;
-  string side = 5;
+  ReviewDiffSide side = 5;
   string summary = 6;
   string body = 7;
 }
@@ -1993,8 +1999,8 @@ message InspectReviewPostResponse {
   string reviewed_head = 1;
   string live_head = 2;
   repeated ReviewPostCandidate candidates = 3;
-  uint32 already_posted = 4;
-  uint32 skipped = 5;
+  uint32 already_posted_count = 4;
+  uint32 skipped_count = 5;
 }
 
 message PostReviewCommentsRequest {

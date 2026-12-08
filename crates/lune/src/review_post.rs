@@ -5,6 +5,7 @@ use std::time::SystemTime;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
+use lune_domain::reviews::FINDINGS_MAX;
 use lune_protocol::github::PullPage;
 use luned::review_post::{
     InspectedReviewPost, Inspection, PostOutcome, PostedReview, Submission, Unposted, short_sha,
@@ -255,6 +256,7 @@ impl ReviewPost {
         self.stage = match inspected {
             Ok(inspected) => {
                 assert_eq!(inspected.page, self.page);
+                assert!(inspected.candidates.len() <= FINDINGS_MAX);
                 if inspected.candidates.is_empty() {
                     Stage::NothingToPost {
                         reviewed_head: inspected.reviewed_head,
@@ -277,6 +279,9 @@ impl ReviewPost {
         let Stage::Confirm { inspected, .. } = &self.stage else {
             return None;
         };
+        assert_eq!(inspected.page, self.page);
+        assert_ne!(inspected.candidates.len(), 0);
+        assert!(inspected.candidates.len() <= FINDINGS_MAX);
         let inspected = inspected.clone();
         let submission = Submission::new(
             self.page.clone(),
@@ -300,6 +305,7 @@ impl ReviewPost {
         self.stage = match outcome {
             Ok(PostOutcome::Posted(posted)) => {
                 assert_eq!(posted.page, self.page);
+                assert!(posted.posted_count > 0);
                 Stage::Posted {
                     posted,
                     yanked: false,
@@ -309,6 +315,13 @@ impl ReviewPost {
                 reviewed_head,
                 live_head,
             }) => {
+                assert!(
+                    !inspected.head_moved(),
+                    "allow_outdated submission must not return HeadMoved"
+                );
+                assert_eq!(reviewed_head, inspected.reviewed_head);
+                assert_ne!(reviewed_head, live_head);
+                assert_ne!(inspected.candidates.len(), 0);
                 inspected.reviewed_head = reviewed_head;
                 inspected.live_head = live_head;
                 Stage::Confirm {
@@ -325,6 +338,12 @@ impl ReviewPost {
         };
     }
 
+    pub fn mark_yanked(&mut self) {
+        if let Stage::Posted { yanked, .. } = &mut self.stage {
+            *yanked = true;
+        }
+    }
+
     pub fn scroll(&mut self, by: isize) {
         let Stage::Confirm {
             inspected, scroll, ..
@@ -332,9 +351,12 @@ impl ReviewPost {
         else {
             return;
         };
-        let max_scroll = inspected.candidates.len().saturating_sub(1);
-        let next = scroll.saturating_add_signed(by).min(max_scroll);
+        assert_ne!(inspected.candidates.len(), 0);
+        assert!(*scroll < inspected.candidates.len());
+        let scroll_max = inspected.candidates.len().saturating_sub(1);
+        let next = scroll.saturating_add_signed(by).min(scroll_max);
         *scroll = next;
+        assert!(*scroll < inspected.candidates.len());
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> Keyed {
@@ -343,7 +365,7 @@ impl ReviewPost {
         if key.code == KeyCode::Char('c') && control {
             return Keyed::Close;
         }
-        match &mut self.stage {
+        match &self.stage {
             Stage::Checking | Stage::Posting { .. } => {
                 if key.code == KeyCode::Esc && bare {
                     Keyed::Close
@@ -358,27 +380,21 @@ impl ReviewPost {
                     Keyed::Nothing
                 }
             }
-            Stage::Confirm {
-                inspected, scroll, ..
-            } => match key.code {
+            Stage::Confirm { .. } => match key.code {
                 KeyCode::Char('y' | 'Y') if bare => Keyed::Post,
                 KeyCode::Char('n' | 'N') | KeyCode::Esc if bare => Keyed::Close,
                 KeyCode::Char('j') | KeyCode::Down if bare => {
-                    let max_scroll = inspected.candidates.len().saturating_sub(1);
-                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                    self.scroll(1);
                     Keyed::Nothing
                 }
                 KeyCode::Char('k') | KeyCode::Up if bare => {
-                    *scroll = scroll.saturating_sub(1);
+                    self.scroll(-1);
                     Keyed::Nothing
                 }
                 _ => Keyed::Nothing,
             },
-            Stage::Posted { posted, yanked } => match key.code {
-                KeyCode::Char('y' | 'Y') if bare => {
-                    *yanked = true;
-                    Keyed::Yank(posted.review_url.url().to_owned())
-                }
+            Stage::Posted { posted, .. } => match key.code {
+                KeyCode::Char('y' | 'Y') if bare => Keyed::Yank(posted.review_url.url().to_owned()),
                 KeyCode::Enter | KeyCode::Esc if bare => Keyed::Close,
                 _ => Keyed::Nothing,
             },
@@ -407,7 +423,8 @@ impl ReviewPost {
             Stage::Checking => {
                 let header = menu::wrap(&right, inner, accent_bold);
                 let body = menu::waiting(CHECKING, inner, dim, sidebar::frame(wall));
-                let visible = is_spinner_visible(inner, &body, content_room, header.len());
+                let visible =
+                    is_spinner_visible(inner, &body, content_room.saturating_sub(header.len()));
                 append_fitted(&mut lines, header, body, content_room);
                 (vec![(Hint::Esc, "Cancel")], visible)
             }
@@ -446,6 +463,9 @@ impl ReviewPost {
             }
             Stage::Confirm { inspected, scroll } => {
                 let count = inspected.candidates.len();
+                assert!(count > 0);
+                assert!(count <= FINDINGS_MAX);
+                assert!(*scroll < count);
                 let noun = if count == 1 { "comment" } else { "comments" };
                 let mut header = menu::wrap(
                     &format!(
@@ -468,6 +488,7 @@ impl ReviewPost {
                         warn_style.add_modifier(Modifier::BOLD),
                     ));
                 }
+                let body_room = content_room.saturating_sub(header.len());
                 let mut body = Vec::new();
                 if inspected.already_posted > 0 || inspected.skipped > 0 {
                     let mut parts = Vec::new();
@@ -481,6 +502,9 @@ impl ReviewPost {
                 }
                 body.push(Line::default());
                 for (index, candidate) in inspected.candidates.iter().enumerate().skip(*scroll) {
+                    if body.len() >= body_room {
+                        break;
+                    }
                     let location = match candidate.start_line {
                         Some(start) => format!("{}:{start}-{}", candidate.path, candidate.line),
                         None => format!("{}:{}", candidate.path, candidate.line),
@@ -517,7 +541,8 @@ impl ReviewPost {
                 );
                 let message = format!("Posting {count} {noun} on {target}…");
                 let body = menu::waiting(&message, inner, dim, sidebar::frame(wall));
-                let visible = is_spinner_visible(inner, &body, content_room, header.len());
+                let visible =
+                    is_spinner_visible(inner, &body, content_room.saturating_sub(header.len()));
                 append_fitted(&mut lines, header, body, content_room);
                 (vec![(Hint::Esc, "Close")], visible)
             }
@@ -565,13 +590,8 @@ impl ReviewPost {
     }
 }
 
-fn is_spinner_visible(
-    inner: usize,
-    body: &[Line<'static>],
-    content_room: usize,
-    header_len: usize,
-) -> bool {
-    inner > 0 && !body.is_empty() && content_room > header_len
+fn is_spinner_visible(inner: usize, body: &[Line<'static>], remaining_room: usize) -> bool {
+    inner > 0 && !body.is_empty() && remaining_room > 0
 }
 
 fn append_fitted(
@@ -682,6 +702,7 @@ mod tests {
             modal.key(&key(KeyCode::Char('y'))),
             Keyed::Yank(url.to_owned())
         );
+        modal.mark_yanked();
         let yanked_screen = rendered(&modal);
         assert!(yanked_screen.contains("Link yanked"), "{yanked_screen}");
         assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
@@ -746,5 +767,53 @@ mod tests {
         assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Nothing);
         assert!(modal.start_post().is_none());
         assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+    }
+
+    #[test]
+    fn handles_inspection_failure_in_doubt_save_warning_and_scroll_bounds() {
+        let (mut failed_modal, _) =
+            ReviewPost::new(ReviewPostId::of(5), Machine::Local, page(), dir());
+        assert!(failed_modal.inspected(Err("no review found".to_owned())));
+        assert!(rendered(&failed_modal).contains("no review found"));
+        assert_eq!(failed_modal.key(&key(KeyCode::Enter)), Keyed::Close);
+
+        let (mut modal, _) = ReviewPost::new(ReviewPostId::of(6), Machine::Local, page(), dir());
+        assert!(modal.inspected(Ok(inspected(SHA_A, SHA_A, 3))));
+        modal.scroll(-5);
+        assert_eq!(modal.key(&key(KeyCode::Char('j'))), Keyed::Nothing);
+        assert_eq!(modal.key(&key(KeyCode::Char('j'))), Keyed::Nothing);
+        assert_eq!(modal.key(&key(KeyCode::Char('j'))), Keyed::Nothing);
+        modal.scroll(100);
+        assert_eq!(modal.key(&key(KeyCode::Char('k'))), Keyed::Nothing);
+
+        let _ = modal.start_post().unwrap();
+        modal.posted(Err(Unposted::InDoubt("gh api timed out".to_owned())));
+        assert!(rendered(&modal).contains("Review may have been posted"));
+
+        let (mut warn_modal, _) =
+            ReviewPost::new(ReviewPostId::of(7), Machine::Local, page(), dir());
+        assert!(warn_modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
+        let _ = warn_modal.start_post().unwrap();
+        let url = "https://github.com/acme/widget/pull/42#pullrequestreview-11";
+        warn_modal.posted(Ok(PostOutcome::Posted(PostedReview {
+            page: page(),
+            reviewed_head: GitOid::parse(SHA_A).unwrap(),
+            review_url: ReviewLink::parse(url, &page()).unwrap(),
+            posted_count: 1,
+            save_warning: Some("review.json could not be updated".to_owned()),
+        })));
+        let warn_screen = rendered(&warn_modal);
+        assert!(
+            warn_screen.contains("review.json could not be updated"),
+            "{warn_screen}"
+        );
+        assert!(!warn_screen.contains("Link yanked"), "{warn_screen}");
+        assert_eq!(
+            warn_modal.key(&key(KeyCode::Char('y'))),
+            Keyed::Yank(url.to_owned())
+        );
+        assert!(!rendered(&warn_modal).contains("Link yanked"));
+        warn_modal.mark_yanked();
+        assert!(rendered(&warn_modal).contains("Link yanked"));
     }
 }

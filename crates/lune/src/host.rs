@@ -5544,6 +5544,10 @@ impl App {
                 outcome,
             } => {
                 let target = format!("{}{}", page.repository(), page.number());
+                let modal_matches = matches!(
+                    &self.over,
+                    Some(Over::ReviewPost(post)) if post.number() == number
+                );
                 match &outcome {
                     Ok(ReviewPostOutcome::Posted(posted)) => {
                         let noun = if posted.posted_count == 1 {
@@ -5559,8 +5563,26 @@ impl App {
                                 posted.review_url.url()
                             ),
                         );
+                        if let Some(warning) = &posted.save_warning {
+                            self.sidebar
+                                .notify(Level::Warn, format!("{target}: {warning}"));
+                        }
                     }
-                    Ok(ReviewPostOutcome::HeadMoved { .. }) => {}
+                    Ok(ReviewPostOutcome::HeadMoved {
+                        reviewed_head,
+                        live_head,
+                    }) => {
+                        if !modal_matches {
+                            self.sidebar.notify(
+                                Level::Warn,
+                                format!(
+                                    "Post comments on {target} stopped: PR head moved ({} -> {}); nothing posted",
+                                    luned::review_post::short_sha(reviewed_head),
+                                    luned::review_post::short_sha(live_head),
+                                ),
+                            );
+                        }
+                    }
                     Err(ReviewUnposted::Refused(why)) => {
                         self.sidebar.notify(
                             Level::Error,
@@ -6370,7 +6392,18 @@ impl App {
                     match post.key(key) {
                         review_post::Keyed::Nothing => {}
                         review_post::Keyed::Post => self.submit_review_post(),
-                        review_post::Keyed::Yank(url) => self.yank(Some(url)),
+                        review_post::Keyed::Yank(url) => {
+                            if self.effects.has_room() {
+                                self.yank(Some(url));
+                                if let Some(Over::ReviewPost(post)) = &mut self.over {
+                                    post.mark_yanked();
+                                }
+                            } else {
+                                log::say(
+                                    "lune refused an effect because pending effects are at EFFECTS_MAX",
+                                );
+                            }
+                        }
                         review_post::Keyed::Close => self.give(self.pane.side(), None, now.system),
                     }
                     return true;
@@ -9189,14 +9222,13 @@ impl App {
     }
 
     fn submit_review_post(&mut self) {
-        let submitting = if let Some(Over::ReviewPost(post)) = &mut self.over {
-            post.start_post()
-        } else {
-            None
+        let Some(Over::ReviewPost(post)) = &mut self.over else {
+            unreachable!("submit_review_post is only called while Over::ReviewPost is active");
         };
-        if let Some(submitting) = submitting {
-            self.queue_effect(Effect::PostReviewComments(submitting));
-        }
+        let submitting = post
+            .start_post()
+            .expect("Keyed::Post only fires from Stage::Confirm");
+        self.queue_effect(Effect::PostReviewComments(submitting));
     }
 
     fn take_dictation_target(&mut self) -> Option<Where> {
@@ -21666,6 +21698,76 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(
             err_screen.contains("review.json error:"),
             "corrupted review.json shows inline error:\n{err_screen}"
+        );
+    }
+
+    #[test]
+    fn closed_review_post_modal_still_notifies_save_warning_and_head_moved() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let page = lune_protocol::github::PullPage::parse("https://github.com/acme/widget/pull/42")
+            .unwrap();
+        let sha_a =
+            lune_domain::flows::GitOid::parse("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let sha_b =
+            lune_domain::flows::GitOid::parse("fedcba9876543210fedcba9876543210fedcba98").unwrap();
+
+        app.handle_at(
+            Event::ReviewPostSubmitted {
+                number: ReviewPostId::of(1),
+                page: page.clone(),
+                outcome: Ok(ReviewPostOutcome::HeadMoved {
+                    reviewed_head: sha_a.clone(),
+                    live_head: sha_b,
+                }),
+            },
+            now,
+        );
+        let warnings: Vec<String> = app
+            .sidebar
+            .notices()
+            .log()
+            .filter(|notice| notice.level() == Level::Warn)
+            .map(|notice| notice.text().to_owned())
+            .collect();
+        assert!(
+            warnings.iter().any(|text| text.contains("PR head moved")),
+            "expected HeadMoved warning when modal is closed: {warnings:?}"
+        );
+
+        let url = luned::review_post::ReviewLink::parse(
+            "https://github.com/acme/widget/pull/42#pullrequestreview-12",
+            &page,
+        )
+        .unwrap();
+        app.handle_at(
+            Event::ReviewPostSubmitted {
+                number: ReviewPostId::of(2),
+                page: page.clone(),
+                outcome: Ok(ReviewPostOutcome::Posted(
+                    luned::review_post::PostedReview {
+                        page,
+                        reviewed_head: sha_a,
+                        review_url: url,
+                        posted_count: 1,
+                        save_warning: Some("review.json could not be updated".to_owned()),
+                    },
+                )),
+            },
+            now,
+        );
+        let warnings: Vec<String> = app
+            .sidebar
+            .notices()
+            .log()
+            .filter(|notice| notice.level() == Level::Warn)
+            .map(|notice| notice.text().to_owned())
+            .collect();
+        assert!(
+            warnings
+                .iter()
+                .any(|text| text.contains("review.json could not be updated")),
+            "expected save_warning notification: {warnings:?}"
         );
     }
 }
