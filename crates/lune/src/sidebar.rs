@@ -2507,7 +2507,7 @@ pub enum Asked {
     },
     PostReviewComments {
         on: Machine,
-        page: checks::PullPage,
+        page: lune_protocol::github::GitHubPullPage,
         dir: Dir,
     },
     Ssh(Destination),

@@ -10,7 +10,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows::FlowRow;
-use lune_protocol::github::{self, Issue, PullRequest, State};
+use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::Destination;
@@ -2129,7 +2129,7 @@ enum Offer<'t> {
     OpenIssue(Option<&'t Issue>),
     YankIssue(Option<&'t Issue>),
     AckPull(&'t PullPage, &'t Dir),
-    PostReviewComments(&'t PullPage, &'t Dir),
+    PostReviewComments(GitHubPullPage, &'t Dir),
     FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -2618,6 +2618,7 @@ impl Context {
             },
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
+                let page = GitHubPullPage::of(page.clone()).ok()?;
                 Offer::PostReviewComments(page, dir)
             }
             Action::Ask => Offer::Ask,
@@ -3273,7 +3274,7 @@ pub enum Done {
     },
     PostReviewComments {
         on: Machine,
-        page: PullPage,
+        page: GitHubPullPage,
         dir: Dir,
     },
     Ssh(Destination),
@@ -3895,7 +3896,7 @@ impl InteractiveMenu {
             Offer::PostReviewComments(page, dir) => {
                 InteractiveDid::Closed(Done::PostReviewComments {
                     on: context.machine().clone(),
-                    page: page.clone(),
+                    page,
                     dir: dir.clone(),
                 })
             }
@@ -10166,9 +10167,15 @@ mod tests {
             }
         );
 
+        let ghe_pr = PullRequest {
+            page: PullPage::parse("https://ghe.example.com/owner/repo/pull/42").unwrap(),
+            ..open_pr.clone()
+        };
+
         assert!(!make_ctx(None).fits(Action::PostReviewComments));
         assert!(!make_ctx(Some(merged_pr)).fits(Action::PostReviewComments));
         assert!(!make_ctx(Some(closed_pr)).fits(Action::PostReviewComments));
+        assert!(!make_ctx(Some(ghe_pr)).fits(Action::PostReviewComments));
         assert!(open_ctx.fits(Action::PostReviewComments));
 
         let menu = InteractiveMenu::new(
@@ -10184,7 +10191,7 @@ mod tests {
             closed(did),
             Done::PostReviewComments {
                 on: Machine::Local,
-                page: open_pr.page,
+                page: GitHubPullPage::of(open_pr.page).unwrap(),
                 dir: directory("/w/lune/feat"),
             }
         );

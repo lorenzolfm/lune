@@ -479,6 +479,10 @@ impl GitHubPullPage {
         GitHubPullPage::from_pull_page(page)
     }
 
+    pub fn of(page: PullPage) -> Result<GitHubPullPage, String> {
+        GitHubPullPage::from_pull_page(page)
+    }
+
     pub fn from_pull_page(page: PullPage) -> Result<GitHubPullPage, String> {
         if !page.is_on_github() {
             return Err(format!(

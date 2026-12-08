@@ -503,7 +503,7 @@ impl Luned {
                 }
                 if let Poll::Ready(message) = next.as_mut().poll(cx) {
                     return Poll::Ready(Some(match message {
-                        Ok(Some(inspected)) => InspectedReviewPost::of(page.clone(), inspected)
+                        Ok(Some(inspected)) => InspectedReviewPost::of(page.clone(), &inspected)
                             .map_err(|why| told_by(on, &why)),
                         Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
                         Err(status) => Err(said_by(on, &status)),
@@ -532,6 +532,7 @@ impl Luned {
         PostOutcome::of(
             submission.page().clone(),
             submission.reviewed_head().clone(),
+            submission.head_policy(),
             answer,
         )
         .map_err(|why| ReviewUnposted::InDoubt(told_by(self.on.destination(), &why)))

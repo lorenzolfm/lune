@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use lune_domain::reviews::ReviewReport;
+use lune_domain::reviews::{FindingId, ReviewLink, ReviewReport};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -270,9 +270,9 @@ fn posts_review_via_file_records_comment_urls_and_never_double_posts() {
     let still_unposted = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
     assert!(
         still_unposted
-            .findings
+            .findings()
             .iter()
-            .all(|f| f.posted_url.is_none())
+            .all(|f| f.posted_url().is_none())
     );
 
     let posted = run_lune_review_post(&fake_bin, &state_home, &work_dir, PR_URL, "y\n");
@@ -312,16 +312,16 @@ fn posts_review_via_file_records_comment_urls_and_never_double_posts() {
 
     let after_first = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
     assert_eq!(
-        after_first.findings[0].posted_url.as_deref(),
+        after_first.findings()[0].posted_url().map(ReviewLink::url),
         Some("https://github.com/acme/widget/pull/42#discussion_r101")
     );
     assert_eq!(
-        after_first.findings[1].posted_url.as_deref(),
+        after_first.findings()[1].posted_url().map(ReviewLink::url),
         Some("https://github.com/acme/widget/pull/42#discussion_r102")
     );
-    assert!(after_first.findings[2].posted_url.is_none());
-    assert!(after_first.findings[3].posted_url.is_none());
-    assert!(after_first.findings[4].posted_url.is_none());
+    assert!(after_first.findings()[2].posted_url().is_none());
+    assert!(after_first.findings()[3].posted_url().is_none());
+    assert!(after_first.findings()[4].posted_url().is_none());
 
     let repeat = run_lune_review_post(&fake_bin, &state_home, &work_dir, PR_URL, "y\n");
     assert!(repeat.status.success());
@@ -330,7 +330,9 @@ fn posts_review_via_file_records_comment_urls_and_never_double_posts() {
     assert_eq!(fs::read_to_string(log_dir.join("post_count")).unwrap(), "1");
 
     let mut updated = after_first;
-    updated.findings[2].skipped = false;
+    updated
+        .set_comment_skipped(&FindingId::parse("f3").unwrap(), false)
+        .unwrap();
     fs::write(
         &review_path,
         serde_json::to_string_pretty(&updated).unwrap(),
@@ -359,15 +361,15 @@ fn posts_review_via_file_records_comment_urls_and_never_double_posts() {
 
     let after_second = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
     assert_eq!(
-        after_second.findings[0].posted_url.as_deref(),
+        after_second.findings()[0].posted_url().map(ReviewLink::url),
         Some("https://github.com/acme/widget/pull/42#discussion_r101")
     );
     assert_eq!(
-        after_second.findings[1].posted_url.as_deref(),
+        after_second.findings()[1].posted_url().map(ReviewLink::url),
         Some("https://github.com/acme/widget/pull/42#discussion_r102")
     );
     assert_eq!(
-        after_second.findings[2].posted_url.as_deref(),
+        after_second.findings()[2].posted_url().map(ReviewLink::url),
         Some("https://github.com/acme/widget/pull/42#discussion_r103")
     );
 }
@@ -406,8 +408,8 @@ fn warns_when_pr_head_moved_and_posts_on_reviewed_commit_only_after_confirm() {
             .unwrap();
     assert_eq!(payload["commit_id"], SHA_1);
     let after = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
-    assert!(after.findings[0].posted_url.is_some());
-    assert!(after.findings[1].posted_url.is_some());
+    assert!(after.findings()[0].posted_url().is_some());
+    assert!(after.findings()[1].posted_url().is_some());
 }
 
 #[test]
@@ -438,8 +440,12 @@ fn refused_post_reports_reason_and_leaves_every_finding_unposted() {
         );
         let after = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
         assert!(
-            after.findings.iter().all(|f| f.posted_url.is_none()),
+            after.findings().iter().all(|f| f.posted_url().is_none()),
             "{mode}: findings must stay unposted"
+        );
+        assert!(
+            after.pending_post().is_none(),
+            "{mode}: refused post must clear pending_post"
         );
     }
 }

@@ -33,7 +33,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
 use lune_protocol::git::GitStatus;
-use lune_protocol::github::{IssueNumber, NameWithOwner, PullPage};
+use lune_protocol::github::{GitHubPullPage, IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentUsage;
 use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
@@ -364,7 +364,7 @@ pub enum Event {
     },
     ReviewPostSubmitted {
         number: ReviewPostId,
-        page: PullPage,
+        page: GitHubPullPage,
         outcome: Result<ReviewPostOutcome, ReviewUnposted>,
     },
     Picker {
@@ -5550,35 +5550,38 @@ impl App {
                 );
                 match &outcome {
                     Ok(ReviewPostOutcome::Posted(posted)) => {
-                        let noun = if posted.posted_count == 1 {
-                            "comment"
-                        } else {
-                            "comments"
-                        };
+                        let count = posted.posted_count().get();
+                        let noun = if count == 1 { "comment" } else { "comments" };
                         self.sidebar.notify(
                             Level::Info,
                             format!(
-                                "Posted {} {noun} on {target}: {}",
-                                posted.posted_count,
-                                posted.review_url.url()
+                                "Posted {count} {noun} on {target}: {}",
+                                posted.review_url().url()
                             ),
                         );
-                        if let Some(warning) = &posted.save_warning {
+                        if let Some(warning) = posted.save_warning() {
                             self.sidebar
                                 .notify(Level::Warn, format!("{target}: {warning}"));
                         }
                     }
-                    Ok(ReviewPostOutcome::HeadMoved {
-                        reviewed_head,
-                        live_head,
-                    }) => {
+                    Ok(ReviewPostOutcome::HeadMoved(moved)) => {
                         if !modal_matches {
                             self.sidebar.notify(
                                 Level::Warn,
                                 format!(
                                     "Post comments on {target} stopped: PR head moved ({} -> {}); nothing posted",
-                                    luned::review_post::short_sha(reviewed_head),
-                                    luned::review_post::short_sha(live_head),
+                                    luned::review_post::short_sha(moved.reviewed()),
+                                    luned::review_post::short_sha(moved.live()),
+                                ),
+                            );
+                        }
+                    }
+                    Ok(ReviewPostOutcome::Changed) => {
+                        if !modal_matches {
+                            self.sidebar.notify(
+                                Level::Warn,
+                                format!(
+                                    "Post comments on {target} stopped: review.json changed since inspection; nothing posted"
                                 ),
                             );
                         }
@@ -6391,7 +6394,9 @@ impl App {
                 Some(Over::ReviewPost(post)) => {
                     match post.key(key) {
                         review_post::Keyed::Nothing => {}
-                        review_post::Keyed::Post => self.submit_review_post(),
+                        review_post::Keyed::Post(submitting) => {
+                            self.queue_effect(Effect::PostReviewComments(submitting));
+                        }
                         review_post::Keyed::Yank(url) => {
                             if self.effects.has_room() {
                                 self.yank(Some(url));
@@ -9214,21 +9219,11 @@ impl App {
         }
     }
 
-    fn open_review_post(&mut self, on: Machine, page: PullPage, dir: Dir, now: SystemTime) {
+    fn open_review_post(&mut self, on: Machine, page: GitHubPullPage, dir: Dir, now: SystemTime) {
         let number = self.next_review_post();
         let (modal, inspecting) = ReviewPost::new(number, on, page, dir);
         self.give(self.pane.side(), Some(Over::ReviewPost(modal)), now);
         self.queue_effect(Effect::InspectReviewPost(inspecting));
-    }
-
-    fn submit_review_post(&mut self) {
-        let Some(Over::ReviewPost(post)) = &mut self.over else {
-            unreachable!("submit_review_post is only called while Over::ReviewPost is active");
-        };
-        let submitting = post
-            .start_post()
-            .expect("Keyed::Post only fires from Stage::Confirm");
-        self.queue_effect(Effect::PostReviewComments(submitting));
     }
 
     fn take_dictation_target(&mut self) -> Option<Where> {
@@ -21705,8 +21700,7 @@ diff --git a/src/lib.rs b/src/lib.rs
     fn closed_review_post_modal_still_notifies_save_warning_and_head_moved() {
         let mut app = App::new(100, 24);
         let now = Moment::now();
-        let page = lune_protocol::github::PullPage::parse("https://github.com/acme/widget/pull/42")
-            .unwrap();
+        let page = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
         let sha_a =
             lune_domain::flows::GitOid::parse("0123456789abcdef0123456789abcdef01234567").unwrap();
         let sha_b =
@@ -21716,10 +21710,9 @@ diff --git a/src/lib.rs b/src/lib.rs
             Event::ReviewPostSubmitted {
                 number: ReviewPostId::of(1),
                 page: page.clone(),
-                outcome: Ok(ReviewPostOutcome::HeadMoved {
-                    reviewed_head: sha_a.clone(),
-                    live_head: sha_b,
-                }),
+                outcome: Ok(ReviewPostOutcome::HeadMoved(
+                    luned::review_post::MovedHead::new(sha_a.clone(), sha_b).unwrap(),
+                )),
             },
             now,
         );
@@ -21735,7 +21728,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "expected HeadMoved warning when modal is closed: {warnings:?}"
         );
 
-        let url = luned::review_post::ReviewLink::parse(
+        let url = luned::review_post::ReviewLink::parse_for_pull(
             "https://github.com/acme/widget/pull/42#pullrequestreview-12",
             &page,
         )
@@ -21745,13 +21738,18 @@ diff --git a/src/lib.rs b/src/lib.rs
                 number: ReviewPostId::of(2),
                 page: page.clone(),
                 outcome: Ok(ReviewPostOutcome::Posted(
-                    luned::review_post::PostedReview {
+                    luned::review_post::PostedReview::new(
                         page,
-                        reviewed_head: sha_a,
-                        review_url: url,
-                        posted_count: 1,
-                        save_warning: Some("review.json could not be updated".to_owned()),
-                    },
+                        sha_a,
+                        url,
+                        luned::review_post::PostedCount::of(1).unwrap(),
+                        Some(
+                            luned::review_post::SaveWarning::parse(
+                                "review.json could not be updated",
+                            )
+                            .unwrap(),
+                        ),
+                    ),
                 )),
             },
             now,

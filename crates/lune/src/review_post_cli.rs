@@ -4,10 +4,11 @@ use std::process::ExitCode;
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
-use lune_domain::reviews::FINDINGS_MAX;
-use lune_protocol::github::PullPage;
+use lune_domain::reviews::ReportDigest;
+use lune_protocol::github::GitHubPullPage;
 use luned::review_post::{
-    self, InspectedReviewPost, PostOutcome, Unposted, parse_pull_link, short_sha,
+    self, InspectedReviewPost, PostHeadPolicy, PostOutcome, ReadyToPost, Unposted, parse_pull_link,
+    short_sha,
 };
 
 use crate::agreed;
@@ -75,8 +76,8 @@ pub fn run_with(
         input,
         prompt,
         out,
-        |reviewed_head, allow_outdated| {
-            review_post::post_at(state_dir, &page, cwd, reviewed_head, allow_outdated)
+        |reviewed_head, head_policy, digest| {
+            review_post::post_at(state_dir, &page, cwd, reviewed_head, head_policy, digest)
         },
     )
 }
@@ -86,40 +87,43 @@ fn run_inspected(
     input: &mut impl BufRead,
     prompt: &mut impl Write,
     out: &mut impl Write,
-    mut post: impl FnMut(&GitOid, bool) -> Result<PostOutcome, Unposted>,
+    mut post: impl FnMut(&GitOid, PostHeadPolicy, &ReportDigest) -> Result<PostOutcome, Unposted>,
 ) -> ExitCode {
-    let target = format!("{}{}", inspected.page.repository(), inspected.page.number());
-    assert!(inspected.candidates.len() <= FINDINGS_MAX);
-    if inspected.candidates.is_empty() {
-        let note = if inspected.already_posted > 0 {
-            format!(
-                "all {} comment finding(s) on {target} are already posted",
-                inspected.already_posted
-            )
-        } else if inspected.skipped > 0 {
-            format!(
-                "no unposted comment findings to post for {target} ({} skipped)",
-                inspected.skipped
-            )
-        } else {
-            format!("no unposted comment findings to post for {target}")
-        };
-        if writeln!(prompt, "{note}").is_err() {
-            return ExitCode::FAILURE;
+    let ready = match inspected {
+        InspectedReviewPost::NothingToPost { page, counts, .. } => {
+            let target = format!("{}{}", page.repository(), page.number());
+            let note = if counts.already_posted > 0 {
+                format!(
+                    "all {} comment finding(s) on {target} are already posted",
+                    counts.already_posted
+                )
+            } else if counts.skipped > 0 {
+                format!(
+                    "no unposted comment findings to post for {target} ({} skipped)",
+                    counts.skipped
+                )
+            } else {
+                format!("no unposted comment findings to post for {target}")
+            };
+            if writeln!(prompt, "{note}").is_err() {
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
         }
-        return ExitCode::SUCCESS;
-    }
+        InspectedReviewPost::Ready(ready) => ready,
+    };
 
-    if write_summary(prompt, inspected, &target).is_err() {
+    let target = format!("{}{}", ready.page().repository(), ready.page().number());
+    if write_summary(prompt, ready, &target).is_err() {
         return ExitCode::FAILURE;
     }
 
-    let count = inspected.candidates.len();
+    let count = ready.candidates().len();
     let noun = comment_noun(count);
-    let question = if inspected.head_moved() {
+    let question = if ready.head_moved() {
         format!(
             "Post {count} {noun} on {target} at reviewed commit {} anyway? [y/N] ",
-            short_sha(&inspected.reviewed_head)
+            short_sha(ready.reviewed_head())
         )
     } else {
         format!("Post {count} {noun} on {target}? [y/N] ")
@@ -137,30 +141,33 @@ fn run_inspected(
         }
     }
 
-    let allow_outdated = inspected.head_moved();
-    let outcome = post(&inspected.reviewed_head, allow_outdated);
+    let policy = ready.head().post_policy();
+    let outcome = post(ready.reviewed_head(), policy, ready.digest());
     let outcome = match outcome {
-        Ok(PostOutcome::HeadMoved {
-            reviewed_head,
-            live_head,
-        }) => {
-            assert!(
-                !allow_outdated,
-                "post with allow_outdated must not return HeadMoved"
-            );
-            assert_eq!(reviewed_head, inspected.reviewed_head);
-            assert_ne!(reviewed_head, live_head);
-            if write_head_moved_warning(prompt, &inspected.page, &reviewed_head, &live_head)
+        Ok(PostOutcome::HeadMoved(moved)) if policy == PostHeadPolicy::RequireCurrent => {
+            if moved.reviewed() != ready.reviewed_head() {
+                let _ = writeln!(
+                    prompt,
+                    "lune: review may have been posted: unexpected reviewed commit {}",
+                    moved.reviewed()
+                );
+                return ExitCode::FAILURE;
+            }
+            if write_head_moved_warning(prompt, ready.page(), moved.reviewed(), moved.live())
                 .is_err()
             {
                 return ExitCode::FAILURE;
             }
             let retry_question = format!(
                 "Post {count} {noun} on {target} at reviewed commit {} anyway? [y/N] ",
-                short_sha(&reviewed_head)
+                short_sha(moved.reviewed())
             );
             match ask_yes_no(prompt, input, &retry_question) {
-                Ok(true) => post(&reviewed_head, true),
+                Ok(true) => post(
+                    moved.reviewed(),
+                    PostHeadPolicy::AllowOutdated,
+                    ready.digest(),
+                ),
                 Ok(false) => {
                     let _ = writeln!(prompt, "cancelled; nothing posted");
                     return ExitCode::FAILURE;
@@ -176,15 +183,14 @@ fn run_inspected(
 
     match outcome {
         Ok(PostOutcome::Posted(posted)) => {
-            assert_eq!(posted.page, inspected.page);
-            assert!(posted.posted_count > 0);
+            assert_eq!(posted.page(), ready.page());
             let mut failed = false;
-            if let Some(warning) = posted.save_warning
+            if let Some(warning) = posted.save_warning()
                 && writeln!(prompt, "lune: warning: {warning}").is_err()
             {
                 failed = true;
             }
-            if let Err(error) = writeln!(out, "{}", posted.review_url.url()) {
+            if let Err(error) = writeln!(out, "{}", posted.review_url().url()) {
                 let _ = writeln!(prompt, "lune: stdout does not write: {error}");
                 return ExitCode::FAILURE;
             }
@@ -194,10 +200,17 @@ fn run_inspected(
                 ExitCode::SUCCESS
             }
         }
-        Ok(PostOutcome::HeadMoved { .. }) => {
+        Ok(PostOutcome::HeadMoved(_)) => {
             let _ = writeln!(
                 prompt,
                 "lune: review could not be posted because pull request head moved"
+            );
+            ExitCode::FAILURE
+        }
+        Ok(PostOutcome::Changed) => {
+            let _ = writeln!(
+                prompt,
+                "lune: review.json changed while waiting for confirmation; re-run to review the updated comments (every finding remains unposted)"
             );
             ExitCode::FAILURE
         }
@@ -218,7 +231,7 @@ fn comment_noun(count: usize) -> &'static str {
 
 fn write_head_moved_warning(
     prompt: &mut impl Write,
-    page: &PullPage,
+    page: &GitHubPullPage,
     reviewed_head: &GitOid,
     live_head: &GitOid,
 ) -> Result<(), String> {
@@ -242,28 +255,24 @@ fn write_head_moved_warning(
         .map_err(|error| format!("output does not write: {error}"))
 }
 
-fn write_summary(
-    prompt: &mut impl Write,
-    inspected: &InspectedReviewPost,
-    target: &str,
-) -> Result<(), String> {
-    if inspected.head_moved() {
+fn write_summary(prompt: &mut impl Write, ready: &ReadyToPost, target: &str) -> Result<(), String> {
+    if ready.head_moved() {
         write_head_moved_warning(
             prompt,
-            &inspected.page,
-            &inspected.reviewed_head,
-            &inspected.live_head,
+            ready.page(),
+            ready.reviewed_head(),
+            ready.live_head(),
         )?;
     }
-    let count = inspected.candidates.len();
-    assert!(count <= FINDINGS_MAX);
+    let count = ready.candidates().len();
     let noun = comment_noun(count);
+    let counts = ready.counts();
     let mut extras = Vec::new();
-    if inspected.already_posted > 0 {
-        extras.push(format!("{} already posted", inspected.already_posted));
+    if counts.already_posted > 0 {
+        extras.push(format!("{} already posted", counts.already_posted));
     }
-    if inspected.skipped > 0 {
-        extras.push(format!("{} skipped", inspected.skipped));
+    if counts.skipped > 0 {
+        extras.push(format!("{} skipped", counts.skipped));
     }
     let extra_note = if extras.is_empty() {
         String::new()
@@ -273,20 +282,20 @@ fn write_summary(
     writeln!(
         prompt,
         "Will post {count} {noun} on {target} at commit {}{extra_note}:",
-        short_sha(&inspected.reviewed_head)
+        short_sha(ready.reviewed_head())
     )
     .map_err(|error| format!("output does not write: {error}"))?;
-    for (index, candidate) in inspected.candidates.iter().enumerate() {
-        let location = match candidate.start_line {
-            Some(start) => format!("{}:{start}-{}", candidate.path, candidate.line),
-            None => format!("{}:{}", candidate.path, candidate.line),
+    for (index, candidate) in ready.candidates().iter().enumerate() {
+        let location = match candidate.start_line() {
+            Some(start) => format!("{}:{start}-{}", candidate.path(), candidate.line()),
+            None => format!("{}:{}", candidate.path(), candidate.line()),
         };
         writeln!(
             prompt,
             "  {}. {location} [{}] — {}",
             index + 1,
-            candidate.side,
-            candidate.summary
+            candidate.side(),
+            candidate.summary()
         )
         .map_err(|error| format!("output does not write: {error}"))?;
     }
@@ -343,13 +352,19 @@ mod tests {
     use std::io::Cursor;
     use std::num::NonZeroU32;
 
-    use lune_domain::reviews::{DiffSide, FindingId, ReviewPath};
-    use luned::review_post::{PostCandidate, PostedReview, ReviewLink};
+    use lune_domain::reviews::{
+        CommentCounts, DiffSide, FindingBody, FindingId, FindingSummary, LineSpan, ReviewPath,
+    };
+    use luned::review_post::{
+        HeadState, MovedHead, PostCandidate, PostCandidates, PostedCount, PostedReview, ReviewLink,
+        SaveWarning,
+    };
 
     use super::*;
 
     const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
     const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     struct FailingWriter;
 
@@ -384,28 +399,38 @@ mod tests {
     }
 
     fn sample_inspected(reviewed: &str, live: &str) -> InspectedReviewPost {
-        let page = PullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
-        InspectedReviewPost {
-            page,
-            reviewed_head: GitOid::parse(reviewed).unwrap(),
-            live_head: GitOid::parse(live).unwrap(),
-            candidates: vec![PostCandidate {
-                id: FindingId::parse("f1").unwrap(),
-                path: ReviewPath::parse("src/lib.rs").unwrap(),
-                line: NonZeroU32::new(10).unwrap(),
-                start_line: None,
-                side: DiffSide::Right,
-                summary: "check overflow".to_owned(),
-                body: "checked_add?".to_owned(),
-            }],
-            already_posted: 0,
-            skipped: 0,
-        }
+        let page = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let candidates = PostCandidates::new(vec![PostCandidate::new(
+            FindingId::parse("f1").unwrap(),
+            ReviewPath::parse("src/lib.rs").unwrap(),
+            LineSpan::Single(NonZeroU32::new(10).unwrap()),
+            DiffSide::Right,
+            FindingSummary::parse("check overflow").unwrap(),
+            FindingBody::parse("checked_add?").unwrap(),
+        )])
+        .unwrap();
+        InspectedReviewPost::Ready(
+            ReadyToPost::new(
+                page,
+                HeadState::of(
+                    GitOid::parse(reviewed).unwrap(),
+                    GitOid::parse(live).unwrap(),
+                ),
+                ReportDigest::parse(DIGEST_A).unwrap(),
+                candidates,
+                CommentCounts {
+                    already_posted: 0,
+                    skipped: 0,
+                },
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
     fn head_moved_race_prompts_again_and_retries_with_allow_outdated() {
         let inspected = sample_inspected(SHA_A, SHA_A);
+        let page = inspected.page().clone();
         let mut input = Cursor::new(b"y\ny\n".as_slice());
         let mut prompt = Vec::new();
         let mut out = Vec::new();
@@ -417,21 +442,20 @@ mod tests {
             &mut input,
             &mut prompt,
             &mut out,
-            |head, allow| {
-                calls.push((head.as_str().to_owned(), allow));
+            |head, policy, _| {
+                calls.push((head.as_str().to_owned(), policy));
                 if calls.len() == 1 {
-                    Ok(PostOutcome::HeadMoved {
-                        reviewed_head: head.clone(),
-                        live_head: GitOid::parse(SHA_B).unwrap(),
-                    })
+                    Ok(PostOutcome::HeadMoved(
+                        MovedHead::new(head.clone(), GitOid::parse(SHA_B).unwrap()).unwrap(),
+                    ))
                 } else {
-                    Ok(PostOutcome::Posted(PostedReview {
-                        page: inspected.page.clone(),
-                        reviewed_head: head.clone(),
-                        review_url: ReviewLink::parse(url, &inspected.page).unwrap(),
-                        posted_count: 1,
-                        save_warning: None,
-                    }))
+                    Ok(PostOutcome::Posted(PostedReview::new(
+                        page.clone(),
+                        head.clone(),
+                        ReviewLink::parse_for_pull(url, &page).unwrap(),
+                        PostedCount::of(1).unwrap(),
+                        None,
+                    )))
                 }
             },
         );
@@ -439,7 +463,10 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(
             calls,
-            vec![(SHA_A.to_owned(), false), (SHA_A.to_owned(), true)]
+            vec![
+                (SHA_A.to_owned(), PostHeadPolicy::RequireCurrent),
+                (SHA_A.to_owned(), PostHeadPolicy::AllowOutdated),
+            ]
         );
         assert_eq!(String::from_utf8(out).unwrap().trim(), url);
         let prompt_text = String::from_utf8(prompt).unwrap();
@@ -447,17 +474,35 @@ mod tests {
     }
 
     #[test]
-    fn in_doubt_and_unwritable_save_warning_return_failure() {
+    fn in_doubt_changed_and_unwritable_save_warning_return_failure() {
         let inspected = sample_inspected(SHA_A, SHA_A);
+        let page = inspected.page().clone();
         let mut input = Cursor::new(b"y\n".as_slice());
         let mut prompt = Vec::new();
         let mut out = Vec::new();
-        let code = run_inspected(&inspected, &mut input, &mut prompt, &mut out, |_, _| {
+        let code = run_inspected(&inspected, &mut input, &mut prompt, &mut out, |_, _, _| {
             Err(Unposted::InDoubt("timeout".to_owned()))
         });
         assert_eq!(code, ExitCode::FAILURE);
         let text = String::from_utf8(prompt).unwrap();
         assert!(text.contains("review may have been posted"), "{text}");
+
+        let mut input_changed = Cursor::new(b"y\n".as_slice());
+        let mut prompt_changed = Vec::new();
+        let mut out_changed = Vec::new();
+        let changed_code = run_inspected(
+            &inspected,
+            &mut input_changed,
+            &mut prompt_changed,
+            &mut out_changed,
+            |_, _, _| Ok(PostOutcome::Changed),
+        );
+        assert_eq!(changed_code, ExitCode::FAILURE);
+        let changed_text = String::from_utf8(prompt_changed).unwrap();
+        assert!(
+            changed_text.contains("review.json changed"),
+            "{changed_text}"
+        );
 
         let mut input = Cursor::new(b"y\n".as_slice());
         let mut counting = FailAfter {
@@ -472,14 +517,14 @@ mod tests {
             &mut in_probe,
             &mut counting,
             &mut out_probe,
-            |head, _| {
-                Ok(PostOutcome::Posted(PostedReview {
-                    page: inspected.page.clone(),
-                    reviewed_head: head.clone(),
-                    review_url: ReviewLink::parse(url, &inspected.page).unwrap(),
-                    posted_count: 1,
-                    save_warning: Some("disk full".to_owned()),
-                }))
+            |head, _, _| {
+                Ok(PostOutcome::Posted(PostedReview::new(
+                    page.clone(),
+                    head.clone(),
+                    ReviewLink::parse_for_pull(url, &page).unwrap(),
+                    PostedCount::of(1).unwrap(),
+                    Some(SaveWarning::parse("disk full").unwrap()),
+                )))
             },
         );
         assert_eq!(ok_code, ExitCode::SUCCESS);
@@ -496,14 +541,14 @@ mod tests {
             &mut input,
             &mut fail_on_warning,
             &mut out_fail,
-            |head, _| {
-                Ok(PostOutcome::Posted(PostedReview {
-                    page: inspected.page.clone(),
-                    reviewed_head: head.clone(),
-                    review_url: ReviewLink::parse(url, &inspected.page).unwrap(),
-                    posted_count: 1,
-                    save_warning: Some("disk full".to_owned()),
-                }))
+            |head, _, _| {
+                Ok(PostOutcome::Posted(PostedReview::new(
+                    page.clone(),
+                    head.clone(),
+                    ReviewLink::parse_for_pull(url, &page).unwrap(),
+                    PostedCount::of(1).unwrap(),
+                    Some(SaveWarning::parse("disk full").unwrap()),
+                )))
             },
         );
         assert_eq!(fail_code, ExitCode::FAILURE);

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
+pub use lune_domain::reviews::ReviewLink;
 use lune_domain::reviews::{
-    CommentCounts, DiffSide, FINDING_BODY_BYTES_MAX, FINDING_SUMMARY_BYTES_MAX, FINDINGS_MAX,
-    FindingId, POSTED_URL_BYTES_MAX, REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewFinding,
+    CommentCounts, DiffSide, FINDINGS_MAX, FindingBody, FindingId, FindingSummary, LineSpan,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReportDigest, ReviewFinding,
     ReviewPath, ReviewReport, pr_reviews_dir, review_dir,
 };
-use lune_protocol::github::{PullPage, WorkNumber};
+use lune_protocol::github::{GitHubPullPage, PullPage, WorkNumber};
 use lune_protocol::status::RefusalScope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,8 +23,9 @@ use tempfile::Builder as TempFileBuilder;
 use tonic::Code;
 
 use crate::api::{
-    InspectReviewPostRequest, InspectReviewPostResponse, On, PostReviewCommentsRequest,
-    PostReviewCommentsResponse, ReviewDiffSide, ReviewPostCandidate, post_review_comments_response,
+    InspectReviewPostRequest, InspectReviewPostResponse, On, PostHeadPolicy as ApiPostHeadPolicy,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, ReviewDiffSide, ReviewPostCandidate,
+    post_review_comments_response,
 };
 use crate::flows::store;
 use crate::links::Link;
@@ -72,105 +74,204 @@ pub fn short_sha(oid: &GitOid) -> &str {
     &raw[..SHORT_SHA_BYTES]
 }
 
-pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
+pub fn parse_pull_link(raw: &str) -> Result<GitHubPullPage, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("give a GitHub pull request link".to_owned());
     }
-    let page = PullPage::parse(trimmed)
-        .ok()
-        .or_else(|| {
-            let link = Link::parse(trimmed)?;
-            match link.label() {
-                WorkNumber::Pull(_) => link.pull_page(),
-                WorkNumber::Issue(_) => None,
-            }
-        })
-        .ok_or_else(|| format!("{trimmed:?} is not a GitHub pull request link"))?;
-    if !page.is_on_github() {
-        return Err(format!(
-            "only pull requests on github.com are reviewed, not {}",
-            page.url()
-        ));
+    if let Ok(page) = PullPage::parse(trimmed) {
+        return GitHubPullPage::of(page);
     }
-    Ok(page)
+    if let Some(link) = Link::parse(trimmed)
+        && let WorkNumber::Pull(_) = link.label()
+        && let Some(page) = link.pull_page()
+    {
+        return Ok(page);
+    }
+    Err(format!("{trimmed:?} is not a GitHub pull request link"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostHeadPolicy {
+    RequireCurrent,
+    AllowOutdated,
+}
+
+impl PostHeadPolicy {
+    #[must_use]
+    pub const fn to_api(self) -> ApiPostHeadPolicy {
+        match self {
+            PostHeadPolicy::RequireCurrent => ApiPostHeadPolicy::RequireCurrent,
+            PostHeadPolicy::AllowOutdated => ApiPostHeadPolicy::AllowOutdated,
+        }
+    }
+
+    pub fn of_api(raw: i32) -> Result<PostHeadPolicy, String> {
+        match ApiPostHeadPolicy::try_from(raw) {
+            Ok(ApiPostHeadPolicy::RequireCurrent) => Ok(PostHeadPolicy::RequireCurrent),
+            Ok(ApiPostHeadPolicy::AllowOutdated) => Ok(PostHeadPolicy::AllowOutdated),
+            Ok(ApiPostHeadPolicy::Unspecified) | Err(_) => {
+                Err(format!("unknown post head policy {raw}"))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewLink(String);
+pub struct MovedHead {
+    reviewed: GitOid,
+    live: GitOid,
+}
 
-impl ReviewLink {
-    pub fn parse(raw: &str, page: &PullPage) -> Result<ReviewLink, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("gh returned an empty review URL".to_owned());
+impl MovedHead {
+    pub fn new(reviewed: GitOid, live: GitOid) -> Result<MovedHead, String> {
+        if reviewed == live {
+            return Err("moved head requires distinct reviewed and live commits".to_owned());
         }
-        if trimmed.len() > POSTED_URL_BYTES_MAX {
-            return Err(format!("review URL exceeds {POSTED_URL_BYTES_MAX} bytes"));
-        }
-        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(format!(
-                "review URL {trimmed:?} contains invalid characters"
-            ));
-        }
-        let expected_prefix = page.url();
-        let matches_pull = trimmed == expected_prefix
-            || trimmed
-                .strip_prefix(expected_prefix)
-                .is_some_and(|rest| rest.starts_with('#') || rest.starts_with('/'));
-        if !matches_pull {
-            return Err(format!(
-                "gh returned review URL {trimmed:?}, which does not belong to {expected_prefix}"
-            ));
-        }
-        Ok(ReviewLink(trimmed.to_owned()))
+        Ok(MovedHead { reviewed, live })
     }
 
     #[must_use]
-    pub fn url(&self) -> &str {
-        &self.0
+    pub fn reviewed(&self) -> &GitOid {
+        &self.reviewed
+    }
+
+    #[must_use]
+    pub fn live(&self) -> &GitOid {
+        &self.live
     }
 }
 
-impl fmt::Display for ReviewLink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadState {
+    Current(GitOid),
+    Moved(MovedHead),
+}
+
+impl HeadState {
+    #[must_use]
+    pub fn of(reviewed: GitOid, live: GitOid) -> HeadState {
+        if reviewed == live {
+            HeadState::Current(reviewed)
+        } else {
+            HeadState::Moved(MovedHead { reviewed, live })
+        }
+    }
+
+    #[must_use]
+    pub fn reviewed_head(&self) -> &GitOid {
+        match self {
+            HeadState::Current(head) => head,
+            HeadState::Moved(moved) => moved.reviewed(),
+        }
+    }
+
+    #[must_use]
+    pub fn live_head(&self) -> &GitOid {
+        match self {
+            HeadState::Current(head) => head,
+            HeadState::Moved(moved) => moved.live(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_moved(&self) -> bool {
+        matches!(self, HeadState::Moved(_))
+    }
+
+    #[must_use]
+    pub const fn post_policy(&self) -> PostHeadPolicy {
+        match self {
+            HeadState::Current(_) => PostHeadPolicy::RequireCurrent,
+            HeadState::Moved(_) => PostHeadPolicy::AllowOutdated,
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostCandidate {
-    pub id: FindingId,
-    pub path: ReviewPath,
-    pub line: NonZeroU32,
-    pub start_line: Option<NonZeroU32>,
-    pub side: DiffSide,
-    pub summary: String,
-    pub body: String,
+    id: FindingId,
+    path: ReviewPath,
+    span: LineSpan,
+    side: DiffSide,
+    summary: FindingSummary,
+    body: FindingBody,
 }
 
 impl PostCandidate {
-    fn from_finding(finding: &ReviewFinding) -> Result<PostCandidate, String> {
+    #[must_use]
+    pub fn new(
+        id: FindingId,
+        path: ReviewPath,
+        span: LineSpan,
+        side: DiffSide,
+        summary: FindingSummary,
+        body: FindingBody,
+    ) -> PostCandidate {
+        PostCandidate {
+            id,
+            path,
+            span,
+            side,
+            summary,
+            body,
+        }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &FindingId {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &ReviewPath {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn span(&self) -> LineSpan {
+        self.span
+    }
+
+    #[must_use]
+    pub const fn line(&self) -> NonZeroU32 {
+        self.span.line()
+    }
+
+    #[must_use]
+    pub const fn start_line(&self) -> Option<NonZeroU32> {
+        self.span.start_line()
+    }
+
+    #[must_use]
+    pub const fn side(&self) -> DiffSide {
+        self.side
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &FindingSummary {
+        &self.summary
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &FindingBody {
+        &self.body
+    }
+
+    fn from_postable(finding: &ReviewFinding) -> PostCandidate {
         assert!(finding.is_postable());
         let body = finding
-            .body
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "finding {}: comment finding has no draft body",
-                    finding.id.as_str()
-                )
-            })?;
-        Ok(PostCandidate {
-            id: finding.id.clone(),
-            path: finding.path.clone(),
-            line: finding.line,
-            start_line: finding.start_line,
-            side: finding.side,
-            summary: finding.summary.clone(),
-            body: body.to_owned(),
-        })
+            .comment_body()
+            .expect("every postable finding is a comment with a body")
+            .clone();
+        PostCandidate {
+            id: finding.id().clone(),
+            path: finding.path().clone(),
+            span: finding.span(),
+            side: finding.side(),
+            summary: finding.summary().clone(),
+            body,
+        }
     }
 
     #[must_use]
@@ -178,54 +279,95 @@ impl PostCandidate {
         ReviewPostCandidate {
             id: self.id.as_str().to_owned(),
             path: self.path.as_str().to_owned(),
-            line: self.line.get(),
-            start_line: self.start_line.map(NonZeroU32::get),
+            line: self.span.line().get(),
+            start_line: self.span.start_line().map(NonZeroU32::get),
             side: diff_side_to_api(self.side).into(),
-            summary: self.summary.clone(),
-            body: self.body.clone(),
+            summary: self.summary.as_str().to_owned(),
+            body: self.body.as_str().to_owned(),
         }
     }
 
-    pub fn of_api(raw: ReviewPostCandidate) -> Result<PostCandidate, String> {
+    pub fn of_api(raw: &ReviewPostCandidate) -> Result<PostCandidate, String> {
         let id = FindingId::parse(&raw.id)?;
         let path = ReviewPath::parse(&raw.path)?;
         let line = NonZeroU32::new(raw.line)
             .ok_or_else(|| format!("candidate {id}: line must be positive"))?;
-        let start_line = match raw.start_line {
-            None => None,
-            Some(start) => {
-                let start = NonZeroU32::new(start)
-                    .ok_or_else(|| format!("candidate {id}: start_line must be positive"))?;
-                if start >= line {
-                    return Err(format!(
-                        "candidate {id}: start_line ({start}) must be less than line ({line})"
-                    ));
-                }
-                Some(start)
-            }
-        };
+        let start_line = raw
+            .start_line
+            .map(|start| {
+                NonZeroU32::new(start)
+                    .ok_or_else(|| format!("candidate {id}: start_line must be positive"))
+            })
+            .transpose()?;
+        let span =
+            LineSpan::of(line, start_line).map_err(|why| format!("candidate {id}: {why}"))?;
         let side = diff_side_of_api(raw.side)?;
-        if raw.summary.len() > FINDING_SUMMARY_BYTES_MAX
-            || raw.summary.trim().is_empty()
-            || raw.summary.as_bytes().contains(&0)
-        {
-            return Err(format!("candidate {id}: invalid summary"));
-        }
-        if raw.body.len() > FINDING_BODY_BYTES_MAX
-            || raw.body.trim().is_empty()
-            || raw.body.as_bytes().contains(&0)
-        {
-            return Err(format!("candidate {id}: invalid body"));
-        }
+        let summary =
+            FindingSummary::parse(&raw.summary).map_err(|why| format!("candidate {id}: {why}"))?;
+        let body = FindingBody::parse(&raw.body).map_err(|why| format!("candidate {id}: {why}"))?;
         Ok(PostCandidate {
             id,
             path,
-            line,
-            start_line,
+            span,
             side,
-            summary: raw.summary,
-            body: raw.body,
+            summary,
+            body,
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostCandidates(Vec<PostCandidate>);
+
+impl PostCandidates {
+    pub fn new(candidates: Vec<PostCandidate>) -> Result<PostCandidates, String> {
+        if candidates.is_empty() {
+            return Err("candidates must not be empty".to_owned());
+        }
+        if candidates.len() > FINDINGS_MAX {
+            return Err(format!(
+                "listed {} candidates, exceeding {FINDINGS_MAX}",
+                candidates.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for candidate in &candidates {
+            if !seen.insert(candidate.id().as_str()) {
+                return Err(format!(
+                    "duplicate candidate id {:?}",
+                    candidate.id().as_str()
+                ));
+            }
+        }
+        Ok(PostCandidates(candidates))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[PostCandidate] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, PostCandidate> {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a PostCandidates {
+    type Item = &'a PostCandidate;
+    type IntoIter = std::slice::Iter<'a, PostCandidate>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -246,18 +388,18 @@ fn diff_side_of_api(raw: i32) -> Result<DiffSide, String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inspection {
-    page: PullPage,
+    page: GitHubPullPage,
     dir: Option<Dir>,
 }
 
 impl Inspection {
     #[must_use]
-    pub fn new(page: PullPage, dir: Option<Dir>) -> Inspection {
+    pub fn new(page: GitHubPullPage, dir: Option<Dir>) -> Inspection {
         Inspection { page, dir }
     }
 
     #[must_use]
-    pub fn page(&self) -> &PullPage {
+    pub fn page(&self) -> &GitHubPullPage {
         &self.page
     }
 
@@ -292,110 +434,251 @@ impl Inspection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InspectedReviewPost {
-    pub page: PullPage,
-    pub reviewed_head: GitOid,
-    pub live_head: GitOid,
-    pub candidates: Vec<PostCandidate>,
-    pub already_posted: u32,
-    pub skipped: u32,
+pub struct ReadyToPost {
+    page: GitHubPullPage,
+    head: HeadState,
+    digest: ReportDigest,
+    candidates: PostCandidates,
+    counts: CommentCounts,
+}
+
+impl ReadyToPost {
+    pub fn new(
+        page: GitHubPullPage,
+        head: HeadState,
+        digest: ReportDigest,
+        candidates: PostCandidates,
+        counts: CommentCounts,
+    ) -> Result<ReadyToPost, String> {
+        validate_comment_totals(candidates.len(), counts)?;
+        Ok(ReadyToPost {
+            page,
+            head,
+            digest,
+            candidates,
+            counts,
+        })
+    }
+
+    #[must_use]
+    pub fn page(&self) -> &GitHubPullPage {
+        &self.page
+    }
+
+    #[must_use]
+    pub fn head(&self) -> &HeadState {
+        &self.head
+    }
+
+    #[must_use]
+    pub fn reviewed_head(&self) -> &GitOid {
+        self.head.reviewed_head()
+    }
+
+    #[must_use]
+    pub fn live_head(&self) -> &GitOid {
+        self.head.live_head()
+    }
+
+    #[must_use]
+    pub const fn head_moved(&self) -> bool {
+        self.head.is_moved()
+    }
+
+    #[must_use]
+    pub fn digest(&self) -> &ReportDigest {
+        &self.digest
+    }
+
+    #[must_use]
+    pub fn candidates(&self) -> &PostCandidates {
+        &self.candidates
+    }
+
+    #[must_use]
+    pub const fn counts(&self) -> CommentCounts {
+        self.counts
+    }
+
+    #[must_use]
+    pub fn submission(&self, dir: Option<Dir>) -> Submission {
+        Submission::new(
+            self.page.clone(),
+            dir,
+            self.reviewed_head().clone(),
+            self.head.post_policy(),
+            self.digest.clone(),
+        )
+    }
+
+    pub fn with_moved_head(mut self, moved: MovedHead) -> Result<ReadyToPost, String> {
+        if moved.reviewed() != self.reviewed_head() {
+            return Err(format!(
+                "moved head reviewed commit ({}) disagrees with {}",
+                moved.reviewed(),
+                self.reviewed_head()
+            ));
+        }
+        self.head = HeadState::Moved(moved);
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectedReviewPost {
+    NothingToPost {
+        page: GitHubPullPage,
+        head: HeadState,
+        digest: ReportDigest,
+        counts: CommentCounts,
+    },
+    Ready(ReadyToPost),
 }
 
 impl InspectedReviewPost {
     #[must_use]
-    pub fn head_moved(&self) -> bool {
-        self.reviewed_head != self.live_head
+    pub fn page(&self) -> &GitHubPullPage {
+        match self {
+            InspectedReviewPost::NothingToPost { page, .. } => page,
+            InspectedReviewPost::Ready(ready) => ready.page(),
+        }
+    }
+
+    #[must_use]
+    pub fn reviewed_head(&self) -> &GitOid {
+        match self {
+            InspectedReviewPost::NothingToPost { head, .. } => head.reviewed_head(),
+            InspectedReviewPost::Ready(ready) => ready.reviewed_head(),
+        }
+    }
+
+    #[must_use]
+    pub fn live_head(&self) -> &GitOid {
+        match self {
+            InspectedReviewPost::NothingToPost { head, .. } => head.live_head(),
+            InspectedReviewPost::Ready(ready) => ready.live_head(),
+        }
+    }
+
+    #[must_use]
+    pub const fn head_moved(&self) -> bool {
+        match self {
+            InspectedReviewPost::NothingToPost { head, .. } => head.is_moved(),
+            InspectedReviewPost::Ready(ready) => ready.head_moved(),
+        }
     }
 
     #[must_use]
     pub fn answer(self) -> InspectReviewPostResponse {
-        InspectReviewPostResponse {
-            reviewed_head: self.reviewed_head.to_string(),
-            live_head: self.live_head.to_string(),
-            candidates: self.candidates.iter().map(PostCandidate::to_api).collect(),
-            already_posted_count: self.already_posted,
-            skipped_count: self.skipped,
+        match self {
+            InspectedReviewPost::NothingToPost {
+                head,
+                digest,
+                counts,
+                ..
+            } => InspectReviewPostResponse {
+                reviewed_head: head.reviewed_head().to_string(),
+                live_head: head.live_head().to_string(),
+                candidates: Vec::new(),
+                already_posted_count: counts.already_posted,
+                skipped_count: counts.skipped,
+                report_digest: digest.to_string(),
+            },
+            InspectedReviewPost::Ready(ready) => InspectReviewPostResponse {
+                reviewed_head: ready.reviewed_head().to_string(),
+                live_head: ready.live_head().to_string(),
+                candidates: ready.candidates.iter().map(PostCandidate::to_api).collect(),
+                already_posted_count: ready.counts.already_posted,
+                skipped_count: ready.counts.skipped,
+                report_digest: ready.digest.to_string(),
+            },
         }
     }
 
     pub fn of(
-        page: PullPage,
-        response: InspectReviewPostResponse,
+        page: GitHubPullPage,
+        response: &InspectReviewPostResponse,
     ) -> Result<InspectedReviewPost, String> {
         let reviewed_head = GitOid::parse(&response.reviewed_head)
             .map_err(|why| format!("reviewed_head: {why}"))?;
         let live_head =
             GitOid::parse(&response.live_head).map_err(|why| format!("live_head: {why}"))?;
-        if response.candidates.len() > FINDINGS_MAX {
-            return Err(format!(
-                "luned listed {} candidates, exceeding {FINDINGS_MAX}",
-                response.candidates.len()
-            ));
-        }
-        let already_posted = usize::try_from(response.already_posted_count)
-            .map_err(|_| "already_posted_count out of range".to_owned())?;
-        let skipped = usize::try_from(response.skipped_count)
-            .map_err(|_| "skipped_count out of range".to_owned())?;
-        let total_comments = response
-            .candidates
-            .len()
-            .saturating_add(already_posted)
-            .saturating_add(skipped);
-        if total_comments > FINDINGS_MAX {
-            return Err(format!(
-                "luned reported {total_comments} comment findings, exceeding {FINDINGS_MAX}"
-            ));
-        }
-        let mut seen = BTreeSet::new();
-        let mut candidates = Vec::with_capacity(response.candidates.len());
-        for raw in response.candidates {
-            let candidate = PostCandidate::of_api(raw)?;
-            if !seen.insert(candidate.id.clone()) {
-                return Err(format!(
-                    "luned listed duplicate candidate id {:?}",
-                    candidate.id.as_str()
-                ));
-            }
-            candidates.push(candidate);
-        }
-        assert!(candidates.len() <= FINDINGS_MAX);
-        Ok(InspectedReviewPost {
-            page,
-            reviewed_head,
-            live_head,
-            candidates,
+        let digest = ReportDigest::parse(&response.report_digest)
+            .map_err(|why| format!("report_digest: {why}"))?;
+        let head = HeadState::of(reviewed_head, live_head);
+        let counts = CommentCounts {
             already_posted: response.already_posted_count,
             skipped: response.skipped_count,
-        })
+        };
+        validate_comment_totals(response.candidates.len(), counts)?;
+        if response.candidates.is_empty() {
+            return Ok(InspectedReviewPost::NothingToPost {
+                page,
+                head,
+                digest,
+                counts,
+            });
+        }
+        let mut decoded = Vec::with_capacity(response.candidates.len());
+        for raw in &response.candidates {
+            decoded.push(PostCandidate::of_api(raw)?);
+        }
+        let candidates = PostCandidates::new(decoded).map_err(|why| format!("luned {why}"))?;
+        let ready = ReadyToPost::new(page, head, digest, candidates, counts)?;
+        Ok(InspectedReviewPost::Ready(ready))
     }
+}
+
+fn validate_comment_totals(candidates_len: usize, counts: CommentCounts) -> Result<(), String> {
+    if candidates_len > FINDINGS_MAX {
+        return Err(format!(
+            "luned listed {candidates_len} candidates, exceeding {FINDINGS_MAX}"
+        ));
+    }
+    let already_posted = usize::try_from(counts.already_posted)
+        .map_err(|_| "already_posted_count out of range".to_owned())?;
+    let skipped =
+        usize::try_from(counts.skipped).map_err(|_| "skipped_count out of range".to_owned())?;
+    let total_comments = candidates_len
+        .saturating_add(already_posted)
+        .saturating_add(skipped);
+    if total_comments > FINDINGS_MAX {
+        return Err(format!(
+            "luned reported {total_comments} comment findings, exceeding {FINDINGS_MAX}"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Submission {
-    page: PullPage,
+    page: GitHubPullPage,
     dir: Option<Dir>,
     reviewed_head: GitOid,
-    allow_outdated: bool,
+    head_policy: PostHeadPolicy,
+    digest: ReportDigest,
 }
 
 impl Submission {
     #[must_use]
     pub fn new(
-        page: PullPage,
+        page: GitHubPullPage,
         dir: Option<Dir>,
         reviewed_head: GitOid,
-        allow_outdated: bool,
+        head_policy: PostHeadPolicy,
+        digest: ReportDigest,
     ) -> Submission {
         Submission {
             page,
             dir,
             reviewed_head,
-            allow_outdated,
+            head_policy,
+            digest,
         }
     }
 
     #[must_use]
-    pub fn page(&self) -> &PullPage {
+    pub fn page(&self) -> &GitHubPullPage {
         &self.page
     }
 
@@ -405,8 +688,13 @@ impl Submission {
     }
 
     #[must_use]
-    pub const fn allow_outdated(&self) -> bool {
-        self.allow_outdated
+    pub const fn head_policy(&self) -> PostHeadPolicy {
+        self.head_policy
+    }
+
+    #[must_use]
+    pub fn digest(&self) -> &ReportDigest {
+        &self.digest
     }
 
     #[must_use]
@@ -416,7 +704,8 @@ impl Submission {
             url: self.page.url().to_owned(),
             dir: self.dir.as_ref().map(|dir| dir.as_str().to_owned()),
             reviewed_head: self.reviewed_head.as_str().to_owned(),
-            allow_outdated: self.allow_outdated,
+            head_policy: self.head_policy.to_api().into(),
+            report_digest: self.digest.as_str().to_owned(),
         }
     }
 
@@ -425,13 +714,17 @@ impl Submission {
         let dir = request.dir.map(|raw| Dir::parse(&raw)).transpose()?;
         let reviewed_head =
             GitOid::parse(&request.reviewed_head).map_err(|why| format!("reviewed_head: {why}"))?;
+        let head_policy = PostHeadPolicy::of_api(request.head_policy)?;
+        let digest = ReportDigest::parse(&request.report_digest)
+            .map_err(|why| format!("report_digest: {why}"))?;
         Ok((
             request.on,
             Submission {
                 page,
                 dir,
                 reviewed_head,
-                allow_outdated: request.allow_outdated,
+                head_policy,
+                digest,
             },
         ))
     }
@@ -443,27 +736,137 @@ impl Submission {
             &self.page,
             self.dir.as_ref(),
             &self.reviewed_head,
-            self.allow_outdated,
+            self.head_policy,
+            &self.digest,
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostedCount(NonZeroU32);
+
+impl PostedCount {
+    pub fn of(count: u32) -> Result<PostedCount, String> {
+        let non_zero =
+            NonZeroU32::new(count).ok_or_else(|| "luned reported 0 posted comments".to_owned())?;
+        if usize::try_from(count).is_ok_and(|n| n <= FINDINGS_MAX) {
+            Ok(PostedCount(non_zero))
+        } else {
+            Err(format!(
+                "luned reported {count} posted comments, exceeding {FINDINGS_MAX}"
+            ))
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveWarning(String);
+
+impl SaveWarning {
+    pub fn parse(raw: &str) -> Result<SaveWarning, String> {
+        if raw.trim().is_empty() {
+            return Err("save_warning must not be empty".to_owned());
+        }
+        if raw.len() > SAVE_WARNING_BYTES_MAX {
+            return Err(format!(
+                "save_warning exceeds {SAVE_WARNING_BYTES_MAX} bytes"
+            ));
+        }
+        if raw.as_bytes().contains(&0) {
+            return Err("save_warning must not contain NUL bytes".to_owned());
+        }
+        Ok(SaveWarning(raw.to_owned()))
+    }
+
+    fn clamped(text: &str) -> SaveWarning {
+        let cleaned = text.replace('\0', "\u{FFFD}");
+        let bounded = if cleaned.len() <= SAVE_WARNING_BYTES_MAX {
+            cleaned
+        } else {
+            let end = cleaned.floor_char_boundary(SAVE_WARNING_BYTES_MAX);
+            cleaned[..end].to_owned()
+        };
+        assert_ne!(bounded.trim(), "");
+        assert!(bounded.len() <= SAVE_WARNING_BYTES_MAX);
+        SaveWarning(bounded)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SaveWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostedReview {
-    pub page: PullPage,
-    pub reviewed_head: GitOid,
-    pub review_url: ReviewLink,
-    pub posted_count: u32,
-    pub save_warning: Option<String>,
+    page: GitHubPullPage,
+    reviewed_head: GitOid,
+    review_url: ReviewLink,
+    posted_count: PostedCount,
+    save_warning: Option<SaveWarning>,
+}
+
+impl PostedReview {
+    #[must_use]
+    pub fn new(
+        page: GitHubPullPage,
+        reviewed_head: GitOid,
+        review_url: ReviewLink,
+        posted_count: PostedCount,
+        save_warning: Option<SaveWarning>,
+    ) -> PostedReview {
+        assert!(review_url.belongs_to(&page));
+        PostedReview {
+            page,
+            reviewed_head,
+            review_url,
+            posted_count,
+            save_warning,
+        }
+    }
+
+    #[must_use]
+    pub fn page(&self) -> &GitHubPullPage {
+        &self.page
+    }
+
+    #[must_use]
+    pub fn reviewed_head(&self) -> &GitOid {
+        &self.reviewed_head
+    }
+
+    #[must_use]
+    pub fn review_url(&self) -> &ReviewLink {
+        &self.review_url
+    }
+
+    #[must_use]
+    pub const fn posted_count(&self) -> PostedCount {
+        self.posted_count
+    }
+
+    #[must_use]
+    pub fn save_warning(&self) -> Option<&SaveWarning> {
+        self.save_warning.as_ref()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PostOutcome {
     Posted(PostedReview),
-    HeadMoved {
-        reviewed_head: GitOid,
-        live_head: GitOid,
-    },
+    HeadMoved(MovedHead),
+    Changed,
 }
 
 impl PostOutcome {
@@ -474,62 +877,52 @@ impl PostOutcome {
                 outcome: Some(post_review_comments_response::Outcome::Posted(
                     post_review_comments_response::Posted {
                         review_url: posted.review_url.url().to_owned(),
-                        posted_count: posted.posted_count,
-                        save_warning: posted.save_warning,
+                        posted_count: posted.posted_count.get(),
+                        save_warning: posted.save_warning.map(|w| w.as_str().to_owned()),
                     },
                 )),
             },
-            PostOutcome::HeadMoved {
-                reviewed_head,
-                live_head,
-            } => PostReviewCommentsResponse {
+            PostOutcome::HeadMoved(moved) => PostReviewCommentsResponse {
                 outcome: Some(post_review_comments_response::Outcome::HeadMoved(
                     post_review_comments_response::HeadMoved {
-                        reviewed_head: reviewed_head.to_string(),
-                        live_head: live_head.to_string(),
+                        reviewed_head: moved.reviewed().to_string(),
+                        live_head: moved.live().to_string(),
                     },
                 )),
+            },
+            PostOutcome::Changed => PostReviewCommentsResponse {
+                outcome: Some(post_review_comments_response::Outcome::Changed(())),
             },
         }
     }
 
     pub fn of(
-        page: PullPage,
+        page: GitHubPullPage,
         reviewed_head: GitOid,
+        head_policy: PostHeadPolicy,
         response: PostReviewCommentsResponse,
     ) -> Result<PostOutcome, String> {
         match response.outcome {
             Some(post_review_comments_response::Outcome::Posted(posted)) => {
-                let review_url = ReviewLink::parse(&posted.review_url, &page)?;
-                if posted.posted_count == 0 {
-                    return Err("luned reported 0 posted comments".to_owned());
-                }
-                if usize::try_from(posted.posted_count).map_or(true, |count| count > FINDINGS_MAX) {
-                    return Err(format!(
-                        "luned reported {} posted comments, exceeding {FINDINGS_MAX}",
-                        posted.posted_count
-                    ));
-                }
-                let save_warning = match posted.save_warning {
-                    None => None,
-                    Some(warning) => {
-                        if warning.len() > SAVE_WARNING_BYTES_MAX {
-                            return Err(format!(
-                                "save_warning exceeds {SAVE_WARNING_BYTES_MAX} bytes"
-                            ));
-                        }
-                        Some(warning)
-                    }
-                };
-                Ok(PostOutcome::Posted(PostedReview {
+                let review_url = ReviewLink::parse_for_pull(&posted.review_url, &page)?;
+                let posted_count = PostedCount::of(posted.posted_count)?;
+                let save_warning = posted
+                    .save_warning
+                    .as_deref()
+                    .map(SaveWarning::parse)
+                    .transpose()?;
+                Ok(PostOutcome::Posted(PostedReview::new(
                     page,
                     reviewed_head,
                     review_url,
-                    posted_count: posted.posted_count,
+                    posted_count,
                     save_warning,
-                }))
+                )))
             }
             Some(post_review_comments_response::Outcome::HeadMoved(moved)) => {
+                if head_policy == PostHeadPolicy::AllowOutdated {
+                    return Err("luned reported head moved despite AllowOutdated policy".to_owned());
+                }
                 let returned_reviewed = GitOid::parse(&moved.reviewed_head)
                     .map_err(|why| format!("reviewed_head: {why}"))?;
                 let live_head =
@@ -539,14 +932,11 @@ impl PostOutcome {
                         "luned returned reviewed_head {returned_reviewed}, expected {reviewed_head}"
                     ));
                 }
-                if live_head == reviewed_head {
-                    return Err("luned reported head moved with identical commits".to_owned());
-                }
-                Ok(PostOutcome::HeadMoved {
-                    reviewed_head,
-                    live_head,
-                })
+                let moved = MovedHead::new(reviewed_head, live_head)
+                    .map_err(|_| "luned reported head moved with identical commits".to_owned())?;
+                Ok(PostOutcome::HeadMoved(moved))
             }
+            Some(post_review_comments_response::Outcome::Changed(())) => Ok(PostOutcome::Changed),
             None => Err("luned omitted PostReviewComments outcome".to_owned()),
         }
     }
@@ -580,7 +970,7 @@ impl fmt::Display for Unposted {
 
 pub fn inspect_at(
     state_dir: &Path,
-    page: &PullPage,
+    page: &GitHubPullPage,
     dir: Option<&Dir>,
 ) -> Result<InspectedReviewPost, String> {
     let wanted = Wanted::always();
@@ -591,7 +981,7 @@ pub fn inspect_at(
 #[must_use]
 pub fn inspect_at_while(
     state_dir: &Path,
-    page: &PullPage,
+    page: &GitHubPullPage,
     dir: Option<&Dir>,
     wanted: &Wanted,
 ) -> Option<Result<InspectedReviewPost, String>> {
@@ -604,45 +994,59 @@ pub fn inspect_at_while(
             Ok(found) => found,
             Err(why) => return Some(Err(why)),
         };
-    let mut candidates = Vec::new();
-    for finding in report.postable_comments() {
-        match PostCandidate::from_finding(finding) {
-            Ok(candidate) => candidates.push(candidate),
-            Err(why) => return Some(Err(why)),
-        }
+    if report.pending_post().is_some() {
+        return Some(Err(pending_post_message(page, &reviewed_head)));
     }
-    let CommentCounts {
-        already_posted,
-        skipped,
-    } = report.comment_counts();
-    assert!(candidates.len() <= FINDINGS_MAX);
-    Some(Ok(InspectedReviewPost {
-        page: page.clone(),
-        reviewed_head,
-        live_head,
-        candidates,
-        already_posted,
-        skipped,
-    }))
+    let head = HeadState::of(reviewed_head, live_head);
+    let digest = report.postable_digest();
+    let counts = report.comment_counts();
+    let candidates: Vec<PostCandidate> = report
+        .postable_comments()
+        .map(PostCandidate::from_postable)
+        .collect();
+    if candidates.is_empty() {
+        return Some(Ok(InspectedReviewPost::NothingToPost {
+            page: page.clone(),
+            head,
+            digest,
+            counts,
+        }));
+    }
+    let candidates = match PostCandidates::new(candidates) {
+        Ok(candidates) => candidates,
+        Err(why) => return Some(Err(why)),
+    };
+    match ReadyToPost::new(page.clone(), head, digest, candidates, counts) {
+        Ok(ready) => Some(Ok(InspectedReviewPost::Ready(ready))),
+        Err(why) => Some(Err(why)),
+    }
 }
 
 pub fn post_at(
     state_dir: &Path,
-    page: &PullPage,
+    page: &GitHubPullPage,
     dir: Option<&Dir>,
     reviewed_head: &GitOid,
-    allow_outdated: bool,
+    head_policy: PostHeadPolicy,
+    expected_digest: &ReportDigest,
 ) -> Result<PostOutcome, Unposted> {
-    let review_path = review_dir(state_dir, page, reviewed_head)
-        .map_err(Unposted::Refused)?
-        .join(REVIEW_JSON_FILE);
-    let report = read_review_report(&review_path, reviewed_head).map_err(Unposted::Refused)?;
+    let review_folder = review_dir(state_dir, page, reviewed_head).map_err(Unposted::Refused)?;
+    let review_path = review_folder.join(REVIEW_JSON_FILE);
+    let _lock = acquire_review_lock(&review_folder)?;
 
-    let mut postable = Vec::new();
-    for finding in report.postable_comments() {
-        let candidate = PostCandidate::from_finding(finding).map_err(Unposted::Refused)?;
-        postable.push(candidate);
+    let mut report =
+        read_review_report(&review_path, page, reviewed_head).map_err(Unposted::Refused)?;
+    if report.pending_post().is_some() {
+        return Err(Unposted::Refused(pending_post_message(page, reviewed_head)));
     }
+    if report.postable_digest() != *expected_digest {
+        return Ok(PostOutcome::Changed);
+    }
+
+    let postable: Vec<PostCandidate> = report
+        .postable_comments()
+        .map(PostCandidate::from_postable)
+        .collect();
     if postable.is_empty() {
         let CommentCounts { already_posted, .. } = report.comment_counts();
         let target = format!("{}{}", page.repository(), page.number());
@@ -654,13 +1058,10 @@ pub fn post_at(
         return Err(Unposted::Refused(why));
     }
 
-    if !allow_outdated {
+    if head_policy == PostHeadPolicy::RequireCurrent {
         let live_head = fetch_live_head(page, dir).map_err(Unposted::Refused)?;
-        if live_head != *reviewed_head {
-            return Ok(PostOutcome::HeadMoved {
-                reviewed_head: reviewed_head.clone(),
-                live_head,
-            });
+        if let Ok(moved) = MovedHead::new(reviewed_head.clone(), live_head) {
+            return Ok(PostOutcome::HeadMoved(moved));
         }
     }
 
@@ -681,8 +1082,27 @@ pub fn post_at(
             Unposted::Refused(format!("could not write review payload file: {error}"))
         })?;
 
-    let created = submit_review_file(page, dir, payload_file.path())?;
-    let review_url = ReviewLink::parse(&created.html_url, page).map_err(Unposted::InDoubt)?;
+    let finding_ids: Vec<FindingId> = postable.iter().map(|c| c.id().clone()).collect();
+    report.begin_post(finding_ids).map_err(Unposted::Refused)?;
+    write_review_report(&review_path, &report).map_err(Unposted::Refused)?;
+
+    let created = match submit_review_file(page, dir, payload_file.path()) {
+        Ok(created) => created,
+        Err(Unposted::Refused(why)) => {
+            report.clear_pending_post();
+            if let Err(clear_err) = write_review_report(&review_path, &report) {
+                log::say(&format!(
+                    "review post was refused ({why}), and clearing pending_post in {} failed: {clear_err}",
+                    review_path.display()
+                ));
+            }
+            return Err(Unposted::Refused(why));
+        }
+        Err(Unposted::InDoubt(why)) => return Err(Unposted::InDoubt(why)),
+    };
+
+    let review_url =
+        ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
 
     let matched_urls = match created.id {
         Some(review_id) => match fetch_review_comments(page, dir, review_id) {
@@ -699,30 +1119,68 @@ pub fn post_at(
     };
 
     assert_eq!(matched_urls.len(), postable.len());
-    let posted_count = u32::try_from(postable.len()).expect("postable count fits in u32");
+    let posted_count =
+        PostedCount::of(u32::try_from(postable.len()).expect("FINDINGS_MAX fits in u32"))
+            .expect("postable is non-empty and bounded by FINDINGS_MAX");
 
-    let save_warning =
-        match persist_posted_urls(&review_path, reviewed_head, &report, &matched_urls) {
-            Ok(()) => None,
-            Err(why) => {
-                log::say(&format!(
-                    "review posted at {}, but {} could not be updated: {why}",
-                    review_url.url(),
-                    review_path.display()
-                ));
-                Some(clamp_warning(&format!(
-                    "review posted, but review.json could not be updated: {why}"
-                )))
-            }
-        };
+    let save_warning = match persist_posted_urls(&review_path, page, reviewed_head, &matched_urls) {
+        Ok(()) => None,
+        Err(why) => {
+            log::say(&format!(
+                "review posted at {}, but {} could not be updated: {why}",
+                review_url.url(),
+                review_path.display()
+            ));
+            Some(SaveWarning::clamped(&format!(
+                "review posted, but review.json could not be updated: {why}"
+            )))
+        }
+    };
 
-    Ok(PostOutcome::Posted(PostedReview {
-        page: page.clone(),
-        reviewed_head: reviewed_head.clone(),
+    Ok(PostOutcome::Posted(PostedReview::new(
+        page.clone(),
+        reviewed_head.clone(),
         review_url,
         posted_count,
         save_warning,
-    }))
+    )))
+}
+
+fn acquire_review_lock(review_folder: &Path) -> Result<File, Unposted> {
+    if !review_folder.is_dir() {
+        return Err(Unposted::Refused(format!(
+            "{}: review folder not found",
+            review_folder.display()
+        )));
+    }
+    let lock_path = review_folder.join(REVIEW_LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| Unposted::Refused(format!("{}: {error}", lock_path.display())))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Unposted::Refused(
+            "another review post is already running for this commit".to_owned(),
+        )),
+        Err(TryLockError::Error(error)) => Err(Unposted::Refused(format!(
+            "{}: {error}",
+            lock_path.display()
+        ))),
+    }
+}
+
+fn pending_post_message(page: &GitHubPullPage, reviewed_head: &GitOid) -> String {
+    format!(
+        "a previous review post for {}{} ({}) ended in doubt; verify on {} and clear `pending_post` in review.json before posting again",
+        page.repository(),
+        page.number(),
+        short_sha(reviewed_head),
+        page.url(),
+    )
 }
 
 #[derive(Serialize)]
@@ -758,12 +1216,12 @@ fn build_review_payload<'a>(
     let comments = candidates
         .iter()
         .map(|candidate| ReviewCommentPayload {
-            path: candidate.path.as_str(),
-            start_line: candidate.start_line.map(NonZeroU32::get),
-            start_side: candidate.start_line.map(|_| candidate.side.as_str()),
-            line: candidate.line.get(),
-            side: candidate.side.as_str(),
-            body: candidate.body.as_str(),
+            path: candidate.path().as_str(),
+            start_line: candidate.start_line().map(NonZeroU32::get),
+            start_side: candidate.start_line().map(|_| candidate.side().as_str()),
+            line: candidate.line().get(),
+            side: candidate.side().as_str(),
+            body: candidate.body().as_str(),
         })
         .collect();
     ReviewPayload {
@@ -809,13 +1267,13 @@ fn gh_command(dir: Option<&Dir>) -> Command {
     gh
 }
 
-fn fetch_live_head(page: &PullPage, dir: Option<&Dir>) -> Result<GitOid, String> {
+fn fetch_live_head(page: &GitHubPullPage, dir: Option<&Dir>) -> Result<GitOid, String> {
     let wanted = Wanted::always();
     fetch_live_head_while(page, dir, &wanted).expect("Wanted::always never cancels")
 }
 
 fn fetch_live_head_while(
-    page: &PullPage,
+    page: &GitHubPullPage,
     dir: Option<&Dir>,
     wanted: &Wanted,
 ) -> Option<Result<GitOid, String>> {
@@ -854,7 +1312,7 @@ fn fetch_live_head_while(
 }
 
 fn submit_review_file(
-    page: &PullPage,
+    page: &GitHubPullPage,
     dir: Option<&Dir>,
     payload_path: &Path,
 ) -> Result<RawCreatedReview, Unposted> {
@@ -907,7 +1365,7 @@ fn submit_review_file(
 }
 
 fn fetch_review_comments(
-    page: &PullPage,
+    page: &GitHubPullPage,
     dir: Option<&Dir>,
     review_id: u64,
 ) -> Result<Vec<RawPostedComment>, String> {
@@ -969,9 +1427,9 @@ enum BodyMatch {
 fn match_comment_urls(
     candidates: &[PostCandidate],
     comments: &[RawPostedComment],
-    page: &PullPage,
+    page: &GitHubPullPage,
     review_url: &ReviewLink,
-) -> BTreeMap<FindingId, String> {
+) -> BTreeMap<FindingId, ReviewLink> {
     assert!(candidates.len() <= FINDINGS_MAX);
     assert!(comments.len() <= POSTED_COMMENTS_MAX);
     let mut used = vec![false; comments.len()];
@@ -980,69 +1438,63 @@ fn match_comment_urls(
     for candidate in candidates {
         if let Some(index) = find_comment_index(candidate, comments, &used, BodyMatch::Exact) {
             used[index] = true;
-            let url = match ReviewLink::parse(&comments[index].html_url, page) {
-                Ok(link) => link.url().to_owned(),
-                Err(why) => {
-                    log::say(&format!(
-                        "ignoring invalid posted comment URL for {}: {why}",
-                        candidate.id
-                    ));
-                    review_url.url().to_owned()
-                }
-            };
-            matched.insert(candidate.id.clone(), url);
+            let link =
+                parse_posted_comment_link(&comments[index].html_url, page, candidate, review_url);
+            matched.insert(candidate.id().clone(), link);
         }
     }
 
     for candidate in candidates {
-        if matched.contains_key(&candidate.id) {
+        if matched.contains_key(candidate.id()) {
             continue;
         }
         if let Some(index) =
             find_comment_index(candidate, comments, &used, BodyMatch::NormalizedNewlines)
         {
             used[index] = true;
-            let url = match ReviewLink::parse(&comments[index].html_url, page) {
-                Ok(link) => link.url().to_owned(),
-                Err(why) => {
-                    log::say(&format!(
-                        "ignoring invalid posted comment URL for {}: {why}",
-                        candidate.id
-                    ));
-                    review_url.url().to_owned()
-                }
-            };
-            matched.insert(candidate.id.clone(), url);
+            let link =
+                parse_posted_comment_link(&comments[index].html_url, page, candidate, review_url);
+            matched.insert(candidate.id().clone(), link);
         }
     }
 
     if matched.len() < candidates.len() && comments.len() == candidates.len() {
         for (index, candidate) in candidates.iter().enumerate() {
-            if matched.contains_key(&candidate.id) || used[index] {
+            if matched.contains_key(candidate.id()) || used[index] {
                 continue;
             }
             used[index] = true;
-            let url = match ReviewLink::parse(&comments[index].html_url, page) {
-                Ok(link) => link.url().to_owned(),
-                Err(why) => {
-                    log::say(&format!(
-                        "ignoring invalid posted comment URL for {}: {why}",
-                        candidate.id
-                    ));
-                    review_url.url().to_owned()
-                }
-            };
-            matched.insert(candidate.id.clone(), url);
+            let link =
+                parse_posted_comment_link(&comments[index].html_url, page, candidate, review_url);
+            matched.insert(candidate.id().clone(), link);
         }
     }
 
     for candidate in candidates {
         matched
-            .entry(candidate.id.clone())
-            .or_insert_with(|| review_url.url().to_owned());
+            .entry(candidate.id().clone())
+            .or_insert_with(|| review_url.clone());
     }
     assert_eq!(matched.len(), candidates.len());
     matched
+}
+
+fn parse_posted_comment_link(
+    raw: &str,
+    page: &GitHubPullPage,
+    candidate: &PostCandidate,
+    fallback: &ReviewLink,
+) -> ReviewLink {
+    match ReviewLink::parse_for_pull(raw, page) {
+        Ok(link) => link,
+        Err(why) => {
+            log::say(&format!(
+                "ignoring invalid posted comment URL for {}: {why}",
+                candidate.id()
+            ));
+            fallback.clone()
+        }
+    }
 }
 
 fn find_comment_index(
@@ -1053,13 +1505,13 @@ fn find_comment_index(
 ) -> Option<usize> {
     assert_eq!(comments.len(), used.len());
     assert!(comments.len() <= POSTED_COMMENTS_MAX);
-    let want_line = candidate.line.get();
-    let want_side = candidate.side.as_str();
+    let want_line = candidate.line().get();
+    let want_side = candidate.side().as_str();
     for (index, comment) in comments.iter().enumerate() {
         if used[index] {
             continue;
         }
-        if comment.path != candidate.path.as_str() {
+        if comment.path != candidate.path().as_str() {
             continue;
         }
         let line_matches =
@@ -1076,12 +1528,12 @@ fn find_comment_index(
                 if !side_matches {
                     continue;
                 }
-                if comment.body != candidate.body {
+                if comment.body != candidate.body().as_str() {
                     continue;
                 }
             }
             BodyMatch::NormalizedNewlines => {
-                if !bodies_match_normalized(&comment.body, &candidate.body) {
+                if !bodies_match_normalized(&comment.body, candidate.body().as_str()) {
                     continue;
                 }
             }
@@ -1105,22 +1557,22 @@ fn normalized_lines(text: &str) -> impl Iterator<Item = &str> {
 fn fallback_urls(
     candidates: &[PostCandidate],
     review_url: &ReviewLink,
-) -> BTreeMap<FindingId, String> {
+) -> BTreeMap<FindingId, ReviewLink> {
     candidates
         .iter()
-        .map(|candidate| (candidate.id.clone(), review_url.url().to_owned()))
+        .map(|candidate| (candidate.id().clone(), review_url.clone()))
         .collect()
 }
 
 fn locate_review_report(
     state_dir: &Path,
-    page: &PullPage,
+    page: &GitHubPullPage,
     live_head: &GitOid,
     dir: Option<&Dir>,
 ) -> Result<(GitOid, PathBuf, ReviewReport), String> {
     let pr_dir = pr_reviews_dir(state_dir, page)?;
     let live_path = review_dir(state_dir, page, live_head)?.join(REVIEW_JSON_FILE);
-    if let Some(report) = read_review_report_if_present(&live_path, live_head)? {
+    if let Some(report) = read_review_report_if_present(&live_path, page, live_head)? {
         return Ok((live_head.clone(), live_path, report));
     }
 
@@ -1129,7 +1581,7 @@ fn locate_review_report(
         && local_head != *live_head
     {
         let local_path = review_dir(state_dir, page, &local_head)?.join(REVIEW_JSON_FILE);
-        if let Some(report) = read_review_report_if_present(&local_path, &local_head)? {
+        if let Some(report) = read_review_report_if_present(&local_path, page, &local_head)? {
             return Ok((local_head, local_path, report));
         }
     }
@@ -1187,11 +1639,11 @@ fn locate_review_report(
     let Some((_, reviewed_head, path)) = best else {
         return Err(no_review_found(page));
     };
-    let report = read_review_report(&path, &reviewed_head)?;
+    let report = read_review_report(&path, page, &reviewed_head)?;
     Ok((reviewed_head, path, report))
 }
 
-fn no_review_found(page: &PullPage) -> String {
+fn no_review_found(page: &GitHubPullPage) -> String {
     format!(
         "no review found for {}{}; run `lune review {}` first",
         page.repository(),
@@ -1202,6 +1654,7 @@ fn no_review_found(page: &PullPage) -> String {
 
 fn read_review_report_if_present(
     path: &Path,
+    page: &GitHubPullPage,
     expected_head: &GitOid,
 ) -> Result<Option<ReviewReport>, String> {
     let Some(raw) = store::read_bounded(path, REVIEW_JSON_BYTES_MAX)? else {
@@ -1209,49 +1662,22 @@ fn read_review_report_if_present(
     };
     assert!(raw.len() <= REVIEW_JSON_BYTES_MAX);
     let report = ReviewReport::parse(&raw)?;
-    if report.head_sha != *expected_head {
-        return Err(format!(
-            "review.json head_sha ({}) does not match reviewed head ({expected_head})",
-            report.head_sha
-        ));
-    }
+    report.validate_for_pull(page, expected_head)?;
     Ok(Some(report))
 }
 
-fn read_review_report(path: &Path, expected_head: &GitOid) -> Result<ReviewReport, String> {
-    read_review_report_if_present(path, expected_head)?
+fn read_review_report(
+    path: &Path,
+    page: &GitHubPullPage,
+    expected_head: &GitOid,
+) -> Result<ReviewReport, String> {
+    read_review_report_if_present(path, page, expected_head)?
         .ok_or_else(|| format!("{}: file not found", path.display()))
 }
 
-fn persist_posted_urls(
-    path: &Path,
-    expected_head: &GitOid,
-    fallback: &ReviewReport,
-    posted_urls: &BTreeMap<FindingId, String>,
-) -> Result<(), String> {
-    assert!(!posted_urls.is_empty());
-    let mut report = match read_review_report_if_present(path, expected_head)? {
-        Some(existing) => existing,
-        None => fallback.clone(),
-    };
-    let mut updated = 0usize;
-    for finding in &mut report.findings {
-        if let Some(url) = posted_urls.get(&finding.id) {
-            finding.posted_url = Some(url.clone());
-            updated += 1;
-        }
-    }
-    if updated < posted_urls.len() {
-        log::say(&format!(
-            "{}: updated {updated} of {} posted findings (some ids were removed concurrently)",
-            path.display(),
-            posted_urls.len()
-        ));
-    }
-    report.validate_for_head(expected_head)?;
-    let encoded = serde_json::to_string_pretty(&report)
+fn write_review_report(path: &Path, report: &ReviewReport) -> Result<(), String> {
+    let mut content = serde_json::to_string_pretty(report)
         .map_err(|error| format!("could not encode review.json: {error}"))?;
-    let mut content = encoded;
     content.push('\n');
     store::write_atomic(
         path,
@@ -1259,6 +1685,26 @@ fn persist_posted_urls(
         REVIEW_JSON_BYTES_MAX,
         ".review.json.",
     )
+}
+
+fn persist_posted_urls(
+    path: &Path,
+    page: &GitHubPullPage,
+    expected_head: &GitOid,
+    posted_urls: &BTreeMap<FindingId, ReviewLink>,
+) -> Result<(), String> {
+    assert!(!posted_urls.is_empty());
+    let mut report = read_review_report(path, page, expected_head)?;
+    let updated = report.mark_posted(posted_urls)?;
+    if updated < posted_urls.len() {
+        log::say(&format!(
+            "{}: updated {updated} of {} posted findings (some ids were removed concurrently)",
+            path.display(),
+            posted_urls.len()
+        ));
+    }
+    report.validate_for_pull(page, expected_head)?;
+    write_review_report(path, &report)
 }
 
 #[derive(Clone, Copy)]
@@ -1345,16 +1791,6 @@ fn unrun(program: &str, command: &Command, error: &io::Error) -> String {
     }
 }
 
-fn clamp_warning(text: &str) -> String {
-    if text.len() <= SAVE_WARNING_BYTES_MAX {
-        return text.to_owned();
-    }
-    let end = text.floor_char_boundary(SAVE_WARNING_BYTES_MAX);
-    let clamped = &text[..end];
-    assert!(clamped.len() <= SAVE_WARNING_BYTES_MAX);
-    clamped.to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
@@ -1363,9 +1799,10 @@ mod tests {
 
     const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
     const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn sample_page() -> PullPage {
-        PullPage::parse("https://github.com/acme/widget/pull/42").unwrap()
+    fn sample_page() -> GitHubPullPage {
+        GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap()
     }
 
     fn sample_candidate(
@@ -1376,15 +1813,19 @@ mod tests {
         side: DiffSide,
         body: &str,
     ) -> PostCandidate {
-        PostCandidate {
-            id: FindingId::parse(id).unwrap(),
-            path: ReviewPath::parse(path).unwrap(),
-            line: NonZeroU32::new(line).unwrap(),
-            start_line: start.map(|n| NonZeroU32::new(n).unwrap()),
+        let span = LineSpan::of(
+            NonZeroU32::new(line).unwrap(),
+            start.map(|n| NonZeroU32::new(n).unwrap()),
+        )
+        .unwrap();
+        PostCandidate::new(
+            FindingId::parse(id).unwrap(),
+            ReviewPath::parse(path).unwrap(),
+            span,
             side,
-            summary: format!("summary for {id}"),
-            body: body.to_owned(),
-        }
+            FindingSummary::parse(&format!("summary for {id}")).unwrap(),
+            FindingBody::parse(body).unwrap(),
+        )
     }
 
     #[test]
@@ -1406,28 +1847,28 @@ mod tests {
     fn validates_review_and_comment_urls_against_target_pull_request() {
         let page = sample_page();
         assert!(
-            ReviewLink::parse(
+            ReviewLink::parse_for_pull(
                 "https://github.com/acme/widget/pull/42#pullrequestreview-10",
                 &page
             )
             .is_ok()
         );
         assert!(
-            ReviewLink::parse(
+            ReviewLink::parse_for_pull(
                 "https://github.com/acme/widget/pull/42#discussion_r999",
                 &page
             )
             .is_ok()
         );
         assert!(
-            ReviewLink::parse(
+            ReviewLink::parse_for_pull(
                 "https://github.com/acme/widget/pull/420#pullrequestreview-10",
                 &page
             )
             .is_err()
         );
         assert!(
-            ReviewLink::parse(
+            ReviewLink::parse_for_pull(
                 "https://evil.example/acme/widget/pull/42#pullrequestreview-10",
                 &page
             )
@@ -1470,7 +1911,7 @@ mod tests {
     #[test]
     fn parses_paginated_comments_and_matches_urls_with_fallback() {
         let page = sample_page();
-        let review_url = ReviewLink::parse(
+        let review_url = ReviewLink::parse_for_pull(
             "https://github.com/acme/widget/pull/42#pullrequestreview-5",
             &page,
         )
@@ -1491,19 +1932,19 @@ mod tests {
         assert_eq!(
             matched
                 .get(&FindingId::parse("f1").unwrap())
-                .map(String::as_str),
+                .map(ReviewLink::url),
             Some("https://github.com/acme/widget/pull/42#discussion_r1")
         );
         assert_eq!(
             matched
                 .get(&FindingId::parse("f2").unwrap())
-                .map(String::as_str),
+                .map(ReviewLink::url),
             Some("https://github.com/acme/widget/pull/42#discussion_r2")
         );
         assert_eq!(
             matched
                 .get(&FindingId::parse("f3").unwrap())
-                .map(String::as_str),
+                .map(ReviewLink::url),
             Some(review_url.url())
         );
     }
@@ -1530,61 +1971,98 @@ mod tests {
         let page = sample_page();
         let sha_a = GitOid::parse(SHA_A).unwrap();
         let sha_b = GitOid::parse(SHA_B).unwrap();
-        let inspected = InspectedReviewPost {
-            page: page.clone(),
-            reviewed_head: sha_a.clone(),
-            live_head: sha_b.clone(),
-            candidates: vec![sample_candidate(
+        let digest = ReportDigest::parse(DIGEST_A).unwrap();
+        let ready = ReadyToPost::new(
+            page.clone(),
+            HeadState::of(sha_a.clone(), sha_b.clone()),
+            digest,
+            PostCandidates::new(vec![sample_candidate(
                 "f1",
                 "src/a.rs",
                 42,
                 None,
                 DiffSide::Right,
                 "check this",
-            )],
-            already_posted: 1,
-            skipped: 2,
-        };
+            )])
+            .unwrap(),
+            CommentCounts {
+                already_posted: 1,
+                skipped: 2,
+            },
+        )
+        .unwrap();
+        let inspected = InspectedReviewPost::Ready(ready);
         assert!(inspected.head_moved());
-        let decoded = InspectedReviewPost::of(page.clone(), inspected.clone().answer()).unwrap();
+        let decoded = InspectedReviewPost::of(page.clone(), &inspected.clone().answer()).unwrap();
         assert_eq!(decoded, inspected);
 
-        let moved = PostOutcome::HeadMoved {
-            reviewed_head: sha_a.clone(),
-            live_head: sha_b,
-        };
-        let decoded_moved =
-            PostOutcome::of(page.clone(), sha_a.clone(), moved.clone().answer()).unwrap();
+        let moved = PostOutcome::HeadMoved(MovedHead::new(sha_a.clone(), sha_b).unwrap());
+        let decoded_moved = PostOutcome::of(
+            page.clone(),
+            sha_a.clone(),
+            PostHeadPolicy::RequireCurrent,
+            moved.clone().answer(),
+        )
+        .unwrap();
         assert_eq!(decoded_moved, moved);
 
-        let posted = PostOutcome::Posted(PostedReview {
-            page: page.clone(),
-            reviewed_head: sha_a.clone(),
-            review_url: ReviewLink::parse(
+        assert!(
+            PostOutcome::of(
+                page.clone(),
+                sha_a.clone(),
+                PostHeadPolicy::AllowOutdated,
+                moved.answer(),
+            )
+            .is_err(),
+            "AllowOutdated must reject HeadMoved on the wire"
+        );
+
+        let changed = PostOutcome::Changed;
+        assert_eq!(
+            PostOutcome::of(
+                page.clone(),
+                sha_a.clone(),
+                PostHeadPolicy::RequireCurrent,
+                changed.answer(),
+            )
+            .unwrap(),
+            PostOutcome::Changed
+        );
+
+        let posted = PostOutcome::Posted(PostedReview::new(
+            page.clone(),
+            sha_a.clone(),
+            ReviewLink::parse_for_pull(
                 "https://github.com/acme/widget/pull/42#pullrequestreview-99",
                 &page,
             )
             .unwrap(),
-            posted_count: 1,
-            save_warning: None,
-        });
-        let decoded_posted = PostOutcome::of(page, sha_a, posted.clone().answer()).unwrap();
+            PostedCount::of(1).unwrap(),
+            None,
+        ));
+        let decoded_posted = PostOutcome::of(
+            page,
+            sha_a,
+            PostHeadPolicy::RequireCurrent,
+            posted.clone().answer(),
+        )
+        .unwrap();
         assert_eq!(decoded_posted, posted);
     }
 
     #[test]
-    fn wire_validators_reject_nul_bytes_duplicate_ids_and_count_overflow() {
+    fn wire_validators_reject_nul_bytes_duplicate_ids_empty_warnings_and_count_overflow() {
         let page = sample_page();
         let sha_a = GitOid::parse(SHA_A).unwrap();
         let mut bad_candidate =
             sample_candidate("f1", "src/a.rs", 10, None, DiffSide::Right, "ok").to_api();
         bad_candidate.body = "bad\0body".to_owned();
-        assert!(PostCandidate::of_api(bad_candidate).is_err());
+        assert!(PostCandidate::of_api(&bad_candidate).is_err());
 
         let mut bad_side =
             sample_candidate("f1", "src/a.rs", 10, None, DiffSide::Right, "ok").to_api();
         bad_side.side = ReviewDiffSide::Unspecified.into();
-        assert!(PostCandidate::of_api(bad_side).is_err());
+        assert!(PostCandidate::of_api(&bad_side).is_err());
 
         let dup = InspectReviewPostResponse {
             reviewed_head: SHA_A.to_owned(),
@@ -1595,8 +2073,9 @@ mod tests {
             ],
             already_posted_count: 0,
             skipped_count: 0,
+            report_digest: DIGEST_A.to_owned(),
         };
-        assert!(InspectedReviewPost::of(page.clone(), dup).is_err());
+        assert!(InspectedReviewPost::of(page.clone(), &dup).is_err());
 
         let overflow_counts = InspectReviewPostResponse {
             reviewed_head: SHA_A.to_owned(),
@@ -1606,8 +2085,9 @@ mod tests {
             ],
             already_posted_count: u32::try_from(FINDINGS_MAX).unwrap(),
             skipped_count: 0,
+            report_digest: DIGEST_A.to_owned(),
         };
-        assert!(InspectedReviewPost::of(page.clone(), overflow_counts).is_err());
+        assert!(InspectedReviewPost::of(page.clone(), &overflow_counts).is_err());
 
         let huge_posted = PostReviewCommentsResponse {
             outcome: Some(post_review_comments_response::Outcome::Posted(
@@ -1619,7 +2099,29 @@ mod tests {
                 },
             )),
         };
-        assert!(PostOutcome::of(page, sha_a, huge_posted).is_err());
+        assert!(
+            PostOutcome::of(
+                page.clone(),
+                sha_a.clone(),
+                PostHeadPolicy::RequireCurrent,
+                huge_posted
+            )
+            .is_err()
+        );
+
+        let empty_warning = PostReviewCommentsResponse {
+            outcome: Some(post_review_comments_response::Outcome::Posted(
+                post_review_comments_response::Posted {
+                    review_url: "https://github.com/acme/widget/pull/42#pullrequestreview-99"
+                        .to_owned(),
+                    posted_count: 1,
+                    save_warning: Some("   ".to_owned()),
+                },
+            )),
+        };
+        assert!(
+            PostOutcome::of(page, sha_a, PostHeadPolicy::RequireCurrent, empty_warning).is_err()
+        );
     }
 
     #[test]
@@ -1632,7 +2134,7 @@ mod tests {
         );
 
         let page = sample_page();
-        let review_url = ReviewLink::parse(
+        let review_url = ReviewLink::parse_for_pull(
             "https://github.com/acme/widget/pull/42#pullrequestreview-5",
             &page,
         )
@@ -1663,34 +2165,94 @@ mod tests {
         assert_eq!(
             matched
                 .get(&FindingId::parse("f1").unwrap())
-                .map(String::as_str),
+                .map(ReviewLink::url),
             Some(review_url.url())
         );
         assert_eq!(
             matched
                 .get(&FindingId::parse("f2").unwrap())
-                .map(String::as_str),
+                .map(ReviewLink::url),
             Some("https://github.com/acme/widget/pull/42#discussion_r2")
         );
     }
 
     #[test]
-    fn persist_posted_urls_refuses_to_clobber_corrupted_review_json() {
+    fn persist_posted_urls_refuses_to_clobber_corrupted_or_deleted_review_json() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(REVIEW_JSON_FILE);
+        let page = sample_page();
         let sha = GitOid::parse(SHA_A).unwrap();
-        let fallback = ReviewReport::parse(&format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/a.rs","line":10,"side":"RIGHT","summary":"bug","body":"fix?"}}]}}"#
-        ))
-        .unwrap();
-        let corrupted = "{ user mid-edit";
-        fs::write(&path, corrupted).unwrap();
         let mut urls = BTreeMap::new();
         urls.insert(
             FindingId::parse("f1").unwrap(),
-            "https://github.com/acme/widget/pull/42#discussion_r1".to_owned(),
+            ReviewLink::parse_for_pull(
+                "https://github.com/acme/widget/pull/42#discussion_r1",
+                &page,
+            )
+            .unwrap(),
         );
-        assert!(persist_posted_urls(&path, &sha, &fallback, &urls).is_err());
+        assert!(persist_posted_urls(&path, &page, &sha, &urls).is_err());
+        assert!(!path.exists());
+
+        let corrupted = "{ user mid-edit";
+        fs::write(&path, corrupted).unwrap();
+        assert!(persist_posted_urls(&path, &page, &sha, &urls).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupted);
+    }
+
+    #[test]
+    fn post_at_enforces_lock_digest_cas_and_pending_post_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let folder = review_dir(dir.path(), &page, &sha).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let review_path = folder.join(REVIEW_JSON_FILE);
+        let raw = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/a.rs","line":10,"side":"RIGHT","summary":"bug","body":"fix?"}}]}}"#
+        );
+        fs::write(&review_path, &raw).unwrap();
+        let report = ReviewReport::parse(&raw).unwrap();
+        let digest = report.postable_digest();
+        let wrong_digest = ReportDigest::parse(DIGEST_A).unwrap();
+        assert_ne!(digest, wrong_digest);
+
+        let changed = post_at(
+            dir.path(),
+            &page,
+            None,
+            &sha,
+            PostHeadPolicy::AllowOutdated,
+            &wrong_digest,
+        )
+        .unwrap();
+        assert_eq!(changed, PostOutcome::Changed);
+
+        let held = acquire_review_lock(&folder).unwrap();
+        let locked = post_at(
+            dir.path(),
+            &page,
+            None,
+            &sha,
+            PostHeadPolicy::AllowOutdated,
+            &digest,
+        );
+        assert!(matches!(locked, Err(Unposted::Refused(why)) if why.contains("already running")));
+        drop(held);
+
+        let mut with_pending = report;
+        with_pending
+            .begin_post(vec![FindingId::parse("f1").unwrap()])
+            .unwrap();
+        write_review_report(&review_path, &with_pending).unwrap();
+        let blocked = post_at(
+            dir.path(),
+            &page,
+            None,
+            &sha,
+            PostHeadPolicy::AllowOutdated,
+            &digest,
+        );
+        assert!(matches!(blocked, Err(Unposted::Refused(why)) if why.contains("in doubt")));
     }
 }

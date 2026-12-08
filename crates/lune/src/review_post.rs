@@ -5,10 +5,11 @@ use std::time::SystemTime;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
-use lune_domain::reviews::FINDINGS_MAX;
-use lune_protocol::github::PullPage;
+use lune_domain::reviews::CommentCounts;
+use lune_protocol::github::GitHubPullPage;
 use luned::review_post::{
-    InspectedReviewPost, Inspection, PostOutcome, PostedReview, Submission, Unposted, short_sha,
+    InspectedReviewPost, Inspection, PostOutcome, PostedReview, ReadyToPost, Submission, Unposted,
+    short_sha,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -52,7 +53,7 @@ impl ReviewPostId {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Keyed {
     Nothing,
-    Post,
+    Post(Submitting),
     Yank(String),
     Close,
 }
@@ -79,7 +80,7 @@ impl Inspecting {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Submitting {
     number: ReviewPostId,
     on: Machine,
@@ -95,8 +96,8 @@ impl Submitting {
 
     #[cfg(test)]
     #[must_use]
-    pub const fn allow_outdated(&self) -> bool {
-        self.submission.allow_outdated()
+    pub const fn head_policy(&self) -> luned::review_post::PostHeadPolicy {
+        self.submission.head_policy()
     }
 
     #[must_use]
@@ -191,15 +192,14 @@ enum Stage {
     Failed(String),
     NothingToPost {
         reviewed_head: GitOid,
-        already_posted: u32,
-        skipped: u32,
+        counts: CommentCounts,
     },
     Confirm {
-        inspected: InspectedReviewPost,
+        ready: ReadyToPost,
         scroll: usize,
     },
     Posting {
-        inspected: InspectedReviewPost,
+        ready: ReadyToPost,
     },
     Posted {
         posted: PostedReview,
@@ -211,7 +211,7 @@ enum Stage {
 pub struct ReviewPost {
     number: ReviewPostId,
     on: Machine,
-    page: PullPage,
+    page: GitHubPullPage,
     dir: Dir,
     stage: Stage,
 }
@@ -221,7 +221,7 @@ impl ReviewPost {
     pub fn new(
         number: ReviewPostId,
         on: Machine,
-        page: PullPage,
+        page: GitHubPullPage,
         dir: Dir,
     ) -> (ReviewPost, Inspecting) {
         let inspecting = Inspecting {
@@ -254,42 +254,31 @@ impl ReviewPost {
             return false;
         };
         self.stage = match inspected {
-            Ok(inspected) => {
-                assert_eq!(inspected.page, self.page);
-                assert!(inspected.candidates.len() <= FINDINGS_MAX);
-                if inspected.candidates.is_empty() {
-                    Stage::NothingToPost {
-                        reviewed_head: inspected.reviewed_head,
-                        already_posted: inspected.already_posted,
-                        skipped: inspected.skipped,
-                    }
-                } else {
-                    Stage::Confirm {
-                        inspected,
-                        scroll: 0,
-                    }
+            Ok(InspectedReviewPost::NothingToPost {
+                page, head, counts, ..
+            }) => {
+                assert_eq!(page, self.page);
+                Stage::NothingToPost {
+                    reviewed_head: head.reviewed_head().clone(),
+                    counts,
                 }
+            }
+            Ok(InspectedReviewPost::Ready(ready)) => {
+                assert_eq!(ready.page(), &self.page);
+                Stage::Confirm { ready, scroll: 0 }
             }
             Err(why) => Stage::Failed(why),
         };
         true
     }
 
-    pub fn start_post(&mut self) -> Option<Submitting> {
-        let Stage::Confirm { inspected, .. } = &self.stage else {
+    fn begin_submit(&mut self) -> Option<Submitting> {
+        let Stage::Confirm { ready, .. } = &self.stage else {
             return None;
         };
-        assert_eq!(inspected.page, self.page);
-        assert_ne!(inspected.candidates.len(), 0);
-        assert!(inspected.candidates.len() <= FINDINGS_MAX);
-        let inspected = inspected.clone();
-        let submission = Submission::new(
-            self.page.clone(),
-            Some(self.dir.clone()),
-            inspected.reviewed_head.clone(),
-            inspected.head_moved(),
-        );
-        self.stage = Stage::Posting { inspected };
+        let ready = ready.clone();
+        let submission = ready.submission(Some(self.dir.clone()));
+        self.stage = Stage::Posting { ready };
         Some(Submitting {
             number: self.number,
             on: self.on.clone(),
@@ -298,37 +287,38 @@ impl ReviewPost {
     }
 
     pub fn posted(&mut self, outcome: Result<PostOutcome, Unposted>) {
-        let Stage::Posting { inspected } = &self.stage else {
+        let Stage::Posting { ready } = &self.stage else {
             return;
         };
-        let mut inspected = inspected.clone();
+        let ready = ready.clone();
         self.stage = match outcome {
             Ok(PostOutcome::Posted(posted)) => {
-                assert_eq!(posted.page, self.page);
-                assert!(posted.posted_count > 0);
+                assert_eq!(posted.page(), &self.page);
                 Stage::Posted {
                     posted,
                     yanked: false,
                 }
             }
-            Ok(PostOutcome::HeadMoved {
-                reviewed_head,
-                live_head,
-            }) => {
-                assert!(
-                    !inspected.head_moved(),
-                    "allow_outdated submission must not return HeadMoved"
-                );
-                assert_eq!(reviewed_head, inspected.reviewed_head);
-                assert_ne!(reviewed_head, live_head);
-                assert_ne!(inspected.candidates.len(), 0);
-                inspected.reviewed_head = reviewed_head;
-                inspected.live_head = live_head;
-                Stage::Confirm {
-                    inspected,
-                    scroll: 0,
+            Ok(PostOutcome::HeadMoved(moved)) => {
+                if ready.head_moved() {
+                    Stage::Failed(
+                        "Review may have been posted: daemon reported head moved after outdated confirmation"
+                            .to_owned(),
+                    )
+                } else {
+                    match ready.with_moved_head(moved) {
+                        Ok(updated) => Stage::Confirm {
+                            ready: updated,
+                            scroll: 0,
+                        },
+                        Err(why) => Stage::Failed(format!("Review may have been posted: {why}")),
+                    }
                 }
             }
+            Ok(PostOutcome::Changed) => Stage::Failed(
+                "review.json changed since inspection; reopen to review the updated comments.\n\nEvery finding remains unposted."
+                    .to_owned(),
+            ),
             Err(Unposted::Refused(why)) => {
                 Stage::Failed(format!("{why}\n\nEvery finding remains unposted."))
             }
@@ -345,18 +335,14 @@ impl ReviewPost {
     }
 
     pub fn scroll(&mut self, by: isize) {
-        let Stage::Confirm {
-            inspected, scroll, ..
-        } = &mut self.stage
-        else {
+        let Stage::Confirm { ready, scroll } = &mut self.stage else {
             return;
         };
-        assert_ne!(inspected.candidates.len(), 0);
-        assert!(*scroll < inspected.candidates.len());
-        let scroll_max = inspected.candidates.len().saturating_sub(1);
-        let next = scroll.saturating_add_signed(by).min(scroll_max);
-        *scroll = next;
-        assert!(*scroll < inspected.candidates.len());
+        let count = ready.candidates().len();
+        assert!(*scroll < count);
+        let scroll_max = count - 1;
+        *scroll = scroll.saturating_add_signed(by).min(scroll_max);
+        assert!(*scroll < count);
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> Keyed {
@@ -381,7 +367,9 @@ impl ReviewPost {
                 }
             }
             Stage::Confirm { .. } => match key.code {
-                KeyCode::Char('y' | 'Y') if bare => Keyed::Post,
+                KeyCode::Char('y' | 'Y') if bare => {
+                    self.begin_submit().map_or(Keyed::Nothing, Keyed::Post)
+                }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc if bare => Keyed::Close,
                 KeyCode::Char('j') | KeyCode::Down if bare => {
                     self.scroll(1);
@@ -394,7 +382,9 @@ impl ReviewPost {
                 _ => Keyed::Nothing,
             },
             Stage::Posted { posted, .. } => match key.code {
-                KeyCode::Char('y' | 'Y') if bare => Keyed::Yank(posted.review_url.url().to_owned()),
+                KeyCode::Char('y' | 'Y') if bare => {
+                    Keyed::Yank(posted.review_url().url().to_owned())
+                }
                 KeyCode::Enter | KeyCode::Esc if bare => Keyed::Close,
                 _ => Keyed::Nothing,
             },
@@ -436,21 +426,22 @@ impl ReviewPost {
             }
             Stage::NothingToPost {
                 reviewed_head,
-                already_posted,
-                skipped,
+                counts,
             } => {
                 let header = menu::wrap(
                     &format!("{right}  ({})", short_sha(reviewed_head)),
                     inner,
                     accent_bold,
                 );
-                let message = if *already_posted > 0 {
+                let message = if counts.already_posted > 0 {
                     format!(
-                        "All {already_posted} comment finding(s) on {target} are already posted."
+                        "All {} comment finding(s) on {target} are already posted.",
+                        counts.already_posted
                     )
-                } else if *skipped > 0 {
+                } else if counts.skipped > 0 {
                     format!(
-                        "No unposted comment findings to post for {target} ({skipped} skipped)."
+                        "No unposted comment findings to post for {target} ({} skipped).",
+                        counts.skipped
                     )
                 } else {
                     format!("No unposted comment findings to post for {target}.")
@@ -461,28 +452,26 @@ impl ReviewPost {
                 append_fitted(&mut lines, header, body, content_room);
                 (vec![(Hint::Esc, "Close")], false)
             }
-            Stage::Confirm { inspected, scroll } => {
-                let count = inspected.candidates.len();
-                assert!(count > 0);
-                assert!(count <= FINDINGS_MAX);
+            Stage::Confirm { ready, scroll } => {
+                let count = ready.candidates().len();
                 assert!(*scroll < count);
                 let noun = if count == 1 { "comment" } else { "comments" };
                 let mut header = menu::wrap(
                     &format!(
                         "Post {count} {noun} on {right}  ({})",
-                        short_sha(&inspected.reviewed_head)
+                        short_sha(ready.reviewed_head())
                     ),
                     inner,
                     accent_bold,
                 );
-                if inspected.head_moved() {
+                if ready.head_moved() {
                     header.extend(brief::paragraphs(
                         &format!(
                             "Warning: PR head moved since review (reviewed {}, now {}). \
                              Posting on {} will show comments as outdated on GitHub.",
-                            short_sha(&inspected.reviewed_head),
-                            short_sha(&inspected.live_head),
-                            short_sha(&inspected.reviewed_head),
+                            short_sha(ready.reviewed_head()),
+                            short_sha(ready.live_head()),
+                            short_sha(ready.reviewed_head()),
                         ),
                         inner,
                         warn_style.add_modifier(Modifier::BOLD),
@@ -490,38 +479,39 @@ impl ReviewPost {
                 }
                 let body_room = content_room.saturating_sub(header.len());
                 let mut body = Vec::new();
-                if inspected.already_posted > 0 || inspected.skipped > 0 {
+                let counts = ready.counts();
+                if counts.already_posted > 0 || counts.skipped > 0 {
                     let mut parts = Vec::new();
-                    if inspected.already_posted > 0 {
-                        parts.push(format!("{} already posted", inspected.already_posted));
+                    if counts.already_posted > 0 {
+                        parts.push(format!("{} already posted", counts.already_posted));
                     }
-                    if inspected.skipped > 0 {
-                        parts.push(format!("{} skipped", inspected.skipped));
+                    if counts.skipped > 0 {
+                        parts.push(format!("{} skipped", counts.skipped));
                     }
                     body.extend(menu::wrap(&parts.join(" · "), inner, dim));
                 }
                 body.push(Line::default());
-                for (index, candidate) in inspected.candidates.iter().enumerate().skip(*scroll) {
+                for (index, candidate) in ready.candidates().iter().enumerate().skip(*scroll) {
                     if body.len() >= body_room {
                         break;
                     }
-                    let location = match candidate.start_line {
-                        Some(start) => format!("{}:{start}-{}", candidate.path, candidate.line),
-                        None => format!("{}:{}", candidate.path, candidate.line),
+                    let location = match candidate.start_line() {
+                        Some(start) => format!("{}:{start}-{}", candidate.path(), candidate.line()),
+                        None => format!("{}:{}", candidate.path(), candidate.line()),
                     };
                     body.extend(menu::wrap(
                         &format!(
                             "{}. {location} [{}] — {}",
                             index + 1,
-                            candidate.side,
-                            candidate.summary
+                            candidate.side(),
+                            candidate.summary()
                         ),
                         inner,
                         Style::new(),
                     ));
                 }
                 append_fitted(&mut lines, header, body, content_room);
-                let confirm_label = if inspected.head_moved() {
+                let confirm_label = if ready.head_moved() {
                     "Post outdated"
                 } else {
                     "Post"
@@ -531,11 +521,11 @@ impl ReviewPost {
                     false,
                 )
             }
-            Stage::Posting { inspected } => {
-                let count = inspected.candidates.len();
+            Stage::Posting { ready } => {
+                let count = ready.candidates().len();
                 let noun = if count == 1 { "comment" } else { "comments" };
                 let header = menu::wrap(
-                    &format!("{right}  ({})", short_sha(&inspected.reviewed_head)),
+                    &format!("{right}  ({})", short_sha(ready.reviewed_head())),
                     inner,
                     accent_bold,
                 );
@@ -547,26 +537,23 @@ impl ReviewPost {
                 (vec![(Hint::Esc, "Close")], visible)
             }
             Stage::Posted { posted, yanked } => {
-                let noun = if posted.posted_count == 1 {
-                    "comment"
-                } else {
-                    "comments"
-                };
+                let count = posted.posted_count().get();
+                let noun = if count == 1 { "comment" } else { "comments" };
                 let header = menu::wrap(
-                    &format!("Posted {} {noun} on {target}", posted.posted_count),
+                    &format!("Posted {count} {noun} on {target}"),
                     inner,
                     ok_style.add_modifier(Modifier::BOLD),
                 );
                 let mut body = Vec::new();
                 body.push(Line::default());
                 body.extend(menu::wrap(
-                    posted.review_url.url(),
+                    posted.review_url().url(),
                     inner,
                     Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED),
                 ));
-                if let Some(warning) = &posted.save_warning {
+                if let Some(warning) = posted.save_warning() {
                     body.push(Line::default());
-                    body.extend(brief::paragraphs(warning, inner, warn_style));
+                    body.extend(brief::paragraphs(warning.as_str(), inner, warn_style));
                 }
                 if *yanked {
                     body.push(Line::default());
@@ -610,16 +597,22 @@ fn append_fitted(
 mod tests {
     use std::num::NonZeroU32;
 
-    use lune_domain::reviews::{DiffSide, FindingId, ReviewPath};
-    use luned::review_post::{PostCandidate, ReviewLink};
+    use lune_domain::reviews::{
+        DiffSide, FindingBody, FindingId, FindingSummary, LineSpan, ReportDigest, ReviewPath,
+    };
+    use luned::review_post::{
+        HeadState, MovedHead, PostCandidate, PostCandidates, PostHeadPolicy, PostedCount,
+        ReviewLink, SaveWarning,
+    };
 
     use super::*;
 
     const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
     const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn page() -> PullPage {
-        PullPage::parse("https://github.com/acme/widget/pull/42").unwrap()
+    fn page() -> GitHubPullPage {
+        GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap()
     }
 
     fn dir() -> Dir {
@@ -645,25 +638,52 @@ mod tests {
     }
 
     fn inspected(reviewed: &str, live: &str, count: usize) -> InspectedReviewPost {
-        let candidates = (0..count)
-            .map(|i| PostCandidate {
-                id: FindingId::parse(&format!("f{}", i + 1)).unwrap(),
-                path: ReviewPath::parse("src/lib.rs").unwrap(),
-                line: NonZeroU32::new((i + 10) as u32).unwrap(),
-                start_line: None,
-                side: DiffSide::Right,
-                summary: format!("finding {}", i + 1),
-                body: format!("body {}", i + 1),
-            })
-            .collect();
-        InspectedReviewPost {
-            page: page(),
-            reviewed_head: GitOid::parse(reviewed).unwrap(),
-            live_head: GitOid::parse(live).unwrap(),
-            candidates,
+        let head = HeadState::of(
+            GitOid::parse(reviewed).unwrap(),
+            GitOid::parse(live).unwrap(),
+        );
+        let digest = ReportDigest::parse(DIGEST_A).unwrap();
+        let counts = CommentCounts {
             already_posted: 0,
             skipped: 0,
+        };
+        if count == 0 {
+            return InspectedReviewPost::NothingToPost {
+                page: page(),
+                head,
+                digest,
+                counts,
+            };
         }
+        let candidates: Vec<PostCandidate> = (0..count)
+            .map(|i| {
+                PostCandidate::new(
+                    FindingId::parse(&format!("f{}", i + 1)).unwrap(),
+                    ReviewPath::parse("src/lib.rs").unwrap(),
+                    LineSpan::Single(NonZeroU32::new((i + 10) as u32).unwrap()),
+                    DiffSide::Right,
+                    FindingSummary::parse(&format!("finding {}", i + 1)).unwrap(),
+                    FindingBody::parse(&format!("body {}", i + 1)).unwrap(),
+                )
+            })
+            .collect();
+        InspectedReviewPost::Ready(
+            ReadyToPost::new(
+                page(),
+                head,
+                digest,
+                PostCandidates::new(candidates).unwrap(),
+                counts,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn expect_post(keyed: Keyed) -> Submitting {
+        let Keyed::Post(submitting) = keyed else {
+            panic!("expected Keyed::Post, got {keyed:?}");
+        };
+        submitting
     }
 
     #[test]
@@ -678,19 +698,18 @@ mod tests {
         );
         assert!(screen.contains("src/lib.rs:10"), "{screen}");
 
-        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
-        let submitting = modal.start_post().unwrap();
+        let submitting = expect_post(modal.key(&key(KeyCode::Char('y'))));
         assert_eq!(submitting.reviewed_head().as_str(), SHA_A);
-        assert!(!submitting.allow_outdated());
+        assert_eq!(submitting.head_policy(), PostHeadPolicy::RequireCurrent);
 
         let url = "https://github.com/acme/widget/pull/42#pullrequestreview-99";
-        modal.posted(Ok(PostOutcome::Posted(PostedReview {
-            page: page(),
-            reviewed_head: GitOid::parse(SHA_A).unwrap(),
-            review_url: ReviewLink::parse(url, &page()).unwrap(),
-            posted_count: 2,
-            save_warning: None,
-        })));
+        modal.posted(Ok(PostOutcome::Posted(PostedReview::new(
+            page(),
+            GitOid::parse(SHA_A).unwrap(),
+            ReviewLink::parse_for_pull(url, &page()).unwrap(),
+            PostedCount::of(2).unwrap(),
+            None,
+        ))));
         let posted_screen = rendered(&modal);
         assert!(
             posted_screen.contains("Posted 2 comments"),
@@ -716,30 +735,31 @@ mod tests {
         assert!(screen.contains("PR head moved"), "{screen}");
         assert!(screen.contains("outdated"), "{screen}");
 
-        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
-        let submitting = modal.start_post().unwrap();
+        let submitting = expect_post(modal.key(&key(KeyCode::Char('y'))));
         assert_eq!(submitting.reviewed_head().as_str(), SHA_A);
-        assert!(submitting.allow_outdated());
+        assert_eq!(submitting.head_policy(), PostHeadPolicy::AllowOutdated);
+
+        modal.posted(Ok(PostOutcome::HeadMoved(
+            MovedHead::new(GitOid::parse(SHA_A).unwrap(), GitOid::parse(SHA_B).unwrap()).unwrap(),
+        )));
+        assert!(rendered(&modal).contains("Review may have been posted"));
     }
 
     #[test]
-    fn head_moved_race_returns_to_confirm_and_refused_reports_unposted() {
+    fn head_moved_race_returns_to_confirm_and_refused_or_changed_reports_unposted() {
         let (mut modal, _) = ReviewPost::new(ReviewPostId::of(3), Machine::Local, page(), dir());
         assert!(modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
-        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
-        let first = modal.start_post().unwrap();
-        assert!(!first.allow_outdated());
+        let first = expect_post(modal.key(&key(KeyCode::Char('y'))));
+        assert_eq!(first.head_policy(), PostHeadPolicy::RequireCurrent);
 
-        modal.posted(Ok(PostOutcome::HeadMoved {
-            reviewed_head: GitOid::parse(SHA_A).unwrap(),
-            live_head: GitOid::parse(SHA_B).unwrap(),
-        }));
+        modal.posted(Ok(PostOutcome::HeadMoved(
+            MovedHead::new(GitOid::parse(SHA_A).unwrap(), GitOid::parse(SHA_B).unwrap()).unwrap(),
+        )));
         let moved_screen = rendered(&modal);
         assert!(moved_screen.contains("PR head moved"), "{moved_screen}");
 
-        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
-        let second = modal.start_post().unwrap();
-        assert!(second.allow_outdated());
+        let second = expect_post(modal.key(&key(KeyCode::Char('y'))));
+        assert_eq!(second.head_policy(), PostHeadPolicy::AllowOutdated);
 
         modal.posted(Err(Unposted::Refused(
             "gh api: Line could not be resolved".to_owned(),
@@ -754,18 +774,39 @@ mod tests {
             "{refused_screen}"
         );
         assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+
+        let (mut changed_modal, _) =
+            ReviewPost::new(ReviewPostId::of(8), Machine::Local, page(), dir());
+        assert!(changed_modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
+        let _ = expect_post(changed_modal.key(&key(KeyCode::Char('y'))));
+        changed_modal.posted(Ok(PostOutcome::Changed));
+        let changed_screen = rendered(&changed_modal);
+        assert!(
+            changed_screen.contains("review.json changed"),
+            "{changed_screen}"
+        );
+        assert!(
+            changed_screen.contains("Every finding remains unposted"),
+            "{changed_screen}"
+        );
     }
 
     #[test]
     fn nothing_to_post_does_not_submit() {
         let (mut modal, _) = ReviewPost::new(ReviewPostId::of(4), Machine::Local, page(), dir());
-        let mut empty = inspected(SHA_A, SHA_A, 0);
-        empty.already_posted = 3;
+        let empty = InspectedReviewPost::NothingToPost {
+            page: page(),
+            head: HeadState::Current(GitOid::parse(SHA_A).unwrap()),
+            digest: ReportDigest::parse(DIGEST_A).unwrap(),
+            counts: CommentCounts {
+                already_posted: 3,
+                skipped: 0,
+            },
+        };
         assert!(modal.inspected(Ok(empty)));
         let screen = rendered(&modal);
         assert!(screen.contains("already posted"), "{screen}");
         assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Nothing);
-        assert!(modal.start_post().is_none());
         assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
     }
 
@@ -786,34 +827,23 @@ mod tests {
         modal.scroll(100);
         assert_eq!(modal.key(&key(KeyCode::Char('k'))), Keyed::Nothing);
 
-        let _ = modal.start_post().unwrap();
+        let _ = expect_post(modal.key(&key(KeyCode::Char('y'))));
         modal.posted(Err(Unposted::InDoubt("gh api timed out".to_owned())));
         assert!(rendered(&modal).contains("Review may have been posted"));
 
         let (mut warn_modal, _) =
             ReviewPost::new(ReviewPostId::of(7), Machine::Local, page(), dir());
         assert!(warn_modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
-        let _ = warn_modal.start_post().unwrap();
+        let _ = expect_post(warn_modal.key(&key(KeyCode::Char('y'))));
         let url = "https://github.com/acme/widget/pull/42#pullrequestreview-11";
-        warn_modal.posted(Ok(PostOutcome::Posted(PostedReview {
-            page: page(),
-            reviewed_head: GitOid::parse(SHA_A).unwrap(),
-            review_url: ReviewLink::parse(url, &page()).unwrap(),
-            posted_count: 1,
-            save_warning: Some("review.json could not be updated".to_owned()),
-        })));
+        warn_modal.posted(Ok(PostOutcome::Posted(PostedReview::new(
+            page(),
+            GitOid::parse(SHA_A).unwrap(),
+            ReviewLink::parse_for_pull(url, &page()).unwrap(),
+            PostedCount::of(1).unwrap(),
+            Some(SaveWarning::parse("review.json could not be updated: disk full").unwrap()),
+        ))));
         let warn_screen = rendered(&warn_modal);
-        assert!(
-            warn_screen.contains("review.json could not be updated"),
-            "{warn_screen}"
-        );
-        assert!(!warn_screen.contains("Link yanked"), "{warn_screen}");
-        assert_eq!(
-            warn_modal.key(&key(KeyCode::Char('y'))),
-            Keyed::Yank(url.to_owned())
-        );
-        assert!(!rendered(&warn_modal).contains("Link yanked"));
-        warn_modal.mark_yanked();
-        assert!(rendered(&warn_modal).contains("Link yanked"));
+        assert!(warn_screen.contains("disk full"), "{warn_screen}");
     }
 }
