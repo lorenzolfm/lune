@@ -1054,6 +1054,266 @@ pub enum ChainTarget {
 }
 
 #[derive(Debug)]
+pub struct Swept {
+    dir: Dir,
+    plan: prunes::Plan,
+}
+
+impl Swept {
+    #[must_use]
+    pub fn repository_name(&self) -> &str {
+        self.plan.repository_name()
+    }
+
+    #[must_use]
+    pub fn has_goes(&self) -> bool {
+        !self.plan.goes.is_empty()
+    }
+
+    #[must_use]
+    pub fn lines(&self, width: usize, room: usize) -> Vec<Line<'static>> {
+        swept_lines(&self.plan, width, room)
+    }
+
+    pub fn confirm(self) -> Result<(Wait, WaitingWants), Self> {
+        if self.plan.goes.is_empty() {
+            return Err(self);
+        }
+        let wants = WaitingWants::Prune {
+            dir: self.dir.clone(),
+            agreed: self.plan.deletes(),
+        };
+        let wait = Wait(WaitKind::Pruning {
+            dir: self.dir,
+            repository: self.plan.repository_name().to_owned(),
+            count: self.plan.goes.len(),
+        });
+        Ok((wait, wants))
+    }
+}
+
+#[derive(Debug)]
+pub enum WaitPruned {
+    Changed(Swept),
+    Done(Done),
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Wait(WaitKind);
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitKind {
+    Sweeping {
+        dir: Dir,
+        repository: String,
+    },
+    Pruning {
+        dir: Dir,
+        repository: String,
+        count: usize,
+    },
+    Reading {
+        last: Last,
+        beside: Beside,
+        ended: Ended,
+    },
+    Fetching {
+        resolves: Resolves,
+        page: PullPage,
+    },
+    Rebasing {
+        resolves: Resolves,
+        branch: Said,
+    },
+}
+
+impl Wait {
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        match &self.0 {
+            WaitKind::Sweeping { .. } | WaitKind::Pruning { .. } => "Delete merged",
+            WaitKind::Reading {
+                last: Last::Fix, ..
+            } => "Fix last",
+            WaitKind::Reading {
+                last: Last::Explain,
+                ..
+            } => "Explain last",
+            WaitKind::Fetching { .. } => "Fix checks",
+            WaitKind::Rebasing { .. } => "Rebase",
+        }
+    }
+
+    #[must_use]
+    pub fn doing(&self) -> String {
+        match &self.0 {
+            WaitKind::Sweeping { repository, .. } => sweeping(repository),
+            WaitKind::Pruning { count, .. } => pruning(*count),
+            WaitKind::Reading { ended, .. } => reading(ended),
+            WaitKind::Fetching { page, .. } => fetching(page),
+            WaitKind::Rebasing { branch, .. } => rebasing(branch),
+        }
+    }
+
+    #[must_use]
+    pub fn right(&self) -> Option<&str> {
+        match &self.0 {
+            WaitKind::Sweeping { repository, .. } | WaitKind::Pruning { repository, .. } => {
+                Some(repository.as_str())
+            }
+            WaitKind::Reading { .. } | WaitKind::Fetching { .. } | WaitKind::Rebasing { .. } => {
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_mutating(&self) -> bool {
+        matches!(self.0, WaitKind::Pruning { .. } | WaitKind::Rebasing { .. })
+    }
+
+    #[must_use]
+    pub fn reading_view(&self) -> Option<(&Listed, ViewKey)> {
+        match &self.0 {
+            WaitKind::Reading { beside, .. } => Some((&beside.session, beside.view)),
+            WaitKind::Sweeping { .. }
+            | WaitKind::Pruning { .. }
+            | WaitKind::Fetching { .. }
+            | WaitKind::Rebasing { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn into_waiting_menu(self, number: MenuId, context: Context, agent: Picked) -> WaitingMenu {
+        let keys = Keys::new(&context, agent);
+        let stage = match self.0 {
+            WaitKind::Sweeping { dir, .. } => WaitingStage::Sweeping {
+                keys,
+                dir,
+                skills_asked: None,
+            },
+            WaitKind::Pruning { dir, count, .. } => WaitingStage::Pruning {
+                keys,
+                dir,
+                count,
+                skills_asked: None,
+            },
+            WaitKind::Reading {
+                last,
+                beside,
+                ended,
+            } => WaitingStage::Reading {
+                keys,
+                last,
+                beside,
+                ended,
+            },
+            WaitKind::Fetching { resolves, page } => WaitingStage::Fetching {
+                keys,
+                resolves,
+                page,
+            },
+            WaitKind::Rebasing { resolves, branch } => WaitingStage::Rebasing {
+                keys,
+                resolves,
+                branch,
+            },
+        };
+        WaitingMenu {
+            number,
+            context,
+            stage,
+        }
+    }
+
+    pub fn finish_prunes(
+        self,
+        plan: Result<prunes::Plan, String>,
+    ) -> Result<Result<Swept, String>, Self> {
+        match self.0 {
+            WaitKind::Sweeping { dir, .. } => Ok(match plan {
+                Ok(plan) => Ok(Swept { dir, plan }),
+                Err(why) => Err(format!("menu: nothing deleted: {why}")),
+            }),
+            other => Err(Wait(other)),
+        }
+    }
+
+    pub fn finish_pruned(
+        self,
+        pruned: Result<prunes::Pruned, prunes::Unpruned>,
+    ) -> Result<WaitPruned, Self> {
+        match self.0 {
+            WaitKind::Pruning { dir, .. } => Ok(match pruned {
+                Ok(prunes::Pruned::Changed(plan)) => WaitPruned::Changed(Swept { dir, plan }),
+                Ok(prunes::Pruned::Went(outcomes)) => {
+                    let done = match prune::note(&outcomes) {
+                        Some(note) => Done::Warned(note),
+                        None => Done::Nothing,
+                    };
+                    WaitPruned::Done(done)
+                }
+                Err(prunes::Unpruned::Refused(why)) => {
+                    WaitPruned::Failed(format!("menu: nothing deleted: {why}"))
+                }
+                Err(prunes::Unpruned::InDoubt(why)) => {
+                    WaitPruned::Failed(format!("menu: it may have deleted some worktrees: {why}"))
+                }
+            }),
+            other => Err(Wait(other)),
+        }
+    }
+
+    pub fn finish_printed(
+        self,
+        printed: Result<Printed, String>,
+        current: &Ran,
+        on: &Machine,
+        harness: Harness,
+    ) -> Result<Done, Self> {
+        match self.0 {
+            WaitKind::Reading {
+                last,
+                beside,
+                ended,
+            } => Ok(finish_printed(
+                on, harness, last, beside, &ended, printed, current,
+            )),
+            other => Err(Wait(other)),
+        }
+    }
+
+    pub fn finish_checks(
+        self,
+        checks: Result<Failing, String>,
+        on: &Machine,
+        harness: Harness,
+    ) -> Result<Done, Self> {
+        match self.0 {
+            WaitKind::Fetching { resolves, page } => {
+                Ok(finish_checks(on, harness, resolves, &page, checks))
+            }
+            other => Err(Wait(other)),
+        }
+    }
+
+    pub fn finish_rebased(
+        self,
+        rebased: Result<Rebased, Unrebased>,
+        on: &Machine,
+        harness: Harness,
+    ) -> Result<Done, Self> {
+        match self.0 {
+            WaitKind::Rebasing { resolves, branch } => {
+                Ok(finish_rebased(on, harness, resolves, &branch, rebased))
+            }
+            other => Err(Wait(other)),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum ChainOffer {
     Chain(Box<Chain>),
     Skills {
@@ -1061,6 +1321,15 @@ pub enum ChainOffer {
         on: Machine,
         dir: Dir,
         ask: skills::AskId,
+    },
+    Close {
+        on: Machine,
+        session: Listed,
+        scope: Scope,
+    },
+    Wait {
+        wait: Box<Wait>,
+        wants: WaitingWants,
     },
     Refused(String),
     None,
@@ -1289,17 +1558,18 @@ impl Chain {
         next_ask: impl FnOnce() -> skills::AskId,
     ) -> ChainOffer {
         match context.offer(action) {
-            Some(offer) => Chain::offered(context.machine(), &offer, agent, next_ask),
+            Some(offer) => Chain::offered(context, &offer, agent, next_ask),
             None => ChainOffer::None,
         }
     }
 
     fn offered(
-        on: &Machine,
+        context: &Context,
         offer: &Offer<'_>,
         agent: Harness,
         next_ask: impl FnOnce() -> skills::AskId,
     ) -> ChainOffer {
+        let on = context.machine();
         match offer {
             Offer::SearchSkills(where_in) => match SkillsChain::new(where_in, next_ask, agent) {
                 Ok((skills, dir, ask)) => ChainOffer::Skills {
@@ -1337,11 +1607,70 @@ impl Chain {
                 on: on.clone(),
                 aimed: ChainTarget::Palette,
             })),
+            Offer::CloseView(at) => ChainOffer::Close {
+                on: on.clone(),
+                session: at.listed().clone(),
+                scope: Scope::View(at.view_key()),
+            },
+            Offer::CloseWorktree(row) => ChainOffer::Close {
+                on: on.clone(),
+                session: row.place.project.listed().clone(),
+                scope: Scope::Worktree(row.place.worktree),
+            },
+            Offer::CloseProject(listed) => ChainOffer::Close {
+                on: on.clone(),
+                session: (*listed).clone(),
+                scope: Scope::Project,
+            },
+            Offer::DeleteMerged(dir) => ChainOffer::Wait {
+                wait: Box::new(Wait(WaitKind::Sweeping {
+                    dir: dir.clone(),
+                    repository: context.repository_name().to_owned(),
+                })),
+                wants: WaitingWants::Prunes { dir: dir.clone() },
+            },
+            Offer::Last(row, terminal, ran, last) => match row.ended(*terminal, ran) {
+                Ok((beside, ended)) => {
+                    let wants = WaitingWants::Printed {
+                        session: beside.session.clone(),
+                        terminal: *terminal,
+                        ended: ended.clone(),
+                    };
+                    ChainOffer::Wait {
+                        wait: Box::new(Wait(WaitKind::Reading {
+                            last: *last,
+                            beside,
+                            ended,
+                        })),
+                        wants,
+                    }
+                }
+                Err(why) => ChainOffer::Refused(why),
+            },
+            Offer::FixChecks(where_in) => match resolve_checks(*where_in) {
+                Ok((resolves, page)) => {
+                    let wants = WaitingWants::Checks { page: page.clone() };
+                    ChainOffer::Wait {
+                        wait: Box::new(Wait(WaitKind::Fetching { resolves, page })),
+                        wants,
+                    }
+                }
+                Err(why) => ChainOffer::Refused(why),
+            },
+            Offer::Rebase(rebases) => {
+                let (resolves, dir, branch) = rebases.asked();
+                let wants = WaitingWants::Rebase {
+                    dir,
+                    branch: branch.clone(),
+                };
+                ChainOffer::Wait {
+                    wait: Box::new(Wait(WaitKind::Rebasing { resolves, branch })),
+                    wants,
+                }
+            }
             Offer::FlowStartPr { .. }
             | Offer::FlowControl(..)
             | Offer::Skill(..)
-            | Offer::Last(..)
-            | Offer::FixChecks(_)
             | Offer::OpenTerminal(_)
             | Offer::NewAgent(_)
             | Offer::SleepView(_)
@@ -1350,12 +1679,7 @@ impl Chain {
             | Offer::NewReview(..)
             | Offer::DiffPanel(_)
             | Offer::Arrange(..)
-            | Offer::CloseView(_)
-            | Offer::CloseWorktree(_)
-            | Offer::CloseProject(_)
             | Offer::ForgetMachine(_)
-            | Offer::DeleteMerged(_)
-            | Offer::Rebase(_)
             | Offer::OpenWorktree(_)
             | Offer::OpenPull(_)
             | Offer::YankPull(_)
@@ -1649,9 +1973,27 @@ enum SkillsIn<'t> {
     Worktree(&'t WorktreeRow),
 }
 
+#[derive(Clone, Copy)]
 enum ChecksIn<'t> {
     View(ViewAt<'t>),
     Worktree(&'t WorktreeRow),
+}
+
+fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String> {
+    match where_in {
+        ChecksIn::View(at) => at.view.folder().and_then(|folder| {
+            let pull_request = folder
+                .pull_request
+                .as_ref()
+                .or(at.worktree.pull_request.as_ref());
+            let page = open_pull_page(pull_request, &view_named(at.view_key()))?;
+            Ok((Resolves::Beside(at.beside()), page))
+        }),
+        ChecksIn::Worktree(worktree) => {
+            open_pull_page(worktree.pull_request.as_ref(), &worktree.name)
+                .map(|page| (Resolves::In(worktree.place.worktree), page))
+        }
+    }
 }
 
 enum Offer<'t> {
@@ -1838,6 +2180,12 @@ impl Context {
     #[must_use]
     pub fn focus(&self) -> &Focus {
         &self.focus
+    }
+
+    pub fn reran(&mut self, ran: Ran) {
+        if let Focus::View { view, .. } = &mut self.focus {
+            view.ran = ran;
+        }
     }
 
     #[must_use]
@@ -2521,15 +2869,17 @@ impl Resolves {
 }
 
 impl Rebases<'_> {
-    fn asked(self) -> (Resolves, Dir, Said) {
+    fn asked(&self) -> (Resolves, Dir, Said) {
         match self {
-            Rebases::View(beside, dir, branch) => {
-                (Resolves::Beside(beside), dir.clone(), branch.clone())
-            }
+            Rebases::View(beside, dir, branch) => (
+                Resolves::Beside(beside.clone()),
+                (*dir).clone(),
+                (*branch).clone(),
+            ),
             Rebases::Worktree(row, branch) => (
                 Resolves::In(row.place.worktree),
                 row.folder.clone(),
-                branch.clone(),
+                (*branch).clone(),
             ),
         }
     }
@@ -2785,6 +3135,7 @@ pub enum Done {
         control: FlowControl,
     },
     Said(String),
+    Warned(String),
     Rename(Machine, Rename),
     SleepView(Machine, ViewId),
     WakeView(Machine, ViewId),
@@ -3276,36 +3627,20 @@ impl InteractiveMenu {
                 }
                 Err(reason) => wrong(reason),
             },
-            Offer::FixChecks(where_in) => {
-                let resolved = match where_in {
-                    ChecksIn::View(at) => at.view.folder().and_then(|folder| {
-                        let pull_request = folder
-                            .pull_request
-                            .as_ref()
-                            .or(at.worktree.pull_request.as_ref());
-                        let page = open_pull_page(pull_request, &view_named(at.view_key()))?;
-                        Ok((Resolves::Beside(at.beside()), page))
-                    }),
-                    ChecksIn::Worktree(worktree) => {
-                        open_pull_page(worktree.pull_request.as_ref(), &worktree.name)
-                            .map(|page| (Resolves::In(worktree.place.worktree), page))
-                    }
-                };
-                match resolved {
-                    Ok((target, page)) => {
-                        let wants = WaitingWants::Checks { page: page.clone() };
-                        pending(
-                            WaitingStage::Fetching {
-                                keys,
-                                resolves: target,
-                                page,
-                            },
-                            wants,
-                        )
-                    }
-                    Err(reason) => wrong(reason),
+            Offer::FixChecks(where_in) => match resolve_checks(where_in) {
+                Ok((target, page)) => {
+                    let wants = WaitingWants::Checks { page: page.clone() };
+                    pending(
+                        WaitingStage::Fetching {
+                            keys,
+                            resolves: target,
+                            page,
+                        },
+                        wants,
+                    )
                 }
-            }
+                Err(reason) => wrong(reason),
+            },
             Offer::OpenTerminal(place) => {
                 InteractiveDid::Closed(place.resolves().open(context.machine(), Opens::Shell))
             }
@@ -3674,9 +4009,7 @@ impl InteractiveMenu {
     }
 
     pub fn reran(&mut self, ran: Ran) {
-        if let Focus::View { view, .. } = &mut self.context.focus {
-            view.ran = ran;
-        }
+        self.context.reran(ran);
     }
 
     pub fn found(
@@ -4147,33 +4480,18 @@ impl ReadingMenu {
             context,
             keys,
             last,
-            beside: Beside { session, view, .. },
+            beside,
             ended,
         } = self;
-        let printed = match printed {
-            Ok(printed) => printed,
-            Err(why) => {
-                return Done::Wrong(format!("menu: what terminal {view} printed: {why}"));
-            }
-        };
-        if !matches!(current, Ran::Ended(now) if *now == ended) {
-            return Done::Wrong(format!(
-                "menu: terminal {view}'s shell went on as lune read what `{}` printed; ask again",
-                ended.command.as_str()
-            ));
-        }
-        let prompt = printed::prompt(&printed, last.asks(), &ended);
-        let files: Vec<&str> = printed.file().into_iter().collect();
-        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
-            Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
-        };
-        Done::Open {
-            on: context.machine().clone(),
-            session,
-            view,
-            opens,
-        }
+        finish_printed(
+            context.machine(),
+            keys.agent.harness(),
+            last,
+            beside,
+            &ended,
+            printed,
+            current,
+        )
     }
 }
 
@@ -4186,43 +4504,13 @@ impl FetchingMenu {
             resolves,
             page,
         } = self;
-        let pull = page.number();
-        let failing = match checks {
-            Ok(failing) => failing,
-            Err(why) => {
-                return Done::Wrong(format!("menu: the checks of {pull}: {why}"));
-            }
-        };
-        if failing.failed.is_empty() {
-            let pending = match failing.pending {
-                0 => String::new(),
-                1 => ", and one has yet to end".to_owned(),
-                pending => format!(", and {pending} have yet to end"),
-            };
-            return Done::Wrong(format!(
-                "menu: no check failed on the head of {pull}{pending}"
-            ));
-        }
-        let prompt = checks::prompt(&page, &failing);
-        let files = checks::files(&failing);
-        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
-            Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("the checks of {pull}"), &why),
-        };
-        let on = context.machine().clone();
-        match resolves {
-            Resolves::Beside(Beside { session, view, .. }) => Done::Open {
-                on,
-                session,
-                view,
-                opens,
-            },
-            Resolves::In(worktree) => Done::OpenIn {
-                on,
-                worktree,
-                opens,
-            },
-        }
+        finish_checks(
+            context.machine(),
+            keys.agent.harness(),
+            resolves,
+            &page,
+            checks,
+        )
     }
 }
 
@@ -4235,38 +4523,135 @@ impl RebasingMenu {
             resolves,
             branch,
         } = self;
-        let rebased = match rebased {
-            Ok(rebased) => rebased,
-            Err(Unrebased::Refused(why)) => {
-                return Done::Wrong(format!("menu: {branch}: {why}"));
-            }
-            Err(Unrebased::InDoubt(why)) => {
-                let why = format!("menu: {branch}: {}: {why}", rebase::IN_DOUBT);
-                return Done::Wrong(why);
-            }
-        };
-        let Came::Stopped(stopped) = &rebased.came else {
-            return Done::Said(format!("menu: {}", rebase::said(&rebased)));
-        };
-        let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
-        let command = match Argv::on_words(keys.agent.harness(), prompt, &[]) {
-            Ok(argv) => argv,
-            Err(why) => return unstarted(branch.as_str(), &why),
-        };
-        let on = context.machine().clone();
-        match resolves {
-            Resolves::Beside(Beside { session, view, .. }) => Done::Open {
-                on,
-                session,
-                view,
-                opens: Opens::Command(command),
-            },
-            Resolves::In(worktree) => Done::OpenIn {
-                on,
-                worktree,
-                opens: Opens::Command(command),
-            },
+        finish_rebased(
+            context.machine(),
+            keys.agent.harness(),
+            resolves,
+            &branch,
+            rebased,
+        )
+    }
+}
+
+fn finish_printed(
+    on: &Machine,
+    harness: Harness,
+    last: Last,
+    Beside { session, view, .. }: Beside,
+    ended: &Ended,
+    printed: Result<Printed, String>,
+    current: &Ran,
+) -> Done {
+    let printed = match printed {
+        Ok(printed) => printed,
+        Err(why) => {
+            return Done::Wrong(format!("menu: what terminal {view} printed: {why}"));
         }
+    };
+    if !matches!(current, Ran::Ended(now) if now == ended) {
+        return Done::Wrong(format!(
+            "menu: terminal {view}'s shell went on as lune read what `{}` printed; ask again",
+            ended.command.as_str()
+        ));
+    }
+    let prompt = printed::prompt(&printed, last.asks(), ended);
+    let files: Vec<&str> = printed.file().into_iter().collect();
+    let opens = match Argv::on_words(harness, prompt, &files) {
+        Ok(argv) => Opens::Command(argv),
+        Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
+    };
+    Done::Open {
+        on: on.clone(),
+        session,
+        view,
+        opens,
+    }
+}
+
+fn finish_checks(
+    on: &Machine,
+    harness: Harness,
+    resolves: Resolves,
+    page: &PullPage,
+    checks: Result<Failing, String>,
+) -> Done {
+    let pull = page.number();
+    let failing = match checks {
+        Ok(failing) => failing,
+        Err(why) => {
+            return Done::Wrong(format!("menu: the checks of {pull}: {why}"));
+        }
+    };
+    if failing.failed.is_empty() {
+        let pending = match failing.pending {
+            0 => String::new(),
+            1 => ", and one has yet to end".to_owned(),
+            pending => format!(", and {pending} have yet to end"),
+        };
+        return Done::Wrong(format!(
+            "menu: no check failed on the head of {pull}{pending}"
+        ));
+    }
+    let prompt = checks::prompt(page, &failing);
+    let files = checks::files(&failing);
+    let opens = match Argv::on_words(harness, prompt, &files) {
+        Ok(argv) => Opens::Command(argv),
+        Err(why) => return unstarted(format!("the checks of {pull}"), &why),
+    };
+    let on = on.clone();
+    match resolves {
+        Resolves::Beside(Beside { session, view, .. }) => Done::Open {
+            on,
+            session,
+            view,
+            opens,
+        },
+        Resolves::In(worktree) => Done::OpenIn {
+            on,
+            worktree,
+            opens,
+        },
+    }
+}
+
+fn finish_rebased(
+    on: &Machine,
+    harness: Harness,
+    resolves: Resolves,
+    branch: &Said,
+    rebased: Result<Rebased, Unrebased>,
+) -> Done {
+    let rebased = match rebased {
+        Ok(rebased) => rebased,
+        Err(Unrebased::Refused(why)) => {
+            return Done::Wrong(format!("menu: {branch}: {why}"));
+        }
+        Err(Unrebased::InDoubt(why)) => {
+            let why = format!("menu: {branch}: {}: {why}", rebase::IN_DOUBT);
+            return Done::Wrong(why);
+        }
+    };
+    let Came::Stopped(stopped) = &rebased.came else {
+        return Done::Said(format!("menu: {}", rebase::said(&rebased)));
+    };
+    let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
+    let command = match Argv::on_words(harness, prompt, &[]) {
+        Ok(argv) => argv,
+        Err(why) => return unstarted(branch.as_str(), &why),
+    };
+    let on = on.clone();
+    match resolves {
+        Resolves::Beside(Beside { session, view, .. }) => Done::Open {
+            on,
+            session,
+            view,
+            opens: Opens::Command(command),
+        },
+        Resolves::In(worktree) => Done::OpenIn {
+            on,
+            worktree,
+            opens: Opens::Command(command),
+        },
     }
 }
 
@@ -9301,5 +9686,88 @@ mod tests {
             did,
             InteractiveDid::Closed(Done::WakeView(Machine::Local, id)) if id == terminal()
         ));
+    }
+
+    #[test]
+    fn every_unchained_palette_action_completes_without_opening_a_menu_box() {
+        let project_dir = directory("/w/lune");
+        let pr = PullRequest {
+            page: PullPage::parse("https://github.com/lorenzolfm/lune/pull/42").unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        let mut worktree = worktree_row_data();
+        worktree.branch = Some(said("fix"));
+        worktree.repository = Some("/w/lune".to_owned());
+        worktree.pull_request = Some(pr.clone());
+
+        let mut view = row_ran(Ran::Ended(cargo_test()));
+        let shelved = view.shelved.as_mut().unwrap();
+        shelved.has_agent = true;
+        shelved.folder.branch = Some(said("fix"));
+        shelved.folder.repository = Some("/w/lune".to_owned());
+        shelved.folder.pull_request = Some(pr);
+
+        let remote = Machine::Remote("me@vps".parse().unwrap());
+        let project_target = ProjectTarget {
+            project: ProjectRow::new("lune", 1),
+            dir: project_dir.clone(),
+        };
+        let contexts = [
+            Context::of_machine(Machine::Local, Origin::Views),
+            Context::of_machine(remote, Origin::Sidebar),
+            Context::of_project(Machine::Local, project_target, Origin::Views),
+            Context::of_worktree(
+                Machine::Local,
+                project_dir.clone(),
+                worktree.clone(),
+                Origin::Views,
+            ),
+            Context::of_view(
+                Machine::Local,
+                project_dir.clone(),
+                worktree.clone(),
+                view,
+                Origin::Views,
+            ),
+            Context::of_sleeping(
+                Machine::Local,
+                project_dir,
+                worktree,
+                terminal(),
+                Origin::Sidebar,
+            ),
+        ];
+
+        for context in &contexts {
+            for action in Action::ALL {
+                if !context.fits(action) || action.shortcut().is_some() {
+                    continue;
+                }
+                let mut skills_asked = None;
+                let offer = Chain::of(context, action, Harness::ClaudeCode, || {
+                    skills::AskId::bump(&mut skills_asked)
+                });
+                if !matches!(offer, ChainOffer::None) {
+                    continue;
+                }
+                let did = Menu::acting(
+                    MenuId::first(),
+                    context,
+                    action,
+                    Picked::ByYou(Harness::ClaudeCode),
+                    Begun::Menu,
+                );
+                assert!(
+                    matches!(did, InteractiveDid::Closed(_) | InteractiveDid::Unread(..)),
+                    "palette action {action:?} in {:?} escaped into a menu box",
+                    context.focus()
+                );
+            }
+        }
     }
 }

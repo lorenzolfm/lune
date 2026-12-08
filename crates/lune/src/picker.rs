@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
@@ -20,6 +20,8 @@ use unicode_width::UnicodeWidthStr;
 use luned::Destination;
 use luned::links::{Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
+use luned::prunes;
+use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::{self, GitHubRepository, Repository};
 use luned::screens::{self, ScreenDump};
 use luned::transcripts::SessionId;
@@ -29,15 +31,18 @@ use crate::agents;
 use crate::alerts::Doing;
 use crate::attached;
 use crate::cadence::Cadence;
+use crate::checks;
 use crate::close::{self, Act, Plan};
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
 use crate::host::{Event, Events, NO_LUNED};
 use crate::machines::Machine;
 use crate::menu::{
-    self, Chain, ChainOffer, ChainTarget, Context, Done, Focus, Hint, Origin, ProjectQuery, Prompt,
-    Prompted, Pull, Pulls, QueryKey, SkillKeyed, SkillsChain, TYPED_BYTES_MAX, WorktreeTarget,
+    self, Chain, ChainOffer, ChainTarget, Context, Done, Focus, Hint, MenuId, Origin, ProjectQuery,
+    Prompt, Prompted, Pull, Pulls, QueryKey, Ran, SkillKeyed, SkillsChain, Swept, TYPED_BYTES_MAX,
+    Wait, WaitPruned, WaitingMenu, WaitingWants, WorktreeTarget,
 };
 use crate::moonlight;
+use crate::printed::Printed;
 use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
 use crate::screen;
@@ -365,6 +370,16 @@ pub enum Picked {
         on: Machine,
         session: Listed,
         scope: close::Scope,
+    },
+    StartWait {
+        wait: Box<Wait>,
+        wants: WaitingWants,
+    },
+    KeepWaiting {
+        menu: MenuId,
+        context: Context,
+        agent: agents::Picked,
+        wait: Box<Wait>,
     },
     Act {
         on: Machine,
@@ -947,6 +962,12 @@ enum PromptBack {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseFrom {
+    Browse,
+    Palette,
+}
+
 #[derive(Debug)]
 enum Stage {
     Search {
@@ -957,6 +978,7 @@ enum Stage {
         session: Listed,
         scope: close::Scope,
         agreed: Option<Plan>,
+        from: CloseFrom,
     },
     Asking {
         on: Machine,
@@ -964,6 +986,12 @@ enum Stage {
         scope: close::Scope,
         plan: Plan,
         asks: String,
+        from: CloseFrom,
+    },
+    Swept(Swept),
+    Waiting {
+        menu: MenuId,
+        wait: Wait,
     },
     PickProject {
         query: ProjectQuery,
@@ -1023,6 +1051,16 @@ enum DrawStage<'a> {
     },
     Skills {
         skills: &'a SkillsChain,
+    },
+    CloseAsk {
+        scope: close::Scope,
+        asks: &'a str,
+    },
+    Swept {
+        swept: &'a Swept,
+    },
+    Waiting {
+        wait: &'a Wait,
     },
     List {
         active: ActiveList<'a>,
@@ -1535,17 +1573,40 @@ impl Picker {
         let picked = match std::mem::replace(&mut self.stage, Stage::search()) {
             Stage::Search { error: _ } => self.search_key(key),
             Stage::Planning {
+                from: CloseFrom::Palette,
+                ..
+            }
+            | Stage::Asking {
+                from: CloseFrom::Palette,
+                ..
+            }
+            | Stage::Swept(_)
+                if (key.code, key.modifiers) == actions::PALETTE =>
+            {
+                Picked::Close
+            }
+            Stage::Planning {
                 on,
                 session,
                 scope,
                 agreed,
+                from,
             } => {
-                if key.code != KeyCode::Esc {
+                let back = match from {
+                    CloseFrom::Browse => key.code == KeyCode::Esc,
+                    CloseFrom::Palette => {
+                        key.kind != KeyEventKind::Repeat
+                            && menu::bare(key)
+                            && matches!(key.code, KeyCode::Esc | KeyCode::Backspace)
+                    }
+                };
+                if !back {
                     self.stage = Stage::Planning {
                         on,
                         session,
                         scope,
                         agreed,
+                        from,
                     };
                 }
                 Picked::Nothing
@@ -1555,12 +1616,99 @@ impl Picker {
                 session,
                 scope,
                 plan,
+                asks,
+                from: CloseFrom::Palette,
+            } => {
+                if key.kind == KeyEventKind::Repeat || !menu::bare(key) {
+                    self.stage = Stage::Asking {
+                        on,
+                        session,
+                        scope,
+                        plan,
+                        asks,
+                        from: CloseFrom::Palette,
+                    };
+                    Picked::Nothing
+                } else {
+                    match key.code {
+                        KeyCode::Char('y') => {
+                            self.plan(on, session, scope, Some(plan), CloseFrom::Palette)
+                        }
+                        KeyCode::Char('n') | KeyCode::Backspace | KeyCode::Esc => Picked::Nothing,
+                        _ => {
+                            self.stage = Stage::Asking {
+                                on,
+                                session,
+                                scope,
+                                plan,
+                                asks,
+                                from: CloseFrom::Palette,
+                            };
+                            Picked::Nothing
+                        }
+                    }
+                }
+            }
+            Stage::Asking {
+                on,
+                session,
+                scope,
+                plan,
+                from: CloseFrom::Browse,
                 ..
             } => {
                 let yes = key.code == KeyCode::Char('y') && plain(key);
                 if yes {
-                    self.plan(on, session, scope, Some(plan))
+                    self.plan(on, session, scope, Some(plan), CloseFrom::Browse)
                 } else {
+                    Picked::Nothing
+                }
+            }
+            Stage::Swept(swept) => {
+                if key.kind == KeyEventKind::Repeat || !menu::bare(key) {
+                    self.stage = Stage::Swept(swept);
+                    Picked::Nothing
+                } else {
+                    match key.code {
+                        KeyCode::Char('y') => match swept.confirm() {
+                            Ok((wait, wants)) => Picked::StartWait {
+                                wait: Box::new(wait),
+                                wants,
+                            },
+                            Err(swept) => {
+                                self.stage = Stage::Swept(swept);
+                                Picked::Nothing
+                            }
+                        },
+                        KeyCode::Char('n') | KeyCode::Backspace | KeyCode::Esc => Picked::Nothing,
+                        _ => {
+                            self.stage = Stage::Swept(swept);
+                            Picked::Nothing
+                        }
+                    }
+                }
+            }
+            Stage::Waiting { menu, wait } if (key.code, key.modifiers) == actions::PALETTE => {
+                self.stage = Stage::Waiting { menu, wait };
+                Picked::Close
+            }
+            Stage::Waiting { menu, wait } => {
+                if key.kind != KeyEventKind::Repeat
+                    && menu::bare(key)
+                    && matches!(key.code, KeyCode::Backspace | KeyCode::Esc)
+                {
+                    if wait.is_mutating() {
+                        Picked::KeepWaiting {
+                            menu,
+                            context: self.palette.context.clone(),
+                            agent: self.palette.agent,
+                            wait: Box::new(wait),
+                        }
+                    } else {
+                        Picked::Nothing
+                    }
+                } else {
+                    self.stage = Stage::Waiting { menu, wait };
                     Picked::Nothing
                 }
             }
@@ -1788,7 +1936,10 @@ impl Picker {
             }
             Stage::Prompt { prompt, .. } => prompt.paste(text),
             Stage::Skills { skills, .. } => skills.paste(text),
-            Stage::Planning { .. } | Stage::Asking { .. } => {}
+            Stage::Planning { .. }
+            | Stage::Asking { .. }
+            | Stage::Swept(_)
+            | Stage::Waiting { .. } => {}
         }
     }
 
@@ -1800,7 +1951,11 @@ impl Picker {
                 self.follow();
             }
             Stage::Skills { skills, .. } => skills.scroll(by),
-            Stage::Planning { .. } | Stage::Asking { .. } | Stage::Prompt { .. } => {}
+            Stage::Planning { .. }
+            | Stage::Asking { .. }
+            | Stage::Swept(_)
+            | Stage::Waiting { .. }
+            | Stage::Prompt { .. } => {}
         }
     }
 
@@ -1871,6 +2026,8 @@ impl Picker {
             }
             other @ (Stage::Planning { .. }
             | Stage::Asking { .. }
+            | Stage::Swept(_)
+            | Stage::Waiting { .. }
             | Stage::Prompt { .. }
             | Stage::Skills { .. }) => {
                 self.stage = other;
@@ -1932,12 +2089,186 @@ impl Picker {
         self.asking.retain(|ask| !matches!(ask, Ask::Skills { .. }));
     }
 
+    pub fn view_key(&self) -> Option<(&Machine, &Listed, TerminalKey)> {
+        let Focus::View { worktree, view, .. } = self.palette.context.focus() else {
+            return None;
+        };
+        Some((
+            self.palette.context.machine(),
+            worktree.place.project.listed(),
+            view.key,
+        ))
+    }
+
+    pub fn reran(&mut self, ran: Ran) {
+        self.palette.context.reran(ran);
+    }
+
+    pub fn wait_started(&mut self, menu: MenuId, wait: Wait) -> Machine {
+        assert!(
+            !matches!(self.stage, Stage::Waiting { .. }),
+            "a picker waits on one action at a time"
+        );
+        self.stage = Stage::Waiting { menu, wait };
+        self.follow();
+        self.palette.context.machine().clone()
+    }
+
+    #[must_use]
+    pub fn awaits(&self, menu: MenuId) -> bool {
+        matches!(self.stage, Stage::Waiting { menu: current, .. } if current == menu)
+    }
+
+    #[must_use]
+    pub fn reading_view(&self, menu: MenuId) -> Option<(&Machine, &Listed, ViewKey)> {
+        let Stage::Waiting {
+            menu: current,
+            wait,
+        } = &self.stage
+        else {
+            return None;
+        };
+        if *current != menu {
+            return None;
+        }
+        let (session, view) = wait.reading_view()?;
+        Some((self.palette.context.machine(), session, view))
+    }
+
+    #[must_use]
+    pub fn into_waiting(self) -> Option<WaitingMenu> {
+        let Stage::Waiting { menu, wait } = self.stage else {
+            return None;
+        };
+        Some(wait.into_waiting_menu(menu, self.palette.context, self.palette.agent))
+    }
+
+    fn take_wait(&mut self, menu: MenuId) -> Option<Wait> {
+        if !self.awaits(menu) {
+            return None;
+        }
+        let Stage::Waiting { wait, .. } = std::mem::replace(&mut self.stage, Stage::search())
+        else {
+            unreachable!("matched a waiting stage with the requested menu id");
+        };
+        Some(wait)
+    }
+
+    fn finish_wait(&mut self, done: Done) -> Picked {
+        match done {
+            Done::Wrong(why) => {
+                self.stage = Stage::Search { error: Some(why) };
+                Picked::Nothing
+            }
+            done => Picked::Done {
+                done,
+                origin: self.palette.context.origin(),
+            },
+        }
+    }
+
+    pub fn prunes(&mut self, menu: MenuId, plan: Result<prunes::Plan, String>) -> Picked {
+        let Some(wait) = self.take_wait(menu) else {
+            return Picked::Nothing;
+        };
+        match wait.finish_prunes(plan) {
+            Ok(Ok(swept)) => {
+                self.stage = Stage::Swept(swept);
+                Picked::Nothing
+            }
+            Ok(Err(why)) => {
+                self.stage = Stage::Search { error: Some(why) };
+                Picked::Nothing
+            }
+            Err(wait) => {
+                self.stage = Stage::Waiting { menu, wait };
+                Picked::Nothing
+            }
+        }
+    }
+
+    pub fn pruned(
+        &mut self,
+        menu: MenuId,
+        pruned: Result<prunes::Pruned, prunes::Unpruned>,
+    ) -> Picked {
+        let Some(wait) = self.take_wait(menu) else {
+            return Picked::Nothing;
+        };
+        match wait.finish_pruned(pruned) {
+            Ok(WaitPruned::Changed(swept)) => {
+                self.stage = Stage::Swept(swept);
+                Picked::Nothing
+            }
+            Ok(WaitPruned::Done(done)) => self.finish_wait(done),
+            Ok(WaitPruned::Failed(why)) => {
+                self.stage = Stage::Search { error: Some(why) };
+                Picked::Nothing
+            }
+            Err(wait) => {
+                self.stage = Stage::Waiting { menu, wait };
+                Picked::Nothing
+            }
+        }
+    }
+
+    pub fn printed(
+        &mut self,
+        menu: MenuId,
+        printed: Result<Printed, String>,
+        current: &Ran,
+    ) -> Picked {
+        let Some(wait) = self.take_wait(menu) else {
+            return Picked::Nothing;
+        };
+        let on = self.palette.context.machine();
+        let harness = self.palette.agent.harness();
+        match wait.finish_printed(printed, current, on, harness) {
+            Ok(done) => self.finish_wait(done),
+            Err(wait) => {
+                self.stage = Stage::Waiting { menu, wait };
+                Picked::Nothing
+            }
+        }
+    }
+
+    pub fn checks(&mut self, menu: MenuId, checks: Result<checks::Failing, String>) -> Picked {
+        let Some(wait) = self.take_wait(menu) else {
+            return Picked::Nothing;
+        };
+        let on = self.palette.context.machine();
+        let harness = self.palette.agent.harness();
+        match wait.finish_checks(checks, on, harness) {
+            Ok(done) => self.finish_wait(done),
+            Err(wait) => {
+                self.stage = Stage::Waiting { menu, wait };
+                Picked::Nothing
+            }
+        }
+    }
+
+    pub fn rebased(&mut self, menu: MenuId, rebased: Result<Rebased, Unrebased>) -> Picked {
+        let Some(wait) = self.take_wait(menu) else {
+            return Picked::Nothing;
+        };
+        let on = self.palette.context.machine();
+        let harness = self.palette.agent.harness();
+        match wait.finish_rebased(rebased, on, harness) {
+            Ok(done) => self.finish_wait(done),
+            Err(wait) => {
+                self.stage = Stage::Waiting { menu, wait };
+                Picked::Nothing
+            }
+        }
+    }
+
     pub fn planned(&mut self, plan: Result<Plan, String>) -> Picked {
         let Stage::Planning {
             on,
             session,
             scope,
             agreed,
+            from,
         } = std::mem::replace(&mut self.stage, Stage::search())
         else {
             return Picked::Nothing;
@@ -1961,12 +2292,19 @@ impl Picker {
                 scope,
                 plan,
                 asks,
+                from,
             };
             return Picked::Nothing;
         }
-        Picked::Act {
-            on,
-            act: plan.into_act(),
+        match from {
+            CloseFrom::Browse => Picked::Act {
+                on,
+                act: plan.into_act(),
+            },
+            CloseFrom::Palette => Picked::Done {
+                done: Done::Act(on, plan.into_act()),
+                origin: self.palette.context.origin(),
+            },
         }
     }
 
@@ -2056,7 +2394,8 @@ impl Picker {
             );
         };
         framed(buffer, area, TITLE, "", Vec::new());
-        let layout = Layout::of(Rect::new(area.x + 1, area.y + 1, width, height));
+        let inner_area = Rect::new(area.x + 1, area.y + 1, width, height);
+        let layout = Layout::of(inner_area);
         let layout = if self.mode.previews() {
             layout
         } else {
@@ -2093,6 +2432,66 @@ impl Picker {
             DrawStage::Skills { skills } => {
                 let aimed = self.aimed_at();
                 let spots = self.draw_skills_chain(buffer, &layout, skills, &aimed);
+                return (
+                    Drawn::Picker {
+                        number: self.number,
+                        area,
+                        spots,
+                    },
+                    cadence,
+                );
+            }
+            DrawStage::CloseAsk { scope, asks } => {
+                let aimed = self.aimed_at();
+                let spots = self.draw_panel(
+                    buffer,
+                    inner_area,
+                    layout.help,
+                    scope.title(),
+                    &aimed,
+                    |width, _| menu::wrap(asks, width, Style::new().fg(NAME)),
+                );
+                return (
+                    Drawn::Picker {
+                        number: self.number,
+                        area,
+                        spots,
+                    },
+                    cadence,
+                );
+            }
+            DrawStage::Swept { swept } => {
+                let spots = self.draw_panel(
+                    buffer,
+                    inner_area,
+                    layout.help,
+                    "Delete merged",
+                    swept.repository_name(),
+                    |width, rows| swept.lines(width, rows),
+                );
+                return (
+                    Drawn::Picker {
+                        number: self.number,
+                        area,
+                        spots,
+                    },
+                    cadence,
+                );
+            }
+            DrawStage::Waiting { wait } => {
+                let frame = sidebar::frame(wall);
+                cadence.spin();
+                let aimed = self.aimed_at();
+                let right = wait.right().unwrap_or(&aimed);
+                let doing = wait.doing();
+                let spots = self.draw_panel(
+                    buffer,
+                    inner_area,
+                    layout.help,
+                    wait.title(),
+                    right,
+                    |width, _| menu::waiting(&doing, width, Style::new().fg(NAME), frame),
+                );
                 return (
                     Drawn::Picker {
                         number: self.number,
@@ -2154,6 +2553,17 @@ impl Picker {
                 prompt, on, aimed, ..
             } => DrawStage::Prompt { prompt, on, aimed },
             Stage::Skills { skills, .. } => DrawStage::Skills { skills },
+            Stage::Asking {
+                scope,
+                asks,
+                from: CloseFrom::Palette,
+                ..
+            } => DrawStage::CloseAsk {
+                scope: *scope,
+                asks,
+            },
+            Stage::Swept(swept) => DrawStage::Swept { swept },
+            Stage::Waiting { wait, .. } => DrawStage::Waiting { wait },
             Stage::PickProject { query, error, .. } => DrawStage::List {
                 active: ActiveList::PickProject(query.as_str()),
                 error: error.as_deref(),
@@ -2162,7 +2572,11 @@ impl Picker {
                 active: self.search_list(),
                 error: error.as_deref(),
             },
-            Stage::Planning { .. } | Stage::Asking { .. } => DrawStage::List {
+            Stage::Planning { .. }
+            | Stage::Asking {
+                from: CloseFrom::Browse,
+                ..
+            } => DrawStage::List {
                 active: self.search_list(),
                 error: None,
             },
@@ -2195,6 +2609,8 @@ impl Picker {
             Stage::Search { .. }
             | Stage::Planning { .. }
             | Stage::Asking { .. }
+            | Stage::Swept(_)
+            | Stage::Waiting { .. }
             | Stage::Skills { .. }
             | Stage::Prompt {
                 back: PromptBack::Search,
@@ -2271,8 +2687,41 @@ impl Picker {
             }
             Stage::Prompt { prompt, .. } => prompt.launches_agent(),
             Stage::Skills { .. } => true,
-            Stage::PickProject { .. } | Stage::Planning { .. } | Stage::Asking { .. } => false,
+            Stage::PickProject { .. }
+            | Stage::Planning { .. }
+            | Stage::Asking { .. }
+            | Stage::Swept(_)
+            | Stage::Waiting { .. } => false,
         }
+    }
+
+    fn draw_panel(
+        &self,
+        buffer: &mut Buffer,
+        inner: Rect,
+        help: Option<Rect>,
+        title: &str,
+        right: &str,
+        body: impl FnOnce(usize, usize) -> Vec<Line<'static>>,
+    ) -> Spots<Pick> {
+        let panel = Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(u16::from(help.is_some())),
+        );
+        if panel.height >= 2 {
+            let width = usize::from(panel.width.saturating_sub(2));
+            let rows = usize::from(panel.height.saturating_sub(2));
+            let lines = body(width, rows);
+            framed(buffer, panel, title, right, lines);
+        } else if panel.height == 1 {
+            let lines = body(usize::from(panel.width), 1);
+            if let Some(first) = lines.first() {
+                buffer.set_line(panel.x, panel.y, first, panel.width);
+            }
+        }
+        self.draw_help(buffer, help)
     }
 
     fn draw_prompt_chain(
@@ -2702,6 +3151,12 @@ impl Picker {
                 };
                 return Picked::Nothing;
             }
+            ChainOffer::Close { on, session, scope } => {
+                return self.plan(on, session, scope, None, CloseFrom::Palette);
+            }
+            ChainOffer::Wait { wait, wants } => {
+                return Picked::StartWait { wait, wants };
+            }
             ChainOffer::Refused(why) => {
                 self.stage = Stage::Search { error: Some(why) };
                 return Picked::Nothing;
@@ -2889,7 +3344,13 @@ impl Picker {
         match key {
             Key::Worktree { on, place } => {
                 let session = place.project.listed().clone();
-                self.plan(on, session, close::Scope::Worktree(place.worktree), None)
+                self.plan(
+                    on,
+                    session,
+                    close::Scope::Worktree(place.worktree),
+                    None,
+                    CloseFrom::Browse,
+                )
             }
             Key::Project { project, .. } => {
                 let name = project.listed().name();
@@ -2903,6 +3364,7 @@ impl Picker {
                 place.listed().clone(),
                 close::Scope::View(ViewKey::of(place.terminal())),
                 None,
+                CloseFrom::Browse,
             ),
             Key::Unopened { .. } => {
                 self.stage = Stage::Search {
@@ -2924,6 +3386,7 @@ impl Picker {
         session: Listed,
         scope: close::Scope,
         agreed: Option<Plan>,
+        from: CloseFrom,
     ) -> Picked {
         let picked = Picked::Plan {
             on: on.clone(),
@@ -2935,6 +3398,7 @@ impl Picker {
             session,
             scope,
             agreed,
+            from,
         };
         picked
     }
@@ -3258,7 +3722,11 @@ impl Picker {
         let preview = if !self.mode.previews()
             || matches!(
                 self.stage,
-                Stage::PickProject { .. } | Stage::Prompt { .. } | Stage::Skills { .. }
+                Stage::PickProject { .. }
+                    | Stage::Prompt { .. }
+                    | Stage::Skills { .. }
+                    | Stage::Swept(_)
+                    | Stage::Waiting { .. }
             ) {
             None
         } else {
@@ -3327,7 +3795,12 @@ impl Picker {
     ) -> Vec<Line<'static>> {
         let error = Style::new().fg(ERROR);
         let mut notes = Vec::new();
-        if let Stage::Asking { asks, .. } = &self.stage {
+        if let Stage::Asking {
+            asks,
+            from: CloseFrom::Browse,
+            ..
+        } = &self.stage
+        {
             let asking = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
             notes.extend(menu::wrap(asks, width, asking));
         }
@@ -4208,10 +4681,42 @@ impl Picker {
 
     fn keys(&self) -> Vec<(Hint, &'static str)> {
         match (&self.stage, &self.mode) {
-            (Stage::Asking { .. }, _) => {
-                vec![(Hint::Char('y'), "Yes"), (Hint::AnyOtherKey, "No")]
+            (
+                Stage::Asking {
+                    from: CloseFrom::Palette,
+                    ..
+                },
+                _,
+            ) => vec![(Hint::Char('y'), "Yes"), (Hint::Esc, "Back")],
+            (
+                Stage::Asking {
+                    from: CloseFrom::Browse,
+                    ..
+                },
+                _,
+            ) => vec![(Hint::Char('y'), "Yes"), (Hint::AnyOtherKey, "No")],
+            (
+                Stage::Planning {
+                    from: CloseFrom::Palette,
+                    ..
+                }
+                | Stage::Waiting { .. },
+                _,
+            ) => vec![(Hint::Esc, "Back")],
+            (
+                Stage::Planning {
+                    from: CloseFrom::Browse,
+                    ..
+                },
+                _,
+            ) => vec![(Hint::Esc, "Give up")],
+            (Stage::Swept(swept), _) => {
+                if swept.has_goes() {
+                    vec![(Hint::Char('y'), "Yes"), (Hint::Esc, "Back")]
+                } else {
+                    vec![(Hint::Esc, "Back")]
+                }
             }
-            (Stage::Planning { .. }, _) => vec![(Hint::Esc, "Give up")],
             (Stage::PickProject { back, .. }, _) => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Enter, "Next"),
@@ -7626,13 +8131,24 @@ mod tests {
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "terminal");
         press(&mut picker, KeyCode::Enter);
-        typed(&mut picker, "close");
+        typed(&mut picker, "open");
         let act = Picked::Menu {
             context: fix_context(Origin::Views),
-            action: Action::CloseTerminal,
+            action: Action::OpenTerminal,
             agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), act);
+
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "terminal");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "close");
+        let close = Picked::Plan {
+            on: Machine::Local,
+            session: fix().project.listed().clone(),
+            scope: close::Scope::View(ViewKey::terminal(3)),
+        };
+        assert_eq!(press(&mut picker, KeyCode::Enter), close);
 
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "layout");
@@ -7674,10 +8190,10 @@ mod tests {
         typed(&mut picker, "worktree");
         press(&mut picker, KeyCode::Enter);
         typed(&mut picker, "close");
-        let close = Picked::Menu {
-            context: fix_context(Origin::Views),
-            action: Action::CloseWorktree,
-            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+        let close = Picked::Plan {
+            on: Machine::Local,
+            session: fix().project.listed().clone(),
+            scope: close::Scope::Worktree(fix().worktree),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), close);
     }
@@ -8997,5 +9513,398 @@ mod tests {
         picker.paste("notes\n");
         assert!(!said(&picker).contains(&refused), "{}", said(&picker));
         assert_eq!(lit_in_palette(&picker), "notes");
+    }
+
+    #[test]
+    fn palette_close_asks_in_its_own_box_and_back_keeps_query() {
+        let mut picker = palette(Origin::Sidebar);
+        typed(&mut picker, "terminal");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "close");
+        let planning = Picked::Plan {
+            on: Machine::Local,
+            session: fix().project.listed().clone(),
+            scope: close::Scope::View(ViewKey::terminal(3)),
+        };
+        assert_eq!(press(&mut picker, KeyCode::Enter), planning);
+
+        let view = ViewKey::terminal(3);
+        let act = Act::View(view);
+        let busy_plan = || Plan::of(act.clone(), Ok(&[(view.key(), close::Doing::Busy)]));
+        assert_eq!(picker.planned(Ok(busy_plan())), Picked::Nothing);
+
+        let box_text = said(&picker);
+        assert!(box_text.contains("─ Terminal ─"), "{box_text}");
+        assert!(
+            box_text.contains("Close the view? 1 agent, 1 busy"),
+            "{box_text}"
+        );
+        assert!(box_text.contains("lune › fix · terminal 3"), "{box_text}");
+
+        let repeat_y =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(picker.key(&repeat_y), Picked::Nothing);
+        assert!(said(&picker).contains("Close the view? 1 agent, 1 busy"));
+
+        for back_key in [KeyCode::Backspace, KeyCode::Char('n'), KeyCode::Esc] {
+            assert_eq!(press(&mut picker, back_key), Picked::Nothing);
+            assert_eq!(
+                picker.term.as_str(),
+                "close",
+                "query kept after {back_key:?}"
+            );
+            assert_eq!(keyed_action(&picker).0, "Close");
+            assert_eq!(press(&mut picker, KeyCode::Enter), planning);
+            assert_eq!(picker.planned(Ok(busy_plan())), Picked::Nothing);
+        }
+
+        assert_eq!(press(&mut picker, KeyCode::Char('y')), planning);
+        let waiting_plan = Plan::of(act.clone(), Ok(&[(view.key(), close::Doing::Waiting)]));
+        assert_eq!(picker.planned(Ok(waiting_plan)), Picked::Nothing);
+        assert!(said(&picker).contains("Close the view? 1 agent, 1 waiting"));
+
+        assert_eq!(press(&mut picker, KeyCode::Char('y')), planning);
+        let waiting_again = Plan::of(act.clone(), Ok(&[(view.key(), close::Doing::Waiting)]));
+        assert_eq!(
+            picker.planned(Ok(waiting_again)),
+            Picked::Done {
+                done: Done::Act(Machine::Local, act.clone()),
+                origin: Origin::Sidebar,
+            }
+        );
+
+        let mut idle_picker = palette(Origin::Views);
+        typed(&mut idle_picker, "terminal");
+        press(&mut idle_picker, KeyCode::Enter);
+        typed(&mut idle_picker, "close");
+        assert_eq!(press(&mut idle_picker, KeyCode::Enter), planning);
+        let idle_plan = Plan::of(act.clone(), Ok(&[(view.key(), close::Doing::Idle)]));
+        assert_eq!(
+            idle_picker.planned(Ok(idle_plan)),
+            Picked::Done {
+                done: Done::Act(Machine::Local, act),
+                origin: Origin::Views,
+            }
+        );
+
+        let mut project_picker = palette(Origin::Views);
+        typed(&mut project_picker, "project");
+        press(&mut project_picker, KeyCode::Enter);
+        typed(&mut project_picker, "close");
+        assert_eq!(
+            press(&mut project_picker, KeyCode::Enter),
+            Picked::Plan {
+                on: Machine::Local,
+                session: fix().project.listed().clone(),
+                scope: close::Scope::Project,
+            }
+        );
+        let project_act = Act::Project {
+            session: SessionName::parse("lune").unwrap(),
+            project: fix().project.id(),
+            worktrees: vec![fix().worktree],
+            seen: Vec::new(),
+        };
+        let project_plan = Plan::of(project_act, Ok(&[]));
+        assert_eq!(project_picker.planned(Ok(project_plan)), Picked::Nothing);
+        let box_text = said(&project_picker);
+        assert!(box_text.contains("─ Project ─"), "{box_text}");
+        assert!(
+            box_text.contains("Close project lune? no agent"),
+            "{box_text}"
+        );
+        assert_eq!(super_k(&mut project_picker), Picked::Close);
+    }
+
+    #[test]
+    fn palette_delete_merged_waits_asks_and_prunes_in_its_own_box() {
+        let mut wt = fix_worktree_row();
+        wt.repository = Some("/home/you/lune".to_owned());
+        let context =
+            Context::of_worktree(Machine::Local, directory("/home/you"), wt, Origin::Views);
+        let make_picker = || {
+            let mut picker = palette_on(
+                works(),
+                Palette {
+                    context: context.clone(),
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            );
+            typed(&mut picker, "worktree");
+            press(&mut picker, KeyCode::Enter);
+            typed(&mut picker, "delete merged");
+            picker
+        };
+
+        let sample_plan = |goes: bool| {
+            let head =
+                lune_domain::flows::GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca")
+                    .unwrap();
+            let goes = if goes {
+                vec![prunes::Goes {
+                    folder: directory("/home/you/lune-old"),
+                    branch: prunes::ShortBranch::parse("old").unwrap(),
+                    head,
+                    number: lune_protocol::github::PullNumber::of(12).unwrap(),
+                    bytes: Some(2048),
+                    pushed: prunes::Pushed::Nowhere,
+                }]
+            } else {
+                Vec::new()
+            };
+            prunes::Plan {
+                repository: "/home/you/lune".to_owned(),
+                goes,
+                kept: Vec::new(),
+                unasked: Vec::new(),
+            }
+        };
+
+        let mut picker = make_picker();
+        let Picked::StartWait { wait, wants } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Delete merged should start waiting");
+        };
+        assert_eq!(
+            wants,
+            WaitingWants::Prunes {
+                dir: directory("/home/you/fix")
+            }
+        );
+        let menu = MenuId::of(1);
+        assert_eq!(picker.wait_started(menu, *wait), Machine::Local);
+        assert!(picker.awaits(menu));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 200, 50));
+        let (_, cadence) = picker.draw(&mut buffer, Rect::new(0, 0, 200, 50), UNIX_EPOCH);
+        assert!(cadence.spinning(), "waiting palette spins");
+        let shown = said(&picker);
+        assert!(shown.contains("─ Delete merged ─"), "{shown}");
+        assert!(
+            shown.contains("Asking gh about the worktrees of lune…"),
+            "{shown}"
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Backspace), Picked::Nothing);
+        assert!(!picker.awaits(menu));
+        assert_eq!(picker.term.as_str(), "delete merged");
+
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Delete merged should start waiting");
+        };
+        picker.wait_started(MenuId::of(2), *wait);
+        assert_eq!(super_k(&mut picker), Picked::Close);
+        assert!(picker.into_waiting().is_some());
+
+        let mut picker = make_picker();
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Delete merged should start waiting");
+        };
+        picker.wait_started(MenuId::of(3), *wait);
+        assert_eq!(
+            picker.prunes(MenuId::of(3), Ok(sample_plan(false))),
+            Picked::Nothing
+        );
+        assert!(said(&picker).contains("No merged worktree to delete"));
+        assert_eq!(press(&mut picker, KeyCode::Char('y')), Picked::Nothing);
+        assert!(said(&picker).contains("No merged worktree to delete"));
+        assert_eq!(press(&mut picker, KeyCode::Backspace), Picked::Nothing);
+        assert_eq!(picker.term.as_str(), "delete merged");
+
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Delete merged should start waiting");
+        };
+        picker.wait_started(MenuId::of(4), *wait);
+        assert_eq!(
+            picker.prunes(MenuId::of(4), Ok(sample_plan(true))),
+            Picked::Nothing
+        );
+        let shown = said(&picker);
+        assert!(shown.contains("Delete 1 merged worktree?"), "{shown}");
+        assert!(shown.contains("lune-old"), "{shown}");
+        let Picked::StartWait { wait, wants } = press(&mut picker, KeyCode::Char('y')) else {
+            panic!("confirming Swept should start Pruning");
+        };
+        assert!(matches!(wants, WaitingWants::Prune { .. }));
+        picker.wait_started(MenuId::of(5), *wait);
+        assert!(said(&picker).contains("Deleting 1 merged worktree…"));
+
+        assert_eq!(
+            picker.pruned(
+                MenuId::of(5),
+                Ok(prunes::Pruned::Changed(sample_plan(true)))
+            ),
+            Picked::Nothing
+        );
+        assert!(said(&picker).contains("Delete 1 merged worktree?"));
+
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Char('y')) else {
+            panic!("confirming Swept should start Pruning");
+        };
+        picker.wait_started(MenuId::of(6), *wait);
+        assert!(matches!(
+            press(&mut picker, KeyCode::Backspace),
+            Picked::KeepWaiting { menu, .. } if menu == MenuId::of(6)
+        ));
+        assert_eq!(picker.term.as_str(), "delete merged");
+
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Delete merged should start waiting");
+        };
+        picker.wait_started(MenuId::of(7), *wait);
+        picker.prunes(MenuId::of(7), Ok(sample_plan(true)));
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Char('y')) else {
+            panic!("confirming Swept should start Pruning");
+        };
+        picker.wait_started(MenuId::of(8), *wait);
+        let outcomes = vec![prunes::Outcome {
+            folder: "/home/you/lune-old".to_owned(),
+            came: prunes::Came::Stays("dirty".to_owned()),
+        }];
+        assert!(matches!(
+            picker.pruned(MenuId::of(8), Ok(prunes::Pruned::Went(outcomes))),
+            Picked::Done {
+                done: Done::Warned(_),
+                origin: Origin::Views,
+            }
+        ));
+    }
+
+    #[test]
+    fn palette_fix_last_fix_checks_and_rebase_wait_in_its_own_box() {
+        use lune_protocol::github::{PullPage, PullRequest, State};
+        use lune_protocol::shell::Ending;
+        use luned::rebases::{Came, Rebased, Unrebased};
+
+        let ended = menu::Ended {
+            command: Said::new("cargo test".to_owned()).unwrap(),
+            ending: Some(Ending::Exited(101)),
+            at: UNIX_EPOCH,
+        };
+        let pr = PullRequest {
+            page: PullPage::parse("https://github.com/lorenzolfm/lune/pull/42").unwrap(),
+            state: State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        let mut wt = fix_worktree_row();
+        wt.branch = Some(Said::new("fix".to_owned()).unwrap());
+        wt.repository = Some("/home/you/lune".to_owned());
+        wt.pull_request = Some(pr);
+        let mut view = fix_view_row();
+        view.ran = Ran::Ended(ended.clone());
+        let context = Context::of_view(
+            Machine::Local,
+            directory("/home/you"),
+            wt,
+            view,
+            Origin::Views,
+        );
+        let make_picker = |ctx: Context| {
+            palette_on(
+                works(),
+                Palette {
+                    context: ctx,
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            )
+        };
+
+        let mut unhooked = palette(Origin::Views);
+        typed(&mut unhooked, "agent");
+        press(&mut unhooked, KeyCode::Enter);
+        typed(&mut unhooked, "fix last");
+        assert_eq!(press(&mut unhooked, KeyCode::Enter), Picked::Nothing);
+        assert!(said(&unhooked).contains("marks none of the commands"));
+
+        let mut picker = make_picker(context.clone());
+        typed(&mut picker, "agent");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "fix last");
+        let Picked::StartWait { wait, wants } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Fix last should start waiting");
+        };
+        assert!(matches!(wants, WaitingWants::Printed { .. }));
+        picker.wait_started(MenuId::of(1), *wait);
+        assert!(picker.reading_view(MenuId::of(1)).is_some());
+        assert!(said(&picker).contains("Reading what `cargo test` printed…"));
+        assert!(matches!(
+            picker.printed(
+                MenuId::of(1),
+                Ok(Printed::Nothing),
+                &Ran::Ended(ended.clone())
+            ),
+            Picked::Done {
+                done: Done::Open { .. },
+                origin: Origin::Views,
+            }
+        ));
+
+        let mut picker = make_picker(context.clone());
+        typed(&mut picker, "git");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "fix checks");
+        let Picked::StartWait { wait, wants } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Fix checks should start waiting");
+        };
+        assert!(matches!(wants, WaitingWants::Checks { .. }));
+        picker.wait_started(MenuId::of(2), *wait);
+        assert!(said(&picker).contains("Asking gh about the checks of !42…"));
+        let none_failed = checks::Failing {
+            head: "abc".to_owned(),
+            failed: Vec::new(),
+            pending: 0,
+            passed: 1,
+        };
+        assert_eq!(
+            picker.checks(MenuId::of(2), Ok(none_failed)),
+            Picked::Nothing
+        );
+        assert!(said(&picker).contains("no check failed on the head of !42"));
+        assert_eq!(picker.term.as_str(), "fix checks");
+
+        let mut picker = make_picker(context);
+        typed(&mut picker, "git");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "rebase");
+        let Picked::StartWait { wait, wants } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Rebase should start waiting");
+        };
+        assert!(matches!(wants, WaitingWants::Rebase { .. }));
+        picker.wait_started(MenuId::of(3), *wait);
+        assert!(said(&picker).contains("Rebasing fix onto upstream…"));
+        assert!(matches!(
+            press(&mut picker, KeyCode::Backspace),
+            Picked::KeepWaiting { menu, .. } if menu == MenuId::of(3)
+        ));
+        assert_eq!(picker.term.as_str(), "rebase");
+
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Rebase should start waiting");
+        };
+        picker.wait_started(MenuId::of(4), *wait);
+        let clean = Rebased {
+            branch: Said::new("fix".to_owned()).unwrap(),
+            onto: Said::new("origin/main".to_owned()).unwrap(),
+            came: Came::Clean { ahead: 1 },
+        };
+        assert!(matches!(
+            picker.rebased(MenuId::of(4), Ok(clean)),
+            Picked::Done {
+                done: Done::Said(said),
+                origin: Origin::Views,
+            } if said.contains("fix is rebased onto origin/main")
+        ));
+
+        let Picked::StartWait { wait, .. } = press(&mut picker, KeyCode::Enter) else {
+            panic!("Rebase should start waiting");
+        };
+        picker.wait_started(MenuId::of(5), *wait);
+        assert_eq!(
+            picker.rebased(MenuId::of(5), Err(Unrebased::Refused("dirty".to_owned()))),
+            Picked::Nothing
+        );
+        assert!(said(&picker).contains("dirty"));
     }
 }

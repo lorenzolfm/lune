@@ -29,6 +29,15 @@ impl Scope {
             Scope::Project => Action::CloseProject,
         }
     }
+
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Scope::View(_) => "Terminal",
+            Scope::Worktree(_) => "Worktree",
+            Scope::Project => "Project",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

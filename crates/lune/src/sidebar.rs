@@ -2896,6 +2896,21 @@ mod menu_mode {
             }
         }
 
+        pub(super) fn keep_waiting(&mut self, waiting: WaitingMenu) {
+            assert!(
+                self.menus.is_some_and(|last| waiting.number() <= last),
+                "kept waiting menu {} was issued by this sidebar",
+                waiting.number()
+            );
+            assert!(
+                self.open()
+                    .is_none_or(|open| open.number() != waiting.number()),
+                "a kept waiting menu is not also open"
+            );
+            let replaced = self.working.insert(waiting.number(), waiting);
+            assert!(replaced.is_none(), "a menu waits once");
+        }
+
         pub(super) fn working_values(&self) -> impl Iterator<Item = &WaitingMenu> {
             self.working.values()
         }
@@ -4222,6 +4237,24 @@ impl Sidebar {
 
     pub fn chained(&mut self, done: Done, origin: Origin) -> Asked {
         self.edit(|state| state.chained(done, origin))
+    }
+
+    pub fn next_menu(&mut self) -> MenuId {
+        self.edit_without_layout(|state| state.modes.next_menu())
+    }
+
+    pub fn keep_waiting(&mut self, waiting: WaitingMenu) {
+        self.edit(|state| state.modes.keep_waiting(waiting));
+    }
+
+    #[must_use]
+    pub fn waiting_wants(number: MenuId, on: Machine, wants: WaitingWants) -> Asked {
+        SidebarState::waiting_wants(number, on, wants)
+    }
+
+    #[must_use]
+    pub fn ran_in(&self, machine: &Machine, session: &Listed, key: TerminalKey) -> Ran {
+        self.state().ran_in(machine, session, key)
     }
 
     #[must_use]
@@ -7849,6 +7882,10 @@ impl SidebarState {
                 self.notify(Level::Info, said);
                 Asked::Nothing
             }
+            Done::Warned(said) => {
+                self.notify(Level::Warn, said);
+                Asked::Nothing
+            }
             Done::Rename(on, rename) => Asked::Rename { on, rename },
             Done::SleepView(on, view) => Asked::SleepView { on, view },
             Done::WakeView(on, view) => Asked::WakeView { on, view },
@@ -10667,7 +10704,7 @@ impl Finder {
     }
 }
 
-fn log_unasked(plan: &prunes::Plan) {
+pub(crate) fn log_unasked(plan: &prunes::Plan) {
     for unasked in &plan.unasked {
         log::say(&format!("{}: {}", unasked.folder, unasked.why));
     }
