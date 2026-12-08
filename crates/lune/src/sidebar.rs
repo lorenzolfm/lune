@@ -10,7 +10,9 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_domain::agent::FlowHarness;
-use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowMode, FlowStatus};
+#[cfg(test)]
+use lune_domain::flows::FlowMode;
+use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowStatus};
 #[cfg(test)]
 use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
@@ -64,6 +66,7 @@ use crate::clock::Moment;
 use crate::close::{self, Act, Plan, Scope, Untold};
 use crate::copied::{Copied, Excerpt};
 use crate::flash;
+use crate::flow::FlowStart;
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
@@ -2435,20 +2438,19 @@ pub enum Asked {
         name: String,
         agent: Option<Argv>,
     },
-    MakeAndShip {
+    MakeAndStartFlow {
         menu: MenuId,
         on: Machine,
         cwd: Dir,
         name: String,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: FlowStart,
     },
     StartFlow {
         on: Machine,
         worktree: WorktreeId,
-        mode: FlowMode,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: FlowStart,
         go: Option<Place>,
     },
     ControlFlow {
@@ -8008,7 +8010,7 @@ impl SidebarState {
                 let opening = match &wants {
                     MakingWants::Make { agent: None, .. } => OPENING,
                     MakingWants::Make { agent: Some(_), .. } => OPENING_AGENT,
-                    MakingWants::MakeAndShip { .. } => OPENING_FLOW,
+                    MakingWants::MakeAndStartFlow { .. } => OPENING_FLOW,
                 };
                 making.opens(opening);
                 let on = opening_menu.context().machine().clone();
@@ -8399,16 +8401,14 @@ impl SidebarState {
             Done::StartFlow {
                 on,
                 worktree,
-                mode,
                 harness,
-                prompt,
+                start,
                 go,
             } => Asked::StartFlow {
                 on,
                 worktree,
-                mode,
                 harness,
-                prompt,
+                start,
                 go,
             },
             Done::ControlFlow {
@@ -8523,18 +8523,18 @@ impl SidebarState {
                 name,
                 agent,
             },
-            MakingWants::MakeAndShip {
+            MakingWants::MakeAndStartFlow {
                 cwd,
                 name,
                 harness,
-                prompt,
-            } => Asked::MakeAndShip {
+                start,
+            } => Asked::MakeAndStartFlow {
                 menu: number,
                 on,
                 cwd,
                 name,
                 harness,
-                prompt,
+                start,
             },
         }
     }
@@ -18693,7 +18693,7 @@ mod tests {
             lines[11..],
             [
                 "─ !5 ──────── lorenzolfm/lune ─",
-                " r  /thermo-nuclear-review",
+                " r  Review",
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
@@ -18737,6 +18737,7 @@ mod tests {
             folder,
             branch: None,
             moved_off: false,
+            head_sha: None,
             work,
         };
         let asked = Asked::Make {
@@ -18787,6 +18788,7 @@ mod tests {
             folder: directory("/w/lune/feat"),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: Readied::Link(link()),
         };
         let found = |at| Found {
@@ -18801,7 +18803,16 @@ mod tests {
             lines.iter().any(|line| line.contains("!5 · being made")),
             "{lines:?}"
         );
-        let made = |asked: &Asked| matches!(asked, Asked::Make { menu, .. } if *menu == number);
+        let made = |asked: &Asked| {
+            matches!(
+                asked,
+                Asked::MakeAndStartFlow {
+                    menu,
+                    start: FlowStart::Review { .. },
+                    ..
+                } if *menu == number
+            )
+        };
         let asked = sidebar.pulled(number, Ok(found(At::Unopened)), Room::Free);
         assert!(made(&asked), "{asked:?}");
         assert_eq!(sidebar.finish_making(number), Some("!5".to_owned()));
@@ -18921,9 +18932,9 @@ mod tests {
         picked.focus(Keys::Sidebar, test_wall());
         let context = picked.row_context();
         let work = Work::parse(page, None).expect("a pull request's link");
-        let harness = picked.kept_harness();
+        let harness = FlowHarness::of(picked.kept_harness()).unwrap();
         let pull = |sidebar: &mut Sidebar| {
-            sidebar.pull_in_menu(context.clone(), work.clone(), Pulls::Agent(harness))
+            sidebar.pull_in_menu(context.clone(), work.clone(), Pulls::Review(harness))
         };
         assert_eq!(pull(&mut picked), keyed);
         assert_eq!(
@@ -19041,7 +19052,7 @@ mod tests {
             let (sidebar, asked) = start(agents::Harness::Pi, keys, last);
             let Asked::StartFlow {
                 harness,
-                prompt: asks,
+                start: FlowStart::Ship { prompt: asks, .. },
                 ..
             } = asked
             else {
@@ -19068,7 +19079,9 @@ mod tests {
             Asked::Nothing
         );
         let Asked::StartFlow {
-            harness, prompt, ..
+            harness,
+            start: FlowStart::Ship { prompt, .. },
+            ..
         } = sidebar.key(&enter, moment(160_000))
         else {
             panic!("Tab inside the ship prompt switches harness and runs");
@@ -19082,7 +19095,7 @@ mod tests {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
             flow_name: label("default"),
-            mode: FlowMode::Unattended,
+            mode: lune_domain::flows::FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
             stage_label: label("implement"),
             stage_skill: None,
@@ -19599,6 +19612,7 @@ mod tests {
                 folder: directory(folder),
                 branch,
                 moved_off,
+                head_sha: None,
                 work,
             };
             let asked = sidebar.pulled(
@@ -19653,6 +19667,7 @@ mod tests {
                 folder: directory(folder),
                 branch,
                 moved_off: true,
+                head_sha: None,
                 work,
             };
             let asked = sidebar.pulled(
@@ -19843,6 +19858,7 @@ mod tests {
                 folder,
                 branch: None,
                 moved_off: false,
+                head_sha: None,
                 work,
             };
             let asked = sidebar.pulled(
@@ -19885,6 +19901,7 @@ mod tests {
             folder: directory(folder),
             branch,
             moved_off: true,
+            head_sha: None,
             work,
         };
         let asked = sidebar.pulled(
@@ -22427,6 +22444,7 @@ mod tests {
             folder,
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: of_link,
         };
         let asked = sidebar.pulled(
@@ -22508,6 +22526,7 @@ mod tests {
             folder,
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: of_link,
         };
         let asked = sidebar.pulled(
@@ -22518,7 +22537,16 @@ mod tests {
             }),
             Room::Free,
         );
-        let there = |asked: &Asked| matches!(asked, Asked::Make { on, .. } if *on == nixos);
+        let there = |asked: &Asked| {
+            matches!(
+                asked,
+                Asked::MakeAndStartFlow {
+                    on,
+                    start: FlowStart::Review { .. },
+                    ..
+                } if *on == nixos
+            )
+        };
         assert!(there(&asked), "{asked:?}");
     }
 

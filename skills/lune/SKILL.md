@@ -44,6 +44,7 @@ gh pr view          # the pull request of the branch you run on
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] <folder|branch|'#issue'|issue or PR link>
+lune review [--harness <claude|pi|agy>] <PR link>
 lune review --ack <PR link>
 lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
@@ -62,6 +63,12 @@ lune info
   answer: see [Hand a task to Claude Code](#hand-a-task-to-claude-code).
 - `start` starts a worktree, with an agent on an issue (or a worktree flow with
   `--ship`), and takes the user there: see [Start a worktree](#start-a-worktree).
+- `review` opens a pull request's worktree synced to its head, takes the user
+  there, and runs `/make-illegal-states-unrepresentable`,
+  `/thermo-nuclear-review`, and a `/my-voice` triage pass unattended, saving
+  `illegal-states.md`, `thermo-nuclear.md`, `findings.md`, and `review.json`
+  under lune's state directory (`reviews/<owner>/<repo>/<number>/<head sha>/`).
+  It never edits the worktree, commits, pushes, or posts to GitHub.
 - `review --ack <PR link>` reads the pull request's current head commit from
   GitHub (`gh pr view --json headRefOid`), warns if this worktree is checked out
   on a different commit, asks for `ACK` or `utACK` plus an optional note and

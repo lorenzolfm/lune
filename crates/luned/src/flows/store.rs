@@ -3,9 +3,12 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
-    FLOWS_MAX, FlowRegistry, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId, StepFailure,
+    FLOWS_MAX, FlowRegistry, GitOid, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId,
+    StepFailure,
 };
 use lune_domain::projects::WorktreeId;
+use lune_domain::reviews;
+use lune_protocol::github::GitHubPullPage;
 
 use crate::log;
 use crate::state;
@@ -30,10 +33,26 @@ const _: () = assert!(FILE_BYTES_MAX > 0);
 const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 6);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 
+struct StoreDirs {
+    state_dir: PathBuf,
+    file: PathBuf,
+    run_dir: PathBuf,
+    pi_dir: PathBuf,
+}
+
+impl StoreDirs {
+    fn at(folder: PathBuf) -> StoreDirs {
+        StoreDirs {
+            file: folder.join(FILE),
+            run_dir: folder.join(RUN_DIR),
+            pi_dir: folder.join(PI_DIR),
+            state_dir: folder,
+        }
+    }
+}
+
 pub struct FlowStore {
-    file: Option<PathBuf>,
-    run_dir: Option<PathBuf>,
-    pi_dir: Option<PathBuf>,
+    dirs: Option<StoreDirs>,
 }
 
 impl FlowStore {
@@ -42,18 +61,12 @@ impl FlowStore {
         match state::folder() {
             Ok(folder) => (
                 FlowStore {
-                    file: Some(folder.join(FILE)),
-                    run_dir: Some(folder.join(RUN_DIR)),
-                    pi_dir: Some(folder.join(PI_DIR)),
+                    dirs: Some(StoreDirs::at(folder)),
                 },
                 None,
             ),
             Err(unset) => (
-                FlowStore {
-                    file: None,
-                    run_dir: None,
-                    pi_dir: None,
-                },
+                FlowStore { dirs: None },
                 Some(format!("flows are kept nowhere: {unset}")),
             ),
         }
@@ -63,16 +76,15 @@ impl FlowStore {
     #[must_use]
     pub fn at(folder: &Path) -> FlowStore {
         FlowStore {
-            file: Some(folder.join(FILE)),
-            run_dir: Some(folder.join(RUN_DIR)),
-            pi_dir: Some(folder.join(PI_DIR)),
+            dirs: Some(StoreDirs::at(folder.to_path_buf())),
         }
     }
 
     pub fn load(&self) -> Result<FlowRegistry, String> {
-        let Some(path) = &self.file else {
+        let Some(dirs) = &self.dirs else {
             return Ok(FlowRegistry::default());
         };
+        let path = &dirs.file;
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -106,9 +118,10 @@ impl FlowStore {
             Ok(()),
             "flow registry invariants hold before save"
         );
-        let Some(path) = &self.file else {
+        let Some(dirs) = &self.dirs else {
             return Ok(());
         };
+        let path = &dirs.file;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
@@ -140,9 +153,10 @@ impl FlowStore {
     }
 
     pub fn set_aside(&self) -> Result<Option<PathBuf>, String> {
-        let Some(path) = &self.file else {
+        let Some(dirs) = &self.dirs else {
             return Ok(None);
         };
+        let path = &dirs.file;
         let aside = path.with_extension(format!("json.{UNREADABLE_SUFFIX}"));
         match fs::rename(path, &aside) {
             Ok(()) => Ok(Some(aside)),
@@ -156,46 +170,61 @@ impl FlowStore {
     }
 
     pub fn run_dir(&self) -> Result<PathBuf, String> {
-        let Some(dir) = &self.run_dir else {
+        let Some(dirs) = &self.dirs else {
             return Err("flow steps have no state folder to keep their files in".to_owned());
         };
+        let dir = &dirs.run_dir;
         fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         Ok(dir.clone())
     }
 
+    pub fn review_dir_path(
+        &self,
+        pr: &GitHubPullPage,
+        head_sha: &GitOid,
+    ) -> Result<PathBuf, String> {
+        let Some(dirs) = &self.dirs else {
+            return Err("reviews have no state folder to keep their files in".to_owned());
+        };
+        let dir = reviews::review_dir(&dirs.state_dir, pr, head_sha)?;
+        assert!(dir.starts_with(&dirs.state_dir));
+        Ok(dir)
+    }
+
     pub fn clear_run_dir(&self) -> Result<usize, String> {
-        let Some(dir) = &self.run_dir else {
+        let Some(dirs) = &self.dirs else {
             return Ok(0);
         };
-        let stale = listed(dir)?;
+        let stale = listed(&dirs.run_dir)?;
         remove_run_files(&stale);
         Ok(stale.len())
     }
 
     pub fn pi_session_file(&self, stamp: &str) -> Result<PathBuf, String> {
         assert!(!stamp.is_empty(), "a step stamp is non-empty");
-        let Some(dir) = &self.pi_dir else {
+        let Some(dirs) = &self.dirs else {
             return Err("pi sessions have no state folder to be kept in".to_owned());
         };
+        let dir = &dirs.pi_dir;
         fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         Ok(dir.join(format!("{PI_PREFIX}{stamp}{PI_SUFFIX}")))
     }
 
     pub fn clear_pi_sessions_except(&self, kept: &[PathBuf]) -> Result<usize, String> {
-        let Some(dir) = &self.pi_dir else {
+        let Some(dirs) = &self.dirs else {
             return Ok(0);
         };
-        let mut stale = listed(dir)?;
+        let mut stale = listed(&dirs.pi_dir)?;
         stale.retain(|path| !kept.contains(path));
         remove_run_files(&stale);
         Ok(stale.len())
     }
 
     pub fn remove_pi_sessions_of(&self, worktree: WorktreeId) -> Result<usize, String> {
-        let Some(dir) = &self.pi_dir else {
+        let Some(dirs) = &self.dirs else {
             return Ok(0);
         };
-        let mut owned = listed(dir)?;
+        let mut owned = listed(&dirs.pi_dir)?;
         owned.retain(|path| pi_session_worktree(path) == Some(worktree.get()));
         remove_run_files(&owned);
         Ok(owned.len())

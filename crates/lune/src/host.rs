@@ -26,7 +26,9 @@ use crossterm::event::{
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
 use crossterm::{execute, queue};
 use lune_domain::agent::FlowHarness;
-use lune_domain::flows::{self, FlowControl, FlowMode};
+#[cfg(test)]
+use lune_domain::flows::FlowMode;
+use lune_domain::flows::{self, FlowControl};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
@@ -75,6 +77,7 @@ use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::flash;
+use crate::flow::FlowStart;
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
 use crate::hardware;
@@ -1612,6 +1615,7 @@ enum FlowState {
     },
     Merged,
     ReadyToMerge,
+    Reviewed,
 }
 
 impl FlowState {
@@ -1630,6 +1634,7 @@ impl FlowState {
             },
             flows::FlowStatus::Merged => FlowState::Merged,
             flows::FlowStatus::ReadyToMerge => FlowState::ReadyToMerge,
+            flows::FlowStatus::Reviewed => FlowState::Reviewed,
         }
     }
 }
@@ -1649,6 +1654,9 @@ enum FlowTransition {
         name: String,
     },
     ReadyToMerge {
+        name: String,
+    },
+    Reviewed {
         name: String,
     },
 }
@@ -1703,13 +1711,13 @@ enum MakeWorktree {
         name: String,
         agent: Option<Argv>,
     },
-    AndShip {
+    AndStartFlow {
         menu: MenuId,
         on: Machine,
         cwd: Dir,
         name: String,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: FlowStart,
     },
 }
 
@@ -1721,7 +1729,9 @@ impl MakeWorktree {
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. } => None,
-            MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndShip { menu, .. } => Some(*menu),
+            MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
+                Some(*menu)
+            }
         }
     }
 }
@@ -1851,9 +1861,8 @@ enum Effect {
     StartFlow {
         on: Machine,
         worktree: WorktreeId,
-        mode: FlowMode,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: FlowStart,
     },
     ControlFlow {
         on: Machine,
@@ -3018,10 +3027,9 @@ impl Runner {
             Effect::StartFlow {
                 on,
                 worktree,
-                mode,
                 harness,
-                prompt,
-            } => self.perform_start_flow(app, on, worktree, mode, harness, prompt, now),
+                start,
+            } => self.perform_start_flow(app, on, worktree, harness, &start, now),
             Effect::ControlFlow {
                 on,
                 worktree,
@@ -3486,13 +3494,13 @@ impl Runner {
                     });
                     Made::Pulled { menu, made }
                 }
-                MakeWorktree::AndShip {
+                MakeWorktree::AndStartFlow {
                     menu,
                     on,
                     cwd,
                     name,
                     harness,
-                    prompt,
+                    start,
                 } => {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
@@ -3502,15 +3510,8 @@ impl Runner {
                             | worktrees::Pulled::Opened { worktree, .. }
                             | worktrees::Pulled::Unopened { worktree, .. } => *worktree,
                         };
-                        let request = flows::start_request(
-                            worktree,
-                            FlowMode::Unattended,
-                            harness,
-                            None,
-                            prompt,
-                        );
                         let started = Luned::at(&luned, &on, reach::ANSWER)
-                            .and_then(|mut client| client.start_flow(request));
+                            .and_then(|mut client| start.send(&mut client, worktree, harness));
                         if let Err(why) = started {
                             let notice = Said::new(format!(
                                 "flow: {name} was made, but no flow started: {why}"
@@ -3532,9 +3533,8 @@ impl Runner {
         app: &mut App,
         on: Machine,
         worktree: WorktreeId,
-        mode: FlowMode,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: &FlowStart,
         now: Moment,
     ) {
         let luned = match self.luned() {
@@ -3552,10 +3552,11 @@ impl Runner {
             }
         };
         let events = self.events.to_loop();
-        let request = flows::start_request(worktree, mode, harness, None, prompt);
+        let start = start.clone();
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.start_flow(request)
+                let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
+                start.send(&mut client, worktree, harness)
             });
             if let Err(why) = result {
                 let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
@@ -7934,33 +7935,32 @@ impl App {
                     agent,
                 });
             }
-            Asked::MakeAndShip {
+            Asked::MakeAndStartFlow {
                 menu,
                 on,
                 cwd,
                 name,
                 harness,
-                prompt,
+                start,
             } => {
                 let busy = |busy: &str| format!("menu: {}", worktrees::unopened(&cwd, &name, busy));
                 if self.refuse_naming(Some(menu), busy) {
                     return;
                 }
-                self.naming_on(MakeWorktree::AndShip {
+                self.naming_on(MakeWorktree::AndStartFlow {
                     menu,
                     on,
                     cwd,
                     name,
                     harness,
-                    prompt,
+                    start,
                 });
             }
             Asked::StartFlow {
                 on,
                 worktree,
-                mode,
                 harness,
-                prompt,
+                start,
                 go,
             } => {
                 if let Some(place) = go
@@ -7968,7 +7968,7 @@ impl App {
                 {
                     self.enter_insert(wall);
                 }
-                self.start_flow(on, worktree, mode, harness, prompt);
+                self.start_flow(on, worktree, harness, start);
             }
             Asked::ControlFlow {
                 on,
@@ -8180,16 +8180,14 @@ impl App {
         &mut self,
         on: Machine,
         worktree: WorktreeId,
-        mode: FlowMode,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: FlowStart,
     ) {
         self.queue_effect(Effect::StartFlow {
             on,
             worktree,
-            mode,
             harness,
-            prompt,
+            start,
         });
     }
 
@@ -8240,6 +8238,10 @@ impl App {
                 FlowTransition::ReadyToMerge { name } => {
                     self.sidebar
                         .notify(Level::Info, format!("flow {name}: ready to merge"));
+                }
+                FlowTransition::Reviewed { name } => {
+                    self.sidebar
+                        .notify(Level::Info, format!("review {name}: findings ready"));
                 }
             }
         }
@@ -10543,6 +10545,11 @@ fn flow_transition(
                 }
             })
         }
+        flows::FlowStatus::Reviewed => {
+            (!matches!(before, Some(FlowState::Reviewed))).then(|| FlowTransition::Reviewed {
+                name: name.to_owned(),
+            })
+        }
     }
 }
 
@@ -11548,6 +11555,7 @@ mod tests {
             folder: Dir::parse("/w/lune/feat").unwrap(),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: pull::Readied::Link(link),
         };
         let found = Ok(pull::Found {
@@ -11775,6 +11783,7 @@ mod tests {
             folder: Dir::parse("/w/lune").unwrap(),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
         };
         let found = Ok(pull::Found {
@@ -11815,6 +11824,7 @@ mod tests {
             folder: Dir::parse("/w/lune").unwrap(),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
         };
         let found = Ok(pull::Found {
@@ -11876,6 +11886,7 @@ mod tests {
             folder: Dir::parse("/w/lune/issue-7").unwrap(),
             branch: lune_protocol::said::Said::new("dev-docs".to_owned()),
             moved_off: true,
+            head_sha: None,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
         };
         let found = Ok(pull::Found {
@@ -15900,9 +15911,11 @@ mod tests {
             app.start_flow(
                 Machine::Local,
                 worktree,
-                FlowMode::Unattended,
                 FlowHarness::ClaudeCode,
-                None,
+                FlowStart::Ship {
+                    mode: lune_domain::flows::FlowMode::Unattended,
+                    prompt: None,
+                },
             );
             app.control_flow(Machine::Local, worktree, FlowControl::Pause);
             runtime.perform(&mut app, &mut out, now).unwrap();

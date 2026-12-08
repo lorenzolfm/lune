@@ -19,7 +19,7 @@ use luned::api::{
     IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
     ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On,
-    StartFlowRequest, TranscriptEndsResponse,
+    StartFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -56,6 +56,11 @@ pub const ANSWER: Answer = Answer::of(Duration::from_secs(6));
 const _: () = assert!(
     issues::GH_USER_LIMIT.as_secs() < ANSWER.waits().as_secs(),
     "gh_user lookup must finish well inside the IssueRepositories RPC deadline"
+);
+
+const _: () = assert!(
+    luned::flows::ops::REVIEW_START_GH_LIMIT.as_secs() < ANSWER.waits().as_secs(),
+    "review start head lookup must finish well inside the StartReviewFlow RPC deadline"
 );
 
 const SLOW: Duration = Duration::from_secs(1);
@@ -490,6 +495,17 @@ impl Luned {
         request.on = self.asked_on();
         let reply =
             self.ask(|daemon, patience| async move { daemon.start_flow(patience, request).await })?;
+        Ok(reply.flow)
+    }
+
+    pub fn start_review_flow(
+        &mut self,
+        mut request: StartReviewFlowRequest,
+    ) -> Result<Option<FlowSummary>, String> {
+        request.on = self.asked_on();
+        let reply = self.ask(|daemon, patience| async move {
+            daemon.start_review_flow(patience, request).await
+        })?;
         Ok(reply.flow)
     }
 

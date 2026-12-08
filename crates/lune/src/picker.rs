@@ -9129,7 +9129,7 @@ mod tests {
         typed(&mut picker, pr);
         assert_eq!(
             every_action(&mut picker),
-            ["/thermo-nuclear-review !650", "Ship !650", "Worktree !650"]
+            ["Review !650", "Ship !650", "Worktree !650"]
         );
         press(&mut picker, KeyCode::Up);
         press(&mut picker, KeyCode::Up);
@@ -9137,7 +9137,7 @@ mod tests {
         let review = Picked::Pull {
             context: fix_context(Origin::Sidebar),
             work,
-            pulls: Pulls::Agent(agents::Harness::ClaudeCode),
+            pulls: Pulls::Review(lune_domain::agent::FlowHarness::ClaudeCode),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), review);
     }

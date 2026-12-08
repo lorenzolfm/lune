@@ -31,6 +31,7 @@ use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
 use crate::flash;
+use crate::flow::FlowStart;
 use crate::fuzzy::SingleLine;
 use crate::icons;
 use crate::issue::Repository;
@@ -366,6 +367,7 @@ impl Last {
 pub enum Pull {
     Worktree,
     Agent,
+    Review,
     Ship,
 }
 
@@ -373,6 +375,7 @@ pub enum Pull {
 pub enum Pulls {
     Worktree,
     Agent(Harness),
+    Review(FlowHarness),
     Ship(FlowHarness),
 }
 
@@ -381,6 +384,7 @@ impl Pulls {
         match pull {
             Pull::Worktree => Ok(Pulls::Worktree),
             Pull::Agent => Ok(Pulls::Agent(agent)),
+            Pull::Review => FlowHarness::of(agent).map(Pulls::Review),
             Pull::Ship => FlowHarness::of(agent).map(Pulls::Ship),
         }
     }
@@ -389,6 +393,7 @@ impl Pulls {
         match self {
             Pulls::Worktree => Pull::Worktree,
             Pulls::Agent(_) => Pull::Agent,
+            Pulls::Review(_) => Pull::Review,
             Pulls::Ship(_) => Pull::Ship,
         }
     }
@@ -397,7 +402,7 @@ impl Pulls {
         match self {
             Pulls::Worktree => None,
             Pulls::Agent(agent) => Some(agent),
-            Pulls::Ship(flow) => Some(flow.harness()),
+            Pulls::Review(flow) | Pulls::Ship(flow) => Some(flow.harness()),
         }
     }
 }
@@ -425,26 +430,25 @@ impl Asks {
 }
 
 impl Pull {
-    const ALL: [Pull; 3] = [Pull::Agent, Pull::Ship, Pull::Worktree];
-
     pub fn offered(work: &Work) -> [(Pull, Pasted); 3] {
-        let asks = Asks::of(work);
-        Pull::ALL.map(|pull| (pull, pull.pasted(asks)))
-    }
-
-    const fn pasted(self, asks: Asks) -> Pasted {
-        match (self, asks) {
-            (Pull::Worktree, _) => Pasted::Worktree,
-            (Pull::Agent, Asks::Review) => Pasted::Review,
-            (Pull::Agent, Asks::Tackle) => Pasted::Tackle,
-            (Pull::Ship, _) => Pasted::Ship,
+        match Asks::of(work) {
+            Asks::Review => [
+                (Pull::Review, Pasted::Review),
+                (Pull::Ship, Pasted::Ship),
+                (Pull::Worktree, Pasted::Worktree),
+            ],
+            Asks::Tackle => [
+                (Pull::Agent, Pasted::Tackle),
+                (Pull::Ship, Pasted::Ship),
+                (Pull::Worktree, Pasted::Worktree),
+            ],
         }
     }
 
-    const fn wanted(self, asks: Asks) -> Wanted {
-        match (self, asks) {
-            (Pull::Agent, Asks::Review) => Wanted::AtHead,
-            (Pull::Worktree | Pull::Ship, _) | (Pull::Agent, Asks::Tackle) => Wanted::AsItIs,
+    const fn wanted(self) -> Wanted {
+        match self {
+            Pull::Review => Wanted::AtHead,
+            Pull::Worktree | Pull::Agent | Pull::Ship => Wanted::AsItIs,
         }
     }
 
@@ -731,7 +735,8 @@ impl LinkKind {
     const fn pull(self) -> Pull {
         match self {
             LinkKind::Ship => Pull::Ship,
-            LinkKind::Review | LinkKind::Tackle => Pull::Agent,
+            LinkKind::Review => Pull::Review,
+            LinkKind::Tackle => Pull::Agent,
             LinkKind::Worktree => Pull::Worktree,
         }
     }
@@ -977,9 +982,11 @@ impl Typing {
                         Ok(harness) => Entered::Done(Done::StartFlow {
                             on: on.clone(),
                             worktree,
-                            mode,
                             harness,
-                            prompt: Some(prompt.to_owned()),
+                            start: FlowStart::Ship {
+                                mode,
+                                prompt: Some(prompt.to_owned()),
+                            },
                             go: None,
                         }),
                         Err(why) => Entered::Wrong(why),
@@ -3167,11 +3174,11 @@ pub enum MakingWants {
         name: String,
         agent: Option<Argv>,
     },
-    MakeAndShip {
+    MakeAndStartFlow {
         cwd: Dir,
         name: String,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: FlowStart,
     },
 }
 
@@ -3237,9 +3244,8 @@ pub enum Done {
     StartFlow {
         on: Machine,
         worktree: WorktreeId,
-        mode: FlowMode,
         harness: FlowHarness,
-        prompt: Option<String>,
+        start: FlowStart,
         go: Option<Place>,
     },
     ControlFlow {
@@ -3809,9 +3815,8 @@ impl InteractiveMenu {
                 Ok(harness) => InteractiveDid::Closed(Done::StartFlow {
                     on: context.machine().clone(),
                     worktree,
-                    mode,
                     harness,
-                    prompt: None,
+                    start: FlowStart::Ship { mode, prompt: None },
                     go: None,
                 }),
                 Err(why) => wrong(format!("ship: {why}")),
@@ -4706,7 +4711,7 @@ fn finish_rebased(
 impl MakingMenu {
     #[must_use]
     pub fn start_pull(number: MenuId, context: Context, work: Work, pulls: Pulls) -> Pulling {
-        let wanted = pulls.pull().wanted(Asks::of(&work));
+        let wanted = pulls.pull().wanted();
         let of = work.tab();
         let first = PullWants::Pull(work.clone(), wanted);
         let stage = MakingStage::Pulling { work, pulls };
@@ -4818,7 +4823,7 @@ impl MakingMenu {
     pub fn doing(&self) -> String {
         match &self.stage {
             MakingStage::ResolvingIssue { number, .. } => format!("Finding {number}…"),
-            MakingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
+            MakingStage::Pulling { work, pulls } => match pulls.pull().wanted() {
                 Wanted::AtHead => format!("Syncing {}…", work.tab()),
                 Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
             },
@@ -4927,6 +4932,7 @@ impl PullingMenu {
                     folder,
                     branch,
                     moved_off,
+                    head_sha,
                     work: readied,
                 },
         } = match found {
@@ -4947,37 +4953,70 @@ impl PullingMenu {
             }));
         }
         let at = match (at, watched, pulls) {
-            (At::There(_), Watched::Behind, Pulls::Agent(_) | Pulls::Ship(_)) => At::Unopened,
+            (
+                At::There(_),
+                Watched::Behind,
+                Pulls::Agent(_) | Pulls::Review(_) | Pulls::Ship(_),
+            ) => At::Unopened,
             (at, Watched::Shown | Watched::Behind, _) => at,
         };
         let origin = context.origin;
-        if let Pulls::Ship(harness) = pulls {
-            let prompt = match &readied {
-                Readied::Link(link) => match link.kind() {
-                    Kind::Issue => Some(format!("{TACKLE} {}", link.url())),
-                    Kind::Pull => None,
-                },
-                Readied::Linear(page) => Some(format!("{TACKLE} {}", page.url())),
-                Readied::File { real } => Some(format!("{TACKLE} {real}")),
-            };
+        let flow_start = match pulls {
+            Pulls::Ship(harness) => {
+                let prompt = match &readied {
+                    Readied::Link(link) => match link.kind() {
+                        Kind::Issue => Some(format!("{TACKLE} {}", link.url())),
+                        Kind::Pull => None,
+                    },
+                    Readied::Linear(page) => Some(format!("{TACKLE} {}", page.url())),
+                    Readied::File { real } => Some(format!("{TACKLE} {real}")),
+                };
+                Some((
+                    harness,
+                    FlowStart::Ship {
+                        mode: FlowMode::Unattended,
+                        prompt,
+                    },
+                ))
+            }
+            Pulls::Review(harness) => {
+                let pr = match &readied {
+                    Readied::Link(link) => link.pull_page(),
+                    Readied::Linear(_) | Readied::File { .. } => None,
+                };
+                let Some(pr) = pr else {
+                    return PulledDid::Closed(Done::Wrong(format!(
+                        "menu: {work}: not a GitHub pull request link"
+                    )));
+                };
+                Some((
+                    harness,
+                    FlowStart::Review {
+                        pr: Box::new(pr),
+                        expected_head: head_sha,
+                    },
+                ))
+            }
+            Pulls::Worktree | Pulls::Agent(_) => None,
+        };
+        if let Some((harness, start)) = flow_start {
             return match at {
                 At::There(place) => {
                     let view = place.view_place();
                     PulledDid::Closed(Done::StartFlow {
                         on,
                         worktree: view.worktree().worktree,
-                        mode: FlowMode::Unattended,
                         harness,
-                        prompt,
+                        start,
                         go: Some(Place::View(view)),
                     })
                 }
                 At::Unopened => {
-                    let wants = MakingWants::MakeAndShip {
+                    let wants = MakingWants::MakeAndStartFlow {
                         cwd: folder,
                         name: work.tab(),
                         harness,
-                        prompt,
+                        start,
                     };
                     let stage = MakingStage::OpeningPulled {
                         #[cfg(test)]
@@ -4995,7 +5034,7 @@ impl PullingMenu {
             };
         }
         let argv = match (pulls, &readied) {
-            (Pulls::Worktree | Pulls::Ship(_), _) => None,
+            (Pulls::Worktree | Pulls::Review(_) | Pulls::Ship(_), _) => None,
             (Pulls::Agent(agent), Readied::Link(link)) => Some(match Asks::of_link(link) {
                 Asks::Review => agents::on_skill(agent, REVIEW, Some(&link.url())),
                 Asks::Tackle => Argv::on_words(agent, format!("{TACKLE} {}", link.url()), &[]),
@@ -8747,7 +8786,7 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
                 "─ !2736 ──────── cashubtc/cdk ─",
-                " r  /thermo-nuclear-review",
+                " r  Review",
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
@@ -8782,7 +8821,6 @@ mod tests {
 
     #[test]
     fn a_key_for_a_pull_request_opens_where_lune_found_it_goes() {
-        let other = Listed::new_project("cdk", 2);
         let folder = "/w/cdk/feat-x".to_owned();
         let branch = Said::new("feat/x".to_owned());
         let ready = |at| {
@@ -8793,48 +8831,67 @@ mod tests {
                 folder,
                 branch,
                 moved_off: false,
+                head_sha: None,
                 work,
             }))
         };
-        let review = [
-            "claude",
-            "/thermo-nuclear-review https://github.com/cashubtc/cdk/pull/2736",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        for (key, agent) in [('w', None), ('r', Some(argv(review.clone())))] {
-            let (menu, wants) =
-                pulled_opens(pulling(key).pulled(ready(At::Unopened), Watched::Shown));
-            let (cwd, name) = (directory(&folder), "!2736".to_owned());
-            assert_eq!(wants, MakingWants::Make { cwd, name, agent });
-            assert_eq!(
-                menu.context(),
-                &Context::of_machine(Machine::Local, Origin::Sidebar),
-                "no view is in it"
-            );
-            assert!(menu.opens_pulled());
-            assert_eq!(
-                text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
-                " ⠋ Opening !2736…"
-            );
-            assert!(menu.turning());
-        }
+        let pr_page = pull_request().pull_page().unwrap();
+        let (menu, wants) = pulled_opens(pulling('w').pulled(ready(At::Unopened), Watched::Shown));
+        let (cwd, name) = (directory(&folder), "!2736".to_owned());
+        assert_eq!(
+            wants,
+            MakingWants::Make {
+                cwd: cwd.clone(),
+                name: name.clone(),
+                agent: None,
+            }
+        );
+        assert_eq!(
+            menu.context(),
+            &Context::of_machine(Machine::Local, Origin::Sidebar),
+            "no view is in it"
+        );
+        assert!(menu.opens_pulled());
+        assert_eq!(
+            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
+            " ⠋ Opening !2736…"
+        );
+        assert!(menu.turning());
+
+        let (menu, wants) = pulled_opens(pulling('r').pulled(ready(At::Unopened), Watched::Shown));
+        assert_eq!(
+            wants,
+            MakingWants::MakeAndStartFlow {
+                cwd,
+                name,
+                harness: FlowHarness::ClaudeCode,
+                start: FlowStart::Review {
+                    pr: Box::new(pr_page.clone()),
+                    expected_head: None,
+                },
+            }
+        );
+        assert!(menu.opens_pulled());
+        assert!(menu.turning());
+
         let there = || At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
         assert_eq!(
             pulled_closed(pulling('w').pulled(ready(there()), Watched::Shown)),
-            Done::Go(Machine::Local, place)
+            Done::Go(Machine::Local, place.clone())
         );
         let done = pulled_closed(pulling('r').pulled(ready(there()), Watched::Shown));
-        let opens = agent(review);
-        let view = ViewKey::terminal(9);
         assert_eq!(
             done,
-            Done::Open {
+            Done::StartFlow {
                 on: Machine::Local,
-                session: other.clone(),
-                view,
-                opens
+                worktree: WorktreeId::of(1).unwrap(),
+                harness: FlowHarness::ClaudeCode,
+                start: FlowStart::Review {
+                    pr: Box::new(pr_page),
+                    expected_head: None,
+                },
+                go: Some(place),
             }
         );
     }
@@ -8865,6 +8922,7 @@ mod tests {
             folder: directory(&folder),
             branch,
             moved_off: false,
+            head_sha: None,
             work,
         };
         let (_, wants) = pulled_opens(
@@ -8873,13 +8931,19 @@ mod tests {
                 .unwrap()
                 .pulled(Ok(here(ready)), Watched::Shown),
         );
-        let review = [
-            "pi",
-            "/skill:thermo-nuclear-review https://github.com/cashubtc/cdk/pull/2736",
-        ];
-        let agent = Some(argv(review.map(str::to_owned).to_vec()));
         let (cwd, name) = (directory(&folder), "!2736".to_owned());
-        assert_eq!(wants, MakingWants::Make { cwd, name, agent });
+        assert_eq!(
+            wants,
+            MakingWants::MakeAndStartFlow {
+                cwd,
+                name,
+                harness: FlowHarness::Pi,
+                start: FlowStart::Review {
+                    pr: Box::new(pull_request().pull_page().unwrap()),
+                    expected_head: None,
+                },
+            }
+        );
     }
 
     #[test]
@@ -8908,6 +8972,7 @@ mod tests {
             folder: directory(&folder),
             branch: Said::new("issue-2736".to_owned()),
             moved_off: false,
+            head_sha: None,
             work: Readied::Link(link),
         };
         let (_, wants) = pulled_opens(
@@ -8937,6 +9002,7 @@ mod tests {
             folder: directory("/w/cdk/issue-2736"),
             branch: Said::new("dev-docs".to_owned()),
             moved_off: true,
+            head_sha: None,
             work: Readied::Link(link),
         };
         let menu = pulled_asks(
@@ -8980,6 +9046,7 @@ mod tests {
             folder: directory("/w/cdk/feat"),
             branch: Said::new("stacked".to_owned()),
             moved_off: true,
+            head_sha: None,
             work: Readied::Link(pull_request()),
         };
         let menu = pulled_asks(pulling('r').pulled(Ok(here(ready.clone())), Watched::Shown));
@@ -8987,7 +9054,7 @@ mod tests {
             text(&menu.lines(31, 12, SpinnerFrame::REST).0),
             [
                 "─ !2736 ──────── cashubtc/cdk ─",
-                " r  /thermo-nuclear-review",
+                " r  Review",
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
@@ -9025,6 +9092,7 @@ mod tests {
             folder: directory("/w/cdk/feat"),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: Readied::Link(pull_request()),
         };
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
@@ -9038,11 +9106,14 @@ mod tests {
         );
         assert_eq!(
             wants,
-            MakingWants::MakeAndShip {
+            MakingWants::MakeAndStartFlow {
                 cwd: directory("/w/cdk/feat"),
                 name: "!2736".to_owned(),
                 harness: FlowHarness::Pi,
-                prompt: None,
+                start: FlowStart::Ship {
+                    mode: FlowMode::Unattended,
+                    prompt: None,
+                },
             }
         );
         let (menu, _) = pulls(shipping(Harness::Pi).key(&char('s')));
@@ -9067,20 +9138,20 @@ mod tests {
                 .pulled(Ok(here(ready(there))), Watched::Behind),
         );
         assert!(
-            matches!(wants, MakingWants::MakeAndShip { .. }),
+            matches!(wants, MakingWants::MakeAndStartFlow { .. }),
             "a worktree open behind another view ships through luned: {wants:?}"
         );
 
         let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
-        assert_eq!(
-            closed(shipping(Harness::Codex).key(&char('s'))),
-            Done::Wrong(format!("menu: {}: {unrun}", link())),
-            "nothing is pulled for a ship that cannot start"
-        );
-        for other in ['r', 'w'] {
-            let (menu, _) = pulls(shipping(Harness::Codex).key(&char(other)));
-            assert!(menu.pulling(), "{other} asks no ship of Codex");
+        for flow_key in ['s', 'r'] {
+            assert_eq!(
+                closed(shipping(Harness::Codex).key(&char(flow_key))),
+                Done::Wrong(format!("menu: {}: {unrun}", link())),
+                "nothing is pulled for a flow that cannot start on Codex ({flow_key})"
+            );
         }
+        let (menu, _) = pulls(shipping(Harness::Codex).key(&char('w')));
+        assert!(menu.pulling(), "w asks no flow of Codex");
     }
 
     #[test]
@@ -9118,6 +9189,7 @@ mod tests {
             folder: directory(folder),
             branch: Said::new("md-sync-rework".to_owned()),
             moved_off: false,
+            head_sha: None,
             work: Readied::File {
                 real: real.to_owned(),
             },
@@ -9185,6 +9257,7 @@ mod tests {
                 folder,
                 branch: None,
                 moved_off: false,
+                head_sha: None,
                 work,
             };
             Ok(Found { on: vps(), ready })
@@ -9219,21 +9292,27 @@ mod tests {
                 folder,
                 branch: None,
                 moved_off: false,
+                head_sha: None,
                 work,
             };
             Ok(Found { on: vps(), ready })
         };
         let rows = [session_row(), view_row(), local_header()];
         for row in rows {
+            let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
             let done =
                 pulled_closed(pulling_on(row.clone(), 'r').pulled(found(at), Watched::Shown));
             assert!(matches!(
                 done,
-                Done::Open { on, view, .. } if on == vps() && view == ViewKey::terminal(9)
+                Done::StartFlow {
+                    on,
+                    start: FlowStart::Review { .. },
+                    go: Some(ref went),
+                    ..
+                } if on == vps() && *went == place
             ));
 
-            let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
             let goes = pulling_on(row.clone(), 'w').pulled(found(at), Watched::Shown);
             assert_eq!(pulled_closed(goes), Done::Go(vps(), place.clone()));
@@ -9242,8 +9321,14 @@ mod tests {
             let behind = pulling_on(row.clone(), 'r').pulled(found(at), Watched::Behind);
             let (_, wants) = pulled_opens(behind);
             assert!(
-                matches!(wants, MakingWants::Make { agent: Some(_), .. }),
-                "an agent behind another view starts through luned: {wants:?}"
+                matches!(
+                    wants,
+                    MakingWants::MakeAndStartFlow {
+                        start: FlowStart::Review { .. },
+                        ..
+                    }
+                ),
+                "a review behind another view starts through luned: {wants:?}"
             );
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
             let goes = pulling_on(row.clone(), 'w').pulled(found(at), Watched::Behind);
@@ -9251,7 +9336,16 @@ mod tests {
 
             let (menu, wants) =
                 pulled_opens(pulling_on(row, 'r').pulled(found(At::Unopened), Watched::Shown));
-            assert!(matches!(wants, MakingWants::Make { .. }), "{wants:?}");
+            assert!(
+                matches!(
+                    wants,
+                    MakingWants::MakeAndStartFlow {
+                        start: FlowStart::Review { .. },
+                        ..
+                    }
+                ),
+                "{wants:?}"
+            );
             assert_eq!(menu.context(), &Context::of_machine(vps(), Origin::Sidebar));
         }
     }
@@ -9277,9 +9371,11 @@ mod tests {
             Done::StartFlow {
                 on: Machine::Local,
                 worktree: worktree(),
-                mode: FlowMode::Unattended,
                 harness: FlowHarness::ClaudeCode,
-                prompt: None,
+                start: FlowStart::Ship {
+                    mode: FlowMode::Unattended,
+                    prompt: None,
+                },
                 go: None,
             }
         );
@@ -9399,7 +9495,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::Agent(Harness::Pi),
+                pulls: Pulls::Review(FlowHarness::Pi),
             }
         );
 
@@ -9454,6 +9550,61 @@ mod tests {
                 target: PullTarget::Work(link()),
                 pulls: Pulls::Ship(FlowHarness::ClaudeCode),
             }
+        );
+    }
+
+    #[test]
+    fn review_from_link_rejects_codex_inline_and_recovers_on_tab_while_r_t_stays_lone_skill() {
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let tab = KeyEvent::from(KeyCode::Tab);
+        let (menu, _) = stays(open_menu(
+            view_row(),
+            Some('r'),
+            Picked::ByYou(Harness::Codex),
+        ));
+        let (mut menu, _) = stays(menu.key(&char('l')));
+        menu.paste("https://github.com/cashubtc/cdk/pull/2736");
+        let (menu, _) = stays(menu.key(&enter));
+        assert!(
+            matches!(
+                &menu.stage,
+                InteractiveStage::Typing { prompt, .. }
+                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
+            ),
+            "Review => From link with Codex rejects inline and keeps the prompt open"
+        );
+        let (menu, wants) = stays(menu.key(&tab));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Work(link()),
+                pulls: Pulls::Review(FlowHarness::ClaudeCode),
+            }
+        );
+
+        let (menu, _) = stays(open_menu(
+            view_row(),
+            Some('r'),
+            Picked::ByYou(Harness::ClaudeCode),
+        ));
+        assert_eq!(
+            closed(menu.key(&char('t'))),
+            Done::Open {
+                on: Machine::Local,
+                session: listed(),
+                view: ViewKey::terminal(4),
+                opens: Opens::Command(
+                    Argv::parse(
+                        ["claude", "/thermo-nuclear-review"]
+                            .map(str::to_owned)
+                            .to_vec()
+                    )
+                    .unwrap()
+                ),
+            },
+            "Review => /thermo-nuclear-review (r t) on the current worktree stays unchanged"
         );
     }
 
@@ -9659,6 +9810,7 @@ mod tests {
                     folder: Dir::parse("/w/lune/eng-123").unwrap(),
                     branch: Said::new("eng-123".to_owned()),
                     moved_off: false,
+                    head_sha: None,
                     work: Readied::Linear(page.clone()),
                 },
             })
@@ -9692,10 +9844,16 @@ mod tests {
             work,
             pulls: Pulls::Ship(FlowHarness::ClaudeCode),
         };
-        let PulledDid::Opening(_, MakingWants::MakeAndShip { name, prompt, .. }) =
-            ship_menu.pulled(found(), Watched::Shown)
+        let PulledDid::Opening(
+            _,
+            MakingWants::MakeAndStartFlow {
+                name,
+                start: FlowStart::Ship { prompt, .. },
+                ..
+            },
+        ) = ship_menu.pulled(found(), Watched::Shown)
         else {
-            panic!("expected MakingWants::MakeAndShip for Linear ship");
+            panic!("expected MakingWants::MakeAndStartFlow for Linear ship");
         };
         assert_eq!(name, "ENG-123");
         assert_eq!(

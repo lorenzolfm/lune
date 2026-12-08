@@ -16,9 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_SAID_NOTHING,
-    STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN, SessionId,
-    StepFailure,
+    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_PROMPT_BYTES_MAX,
+    STEP_SAID_NOTHING, STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN,
+    SessionId, StepFailure,
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
@@ -59,8 +59,6 @@ const CONTENT_BLOCKS_MAX: usize = 1024;
 const EVENTS_PER_LINE_MAX: usize = CONTENT_BLOCKS_MAX + 1;
 
 const AGY_EVENTS_PER_LINE_MAX: usize = 3;
-
-const PROMPT_BYTES_MAX: usize = 1024 * 1024;
 
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 
@@ -145,7 +143,7 @@ const _: () = assert!(CONTENT_BLOCKS_MAX > 0);
 const _: () = assert!(EVENTS_PER_LINE_MAX > CONTENT_BLOCKS_MAX);
 const _: () = assert!(AGY_EVENTS_PER_LINE_MAX > 0);
 const _: () = assert!(AGY_EVENTS_PER_LINE_MAX <= EVENTS_PER_LINE_MAX);
-const _: () = assert!(PROMPT_BYTES_MAX > 0);
+const _: () = assert!(STEP_PROMPT_BYTES_MAX > 0);
 const _: () = assert!(STDERR_BYTES_MAX > 0);
 const _: () = assert!(STDERR_DRAIN_CHUNK_BYTES > 0);
 const _: () = assert!(STDERR_DRAIN_CHUNKS_MAX > 0);
@@ -184,6 +182,13 @@ impl StepHarness {
         self.flow().harness()
     }
 }
+
+const CLAUDE_REVIEW_DISALLOWED_TOOLS: &str = "Edit,NotebookEdit,\
+    Bash(git commit*),Bash(git push*),Bash(git add*),Bash(git checkout*),Bash(git switch*),\
+    Bash(git reset*),Bash(git rebase*),Bash(git merge*),\
+    Bash(gh pr review*),Bash(gh pr comment*),Bash(gh pr merge*),Bash(gh pr edit*),\
+    Bash(gh pr close*),Bash(gh issue create*),Bash(gh issue comment*),\
+    Bash(gh api *POST*),Bash(gh api *PUT*),Bash(gh api *PATCH*),Bash(gh api *DELETE*)";
 
 #[derive(Args, Clone, Debug)]
 #[command(group(
@@ -225,6 +230,10 @@ pub struct StepArgs {
     pub stop_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub output_file: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub text_out: Option<PathBuf>,
+    #[arg(long)]
+    pub review_only: bool,
     #[arg(
         long,
         default_value_t = TIMEOUT_SECS_DEFAULT,
@@ -392,6 +401,9 @@ pub fn run(args: &StepArgs) -> ExitCode {
     if let Some(path) = &args.output_file {
         renderer.keep_in(path);
     }
+    if let Some(path) = &args.text_out {
+        renderer.keep_text_in(path);
+    }
     let result = execute(&step, &stopping, &mut renderer);
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -457,6 +469,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         timeout_secs,
         deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
+        review_only: args.review_only,
     };
     Ok((stopping, step))
 }
@@ -491,7 +504,7 @@ fn parse_pi_session(
 fn read_prompt(inline: Option<&str>, file: Option<&Path>) -> Result<Option<Prompt>, String> {
     let raw = match (inline, file) {
         (Some(text), None) => text.to_owned(),
-        (None, Some(path)) => read_file_bounded(path, PROMPT_BYTES_MAX)?,
+        (None, Some(path)) => read_file_bounded(path, STEP_PROMPT_BYTES_MAX)?,
         (None, None) => return Ok(None),
         (Some(_), Some(_)) => unreachable!("clap rejects both inline text and file"),
     };
@@ -524,6 +537,7 @@ struct StepPlan<'a> {
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
+    review_only: bool,
 }
 
 fn execute(
@@ -544,6 +558,7 @@ fn execute(
         timeout_secs: step.timeout_secs,
         deadline: step.deadline,
         idle_secs: step.idle_secs,
+        review_only: step.review_only,
     };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
@@ -580,6 +595,7 @@ pub fn build_command(
     harness: StepHarness,
     prompt: &Prompt,
     resume_handle: Option<&SessionId>,
+    review_only: bool,
 ) -> Command {
     let mut command = Command::new(harness.into_harness().program());
     match harness {
@@ -591,6 +607,9 @@ pub fn build_command(
                 "--verbose",
                 "--dangerously-skip-permissions",
             ]);
+            if review_only {
+                command.args(["--disallowedTools", CLAUDE_REVIEW_DISALLOWED_TOOLS]);
+            }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
             }
@@ -609,6 +628,9 @@ pub fn build_command(
         }
         StepHarness::Pi => {
             command.args(["--mode", "json"]);
+            if review_only {
+                command.args(["--exclude-tools", "edit"]);
+            }
             if let Some(session) = resume_handle {
                 command.args(["--session", session.as_str()]);
             }
@@ -633,6 +655,7 @@ struct TurnPlan<'a> {
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
+    review_only: bool,
 }
 
 mod agy_tools {
@@ -750,7 +773,7 @@ fn run_turn(
     renderer: &mut Renderer<impl Write>,
 ) -> Result<Turn, Unfinished> {
     let harness = plan.harness.into_harness();
-    let mut command = build_command(plan.harness, prompt, resume_handle);
+    let mut command = build_command(plan.harness, prompt, resume_handle, plan.review_only);
     if plan.harness == StepHarness::Agy {
         let extra_env = luned::agy_auth::resolve_for_step().map_err(Unfinished::Auth)?;
         for entry in extra_env {
@@ -1190,9 +1213,15 @@ impl KeptOutput {
     }
 }
 
+struct KeptText {
+    output: KeptOutput,
+    mid_line: bool,
+}
+
 struct Renderer<W: Write> {
     out: W,
     kept: Option<KeptOutput>,
+    kept_text: Option<KeptText>,
     mid_line: bool,
     streamed_delta: bool,
     failed: Option<io::Error>,
@@ -1203,6 +1232,7 @@ impl<W: Write> Renderer<W> {
         Renderer {
             out,
             kept: None,
+            kept_text: None,
             mid_line: false,
             streamed_delta: false,
             failed: None,
@@ -1218,6 +1248,81 @@ impl<W: Write> Renderer<W> {
                 path.display()
             )),
         }
+    }
+
+    fn keep_text_in(&mut self, path: &Path) {
+        assert!(
+            self.kept_text.is_none(),
+            "a step keeps its text output in one file"
+        );
+        match KeptOutput::create(path) {
+            Ok(output) => {
+                self.kept_text = Some(KeptText {
+                    output,
+                    mid_line: false,
+                });
+            }
+            Err(error) => self.note(&format!(
+                "lune _step: the text output is not kept in {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    fn discard_kept_text(&mut self, why: &str) {
+        let Some(kept) = self.kept_text.take() else {
+            return;
+        };
+        let path = kept.output.path;
+        let remove_note = match fs::remove_file(&path) {
+            Ok(()) => String::new(),
+            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(remove_error) => format!(" (cleanup failed: {remove_error})"),
+        };
+        let start = if self.mid_line { "\n" } else { "" };
+        self.show(&format!(
+            "{start}lune _step: {} {why}{remove_note}\n",
+            path.display()
+        ));
+    }
+
+    fn keep_text(&mut self, text: &str) {
+        if self.kept_text.is_none() {
+            return;
+        }
+        let shown = printable(text);
+        assert!(
+            !shown.contains('\x1b'),
+            "kept text holds no terminal escapes"
+        );
+        let outcome = self
+            .kept_text
+            .as_mut()
+            .expect("kept_text checked present")
+            .output
+            .keep(&shown);
+        match outcome {
+            Ok(Room::Left) => {
+                if let Some(last) = shown.chars().next_back()
+                    && let Some(kept) = self.kept_text.as_mut()
+                {
+                    kept.mid_line = last != '\n';
+                }
+            }
+            Ok(Room::Full) => {
+                self.discard_kept_text("reached the output limit; discarding truncated text");
+            }
+            Err(error) => {
+                self.discard_kept_text(&format!("keeps no more text output: {error}"));
+            }
+        }
+    }
+
+    fn end_kept_text_line(&mut self) {
+        if self.kept_text.as_ref().is_some_and(|kept| kept.mid_line) {
+            self.keep_text("\n");
+        }
+        assert!(self.kept_text.as_ref().is_none_or(|kept| !kept.mid_line));
     }
 
     fn keep(&mut self, shown: &str) -> Option<String> {
@@ -1300,6 +1405,7 @@ impl<W: Write> Renderer<W> {
             return;
         }
         self.text(delta);
+        self.keep_text(delta);
         self.streamed_delta = true;
     }
 
@@ -1310,15 +1416,20 @@ impl<W: Write> Renderer<W> {
         if self.streamed_delta {
             self.streamed_delta = false;
             self.end_line();
+            self.end_kept_text_line();
             return;
         }
         self.end_line();
-        self.text(&format!("{text}\n"));
+        self.end_kept_text_line();
+        let line = format!("{text}\n");
+        self.text(&line);
+        self.keep_text(&line);
     }
 
     fn tool(&mut self, name: &str, detail: Option<&str>) {
         self.streamed_delta = false;
         self.end_line();
+        self.end_kept_text_line();
         match detail {
             Some(detail) if !detail.is_empty() => self.text(&format!("▸ {name}: {detail}\n")),
             _ => self.text(&format!("▸ {name}\n")),
@@ -1328,11 +1439,13 @@ impl<W: Write> Renderer<W> {
     fn note(&mut self, note: &str) {
         self.streamed_delta = false;
         self.end_line();
+        self.end_kept_text_line();
         self.text(&format!("{note}\n"));
     }
 
     fn finish(&mut self) {
         self.end_line();
+        self.end_kept_text_line();
     }
 }
 
@@ -1983,7 +2096,12 @@ mod tests {
 
     #[test]
     fn build_command_matches_each_harness_cli_contract() {
-        let claude1 = build_command(StepHarness::Claude, &prompt("/tigerstyle PR #1"), None);
+        let claude1 = build_command(
+            StepHarness::Claude,
+            &prompt("/tigerstyle PR #1"),
+            None,
+            false,
+        );
         let args: Vec<&OsStr> = claude1.get_args().collect();
         assert_eq!(claude1.get_program(), OsStr::new("claude"));
         assert_eq!(
@@ -2000,10 +2118,28 @@ mod tests {
             .map(OsStr::new)
         );
 
+        let claude_review = build_command(
+            StepHarness::Claude,
+            &prompt("/thermo-nuclear-review"),
+            None,
+            true,
+        );
+        let review_args: Vec<&OsStr> = claude_review.get_args().collect();
+        assert!(
+            review_args.windows(2).any(|w| {
+                w == [
+                    OsStr::new("--disallowedTools"),
+                    OsStr::new(CLAUDE_REVIEW_DISALLOWED_TOOLS),
+                ]
+            }),
+            "{review_args:?}"
+        );
+
         let claude2 = build_command(
             StepHarness::Claude,
             &prompt("act now"),
             Some(&session("sess-123")),
+            false,
         );
         let args: Vec<&OsStr> = claude2.get_args().collect();
         assert_eq!(
@@ -2022,7 +2158,7 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy1 = build_command(StepHarness::Agy, &prompt("/tigerstyle"), None);
+        let agy1 = build_command(StepHarness::Agy, &prompt("/tigerstyle"), None, false);
         let args: Vec<&OsStr> = agy1.get_args().collect();
         assert_eq!(agy1.get_program(), OsStr::new("agy"));
         assert!(!args.contains(&OsStr::new("--verbose")));
@@ -2037,7 +2173,12 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy2 = build_command(StepHarness::Agy, &prompt("fix"), Some(&session("conv-9")));
+        let agy2 = build_command(
+            StepHarness::Agy,
+            &prompt("fix"),
+            Some(&session("conv-9")),
+            false,
+        );
         let args: Vec<&OsStr> = agy2.get_args().collect();
         assert_eq!(
             args,
@@ -2052,7 +2193,7 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy_dash = build_command(StepHarness::Agy, &prompt("--help"), None);
+        let agy_dash = build_command(StepHarness::Agy, &prompt("--help"), None, false);
         let args: Vec<&OsStr> = agy_dash.get_args().collect();
         assert_eq!(
             args,
@@ -2069,6 +2210,7 @@ mod tests {
             StepHarness::Pi,
             &prompt("/skill:tigerstyle"),
             Some(&session("/tmp/pi-session.jsonl")),
+            false,
         );
         let args: Vec<&OsStr> = pi.get_args().collect();
         assert_eq!(pi.get_program(), OsStr::new("pi"));
@@ -2084,6 +2226,20 @@ mod tests {
                 "/skill:tigerstyle"
             ]
             .map(OsStr::new)
+        );
+
+        let pi_review = build_command(
+            StepHarness::Pi,
+            &prompt("/skill:thermo-nuclear-review"),
+            None,
+            true,
+        );
+        let pi_review_args: Vec<&OsStr> = pi_review.get_args().collect();
+        assert!(
+            pi_review_args
+                .windows(2)
+                .any(|w| w == [OsStr::new("--exclude-tools"), OsStr::new("edit")]),
+            "{pi_review_args:?}"
         );
     }
 
@@ -2612,11 +2768,59 @@ mod tests {
             failure_out: None,
             stop_file: None,
             output_file: None,
+            text_out: None,
+            review_only: false,
             timeout_secs: TIMEOUT_SECS_DEFAULT,
             idle_secs: IDLE_SECS_DEFAULT,
         };
         let err = started(&args).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
+    }
+
+    #[test]
+    fn text_out_keeps_assistant_markdown_without_tool_or_note_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("output.txt");
+        let text_path = dir.path().join("text.md");
+        let mut terminal = Vec::new();
+        {
+            let mut renderer = Renderer::new(&mut terminal);
+            renderer.keep_in(&out_path);
+            renderer.keep_text_in(&text_path);
+            renderer.note("═══ illegal-states (claude) ═══");
+            renderer.tool("Read", Some("src/lib.rs"));
+            renderer.delta("## Findings\n\n");
+            renderer.delta("- `src/lib.rs:12`: missing invariant");
+            renderer.block("## Findings\n\n- `src/lib.rs:12`: missing invariant");
+            renderer.tool("Bash", Some("cargo test"));
+            renderer.block("All checked.");
+            renderer.finish();
+        }
+        let kept_all = fs::read_to_string(&out_path).unwrap();
+        assert!(kept_all.contains("▸ Read: src/lib.rs"), "{kept_all}");
+        let kept_text = fs::read_to_string(&text_path).unwrap();
+        assert_eq!(
+            kept_text,
+            "## Findings\n\n- `src/lib.rs:12`: missing invariant\nAll checked.\n"
+        );
+    }
+
+    #[test]
+    fn text_out_is_discarded_when_output_exceeds_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let text_path = dir.path().join("text.md");
+        let mut terminal = Vec::new();
+        {
+            let mut renderer = Renderer::new(&mut terminal);
+            renderer.keep_text_in(&text_path);
+            let big = "a".repeat(OUTPUT_BYTES_MAX + 16);
+            renderer.block(&big);
+            renderer.finish();
+        }
+        assert!(
+            !text_path.exists(),
+            "truncated text_out must be discarded so it is not promoted as a complete report"
+        );
     }
 }

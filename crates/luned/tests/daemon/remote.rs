@@ -2511,6 +2511,7 @@ fn a_link_pasted_on_another_machine_s_row_is_found_and_made_there() {
             folder: absolute(&folder),
             branch,
             moved_off: false,
+            head_sha: None,
             work,
         };
         assert_eq!(ready, answer);
@@ -3624,6 +3625,7 @@ fn a_file_pasted_on_another_machine_s_row_is_read_and_made_there() {
             folder: absolute(&folder),
             branch: branch.clone(),
             moved_off: false,
+            head_sha: None,
             work: of_plan(),
         };
         assert_eq!(ready, answer);
@@ -3771,6 +3773,7 @@ fn a_worktree_where_an_issue_s_would_go_is_said_to_have_moved_off_its_branch() {
             folder: absolute(&folder),
             branch,
             moved_off: true,
+            head_sha: None,
             work,
         };
         assert_eq!(opened, answer);
@@ -3842,6 +3845,7 @@ fn a_worktree_where_an_issue_s_would_go_is_said_to_have_moved_off_its_branch() {
                 folder: absolute(&moved),
                 branch,
                 moved_off: true,
+                head_sha: None,
                 work
             }
         );
@@ -3936,6 +3940,7 @@ fn a_worktree_where_a_pull_request_s_would_go_is_taken_off_its_head_branch() {
             folder: folder.clone(),
             branch,
             moved_off: true,
+            head_sha: None,
             work,
         };
         assert_eq!(pasted_on(&mut daemon, "far", &w).await.unwrap(), answer);

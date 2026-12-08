@@ -982,8 +982,8 @@ impl Action {
                 Placement::Pasted(Pasted::Worktree.key()),
             ),
             Action::PastedReview => spec(
-                "/thermo-nuclear-review",
-                &["critique", "pull"],
+                "Review",
+                &["critique", "pull", "flow"],
                 Placement::Pasted(Pasted::Review.key()),
             ),
             Action::PastedTackle => spec(
@@ -1146,7 +1146,7 @@ impl Action {
     #[must_use]
     pub const fn skill(self) -> Option<NameRef<'static>> {
         match self {
-            Action::Review | Action::PastedReview => Some(REVIEW),
+            Action::Review => Some(REVIEW),
             Action::IllegalStates => {
                 Some(NameRef::from_static("make-illegal-states-unrepresentable"))
             }

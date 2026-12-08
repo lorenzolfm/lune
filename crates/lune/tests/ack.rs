@@ -171,12 +171,12 @@ fn review_ack_cli_checks_head_posts_comment_and_handles_moved_head_and_repush() 
     assert_eq!(payloads[1]["commit_id"], repushed_sha);
     assert_eq!(payloads[1]["body"], format!("utACK {repushed_sha}"));
 
-    let missing_ack = Command::new(LUNE)
-        .args(["review", PR_URL])
+    let ack_with_harness = Command::new(LUNE)
+        .args(["review", "--ack", "--harness", "claude", PR_URL])
         .current_dir(&repo)
         .output()
-        .expect("spawn lune without --ack");
-    assert!(!missing_ack.status.success());
+        .expect("spawn lune with --ack and --harness");
+    assert!(!ack_with_harness.status.success());
 
     let bare = scratch.path().join("bare.git");
     fs::create_dir_all(&bare).unwrap();

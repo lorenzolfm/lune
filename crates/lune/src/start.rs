@@ -9,7 +9,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowMode;
 use lune_domain::projects::{Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
-use luned::links::{self, Branch, Link, Of, Pasted, Unready, Worked};
+use luned::links::{self, Branch, Link, Of, Pasted, Unready, Wanted, Worked};
 use luned::mux::own::terminal_here;
 use luned::program;
 
@@ -18,6 +18,7 @@ use crate::flow;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 use crate::state;
+use crate::step::StepHarness;
 use crate::worktrees::{self, Landed, Landing, Opening, Went};
 
 const HARNESS_UNAPPLIED: &str = "--harness applies only with --ship or to an issue";
@@ -199,6 +200,12 @@ mod typed_link {
         pub(super) fn work(&self) -> Work {
             Work::Link(self.0.clone())
         }
+
+        pub(super) fn pull_page(&self) -> lune_protocol::github::GitHubPullPage {
+            self.0
+                .pull_page()
+                .expect("a PullLink always has a GitHubPullPage")
+        }
     }
 }
 
@@ -214,6 +221,10 @@ enum LinkedPlan<'a> {
     Ship {
         link: TypedLink,
         options: &'a ShipOptions,
+    },
+    Review {
+        link: PullLink,
+        harness: FlowHarness,
     },
 }
 
@@ -245,6 +256,10 @@ enum ResolvedLink<'a> {
         link: TypedLink,
         options: &'a ShipOptions,
     },
+    Review {
+        link: PullLink,
+        harness: FlowHarness,
+    },
 }
 
 impl<'a> ResolvedLink<'a> {
@@ -259,13 +274,14 @@ impl<'a> ResolvedLink<'a> {
             }
             LinkedPlan::OpenPull(link) => Ok(ResolvedLink::OpenPull(link)),
             LinkedPlan::Ship { link, options } => Ok(ResolvedLink::Ship { link, options }),
+            LinkedPlan::Review { link, harness } => Ok(ResolvedLink::Review { link, harness }),
         }
     }
 
     fn work(&self, from: Cwd) -> Result<luned::links::Work, String> {
         match self {
             ResolvedLink::OpenIssue { link, .. } => link.work(from),
-            ResolvedLink::OpenPull(link) => Ok(link.work()),
+            ResolvedLink::OpenPull(link) | ResolvedLink::Review { link, .. } => Ok(link.work()),
             ResolvedLink::Ship { link, .. } => link.work(from),
         }
     }
@@ -273,8 +289,17 @@ impl<'a> ResolvedLink<'a> {
     fn tab(&self) -> String {
         match self {
             ResolvedLink::OpenIssue { link, .. } => link.tab(),
-            ResolvedLink::OpenPull(link) => link.tab(),
+            ResolvedLink::OpenPull(link) | ResolvedLink::Review { link, .. } => link.tab(),
             ResolvedLink::Ship { link, .. } => link.tab(),
+        }
+    }
+
+    fn wanted(&self) -> Wanted {
+        match self {
+            ResolvedLink::Review { .. } => Wanted::AtHead,
+            ResolvedLink::OpenIssue { .. }
+            | ResolvedLink::OpenPull(_)
+            | ResolvedLink::Ship { .. } => Wanted::AsItIs,
         }
     }
 }
@@ -420,7 +445,15 @@ enum Left {
 }
 
 pub fn run(what: &str, how: &Mode, path: &Path) -> ExitCode {
-    let started = match started(what, how, path) {
+    finish_started(started(what, how, path), path)
+}
+
+pub fn review(link: &str, harness: Option<StepHarness>, path: &Path) -> ExitCode {
+    finish_started(started_review(link, harness, path), path)
+}
+
+fn finish_started(result: Result<Started, String>, path: &Path) -> ExitCode {
+    let started = match result {
         Ok(started) => started,
         Err(why) => {
             eprintln!("lune: {why}");
@@ -459,6 +492,35 @@ pub fn run(what: &str, how: &Mode, path: &Path) -> ExitCode {
     } else {
         ExitCode::from(UNFINISHED)
     }
+}
+
+fn started_review(
+    link: &str,
+    harness: Option<StepHarness>,
+    path: &Path,
+) -> Result<Started, String> {
+    let trimmed = link.trim();
+    let parsed =
+        Link::parse(trimmed).ok_or_else(|| format!("{trimmed} is no GitHub pull request link"))?;
+    let TypedLink::Pull(pull) = TypedLink::of(parsed) else {
+        return Err(format!(
+            "{trimmed} is an issue link; give a GitHub pull request link"
+        ));
+    };
+    let harness = match harness {
+        Some(named) => named.flow(),
+        None => flow::picked()?,
+    };
+    let cwd = env::current_dir().map_err(|error| format!("no directory to start from: {error}"))?;
+    let cwd = worktrees::real(&cwd)?;
+    linked(
+        path,
+        &cwd,
+        LinkedPlan::Review {
+            link: pull,
+            harness,
+        },
+    )
 }
 
 fn went(path: &Path, worktree: WorktreeId) -> bool {
@@ -585,7 +647,7 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         here: true,
     });
     let worked = here.chain(others).collect();
-    let pasted = Pasted::new(work.clone(), worked);
+    let pasted = Pasted::new(work.clone(), worked).wanting(resolved.wanted())?;
     let ready = Luned::at(path, &Machine::Local, reach::ANSWER)?
         .paste(&pasted, drop)
         .map_err(said)?;
@@ -599,7 +661,10 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
             let unstarted = |why| format!("no agent starts on {}: {why}", link.tab());
             Opens::Command(agent.map_err(unstarted)?)
         }
-        (ResolvedLink::Ship { .. } | ResolvedLink::OpenPull(_), _)
+        (
+            ResolvedLink::Ship { .. } | ResolvedLink::Review { .. } | ResolvedLink::OpenPull(_),
+            _,
+        )
         | (ResolvedLink::OpenIssue { .. }, Some(_)) => Opens::Shell,
     };
     let landed = worktrees::joined_as(path, &ready.folder, &tab, &agent)?;
@@ -614,6 +679,21 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
             } else {
                 let prompt = link.is_issue().then(|| format!("{TACKLE} {}", link.url()));
                 start_ship_flow(path, worktree, options, prompt, &tab)
+            }
+        }
+        ResolvedLink::Review { link, harness } => {
+            if let Some(off) = off {
+                Left::Noted(format!(
+                    "{} is {off}, so no review starts there",
+                    folder.display()
+                ))
+            } else {
+                let pr = link.pull_page();
+                match flow::start_review_on(path, worktree, *harness, &pr, ready.head_sha.as_ref())
+                {
+                    Ok(_) => Left::Done,
+                    Err(why) => Left::Unfinished(format!("no review started on {tab}: {why}")),
+                }
             }
         }
         ResolvedLink::OpenPull(_) => match (landed, off) {

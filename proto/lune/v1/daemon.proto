@@ -47,6 +47,7 @@ service Daemon {
   rpc ListResume(ListResumeRequest) returns (ListResumeResponse);
   rpc ReloadResume(ReloadResumeRequest) returns (ReloadResumeResponse);
   rpc StartFlow(StartFlowRequest) returns (FlowStateResponse);
+  rpc StartReviewFlow(StartReviewFlowRequest) returns (FlowStateResponse);
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
   rpc SetFlowLimits(SetFlowLimitsRequest) returns (SetFlowLimitsResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
@@ -299,6 +300,7 @@ message PasteResponse {
   bool at_head = 6;
   bool moved_off = 7;
   Doing doing = 8;
+  optional string head_sha = 9;
 
   message Doing {
     repeated string now = 1;
@@ -1722,6 +1724,7 @@ message FlowSummary {
     google.protobuf.Empty merged = 23;
     google.protobuf.Empty ready_to_merge = 24;
     google.protobuf.Empty stopping_take_over = 27;
+    google.protobuf.Empty reviewed = 28;
   }
   optional FlowStepLimits step_limits = 25;
   bool stopping_for_take_over = 26;
@@ -1742,6 +1745,14 @@ message StartFlowRequest {
     string implement_prompt = 6;
     google.protobuf.Empty pull_request = 7;
   }
+}
+
+message StartReviewFlowRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  Harness harness = 3;
+  string pr_url = 4;
+  optional string expected_head_sha = 5;
 }
 
 message ControlFlowRequest {
