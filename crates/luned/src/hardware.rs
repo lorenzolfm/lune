@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_protocol::telemetry::UsedPermille;
+use lune_protocol::telemetry::{USED_PERMILLE_MAX, UsedPermille};
 use rustix::fs::StatVfs;
 use rustix::io::Errno;
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, MemoryRefreshKind, System};
@@ -48,11 +49,19 @@ pub struct Use {
 impl Use {
     #[must_use]
     pub fn to_api(self) -> api::HardwareResponse {
-        api::HardwareResponse {
+        let max = u32::from(USED_PERMILLE_MAX);
+        let response = api::HardwareResponse {
             cpu_permille: u32::from(self.cpu.get()),
             memory_permille: u32::from(self.memory.get()),
             disk_permille: self.disk.map(|disk| u32::from(disk.get())),
+        };
+        assert!(response.cpu_permille <= max);
+        assert!(response.memory_permille <= max);
+        if let Some(disk_permille) = response.disk_permille {
+            assert!(disk_permille <= max);
         }
+        assert_eq!(response.disk_permille.is_some(), self.disk.is_some());
+        response
     }
 
     pub fn parse_api(said: &api::HardwareResponse) -> Result<Use, String> {
@@ -60,14 +69,16 @@ impl Use {
             UsedPermille::of_api(said)
                 .ok_or_else(|| format!("its {what} use, {said}‰, is over 1000‰"))
         };
-        Ok(Use {
+        let parsed = Use {
             cpu: permille("cpu", said.cpu_permille)?,
             memory: permille("memory", said.memory_permille)?,
             disk: said
                 .disk_permille
                 .map(|disk| permille("disk", disk))
                 .transpose()?,
-        })
+        };
+        assert_eq!(parsed.disk.is_some(), said.disk_permille.is_some());
+        Ok(parsed)
     }
 }
 
@@ -130,7 +141,7 @@ fn measure(system: &mut System) -> Result<Use, Unread> {
     let memory = NonZeroU64::new(system.total_memory())
         .map(|total| UsedPermille::of_ratio(system.used_memory(), total))
         .ok_or(Unread::NoMemory)?;
-    let disk = read_disk()?;
+    let disk = disk_read()?;
     Ok(Use {
         cpu,
         memory,
@@ -138,18 +149,42 @@ fn measure(system: &mut System) -> Result<Use, Unread> {
     })
 }
 
-fn read_disk() -> Result<UsedPermille, Unread> {
-    let stat = stat_disk(home_dir().as_deref())?;
-    disk_permille(stat.f_blocks, stat.f_bfree, stat.f_bavail).ok_or(Unread::NoDisk)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskBlocks {
+    total: u64,
+    free: u64,
+    available: u64,
 }
 
-fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+impl DiskBlocks {
+    const fn from_statvfs(stat: &StatVfs) -> Self {
+        Self {
+            total: stat.f_blocks,
+            free: stat.f_bfree,
+            available: stat.f_bavail,
+        }
+    }
 }
 
-fn stat_disk(home: Option<&Path>) -> Result<StatVfs, Unread> {
+fn disk_read() -> Result<UsedPermille, Unread> {
+    let stat =
+        disk_stat(home_directory().as_deref()).map_err(|error| Unread::Disk(error.to_string()))?;
+    disk_permille(DiskBlocks::from_statvfs(&stat)).ok_or(Unread::NoDisk)
+}
+
+fn home_directory() -> Option<PathBuf> {
+    home_directory_of(env::var_os("HOME"))
+}
+
+fn home_directory_of(raw: Option<OsString>) -> Option<PathBuf> {
+    let home = raw.map(PathBuf::from).filter(|path| path.is_absolute());
+    if let Some(ref path) = home {
+        assert!(path.is_absolute());
+    }
+    home
+}
+
+fn disk_stat(home: Option<&Path>) -> Result<StatVfs, Errno> {
     if let Some(home) = home {
         assert!(
             home.is_absolute(),
@@ -158,21 +193,21 @@ fn stat_disk(home: Option<&Path>) -> Result<StatVfs, Unread> {
         match rustix::fs::statvfs(home) {
             Ok(stat) => return Ok(stat),
             Err(Errno::NOENT | Errno::NOTDIR) => {}
-            Err(err) => return Err(Unread::Disk(err.to_string())),
+            Err(error) => return Err(error),
         }
     }
-    rustix::fs::statvfs("/").map_err(|err| Unread::Disk(err.to_string()))
+    rustix::fs::statvfs("/")
 }
 
-fn disk_permille(blocks: u64, free: u64, available: u64) -> Option<UsedPermille> {
-    let free = free.min(blocks);
-    let available = available.min(free);
-    let used = blocks - free;
+fn disk_permille(blocks: DiskBlocks) -> Option<UsedPermille> {
+    let free = blocks.free.min(blocks.total);
+    let available = blocks.available.min(free);
+    let used = blocks.total - free;
     let usable = used
         .checked_add(available)
         .expect("used plus non-root available blocks stays within total blocks");
     assert!(used <= usable);
-    assert!(usable <= blocks);
+    assert!(usable <= blocks.total);
     let usable = NonZeroU64::new(usable)?;
     Some(UsedPermille::of_ratio(used, usable))
 }
@@ -237,13 +272,96 @@ mod tests {
 
     #[test]
     fn disk_share_counts_only_usable_non_root_space_and_rejects_empty_filesystems() {
-        assert_eq!(disk_permille(1000, 300, 250), Some(permille(737)));
-        assert_eq!(disk_permille(1000, 50, 0), Some(UsedPermille::FULL));
-        assert_eq!(disk_permille(1000, 1000, 1000), Some(UsedPermille::ZERO));
-        assert_eq!(disk_permille(0, 0, 0), None);
-        assert_eq!(disk_permille(100, 100, 0), None);
-        assert_eq!(disk_permille(100, 120, 150), Some(UsedPermille::ZERO));
-        assert_eq!(disk_permille(100, 40, 80), Some(permille(600)));
+        assert_eq!(
+            disk_permille(DiskBlocks {
+                total: 1000,
+                free: 300,
+                available: 250,
+            }),
+            Some(permille(737))
+        );
+        assert_eq!(
+            disk_permille(DiskBlocks {
+                total: 1000,
+                free: 50,
+                available: 0,
+            }),
+            Some(UsedPermille::FULL)
+        );
+        assert_eq!(
+            disk_permille(DiskBlocks {
+                total: 1000,
+                free: 1000,
+                available: 1000,
+            }),
+            Some(UsedPermille::ZERO)
+        );
+        assert_eq!(
+            disk_permille(DiskBlocks {
+                total: 0,
+                free: 0,
+                available: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            disk_permille(DiskBlocks {
+                total: 100,
+                free: 100,
+                available: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            disk_permille(DiskBlocks {
+                total: 100,
+                free: 120,
+                available: 150,
+            }),
+            Some(UsedPermille::ZERO)
+        );
+        assert_eq!(
+            disk_permille(DiskBlocks {
+                total: 100,
+                free: 40,
+                available: 80,
+            }),
+            Some(permille(600))
+        );
+    }
+
+    #[test]
+    fn home_directory_accepts_only_absolute_paths() {
+        assert_eq!(home_directory_of(None), None);
+        assert_eq!(home_directory_of(Some(OsString::from(""))), None);
+        assert_eq!(
+            home_directory_of(Some(OsString::from("relative/home"))),
+            None
+        );
+        assert_eq!(
+            home_directory_of(Some(OsString::from("/home/lune"))),
+            Some(PathBuf::from("/home/lune"))
+        );
+    }
+
+    #[test]
+    fn disk_stat_falls_back_to_root_only_when_home_is_absent_or_not_a_directory() {
+        let root = disk_stat(None).unwrap();
+        assert!(disk_permille(DiskBlocks::from_statvfs(&root)).is_some());
+
+        let missing = Path::new("/nonexistent-lune-disk-probe");
+        let from_missing = disk_stat(Some(missing)).unwrap();
+        assert!(disk_permille(DiskBlocks::from_statvfs(&from_missing)).is_some());
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let under_file = file.path().join("child");
+        let from_not_dir = disk_stat(Some(&under_file)).unwrap();
+        assert!(disk_permille(DiskBlocks::from_statvfs(&from_not_dir)).is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let loop_path = dir.path().join("cycle");
+        std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+        assert_eq!(disk_stat(Some(&loop_path)).err(), Some(Errno::LOOP));
     }
 
     #[test]
@@ -268,8 +386,5 @@ mod tests {
         let used = Gauge::default().read().unwrap();
         assert_ne!(used.memory, UsedPermille::ZERO);
         assert!(used.disk.is_some());
-        let missing = Path::new("/nonexistent-lune-disk-probe");
-        let fallback = stat_disk(Some(missing)).unwrap();
-        assert!(disk_permille(fallback.f_blocks, fallback.f_bfree, fallback.f_bavail).is_some());
     }
 }

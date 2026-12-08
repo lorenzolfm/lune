@@ -1057,12 +1057,17 @@ fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
 }
 
 fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
+    const SPANS_PER_GAUGE: usize = 3;
     if !policy.tier().show_hardware() {
         return None;
     }
     let Use { cpu, memory, disk } = snapshot.hardware?;
-    let mut spans = Vec::with_capacity(if disk.is_some() { 11 } else { 7 });
     let gauges = [("cpu", Some(cpu)), ("mem", Some(memory)), ("disk", disk)];
+    let gauge_count = 2 + usize::from(disk.is_some());
+    assert!(gauge_count >= 2);
+    assert!(gauge_count <= gauges.len());
+    let span_count = gauge_count * SPANS_PER_GAUGE + (gauge_count - 1);
+    let mut spans = Vec::with_capacity(span_count);
     for (index, (label, used)) in gauges
         .into_iter()
         .filter_map(|(label, used)| used.map(|used| (label, used)))
@@ -1078,10 +1083,7 @@ fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
             pressure_style(used),
         ));
     }
-    assert!(
-        !spans.is_empty(),
-        "a hardware reading always paints cpu and mem"
-    );
+    assert_eq!(spans.len(), span_count);
     Some(spans)
 }
 
