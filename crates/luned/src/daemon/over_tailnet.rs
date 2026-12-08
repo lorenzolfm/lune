@@ -13,16 +13,16 @@ use crate::api::{
     ChangeProjectsResponse, CloneRepositoryRequest, CloseForwardRequest, CloseForwardResponse,
     ControlFlowRequest, CreateIssueRequest, DraftIssueRequest, FileIssueRequest, FlowStateResponse,
     FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, InfoResponse,
-    InspectPullAckRequest, IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
-    KeepImageRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-    ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
-    ListListeningPortsRequest, ListListeningPortsResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
-    ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, OpenForwardRequest,
-    OpenForwardResponse, PasteRequest, PostPullAckRequest, PruneRequest, PrunesRequest,
-    ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
-    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest,
+    InspectPullAckRequest, InspectReviewPostRequest, IssueRepositoriesRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
+    ListGithubRepositoriesRequest, ListListeningPortsRequest, ListListeningPortsResponse,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
+    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest,
+    OpenForwardRequest, OpenForwardResponse, PasteRequest, PostPullAckRequest,
+    PostReviewCommentsRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
+    ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest,
     SetFlowLimitsResponse, ShowRequest, StartFlowRequest, StartReviewFlowRequest,
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, WaitingRequest,
     WaitingResponse,
@@ -110,6 +110,7 @@ impl Daemon for OverTailnet {
     type FramesStream = <Host as Daemon>::FramesStream;
     type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
     type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
+    type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
     type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
     type KeepImageStream = <Host as Daemon>::KeepImageStream;
     type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
@@ -117,6 +118,7 @@ impl Daemon for OverTailnet {
     type MakeWorktreeStream = <Host as Daemon>::MakeWorktreeStream;
     type PasteStream = <Host as Daemon>::PasteStream;
     type PostPullAckStream = <Host as Daemon>::PostPullAckStream;
+    type PostReviewCommentsStream = <Host as Daemon>::PostReviewCommentsStream;
     type PruneStream = <Host as Daemon>::PruneStream;
     type PrunesStream = <Host as Daemon>::PrunesStream;
     type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
@@ -190,6 +192,20 @@ impl Daemon for OverTailnet {
         _: Request<PostPullAckRequest>,
     ) -> Result<Response<Self::PostPullAckStream>, Status> {
         Err(unserved("PostPullAck").into())
+    }
+
+    async fn inspect_review_post(
+        &self,
+        _: Request<InspectReviewPostRequest>,
+    ) -> Result<Response<Self::InspectReviewPostStream>, Status> {
+        Err(unserved("InspectReviewPost").into())
+    }
+
+    async fn post_review_comments(
+        &self,
+        _: Request<PostReviewCommentsRequest>,
+    ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
+        Err(unserved("PostReviewComments").into())
     }
 
     async fn list_work(
@@ -795,6 +811,20 @@ mod tests {
                         .map(drop),
                 ),
                 (
+                    "InspectReviewPost",
+                    device
+                        .inspect_review_post(api::InspectReviewPostRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "PostReviewComments",
+                    device
+                        .post_review_comments(api::PostReviewCommentsRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
                     "AskReview",
                     device
                         .ask_review(api::AskReviewRequest::default())
@@ -1052,6 +1082,7 @@ mod tests {
             type FramesStream = NeverStream<ToViewer>;
             type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
             type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
+            type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
             type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
             type KeepImageStream = <Host as Daemon>::KeepImageStream;
             type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
@@ -1059,6 +1090,7 @@ mod tests {
             type MakeWorktreeStream = <Host as Daemon>::MakeWorktreeStream;
             type PasteStream = <Host as Daemon>::PasteStream;
             type PostPullAckStream = <Host as Daemon>::PostPullAckStream;
+            type PostReviewCommentsStream = <Host as Daemon>::PostReviewCommentsStream;
             type PruneStream = <Host as Daemon>::PruneStream;
             type PrunesStream = <Host as Daemon>::PrunesStream;
             type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
@@ -1148,6 +1180,18 @@ mod tests {
                 &self,
                 _: Request<PostPullAckRequest>,
             ) -> Result<Response<Self::PostPullAckStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn inspect_review_post(
+                &self,
+                _: Request<api::InspectReviewPostRequest>,
+            ) -> Result<Response<Self::InspectReviewPostStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn post_review_comments(
+                &self,
+                _: Request<api::PostReviewCommentsRequest>,
+            ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(

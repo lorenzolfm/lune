@@ -949,6 +949,26 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in asks gh nothing"))
     }
 
+    type InspectReviewPostStream =
+        tokio_stream::Empty<Result<api::InspectReviewPostResponse, Status>>;
+
+    async fn inspect_review_post(
+        &self,
+        _: Request<api::InspectReviewPostRequest>,
+    ) -> Result<Response<Self::InspectReviewPostStream>, Status> {
+        Err(Status::unimplemented("a stand-in posts no review comments"))
+    }
+
+    type PostReviewCommentsStream =
+        tokio_stream::Empty<Result<api::PostReviewCommentsResponse, Status>>;
+
+    async fn post_review_comments(
+        &self,
+        _: Request<api::PostReviewCommentsRequest>,
+    ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
+        Err(Status::unimplemented("a stand-in posts no review comments"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,

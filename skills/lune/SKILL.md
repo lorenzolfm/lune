@@ -46,6 +46,7 @@ lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy>] <PR link>
 lune review --ack <PR link>
+lune review --post <PR link>
 lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
@@ -76,6 +77,12 @@ lune info
   `utACK <full head sha>`), and prints the posted review's link. In the TUI,
   **Review => ACK** (`r a`) does the same on a worktree whose branch has an open
   PR and lets you yank the review link.
+- `review --post <PR link>` reads `review.json`, asks the user to confirm
+  (warning if the PR head moved since the review ran), posts all unposted
+  non-skipped `comment` findings as one `COMMENT` review, records each posted
+  comment's URL in `review.json`, and prints the posted review link. In the TUI,
+  **Review => Post comments** (`r c`) does the same on a worktree whose branch
+  has an open PR and lets you yank the review link.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.

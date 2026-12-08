@@ -60,6 +60,8 @@ mod resume;
 mod review;
 mod review_cli;
 mod review_findings;
+mod review_post;
+mod review_post_cli;
 pub mod review_guard;
 mod screen;
 mod sidebar;

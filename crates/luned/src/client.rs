@@ -994,6 +994,17 @@ impl Shared {
         .await
     }
 
+    pub async fn inspect_review_post(
+        &self,
+        answer: Answer,
+        request: api::InspectReviewPostRequest,
+    ) -> Result<Held<Streaming<api::InspectReviewPostResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.inspect_review_post(request).await
+        })
+        .await
+    }
+
     pub async fn post_pull_ack(
         &self,
         answer: Answer,
@@ -1001,6 +1012,17 @@ impl Shared {
     ) -> Result<Held<Streaming<api::PostPullAckResponse>>, Unasked> {
         self.hold_stream(answer, |mut daemon| async move {
             daemon.post_pull_ack(request).await
+        })
+        .await
+    }
+
+    pub async fn post_review_comments(
+        &self,
+        answer: Answer,
+        request: api::PostReviewCommentsRequest,
+    ) -> Result<Held<Streaming<api::PostReviewCommentsResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.post_review_comments(request).await
         })
         .await
     }
@@ -2116,6 +2138,8 @@ mod tests {
         type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
         type HoldSizeStream =
             Pin<Box<dyn Stream<Item = Result<api::HoldSizeResponse, Status>> + Send>>;
+        type InspectReviewPostStream =
+            Pin<Box<dyn Stream<Item = Result<api::InspectReviewPostResponse, Status>> + Send>>;
         type KeepChecksStream =
             Pin<Box<dyn Stream<Item = Result<KeepChecksResponse, Status>> + Send>>;
         type KeepImageStream =
@@ -2126,6 +2150,8 @@ mod tests {
         type MakeWorktreeStream =
             Pin<Box<dyn Stream<Item = Result<MakeWorktreeResponse, Status>> + Send>>;
         type PasteStream = Pin<Box<dyn Stream<Item = Result<PasteResponse, Status>> + Send>>;
+        type PostReviewCommentsStream =
+            Pin<Box<dyn Stream<Item = Result<api::PostReviewCommentsResponse, Status>> + Send>>;
         type PruneStream = Pin<Box<dyn Stream<Item = Result<PruneResponse, Status>> + Send>>;
         type PrunesStream = Pin<Box<dyn Stream<Item = Result<PrunesResponse, Status>> + Send>>;
         type ReadDiffStream = Pin<Box<dyn Stream<Item = Result<ReadDiffResponse, Status>> + Send>>;
@@ -2406,6 +2432,20 @@ mod tests {
             &self,
             _: GrpcRequest<PostPullAckRequest>,
         ) -> Result<GrpcResponse<Self::PostPullAckStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn inspect_review_post(
+            &self,
+            _: GrpcRequest<api::InspectReviewPostRequest>,
+        ) -> Result<GrpcResponse<Self::InspectReviewPostStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn post_review_comments(
+            &self,
+            _: GrpcRequest<api::PostReviewCommentsRequest>,
+        ) -> Result<GrpcResponse<Self::PostReviewCommentsStream>, Status> {
             Err(unserved())
         }
 

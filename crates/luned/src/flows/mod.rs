@@ -653,9 +653,7 @@ impl StepPrompt {
                 inputs,
             } => {
                 let (context, review_dir) = *review;
-                fs::create_dir_all(&review_dir)
-                    .map_err(|error| format!("{}: {error}", review_dir.display()))?;
-                ops::clear_review_stage_outputs(&review_dir, stage)?;
+                ops::prepare_fresh_review_stage(&review_dir, stage, &context)?;
                 if stage == ReviewStage::Triage {
                     for artifact in [ReviewArtifact::IllegalStates, ReviewArtifact::ThermoNuclear] {
                         if inputs.get(artifact) == AuditOutcome::Skipped {
@@ -2179,7 +2177,7 @@ impl Actor {
                                     &text_outs,
                                 ),
                                 ReviewStage::Triage => {
-                                    ops::check_review_triage(&dir, &review_dir, review.head_sha())
+                                    ops::check_review_triage(&dir, &review_dir, &review)
                                 }
                             },
                             (Err(why), _) | (_, Err(why)) => {
