@@ -69,24 +69,23 @@ fn run_lune_review_post(
 fn fake_gh_script(log_dir: &Path, live_head: &str, mode: &str) -> String {
     let log = log_dir.display();
     format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
+        r#"#!/bin/sh
+set -eu
 log_dir="{log}"
 live_head="{live_head}"
 mode="{mode}"
 
-if [[ "${{1:-}}" == "pr" && "${{2:-}}" == "view" ]]; then
+if [ "${{1:-}}" = "pr" ] && [ "${{2:-}}" = "view" ]; then
     printf '{{"headRefOid":"%s"}}\n' "$live_head"
     exit 0
 fi
 
-if [[ "${{1:-}}" == "api" ]]; then
+if [ "${{1:-}}" = "api" ]; then
     shift
     endpoint=""
     method="GET"
     input_file=""
-    paginate="0"
-    while [[ $# -gt 0 ]]; do
+    while [ "$#" -gt 0 ]; do
         case "$1" in
             --method|-X)
                 method="$2"
@@ -97,7 +96,6 @@ if [[ "${{1:-}}" == "api" ]]; then
                 shift 2
                 ;;
             --paginate)
-                paginate="1"
                 shift
                 ;;
             *)
@@ -107,28 +105,28 @@ if [[ "${{1:-}}" == "api" ]]; then
         esac
     done
 
-    if [[ "$method" == "POST" && "$endpoint" == "repos/acme/widget/pulls/42/reviews" ]]; then
+    if [ "$method" = "POST" ] && [ "$endpoint" = "repos/acme/widget/pulls/42/reviews" ]; then
         count_file="$log_dir/post_count"
         n=0
-        if [[ -f "$count_file" ]]; then
+        if [ -f "$count_file" ]; then
             n=$(cat "$count_file")
         fi
         n=$((n + 1))
         printf '%s' "$n" > "$count_file"
         printf '%s\n' "$endpoint" > "$log_dir/post_${{n}}_endpoint"
         printf '%s\n' "$input_file" > "$log_dir/post_${{n}}_input_arg"
-        if [[ -z "$input_file" || "$input_file" == "-" || ! -f "$input_file" ]]; then
+        if [ -z "$input_file" ] || [ "$input_file" = "-" ] || [ ! -f "$input_file" ]; then
             echo "expected --input to point to a real file" >&2
             exit 2
         fi
         cp "$input_file" "$log_dir/post_${{n}}_body.json"
 
-        if [[ "$mode" == "422" ]]; then
+        if [ "$mode" = "422" ]; then
             printf '{{"message":"Unprocessable Entity","errors":[{{"message":"Line could not be resolved"}}]}}'
             echo "gh: Unprocessable Entity (HTTP 422)" >&2
             exit 1
         fi
-        if [[ "$mode" == "403" ]]; then
+        if [ "$mode" = "403" ]; then
             printf '{{"message":"Resource not accessible by integration"}}'
             echo "gh: Resource not accessible by integration (HTTP 403)" >&2
             exit 1
@@ -139,11 +137,13 @@ if [[ "${{1:-}}" == "api" ]]; then
         exit 0
     fi
 
-    if [[ "$method" == "GET" && "$endpoint" == repos/acme/widget/pulls/42/reviews/*/comments ]]; then
-        count_file="$log_dir/post_count"
-        n=$(cat "$count_file")
-        if [[ "$n" == "1" ]]; then
-            cat <<'JSON'
+    if [ "$method" = "GET" ]; then
+        case "$endpoint" in
+            repos/acme/widget/pulls/42/reviews/*/comments)
+                count_file="$log_dir/post_count"
+                n=$(cat "$count_file")
+                if [ "$n" = "1" ]; then
+                    cat <<'JSON'
 [
   {{
     "path": "src/client.rs",
@@ -161,8 +161,8 @@ if [[ "${{1:-}}" == "api" ]]; then
   }}
 ]
 JSON
-        else
-            cat <<'JSON'
+                else
+                    cat <<'JSON'
 [
   {{
     "path": "src/extra.rs",
@@ -173,8 +173,10 @@ JSON
   }}
 ]
 JSON
-        fi
-        exit 0
+                fi
+                exit 0
+                ;;
+        esac
     fi
 fi
 
