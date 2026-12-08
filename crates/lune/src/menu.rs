@@ -191,11 +191,14 @@ pub(crate) const MOVES: [(Label, &str); 13] = [
     (SidebarChord::Go.label(), "First row"),
     (SidebarChord::Close.label(), "Close the view or worktree"),
     (Label::char('G'), "Last row"),
-    (Label::char(flash::KEY), "Flash jump"),
+    (
+        Label::char(flash::KEY),
+        "Flash jump (Normal; Shift for Insert)",
+    ),
     (Label::two('h', 'l'), "Fold, unfold"),
     (SidebarChord::Fold.label(), "Fold or unfold"),
     (Label::two('J', 'K'), "Move what v holds"),
-    (Label::code(KeyCode::Enter), "Show the row (Normal)"),
+    (Label::code(KeyCode::Enter), "Show and enter Insert"),
     (Label::two('i', 'a'), "Show and enter Insert"),
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
@@ -5739,7 +5742,7 @@ impl AllKeys {
                 does: "Normal on view to Insert (snaps to bottom)".to_owned(),
             },
             KeysRow {
-                keys: "i / a".to_owned(),
+                keys: "i / a / Enter".to_owned(),
                 does: "Sidebar row to Insert (or Locked)".to_owned(),
             },
             KeysRow {

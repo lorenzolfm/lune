@@ -70,15 +70,18 @@ Locked) and snaps the scrollback to the bottom. In Insert, lune takes only
 `Esc`, `Ctrl g`, `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read
 aloud) and `Super` chords; lock the view with `Ctrl g` when the program needs
 `Esc`. In Normal, `Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move between views and the
-sidebar, `s` jumps with flash labels to a view, a worktree or a folded project
-(which it unfolds), and `Space` opens the which-key command menu from the
+sidebar, `s` opens flash labels (a plain label on a worktree or view row shows
+it on the right and keeps the focus in the sidebar in Normal, a plain label on
+a tile on the right focuses that tile in Normal, a plain label on a folded
+project unfolds it and stops on the row, and a Shift label jumps straight into
+Insert or Locked), and `Space` opens the which-key command menu from the
 sidebar, a view, the review view, the diff panel or the log window. In Normal on
 a terminal view, a cursor moves through the screen and scrollback with
 `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen); `v`/`V` enter Visual by character or line, `y` copies the
 selection over OSC52 and returns to Normal, and `Esc` leaves Visual. In the
-sidebar, `Enter` (or a click) shows the row on the right and keeps the focus in
-the sidebar in Normal, `i` or `a` shows the row and enters Insert (or Locked),
+sidebar, a click shows the row on the right and keeps the focus in the sidebar
+in Normal, `Enter`, `i` or `a` shows the row and enters Insert (or Locked),
 `za` (or `h`/`l`) folds and unfolds rows, and `?` lists every key.
 `Super k` opens the two-step command palette — both share the same domain-first
 commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,

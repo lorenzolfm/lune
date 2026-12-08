@@ -827,24 +827,30 @@ enum PanelOverlay {
 impl OpenHolder {
     fn of(side: SplitSide, overlay: PanelOverlay, holding: Holding) -> OpenHolder {
         match (holding, side, overlay) {
-            (Holding::Nothing | Holding::Press, SplitSide::Sidebar, PanelOverlay::Log) => {
-                OpenHolder::Log(Beneath::Sidebar)
-            }
+            (
+                Holding::Nothing | Holding::Press,
+                SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                PanelOverlay::Log,
+            ) => OpenHolder::Log(Beneath::Sidebar),
             (
                 Holding::Nothing | Holding::Press,
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 PanelOverlay::Log,
             ) => OpenHolder::Log(Beneath::Terminal),
-            (Holding::Nothing | Holding::Press, SplitSide::Sidebar, PanelOverlay::DiffPanel) => {
-                OpenHolder::DiffPanel(Beneath::Sidebar)
-            }
+            (
+                Holding::Nothing | Holding::Press,
+                SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                PanelOverlay::DiffPanel,
+            ) => OpenHolder::DiffPanel(Beneath::Sidebar),
             (
                 Holding::Nothing | Holding::Press,
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 PanelOverlay::DiffPanel,
             ) => OpenHolder::DiffPanel(Beneath::Terminal),
             (holding @ (Holding::Afloat | Holding::Press), _, _)
-            | (holding, SplitSide::Sidebar, _) => OpenHolder::Sidebar(holding),
+            | (holding, SplitSide::Sidebar | SplitSide::PeekingSidebar, _) => {
+                OpenHolder::Sidebar(holding)
+            }
             (
                 Holding::Nothing,
                 SplitSide::Session(mode) | SplitSide::Collapsed(mode),
@@ -900,12 +906,13 @@ enum Reported {
 enum SplitSide {
     Session(ViewMode),
     Sidebar,
+    PeekingSidebar,
     Collapsed(ViewMode),
 }
 
 impl SplitSide {
     fn is_sidebar(self) -> bool {
-        matches!(self, SplitSide::Sidebar)
+        matches!(self, SplitSide::Sidebar | SplitSide::PeekingSidebar)
     }
 
     fn is_insert(self) -> bool {
@@ -917,8 +924,15 @@ impl SplitSide {
 
     fn session(self, mode: ViewMode) -> SplitSide {
         match self {
-            SplitSide::Collapsed(_) => SplitSide::Collapsed(mode),
+            SplitSide::Collapsed(_) | SplitSide::PeekingSidebar => SplitSide::Collapsed(mode),
             SplitSide::Session(_) | SplitSide::Sidebar => SplitSide::Session(mode),
+        }
+    }
+
+    fn keep_sidebar(self) -> SplitSide {
+        match self {
+            SplitSide::Collapsed(_) | SplitSide::PeekingSidebar => SplitSide::PeekingSidebar,
+            SplitSide::Session(_) | SplitSide::Sidebar => SplitSide::Sidebar,
         }
     }
 
@@ -1005,7 +1019,7 @@ mod pane {
             match &self.0 {
                 Inner::SidebarOnly
                 | Inner::Split {
-                    side: SplitSide::Sidebar,
+                    side: SplitSide::Sidebar | SplitSide::PeekingSidebar,
                     ..
                 } => PaneFocus::Sidebar,
                 Inner::Split {
@@ -1098,7 +1112,9 @@ mod pane {
 
         pub(super) fn keys(&self, over: Option<&Over>, overlay: PanelOverlay) -> Keys {
             match (over, overlay, self.side()) {
-                (None, PanelOverlay::None, SplitSide::Sidebar) => Keys::Sidebar,
+                (None, PanelOverlay::None, SplitSide::Sidebar | SplitSide::PeekingSidebar) => {
+                    Keys::Sidebar
+                }
                 (
                     Some(
                         Over::Brief(_)
@@ -1110,11 +1126,13 @@ mod pane {
                         | Over::Dictation(..),
                     ),
                     _,
-                    SplitSide::Sidebar,
+                    SplitSide::Sidebar | SplitSide::PeekingSidebar,
                 )
-                | (None, PanelOverlay::Log | PanelOverlay::DiffPanel, SplitSide::Sidebar) => {
-                    Keys::Lent
-                }
+                | (
+                    None,
+                    PanelOverlay::Log | PanelOverlay::DiffPanel,
+                    SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                ) => Keys::Lent,
                 (
                     None
                     | Some(
@@ -6539,6 +6557,7 @@ impl App {
         if matches!(
             self.pane.side(),
             SplitSide::Sidebar
+                | SplitSide::PeekingSidebar
                 | SplitSide::Session(ViewMode::Insert)
                 | SplitSide::Collapsed(ViewMode::Insert)
         ) {
@@ -6576,7 +6595,9 @@ impl App {
             || self.overlay() != PanelOverlay::None
             || self.sidebar.floating().is_some();
         let sync = match side {
-            SplitSide::Sidebar => VisualSync::Inactive(VisualExit::KeepScroll),
+            SplitSide::Sidebar | SplitSide::PeekingSidebar => {
+                VisualSync::Inactive(VisualExit::KeepScroll)
+            }
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
                 VisualSync::Inactive(on_exit)
             }
@@ -6619,7 +6640,9 @@ impl App {
     fn open_picker(&mut self, list: List, now: SystemTime) {
         self.pickers += 1;
         let aim = match (list, self.pane.side()) {
-            (List::Projects | List::Actions, SplitSide::Sidebar) => self.sidebar.on_header(),
+            (List::Projects | List::Actions, SplitSide::Sidebar | SplitSide::PeekingSidebar) => {
+                self.sidebar.on_header()
+            }
             _ => None,
         };
         let aim = aim.unwrap_or_default();
@@ -6644,7 +6667,7 @@ impl App {
             if on_terminal {
                 SplitSide::Sidebar
             } else {
-                self.flash_leave_side(ViewMode::Insert)
+                self.pane.side().session(ViewMode::Insert)
             },
             None,
             now,
@@ -6658,7 +6681,9 @@ impl App {
         let next = match self.pane.side() {
             SplitSide::Collapsed(mode) => SplitSide::Session(mode),
             SplitSide::Session(mode) => SplitSide::Collapsed(mode),
-            SplitSide::Sidebar => SplitSide::Collapsed(ViewMode::Normal),
+            SplitSide::Sidebar | SplitSide::PeekingSidebar => {
+                SplitSide::Collapsed(ViewMode::Normal)
+            }
         };
         self.give(next, None, now);
     }
@@ -6691,7 +6716,7 @@ impl App {
 
     fn context(&self) -> menu::Context {
         match self.pane.side() {
-            SplitSide::Sidebar => self.sidebar.row_context(),
+            SplitSide::Sidebar | SplitSide::PeekingSidebar => self.sidebar.row_context(),
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
@@ -6966,10 +6991,10 @@ impl App {
         self.seat(wall);
         match focus {
             MakingFocus::KeepSidebar => {
-                self.give(SplitSide::Sidebar, None, wall);
-                assert_eq!(
-                    self.pane.side(),
-                    SplitSide::Sidebar,
+                let keep = self.pane.side().keep_sidebar();
+                self.give(keep, None, wall);
+                assert!(
+                    self.pane.is_sidebar(),
                     "sidebar ShowMaking keeps focus in the sidebar"
                 );
                 assert_eq!(
@@ -7300,7 +7325,7 @@ impl App {
     fn revive_machine(&self) -> Machine {
         match (self.pane.right(), self.pane.side()) {
             (None, _) => self.sidebar.lit_machine().unwrap_or(Machine::Local),
-            (Some(right), SplitSide::Sidebar) => self
+            (Some(right), SplitSide::Sidebar | SplitSide::PeekingSidebar) => self
                 .sidebar
                 .lit_machine()
                 .unwrap_or_else(|| right.machine().clone()),
@@ -7788,7 +7813,10 @@ impl App {
             Asked::WakeView { on, view } => {
                 self.queue_effect(Effect::WakeView { on, view });
             }
-            Asked::Take => self.give(SplitSide::Sidebar, None, wall),
+            Asked::Take => {
+                let keep = self.pane.side().keep_sidebar();
+                self.give(keep, None, wall);
+            }
             Asked::Log(command) => self.log_command(command, wall),
             Asked::Copy(link) => {
                 self.clip_after(Clip::Link(link));
@@ -7799,10 +7827,10 @@ impl App {
             Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
             Asked::Show { on, place } => {
                 let navigated = self.go(&on, &place, wall);
-                self.give(SplitSide::Sidebar, None, wall);
-                assert_eq!(
-                    self.pane.side(),
-                    SplitSide::Sidebar,
+                let keep = self.pane.side().keep_sidebar();
+                self.give(keep, None, wall);
+                assert!(
+                    self.pane.is_sidebar(),
                     "Asked::Show keeps focus in the sidebar"
                 );
                 assert_eq!(
@@ -7821,10 +7849,7 @@ impl App {
             }
             Asked::Flash => self.open_flash(wall),
             Asked::FlashGo { on, place, restore } => match (self.go(&on, &place, wall), restore) {
-                (Navigated::Shown, FlashReturn::Collapse) => {
-                    self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
-                }
-                (Navigated::Shown, FlashReturn::Keep) => self.enter_insert(wall),
+                (Navigated::Shown, _) => self.enter_insert(wall),
                 (Navigated::Refused, FlashReturn::Collapse) => {
                     self.give(SplitSide::Collapsed(ViewMode::Normal), None, wall);
                 }
@@ -7834,14 +7859,12 @@ impl App {
                 on,
                 worktree,
                 view,
-                restore,
+                mode,
             } => {
                 self.go_worktree(&on, worktree, Some(view), wall);
-                match restore {
-                    FlashReturn::Collapse => {
-                        self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
-                    }
-                    FlashReturn::Keep => self.enter_insert(wall),
+                match mode {
+                    flash::LandMode::Show => self.enter_normal(wall),
+                    flash::LandMode::Insert => self.enter_insert(wall),
                 }
             }
             Asked::FlashEnded(restore) => {
@@ -9237,8 +9260,10 @@ impl App {
 
     fn step(&mut self, direction: Direction, no_box: NoBox, now: SystemTime) {
         match (self.pane.side(), direction) {
-            (SplitSide::Sidebar, Direction::Left) => {}
-            (SplitSide::Sidebar, Direction::Right) => self.enter_normal(now),
+            (SplitSide::Sidebar | SplitSide::PeekingSidebar, Direction::Left) => {}
+            (SplitSide::Sidebar | SplitSide::PeekingSidebar, Direction::Right) => {
+                self.enter_normal(now);
+            }
             (SplitSide::Session(_) | SplitSide::Collapsed(_), Direction::Left) => {
                 if self.home().is_some() || matches!(self.pane.right(), Some(Right::Making(_))) {
                     self.step_to_sidebar(no_box, now);
@@ -9246,7 +9271,7 @@ impl App {
                     self.step_asked(direction, now);
                 }
             }
-            (SplitSide::Sidebar, Direction::Up | Direction::Down)
+            (SplitSide::Sidebar | SplitSide::PeekingSidebar, Direction::Up | Direction::Down)
             | (
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 Direction::Right | Direction::Up | Direction::Down,
@@ -9915,24 +9940,23 @@ impl App {
             FlashReturn::Keep
         };
         if !previous_side.is_sidebar() || self.over.is_some() {
-            self.give(SplitSide::Sidebar, None, wall);
+            self.give(previous_side.keep_sidebar(), None, wall);
         }
         let views = self.layout().views;
         let tiles = self.right_flash_tiles(views);
         if self.sidebar.open_flash(&tiles, return_on_end) {
             assert_eq!(self.sidebar.holding(), Holding::Flash);
             assert_eq!(self.sidebar.flash_return(), Some(return_on_end));
+            if return_on_end == FlashReturn::Collapse {
+                assert_eq!(
+                    self.pane.side(),
+                    SplitSide::PeekingSidebar,
+                    "collapsed flash remembers to collapse when leaving the sidebar"
+                );
+            }
             self.tell();
         } else if !previous_side.is_sidebar() {
             self.give(previous_side, None, wall);
-        }
-    }
-
-    fn flash_leave_side(&self, mode: ViewMode) -> SplitSide {
-        if self.sidebar.flash_return() == Some(FlashReturn::Collapse) {
-            SplitSide::Collapsed(mode)
-        } else {
-            self.pane.side().session(mode)
         }
     }
 
@@ -9990,13 +10014,13 @@ impl App {
             | Holder::DiffPanel(Beneath::Terminal) => false,
         };
         if enters {
-            let next = self.flash_leave_side(ViewMode::Insert);
+            let next = self.pane.side().session(ViewMode::Insert);
             self.give(next, None, wall);
         }
     }
 
     fn enter_normal(&mut self, wall: SystemTime) {
-        let next = self.flash_leave_side(ViewMode::Normal);
+        let next = self.pane.side().session(ViewMode::Normal);
         self.give(next, None, wall);
         assert_eq!(
             self.mode(),
@@ -16932,7 +16956,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn flash_labels_tiled_views_on_right_and_focuses_tile_when_jumped() {
+    fn flash_labels_tiled_views_on_right_and_focuses_tile_in_normal_when_hidden_from_sidebar() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
@@ -16940,49 +16964,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let worktree = WorktreeId::of(100).unwrap();
         app.go_worktree(&Machine::Local, worktree, None, now.system);
         let shown_number = app.viewed().unwrap().number();
-
-        let laid = {
-            use luned::api::{show_request, show_response};
-            luned::Laid::heard(show_response::Laid {
-                worktree: worktree.get(),
-                size: Some(show_request::Size {
-                    columns: 80,
-                    rows: 22,
-                }),
-                views: vec![
-                    show_response::View {
-                        id: 1,
-                        rect: Some(show_response::Rect {
-                            column: 0,
-                            row: 0,
-                            columns: 40,
-                            rows: 22,
-                        }),
-                        found: Some(show_response::view::Found::Welcome(())),
-                        phone_size: None,
-                    },
-                    show_response::View {
-                        id: 2,
-                        rect: Some(show_response::Rect {
-                            column: 40,
-                            row: 0,
-                            columns: 40,
-                            rows: 22,
-                        }),
-                        found: Some(show_response::view::Found::Welcome(())),
-                        phone_size: None,
-                    },
-                ],
-                shown: Some(show_response::laid::Shown::Tiled(1)),
-                version: None,
-            })
-            .unwrap()
-        };
         app.handle_at(
             Event::Shown(
                 shown_number,
                 luned::Heard::Laid {
-                    laid,
+                    laid: terminal_laid_for(100, &[(1, 1), (2, 2)], 1),
                     heard: luned::Echoed::Unnumbered,
                 },
             ),
@@ -17022,7 +17008,72 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.sidebar.holding(), Holding::Nothing);
-        assert!(matches!(app.holder(), Holder::Terminal(_)));
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar,
+            "plain label on a visible sidebar view row keeps focus in the sidebar"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let Some(flash::Badge::One(tile_two_key)) =
+            app.sidebar.flash().unwrap().label_of(&tile_two)
+        else {
+            panic!("folded view shown as a right tile keeps a single-letter label");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(tile_two_key.as_char()),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Normal),
+            "plain label on a right-side tile focuses that tile in Normal, not Insert"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let Some(flash::Badge::One(tile_one_key)) =
+            app.sidebar.flash().unwrap().label_of(&tile_one)
+        else {
+            panic!("first folded right tile gets a single-letter label");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(tile_one_key.as_char().to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Insert),
+            "Shift label on a right-side tile enters Insert"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
     }
 
     #[test]
@@ -17031,11 +17082,18 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state) = test_app(100, 20);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.go_worktree(
-            &Machine::Local,
-            WorktreeId::of(100).unwrap(),
-            None,
-            now.system,
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1), (2, 2)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
         );
         app.give(SplitSide::Collapsed(ViewMode::Insert), None, now.system);
         assert!(app.pane.collapsed());
@@ -17071,10 +17129,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
             KeyModifiers::SHIFT,
             now,
         );
-        assert!(
-            app.pane.collapsed(),
-            "uppercase select collapses the sidebar back after flash"
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Collapsed(ViewMode::Insert),
+            "Shift label enters Insert and collapses the sidebar back"
         );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
 
         app.open_flash(now.system);
         assert!(!app.pane.collapsed());
@@ -17093,10 +17153,313 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert!(
-            app.pane.collapsed(),
-            "lowercase jump collapses the sidebar back after flash"
+            !app.pane.collapsed(),
+            "plain label keeps the sidebar open while focus stays in it"
         );
-        assert!(matches!(app.holder(), Holder::Terminal(_)));
+        assert_eq!(app.pane.side(), SplitSide::PeekingSidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Collapsed(ViewMode::Insert),
+            "leaving the sidebar after a collapsed plain flash collapses it again"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+    }
+
+    #[test]
+    fn flash_plain_label_then_dd_closes_view_and_leaves_sidebar_ready_for_next_flash() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        let feat_worktree = WorktreeId::of(200).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+
+        for start_collapsed in [false, true] {
+            if start_collapsed {
+                app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+            } else {
+                app.give(SplitSide::Sidebar, None, now.system);
+            }
+            let _ = app.take_effects();
+
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char('s'),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(app.sidebar.holding(), Holding::Flash);
+            let target = flash::TargetId::View(Machine::Local, ViewId::of(3).unwrap());
+            let Some(flash::Badge::One(label)) = app.sidebar.flash().unwrap().label_of(&target)
+            else {
+                panic!("target view gets a single-letter label");
+            };
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(label.as_char()),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(app.sidebar.holding(), Holding::Nothing);
+            assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
+            assert_eq!(app.mode(), statusbar::Mode::Normal);
+            assert!(app.pane.is_sidebar());
+            assert!(!app.pane.collapsed());
+            assert!(
+                matches!(
+                    app.sidebar.lit_place(),
+                    Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+                ),
+                "plain flash label lights the chosen view row: {:?}",
+                app.sidebar.lit_place()
+            );
+
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char('d'),
+                KeyModifiers::NONE,
+                now,
+            );
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char('d'),
+                KeyModifiers::NONE,
+                now,
+            );
+            let effects = app.take_effects();
+            assert!(
+                effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Close {
+                        on: Machine::Local,
+                        act: Act::View(view),
+                        ..
+                    } if *view == ViewKey::terminal(3)
+                )),
+                "s <label> d d closes the labelled view: {effects:?}"
+            );
+            assert!(
+                app.pane.is_sidebar(),
+                "d d after plain flash leaves focus in the sidebar"
+            );
+            assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char('s'),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(
+                app.sidebar.holding(),
+                Holding::Flash,
+                "sidebar is immediately ready for the next s"
+            );
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(app.sidebar.holding(), Holding::Nothing);
+            assert!(
+                app.pane.is_sidebar(),
+                "Esc on a second s from sidebar stays in the sidebar"
+            );
+
+            if start_collapsed {
+                press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+                assert_eq!(
+                    app.pane.side(),
+                    SplitSide::Collapsed(ViewMode::Normal),
+                    "leaving the sidebar with Ctrl l collapses it again"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flash_tile_label_and_folded_project_from_open_and_collapsed_sidebar() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1), (2, 2)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+
+        let tile_one = flash::TargetId::View(Machine::Local, ViewId::of(1).unwrap());
+        let tile_two = flash::TargetId::View(Machine::Local, ViewId::of(2).unwrap());
+
+        app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let Some(flash::Badge::One(two_key)) = app.sidebar.flash().unwrap().label_of(&tile_two)
+        else {
+            panic!("second right-side tile gets a single-letter label while worktree is folded");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(two_key.as_char()),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Collapsed(ViewMode::Normal),
+            "plain tile label from collapsed sidebar focuses tile in Normal and collapses sidebar"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let Some(flash::Badge::One(one_key)) = app.sidebar.flash().unwrap().label_of(&tile_one)
+        else {
+            panic!("first right-side tile gets a single-letter label while worktree is folded");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(one_key.as_char().to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Collapsed(ViewMode::Insert),
+            "Shift tile label from collapsed sidebar enters Insert and collapses sidebar"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let project_target = flash::TargetId::Project(Machine::Local, ProjectId::of(1).unwrap());
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let Some(flash::Badge::One(project_key)) =
+            app.sidebar.flash().unwrap().label_of(&project_target)
+        else {
+            panic!("folded project gets a single-letter label from open sidebar");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(project_key.as_char()),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar,
+            "plain label on folded project from open sidebar unfolds and stops in sidebar"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let Some(flash::Badge::One(project_key)) =
+            app.sidebar.flash().unwrap().label_of(&project_target)
+        else {
+            panic!("folded project gets a single-letter label from collapsed sidebar");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(project_key.as_char()),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::PeekingSidebar,
+            "plain label on folded project from collapsed sidebar unfolds and stays in sidebar"
+        );
+        assert!(!app.pane.collapsed());
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Collapsed(ViewMode::Normal),
+            "leaving sidebar after folded project plain flash collapses it again"
+        );
     }
 
     #[test]
@@ -20188,7 +20551,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn sidebar_enter_and_click_show_row_and_keep_focus_in_sidebar_normal() {
+    fn sidebar_click_shows_row_and_keeps_focus_in_sidebar_normal() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
@@ -20216,35 +20579,41 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Char('j'),
+            KeyCode::Char('s'),
             KeyModifiers::NONE,
             now,
         );
+        let feat_view_2 = flash::TargetId::View(Machine::Local, ViewId::of(2).unwrap());
+        let Some(flash::Badge::One(view_2_key)) =
+            app.sidebar.flash().unwrap().label_of(&feat_view_2)
+        else {
+            panic!("feat first view gets a single-letter label");
+        };
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Enter,
+            KeyCode::Char(view_2_key.as_char()),
             KeyModifiers::NONE,
             now,
         );
         assert_eq!(
             app.viewed().map(Viewed::worktree),
             Some(feat_worktree),
-            "Enter on feat view row shows feat on the right"
+            "plain flash label on feat view row shows feat on the right"
         );
         assert_eq!(
             app.pane.side(),
             SplitSide::Sidebar,
-            "Enter on view row keeps focus in the sidebar"
+            "plain flash label on view row keeps focus in the sidebar"
         );
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        let lit_after_first_view_enter = app.sidebar.lit_place().cloned();
+        let lit_after_first_view_flash = app.sidebar.lit_place().cloned();
         assert!(
             matches!(
-                lit_after_first_view_enter,
+                lit_after_first_view_flash,
                 Some(Place::View(ref view)) if view.view() == ViewKey::terminal(2)
             ),
-            "sidebar highlight stays on feat's first view row: {lit_after_first_view_enter:?}"
+            "sidebar highlight stays on feat's first view row: {lit_after_first_view_flash:?}"
         );
 
         let feat_shown = app.viewed().unwrap().number();
@@ -20260,56 +20629,32 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(app.pane.side(), SplitSide::Sidebar);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert_eq!(app.sidebar.lit_place().cloned(), lit_after_first_view_enter);
+        assert_eq!(app.sidebar.lit_place().cloned(), lit_after_first_view_flash);
 
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Char('j'),
+            KeyCode::Char('s'),
             KeyModifiers::NONE,
             now,
         );
+        let empty_target = flash::TargetId::Worktree(Machine::Local, empty_worktree);
+        let Some(flash::Badge::One(empty_key)) =
+            app.sidebar.flash().unwrap().label_of(&empty_target)
+        else {
+            panic!("empty worktree row gets a single-letter label");
+        };
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-            now,
-        );
-        assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
-        assert_eq!(
-            app.pane.side(),
-            SplitSide::Sidebar,
-            "Enter on a second view row keeps focus in the sidebar"
-        );
-        assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert!(
-            matches!(
-                app.sidebar.lit_place(),
-                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
-            ),
-            "sidebar highlight stays on the chosen view row: {:?}",
-            app.sidebar.lit_place()
-        );
-
-        press_key(
-            &mut app,
-            &mut terminal,
-            KeyCode::Char('j'),
-            KeyModifiers::NONE,
-            now,
-        );
-        press_key(
-            &mut app,
-            &mut terminal,
-            KeyCode::Enter,
+            KeyCode::Char(empty_key.as_char()),
             KeyModifiers::NONE,
             now,
         );
         assert_eq!(
             app.viewed().map(Viewed::worktree),
             Some(empty_worktree),
-            "Enter on empty worktree row shows empty on the right"
+            "plain flash label on empty worktree row shows empty on the right"
         );
         assert_eq!(app.pane.side(), SplitSide::Sidebar);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
@@ -20412,7 +20757,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn sidebar_i_and_a_show_row_and_enter_insert_or_locked() {
+    fn sidebar_enter_i_and_a_show_row_and_enter_insert_or_locked() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
@@ -20420,7 +20765,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let main_worktree = WorktreeId::of(100).unwrap();
         let feat_worktree = WorktreeId::of(200).unwrap();
 
-        for enter_key in [KeyCode::Char('i'), KeyCode::Char('a')] {
+        for enter_key in [KeyCode::Enter, KeyCode::Char('i'), KeyCode::Char('a')] {
             app.go_worktree(&Machine::Local, main_worktree, None, now.system);
             let shown = app.viewed().unwrap().number();
             app.handle_at(
@@ -20456,6 +20801,35 @@ diff --git a/src/two.rs b/src/two.rs\n\
             assert_eq!(app.mode(), statusbar::Mode::Insert);
         }
 
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let main_view = flash::TargetId::View(Machine::Local, ViewId::of(1).unwrap());
+        let Some(flash::Badge::One(main_key)) = app.sidebar.flash().unwrap().label_of(&main_view)
+        else {
+            panic!("unlocked view row gets a single-letter label");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(main_key.as_char().to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Insert),
+            "Shift flash label on unlocked view row enters Insert from open sidebar"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        app.go_worktree(&Machine::Local, feat_worktree, None, now.system);
         let feat_shown = app.viewed().unwrap().number();
         app.handle_at(
             Event::Shown(
@@ -20470,7 +20844,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Locked);
 
-        for enter_key in [KeyCode::Char('i'), KeyCode::Char('a')] {
+        for enter_key in [KeyCode::Enter, KeyCode::Char('i'), KeyCode::Char('a')] {
             app.give(SplitSide::Sidebar, None, now.system);
             assert_eq!(app.mode(), statusbar::Mode::Normal);
             press_key(&mut app, &mut terminal, enter_key, KeyModifiers::NONE, now);
@@ -20485,6 +20859,38 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 "{enter_key:?} on a locked view row enters Locked"
             );
         }
+
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let locked_view = flash::TargetId::View(Machine::Local, ViewId::of(2).unwrap());
+        let Some(flash::Badge::One(locked_key)) =
+            app.sidebar.flash().unwrap().label_of(&locked_view)
+        else {
+            panic!("locked view gets a single-letter label");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(locked_key.as_char().to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Insert),
+            "Shift flash label on locked view row focuses the view"
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Locked,
+            "Shift flash label on locked view row enters Locked"
+        );
 
         app.give(SplitSide::Sidebar, None, now.system);
         let right = app.layout().views;
@@ -20701,7 +21107,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         app.projected = Projected::default();
 
-        for key in [KeyCode::Char('i'), KeyCode::Char('a')] {
+        for key in [KeyCode::Enter, KeyCode::Char('i'), KeyCode::Char('a')] {
             press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
             assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
             assert_eq!(
@@ -20718,7 +21124,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn sidebar_enter_and_click_on_making_row_keep_focus_in_sidebar_normal() {
+    fn sidebar_click_keeps_making_row_in_sidebar_while_enter_takes_right() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
@@ -20801,12 +21207,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
     }
 
     #[test]
-    fn search_enter_and_click_on_folded_seated_rows_unfold_and_light_chosen_row() {
+    fn search_click_on_folded_seated_rows_unfolds_and_lights_while_enter_goes_to_insert() {
         use luned::api::{self, projects};
         let made_at = Some(prost_types::Timestamp::default());
         let terminal_row = |id: u32, folder: &str, command: &str| api::Terminal {
@@ -20916,16 +21322,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         ] {
             press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
         }
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
-        assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert!(
-            matches!(
-                app.sidebar.lit_place(),
-                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
-            ),
-            "Enter on beta in search unfolds folded seated worktree and lights beta: {:?}",
-            app.sidebar.lit_place()
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Insert),
+            "Enter on beta in search moves focus into the view in Insert"
         );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
         app.handle_at(
             Event::Shown(
                 feat_shown,
@@ -20936,13 +21338,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        assert!(
-            matches!(
-                app.sidebar.lit_place(),
-                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
-            ),
-            "Laid keeps highlight on beta after folded-worktree search Enter: {:?}",
-            app.sidebar.lit_place()
+        assert_eq!(
+            app.viewed().and_then(Viewed::focused),
+            Some(ViewId::of(3).unwrap())
         );
 
         app.go_worktree(&Machine::Local, main_worktree, None, now.system);

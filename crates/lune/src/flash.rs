@@ -309,19 +309,19 @@ pub struct TileBadgeArea {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandMode {
-    Open,
-    Select,
+    Show,
+    Insert,
 }
 
 impl LandMode {
     const fn from_shifted(shifted: bool) -> Self {
-        if shifted { Self::Select } else { Self::Open }
+        if shifted { Self::Insert } else { Self::Show }
     }
 
     const fn or_shifted(self, shifted: bool) -> Self {
         match (self, shifted) {
-            (Self::Select, _) | (_, true) => Self::Select,
-            (Self::Open, false) => Self::Open,
+            (Self::Insert, _) | (_, true) => Self::Insert,
+            (Self::Show, false) => Self::Show,
         }
     }
 }
@@ -522,7 +522,7 @@ impl Session {
         match key.code {
             KeyCode::Esc => Outcome::Cancel,
             KeyCode::Backspace => self.backspace(),
-            KeyCode::Enter => self.enter(),
+            KeyCode::Enter => self.enter(key.modifiers.contains(KeyModifiers::SHIFT)),
             KeyCode::Char(letter) => self.typed_char(letter, key.modifiers),
             _ => Outcome::Stay,
         }
@@ -563,7 +563,7 @@ impl Session {
         Outcome::Stay
     }
 
-    fn enter(&self) -> Outcome {
+    fn enter(&self, shifted: bool) -> Outcome {
         if self.prefix.is_some() {
             return Outcome::Stay;
         }
@@ -576,7 +576,7 @@ impl Session {
         };
         Outcome::Land {
             target: entry.target.land.clone(),
-            mode: LandMode::Open,
+            mode: LandMode::from_shifted(shifted),
         }
     }
 
@@ -1338,23 +1338,23 @@ mod tests {
     }
 
     #[test]
-    fn lowercase_opens_and_uppercase_selects() {
+    fn lowercase_shows_and_uppercase_inserts() {
         let targets = vec![tile_target(1, "main", 0, 0), tile_target(2, "claude", 1, 1)];
-        let mut open_session = Session::open(list(targets.clone()));
+        let mut show_session = Session::open(list(targets.clone()));
         assert_eq!(
-            open_session.key(&key('a')),
+            show_session.key(&key('a')),
             Outcome::Land {
                 target: targets[0].land.clone(),
-                mode: LandMode::Open,
+                mode: LandMode::Show,
             }
         );
 
-        let mut select_session = Session::open(list(targets.clone()));
+        let mut insert_session = Session::open(list(targets.clone()));
         assert_eq!(
-            select_session.key(&shifted_key('S')),
+            insert_session.key(&shifted_key('S')),
             Outcome::Land {
                 target: targets[1].land.clone(),
-                mode: LandMode::Select,
+                mode: LandMode::Insert,
             }
         );
     }
@@ -1394,7 +1394,7 @@ mod tests {
             session.key(&key(second.as_char())),
             Outcome::Land {
                 target: targets[25].land.clone(),
-                mode: LandMode::Select,
+                mode: LandMode::Insert,
             }
         );
     }
@@ -1440,7 +1440,7 @@ mod tests {
             session.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Outcome::Land {
                 target: targets[1].land.clone(),
-                mode: LandMode::Open,
+                mode: LandMode::Show,
             }
         );
     }
