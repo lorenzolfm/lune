@@ -17,11 +17,17 @@ pub struct GitOid(String);
 
 impl GitOid {
     pub fn parse(raw: &str) -> Result<GitOid, String> {
-        let hex = raw
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if !GIT_OID_HEX_LENGTHS.contains(&raw.len()) || !hex {
-            return Err(format!("{raw:?} is no git object id"));
+        let valid = GIT_OID_HEX_LENGTHS.contains(&raw.len())
+            && raw
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !valid {
+            let preview_end = raw.floor_char_boundary(80);
+            let preview = &raw[..preview_end];
+            if preview_end < raw.len() {
+                return Err(format!("{preview:?}... is no git object id"));
+            }
+            return Err(format!("{preview:?} is no git object id"));
         }
         Ok(GitOid(raw.to_owned()))
     }

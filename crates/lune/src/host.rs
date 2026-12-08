@@ -4960,7 +4960,7 @@ impl App {
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
-                let reviewed = self.check_flow_transitions();
+                let reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -4995,7 +4995,12 @@ impl App {
                     self.diff.git_status = review_status;
                     changed |= self.maybe_fetch_diff(true);
                 }
-                changed |= self.sync_review_findings(reviewed);
+                let force_findings = self.viewed().is_some_and(|right| {
+                    reviewed_worktrees
+                        .iter()
+                        .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
+                });
+                changed |= self.sync_review_findings(force_findings);
                 changed |= self.sync_diff_panel_after_daemon(panel_status, now.system);
                 if let Some(machines) = self.sidebar.reaches() {
                     let acts = self.alerts.heard(machines, now.steady);
@@ -6708,9 +6713,12 @@ impl App {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
                     if viewed.reviews() {
-                        self.sidebar
-                            .worktree_context()
-                            .with_review_findings(viewed.review_findings_context())
+                        let ctx = self.sidebar.worktree_context();
+                        if ctx.worktree_row().is_some() {
+                            ctx.with_review_findings(viewed.review_findings_context())
+                        } else {
+                            ctx
+                        }
                     } else if viewed.welcomes() {
                         self.sidebar.worktree_context()
                     } else if let Some(view) = viewed.focused_sleeping() {
@@ -7906,8 +7914,9 @@ impl App {
             }
             Asked::ReviewCommand(command) => {
                 let action = self
-                    .viewed_mut()
-                    .map_or(ReviewAction::None, |viewed| viewed.review_command(command));
+                    .pane
+                    .with_viewed_mut(|viewed| viewed.review_command(command))
+                    .unwrap_or(ReviewAction::None);
                 let _ = self.handle_review_action(action, wall);
             }
             Asked::DiffPanel { on, worktree } => {
@@ -8234,22 +8243,22 @@ impl App {
         });
     }
 
-    fn check_flow_transitions(&mut self) -> bool {
+    fn check_flow_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
         let mut current = FlowStates::new();
-        let mut transitions: Vec<FlowTransition> = Vec::new();
+        let mut transitions: Vec<((Machine, WorktreeId), FlowTransition)> = Vec::new();
         for (machine, worktree_id, name, flow) in self.projected.flow_worktrees() {
             let key = (machine, worktree_id);
             let next = FlowState::of(flow.status, flow.detail.as_deref());
             if let Some(previous) = self.flow_states.as_ref()
                 && let Some(transition) = flow_transition(previous.get(&key), name, flow, &next)
             {
-                transitions.push(transition);
+                transitions.push((key.clone(), transition));
             }
             current.insert(key, next);
         }
         self.flow_states = Some(current);
-        let mut reviewed = false;
-        for transition in transitions {
+        let mut reviewed = Vec::new();
+        for (key, transition) in transitions {
             match transition {
                 FlowTransition::Paused {
                     name,
@@ -8276,7 +8285,7 @@ impl App {
                         .notify(Level::Info, format!("flow {name}: ready to merge"));
                 }
                 FlowTransition::Reviewed { name } => {
-                    reviewed = true;
+                    reviewed.push(key);
                     self.sidebar
                         .notify(Level::Info, format!("review {name}: findings ready"));
                 }
@@ -8608,13 +8617,13 @@ impl App {
                 }
             }
         });
-        match (self.viewed_mut(), target) {
-            (Some(right), Some((dir, head_oid))) => {
-                right.sync_review_findings(&dir, &head_oid, force)
-            }
-            (Some(right), None) if right.has_review() => right.clear_review_findings(),
-            _ => false,
-        }
+        self.pane
+            .with_viewed_mut(|right| match target {
+                Some((dir, head_oid)) => right.sync_review_findings(&dir, &head_oid, force),
+                None if right.has_review() => right.clear_review_findings(),
+                None => false,
+            })
+            .unwrap_or(false)
     }
 
     #[must_use]

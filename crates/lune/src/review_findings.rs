@@ -19,8 +19,10 @@ use crate::moonlight;
 use crate::sidebar::{self, ACCENT};
 
 const PASTE_SCAN_BYTES_MAX: usize = FINDING_BODY_BYTES_MAX * 2;
+const MODAL_SUMMARY_LINES_MAX: usize = 3;
 
 const _: () = assert!(PASTE_SCAN_BYTES_MAX >= FINDING_BODY_BYTES_MAX);
+const _: () = assert!(MODAL_SUMMARY_LINES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FindingCounts {
@@ -280,7 +282,8 @@ impl DraftEditor {
                 self.insert_char('\n');
             }
             KeyCode::Tab if bare => {
-                let _ = self.paste("  ");
+                self.insert_char(' ');
+                self.insert_char(' ');
             }
             KeyCode::Backspace if bare || ctrl => {
                 if self.cursor > 0 {
@@ -468,16 +471,21 @@ impl DraftEditor {
                 Style::new().fg(moonlight::YELLOW),
             ));
         }
-        header.extend(brief::paragraphs(&self.summary, inner, dim));
+        let mut summary_lines = brief::paragraphs(&self.summary, inner, dim);
+        if summary_lines.len() > MODAL_SUMMARY_LINES_MAX {
+            summary_lines.truncate(MODAL_SUMMARY_LINES_MAX);
+            summary_lines[MODAL_SUMMARY_LINES_MAX - 1] = Line::styled("…", dim);
+        }
+        header.extend(summary_lines);
         header.push(Line::default());
 
         let mut footer = Vec::new();
         if let Some(error) = &self.error {
-            footer.extend(brief::paragraphs(
-                error,
-                inner,
-                Style::new().fg(moonlight::RED),
-            ));
+            let mut err_lines = brief::paragraphs(error, inner, Style::new().fg(moonlight::RED));
+            if err_lines.len() > 2 {
+                err_lines.truncate(2);
+            }
+            footer.extend(err_lines);
         }
         footer.push(Line::default());
         footer.push(menu::keys_line(
@@ -489,6 +497,11 @@ impl DraftEditor {
             ],
         ));
 
+        let chrome = header.len().saturating_add(footer.len());
+        if chrome >= room {
+            let keep_header = room.saturating_sub(footer.len().saturating_add(1));
+            header.truncate(keep_header);
+        }
         let editor_width = inner.saturating_sub(2).max(1);
         let (visual_lines, cursor_row) = wrap_editable_lines(&self.text, self.cursor, editor_width);
         let editor_room = room
@@ -611,7 +624,7 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
     (out, cursor_row)
 }
 
-fn sanitize_display(text: &str) -> String {
+pub(crate) fn sanitize_display(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch == '\t' {
@@ -639,6 +652,7 @@ pub enum ListOutcome {
 pub struct FindingsListState {
     cursor: usize,
     scroll: usize,
+    follow_cursor: bool,
 }
 
 impl FindingsListState {
@@ -652,7 +666,11 @@ impl FindingsListState {
                     .position(|&idx| report.findings()[idx].id() == id)
             })
             .unwrap_or(0);
-        FindingsListState { cursor, scroll: 0 }
+        FindingsListState {
+            cursor,
+            scroll: 0,
+            follow_cursor: cursor > 0,
+        }
     }
 
     pub fn key(&mut self, key: &KeyEvent, report: &ReviewReport) -> ListOutcome {
@@ -676,43 +694,87 @@ impl FindingsListState {
             KeyCode::Char('j') | KeyCode::Down if bare => {
                 if len > 0 {
                     self.cursor = (self.cursor + 1).min(len - 1);
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = self.scroll.saturating_add(1);
+                    self.follow_cursor = false;
                 }
                 ListOutcome::Continue
             }
             KeyCode::Char('k') | KeyCode::Up if bare => {
-                self.cursor = self.cursor.saturating_sub(1);
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = self.scroll.saturating_sub(1);
+                    self.follow_cursor = false;
+                }
                 ListOutcome::Continue
             }
             KeyCode::Char('d') if ctrl => {
                 if len > 0 {
                     self.cursor = self.cursor.saturating_add(5).min(len - 1);
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = self.scroll.saturating_add(5);
+                    self.follow_cursor = false;
                 }
                 ListOutcome::Continue
             }
             KeyCode::Char('u') if ctrl => {
-                self.cursor = self.cursor.saturating_sub(5);
+                if self.cursor > 0 {
+                    self.cursor = self.cursor.saturating_sub(5);
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = self.scroll.saturating_sub(5);
+                    self.follow_cursor = false;
+                }
                 ListOutcome::Continue
             }
             KeyCode::PageDown if bare => {
                 if len > 0 {
                     self.cursor = self.cursor.saturating_add(10).min(len - 1);
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = self.scroll.saturating_add(10);
+                    self.follow_cursor = false;
                 }
                 ListOutcome::Continue
             }
             KeyCode::PageUp if bare => {
-                self.cursor = self.cursor.saturating_sub(10);
+                if self.cursor > 0 {
+                    self.cursor = self.cursor.saturating_sub(10);
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = self.scroll.saturating_sub(10);
+                    self.follow_cursor = false;
+                }
                 ListOutcome::Continue
             }
             KeyCode::Char('g') | KeyCode::Home if bare => {
                 self.cursor = 0;
+                self.scroll = 0;
+                self.follow_cursor = false;
                 ListOutcome::Continue
             }
             KeyCode::Char('G') if shift || bare => {
-                self.cursor = len.saturating_sub(1);
+                if len > 0 {
+                    self.cursor = len - 1;
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = usize::MAX;
+                    self.follow_cursor = false;
+                }
                 ListOutcome::Continue
             }
             KeyCode::End if bare => {
-                self.cursor = len.saturating_sub(1);
+                if len > 0 {
+                    self.cursor = len - 1;
+                    self.follow_cursor = true;
+                } else {
+                    self.scroll = usize::MAX;
+                    self.follow_cursor = false;
+                }
                 ListOutcome::Continue
             }
             KeyCode::Enter if bare => grouped
@@ -830,12 +892,14 @@ impl FindingsListState {
             ),
         ];
         let body_room = room.saturating_sub(footer.len()).max(1);
-        if self.cursor == 0 && selected_row < body_room {
-            self.scroll = 0;
-        } else if selected_row < self.scroll {
-            self.scroll = selected_row;
-        } else if selected_row >= self.scroll + body_room {
-            self.scroll = selected_row + 1 - body_room;
+        if self.follow_cursor && total > 0 {
+            if self.cursor == 0 && selected_row < body_room {
+                self.scroll = 0;
+            } else if selected_row < self.scroll {
+                self.scroll = selected_row;
+            } else if selected_row >= self.scroll + body_room {
+                self.scroll = selected_row + 1 - body_room;
+            }
         }
         let max_scroll = rows.len().saturating_sub(body_room);
         self.scroll = self.scroll.min(max_scroll);
@@ -1016,6 +1080,14 @@ impl TagPickerState {
             return;
         }
         let mut lines = brief::paragraphs(&self.summary, inner, Style::new().fg(moonlight::MUTE));
+        let max_summary_lines = box_room
+            .room()
+            .saturating_sub(6)
+            .clamp(1, MODAL_SUMMARY_LINES_MAX);
+        if lines.len() > max_summary_lines {
+            lines.truncate(max_summary_lines);
+            lines[max_summary_lines - 1] = Line::styled("…", Style::new().fg(moonlight::MUTE));
+        }
         lines.push(Line::default());
 
         let choices = [
@@ -1083,25 +1155,34 @@ pub fn wrap_box_text(text: &str, cols_max: usize) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in text.split('\n') {
         let cleaned = sanitize_display(raw_line);
-        if cleaned.is_empty() {
+        let cleaned_trimmed = cleaned.trim_end_matches(' ');
+        if cleaned_trimmed.is_empty() {
             out.push(String::new());
             continue;
         }
         let mut current = String::new();
         let mut current_cols = 0usize;
-        for word in cleaned.split_inclusive(' ') {
+        let line_start_len = out.len();
+        for word in cleaned_trimmed.split_inclusive(' ') {
             let trimmed_word = word.trim_end_matches(' ');
             let trimmed_width = trimmed_word.width();
             let word_width = word.width();
+            if trimmed_word.is_empty() {
+                if current_cols > 0 && current_cols + word_width <= cols_max {
+                    current.push_str(word);
+                    current_cols += word_width;
+                }
+                continue;
+            }
             if current_cols > 0 && current_cols + trimmed_width > cols_max {
                 out.push(current.trim_end().to_owned());
                 current.clear();
                 current_cols = 0;
             }
-            if word_width <= cols_max {
+            if current_cols + word_width <= cols_max {
                 current.push_str(word);
                 current_cols += word_width;
-            } else if trimmed_width <= cols_max {
+            } else if current_cols + trimmed_width <= cols_max {
                 current.push_str(trimmed_word);
                 out.push(current.trim_end().to_owned());
                 current.clear();
@@ -1125,8 +1206,9 @@ pub fn wrap_box_text(text: &str, cols_max: usize) -> Vec<String> {
                 }
             }
         }
-        if !current.is_empty() || out.is_empty() {
-            out.push(current.trim_end().to_owned());
+        let remainder = current.trim_end();
+        if !remainder.is_empty() || out.len() == line_start_len {
+            out.push(remainder.to_owned());
         }
     }
     if out.is_empty() {
@@ -1168,6 +1250,8 @@ mod tests {
     fn wrap_box_text_does_not_emit_blank_line_for_exact_width_words() {
         assert_eq!(wrap_box_text("hello world", 5), vec!["hello", "world"]);
         assert_eq!(wrap_box_text("hello world", 6), vec!["hello", "world"]);
+        assert_eq!(wrap_box_text("hello  ", 5), vec!["hello"]);
+        assert_eq!(wrap_box_text("hello     world", 5), vec!["hello", "world"]);
         assert_eq!(wrap_box_text("abcdefg", 3), vec!["abc", "def", "g"]);
         assert_eq!(wrap_box_text("", 10), vec![""]);
         assert_eq!(wrap_box_text("abc", 0), Vec::<String>::new());
@@ -1175,9 +1259,10 @@ mod tests {
 
     #[test]
     fn draft_editor_paste_bounds_large_control_input_and_sanitizes_cursor_glyph() {
-        let finding = sample_finding("hi\x1bthere\r\nnext");
+        let finding = sample_finding("start");
         let mut editor = DraftEditor::edit(&finding, false);
-        assert_eq!(editor.text, "hithere\nnext");
+        assert!(editor.paste(" hi\x1bthere\r\nnext"));
+        assert_eq!(editor.text, "start hithere\nnext");
 
         let (lines, row) = wrap_editable_lines("a\x1bb", 1, 20);
         assert_eq!(row, 0);

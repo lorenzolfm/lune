@@ -2282,13 +2282,9 @@ impl Context {
 
     #[must_use]
     pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
-        if !matches!(findings, ReviewFindingsContext::None) {
-            assert!(
-                self.worktree_row().is_some(),
-                "review findings require a worktree context"
-            );
+        if self.worktree_row().is_some() {
+            self.review_findings = findings;
         }
-        self.review_findings = findings;
         self
     }
 

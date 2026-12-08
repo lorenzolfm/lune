@@ -2,6 +2,9 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
+
 use lune_domain::flows::{
     FLOWS_MAX, FlowRegistry, GitOid, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId,
     StepFailure,
@@ -295,6 +298,59 @@ pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
         .map_err(|why| format!("{}: {why}", path.display()))
 }
 
+pub(crate) fn check_dir_no_symlink(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("{}: must not be a symlink", dir.display()));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!("{}: is not a directory", dir.display()));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", dir.display())),
+    }
+}
+
+pub(crate) fn open_regular_nofollow(
+    path: &Path,
+    write: bool,
+    create: bool,
+) -> Result<Option<File>, String> {
+    let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if write {
+        flags |= OFlags::RDWR;
+    } else {
+        flags |= OFlags::RDONLY;
+    }
+    if create {
+        flags |= OFlags::CREATE;
+    }
+    let mode = if create {
+        Mode::RUSR | Mode::WUSR
+    } else {
+        Mode::empty()
+    };
+    let fd = match rustix::fs::open(path, flags, mode) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) if !create => return Ok(None),
+        Err(Errno::LOOP) => {
+            return Err(format!("{}: must not be a symlink", path.display()));
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: is not a regular file", path.display()));
+    }
+    Ok(Some(file))
+}
+
 pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
     assert!(
         path.file_name().is_some(),
@@ -305,7 +361,9 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Stri
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    check_dir_no_symlink(parent)?;
     fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    check_dir_no_symlink(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     temp.write_all(contents)
@@ -323,10 +381,8 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Stri
 
 pub(crate) fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
     assert!(bytes_max > 0);
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
+    let Some(file) = open_regular_nofollow(path, false, false)? else {
+        return Ok(None);
     };
     let limit = u64::try_from(bytes_max).expect("usize fits u64");
     let read_limit = limit

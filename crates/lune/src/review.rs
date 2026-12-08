@@ -38,8 +38,8 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use crate::moonlight;
 use crate::review_findings::{
     DraftEditor, DraftPurpose, EditorOutcome, FindingsListState, ListOutcome, LoadOutcome,
-    LoadedFindings, MutationOutcome, TagOutcome, TagPickerState, load_review_dir, tag_color,
-    wrap_box_text,
+    LoadedFindings, MutationOutcome, TagOutcome, TagPickerState, load_review_dir, sanitize_display,
+    tag_color, wrap_box_text,
 };
 use crate::sidebar::{self, ACCENT};
 
@@ -151,6 +151,24 @@ pub enum ReviewAction {
     Explain(SelectionExcerpt),
     Ask(SelectionExcerpt),
     Notice(String),
+}
+
+enum SaveResult {
+    Saved,
+    Conflict,
+    Failed(String),
+}
+
+impl SaveResult {
+    fn into_action(self) -> ReviewAction {
+        match self {
+            SaveResult::Saved => ReviewAction::None,
+            SaveResult::Conflict => ReviewAction::Notice(
+                "review.json changed on disk; reloaded latest findings".to_owned(),
+            ),
+            SaveResult::Failed(why) => ReviewAction::Notice(format!("review save failed: {why}")),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,17 +441,35 @@ impl ReviewPane {
     }
 
     #[must_use]
+    pub fn findings_revision(&self) -> u64 {
+        self.findings_revision
+    }
+
+    #[must_use]
+    pub fn findings_target(&self) -> Option<(&Path, &GitOid)> {
+        match &self.findings {
+            FindingsState::Loaded(state) => {
+                Some((state.loaded.dir.as_path(), state.loaded.report.head_sha()))
+            }
+            FindingsState::Absent { dir, head_oid }
+            | FindingsState::Failed { dir, head_oid, .. } => Some((dir.as_path(), head_oid)),
+            FindingsState::Unloaded => None,
+        }
+    }
+
+    #[must_use]
     pub fn sync_findings(&mut self, dir: &Path, expected_head: &GitOid, force: bool) -> bool {
+        if let FindingsState::Loaded(state) = &self.findings
+            && matches!(state.modal, Some(FindingsModal::Edit(_)))
+            && state.loaded.dir == dir
+            && state.loaded.report.head_sha() == expected_head
+        {
+            return false;
+        }
         if !force {
             match &self.findings {
                 FindingsState::Loaded(state)
                     if state.loaded.dir == dir
-                        && state.loaded.report.head_sha() == expected_head =>
-                {
-                    return false;
-                }
-                FindingsState::Loaded(state)
-                    if matches!(state.modal, Some(FindingsModal::Edit(_)))
                         && state.loaded.report.head_sha() == expected_head =>
                 {
                     return false;
@@ -651,7 +687,7 @@ impl ReviewPane {
 
         let in_diff = matches!(
             &self.state,
-            PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused()
+            PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused() && !viewer.is_selecting()
         );
         if in_diff {
             match key.code {
@@ -816,7 +852,8 @@ impl ReviewPane {
             }
         }
         if geometry_changed && !last_area.is_empty() {
-            let _ = self.sync_geometry(last_area);
+            let (_, diff_area, _) = self.sync_geometry(last_area);
+            self.keep_display_visible(diff_area, None);
         }
         if cursor_moved {
             self.sync_selection_from_cursor(body);
@@ -921,7 +958,9 @@ impl ReviewPane {
                         }
                         return ReviewAction::None;
                     }
-                    let action = self.apply_tag_change(&finding_id, new_tag, None);
+                    let action = self
+                        .apply_tag_change(&finding_id, new_tag, None)
+                        .into_action();
                     if return_to_list {
                         self.open_findings_list();
                     }
@@ -945,16 +984,39 @@ impl ReviewPane {
                     let finding_id = editor.finding_id.clone();
                     let purpose = editor.purpose;
                     let return_to_list = editor.return_to_list;
-                    let action = match purpose {
+                    let result = match purpose {
                         DraftPurpose::Edit(_) => self.apply_draft_edit(&finding_id, draft),
                         DraftPurpose::PromoteToComment { .. } => {
                             self.apply_tag_change(&finding_id, FindingTag::Comment, Some(draft))
                         }
                     };
-                    if return_to_list {
-                        self.open_findings_list();
+                    match result {
+                        SaveResult::Saved => {
+                            if return_to_list {
+                                self.open_findings_list();
+                            }
+                            ReviewAction::None
+                        }
+                        SaveResult::Conflict => {
+                            editor.error = Some(
+                                "review.json changed on disk and was reloaded; press Ctrl+S again to apply your draft"
+                                    .to_owned(),
+                            );
+                            if let FindingsState::Loaded(state) = &mut self.findings {
+                                state.modal = Some(FindingsModal::Edit(editor));
+                            }
+                            ReviewAction::Notice(
+                                "review.json changed on disk; reloaded latest findings".to_owned(),
+                            )
+                        }
+                        SaveResult::Failed(why) => {
+                            editor.error = Some(format!("save failed: {why}"));
+                            if let FindingsState::Loaded(state) = &mut self.findings {
+                                state.modal = Some(FindingsModal::Edit(editor));
+                            }
+                            ReviewAction::Notice(format!("review save failed: {why}"))
+                        }
                     }
-                    action
                 }
             },
         }
@@ -964,10 +1026,10 @@ impl ReviewPane {
         &mut self,
         mutate: impl FnOnce(&mut ReviewReport) -> Result<(), String>,
         keep_visible: bool,
-    ) -> ReviewAction {
+    ) -> SaveResult {
         let outcome = {
             let FindingsState::Loaded(state) = &mut self.findings else {
-                return ReviewAction::None;
+                return SaveResult::Saved;
             };
             state.loaded.mutate_and_save(mutate)
         };
@@ -978,7 +1040,7 @@ impl ReviewPane {
                     let (_, diff_area, _) = self.sync_geometry(self.last_area);
                     self.keep_display_visible(diff_area, None);
                 }
-                ReviewAction::None
+                SaveResult::Saved
             }
             Ok(MutationOutcome::Conflict) => {
                 if let FindingsState::Loaded(state) = &mut self.findings {
@@ -996,15 +1058,13 @@ impl ReviewPane {
                     let (_, diff_area, _) = self.sync_geometry(self.last_area);
                     self.keep_display_visible(diff_area, None);
                 }
-                ReviewAction::Notice(
-                    "review.json changed on disk; reloaded latest findings".to_owned(),
-                )
+                SaveResult::Conflict
             }
-            Err(why) => ReviewAction::Notice(format!("review save failed: {why}")),
+            Err(why) => SaveResult::Failed(why),
         }
     }
 
-    fn apply_draft_edit(&mut self, id: &FindingId, draft: String) -> ReviewAction {
+    fn apply_draft_edit(&mut self, id: &FindingId, draft: String) -> SaveResult {
         let id = id.clone();
         self.mutate_loaded_findings(move |report| report.edit_finding_draft(&id, &draft), true)
     }
@@ -1014,7 +1074,7 @@ impl ReviewPane {
         id: &FindingId,
         new_tag: FindingTag,
         draft: Option<String>,
-    ) -> ReviewAction {
+    ) -> SaveResult {
         let id = id.clone();
         self.mutate_loaded_findings(
             move |report| report.set_finding_tag(&id, new_tag, draft.as_deref()),
@@ -1033,6 +1093,7 @@ impl ReviewPane {
             move |report| report.toggle_finding_skipped(&id).map(|_| ()),
             false,
         )
+        .into_action()
     }
 
     fn open_findings_list(&mut self) {
@@ -1150,11 +1211,6 @@ impl ReviewPane {
             if anchor.diff_row() == Some(cursor)
                 && state.loaded.report.findings()[idx].tag() == FindingTag::Comment
             {
-                return Some(state.loaded.report.findings()[idx].id().clone());
-            }
-        }
-        for (idx, anchor) in anchors.iter().enumerate() {
-            if anchor.diff_row() == Some(cursor) {
                 return Some(state.loaded.report.findings()[idx].id().clone());
             }
         }
@@ -1461,7 +1517,14 @@ impl ReviewPane {
         let has_error_banner = self.findings_error_text().is_some() && area.height >= 3;
         let has_selected_strip = self.selected_non_comment_finding().is_some() && area.height >= 4;
         let (tree_area, diff_area, _) = self.sync_geometry(area);
+        let width_changed = self
+            .cached_plan
+            .as_ref()
+            .is_some_and(|(key, _)| key.diff_width != diff_area.width);
         let _ = self.ensure_display_plan(diff_area.width);
+        if width_changed {
+            self.keep_display_visible(diff_area, None);
+        }
 
         if has_error_banner && let Some(error) = self.findings_error_text() {
             let banner_area = Rect::new(area.x, area.y + 1, area.width, 1);
@@ -1710,6 +1773,15 @@ fn anchor_findings(viewer: &Viewer, findings: &[ReviewFinding]) -> Vec<FindingAn
         .enumerate()
         .map(|(file_index, file)| (file.path().as_str(), file_index))
         .collect();
+    let old_path_to_file: HashMap<&str, usize> = viewer
+        .patch()
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(file_index, file)| {
+            file.change.old_path().map(|old| (old.as_str(), file_index))
+        })
+        .collect();
 
     let mut finding_file: Vec<Option<usize>> = Vec::with_capacity(findings.len());
     let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); file_count];
@@ -1719,7 +1791,14 @@ fn anchor_findings(viewer: &Viewer, findings: &[ReviewFinding]) -> Vec<FindingAn
 
     for (idx, finding) in findings.iter().enumerate() {
         start_present.push(finding.start_line().is_none());
-        let file_index = path_to_file.get(finding.path().as_str()).copied();
+        let file_index = path_to_file
+            .get(finding.path().as_str())
+            .copied()
+            .or_else(|| {
+                (finding.side() == DiffSide::Left)
+                    .then(|| old_path_to_file.get(finding.path().as_str()).copied())
+                    .flatten()
+            });
         finding_file.push(file_index);
         if let Some(file_index) = file_index {
             by_file[file_index].push(idx);
@@ -1947,7 +2026,8 @@ fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16)
 fn draw_banner(buffer: &mut Buffer, area: Rect, text: &str, color: Color) {
     let style = Style::new().fg(color).bg(moonlight::SURFACE);
     fill_row(buffer, area, style);
-    buffer.set_stringn(area.x, area.y, text, usize::from(area.width), style);
+    let clean = sanitize_display(text);
+    buffer.set_stringn(area.x, area.y, &clean, usize::from(area.width), style);
 }
 
 fn draw_header(
@@ -2078,8 +2158,9 @@ fn draw_selected_finding_strip(
         ));
     }
     let detail = finding.body_str().unwrap_or(finding.summary().as_str());
+    let first_line = sanitize_display(detail.lines().next().unwrap_or(""));
     spans.push(Span::styled(
-        format!(" — {}", detail.lines().next().unwrap_or("")),
+        format!(" — {first_line}"),
         Style::new().fg(moonlight::TEXT).bg(bg),
     ));
     let line = Line::from(spans);
@@ -3882,6 +3963,62 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         assert_eq!(
             pane.key(&KeyEvent::from(KeyCode::Char(')'))),
             ReviewAction::None
+        );
+
+        std::fs::write(
+            dir.path().join("review.json"),
+            format!(r#"{{"head_sha":"{sha}","findings":[],"\u001b]52;c;abc\u0007":1}}"#),
+        )
+        .unwrap();
+        assert!(pane.sync_findings(dir.path(), &sha, true));
+        let mut esc_buf = Buffer::empty(area);
+        pane.draw(&mut esc_buf, area, true, None);
+        let esc_screen = buffer_text(&esc_buf, area);
+        assert!(!esc_screen.contains('\x1b'), "banner must strip ESC");
+        assert!(!esc_screen.contains('\x07'), "banner must strip BEL");
+    }
+
+    #[test]
+    fn draft_editor_preserves_unsaved_text_on_conflict_and_retries_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"d".repeat(40)).unwrap();
+        let make_json = |revision: u64, body: &str| {
+            format!(
+                r#"{{"head_sha":"{sha}","revision":{revision},"summary":"S","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":2,"side":"RIGHT","summary":"Check x","body":{body:?}}}]}}"#
+            )
+        };
+        std::fs::write(dir.path().join("review.json"), make_json(1, "initial")).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        assert!(pane.sync_findings(dir.path(), &sha, false));
+        pane.key(&KeyEvent::from(KeyCode::Char(')')));
+        pane.key(&KeyEvent::from(KeyCode::Char('i')));
+        assert!(pane.paste(" plus my careful edit"));
+
+        std::fs::write(dir.path().join("review.json"), make_json(2, "external")).unwrap();
+        assert!(
+            !pane.sync_findings(dir.path(), &sha, true),
+            "forced background sync must not drop an active draft editor"
+        );
+
+        let conflict = pane.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(matches!(conflict, ReviewAction::Notice(ref msg) if msg.contains("reloaded")));
+        assert!(
+            pane.has_modal(),
+            "draft editor must stay open after conflict so typed text is not lost"
+        );
+
+        let retry = pane.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(retry, ReviewAction::None);
+        assert!(!pane.has_modal());
+        let saved =
+            ReviewReport::parse(&std::fs::read_to_string(dir.path().join("review.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.revision(), 3);
+        assert_eq!(
+            saved.findings()[0].body_str(),
+            Some("initial plus my careful edit")
         );
     }
 }

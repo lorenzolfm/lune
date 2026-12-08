@@ -693,7 +693,7 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         }
         ResolvedLink::Review { link, harness } => {
             if let Some(off) = off {
-                Left::Noted(format!(
+                Left::Unfinished(format!(
                     "{} is {off}, so no review starts there",
                     folder.display()
                 ))

@@ -240,6 +240,7 @@ pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhPrHead {
+    #[serde(with = "lune_domain::flows::git_oid")]
     head_ref_oid: GitOid,
 }
 
@@ -922,7 +923,7 @@ fn render_triage_context(
              Do NOT overwrite their `tag`, `body`, `skipped`, `posted_url`, or `edited: true` flag:\n",
         );
         for finding in curated {
-            let body_preview = finding.body_text().map_or("", |text| {
+            let body_preview = finding.body_str().map_or("", |text| {
                 clamp_utf8(text.trim(), REVIEW_COMMENT_BODY_BYTES_MAX).0
             });
             let _ = writeln!(
@@ -3001,14 +3002,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            persisted.findings()[0].body_text(),
+            persisted.findings()[0].body_str(),
             Some("hand-edited draft that must survive")
         );
         assert!(persisted.findings()[0].is_edited());
-        let md = std::fs::read_to_string(
-            review_dir.join(lune_domain::reviews::FINDINGS_FILE),
-        )
-        .unwrap();
+        let md =
+            std::fs::read_to_string(review_dir.join(lune_domain::reviews::FINDINGS_FILE)).unwrap();
         assert!(md.contains("hand-edited draft that must survive"));
     }
 }

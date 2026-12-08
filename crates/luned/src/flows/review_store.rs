@@ -1,45 +1,86 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
     FINDINGS_FILE, FINDINGS_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReviewFinding, ReviewReport,
-    extract_findings_summary, preserve_edited_findings, render_findings_markdown,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReviewArtifact, ReviewFinding,
+    ReviewReport, extract_findings_summary, preserve_edited_findings, render_findings_markdown,
 };
 
 use super::store;
+
+const LOCK_RETRIES_MAX: usize = 200;
+const LOCK_RETRY_WAIT: Duration = Duration::from_millis(10);
+
+const _: () = assert!(LOCK_RETRIES_MAX > 0);
 
 struct ReviewLock(File);
 
 impl ReviewLock {
     fn acquire_exclusive(dir: &Path) -> Result<ReviewLock, String> {
+        store::check_dir_no_symlink(dir)?;
         fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        store::check_dir_no_symlink(dir)?;
         let path = dir.join(REVIEW_LOCK_FILE);
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        file.lock()
-            .map_err(|error| format!("locking {}: {error}", path.display()))?;
+        let file = store::open_regular_nofollow(&path, true, true)?
+            .ok_or_else(|| format!("{}: could not be created", path.display()))?;
+        lock_bounded(&file, &path, true)?;
         Ok(ReviewLock(file))
     }
 
     fn acquire_shared_if_exists(dir: &Path) -> Result<Option<ReviewLock>, String> {
-        let path = dir.join(REVIEW_LOCK_FILE);
-        let file = match OpenOptions::new().read(true).open(&path) {
-            Ok(file) => file,
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("{}: must not be a symlink", dir.display()));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(format!("{}: is not a directory", dir.display()));
+            }
+            Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("{}: {error}", path.display())),
+            Err(error) => return Err(format!("{}: {error}", dir.display())),
+        }
+        let path = dir.join(REVIEW_LOCK_FILE);
+        let file = match store::open_regular_nofollow(&path, false, false)? {
+            Some(file) => file,
+            None => match store::open_regular_nofollow(&path, true, true)? {
+                Some(file) => file,
+                None => return Ok(None),
+            },
         };
-        file.lock_shared()
-            .map_err(|error| format!("locking {}: {error}", path.display()))?;
+        lock_bounded(&file, &path, false)?;
         Ok(Some(ReviewLock(file)))
     }
+}
+
+fn lock_bounded(file: &File, path: &Path, exclusive: bool) -> Result<(), String> {
+    for attempt in 0..LOCK_RETRIES_MAX {
+        let attempt_result = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match attempt_result {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if attempt + 1 < LOCK_RETRIES_MAX => {
+                thread::sleep(LOCK_RETRY_WAIT);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "locking {}: timed out waiting for lock",
+                    path.display()
+                ));
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(format!("locking {}: {error}", path.display()));
+            }
+        }
+    }
+    unreachable!("LOCK_RETRIES_MAX > 0 guarantees loop returns")
 }
 
 impl Drop for ReviewLock {
@@ -162,6 +203,14 @@ pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), S
             ));
         }
     };
+    if staged_findings
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t' | '\r'))
+    {
+        return Err(format!(
+            "{FINDINGS_INCOMING_FILE} must not contain control characters"
+        ));
+    }
 
     let staged_json_path = dir.join(REVIEW_INCOMING_JSON_FILE);
     let staged_raw = store::read_bounded(&staged_json_path, REVIEW_JSON_BYTES_MAX)?
@@ -171,27 +220,36 @@ pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), S
     assert_eq!(incoming.head_sha(), expected_head);
 
     let live_json_path = dir.join(REVIEW_JSON_FILE);
-    let override_markdown =
+    let previous =
         if let Some(previous_raw) = store::read_bounded(&live_json_path, REVIEW_JSON_BYTES_MAX)? {
-            let previous = ReviewReport::parse(&previous_raw).map_err(|why| {
+            let parsed = ReviewReport::parse(&previous_raw).map_err(|why| {
                 format!(
                     "existing {} could not be parsed: {why}",
                     live_json_path.display()
                 )
             })?;
-            let preserved = preserve_edited_findings(&previous, &mut incoming)?;
-            incoming.validate_for_head(expected_head)?;
-            incoming.set_revision(previous.revision());
-            incoming.bump_revision()?;
-            if preserved {
-                None
-            } else {
-                Some(staged_findings.as_str())
-            }
+            parsed.validate_for_head(expected_head)?;
+            Some(parsed)
         } else {
-            incoming.bump_revision()?;
-            Some(staged_findings.as_str())
+            None
         };
+    incoming.validate_incoming_posted_urls(previous.as_ref())?;
+
+    let override_markdown = if let Some(previous) = &previous {
+        let preserved = preserve_edited_findings(previous, &mut incoming)?;
+        incoming.validate_for_head(expected_head)?;
+        incoming.set_revision(previous.revision());
+        incoming.bump_revision()?;
+        if preserved {
+            None
+        } else {
+            Some(staged_findings.as_str())
+        }
+    } else {
+        incoming.set_revision(0);
+        incoming.bump_revision()?;
+        Some(staged_findings.as_str())
+    };
     let pr_summary = extract_findings_summary(&staged_findings);
     write_review_pair_locked(dir, &incoming, pr_summary.as_deref(), override_markdown)?;
     remove_if_present(&staged_json_path)?;
@@ -206,6 +264,17 @@ pub fn save_review_dir(
 ) -> Result<(), String> {
     let _lock = ReviewLock::acquire_exclusive(dir)?;
     write_review_pair_locked(dir, report, pr_summary, None)
+}
+
+pub fn clear_audit_artifact(dir: &Path, artifact: ReviewArtifact) -> Result<(), String> {
+    let _lock = ReviewLock::acquire_exclusive(dir)?;
+    remove_if_present(&dir.join(artifact.file_name()))
+}
+
+pub fn clear_triage_staging(dir: &Path) -> Result<(), String> {
+    let _lock = ReviewLock::acquire_exclusive(dir)?;
+    remove_if_present(&dir.join(REVIEW_INCOMING_JSON_FILE))?;
+    remove_if_present(&dir.join(FINDINGS_INCOMING_FILE))
 }
 
 fn write_review_pair_locked(
@@ -240,8 +309,8 @@ fn write_review_pair_locked(
     assert!(encoded_with_newline.len() <= REVIEW_JSON_BYTES_MAX);
     assert_ne!(markdown.trim(), "");
     assert!(markdown.len() <= MARKDOWN_BYTES_MAX);
-    store::write_file_atomic(&dir.join(REVIEW_JSON_FILE), encoded_with_newline.as_bytes())?;
     store::write_file_atomic(&dir.join(FINDINGS_FILE), markdown.as_bytes())?;
+    store::write_file_atomic(&dir.join(REVIEW_JSON_FILE), encoded_with_newline.as_bytes())?;
     Ok(())
 }
 
@@ -370,5 +439,43 @@ mod tests {
             final_report.finding(&f1).unwrap().body_str(),
             Some("concurrent tui edit")
         );
+    }
+
+    #[test]
+    fn commit_triage_staging_rejects_forged_posted_url_symlinks_and_resets_initial_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = GitOid::parse(&"e".repeat(40)).unwrap();
+
+        fs::write(
+            dir.path().join(FINDINGS_INCOMING_FILE),
+            "# Findings\n\nSummary.\n",
+        )
+        .unwrap();
+        let forged_posted = format!(
+            r#"{{"head_sha":"{head}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":"forged","posted_url":"https://github.com/o/r/pull/1#r1"}}]}}"#
+        );
+        fs::write(dir.path().join(REVIEW_INCOMING_JSON_FILE), forged_posted).unwrap();
+        assert!(commit_triage_staging(dir.path(), &head).is_err());
+
+        let high_rev = format!(
+            r#"{{"head_sha":"{head}","revision":{},"findings":[]}}"#,
+            u64::MAX - 1
+        );
+        fs::write(dir.path().join(REVIEW_INCOMING_JSON_FILE), high_rev).unwrap();
+        commit_triage_staging(dir.path(), &head).unwrap();
+        let LoadReviewOutcome::Loaded { report, .. } = load_review_dir(dir.path(), &head) else {
+            panic!("initial commit should load");
+        };
+        assert_eq!(report.revision(), 1);
+
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, "top secret").unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join(FINDINGS_INCOMING_FILE)).unwrap();
+        fs::write(
+            dir.path().join(REVIEW_INCOMING_JSON_FILE),
+            format!(r#"{{"head_sha":"{head}","findings":[]}}"#),
+        )
+        .unwrap();
+        assert!(commit_triage_staging(dir.path(), &head).is_err());
     }
 }

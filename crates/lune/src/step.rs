@@ -450,6 +450,16 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         (Some(session), None) | (None, Some(session)) => Some(session),
         (None, None) => None,
     };
+    if let (Some(output_path), Some(text_path)) = (&args.output_file, &args.text_out) {
+        let same_raw = output_path == text_path;
+        let same_canon = match (fs::canonicalize(output_path), fs::canonicalize(text_path)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same_raw || same_canon {
+            return Err("--output-file and --text-out must not target the same file".to_owned());
+        }
+    }
     let signalled = Arc::new(AtomicBool::new(false));
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&signalled))
@@ -772,6 +782,9 @@ fn run_turn(
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<Turn, Unfinished> {
+    if let Some(stopped) = stopping.requested() {
+        return Err(stopped);
+    }
     let harness = plan.harness.into_harness();
     let mut command = build_command(plan.harness, prompt, resume_handle, plan.review_only);
     if plan.harness == StepHarness::Agy {
@@ -1255,6 +1268,12 @@ impl<W: Write> Renderer<W> {
             self.kept_text.is_none(),
             "a step keeps its text output in one file"
         );
+        if let Some(kept) = &self.kept {
+            assert_ne!(
+                kept.path, path,
+                "output_file and text_out must not target the same file"
+            );
+        }
         match KeptOutput::create(path) {
             Ok(output) => {
                 self.kept_text = Some(KeptText {
@@ -2776,6 +2795,28 @@ mod tests {
         let err = started(&args).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
+
+        let same_path_args = StepArgs {
+            harness: StepHarness::Claude,
+            stage: "review".to_owned(),
+            prompt: Some("check it".to_owned()),
+            prompt_file: None,
+            followup: None,
+            followup_file: None,
+            pi_session: None,
+            resume_session: None,
+            session_out: None,
+            failure_out: None,
+            stop_file: None,
+            output_file: Some(PathBuf::from("/tmp/same.txt")),
+            text_out: Some(PathBuf::from("/tmp/same.txt")),
+            review_only: true,
+            timeout_secs: TIMEOUT_SECS_DEFAULT,
+            idle_secs: IDLE_SECS_DEFAULT,
+        };
+        let same_err = started(&same_path_args).err().unwrap();
+        assert!(same_err.contains("--output-file"), "{same_err}");
+        assert!(same_err.contains("--text-out"), "{same_err}");
     }
 
     #[test]

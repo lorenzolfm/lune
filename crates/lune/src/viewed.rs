@@ -1038,6 +1038,7 @@ impl Layout {
         if follows {
             self.worktree = laid.worktree();
             self.laid = None;
+            self.reviews.clear();
             self.pointer = Pointer::Free;
             self.visual = None;
             self.unsent.drop_kept(
@@ -2264,10 +2265,37 @@ impl Viewed {
         let Some(view) = self.layout.focused() else {
             return ReviewAction::None;
         };
-        self.layout
-            .reviews
-            .get_mut(&view)
-            .map_or(ReviewAction::None, |pane| pane.run_command(command))
+        let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
+            Some(pane) => {
+                let before = pane.findings_revision();
+                let action = pane.run_command(command);
+                let target = (pane.findings_revision() != before)
+                    .then(|| {
+                        pane.findings_target()
+                            .map(|(d, h)| (d.to_path_buf(), h.clone()))
+                    })
+                    .flatten();
+                (action, target)
+            }
+            None => (ReviewAction::None, None),
+        };
+        if let Some((dir, head_oid)) = synced_target {
+            self.sync_sibling_reviews(view, &dir, &head_oid);
+        }
+        action
+    }
+
+    fn sync_sibling_reviews(
+        &mut self,
+        source: ViewId,
+        dir: &Path,
+        head_oid: &lune_domain::flows::GitOid,
+    ) {
+        for (&id, pane) in &mut self.layout.reviews {
+            if id != source {
+                let _ = pane.sync_findings(dir, head_oid, true);
+            }
+        }
     }
 
     #[must_use]
@@ -2777,11 +2805,23 @@ impl Viewed {
                 self.ask_focus(FocusAsked::Close(closed));
                 return (plain, ReviewAction::None);
             }
-            let action = self
-                .layout
-                .reviews
-                .get_mut(&view)
-                .map_or(ReviewAction::None, |pane| pane.key(key));
+            let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
+                Some(pane) => {
+                    let before = pane.findings_revision();
+                    let action = pane.key(key);
+                    let target = (pane.findings_revision() != before)
+                        .then(|| {
+                            pane.findings_target()
+                                .map(|(d, h)| (d.to_path_buf(), h.clone()))
+                        })
+                        .flatten();
+                    (action, target)
+                }
+                None => (ReviewAction::None, None),
+            };
+            if let Some((dir, head_oid)) = synced_target {
+                self.sync_sibling_reviews(view, &dir, &head_oid);
+            }
             let heeded = if key.kind != KeyEventKind::Release || unselected {
                 Heeded::Changed
             } else {

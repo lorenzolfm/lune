@@ -901,6 +901,15 @@ pub(crate) fn head_changed(dir: &Dir, branch: &str) -> Result<Counted, String> {
 }
 
 pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
+    let oid_before = match head_oid(dir) {
+        Ok(oid) => Some(oid),
+        Err(why) => {
+            log::say(&format!(
+                "git in {dir} did not report HEAD OID for diff: {why}"
+            ));
+            None
+        }
+    };
     let git = |command: &'static str, args: &[&'static str], names: &[&str]| {
         let mut git = Git::at(dir, command);
         git.args(args.iter().copied()).fetching_nothing_lazily();
@@ -942,14 +951,10 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
     }
     let (untracked, untracked_truncated) = read_untracked(dir, &git)?;
     truncated |= untracked_truncated;
-    let oid = match head_oid(dir) {
-        Ok(oid) => Some(oid),
-        Err(why) => {
-            log::say(&format!(
-                "git in {dir} did not report HEAD OID for diff: {why}"
-            ));
-            None
-        }
+    let oid = match (oid_before, head_oid(dir)) {
+        (Some(before), Ok(after)) if before == after => Some(before),
+        (Some(_), Ok(_)) => None,
+        (before, _) => before,
     };
     Ok(ReadDiff::new(base, head, raw, truncated, untracked)?.with_head_oid(oid))
 }

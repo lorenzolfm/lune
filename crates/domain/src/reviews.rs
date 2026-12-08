@@ -43,7 +43,7 @@ pub const PR_SUMMARY_BYTES_MAX: usize = 8 * 1024;
 
 pub const POSTED_URL_BYTES_MAX: usize = 2048;
 
-pub const REPORT_TEXT_BYTES_TOTAL_MAX: usize = 2 * 1024 * 1024;
+pub const REPORT_TEXT_BYTES_TOTAL_MAX: usize = 768 * 1024;
 
 const SUMMARY_LINES_MAX: usize = 2048;
 
@@ -59,8 +59,8 @@ const _: () = assert!(FINDING_BODY_BYTES_MAX > 0);
 const _: () = assert!(PR_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(POSTED_URL_BYTES_MAX > 0);
 const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX > 0);
-const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 2 <= REVIEW_JSON_BYTES_MAX);
-const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 2 <= MARKDOWN_BYTES_MAX);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 4 <= REVIEW_JSON_BYTES_MAX);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 4 <= MARKDOWN_BYTES_MAX);
 const _: () = assert!(SUMMARY_LINES_MAX > 0);
 const _: () = assert!(FINDING_ID_DEDUPE_ATTEMPTS_MAX > 1);
 
@@ -437,6 +437,11 @@ impl fmt::Display for FindingSummary {
     }
 }
 
+fn has_disallowed_multiline_control(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t' | '\r'))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindingBody(String);
 
@@ -448,8 +453,8 @@ impl FindingBody {
         if raw.trim().is_empty() {
             return Err("body must not be empty".to_owned());
         }
-        if raw.as_bytes().contains(&0) {
-            return Err("body must not contain NUL bytes".to_owned());
+        if has_disallowed_multiline_control(raw) {
+            return Err("body must not contain control characters".to_owned());
         }
         Ok(FindingBody(raw.to_owned()))
     }
@@ -477,11 +482,30 @@ impl HttpsUrl {
         let Some(after_scheme) = raw.strip_prefix("https://") else {
             return Err(format!("posted_url {raw:?} is not a valid https URL"));
         };
-        if after_scheme.is_empty() || after_scheme.starts_with('/') {
-            return Err(format!("posted_url {raw:?} is missing a host"));
-        }
-        if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']'))
+        {
             return Err(format!("posted_url {raw:?} is not a valid https URL"));
+        }
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.is_empty() || authority.contains('@') {
+            return Err(format!("posted_url {raw:?} is missing a valid host"));
+        }
+        let host = authority.split(':').next().unwrap_or_default();
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.starts_with('-')
+            || host.ends_with('-')
+        {
+            return Err(format!("posted_url {raw:?} is missing a valid host"));
         }
         Ok(HttpsUrl(raw.to_owned()))
     }
@@ -511,8 +535,8 @@ impl ReportSummary {
         if raw.trim().is_empty() {
             return Err("review summary must not be empty when present".to_owned());
         }
-        if raw.as_bytes().contains(&0) {
-            return Err("review summary must not contain NUL bytes".to_owned());
+        if has_disallowed_multiline_control(raw) {
+            return Err("review summary must not contain control characters".to_owned());
         }
         Ok(ReportSummary(raw.to_owned()))
     }
@@ -1025,8 +1049,10 @@ fn parse_optional_draft(id: &FindingId, raw: &str) -> Result<Option<FindingBody>
             "finding {id}: body exceeds {FINDING_BODY_BYTES_MAX} bytes"
         ));
     }
-    if raw.as_bytes().contains(&0) {
-        return Err(format!("finding {id}: body must not contain NUL bytes"));
+    if has_disallowed_multiline_control(raw) {
+        return Err(format!(
+            "finding {id}: body must not contain control characters"
+        ));
     }
     if raw.trim().is_empty() {
         return Ok(None);
@@ -1178,6 +1204,29 @@ impl ReviewReport {
         Ok(())
     }
 
+    pub fn validate_incoming_posted_urls(
+        &self,
+        previous: Option<&ReviewReport>,
+    ) -> Result<(), String> {
+        for finding in &self.findings {
+            let Some(url) = finding.posted_url() else {
+                continue;
+            };
+            let matches_previous = previous.is_some_and(|prev| {
+                prev.findings.iter().any(|existing| {
+                    same_finding_location(existing, finding) && existing.posted_url() == Some(url)
+                })
+            });
+            if !matches_previous {
+                return Err(format!(
+                    "finding {}: triage output cannot mark unposted finding with posted_url",
+                    finding.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn edit_finding_draft(&mut self, id: &FindingId, draft: &str) -> Result<(), String> {
         let index = self
             .findings
@@ -1277,13 +1326,13 @@ pub fn review_dir(
     pr: &GitHubPullPage,
     head_sha: &GitOid,
 ) -> Result<PathBuf, String> {
-    let owner = pr.repository().owner();
-    let repo = pr.repository().name();
+    let owner = pr.repository().owner().to_ascii_lowercase();
+    let repo = pr.repository().name().to_ascii_lowercase();
     let number = pr.number().get().to_string();
     let sha = head_sha.as_str();
     for (field, component) in [
-        ("owner", owner),
-        ("repo", repo),
+        ("owner", owner.as_str()),
+        ("repo", repo.as_str()),
         ("number", number.as_str()),
         ("head_sha", sha),
     ] {
@@ -1300,8 +1349,8 @@ pub fn review_dir(
     }
     let dir = state_dir
         .join(REVIEWS_DIR)
-        .join(owner)
-        .join(repo)
+        .join(&owner)
+        .join(&repo)
         .join(number)
         .join(sha);
     assert!(dir.starts_with(state_dir.join(REVIEWS_DIR)));
@@ -1310,8 +1359,8 @@ pub fn review_dir(
 
 #[must_use]
 pub fn extract_findings_summary(markdown: &str) -> Option<String> {
-    assert!(markdown.len() <= MARKDOWN_BYTES_MAX);
-    let mut lines = markdown.lines().take(SUMMARY_LINES_MAX).peekable();
+    let (bounded_input, _) = clamp_utf8(markdown, MARKDOWN_BYTES_MAX);
+    let mut lines = bounded_input.lines().take(SUMMARY_LINES_MAX).peekable();
     while let Some(line) = lines.peek() {
         if line.trim().is_empty() {
             lines.next();
@@ -1338,39 +1387,58 @@ pub fn extract_findings_summary(markdown: &str) -> Option<String> {
         lines.next();
     }
 
-    let mut summary_lines = Vec::new();
+    let mut summary_lines: Vec<String> = Vec::new();
     let mut accumulated_bytes = 0usize;
     let mut saw_text = false;
     let mut saw_blank_after_text = false;
+    let mut in_fence: Option<(char, usize)> = None;
     for line in lines {
         let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            break;
+        if let Some((fence_char, fence_len)) = in_fence {
+            if is_closing_fence(trimmed, fence_char, fence_len) {
+                in_fence = None;
+            }
+        } else if let Some(fence) = opening_fence(trimmed) {
+            in_fence = Some(fence);
+        } else {
+            if trimmed.starts_with('#') {
+                break;
+            }
+            if is_horizontal_rule(trimmed) {
+                break;
+            }
+            if is_list_item(trimmed) && (!saw_text || saw_blank_after_text) {
+                break;
+            }
         }
-        if is_horizontal_rule(trimmed) {
-            break;
-        }
-        if is_list_item(trimmed) && (!saw_text || saw_blank_after_text) {
-            break;
-        }
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && in_fence.is_none() {
             if saw_text {
                 saw_blank_after_text = true;
-                summary_lines.push("");
+                summary_lines.push(String::new());
                 accumulated_bytes = accumulated_bytes.saturating_add(1);
             }
             continue;
         }
         saw_text = true;
         saw_blank_after_text = false;
-        let line_clean = line.trim_end();
-        summary_lines.push(line_clean);
+        let line_clean: String = line
+            .trim_end()
+            .chars()
+            .map(|ch| {
+                if ch.is_control() && ch != '\t' {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
         accumulated_bytes = accumulated_bytes.saturating_add(line_clean.len().saturating_add(1));
+        summary_lines.push(line_clean);
         if accumulated_bytes >= PR_SUMMARY_BYTES_MAX {
             break;
         }
     }
-    while summary_lines.last().is_some_and(|line| line.is_empty()) {
+    while summary_lines.last().is_some_and(String::is_empty) {
         summary_lines.pop();
     }
     let joined = summary_lines.join("\n");
@@ -1382,6 +1450,20 @@ pub fn extract_findings_summary(markdown: &str) -> Option<String> {
     assert_ne!(bounded, "");
     assert!(bounded.len() <= PR_SUMMARY_BYTES_MAX);
     Some(bounded.to_owned())
+}
+
+fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&ch| ch == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&ch| ch == fence_char).count();
+    count >= min_len && trimmed[count * fence_char.len_utf8()..].trim().is_empty()
 }
 
 fn is_summary_heading(trimmed: &str) -> bool {
@@ -1507,7 +1589,10 @@ pub fn preserve_edited_findings(
             continue;
         }
         if let Some(target_index) = merged.iter().enumerate().find_map(|(idx, candidate)| {
-            (!matched_incoming.contains(&idx) && candidate.id == previous_finding.id).then_some(idx)
+            (!matched_incoming.contains(&idx)
+                && candidate.id == previous_finding.id
+                && same_finding_location(candidate, previous_finding))
+            .then_some(idx)
         }) {
             assert!(matched_incoming.insert(target_index));
             assert!(matched_previous.insert(previous_index));
@@ -1522,10 +1607,7 @@ pub fn preserve_edited_findings(
             continue;
         }
         let target_index = merged.iter().enumerate().find_map(|(idx, candidate)| {
-            (!matched_incoming.contains(&idx)
-                && candidate.path == previous_finding.path
-                && candidate.lines.line() == previous_finding.lines.line()
-                && candidate.side == previous_finding.side)
+            (!matched_incoming.contains(&idx) && same_finding_location(candidate, previous_finding))
                 .then_some(idx)
         });
 
@@ -1582,16 +1664,22 @@ pub fn preserve_edited_findings(
     Ok(changed)
 }
 
+fn same_finding_location(left: &ReviewFinding, right: &ReviewFinding) -> bool {
+    left.path == right.path && left.lines.line() == right.lines.line() && left.side == right.side
+}
+
 fn merge_preserved_finding(previous: &ReviewFinding, target: &mut ReviewFinding) -> bool {
     if previous.is_posted() {
+        let mut changed = false;
+        if target.lines != previous.lines {
+            target.lines = previous.lines;
+            changed = true;
+        }
         if target.disposition != previous.disposition {
             target.disposition = previous.disposition.clone();
-            return true;
+            changed = true;
         }
-        return false;
-    }
-    if target.is_posted() {
-        return false;
+        return changed;
     }
     if previous.is_edited() {
         if target.disposition != previous.disposition {
@@ -1752,6 +1840,11 @@ mod tests {
             dir,
             PathBuf::from(format!("/state/lune/reviews/lorenzolfm/lune/1085/{SHA_A}"))
         );
+
+        let mixed_case =
+            GitHubPullPage::parse("https://github.com/LorenzoLFM/Lune/pull/1085").unwrap();
+        let mixed_dir = review_dir(Path::new("/state/lune"), &mixed_case, &sha).unwrap();
+        assert_eq!(mixed_dir, dir);
     }
 
     #[test]
@@ -1914,7 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn preserve_edited_findings_prioritizes_id_matches_and_handles_max_len_id_collisions() {
+    fn preserve_edited_findings_matches_location_safely_and_handles_max_len_id_collisions() {
         let prev_json = format!(
             r#"{{
   "head_sha": "{SHA_A}",
@@ -1965,14 +2058,23 @@ mod tests {
         let mut incoming = ReviewReport::parse(&incoming_json).unwrap();
         assert!(preserve_edited_findings(&previous, &mut incoming).unwrap());
         let f1 = FindingId::parse("f1").unwrap();
-        let old_id = FindingId::parse("old-id").unwrap();
+        let f1_deduped = FindingId::parse("f1-2").unwrap();
+        assert_eq!(incoming.findings().len(), 2);
         assert_eq!(
-            incoming.finding(&f1).unwrap().body_str(),
-            Some("edited via exact f1")
+            incoming.finding(&f1).unwrap().path().as_str(),
+            "src/client.rs"
         );
         assert_eq!(
-            incoming.finding(&old_id).unwrap().body_str(),
+            incoming.finding(&f1).unwrap().body_str(),
             Some("edited via old-id")
+        );
+        assert_eq!(
+            incoming.finding(&f1_deduped).unwrap().path().as_str(),
+            "src/other.rs"
+        );
+        assert_eq!(
+            incoming.finding(&f1_deduped).unwrap().body_str(),
+            Some("edited via exact f1")
         );
 
         let max_id = "x".repeat(FINDING_ID_BYTES_MAX);
@@ -2036,7 +2138,20 @@ mod tests {
         );
         let mut inc_same = ReviewReport::parse(&inc_same_id_diff_line).unwrap();
         assert!(preserve_edited_findings(&prev_one, &mut inc_same).unwrap());
-        assert_eq!(inc_same.findings().len(), 1);
+        assert_eq!(inc_same.findings().len(), 2);
+        assert_eq!(
+            inc_same
+                .finding(&FindingId::parse(&max_id).unwrap())
+                .unwrap()
+                .body_str(),
+            Some("incoming")
+        );
+        assert_eq!(
+            inc_same.findings()[1].id().as_str().len(),
+            FINDING_ID_BYTES_MAX
+        );
+        assert!(inc_same.findings()[1].id().as_str().ends_with("-2"));
+        assert_eq!(inc_same.findings()[1].body_str(), Some("kept edited"));
         assert!(inc_same.validate().is_ok());
 
         let mut prev_other = ReviewReport::parse(&prev_two_json).unwrap();
@@ -2047,7 +2162,7 @@ mod tests {
         prev_other.findings.push(second);
         let mut inc_collide = ReviewReport::parse(&inc_same_id_diff_line).unwrap();
         assert!(preserve_edited_findings(&prev_other, &mut inc_collide).unwrap());
-        assert_eq!(inc_collide.findings().len(), 2);
+        assert_eq!(inc_collide.findings().len(), 3);
         assert!(inc_collide.validate().is_ok());
     }
 
@@ -2058,8 +2173,13 @@ mod tests {
         assert_eq!(FindingSkill::parse("/both").unwrap(), FindingSkill::Both);
 
         assert!(FindingSummary::parse("line1\nline2").is_err());
+        assert!(FindingBody::parse("bad\x1b[31mred").is_err());
+        assert!(ReportSummary::parse("bad\x07bell").is_err());
         assert!(HttpsUrl::parse("https://").is_err());
         assert!(HttpsUrl::parse("https:///path").is_err());
+        assert!(HttpsUrl::parse("https://?foo").is_err());
+        assert!(HttpsUrl::parse("https://@evil.com").is_err());
+        assert!(HttpsUrl::parse("https://github.com/o/r/pull/1(x)").is_err());
         assert!(HttpsUrl::parse("https://github.com/o/r/pull/1#r1").is_ok());
 
         let head = GitOid::parse(SHA_A).unwrap();
@@ -2087,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_findings_summary_caps_output_at_utf8_boundary() {
+    fn extract_findings_summary_caps_output_at_utf8_boundary_and_handles_fences() {
         let mut huge = String::from("# Review Findings\n\n");
         let line = "é".repeat(500);
         for _ in 0..40 {
@@ -2096,5 +2216,15 @@ mod tests {
         }
         let summary = extract_findings_summary(&huge).unwrap();
         assert!(summary.len() <= PR_SUMMARY_BYTES_MAX);
+
+        let with_fence = "# Review Findings\n\nAdds check:\n```bash\n# comment inside fence\necho ok\n```\n\n## Comments\n- f1\n";
+        let extracted = extract_findings_summary(with_fence).unwrap();
+        assert!(extracted.contains("# comment inside fence"), "{extracted}");
+        assert!(!extracted.contains("## Comments"), "{extracted}");
+
+        let with_esc = "# Review Findings\n\nClean\x1b]52;c;abc\x07summary.\n";
+        let clean = extract_findings_summary(with_esc).unwrap();
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
     }
 }

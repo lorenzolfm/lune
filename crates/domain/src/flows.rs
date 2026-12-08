@@ -1700,8 +1700,14 @@ impl PushTurn {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RebaseResume {
     Rebase,
-    ResolveRebase { onto: String, step: ActiveStep },
-    ContinueRebase { onto: String, step: ContinuingStep },
+    ResolveRebase {
+        onto: String,
+        step: ActiveStep,
+    },
+    ContinueRebase {
+        onto: String,
+        step: ContinuingStep,
+    },
     PushRebase {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
@@ -2087,8 +2093,12 @@ enum ResumesOnDisk {
     CheckStage,
     WaitInteractive,
     Rebase,
-    ResolveRebase { onto: String },
-    ContinueRebase { onto: String },
+    ResolveRebase {
+        onto: String,
+    },
+    ContinueRebase {
+        onto: String,
+    },
     PushRebase {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
@@ -3055,6 +3065,7 @@ pub enum FlowPhase {
     Landing(LandState),
     ConfirmingMerge {
         turn: TurnTicket,
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
     },
     Paused(PauseState),
@@ -3538,6 +3549,7 @@ enum StructuredLandStateOnDisk {
         turn: PushTurn,
     },
     WaitingPr {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
@@ -3566,28 +3578,33 @@ enum StructuredLandStateOnDisk {
         turn: Option<TurnTicket>,
     },
     PushingRebase {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         #[serde(default)]
         turn: Option<TurnTicket>,
     },
     FetchingChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         #[serde(default)]
         place: Option<TurnTicket>,
     },
     FixingChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
         #[serde(default)]
         place: Option<TurnTicket>,
     },
     CheckingFixChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
         #[serde(default)]
         place: Option<TurnTicket>,
     },
     Merging {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         #[serde(default)]
         turn: Option<TurnTicket>,
@@ -3608,6 +3625,7 @@ struct ConfirmingMergeOnDisk {
     turn: Option<TurnTicket>,
     #[serde(default, with = "opt_pull_page")]
     pr_url: Option<PullPage>,
+    #[serde(with = "git_oid")]
     expected_head: GitOid,
 }
 
