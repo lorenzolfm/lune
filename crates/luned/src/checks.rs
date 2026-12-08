@@ -384,18 +384,15 @@ impl Rolled {
                 started_at,
                 created_at,
             } => {
-                let at = match parse_rollup_timestamp(started_at.as_deref())
-                    .map_err(RollupEntryError::InvalidTimestamp)?
-                {
-                    Some(at) => Some(at),
-                    None => parse_rollup_timestamp(created_at.as_deref())
-                        .map_err(RollupEntryError::InvalidTimestamp)?,
-                };
+                let started_at = parse_rollup_timestamp(started_at.as_deref())
+                    .map_err(RollupEntryError::InvalidTimestamp)?;
+                let created_at = parse_rollup_timestamp(created_at.as_deref())
+                    .map_err(RollupEntryError::InvalidTimestamp)?;
                 Ok(Some(CheckEntry::Status(StatusContextEntry {
                     context,
                     stands: state.stands(),
                     link: given(target_url),
-                    at,
+                    at: started_at.or(created_at),
                 })))
             }
             Rolled::Other => Ok(None),
@@ -1856,6 +1853,21 @@ mod tests {
             rolled_up(Some(unparseable_status)),
             None,
             "unparseable StatusContext startedAt fails closed instead of falling back"
+        );
+
+        let unparseable_status_created = serde_json::json!([
+            {
+                "__typename": "StatusContext",
+                "context": "ci/deploy",
+                "state": "SUCCESS",
+                "startedAt": "2026-12-07T11:25:59Z",
+                "createdAt": "not-a-timestamp"
+            }
+        ]);
+        assert_eq!(
+            rolled_up(Some(unparseable_status_created)),
+            None,
+            "unparseable StatusContext createdAt fails closed even when startedAt is valid"
         );
     }
 
