@@ -6200,12 +6200,40 @@ impl App {
         now: SystemTime,
         dirty: bool,
     ) -> bool {
+        assert_eq!(
+            chord,
+            (key.code, key.modifiers),
+            "chord matches the dispatched key event"
+        );
+        assert_eq!(
+            self.mode(),
+            statusbar::Mode::Insert,
+            "key_insert only dispatches in Insert mode"
+        );
         if chord == NORMAL {
             if press_kind == PressKind::Repeat {
                 return dirty;
             }
-            if target == InsertTarget::Home && self.home().is_some_and(Home::turning) {
-                return self.key_to_session(key, now) | dirty;
+            if target == InsertTarget::Home {
+                let home = self
+                    .home()
+                    .expect("InsertTarget::Home requires a shown home");
+                if home.turning() {
+                    let changed = self.key_to_session(key, now);
+                    assert!(
+                        !self
+                            .home()
+                            .expect("stopping a home turn keeps the home shown")
+                            .turning(),
+                        "Esc cancels the active home turn"
+                    );
+                    assert_eq!(
+                        self.mode(),
+                        statusbar::Mode::Insert,
+                        "cancelling a home turn keeps Insert mode"
+                    );
+                    return changed | dirty;
+                }
             }
             self.enter_normal(now);
             return true;
@@ -17100,6 +17128,21 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.home().unwrap().turning());
         assert_eq!(app.mode(), statusbar::Mode::Insert);
 
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new_with_kind(
+                NORMAL.0,
+                NORMAL.1,
+                KeyEventKind::Repeat,
+            ))),
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "repeating Esc does not cancel a home turn"
+        );
+        assert!(app.home().unwrap().turning());
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert!(
             matches!(
@@ -17110,6 +17153,20 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert!(!app.home().unwrap().turning());
         assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new_with_kind(
+                NORMAL.0,
+                NORMAL.1,
+                KeyEventKind::Repeat,
+            ))),
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Insert,
+            "repeating Esc after stopping a home turn stays in Insert"
+        );
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(

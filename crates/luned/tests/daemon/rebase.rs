@@ -18,12 +18,10 @@ use crate::host::{Host, LUNE, PATIENT, answered, folder_in, script, start};
 use crate::own::Owned;
 use crate::projects::{project, worktree};
 use crate::remote::{FakeSsh, hosts, reached};
-use crate::starts::{Window, makes_shells, shown, work_in};
+use crate::starts::{MENU, Window, makes_shells, shown, work_in};
 use crate::worktree::{cloned_as_wt, git};
 
 const UNFINISHED: i32 = 4;
-
-const MENU: &str = "\x1b[27u ";
 
 const ESC: &str = "\x1b[27u";
 

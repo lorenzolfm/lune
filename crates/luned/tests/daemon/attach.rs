@@ -11,8 +11,8 @@ use crate::own::Owned;
 use crate::projects::{project, worktree};
 use crate::starts::UNSHOWN;
 use crate::starts::{
-    NORMAL, SPLIT, Window, cloned, directory, in_sidebar, mouse, projects_of, seats_in, shown,
-    sidebar_view_rows, work_in,
+    MENU, NORMAL, SPLIT, Window, cloned, directory, from_normal, in_sidebar, mouse, projects_of,
+    seats_in, shown, sidebar_view_rows, work_in,
 };
 use crate::worktree::{git, worktree_added};
 
@@ -32,8 +32,6 @@ const GROW: &str = "\x1b[61;3u";
 
 const SHRINK: &str = "\x1b[45;3u";
 
-const MENU: &str = "\x1b[27u ";
-
 const PALETTE: &str = "\x1b[107;9u";
 
 const PROJECTS: &str = "\x1b[111;9u";
@@ -46,15 +44,15 @@ const LEGEND: &str = " /  Search";
 
 const WELCOMES: &str = "d d  close it";
 
-const CLOSE: &str = "\x1b[27u td";
+const CLOSE: &str = from_normal!(" td");
 
-const WELCOME: &str = "\x1b[27u th";
+const WELCOME: &str = from_normal!(" th");
 
-const REVIEW: &str = "\x1b[27u rd";
+const REVIEW: &str = from_normal!(" rd");
 
-const PANES: &str = "\x1b[27u lp";
+const PANES: &str = from_normal!(" lp");
 
-const TABS: &str = "\x1b[27u lt";
+const TABS: &str = from_normal!(" lt");
 
 fn as_panes(owned: &Owned, window: &mut Window, folder: &Path) {
     window.send(PANES);

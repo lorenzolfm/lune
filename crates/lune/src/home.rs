@@ -341,7 +341,7 @@ impl Home {
         turns: &mut Option<ask::TurnId>,
         picked: Harness,
     ) -> Keyed {
-        let Named::As { name, dir, ask } = &mut self.named else {
+        let Named::As { ask, .. } = &mut self.named else {
             return Keyed::Nothing;
         };
         match (ask.key(key), ask.turning_turn()) {
@@ -357,14 +357,7 @@ impl Home {
                 assert!(!ask.turning(), "stopping clears the active turn");
                 Keyed::Cancel(stopped_turn)
             }
-            (ask::Keyed::Close, None) => {
-                let next = ask::AskId::next(*asks);
-                *asks = Some(next);
-                *ask = Ask::homed(next, &self.on, dir, name);
-                self.marked.clear();
-                Keyed::Nothing
-            }
-            (ask::Keyed::Nothing | ask::Keyed::Interrupt, _) => Keyed::Nothing,
+            (ask::Keyed::Nothing | ask::Keyed::Close | ask::Keyed::Interrupt, _) => Keyed::Nothing,
         }
     }
 
@@ -482,7 +475,6 @@ impl Home {
             (Hint::Moves, "Move"),
             (Hint::Tab, "Mark"),
             (Hint::Enter, "Send"),
-            (Hint::Esc, "Start over"),
         ]
     }
 
@@ -880,16 +872,6 @@ mod tests {
         );
     }
 
-    fn start_over(home: &mut Home, asks: &mut Option<ask::AskId>) {
-        let mut turns = None;
-        let _ = home.key(
-            &KeyEvent::from(KeyCode::Esc),
-            asks,
-            &mut turns,
-            Harness::ClaudeCode,
-        );
-    }
-
     fn shown(home: &mut Home, width: u16, height: u16) -> Vec<String> {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
@@ -949,7 +931,7 @@ mod tests {
             [
                 "┌─ Ask ─────────────────────────────────────────── w/lune ─┐",
                 "│ › _                                                      │",
-                "│ <↓↑> Move  <TAB> Mark  <ENTER> Send  <ESC> Start over    │",
+                "│ <↓↑> - Move, <TAB> - Mark, <ENTER> - Send                │",
                 "└──────────────────────────────────────────────────────────┘",
             ]
         );
@@ -1234,42 +1216,29 @@ mod tests {
     }
 
     #[test]
-    fn esc_starts_the_talk_over_and_forgets_the_marks_and_ctrl_c_with_no_turn_does_not() {
+    fn esc_and_ctrl_c_with_no_turn_keep_the_talk_and_marks() {
         let (mut home, now) = (home(), Instant::now());
         home.listed(Ok(listed()), now);
         press(&mut home, KeyCode::Tab);
         press(&mut home, KeyCode::Char('x'));
         let mut asks = Some(ask::AskId::of(1));
         let mut turns = None;
-        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let _ = home.key(&interrupt, &mut asks, &mut turns, Harness::ClaudeCode);
-        assert_eq!(
-            (asks, home.marked.iter().count()),
-            (Some(ask::AskId::of(1)), 1),
-            "Ctrl c stops a turn, and there is none"
-        );
-        assert!(home.ask_numbered(ask::AskId::of(1)).is_some());
-        assert!(
-            shown(&mut home, 60, 14).contains(
+        for key in [
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+        ] {
+            let _ = home.key(&key, &mut asks, &mut turns, Harness::ClaudeCode);
+            assert_eq!(
+                (asks, home.marked.iter().count()),
+                (Some(ask::AskId::of(1)), 1),
+                "{key:?} keeps the idle home's ask and marks"
+            );
+            assert!(home.ask_numbered(ask::AskId::of(1)).is_some());
+            assert!(shown(&mut home, 60, 14).contains(
                 &"│ › x_                                                     │".to_owned()
-            )
-        );
-        start_over(&mut home, &mut asks);
-        assert_eq!(
-            asks,
-            Some(ask::AskId::of(2)),
-            "a new talk takes the next number"
-        );
-        assert_eq!(home.marked, Marked::default());
-        assert!(
-            home.ask_numbered(ask::AskId::of(1)).is_none()
-                && home.ask_numbered(ask::AskId::of(2)).is_some()
-        );
-        assert!(
-            shown(&mut home, 60, 14).contains(
-                &"│ › _                                                      │".to_owned()
-            )
-        );
+            ));
+        }
     }
 
     #[test]
