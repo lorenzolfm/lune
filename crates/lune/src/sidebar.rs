@@ -9457,7 +9457,10 @@ impl SidebarState {
                     Asked::Nothing
                 }
             }
-            MouseEventKind::Down(_) => Asked::Take,
+            MouseEventKind::Down(_) => {
+                let _ = self.close_flash();
+                Asked::Take
+            }
             MouseEventKind::Drag(MouseButton::Left) => self.drag(mouse, area),
             MouseEventKind::Up(MouseButton::Left) => self.release(mouse, area, wall),
             MouseEventKind::Moved => {

@@ -7820,6 +7820,10 @@ impl App {
                 self.queue_effect(Effect::WakeView { on, view });
             }
             Asked::Take => {
+                assert!(
+                    self.sidebar.flash().is_none(),
+                    "Asked::Take only runs after flash has closed"
+                );
                 let keep = self.pane.side().sidebar_browsing();
                 self.give(SplitSide::Sidebar(keep), None, wall);
             }
@@ -17687,6 +17691,53 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.pane.side(),
             SplitSide::Sidebar(SidebarSide::Peek(Peek::Browsing))
         );
+    }
+
+    #[test]
+    fn non_left_click_in_sidebar_during_collapsed_flash_closes_flash_and_promotes_peek_to_browsing()
+    {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+            app.open_flash(now.system);
+            terminal.draw(|frame| app.paint(frame)).unwrap();
+            assert_eq!(app.sidebar.holding(), Holding::Flash);
+            assert_eq!(
+                app.pane.side(),
+                SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash))
+            );
+
+            let down = MouseEvent {
+                kind: MouseEventKind::Down(button),
+                column: 1,
+                row: 18,
+                modifiers: KeyModifiers::NONE,
+            };
+            app.handle_at(Event::Input(Input::Mouse(down)), now);
+            assert_eq!(app.sidebar.holding(), Holding::Nothing);
+            assert!(app.sidebar.flash().is_none());
+            assert_eq!(
+                app.pane.side(),
+                SplitSide::Sidebar(SidebarSide::Peek(Peek::Browsing))
+            );
+
+            press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+            assert_eq!(
+                app.pane.side(),
+                SplitSide::Collapsed(ViewMode::Normal),
+                "leaving sidebar after {button:?}-click collapses peeking sidebar again"
+            );
+        }
     }
 
     #[test]
