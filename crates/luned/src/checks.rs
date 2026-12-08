@@ -3,7 +3,7 @@ use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use lune_protocol::github::PullPage;
 
@@ -32,6 +32,11 @@ const NO_STEPS: &str = "GitHub ran none of its steps";
 const TAIL: usize = 2000;
 
 pub(crate) const LOGS_MAX: usize = 8;
+
+const ROLLUP_CHECKS_MAX: usize = 4096;
+
+const _: () = assert!(ROLLUP_CHECKS_MAX > 0);
+const _: () = assert!(ROLLUP_CHECKS_MAX <= u32::MAX as usize);
 
 const NO_JOB: &str = "it is no job of GitHub Actions, whose log gh fetches";
 const PANICKED: &str = "what fetched its log panicked";
@@ -81,9 +86,26 @@ enum CheckKey<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Recency {
-    primary: Option<SystemTime>,
-    secondary: Option<SystemTime>,
+enum RunCompletion {
+    Unknown,
+    CompletedAt(SystemTime),
+    InFlight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CheckRunRecency {
+    UntimedCompleted,
+    Timed {
+        started_or_completed_at: SystemTime,
+        completion: RunCompletion,
+    },
+    Queued,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckRecency {
+    Run(CheckRunRecency),
+    Status(Option<SystemTime>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +115,26 @@ enum Stands {
     Passed,
 }
 
+struct CheckRunEntry {
+    name: String,
+    workflow: Option<String>,
+    stands: Stands,
+    link: Option<String>,
+    recency: CheckRunRecency,
+}
+
+struct StatusContextEntry {
+    context: String,
+    stands: Stands,
+    link: Option<String>,
+    at: Option<SystemTime>,
+}
+
+enum CheckEntry {
+    Run(CheckRunEntry),
+    Status(StatusContextEntry),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Check {
     name: String,
@@ -100,56 +142,129 @@ struct Check {
     link: Option<String>,
 }
 
-impl Rolled {
-    fn key(&self) -> Option<CheckKey<'_>> {
-        match self {
-            Rolled::CheckRun {
-                name,
-                workflow_name,
-                ..
-            } => Some(CheckKey::Run {
-                workflow: workflow_name
-                    .as_deref()
-                    .filter(|workflow| !workflow.is_empty()),
-                name: name.as_str(),
-            }),
-            Rolled::StatusContext { context, .. } => Some(CheckKey::Status(context.as_str())),
-            Rolled::Other => None,
-        }
+fn parse_two_ascii_digits(tens: u8, ones: u8) -> Option<u64> {
+    if !tens.is_ascii_digit() || !ones.is_ascii_digit() {
+        return None;
     }
+    let value = u64::from(tens - b'0') * 10 + u64::from(ones - b'0');
+    assert!(value <= 99);
+    Some(value)
+}
 
-    fn recency(&self) -> Recency {
-        let parsed = |raw: Option<&str>| raw.and_then(parse_rfc3339_utc);
-        match self {
-            Rolled::CheckRun {
-                started_at,
-                completed_at,
-                ..
-            } => {
-                let started = parsed(started_at.as_deref());
-                let completed = parsed(completed_at.as_deref());
-                Recency {
-                    primary: started.or(completed),
-                    secondary: completed,
-                }
+fn parse_rfc3339_offset(raw: &str) -> Option<SystemTime> {
+    assert_ne!(raw, "");
+    let bytes = raw.as_bytes();
+    if bytes.len() < 6 {
+        return None;
+    }
+    let split_index = bytes.len() - 6;
+    let offset_bytes = &bytes[split_index..];
+    let sign = offset_bytes[0];
+    if (sign != b'+' && sign != b'-') || offset_bytes[3] != b':' {
+        return None;
+    }
+    let offset_hours = parse_two_ascii_digits(offset_bytes[1], offset_bytes[2])?;
+    let offset_minutes = parse_two_ascii_digits(offset_bytes[4], offset_bytes[5])?;
+    if offset_hours >= 24 || offset_minutes >= 60 {
+        return None;
+    }
+    assert!(offset_hours < 24);
+    assert!(offset_minutes < 60);
+    let prefix = raw.get(..split_index)?;
+    let as_utc = parse_rfc3339_utc(&format!("{prefix}Z"))?;
+    let offset = Duration::from_secs(offset_hours * 3600 + offset_minutes * 60);
+    let utc = if sign == b'+' {
+        as_utc.checked_sub(offset)?
+    } else {
+        as_utc.checked_add(offset)?
+    };
+    if utc < UNIX_EPOCH {
+        return None;
+    }
+    assert!(utc >= UNIX_EPOCH);
+    Some(utc)
+}
+
+fn parse_rollup_timestamp(raw: Option<&str>) -> Option<SystemTime> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed == "0001-01-01T00:00:00Z"
+        || trimmed == "0001-01-01T00:00:00+00:00"
+    {
+        return None;
+    }
+    assert_ne!(trimmed, "");
+    let parsed = parse_rfc3339_utc(trimmed).or_else(|| parse_rfc3339_offset(trimmed));
+    if let Some(at) = parsed {
+        assert!(at >= UNIX_EPOCH);
+        Some(at)
+    } else {
+        log::say(&format!(
+            "checks: could not parse rollup timestamp {trimmed:?}"
+        ));
+        None
+    }
+}
+
+fn check_run_recency(
+    stands: Stands,
+    started_at: Option<SystemTime>,
+    completed_at: Option<SystemTime>,
+) -> CheckRunRecency {
+    if let Some(at) = started_at {
+        assert!(at >= UNIX_EPOCH);
+    }
+    if let Some(at) = completed_at {
+        assert!(at >= UNIX_EPOCH);
+    }
+    let completion = match (stands, completed_at) {
+        (Stands::Pending, _) => RunCompletion::InFlight,
+        (Stands::Failed | Stands::Passed, Some(at)) => RunCompletion::CompletedAt(at),
+        (Stands::Failed | Stands::Passed, None) => RunCompletion::Unknown,
+    };
+    match (started_at.or(completed_at), stands) {
+        (Some(started_or_completed_at), _) => {
+            if let RunCompletion::CompletedAt(completed) = completion {
+                assert!(started_at.is_some() || started_or_completed_at == completed);
             }
-            Rolled::StatusContext {
-                started_at,
-                created_at,
-                ..
-            } => Recency {
-                primary: parsed(started_at.as_deref()).or_else(|| parsed(created_at.as_deref())),
-                secondary: None,
-            },
-            Rolled::Other => Recency {
-                primary: None,
-                secondary: None,
-            },
+            CheckRunRecency::Timed {
+                started_or_completed_at,
+                completion,
+            }
+        }
+        (None, Stands::Pending) => {
+            assert_eq!(completion, RunCompletion::InFlight);
+            CheckRunRecency::Queued
+        }
+        (None, Stands::Failed | Stands::Passed) => {
+            assert_eq!(completion, RunCompletion::Unknown);
+            CheckRunRecency::UntimedCompleted
         }
     }
+}
 
-    fn check(self) -> Option<Check> {
-        let given = |link: Option<String>| link.filter(|link| !link.is_empty());
+fn recency_is_newer_or_equal(candidate: CheckRecency, winner: CheckRecency) -> bool {
+    assert_eq!(
+        matches!(candidate, CheckRecency::Run(_)),
+        matches!(winner, CheckRecency::Run(_))
+    );
+    assert_eq!(
+        matches!(candidate, CheckRecency::Status(_)),
+        matches!(winner, CheckRecency::Status(_))
+    );
+    match (candidate, winner) {
+        (CheckRecency::Run(candidate), CheckRecency::Run(winner)) => candidate >= winner,
+        (CheckRecency::Status(candidate), CheckRecency::Status(winner)) => candidate >= winner,
+        (CheckRecency::Run(_), CheckRecency::Status(_))
+        | (CheckRecency::Status(_), CheckRecency::Run(_)) => {
+            unreachable!("CheckKey never collides a CheckRun with a StatusContext")
+        }
+    }
+}
+
+impl Rolled {
+    fn into_entry(self) -> Option<CheckEntry> {
+        let given = |value: Option<String>| value.filter(|value| !value.is_empty());
         match self {
             Rolled::CheckRun {
                 name,
@@ -157,41 +272,116 @@ impl Rolled {
                 status,
                 conclusion,
                 details_url,
-                ..
+                started_at,
+                completed_at,
             } => {
                 let stands = match (status.as_str(), conclusion.as_deref()) {
                     ("COMPLETED", Some("SUCCESS" | "NEUTRAL" | "SKIPPED")) => Stands::Passed,
                     ("COMPLETED", _) => Stands::Failed,
                     _ => Stands::Pending,
                 };
-                let name = match workflow_name.filter(|workflow| !workflow.is_empty()) {
-                    Some(workflow) => format!("{workflow} / {name}"),
-                    None => name,
-                };
-                Some(Check {
-                    name,
+                let workflow = given(workflow_name);
+                let link = given(details_url);
+                if let Some(workflow) = workflow.as_deref() {
+                    assert_ne!(workflow, "");
+                }
+                if let Some(link) = link.as_deref() {
+                    assert_ne!(link, "");
+                }
+                let recency = check_run_recency(
                     stands,
-                    link: given(details_url),
-                })
+                    parse_rollup_timestamp(started_at.as_deref()),
+                    parse_rollup_timestamp(completed_at.as_deref()),
+                );
+                Some(CheckEntry::Run(CheckRunEntry {
+                    name,
+                    workflow,
+                    stands,
+                    link,
+                    recency,
+                }))
             }
             Rolled::StatusContext {
                 context,
                 state,
                 target_url,
-                ..
-            } => Some(Check {
-                name: context,
-                stands: status_stands(&state),
-                link: given(target_url),
-            }),
+                started_at,
+                created_at,
+            } => {
+                let link = given(target_url);
+                if let Some(link) = link.as_deref() {
+                    assert_ne!(link, "");
+                }
+                let at = parse_rollup_timestamp(started_at.as_deref())
+                    .or_else(|| parse_rollup_timestamp(created_at.as_deref()));
+                Some(CheckEntry::Status(StatusContextEntry {
+                    context,
+                    stands: status_stands(&state),
+                    link,
+                    at,
+                }))
+            }
             Rolled::Other => None,
+        }
+    }
+}
+
+impl CheckEntry {
+    fn key(&self) -> CheckKey<'_> {
+        match self {
+            CheckEntry::Run(run) => {
+                if let Some(workflow) = run.workflow.as_deref() {
+                    assert_ne!(workflow, "");
+                }
+                CheckKey::Run {
+                    workflow: run.workflow.as_deref(),
+                    name: run.name.as_str(),
+                }
+            }
+            CheckEntry::Status(status) => CheckKey::Status(status.context.as_str()),
+        }
+    }
+
+    fn recency(&self) -> CheckRecency {
+        match self {
+            CheckEntry::Run(run) => {
+                if matches!(run.recency, CheckRunRecency::Queued) {
+                    assert_eq!(run.stands, Stands::Pending);
+                }
+                CheckRecency::Run(run.recency)
+            }
+            CheckEntry::Status(status) => CheckRecency::Status(status.at),
+        }
+    }
+
+    fn into_check(self) -> Check {
+        match self {
+            CheckEntry::Run(run) => {
+                let name = match run.workflow {
+                    Some(workflow) => {
+                        assert_ne!(workflow, "");
+                        format!("{workflow} / {}", run.name)
+                    }
+                    None => run.name,
+                };
+                Check {
+                    name,
+                    stands: run.stands,
+                    link: run.link,
+                }
+            }
+            CheckEntry::Status(status) => Check {
+                name: status.context,
+                stands: status.stands,
+                link: status.link,
+            },
         }
     }
 
     fn is_pending_status(&self) -> bool {
         match self {
-            Rolled::StatusContext { state, .. } => status_stands(state) == Stands::Pending,
-            Rolled::CheckRun { .. } | Rolled::Other => false,
+            CheckEntry::Status(status) => status.stands == Stands::Pending,
+            CheckEntry::Run(_) => false,
         }
     }
 }
@@ -204,50 +394,68 @@ fn status_stands(state: &str) -> Stands {
     }
 }
 
-fn newest(rolled: Vec<Rolled>) -> Vec<Rolled> {
-    let mut winners = vec![false; rolled.len()];
-    let mut at: HashMap<CheckKey<'_>, usize> = HashMap::with_capacity(rolled.len());
-    for (index, entry) in rolled.iter().enumerate() {
-        let Some(key) = entry.key() else {
-            continue;
-        };
-        match at.entry(key) {
+fn newest(entries: Vec<CheckEntry>) -> Vec<CheckEntry> {
+    let entries_len = entries.len();
+    assert!(entries_len <= ROLLUP_CHECKS_MAX);
+    let mut winner_by_key: HashMap<CheckKey<'_>, (usize, CheckRecency)> =
+        HashMap::with_capacity(entries_len);
+    for (entry_index, entry) in entries.iter().enumerate() {
+        let key = entry.key();
+        let entry_recency = entry.recency();
+        match winner_by_key.entry(key) {
             Entry::Occupied(mut occupied) => {
-                let previous = *occupied.get();
-                if entry.recency() >= rolled[previous].recency() {
-                    winners[previous] = false;
-                    winners[index] = true;
-                    occupied.insert(index);
+                let &(winner_index, winner_recency) = occupied.get();
+                assert!(winner_index < entry_index);
+                if recency_is_newer_or_equal(entry_recency, winner_recency) {
+                    occupied.insert((entry_index, entry_recency));
                 }
             }
             Entry::Vacant(vacant) => {
-                winners[index] = true;
-                vacant.insert(index);
+                vacant.insert((entry_index, entry_recency));
             }
         }
     }
-    let kept_count = at.len();
-    drop(at);
-    let kept: Vec<Rolled> = rolled
+    let kept_count = winner_by_key.len();
+    let mut winners = vec![false; entries_len];
+    for &(winner_index, _) in winner_by_key.values() {
+        assert!(winner_index < winners.len());
+        assert!(!winners[winner_index]);
+        winners[winner_index] = true;
+    }
+    drop(winner_by_key);
+    let kept: Vec<CheckEntry> = entries
         .into_iter()
         .zip(winners)
-        .filter_map(|(entry, kept)| kept.then_some(entry))
+        .filter_map(|(entry, is_winner)| is_winner.then_some(entry))
         .collect();
     assert_eq!(kept.len(), kept_count);
+    assert!(kept.len() <= entries_len);
     kept
 }
 
-fn rolled_of(rollup: Option<serde_json::Value>) -> Option<Vec<Rolled>> {
+fn rolled_of(rollup: Option<serde_json::Value>) -> Option<Vec<CheckEntry>> {
     let rolled: Vec<Rolled> = match rollup {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(rollup) => serde_json::from_value(rollup).ok()?,
     };
-    Some(newest(rolled))
+    let rolled_len = rolled.len();
+    if rolled_len > ROLLUP_CHECKS_MAX {
+        log::say(&format!(
+            "checks: rollup held {rolled_len} entries, above the {ROLLUP_CHECKS_MAX} limit"
+        ));
+        return None;
+    }
+    let entries: Vec<CheckEntry> = rolled.into_iter().filter_map(Rolled::into_entry).collect();
+    assert!(entries.len() <= rolled_len);
+    assert!(entries.len() <= ROLLUP_CHECKS_MAX);
+    let deduped = newest(entries);
+    assert!(deduped.len() <= rolled_len);
+    Some(deduped)
 }
 
 fn checks_of(rollup: Option<serde_json::Value>) -> Option<Vec<Check>> {
-    let rolled = rolled_of(rollup)?;
-    Some(rolled.into_iter().filter_map(Rolled::check).collect())
+    let entries = rolled_of(rollup)?;
+    Some(entries.into_iter().map(CheckEntry::into_check).collect())
 }
 
 fn counted(checks: &[Check]) -> Checks {
@@ -272,9 +480,9 @@ pub(crate) struct Rollup {
 }
 
 pub(crate) fn rolled_up(rollup: Option<serde_json::Value>) -> Option<Rollup> {
-    let rolled = rolled_of(rollup)?;
-    let statuses_pending = rolled.iter().any(Rolled::is_pending_status);
-    let checks: Vec<Check> = rolled.into_iter().filter_map(Rolled::check).collect();
+    let entries = rolled_of(rollup)?;
+    let statuses_pending = entries.iter().any(CheckEntry::is_pending_status);
+    let checks: Vec<Check> = entries.into_iter().map(CheckEntry::into_check).collect();
     Some(Rollup {
         checks: counted(&checks),
         statuses_pending,
@@ -688,7 +896,6 @@ fn plain(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::time::UNIX_EPOCH;
 
     use super::*;
 
@@ -1382,5 +1589,169 @@ mod tests {
             Some("https://github.com/owner/repo/actions/runs/45/job/201")
         );
         assert!(matches!(failing.failed[0].log, Log::Kept(_)));
+    }
+
+    #[test]
+    fn a_queued_or_same_second_in_progress_rerun_supersedes_an_earlier_failure() {
+        let failed = serde_json::json!({
+            "__typename": "CheckRun",
+            "completedAt": "2026-12-07T11:25:13Z",
+            "conclusion": "FAILURE",
+            "name": "test",
+            "startedAt": "2026-12-07T11:25:09Z",
+            "status": "COMPLETED",
+            "workflowName": "ci"
+        });
+        let queued = serde_json::json!({
+            "__typename": "CheckRun",
+            "completedAt": "",
+            "conclusion": "",
+            "name": "test",
+            "startedAt": "0001-01-01T00:00:00Z",
+            "status": "QUEUED",
+            "workflowName": "ci"
+        });
+        let pending = Rollup {
+            checks: Checks {
+                pending: 1,
+                failed: 0,
+                passed: 0,
+            },
+            statuses_pending: false,
+        };
+        assert_eq!(
+            rolled_up(Some(serde_json::json!([failed, queued]))),
+            Some(pending),
+            "queued rerun after failure is counted as pending"
+        );
+        assert_eq!(
+            rolled_up(Some(serde_json::json!([queued, failed]))),
+            Some(pending),
+            "queued rerun before failure is still counted as pending"
+        );
+
+        let same_second_in_progress = serde_json::json!({
+            "__typename": "CheckRun",
+            "completedAt": "",
+            "conclusion": "",
+            "name": "test",
+            "startedAt": "2026-12-07T11:25:09Z",
+            "status": "IN_PROGRESS",
+            "workflowName": "ci"
+        });
+        assert_eq!(
+            rolled_up(Some(serde_json::json!([failed, same_second_in_progress]))),
+            Some(pending),
+            "in-progress rerun with matching startedAt supersedes completed failure"
+        );
+        assert_eq!(
+            rolled_up(Some(serde_json::json!([same_second_in_progress, failed]))),
+            Some(pending),
+            "in-progress rerun with matching startedAt wins regardless of order"
+        );
+    }
+
+    #[test]
+    fn rollup_timestamps_with_offsets_order_against_utc_and_reject_invalid_values() {
+        let older_utc = serde_json::json!({
+            "__typename": "CheckRun",
+            "completedAt": "2026-12-07T11:25:15Z",
+            "conclusion": "FAILURE",
+            "name": "lint",
+            "startedAt": "2026-12-07T11:25:10Z",
+            "status": "COMPLETED",
+            "workflowName": "ci"
+        });
+        let newer_with_offset = serde_json::json!({
+            "__typename": "CheckRun",
+            "completedAt": "2026-12-07T14:25:25+03:00",
+            "conclusion": "SUCCESS",
+            "name": "lint",
+            "startedAt": "2026-12-07T14:25:20+03:00",
+            "status": "COMPLETED",
+            "workflowName": "ci"
+        });
+        let passed = Rollup {
+            checks: Checks {
+                pending: 0,
+                failed: 0,
+                passed: 1,
+            },
+            statuses_pending: false,
+        };
+        assert_eq!(
+            rolled_up(Some(serde_json::json!([newer_with_offset, older_utc]))),
+            Some(passed),
+            "positive numeric timezone offset converts to UTC before ordering"
+        );
+
+        let negative_offset = serde_json::json!({
+            "__typename": "StatusContext",
+            "context": "ci/deploy",
+            "state": "SUCCESS",
+            "createdAt": "2026-12-07T08:26:00-03:00"
+        });
+        let earlier_status = serde_json::json!({
+            "__typename": "StatusContext",
+            "context": "ci/deploy",
+            "state": "FAILURE",
+            "createdAt": "2026-12-07T11:25:59Z"
+        });
+        assert_eq!(
+            rolled_up(Some(serde_json::json!([negative_offset, earlier_status]))),
+            Some(passed),
+            "negative numeric timezone offset converts to UTC before ordering"
+        );
+
+        assert_eq!(
+            parse_rollup_timestamp(Some("2026-12-07T14:25:20+03:00")),
+            parse_rollup_timestamp(Some("2026-12-07T11:25:20Z"))
+        );
+        assert_eq!(
+            parse_rollup_timestamp(Some("2026-12-07T08:25:20-03:00")),
+            parse_rollup_timestamp(Some("2026-12-07T11:25:20Z"))
+        );
+        for absent_or_invalid in [
+            None,
+            Some(""),
+            Some("0001-01-01T00:00:00Z"),
+            Some("0001-01-01T00:00:00+00:00"),
+            Some("2026-12-07T14:25:20+25:00"),
+            Some("2026-12-07T14:25:20+03:60"),
+            Some("1970-01-01T00:00:00+01:00"),
+            Some("not-a-timestamp"),
+        ] {
+            assert_eq!(
+                parse_rollup_timestamp(absent_or_invalid),
+                None,
+                "{absent_or_invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rollup_above_the_entry_limit_is_rejected() {
+        let entry = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "test",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-07T11:25:09Z",
+            "workflowName": "ci"
+        });
+        let at_limit = serde_json::Value::Array(vec![entry.clone(); ROLLUP_CHECKS_MAX]);
+        assert_eq!(
+            rolled_up(Some(at_limit)),
+            Some(Rollup {
+                checks: Checks {
+                    pending: 0,
+                    failed: 0,
+                    passed: 1,
+                },
+                statuses_pending: false,
+            })
+        );
+        let over_limit = serde_json::Value::Array(vec![entry; ROLLUP_CHECKS_MAX + 1]);
+        assert_eq!(rolled_up(Some(over_limit)), None);
     }
 }
