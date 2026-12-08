@@ -5373,12 +5373,7 @@ impl App {
                         self.sidebar
                             .notify(Level::Info, format!("posted {kind} on {target}: {url}"));
                     }
-                    Err(Unposted::Refused(why)) => {
-                        if !matches!(&self.over, Some(Over::Ack(ack)) if ack.number() == number) {
-                            self.sidebar
-                                .notify(Level::Error, format!("ack {target}: {why}"));
-                        }
-                    }
+                    Err(Unposted::Refused(_)) => {}
                     Err(Unposted::InDoubt(why)) => {
                         self.sidebar
                             .notify(Level::Warn, format!("ack {target} may be posted: {why}"));
@@ -5388,6 +5383,9 @@ impl App {
                     && ack.number() == number
                 {
                     ack.posted(posted);
+                } else if let Err(Unposted::Refused(why)) = posted {
+                    self.sidebar
+                        .notify(Level::Error, format!("ack {target}: {why}"));
                 }
                 true
             }
@@ -21021,7 +21019,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
             other => panic!("expected Over::Ack, got {other:?}"),
         };
 
-        // Moved head triggers warning and confirmation gate.
         app.apply_at(
             Event::AckInspected {
                 number: ack_id,
@@ -21047,7 +21044,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "{screen}"
         );
 
-        // Confirm moved head (`y`), toggle utACK (`Tab`), type note, post (`Enter`).
         let press = |code: KeyCode| Input::Key(KeyEvent::new(code, KeyModifiers::NONE));
         assert!(app.input(press(KeyCode::Char('y')), now));
         assert!(app.input(press(KeyCode::Tab), now));
@@ -21068,7 +21064,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
             other => panic!("expected PostAck effect, got {other:?}"),
         }
 
-        // Posted review shows link and `y` yanks it.
         let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-999";
         app.apply_at(
             Event::AckPosted {

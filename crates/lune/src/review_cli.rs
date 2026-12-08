@@ -1,29 +1,43 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read as _, Write};
 use std::process::ExitCode;
 
 use lune_domain::projects::Dir;
 use luned::ack::{
-    self, AckKind, AckNote, InspectedAck, PostedAck, Submission, Unposted, format_body,
-    parse_pull_link, short_sha,
+    self, AckKind, AckNote, InspectedAck, NOTE_BYTES_MAX, PostedAck, Submission, Unposted,
+    format_body, parse_pull_link, short_sha,
 };
 
 use crate::agreed;
 
 const PROMPT_ATTEMPTS_MAX: usize = 8;
 
+const INPUT_LINE_BYTES_MAX: usize = NOTE_BYTES_MAX + 2;
+
 const _: () = assert!(PROMPT_ATTEMPTS_MAX > 0);
+const _: () = assert!(INPUT_LINE_BYTES_MAX > NOTE_BYTES_MAX);
+
+enum CliError {
+    Message(String),
+    PromptIo,
+}
 
 pub fn run(link: &str, ack: bool) -> ExitCode {
     if !ack {
         eprintln!("lune: `lune review` currently requires `--ack <PR link>`");
         return ExitCode::FAILURE;
     }
-    let cwd = agreed::directory(None).ok();
+    let cwd = match agreed::directory(None) {
+        Ok(dir) => dir,
+        Err(why) => {
+            eprintln!("lune: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut err = io::stderr().lock();
     let mut out = io::stdout().lock();
-    run_ack_with(link, cwd.as_ref(), &mut input, &mut err, &mut out)
+    run_ack_with(link, Some(&cwd), &mut input, &mut err, &mut out)
 }
 
 pub fn run_ack_with(
@@ -35,17 +49,11 @@ pub fn run_ack_with(
 ) -> ExitCode {
     let page = match parse_pull_link(link) {
         Ok(page) => page,
-        Err(why) => {
-            let _ = writeln!(prompt, "lune: {why}");
-            return ExitCode::FAILURE;
-        }
+        Err(why) => return report_error(prompt, &why),
     };
     let inspected = match ack::inspect_for_cli(&page, cwd) {
         Ok(inspected) => inspected,
-        Err(why) => {
-            let _ = writeln!(prompt, "lune: {why}");
-            return ExitCode::FAILURE;
-        }
+        Err(why) => return report_error(prompt, &why),
     };
     run_ack_inspected(&inspected, input, prompt, out, |submission| {
         submission.post()
@@ -59,98 +67,118 @@ fn run_ack_inspected(
     out: &mut impl Write,
     post: impl FnOnce(&Submission) -> Result<PostedAck, Unposted>,
 ) -> ExitCode {
+    match run_ack_inspected_checked(inspected, input, prompt, out, post) {
+        Ok(code) => code,
+        Err(CliError::Message(why)) => report_error(prompt, &why),
+        Err(CliError::PromptIo) => ExitCode::FAILURE,
+    }
+}
+
+fn run_ack_inspected_checked(
+    inspected: &InspectedAck,
+    input: &mut impl BufRead,
+    prompt: &mut impl Write,
+    out: &mut impl Write,
+    post: impl FnOnce(&Submission) -> Result<PostedAck, Unposted>,
+) -> Result<ExitCode, CliError> {
     let target = format!("{}{}", inspected.page.repository(), inspected.page.number());
+    assert_ne!(target, "");
     if let Some(local) = inspected.head_moved() {
-        let _ = writeln!(
+        assert_ne!(local, &inspected.head);
+        write_prompt_line(
             prompt,
-            "warning: worktree is on {} ({local}), but {target} on GitHub is on {} ({})",
-            short_sha(local),
-            short_sha(&inspected.head),
-            inspected.head,
-        );
-        let _ = writeln!(prompt, "you reviewed one commit and would ACK another.");
-        match ask_yes_no(prompt, input, "Continue anyway? [y/N] ") {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = writeln!(prompt, "cancelled; nothing posted");
-                return ExitCode::FAILURE;
-            }
-            Err(why) => {
-                let _ = writeln!(prompt, "lune: {why}");
-                return ExitCode::FAILURE;
-            }
+            &format!(
+                "warning: worktree is on {} ({local}), but {target} on GitHub is on {} ({})",
+                short_sha(local),
+                short_sha(&inspected.head),
+                inspected.head,
+            ),
+        )?;
+        write_prompt_line(prompt, "you reviewed one commit and would ACK another.")?;
+        if !ask_yes_no(prompt, input, "Continue anyway? [y/N] ")? {
+            write_prompt_line(prompt, "cancelled; nothing posted")?;
+            return Ok(ExitCode::FAILURE);
         }
     }
 
-    let kind = match ask_kind(
+    let Some(kind) = ask_kind(
         prompt,
         input,
         &format!(
             "ACK or utACK for {target} at {}? [a=ACK / u=utACK / q=cancel] (a): ",
             short_sha(&inspected.head)
         ),
-    ) {
-        Ok(Some(kind)) => kind,
-        Ok(None) => {
-            let _ = writeln!(prompt, "cancelled; nothing posted");
-            return ExitCode::FAILURE;
-        }
-        Err(why) => {
-            let _ = writeln!(prompt, "lune: {why}");
-            return ExitCode::FAILURE;
-        }
+    )?
+    else {
+        write_prompt_line(prompt, "cancelled; nothing posted")?;
+        return Ok(ExitCode::FAILURE);
     };
 
-    let note = match ask_note(prompt, input) {
-        Ok(note) => note,
-        Err(why) => {
-            let _ = writeln!(prompt, "lune: {why}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let note = ask_note(prompt, input)?;
 
     let body = format_body(kind, &inspected.head, note.as_ref());
-    let _ = writeln!(prompt, "Will post COMMENT review on {target}:");
+    assert_ne!(body, "");
+    write_prompt_line(prompt, &format!("Will post COMMENT review on {target}:"))?;
     for line in body.lines() {
-        let _ = writeln!(prompt, "  {line}");
+        write_prompt_line(prompt, &format!("  {line}"))?;
     }
-    match ask_yes_no(prompt, input, "Post COMMENT review? [y/N] ") {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = writeln!(prompt, "cancelled; nothing posted");
-            return ExitCode::FAILURE;
-        }
-        Err(why) => {
-            let _ = writeln!(prompt, "lune: {why}");
-            return ExitCode::FAILURE;
-        }
+    if !ask_yes_no(prompt, input, "Post COMMENT review? [y/N] ")? {
+        write_prompt_line(prompt, "cancelled; nothing posted")?;
+        return Ok(ExitCode::FAILURE);
     }
 
     let submission = Submission::new(inspected.page.clone(), inspected.head.clone(), kind, note);
+    assert_eq!(submission.body(), body);
     match post(&submission) {
         Ok(posted) => {
-            let _ = writeln!(out, "{}", posted.review_url.url());
-            ExitCode::SUCCESS
+            assert_eq!(posted.page, inspected.page);
+            assert_eq!(posted.head, inspected.head);
+            assert_eq!(posted.kind, kind);
+            writeln!(out, "{}", posted.review_url.url())
+                .map_err(|error| CliError::Message(format!("stdout does not write: {error}")))?;
+            Ok(ExitCode::SUCCESS)
         }
-        Err(Unposted::Refused(why)) => {
-            let _ = writeln!(prompt, "lune: {why}");
-            ExitCode::FAILURE
-        }
-        Err(Unposted::InDoubt(why)) => {
-            let _ = writeln!(prompt, "lune: review may have been posted: {why}");
-            ExitCode::FAILURE
-        }
+        Err(Unposted::Refused(why)) => Err(CliError::Message(why)),
+        Err(Unposted::InDoubt(why)) => Err(CliError::Message(format!(
+            "review may have been posted: {why}"
+        ))),
     }
 }
 
-fn read_line(input: &mut impl BufRead) -> Result<Option<String>, String> {
+fn report_error(prompt: &mut impl Write, why: &str) -> ExitCode {
+    assert_ne!(why, "");
+    if writeln!(prompt, "lune: {why}").is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::FAILURE
+}
+
+fn write_prompt(prompt: &mut impl Write, text: &str) -> Result<(), CliError> {
+    write!(prompt, "{text}").map_err(|_| CliError::PromptIo)?;
+    prompt.flush().map_err(|_| CliError::PromptIo)
+}
+
+fn write_prompt_line(prompt: &mut impl Write, text: &str) -> Result<(), CliError> {
+    writeln!(prompt, "{text}").map_err(|_| CliError::PromptIo)
+}
+
+fn read_line(input: &mut impl BufRead) -> Result<Option<String>, CliError> {
     let mut line = String::new();
+    let limit = u64::try_from(INPUT_LINE_BYTES_MAX + 1).expect("input line bound fits in u64");
     let read = input
+        .by_ref()
+        .take(limit)
         .read_line(&mut line)
-        .map_err(|error| format!("stdin does not read: {error}"))?;
+        .map_err(|error| CliError::Message(format!("stdin does not read: {error}")))?;
     if read == 0 {
         return Ok(None);
     }
+    if line.len() > INPUT_LINE_BYTES_MAX {
+        return Err(CliError::Message(format!(
+            "input line exceeds {INPUT_LINE_BYTES_MAX} bytes"
+        )));
+    }
+    assert!(line.len() <= INPUT_LINE_BYTES_MAX);
     Ok(Some(line))
 }
 
@@ -158,9 +186,9 @@ fn ask_yes_no(
     prompt: &mut impl Write,
     input: &mut impl BufRead,
     question: &str,
-) -> Result<bool, String> {
-    let _ = write!(prompt, "{question}");
-    let _ = prompt.flush();
+) -> Result<bool, CliError> {
+    assert_ne!(question, "");
+    write_prompt(prompt, question)?;
     let Some(answer) = read_line(input)? else {
         return Ok(false);
     };
@@ -172,43 +200,34 @@ fn ask_kind(
     prompt: &mut impl Write,
     input: &mut impl BufRead,
     question: &str,
-) -> Result<Option<AckKind>, String> {
+) -> Result<Option<AckKind>, CliError> {
+    assert_ne!(question, "");
     for _ in 0..PROMPT_ATTEMPTS_MAX {
-        let _ = write!(prompt, "{question}");
-        let _ = prompt.flush();
+        write_prompt(prompt, question)?;
         let Some(answer) = read_line(input)? else {
             return Ok(None);
         };
-        let trimmed = answer.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("a")
-            || trimmed.eq_ignore_ascii_case("ack")
-        {
-            return Ok(Some(AckKind::Ack));
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "" | "a" | "ack" => return Ok(Some(AckKind::Ack)),
+            "u" | "utack" => return Ok(Some(AckKind::UtAck)),
+            "q" | "quit" | "n" | "no" | "cancel" => return Ok(None),
+            _ => {
+                write_prompt_line(prompt, "enter `a` for ACK, `u` for utACK, or `q` to cancel")?;
+            }
         }
-        if trimmed.eq_ignore_ascii_case("u") || trimmed.eq_ignore_ascii_case("utack") {
-            return Ok(Some(AckKind::UtAck));
-        }
-        if trimmed.eq_ignore_ascii_case("q")
-            || trimmed.eq_ignore_ascii_case("quit")
-            || trimmed.eq_ignore_ascii_case("n")
-            || trimmed.eq_ignore_ascii_case("no")
-            || trimmed.eq_ignore_ascii_case("cancel")
-        {
-            return Ok(None);
-        }
-        let _ = writeln!(prompt, "enter `a` for ACK, `u` for utACK, or `q` to cancel");
     }
-    Err("too many invalid answers".to_owned())
+    Err(CliError::Message("too many invalid answers".to_owned()))
 }
 
-fn ask_note(prompt: &mut impl Write, input: &mut impl BufRead) -> Result<Option<AckNote>, String> {
-    let _ = write!(prompt, "Optional note (leave blank for none): ");
-    let _ = prompt.flush();
+fn ask_note(
+    prompt: &mut impl Write,
+    input: &mut impl BufRead,
+) -> Result<Option<AckNote>, CliError> {
+    write_prompt(prompt, "Optional note (leave blank for none): ")?;
     let Some(answer) = read_line(input)? else {
         return Ok(None);
     };
-    AckNote::parse(&answer)
+    AckNote::parse(&answer).map_err(CliError::Message)
 }
 
 #[cfg(test)]
@@ -309,5 +328,77 @@ mod tests {
         assert_eq!(code, ExitCode::FAILURE);
         assert!(!*called.borrow());
         assert_eq!(out, Vec::<u8>::new());
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_stdin_line_without_unbounded_read() {
+        let inspected = InspectedAck {
+            page: page(),
+            head: GitOid::parse(SHA_A).unwrap(),
+            local_head: None,
+        };
+        let huge = format!("a\n{}", "x".repeat(INPUT_LINE_BYTES_MAX + 64));
+        let mut input = Cursor::new(huge);
+        let mut prompt = Vec::new();
+        let mut out = Vec::new();
+        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |_| {
+            unreachable!("must not post on oversized input line")
+        });
+        assert_eq!(code, ExitCode::FAILURE);
+        let shown = String::from_utf8(prompt).unwrap();
+        assert!(shown.contains("exceeds"), "{shown}");
+    }
+
+    #[test]
+    fn aborts_before_posting_when_prompt_write_fails() {
+        let inspected = InspectedAck {
+            page: page(),
+            head: GitOid::parse(SHA_A).unwrap(),
+            local_head: None,
+        };
+        let mut input = Cursor::new("a\n\ny\n");
+        let mut prompt = FailingWriter;
+        let mut out = Vec::new();
+        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |_| {
+            unreachable!("must not post when prompt could not be written")
+        });
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(out, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn returns_failure_when_stdout_write_fails() {
+        let inspected = InspectedAck {
+            page: page(),
+            head: GitOid::parse(SHA_A).unwrap(),
+            local_head: None,
+        };
+        let mut input = Cursor::new("a\n\ny\n");
+        let mut prompt = Vec::new();
+        let mut out = FailingWriter;
+        let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-101";
+        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |sub| {
+            Ok(PostedAck {
+                page: sub.page().clone(),
+                kind: sub.kind(),
+                head: sub.head().clone(),
+                review_url: ReviewLink::parse(review_url).unwrap(),
+            })
+        });
+        assert_eq!(code, ExitCode::FAILURE);
+        let shown = String::from_utf8(prompt).unwrap();
+        assert!(shown.contains("stdout does not write"), "{shown}");
     }
 }

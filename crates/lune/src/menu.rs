@@ -2722,9 +2722,9 @@ impl Context {
         let (pull_request, dir) = match &self.focus {
             Focus::View { worktree, view, .. } => {
                 if let Some(folder) = view.cwd()
-                    && let Some(pr) = folder.pull_request.as_ref()
+                    && let Some(pull_request) = folder.pull_request.as_ref()
                 {
-                    (pr, &folder.dir)
+                    (pull_request, &folder.dir)
                 } else {
                     (worktree.pull_request.as_ref()?, &worktree.folder)
                 }

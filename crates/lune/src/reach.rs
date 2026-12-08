@@ -385,6 +385,7 @@ impl Luned {
             return None;
         }
         let page = inspection.page().clone();
+        let expects_local_head = inspection.dir().is_some();
         let request = inspection.asked(self.asked_on());
         let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
         self.tasks.block_on(async move {
@@ -420,8 +421,21 @@ impl Luned {
                 }
                 if let Poll::Ready(message) = next.as_mut().poll(cx) {
                     return Poll::Ready(Some(match message {
-                        Ok(Some(inspected)) => InspectedAck::of(page.clone(), inspected)
-                            .map_err(|why| told_by(on, &why)),
+                        Ok(Some(inspected)) => match InspectedAck::of(page.clone(), inspected) {
+                            Ok(inspected)
+                                if expects_local_head && inspected.local_head.is_none() =>
+                            {
+                                Err(told_by(on, "luned omitted local_head_oid"))
+                            }
+                            Ok(inspected) => {
+                                assert_eq!(inspected.page, page);
+                                if expects_local_head {
+                                    assert!(inspected.local_head.is_some());
+                                }
+                                Ok(inspected)
+                            }
+                            Err(why) => Err(told_by(on, &why)),
+                        },
                         Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
                         Err(status) => Err(said_by(on, &status)),
                     }));
@@ -443,13 +457,17 @@ impl Luned {
             AnswerError::Asked(why, code) => Unposted::of(why, Some(code)),
             AnswerError::InDoubt(why) => Unposted::InDoubt(why),
         })?;
-        PostedAck::of(
+        let posted = PostedAck::of(
             submission.page().clone(),
             submission.kind(),
             submission.head().clone(),
             &answer,
         )
-        .map_err(|why| Unposted::InDoubt(told_by(self.on.destination(), &why)))
+        .map_err(|why| Unposted::InDoubt(told_by(self.on.destination(), &why)))?;
+        assert_eq!(posted.page, *submission.page());
+        assert_eq!(posted.head, *submission.head());
+        assert_eq!(posted.kind, submission.kind());
+        Ok(posted)
     }
 
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {

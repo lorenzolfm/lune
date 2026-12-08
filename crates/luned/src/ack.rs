@@ -14,9 +14,9 @@ use crate::api::{
     AckKind as WireAckKind, InspectPullAckRequest, InspectPullAckResponse, On, PostPullAckRequest,
     PostPullAckResponse,
 };
-use crate::links::Link;
+use crate::git;
+use crate::links::{self, Link, Remotes};
 use crate::program::{self, Ran, Wanted};
-use crate::{git, issues};
 
 pub const GH: Duration = Duration::from_mins(1);
 
@@ -30,18 +30,21 @@ pub const NOTE_BYTES_MAX: usize = 8 * 1024;
 
 pub const REVIEW_URL_BYTES_MAX: usize = PULL_PAGE_BYTES_MAX + 64;
 
-pub const SHORT_SHA_LEN: usize = 12;
+pub const SHORT_SHA_BYTES: usize = 12;
 
 pub const REVIEW_EVENT: &str = "COMMENT";
 
 const GH_UNAUTHENTICATED: i32 = 4;
 
 const _: () = assert!(GH.as_secs() > 0);
+const _: () = assert!(GIT.as_secs() > 0);
 const _: () = assert!(INSPECTING.as_secs() > GH.as_secs());
 const _: () = assert!(POSTING.as_secs() > GH.as_secs());
 const _: () = assert!(NOTE_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_URL_BYTES_MAX > PULL_PAGE_BYTES_MAX);
-const _: () = assert!(SHORT_SHA_LEN > 0 && SHORT_SHA_LEN <= 40);
+const _: () = assert!(SHORT_SHA_BYTES > 0);
+const _: () = assert!(SHORT_SHA_BYTES <= 40);
+const _: () = assert!(REVIEW_EVENT.len() == "COMMENT".len());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AckKind {
@@ -89,6 +92,11 @@ impl fmt::Display for AckKind {
     }
 }
 
+#[must_use]
+pub fn is_allowed_note_char(c: char) -> bool {
+    !c.is_control() || matches!(c, '\n' | '\t')
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AckNote(String);
 
@@ -103,16 +111,15 @@ impl AckNote {
         }
         if trimmed
             .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            .any(|c| !is_allowed_note_char(c) && c != '\r')
         {
             return Err("note may not contain control characters".to_owned());
         }
         let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
         let normalized = normalized.trim().to_owned();
-        if normalized.is_empty() {
-            return Ok(None);
-        }
+        assert_ne!(normalized, "");
         assert!(normalized.len() <= NOTE_BYTES_MAX);
+        assert!(!normalized.contains('\r'));
         Ok(Some(AckNote(normalized)))
     }
 
@@ -137,9 +144,9 @@ impl ReviewLink {
         if trimmed.is_empty() {
             return Err("gh returned an empty review url".to_owned());
         }
-        if !trimmed.starts_with("https://") {
+        let Some(after_scheme) = trimmed.strip_prefix("https://") else {
             return Err(format!("gh returned {trimmed:?}, not an https review url"));
-        }
+        };
         if trimmed.len() > REVIEW_URL_BYTES_MAX {
             return Err(format!(
                 "gh returned a review url over {REVIEW_URL_BYTES_MAX} bytes"
@@ -151,9 +158,44 @@ impl ReviewLink {
         {
             return Err(format!("gh returned {trimmed:?}, not a valid review url"));
         }
+        let Some((host, path)) = after_scheme.split_once('/') else {
+            return Err(format!("gh returned {trimmed:?}, not a valid review url"));
+        };
+        let valid_host = !host.is_empty()
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'));
+        if !valid_host || path.is_empty() {
+            return Err(format!("gh returned {trimmed:?}, not a valid review url"));
+        }
         assert!(trimmed.starts_with("https://"));
         assert!(trimmed.len() <= REVIEW_URL_BYTES_MAX);
         Ok(ReviewLink(trimmed.to_owned()))
+    }
+
+    pub fn parse_for_pull(raw: &str, page: &PullPage) -> Result<ReviewLink, String> {
+        let link = ReviewLink::parse(raw)?;
+        if !link.host().eq_ignore_ascii_case(page.host()) {
+            return Err(format!(
+                "gh returned review url on {:?}, expected {:?}",
+                link.host(),
+                page.host()
+            ));
+        }
+        Ok(link)
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &str {
+        let after_scheme = self
+            .0
+            .strip_prefix("https://")
+            .expect("ReviewLink always starts with https://");
+        let (host, _) = after_scheme
+            .split_once('/')
+            .expect("ReviewLink always contains a host and path");
+        assert_ne!(host, "");
+        host
     }
 
     #[must_use]
@@ -171,8 +213,8 @@ impl fmt::Display for ReviewLink {
 #[must_use]
 pub fn short_sha(oid: &GitOid) -> &str {
     let raw = oid.as_str();
-    assert!(raw.len() >= SHORT_SHA_LEN);
-    &raw[..SHORT_SHA_LEN]
+    assert!(raw.len() >= SHORT_SHA_BYTES);
+    &raw[..SHORT_SHA_BYTES]
 }
 
 #[must_use]
@@ -213,20 +255,47 @@ pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
     } else {
         format!("https://{clean}")
     };
-    // Strip trailing PR sub-paths like /files, /commits, /checks.
-    let canonical = strip_pull_subpath(&with_scheme);
-    PullPage::parse(canonical).map_err(|_| format!("{trimmed:?} is no GitHub pull request link"))
+    let canonical = match canonical_pull_url(&with_scheme) {
+        Ok(canonical) => canonical,
+        Err("issue") => {
+            return Err(format!("{trimmed:?} is an issue link, not a pull request"));
+        }
+        Err(_) => {
+            return Err(format!("{trimmed:?} is no GitHub pull request link"));
+        }
+    };
+    PullPage::parse(&canonical).map_err(|_| format!("{trimmed:?} is no GitHub pull request link"))
 }
 
-fn strip_pull_subpath(url: &str) -> &str {
-    let Some(pull_at) = url.find("/pull/") else {
-        return url;
-    };
-    let after_pull = pull_at + "/pull/".len();
-    match url[after_pull..].find('/') {
-        Some(slash) => &url[..after_pull + slash],
-        None => url,
+fn canonical_pull_url(url: &str) -> Result<String, &'static str> {
+    let after_scheme = url.strip_prefix("https://").ok_or("missing scheme")?;
+    let mut parts = after_scheme.split('/');
+    let host = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or("missing host")?;
+    let owner = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or("missing owner")?;
+    let repository = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or("missing repository")?;
+    let kind = parts.next().ok_or("missing kind")?;
+    let number = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .ok_or("missing number")?;
+    if kind == "issues" {
+        return Err("issue");
     }
+    if kind != "pull" {
+        return Err("not a pull");
+    }
+    let canonical = format!("https://{host}/{owner}/{repository}/pull/{number}");
+    assert!(canonical.starts_with("https://"));
+    Ok(canonical)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,11 +334,16 @@ impl Inspection {
     }
 
     #[must_use]
+    pub fn dir(&self) -> Option<&Dir> {
+        self.dir.as_ref()
+    }
+
+    #[must_use]
     pub fn inspect_while(&self, wanted: &Wanted) -> Option<Result<InspectedAck, String>> {
         if !wanted.still() {
             return None;
         }
-        let head = match read_pr_head_while(&self.page, wanted)? {
+        let head = match read_pull_head_while(&self.page, wanted)? {
             Ok(head) => head,
             Err(why) => return Some(Err(why)),
         };
@@ -283,6 +357,9 @@ impl Inspection {
             },
             None => None,
         };
+        if self.dir.is_some() {
+            assert!(local_head.is_some());
+        }
         Some(Ok(InspectedAck {
             page: self.page.clone(),
             head,
@@ -439,7 +516,7 @@ impl PostedAck {
         head: GitOid,
         answer: &PostPullAckResponse,
     ) -> Result<PostedAck, String> {
-        let review_url = ReviewLink::parse(&answer.review_url)?;
+        let review_url = ReviewLink::parse_for_pull(&answer.review_url, &page)?;
         Ok(PostedAck {
             page,
             kind,
@@ -483,20 +560,41 @@ impl fmt::Display for Unposted {
 impl std::error::Error for Unposted {}
 
 pub fn inspect_for_cli(page: &PullPage, cwd: Option<&Dir>) -> Result<InspectedAck, String> {
-    let dir = cwd.filter(|dir| cwd_matches_repo(dir, page)).cloned();
+    let dir = match cwd {
+        Some(dir) if cwd_matches_repo(dir, page)? => Some(dir.clone()),
+        Some(_) | None => None,
+    };
     Inspection::new(page.clone(), dir).inspect()
 }
 
-fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> bool {
-    if !page.is_on_github() {
-        return false;
-    }
-    let Ok(remotes) = issues::remotes(dir) else {
-        return false;
+fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
+    let listed = match links::remotes_gh_reads(dir) {
+        Remotes::Listed(listed) | Remotes::InBare(listed) => listed,
+        Remotes::Unlisted => return Ok(false),
+        Remotes::Unsaid(why) => {
+            return Err(format!("git did not say the remotes of {dir}: {why}"));
+        }
     };
-    remotes
-        .iter()
-        .any(|remote| remote.on.repository() == page.repository())
+    let target = (
+        page.host(),
+        page.repository().owner(),
+        page.repository().name(),
+    );
+    for line in listed.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(key) = key.strip_prefix("remote.") else {
+            continue;
+        };
+        if key.strip_suffix(".url").is_none() {
+            continue;
+        }
+        if links::remote_is_of(value.trim(), target) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Deserialize)]
@@ -506,8 +604,9 @@ struct ViewedPull {
     head_ref_oid: String,
 }
 
-fn read_pr_head_while(page: &PullPage, wanted: &Wanted) -> Option<Result<GitOid, String>> {
+fn read_pull_head_while(page: &PullPage, wanted: &Wanted) -> Option<Result<GitOid, String>> {
     let url = page.url();
+    assert!(url.starts_with("https://"));
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", url, "--json", "state,headRefOid"]));
     let ran = match program::run_while(&mut gh, GH, wanted) {
@@ -544,6 +643,7 @@ fn read_pr_head_while(page: &PullPage, wanted: &Wanted) -> Option<Result<GitOid,
             )));
         }
     };
+    assert!(head.as_str().len() >= SHORT_SHA_BYTES);
     Some(Ok(head))
 }
 
@@ -572,14 +672,18 @@ fn post_review(
         body: &body,
     };
     assert_eq!(payload.event, "COMMENT");
+    assert_eq!(payload.commit_id, head.as_str());
     let json = serde_json::to_string(&payload).map_err(|error| {
         Unposted::Refused(format!("review payload could not be built: {error}"))
     })?;
+    assert_ne!(json, "");
     let endpoint = format!(
         "repos/{}/pulls/{}/reviews",
         page.repository(),
         page.number().get()
     );
+    assert!(endpoint.starts_with("repos/"));
+    assert!(endpoint.ends_with("/reviews"));
     let mut gh = Command::new("gh");
     gh.args([
         "api",
@@ -623,7 +727,8 @@ fn post_review(
             "gh api {endpoint} said what does not read: {error}"
         ))
     })?;
-    let review_url = ReviewLink::parse(&created.html_url).map_err(Unposted::InDoubt)?;
+    let review_url =
+        ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
     Ok(PostedAck {
         page: page.clone(),
         kind,
@@ -641,11 +746,11 @@ fn first_error_line(stderr: &[u8], status: ExitStatus) -> String {
 }
 
 fn posted_none(why: &str, status: ExitStatus) -> bool {
+    let body = why.strip_prefix("gh: ").unwrap_or(why);
     status.code() == Some(GH_UNAUTHENTICATED)
-        || why.starts_with("gh: ")
-        || why.starts_with("HTTP 4")
-        || why.contains("(HTTP 4")
-        || why.starts_with("GraphQL: ")
+        || body.starts_with("HTTP 4")
+        || body.contains("(HTTP 4")
+        || body.starts_with("GraphQL: ")
 }
 
 #[cfg(test)]
@@ -708,7 +813,18 @@ mod tests {
             assert_eq!(page.number().get().get(), 42);
             assert_eq!(page.repository().to_string(), "owner/repo");
         }
+        let ghe_owner_pull =
+            parse_pull_link("https://ghe.example/pull/repo/pull/42/files").unwrap();
+        assert_eq!(ghe_owner_pull.repository().to_string(), "pull/repo");
+        assert_eq!(ghe_owner_pull.number().get().get(), 42);
+
+        let ghe_repo_pull = parse_pull_link("https://ghe.example/owner/pull/pull/42").unwrap();
+        assert_eq!(ghe_repo_pull.repository().to_string(), "owner/pull");
+        assert_eq!(ghe_repo_pull.number().get().get(), 42);
+
         assert!(parse_pull_link("https://github.com/owner/repo/issues/42").is_err());
+        let ghe_issue = parse_pull_link("https://ghe.example/owner/repo/issues/42").unwrap_err();
+        assert!(ghe_issue.contains("issue link"), "{ghe_issue}");
         assert!(parse_pull_link("not a link").is_err());
         assert!(parse_pull_link("").is_err());
     }
@@ -742,13 +858,86 @@ mod tests {
     }
 
     #[test]
-    fn review_link_validates_https_and_rejects_whitespace_or_control() {
+    fn review_link_validates_https_host_and_rejects_whitespace_or_control() {
+        let page = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
         let valid = "https://github.com/owner/repo/pull/42#pullrequestreview-12345";
-        assert_eq!(ReviewLink::parse(valid).unwrap().url(), valid);
+        assert_eq!(
+            ReviewLink::parse_for_pull(valid, &page).unwrap().url(),
+            valid
+        );
         assert!(ReviewLink::parse("").is_err());
+        assert!(ReviewLink::parse("https://").is_err());
+        assert!(ReviewLink::parse("https:///owner/repo/pull/42").is_err());
+        assert!(ReviewLink::parse("https://github.com").is_err());
+        assert!(ReviewLink::parse("https://github.com/").is_err());
         assert!(ReviewLink::parse("http://github.com/owner/repo/pull/42").is_err());
         assert!(ReviewLink::parse("https://github.com/owner/repo/pull/42 bad").is_err());
         assert!(ReviewLink::parse("https://github.com/owner/repo/pull/42\x1b").is_err());
+        assert!(
+            ReviewLink::parse_for_pull(
+                "https://evil.example/owner/repo/pull/42#pullrequestreview-1",
+                &page
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn posted_none_distinguishes_refusals_from_ambiguous_server_failures() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let failed = ExitStatus::from_raw(1 << 8);
+        let unauthenticated = ExitStatus::from_raw(4 << 8);
+        for why in [
+            "gh: Resource not accessible by integration (HTTP 403)",
+            "gh: Unprocessable Entity (HTTP 422)",
+            "HTTP 404: Not Found",
+            "GraphQL: Could not resolve to a PullRequest",
+        ] {
+            assert!(posted_none(why, failed), "{why}");
+        }
+        assert!(posted_none(
+            "To get started with GitHub CLI, please run: gh auth login",
+            unauthenticated
+        ));
+        for why in [
+            "gh: Bad Gateway (HTTP 502)",
+            "gh: Gateway Timeout (HTTP 504)",
+            "gh: Internal Server Error (HTTP 500)",
+            r#"Post "https://api.github.com/repos/o/r/pulls/1/reviews": connection reset by peer"#,
+            "exit status: 1",
+        ] {
+            assert!(!posted_none(why, failed), "{why}");
+        }
+        let killed = ExitStatus::from_raw(9);
+        assert!(!posted_none(&killed.to_string(), killed));
+    }
+
+    #[test]
+    fn cwd_matches_repo_supports_github_enterprise_and_non_git_dirs() {
+        let scratch = tempfile::tempdir().unwrap();
+        let non_git = Dir::parse(&scratch.path().display().to_string()).unwrap();
+        let ghe_page = PullPage::parse("https://ghe.example/owner/repo/pull/42").unwrap();
+        assert!(!cwd_matches_repo(&non_git, &ghe_page).unwrap());
+
+        let work = scratch.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git::scratch(&work, &["init", "-q", "-b", "feat"]).unwrap();
+        git::scratch(
+            &work,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://ghe.example/owner/repo.git",
+            ],
+        )
+        .unwrap();
+        let work_dir = Dir::parse(&work.display().to_string()).unwrap();
+        assert!(cwd_matches_repo(&work_dir, &ghe_page).unwrap());
+
+        let other_page = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
+        assert!(!cwd_matches_repo(&work_dir, &other_page).unwrap());
     }
 
     #[test]
@@ -775,7 +964,6 @@ mod tests {
             fs::write(&state_file, "OPEN").unwrap();
             fs::write(&status_file, "200").unwrap();
 
-            // 1. Matching head: inspect sees no head movement; post sends COMMENT review.
             let inspected = Inspection::new(page.clone(), Some(work.clone()))
                 .inspect()
                 .unwrap();
@@ -795,7 +983,6 @@ mod tests {
             .unwrap();
             assert_eq!(posted.review_url.url(), REVIEW_URL);
 
-            // 2. Re-push on GitHub moves head while worktree stays on local_sha.
             let new_sha = GitOid::parse(SHA_B).unwrap();
             fs::write(&head_file, new_sha.as_str()).unwrap();
             let inspected2 = Inspection::new(page.clone(), Some(work.clone()))
@@ -810,7 +997,6 @@ mod tests {
                     .unwrap();
             assert_eq!(posted2.review_url.url(), REVIEW_URL);
 
-            // Verify both payloads sent to fake gh.
             let logged = fs::read_to_string(&posts_file).unwrap();
             let payloads: Vec<serde_json::Value> = logged
                 .lines()
@@ -830,14 +1016,12 @@ mod tests {
             assert_eq!(payloads[1]["commit_id"], SHA_B);
             assert_eq!(payloads[1]["body"], format!("ACK {SHA_B}"));
 
-            // 3. Merged PR is refused by inspect.
             fs::write(&state_file, "MERGED").unwrap();
             let merged_err = Inspection::new(page.clone(), Some(work))
                 .inspect()
                 .unwrap_err();
             assert!(merged_err.contains("merged"), "{merged_err}");
 
-            // 4. HTTP 403 from gh api maps to Unposted::Refused.
             fs::write(&status_file, "403").unwrap();
             let err = Submission::new(page, new_sha, AckKind::Ack, None)
                 .post()

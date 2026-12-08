@@ -113,12 +113,10 @@ fn review_ack_cli_checks_head_posts_comment_and_handles_moved_head_and_repush() 
     fs::write(&head_file, &local_sha).unwrap();
     install_fake_gh(&bin, &head_file, &posts_log);
 
-    // 1. Declining final confirmation posts nothing.
     let (ok, stdout, stderr) = run_lune_ack(&repo, &bin, "a\n\nn\n");
     assert!(!ok, "stdout={stdout}\nstderr={stderr}");
     assert!(!posts_log.exists(), "must not post when confirmation is no");
 
-    // 2. Matching head: ACK with an optional note posts a COMMENT review ending with `ACK <sha>`.
     let (ok, stdout, stderr) = run_lune_ack(&repo, &bin, "a\nchecked `foo` & $bar\ny\n");
     assert!(ok, "stdout={stdout}\nstderr={stderr}");
     assert_eq!(stdout.trim(), REVIEW_URL);
@@ -127,11 +125,9 @@ fn review_ack_cli_checks_head_posts_comment_and_handles_moved_head_and_repush() 
         "{stderr}"
     );
 
-    // 3. Re-push on GitHub moves head while worktree stays on `local_sha`.
     let repushed_sha = "cccccccccccccccccccccccccccccccccccccccc";
     fs::write(&head_file, repushed_sha).unwrap();
 
-    // 3a. Declining moved-head warning aborts before posting.
     let (ok, stdout, stderr) = run_lune_ack(&repo, &bin, "n\n");
     assert!(!ok, "stdout={stdout}\nstderr={stderr}");
     assert!(
@@ -139,7 +135,6 @@ fn review_ack_cli_checks_head_posts_comment_and_handles_moved_head_and_repush() 
         "expected moved-head question in stderr:\n{stderr}"
     );
 
-    // 3b. Confirming moved-head and picking utACK posts the new sha as a COMMENT review.
     let (ok, stdout, stderr) = run_lune_ack(&repo, &bin, "y\nu\n\ny\n");
     assert!(ok, "stdout={stdout}\nstderr={stderr}");
     assert_eq!(stdout.trim(), REVIEW_URL);

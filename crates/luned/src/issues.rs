@@ -446,11 +446,6 @@ impl OnGitHub {
     }
 
     #[must_use]
-    pub(crate) fn repository(&self) -> &NameWithOwner {
-        &self.0
-    }
-
-    #[must_use]
     pub fn issue(&self, number: IssueNumber) -> Link {
         Link::issue(self.0.clone(), number)
     }
