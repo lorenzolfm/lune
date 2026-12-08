@@ -239,7 +239,7 @@ pub enum Command {
             help = "For `lune flow limit`: `<SECS>`, `<DIR> <SECS>`, or `<DIR>` with \
                     `--timeout-secs`/`--idle-secs`. For `lune flow report`: `\"<WHY>\"`"
         )]
-        words: Vec<String>,
+        positional: Vec<String>,
         #[arg(
             long,
             value_name = "DIR",
@@ -506,7 +506,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         ),
         Command::Flow {
             action,
-            words,
+            positional,
             dir,
             prompt,
             flow,
@@ -517,7 +517,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         } => flow::run(
             &flow::Args {
                 action: *action,
-                words: words.clone(),
+                positional: positional.clone(),
                 dir: dir.clone(),
                 prompt: prompt.clone(),
                 flow: flow.clone(),

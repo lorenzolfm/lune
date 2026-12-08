@@ -1735,14 +1735,14 @@ pub fn pr_scope(dir: &Dir, pr_url: Option<&str>) -> String {
     }
 }
 
-#[must_use]
-pub fn with_report_instruction(prompt: &str) -> String {
+pub fn with_report_instruction(prompt: &str) -> Result<StepPromptText, String> {
     assert!(!prompt.trim().is_empty(), "step prompt is non-empty");
-    if prompt.ends_with('\n') {
+    let out = if prompt.ends_with('\n') {
         format!("{prompt}\n{REPORT_BLOCKER_CLAUSE}")
     } else {
         format!("{prompt}\n\n{REPORT_BLOCKER_CLAUSE}")
-    }
+    };
+    StepPromptText::parse(out)
 }
 
 pub fn stage_prompt(

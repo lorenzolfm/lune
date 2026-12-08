@@ -2091,3 +2091,45 @@ fn a_step_with_a_report_stops_after_turn_one_and_records_the_report() {
         Some(StepFailure::reported("gh login expired; run gh auth login"))
     );
 }
+
+#[test]
+fn a_corrupt_report_file_stops_after_turn_one_instead_of_running_turn_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls_log = dir.path().join("calls.log");
+    let report_file = dir.path().join("report.json");
+    let failure_out = dir.path().join("failure.json");
+    let body = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-corrupt\"}}'\n\
+         printf '%s' 'not valid json' > \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n",
+        calls_log.display(),
+        report_file.display(),
+    );
+    write_script(dir.path(), "claude", &body);
+
+    let output = step_command(dir.path(), "claude")
+        .arg("--report-file")
+        .arg(&report_file)
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a corrupt report file fails the step"
+    );
+
+    let calls = fs::read_to_string(&calls_log).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "turn 2 must not run when report_file is corrupt:\n{calls}"
+    );
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert!(
+        matches!(&failure, Some(StepFailure::Said(said)) if said.as_str().contains("unreadable step report")),
+        "expected unreadable step report failure, got {failure:?}"
+    );
+}

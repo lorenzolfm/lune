@@ -1673,6 +1673,10 @@ pub struct RunningStep {
 
 impl RunningStep {
     fn fresh(view_name: String) -> RunningStep {
+        assert!(
+            !view_name.trim().is_empty(),
+            "a running step names its view"
+        );
         RunningStep {
             view: None,
             view_name,
@@ -1682,6 +1686,10 @@ impl RunningStep {
     }
 
     fn resuming(view_name: String, session_id: SessionId) -> RunningStep {
+        assert!(
+            !view_name.trim().is_empty(),
+            "a running step names its view"
+        );
         RunningStep {
             view: None,
             view_name,
@@ -6730,6 +6738,12 @@ impl FlowRun {
                 return;
             }
             FlowPhase::RunningStage(step) => {
+                if self.mode == FlowMode::Interactive {
+                    assert!(
+                        step.reported.is_none(),
+                        "an interactive stage cannot carry an unattended step report"
+                    );
+                }
                 let (reason, detail) = match &step.reported {
                     Some(reported) => (
                         PauseReason::StepFailed,

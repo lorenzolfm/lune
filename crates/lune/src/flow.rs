@@ -42,7 +42,7 @@ pub enum Action {
 
 pub struct Args {
     pub action: Option<Action>,
-    pub words: Vec<String>,
+    pub positional: Vec<String>,
     pub dir: Option<PathBuf>,
     pub prompt: Option<String>,
     pub flow: Option<String>,
@@ -132,15 +132,24 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             "--prompt, --flow, --interactive and --harness apply to `lune flow start`".to_owned(),
         );
     }
-    if !matches!(action, Action::Limit) && (args.timeout_secs.is_some() || args.idle_secs.is_some())
-    {
-        return Err("--timeout-secs and --idle-secs apply to `lune flow limit`".to_owned());
+    match action {
+        Action::Limit => {}
+        _ => {
+            if args.timeout_secs.is_some() || args.idle_secs.is_some() {
+                return Err("--timeout-secs and --idle-secs apply to `lune flow limit`".to_owned());
+            }
+        }
     }
-    if !matches!(action, Action::Limit | Action::Report) && !args.words.is_empty() {
-        return Err(
-            "positional arguments apply only to `lune flow limit` and `lune flow report`"
-                .to_owned(),
-        );
+    match action {
+        Action::Limit | Action::Report => {}
+        _ => {
+            if !args.positional.is_empty() {
+                return Err(
+                    "positional arguments apply only to `lune flow limit` and `lune flow report`"
+                        .to_owned(),
+                );
+            }
+        }
     }
     let dir = args.dir.as_deref();
     let resolved = match action {
@@ -199,13 +208,13 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             ResolvedAction::Limit { dir, update }
         }
         Action::Report => {
-            if args.words.is_empty() {
+            if args.positional.is_empty() {
                 return Err(
                     "`lune flow report` needs a reason, e.g. `lune flow report \"<why>\"`"
                         .to_owned(),
                 );
             }
-            let joined = args.words.join(" ");
+            let joined = args.positional.join(" ");
             let reason = flows::StepSaid::parse(&joined)
                 .map_err(|_| "`lune flow report` needs a non-empty reason".to_owned())?;
             ResolvedAction::Report { dir, reason }
@@ -224,7 +233,7 @@ fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUp
             .map_err(|_| format!("{raw:?} is not a number of seconds"))
     };
     let has_flag_limit = args.timeout_secs.is_some() || args.idle_secs.is_some();
-    let (dir, positional_timeout) = match args.words.as_slice() {
+    let (dir, positional_timeout) = match args.positional.as_slice() {
         [] => (args.dir.clone(), None),
         [one] => match one.parse::<u64>() {
             Ok(secs) => (args.dir.clone(), Some(secs)),
@@ -550,7 +559,13 @@ fn report_step(
         .flow
         .as_ref()
         .ok_or_else(|| "luned recorded the step report without returning the flow".to_owned())?;
-    let _flow = ListedFlow::of(summary)?;
+    let flow = ListedFlow::of(summary)?;
+    if flow.worktree != worktree {
+        return Err(format!(
+            "luned recorded the step report for worktree {}, not {worktree}",
+            flow.worktree
+        ));
+    }
     println!(
         "reported on {}: {}",
         folders.named(worktree),
@@ -723,7 +738,7 @@ mod tests {
     ) -> Args {
         Args {
             action: Some(Action::Limit),
-            words: limit.iter().map(|s| (*s).to_owned()).collect(),
+            positional: limit.iter().map(|s| (*s).to_owned()).collect(),
             dir: dir.map(PathBuf::from),
             prompt: None,
             flow: None,
@@ -785,7 +800,7 @@ mod tests {
     fn resolve_action_refuses_dir_for_list_and_carries_start_fields() {
         let list_with_dir = Args {
             action: Some(Action::List),
-            words: Vec::new(),
+            positional: Vec::new(),
             dir: Some(PathBuf::from("/wt")),
             prompt: None,
             flow: None,
@@ -798,7 +813,7 @@ mod tests {
 
         let start_args = Args {
             action: Some(Action::Start),
-            words: Vec::new(),
+            positional: Vec::new(),
             dir: Some(PathBuf::from("/wt")),
             prompt: Some("fix bug".to_owned()),
             flow: Some("quick".to_owned()),
@@ -819,9 +834,9 @@ mod tests {
 
     #[test]
     fn resolve_action_parses_report_and_refuses_blank_or_stray_args() {
-        let report = |words: &[&str], dir: Option<&str>| Args {
+        let report = |positional: &[&str], dir: Option<&str>| Args {
             action: Some(Action::Report),
-            words: words.iter().map(|s| (*s).to_owned()).collect(),
+            positional: positional.iter().map(|s| (*s).to_owned()).collect(),
             dir: dir.map(PathBuf::from),
             prompt: None,
             flow: None,
@@ -854,7 +869,7 @@ mod tests {
 
         let status_with_extra = Args {
             action: Some(Action::Status),
-            words: vec!["unexpected".to_owned()],
+            positional: vec!["unexpected".to_owned()],
             dir: None,
             prompt: None,
             flow: None,

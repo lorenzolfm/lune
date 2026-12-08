@@ -424,12 +424,13 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(mut unfinished) => {
-            if !matches!(
-                unfinished,
-                Unfinished::StoppedByFlow(_) | Unfinished::Reported(_)
-            ) && let Some(reported) = read_reported(step.report_file)
-            {
-                unfinished = Unfinished::Reported(reported);
+            match unfinished {
+                Unfinished::StoppedByFlow(_) | Unfinished::Reported(_) => {}
+                _ => match read_reported(step.report_file) {
+                    Ok(Some(reported)) => unfinished = Unfinished::Reported(reported),
+                    Ok(None) => {}
+                    Err(why) => eprintln!("lune _step: {why}"),
+                },
             }
             let failure = unfinished.failure();
             if let Some(failure) = &failure {
@@ -574,30 +575,37 @@ fn read_prompt(source: PromptSource<'_>) -> Result<Prompt, String> {
     }
 }
 
-fn read_file_bounded(path: &Path, limit: usize) -> Result<String, String> {
+fn read_file_bounded(path: &Path, bytes_max: usize) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    read_opened_bounded(file, path, limit)
+    read_opened_bounded(file, path, bytes_max)
 }
 
-fn read_optional_bounded(path: &Path, limit: usize) -> Result<Option<String>, String> {
+fn read_optional_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    read_opened_bounded(file, path, limit).map(Some)
+    read_opened_bounded(file, path, bytes_max).map(Some)
 }
 
-fn read_opened_bounded(file: fs::File, path: &Path, limit: usize) -> Result<String, String> {
-    let cap = u64::try_from(limit).expect("usize fits u64");
+fn read_opened_bounded(file: fs::File, path: &Path, bytes_max: usize) -> Result<String, String> {
+    assert!(bytes_max > 0, "bounded file read requires a positive limit");
+    assert!(
+        bytes_max < usize::MAX,
+        "bounded file read needs room for the overflow sentinel byte"
+    );
+    let cap = u64::try_from(bytes_max).expect("usize fits u64");
     let mut bytes = Vec::new();
     file.take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > limit {
-        return Err(format!("{}: exceeds {limit} bytes", path.display()));
+    if bytes.len() > bytes_max {
+        return Err(format!("{}: exceeds {bytes_max} bytes", path.display()));
     }
-    String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))
+    let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    assert!(text.len() <= bytes_max);
+    Ok(text)
 }
 
 enum InitialSessionOut<'a> {
@@ -691,32 +699,22 @@ fn parse_step_session(
     })
 }
 
-fn read_reported(path: Option<&Path>) -> Option<StepSaid> {
-    let path = path?;
-    let text = match read_optional_bounded(path, STEP_FAILURE_BYTES_MAX) {
-        Ok(Some(text)) => text,
-        Ok(None) => return None,
-        Err(why) => {
-            eprintln!("lune _step: unreadable step report: {why}");
-            return None;
-        }
+fn read_reported(path: Option<&Path>) -> Result<Option<StepSaid>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let Some(text) = read_optional_bounded(path, STEP_FAILURE_BYTES_MAX)
+        .map_err(|why| format!("unreadable step report: {why}"))?
+    else {
+        return Ok(None);
     };
     match StepFailure::decode(&text) {
-        Ok(StepFailure::Reported(said)) => Some(said),
-        Ok(other) => {
-            eprintln!(
-                "lune _step: unexpected step report {}: {other}",
-                path.display()
-            );
-            None
-        }
-        Err(why) => {
-            eprintln!(
-                "lune _step: unreadable step report {}: {why}",
-                path.display()
-            );
-            None
-        }
+        Ok(StepFailure::Reported(said)) => Ok(Some(said)),
+        Ok(other) => Err(format!(
+            "unexpected step report {}: {other}",
+            path.display()
+        )),
+        Err(why) => Err(format!("unreadable step report {}: {why}", path.display())),
     }
 }
 
@@ -752,8 +750,10 @@ fn execute(
             .verify_worktree_unchanged()
             .map_err(Unfinished::Said)?;
     }
-    if let Some(reported) = read_reported(step.report_file) {
-        return Err(Unfinished::Reported(reported));
+    match read_reported(step.report_file) {
+        Ok(Some(reported)) => return Err(Unfinished::Reported(reported)),
+        Ok(None) => {}
+        Err(why) => return Err(Unfinished::Said(why)),
     }
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));

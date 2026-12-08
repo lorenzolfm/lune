@@ -451,7 +451,6 @@ impl Actor {
             steps_opened_count: 0,
             session_files: BTreeMap::new(),
             failure_files: BTreeMap::new(),
-            report_files: BTreeMap::new(),
             delivered_sessions: BTreeMap::new(),
             step_files: BTreeMap::new(),
             stop_files: BTreeMap::new(),
@@ -546,7 +545,6 @@ struct Actor {
     steps_opened_count: u64,
     session_files: BTreeMap<WorktreeId, PathBuf>,
     failure_files: BTreeMap<WorktreeId, PathBuf>,
-    report_files: BTreeMap<WorktreeId, PathBuf>,
     delivered_sessions: BTreeMap<WorktreeId, SessionId>,
     step_files: BTreeMap<WorktreeId, StepRunFiles>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
@@ -666,7 +664,7 @@ impl StepPrompt {
                 ops::StepLimitsRun::Continued,
             ),
         };
-        let with_report = ops::with_report_instruction(raw.as_str());
+        let with_report = ops::with_report_instruction(raw.as_str())?;
         let window = ops::StepClockWindow::of(now(), limits.timeout);
         if window.is_none() {
             log::say(
@@ -674,7 +672,7 @@ impl StepPrompt {
                  omitting UTC timestamps from step limits notice",
             );
         }
-        ops::with_step_limits(&with_report, limits, window, run)
+        ops::with_step_limits(with_report.as_str(), limits, window, run)
     }
 }
 
@@ -903,7 +901,6 @@ impl Actor {
     fn cleanup_step_files(&mut self, worktree: WorktreeId) {
         self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
-        self.report_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
             store::remove_run_files(&files.prior_text_outs);
@@ -914,7 +911,6 @@ impl Actor {
     fn cleanup_step_files_keeping_text(&mut self, worktree: WorktreeId) -> Vec<PathBuf> {
         self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
-        self.report_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         let Some(files) = self.step_files.remove(&worktree) else {
             return Vec::new();
@@ -1176,7 +1172,7 @@ impl Actor {
     fn report_flow_step(
         &mut self,
         worktree: WorktreeId,
-        reason: StepSaid,
+        reason: &StepSaid,
     ) -> Result<api::FlowSummary, String> {
         self.read_session_file_for(worktree);
         let step_name = match self.registry.report_step(worktree, reason.clone()) {
@@ -1191,11 +1187,14 @@ impl Actor {
             worktree,
             &format!("{step_name} reported: {}", reason.as_str()),
         );
-        if let Some(path) = self.report_files.get(&worktree) {
-            let encoded = StepFailure::Reported(reason).encoded();
-            if let Err(why) = store::write_step_report(path, &encoded) {
-                self.say(worktree, &format!("step report file not written: {why}"));
-            }
+        let report_file = &self
+            .step_files
+            .get(&worktree)
+            .expect("a running unattended step has its step files tracked")
+            .files
+            .report_file;
+        if let Err(why) = store::write_step_report(report_file, reason) {
+            self.say(worktree, &format!("step report file not written: {why}"));
         }
         self.flush_dirty();
         let summary = self
@@ -1437,7 +1436,7 @@ impl Actor {
                         self.say(worktree, &format!("report refused: {why}"));
                         Err(why)
                     }
-                    Seen::Known => self.report_flow_step(worktree, reason),
+                    Seen::Known => self.report_flow_step(worktree, &reason),
                 };
                 let _caller_dropped = answer.send(result);
             }
@@ -1493,7 +1492,6 @@ impl Actor {
                 self.generations.retain(|id, _| worktrees.holds(*id));
                 self.session_files.retain(|id, _| worktrees.holds(*id));
                 self.failure_files.retain(|id, _| worktrees.holds(*id));
-                self.report_files.retain(|id, _| worktrees.holds(*id));
                 self.last_pr_poll.retain(|id, _| worktrees.holds(*id));
                 self.pr_poll_in_flight.retain(|id, _| worktrees.holds(*id));
                 if self.registry.len() != before {
@@ -1841,7 +1839,6 @@ impl Actor {
                 replaces,
             } => {
                 self.failure_files.remove(&worktree);
-                self.report_files.remove(&worktree);
                 self.say(
                     worktree,
                     &format!(
@@ -2466,8 +2463,6 @@ impl Actor {
             .insert(worktree, files.session_out.clone());
         self.failure_files
             .insert(worktree, files.failure_out.clone());
-        self.report_files
-            .insert(worktree, files.report_file.clone());
         self.stop_files.insert(worktree, files.stop.clone());
         let lune_bin = ops::lune_binary();
         let generation = self.current_generation(worktree);
@@ -4992,11 +4987,16 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         let step_view = h.open_the_step();
-        let report_path = h.actor.report_files.get(&wt(1)).cloned().unwrap();
+        let report_path = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| run.files.report_file.clone())
+            .unwrap();
         assert!(!report_path.exists());
 
         h.actor
-            .report_flow_step(wt(1), StepSaid::parse("gh login expired").unwrap())
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap())
             .unwrap();
         assert_eq!(
             store::read_step_failure(&report_path).unwrap(),

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
     FLOWS_MAX, FlowRegistry, GitOid, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId,
-    StepFailure,
+    StepFailure, StepSaid,
 };
 use lune_domain::projects::WorktreeId;
 use lune_domain::reviews;
@@ -309,7 +309,8 @@ pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
         .map_err(|why| format!("{}: {why}", path.display()))
 }
 
-pub fn write_step_report(path: &Path, encoded: &str) -> Result<(), String> {
+pub fn write_step_report(path: &Path, reason: &StepSaid) -> Result<(), String> {
+    let encoded = StepFailure::Reported(reason.clone()).encoded();
     assert!(!encoded.is_empty(), "a step report is non-empty");
     assert!(
         encoded.len() <= STEP_FAILURE_BYTES_MAX,
@@ -319,6 +320,7 @@ pub fn write_step_report(path: &Path, encoded: &str) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    assert_ne!(tmp, path, "temp report file differs from destination");
     let write_result = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(encoded.as_bytes())?;
@@ -327,7 +329,13 @@ pub fn write_step_report(path: &Path, encoded: &str) -> Result<(), String> {
         Ok(())
     })();
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                log::say(&format!("flows cleanup {}: {error}", tmp.display()));
+            }
+        }
     }
     write_result.map_err(|error| format!("{}: {error}", path.display()))
 }
