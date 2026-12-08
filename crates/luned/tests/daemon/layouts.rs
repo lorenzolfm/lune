@@ -3513,10 +3513,35 @@ fn a_viewer_is_seen_while_others_on_the_same_lune_mux_hold_their_frames() {
         Heard::Left(gone) => panic!("worktree {gone} is gone"),
     };
     assert!(laid().is_empty());
+    let flood = owned.host.home.path().join("flood");
+    let flood_path = flood.to_str().expect("temp path is UTF-8");
     let busy = [
-        "sh",
-        "-c",
-        "while :; do head -c 30000 /dev/urandom | base64 -w 190; done",
+        "node",
+        "-e",
+        "const fs = require('node:fs');\n\
+         const trigger = process.argv[1];\n\
+         const pad = '0123456789abcdef'.repeat(11) + '012345';\n\
+         let n = 0;\n\
+         let flooding = false;\n\
+         process.stdout.on('error', () => process.exit(0));\n\
+         const screen = () => {\n\
+           let out = '';\n\
+           for (let r = 0; r < 60; r++) out += String(++n).padStart(8, '0') + pad + '\\n';\n\
+           return out;\n\
+         };\n\
+         const tick = () => {\n\
+           if (!flooding && fs.existsSync(trigger)) {\n\
+             flooding = true;\n\
+             process.stdout.write('\\x1b[38;2;1;2;3;48;2;4;5;6m');\n\
+           }\n\
+           if (flooding) {\n\
+             process.stdout.write(screen(), () => setTimeout(tick, 25));\n\
+           } else {\n\
+             process.stdout.write(`\\r${++n}`, () => setTimeout(tick, 5));\n\
+           }\n\
+         };\n\
+         tick();\n",
+        flood_path,
     ];
     let _ = show.ask_focus(FocusAsked::Open {
         beside: Beside::Largest,
@@ -3546,21 +3571,27 @@ fn a_viewer_is_seen_while_others_on_the_same_lune_mux_hold_their_frames() {
             Seen::Copied(copied) => panic!("the terminal copied unexpectedly: {copied:?}"),
             Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
         };
-    let mut holding = Vec::new();
     let patience = Patience::begun();
-    for holder in 0..3 {
+    let (first_viewer, first_seeing) = watching();
+    let mut first_held = Vec::with_capacity(FRAMES_MAX);
+    first_held.push(frame(patience, "holder 0 hears frame 0", &first_seeing));
+    let mut holding = vec![(first_viewer, first_seeing, first_held)];
+    for _ in 1..3 {
         let (viewer, seeing) = watching();
-        let held: Vec<_> = (0..FRAMES_MAX)
-            .map(|told| {
-                frame(
+        holding.push((viewer, seeing, Vec::with_capacity(FRAMES_MAX)));
+    }
+    for told in 0..FRAMES_MAX {
+        for (holder, (_, seeing, held)) in holding.iter_mut().enumerate() {
+            if held.len() <= told {
+                held.push(frame(
                     patience,
                     &format!("holder {holder} hears frame {told}"),
-                    &seeing,
-                )
-            })
-            .collect();
-        holding.push((viewer, seeing, held));
+                    seeing,
+                ));
+            }
+        }
     }
+    fs::write(&flood, b"").unwrap();
     let unheld = || {
         holding
             .iter()

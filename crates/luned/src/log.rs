@@ -202,15 +202,64 @@ fn said(what: &str) -> String {
     said
 }
 
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
+
+struct UtcParts {
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    milli: u32,
+}
+
+fn utc_parts_unix(seconds: u64, milli: u32) -> UtcParts {
+    let (year, month, day) = date(seconds / SECONDS_PER_DAY);
+    let of_day = seconds % SECONDS_PER_DAY;
+    let hour = of_day / SECONDS_PER_HOUR;
+    let minute = of_day / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE;
+    let second = of_day % SECONDS_PER_MINUTE;
+    assert!(year >= 1970);
+    assert!((1..=12).contains(&month));
+    assert!((1..=31).contains(&day));
+    assert!(hour < 24);
+    assert!(minute < 60);
+    assert!(second < 60);
+    assert!(milli < 1000);
+    UtcParts {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        milli,
+    }
+}
+
 #[must_use]
 pub fn utc(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let seconds = since.as_secs();
-    let (year, month, day) = date(seconds / 86_400);
-    let of_day = seconds % 86_400;
-    let (hour, minute, second) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
-    let milli = since.subsec_millis();
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+    let parts = utc_parts_unix(since.as_secs(), since.subsec_millis());
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.milli
+    )
+}
+
+#[must_use]
+pub fn utc_clock_secs(unix_secs: u64) -> String {
+    let parts = utc_parts_unix(unix_secs, 0);
+    let rendered = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second
+    );
+    assert!(rendered.ends_with(" UTC"));
+    assert!(rendered.len() >= 23);
+    rendered
 }
 
 fn date(days: u64) -> (u64, u64, u64) {
@@ -233,7 +282,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::{Log, MAX, NAME, Process, SAID_MAX, utc};
+    use super::{Log, MAX, NAME, Process, SAID_MAX, utc, utc_clock_secs};
 
     fn at(seconds: u64, millis: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(millis)
@@ -274,6 +323,8 @@ mod tests {
             utc(UNIX_EPOCH - Duration::from_secs(1)),
             "1970-01-01T00:00:00.000Z"
         );
+        assert_eq!(utc_clock_secs(1_793_282_592), "2026-10-29 14:03:12 UTC");
+        assert_eq!(utc_clock_secs(0), "1970-01-01 00:00:00 UTC");
     }
 
     #[test]

@@ -607,14 +607,21 @@ enum StepPrompt {
         stage: ReviewStage,
         inputs: ReviewAuditOutcomes,
     },
-    Text(String),
+    Helper(String),
+    Continue(String),
 }
 
 impl StepPrompt {
-    fn text(self, harness: FlowHarness) -> Result<StepPromptText, String> {
-        match self {
+    fn text(
+        self,
+        harness: FlowHarness,
+        limits: StepLimits,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<StepPromptText, String> {
+        let (raw, run) = match self {
             StepPrompt::ShipStage { dir, stage, pr_url } => {
-                ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref())
+                let prompt = ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref())?;
+                (prompt, ops::StepLimitsRun::Fresh)
             }
             StepPrompt::ReviewStage {
                 dir,
@@ -633,12 +640,32 @@ impl StepPrompt {
                         }
                     }
                 }
-                let raw =
-                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?;
-                StepPromptText::parse(raw)
+                let prompt = StepPromptText::parse(ops::review_stage_prompt(
+                    &dir,
+                    harness,
+                    &context,
+                    &review_dir,
+                    stage,
+                    inputs,
+                )?)?;
+                (prompt, ops::StepLimitsRun::Fresh)
             }
-            StepPrompt::Text(prompt) => StepPromptText::parse(prompt),
+            StepPrompt::Helper(prompt) => {
+                (StepPromptText::parse(prompt)?, ops::StepLimitsRun::Fresh)
+            }
+            StepPrompt::Continue(prompt) => (
+                StepPromptText::parse(prompt)?,
+                ops::StepLimitsRun::Continued,
+            ),
+        };
+        let window = ops::StepClockWindow::of(now(), limits.timeout);
+        if window.is_none() {
+            log::say(
+                "flows step prompt: system wall clock is pre-epoch or overflows deadline; \
+                 omitting UTC timestamps from step limits notice",
+            );
         }
+        ops::with_step_limits(raw.as_str(), limits, window, run)
     }
 }
 
@@ -650,6 +677,25 @@ enum OwnedStepRunner {
 }
 
 impl OwnedStepRunner {
+    fn fresh(
+        harness: FlowHarness,
+        store: &store::FlowStore,
+        stamp: &str,
+    ) -> Result<OwnedStepRunner, String> {
+        match harness {
+            FlowHarness::ClaudeCode => Ok(OwnedStepRunner::ClaudeCode(None)),
+            FlowHarness::Antigravity => Ok(OwnedStepRunner::Antigravity(None)),
+            FlowHarness::Pi => store.pi_session_file(stamp).map(OwnedStepRunner::PiFresh),
+        }
+    }
+
+    fn resume(harness: FlowHarness, session: SessionId) -> OwnedStepRunner {
+        match harness {
+            FlowHarness::ClaudeCode => OwnedStepRunner::ClaudeCode(Some(session)),
+            FlowHarness::Antigravity => OwnedStepRunner::Antigravity(Some(session)),
+            FlowHarness::Pi => OwnedStepRunner::PiResume(session),
+        }
+    }
     fn as_runner(&self) -> ops::StepRunner<'_> {
         match self {
             OwnedStepRunner::ClaudeCode(session) => ops::StepRunner::ClaudeCode(session.as_ref()),
@@ -2270,10 +2316,11 @@ impl Actor {
         };
         self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
         let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
-        let (prompt, resume_session) = match work {
-            StepWork::FreshShipStage { dir, stage, pr_url } => {
-                (StepPrompt::ShipStage { dir, stage, pr_url }, None)
-            }
+        let (prompt, runner) = match work {
+            StepWork::FreshShipStage { dir, stage, pr_url } => (
+                StepPrompt::ShipStage { dir, stage, pr_url },
+                OwnedStepRunner::fresh(harness, &self.store, &stamp),
+            ),
             StepWork::FreshReviewStage {
                 dir,
                 review,
@@ -2286,21 +2333,18 @@ impl Actor {
                     stage,
                     inputs,
                 },
-                None,
+                OwnedStepRunner::fresh(harness, &self.store, &stamp),
             ),
-            StepWork::FreshHelper(prompt) => (StepPrompt::Text(prompt), None),
+            StepWork::FreshHelper(prompt) => (
+                StepPrompt::Helper(prompt),
+                OwnedStepRunner::fresh(harness, &self.store, &stamp),
+            ),
             StepWork::Continue {
                 prompt, session, ..
-            } => (StepPrompt::Text(prompt), Some(session)),
-        };
-        let runner = match (harness, resume_session) {
-            (FlowHarness::ClaudeCode, resume) => Ok(OwnedStepRunner::ClaudeCode(resume)),
-            (FlowHarness::Antigravity, resume) => Ok(OwnedStepRunner::Antigravity(resume)),
-            (FlowHarness::Pi, Some(session)) => Ok(OwnedStepRunner::PiResume(session)),
-            (FlowHarness::Pi, None) => self
-                .store
-                .pi_session_file(&stamp)
-                .map(OwnedStepRunner::PiFresh),
+            } => (
+                StepPrompt::Continue(prompt),
+                Ok(OwnedStepRunner::resume(harness, session)),
+            ),
         };
         let (run_dir, runner) = match self.store.run_dir().and_then(|dir| Ok((dir, runner?))) {
             Ok(found) => found,
@@ -2362,7 +2406,7 @@ impl Actor {
         let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let prompt = prompt.text(harness)?;
+            let prompt = prompt.text(harness, limits, SystemTime::now)?;
             ops::write_step_prompt(&files.prompt, &prompt)?;
             ops::unattended_step_argv(
                 &lune_bin,
@@ -4548,19 +4592,216 @@ mod tests {
 
     #[test]
     fn step_prompt_text_returns_err_instead_of_panicking_on_invalid_prompts() {
-        let empty = StepPrompt::Text("   \n\t ".to_owned())
-            .text(FlowHarness::ClaudeCode)
+        let limits = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(45 * 60).unwrap(),
+            lune_domain::flows::StepIdle::of(7 * 60).unwrap(),
+        );
+        let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
+
+        let empty = StepPrompt::Helper("   \n\t ".to_owned())
+            .text(FlowHarness::ClaudeCode, limits, || started)
             .unwrap_err();
         assert!(empty.contains("empty"), "{empty}");
 
-        let huge = StepPrompt::Text("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX + 1))
-            .text(FlowHarness::ClaudeCode)
+        let huge = StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX + 1))
+            .text(FlowHarness::ClaudeCode, limits, || started)
             .unwrap_err();
         assert!(huge.contains("exceeds"), "{huge}");
 
-        let nul = StepPrompt::Text("hi\0there".to_owned())
-            .text(FlowHarness::ClaudeCode)
+        let nul = StepPrompt::Helper("hi\0there".to_owned())
+            .text(FlowHarness::ClaudeCode, limits, || started)
             .unwrap_err();
         assert!(nul.contains("NUL"), "{nul}");
+    }
+
+    #[test]
+    fn unattended_step_prompts_carry_the_flow_s_non_default_limits_and_deadline() {
+        fn flag_value(argv: &Argv, flag: &str) -> Option<String> {
+            argv.words()
+                .windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+        }
+
+        fn limits_notice(prompt: &str) -> &str {
+            let (_, notice) = prompt
+                .rsplit_once("\n\nTime limits ")
+                .unwrap_or_else(|| panic!("missing step limits notice: {prompt}"));
+            notice
+        }
+
+        let mut spec = FlowSpec::default_spec();
+        spec.policy.step_timeout = lune_domain::flows::StepTimeout::of(45 * 60).unwrap();
+        spec.policy.step_idle = lune_domain::flows::StepIdle::of(7 * 60).unwrap();
+        let mut h = harnessed(spec.clone());
+
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "Implement the widget".to_owned(),
+                },
+                &h.worker_tx,
+            )
+            .unwrap();
+        let implement_view = h.open_the_step();
+        let implement_argv = lune_waits::heard("implement step opens", &h.opened_argv);
+        let implement_prompt =
+            fs::read_to_string(flag_value(&implement_argv, "--prompt-file").unwrap()).unwrap();
+        assert!(
+            implement_prompt.contains("Implement the widget"),
+            "{implement_prompt}"
+        );
+        let implement_notice = limits_notice(&implement_prompt);
+        assert!(
+            implement_notice.contains("wall cap of 45m"),
+            "{implement_notice}"
+        );
+        assert!(
+            implement_notice.contains("no output for 7m"),
+            "{implement_notice}"
+        );
+        assert!(implement_notice.contains("deadline "), "{implement_notice}");
+        assert!(implement_notice.contains(" UTC)"), "{implement_notice}");
+        assert!(!implement_notice.contains("3h"), "{implement_notice}");
+        assert!(!implement_notice.contains("20m"), "{implement_notice}");
+
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: implement_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let _ = h.next_worker_done();
+        let checked = worker_done(&h, FlowEvent::StagePostConditionsChecked(Ok(())));
+        h.actor.handle_worker_done(checked, &h.worker_tx);
+        let review_view = h.open_the_step();
+        let review_argv = lune_waits::heard("review skill step opens", &h.opened_argv);
+        let review_prompt =
+            fs::read_to_string(flag_value(&review_argv, "--prompt-file").unwrap()).unwrap();
+        assert!(flag_value(&review_argv, "--followup-file").is_none());
+        let review_notice = limits_notice(&review_prompt);
+        assert!(review_notice.contains("45m"), "{review_notice}");
+        assert!(
+            review_notice.contains("no output for 7m"),
+            "{review_notice}"
+        );
+        assert!(review_notice.contains("deadline "), "{review_notice}");
+        assert!(review_notice.contains(" UTC)"), "{review_notice}");
+        assert!(!review_notice.contains("3h"), "{review_notice}");
+        assert!(!review_notice.contains("20m"), "{review_notice}");
+
+        h.capture_a_session(review_view);
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::TimedOut {
+                limit_secs: NonZeroU64::new(45 * 60).unwrap(),
+            }
+            .encoded(),
+        )
+        .unwrap();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: review_view,
+                exit: TerminalExit::Code(1),
+            },
+            &h.worker_tx,
+        );
+        let raised = StepLimitsUpdate::of(Some(2 * 3600), Some(13 * 60)).unwrap();
+        h.actor.set_flow_limits(wt(1), raised).unwrap();
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        let _continued_view = h.open_the_step();
+        let continued_argv = lune_waits::heard("continued step opens", &h.opened_argv);
+        let continued_prompt =
+            fs::read_to_string(flag_value(&continued_argv, "--prompt-file").unwrap()).unwrap();
+        let continued_notice = limits_notice(&continued_prompt);
+        assert!(
+            continued_notice.contains("2h left on the wall cap"),
+            "{continued_notice}"
+        );
+        assert!(
+            continued_notice.contains("no output for 13m"),
+            "{continued_notice}"
+        );
+        assert!(continued_notice.contains("deadline "), "{continued_notice}");
+        assert!(!continued_notice.contains("45m"), "{continued_notice}");
+        assert!(!continued_notice.contains("7m"), "{continued_notice}");
+        assert!(!continued_notice.contains("3h"), "{continued_notice}");
+        assert!(!continued_notice.contains("20m"), "{continued_notice}");
+
+        let non_default = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(75 * 60).unwrap(),
+            lune_domain::flows::StepIdle::of(9 * 60).unwrap(),
+        );
+        let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
+        let pr =
+            lune_protocol::github::GitHubPullPage::parse("https://github.com/acme/widget/pull/42")
+                .unwrap();
+        let head =
+            lune_domain::flows::GitOid::parse("1111111111111111111111111111111111111111").unwrap();
+        let review_context = lune_domain::flows::ReviewContext::new(pr, head);
+        let review_dir = h.folder.path().join("review-run");
+        let dir = Dir::parse(&h.dir()).unwrap();
+
+        let audit_prompt = StepPrompt::ReviewStage {
+            dir: dir.clone(),
+            review: Box::new((review_context.clone(), review_dir.clone())),
+            stage: ReviewStage::Audit(ReviewArtifact::IllegalStates),
+            inputs: ReviewAuditOutcomes::default(),
+        }
+        .text(FlowHarness::ClaudeCode, non_default, || started)
+        .unwrap();
+        let triage_prompt = StepPrompt::ReviewStage {
+            dir,
+            review: Box::new((review_context, review_dir)),
+            stage: ReviewStage::Triage,
+            inputs: ReviewAuditOutcomes::default(),
+        }
+        .text(FlowHarness::ClaudeCode, non_default, || started)
+        .unwrap();
+        let rebase_prompt = StepPrompt::Helper("Resolve rebase conflicts.".to_owned())
+            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .unwrap();
+        let fix_checks_prompt = StepPrompt::Helper("Fix failing CI checks.".to_owned())
+            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .unwrap();
+        let continue_helper_prompt = StepPrompt::Continue("Continue fixing CI.".to_owned())
+            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .unwrap();
+
+        for prompt in [
+            audit_prompt.as_str(),
+            triage_prompt.as_str(),
+            rebase_prompt.as_str(),
+            fix_checks_prompt.as_str(),
+            continue_helper_prompt.as_str(),
+        ] {
+            let notice = limits_notice(prompt);
+            assert!(notice.contains("1h15m"), "{notice}");
+            assert!(notice.contains("no output for 9m"), "{notice}");
+            assert!(notice.contains("2026-10-29 15:18:12 UTC"), "{notice}");
+            assert!(!notice.contains("3h"), "{notice}");
+            assert!(!notice.contains("20m"), "{notice}");
+        }
+        assert!(
+            limits_notice(continue_helper_prompt.as_str()).contains("1h15m left on the wall cap"),
+            "{}",
+            continue_helper_prompt.as_str()
+        );
+
+        let oversized = StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX))
+            .text(FlowHarness::ClaudeCode, non_default, || started);
+        let err = oversized.unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
     }
 }
