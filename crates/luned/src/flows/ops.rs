@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -14,7 +15,7 @@ use lune_protocol::github::{PullPage, State};
 use lune_protocol::said::Said;
 
 use crate::checks::{self, Failing, Log};
-use crate::git::{self, Common};
+use crate::git::{self, Common, ShortBranch};
 use crate::github::{self, Pulled};
 use crate::log;
 use crate::program;
@@ -129,34 +130,56 @@ pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
     Ok(())
 }
 
-pub fn refuse_default_branch(dir: &Dir) -> Result<String, String> {
-    let Some(branch) = git::branch(dir)? else {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonDefaultBranch(ShortBranch);
+
+impl NonDefaultBranch {
+    #[must_use]
+    pub fn as_branch(&self) -> &ShortBranch {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for NonDefaultBranch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn refuse_default_branch(dir: &Dir) -> Result<NonDefaultBranch, String> {
+    let Some(raw) = git::branch(dir)? else {
         return Err(format!("{dir} is on no branch, and a flow lands a branch"));
     };
+    let branch =
+        ShortBranch::parse(&raw).map_err(|why| format!("git symbolic-ref HEAD in {dir}: {why}"))?;
     let default = git::default_branch(dir, DEFAULT_BRANCH_TIMEOUT)
         .map_err(|why| format!("no telling whether {branch} is the default branch: {why}"))?;
-    if default.branch() == branch {
+    if default.branch() == branch.as_str() {
         return Err(format!(
             "{dir} is on {branch}, the default branch; a flow runs on a branch of its own"
         ));
     }
-    assert!(!branch.is_empty(), "checked out branch name is non-empty");
     assert_ne!(
         default.branch(),
         branch.as_str(),
         "refuse_default_branch never returns the default branch"
     );
-    Ok(branch)
+    Ok(NonDefaultBranch(branch))
 }
 
 pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
-    refuse_default_branch(dir)?;
-    git::push_if_ahead(dir)
+    let branch = refuse_default_branch(dir)?;
+    git::push_if_ahead(dir, branch.as_branch())
 }
 
 pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<(), String> {
-    refuse_default_branch(dir)?;
-    git::push_force_with_lease(dir, expected_head)
+    let branch = refuse_default_branch(dir)?;
+    git::push_force_with_lease(dir, branch.as_branch(), expected_head)
 }
 
 pub fn check_rebase_post_conditions(dir: &Dir, onto_ref: &str) -> Result<GitOid, String> {
@@ -910,7 +933,7 @@ mod tests {
         assert!(push_if_ahead(&work_dir).is_err(), "Land never pushes main");
 
         git::scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
-        assert_eq!(refuse_default_branch(&work_dir).unwrap(), "feat");
+        assert_eq!(refuse_default_branch(&work_dir).unwrap().as_str(), "feat");
         let implement = FlowEntry::Implement {
             prompt: "add a feature".to_owned(),
         };

@@ -39,6 +39,10 @@ const LIMIT: Duration = Duration::from_mins(1);
 
 const PUSH_LIMIT: Duration = Duration::from_mins(3);
 
+const REFLOG_TIPS_MAX: usize = 256;
+
+const REFLOG_TIPS_MAX_ARG: &str = "-n256";
+
 const TREE_DIRS_MAX: usize = 4096;
 
 const UNTRACKED_PATHS_INSPECTED_MAX: usize = 1024;
@@ -89,6 +93,7 @@ const _: () = assert!(STATUS_WORKERS >= 2 && STATUS_WORKERS <= 4);
 const _: () = assert!(STATUS_WORKERS <= FOLLOW_DIRS_MAX);
 const _: () = assert!(!REFRESH_WAIT_MAX.is_zero());
 const _: () = assert!(REFRESH_WAIT_MAX.as_nanos() <= LIMIT.as_nanos());
+const _: () = assert!(REFLOG_TIPS_MAX > 0);
 
 pub const REPOSITORY_VARS: [&str; 13] = [
     "GIT_DIR",
@@ -242,9 +247,23 @@ impl Git {
         self
     }
 
-    pub fn leased(&mut self, branch: &str, at: &str) -> &mut Git {
+    pub fn leased(&mut self, branch: &ShortBranch, lease: Lease<'_>) -> &mut Git {
+        let expect = match lease {
+            Lease::At(oid) => oid.as_str(),
+            Lease::Absent => "",
+        };
         self.words
-            .push(format!("--force-with-lease=refs/heads/{branch}:{at}").into());
+            .push(format!("--force-with-lease=refs/heads/{branch}:{expect}").into());
+        self
+    }
+
+    fn set_upstream_to(&mut self, tracking_ref: &str) -> &mut Git {
+        assert!(
+            !tracking_ref.is_empty() && !tracking_ref.contains('\0'),
+            "upstream tracking ref is non-empty and has no NUL"
+        );
+        self.words
+            .push(format!("--set-upstream-to={tracking_ref}").into());
         self
     }
 
@@ -607,6 +626,79 @@ impl Symbolic<'_> {
             Symbolic::RemoteHead(remote) => format!("refs/remotes/{remote}/"),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShortBranch(String);
+
+impl ShortBranch {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("branch name is empty".to_owned());
+        }
+        if raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ':')
+        {
+            return Err(format!("{raw:?} is no branch name"));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ShortBranch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<ShortBranch> for String {
+    fn from(branch: ShortBranch) -> Self {
+        branch.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteName(String);
+
+impl RemoteName {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("remote name is empty".to_owned());
+        }
+        if raw == "." || raw.chars().any(char::is_control) {
+            return Err(format!("{raw:?} is no remote name"));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RemoteName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<RemoteName> for String {
+    fn from(remote: RemoteName) -> Self {
+        remote.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lease<'a> {
+    At(&'a GitOid),
+    Absent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1307,86 +1399,307 @@ pub(crate) fn upstream_oid(dir: &Dir, branch: &str) -> Result<Option<GitOid>, St
     commit_oid(dir, upstream)
 }
 
-fn push_remote(dir: &Dir, branch: &str) -> Result<String, String> {
-    assert!(!branch.is_empty(), "branch name is non-empty");
+fn push_remote(dir: &Dir, branch: &ShortBranch) -> Result<RemoteName, String> {
     for key in [
         format!("branch.{branch}.pushRemote"),
         "remote.pushDefault".to_owned(),
-        format!("branch.{branch}.remote"),
     ] {
-        let value = says(dir, "config", &["--default", "", "--get"], &[key])?;
+        let value = says(dir, "config", &["--default", "", "--get"], &[key.as_str()])?;
         if !value.is_empty() {
-            return Ok(value);
+            return RemoteName::parse(&value)
+                .map_err(|why| format!("git config {key} in {dir}: {why}"));
         }
+    }
+    let branch_remote_key = format!("branch.{branch}.remote");
+    let branch_remote = says(
+        dir,
+        "config",
+        &["--default", "", "--get"],
+        &[branch_remote_key.as_str()],
+    )?;
+    if !branch_remote.is_empty() && branch_remote != "." {
+        return RemoteName::parse(&branch_remote)
+            .map_err(|why| format!("git config {branch_remote_key} in {dir}: {why}"));
     }
     let listed = says(dir, "remote", &[], &[] as &[&str])?;
     if let Some(first) = listed.lines().map(str::trim).find(|line| !line.is_empty()) {
-        return Ok(first.to_owned());
+        return RemoteName::parse(first).map_err(|why| format!("git remote in {dir}: {why}"));
     }
-    Ok("origin".to_owned())
+    Err(format!("no git remote is configured in {dir}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PushTarget {
+    remote: RemoteName,
+    branch: ShortBranch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PushTarget<'a> {
-    remote: &'a str,
-    branch: &'a str,
+enum UpstreamConfig {
+    None,
+    Configured,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TargetTracking {
+    Mapped {
+        tracking_ref: String,
+        remote_head: Option<GitOid>,
+    },
+    Unmapped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PushTracking {
-    has_upstream: bool,
-    remote_head: Option<GitOid>,
-}
-
-fn push_tracking(dir: &Dir, target: PushTarget<'_>) -> Result<PushTracking, String> {
-    assert!(!target.remote.is_empty(), "push remote name is non-empty");
-    assert!(
-        !target.branch.is_empty(),
-        "branch name to push is non-empty"
-    );
-    let local = format!("refs/heads/{}", target.branch);
-    let said = says(
-        dir,
-        "for-each-ref",
-        &["--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)"],
-        &[local.as_str()],
-    )?;
-    assert!(
-        !said.contains('\n'),
-        "for-each-ref on one branch returns at most one line"
-    );
-    let (has_upstream, tracking_ref) = if said.is_empty() {
-        (
-            false,
-            format!("refs/remotes/{}/{}", target.remote, target.branch),
-        )
-    } else {
-        let mut fields = said.split('\t');
-        let upstream_ref = fields.next().unwrap_or("");
-        let upstream_remote = fields.next().unwrap_or("");
-        let upstream_merge = fields.next().unwrap_or("");
-        let matches_target =
-            !upstream_ref.is_empty() && upstream_remote == target.remote && upstream_merge == local;
-        if matches_target {
-            (true, upstream_ref.to_owned())
-        } else {
-            (
-                true,
-                format!("refs/remotes/{}/{}", target.remote, target.branch),
-            )
-        }
-    };
-    let remote_head = commit_oid(dir, &tracking_ref)?;
-    Ok(PushTracking {
-        has_upstream,
-        remote_head,
-    })
+    upstream: UpstreamConfig,
+    target: TargetTracking,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PushLease<'a> {
-    Plain,
-    Leased(&'a GitOid),
-    LeasedAbsent,
+enum RemoteTip<'a> {
+    Absent,
+    SeenOnBranch(&'a GitOid),
+    UnseenByBranch(&'a GitOid),
+}
+
+fn match_refspec_pattern<'a>(pattern: &str, refname: &'a str) -> Option<&'a str> {
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        if suffix.contains('*') {
+            return None;
+        }
+        let rest = refname.strip_prefix(prefix)?;
+        rest.strip_suffix(suffix)
+    } else if pattern == refname {
+        Some("")
+    } else {
+        None
+    }
+}
+
+fn map_fetch_refspec<'a, I>(refspecs: I, local_ref: &str) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut mapped = None;
+    for raw in refspecs {
+        let spec = raw.trim();
+        if spec.is_empty() {
+            continue;
+        }
+        if let Some(negative) = spec.strip_prefix('^') {
+            if match_refspec_pattern(negative, local_ref).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let spec = spec.strip_prefix('+').unwrap_or(spec);
+        let Some((src, dst)) = spec.split_once(':') else {
+            continue;
+        };
+        if dst.is_empty() {
+            continue;
+        }
+        if let Some((src_prefix, src_suffix)) = src.split_once('*') {
+            if src_suffix.contains('*') {
+                continue;
+            }
+            let Some((dst_prefix, dst_suffix)) = dst.split_once('*') else {
+                continue;
+            };
+            if dst_suffix.contains('*') {
+                continue;
+            }
+            if let Some(mid) = local_ref
+                .strip_prefix(src_prefix)
+                .and_then(|rest| rest.strip_suffix(src_suffix))
+                && mapped.is_none()
+            {
+                mapped = Some(format!("{dst_prefix}{mid}{dst_suffix}"));
+            }
+        } else if src == local_ref && mapped.is_none() {
+            mapped = Some(dst.to_owned());
+        }
+    }
+    mapped
+}
+
+fn fetch_refspecs(dir: &Dir, remote: &RemoteName) -> Result<Vec<String>, String> {
+    let key = format!("remote.{remote}.fetch");
+    let mut git = Git::at(dir, "config");
+    git.arg("--get-all");
+    let ran = git.named([key.as_str()]).run(LIMIT).map_err(|error| {
+        format!("git config --get-all {key} in {dir} could not be run: {error}")
+    })?;
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => {
+            Ok(String::from_utf8_lossy(&stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect())
+        }
+        Ran::Ended { status, .. } if status.code() == Some(1) => Ok(Vec::new()),
+        other => match other.answer() {
+            Ok(_) => unreachable!("git config --get-all succeeded with an exit code not 0"),
+            Err(why) => Err(format!("git config --get-all {key} in {dir}: {why}")),
+        },
+    }
+}
+
+fn upstream_config(dir: &Dir, branch: &ShortBranch) -> Result<UpstreamConfig, String> {
+    let remote = says(
+        dir,
+        "config",
+        &["--default", "", "--get"],
+        &[format!("branch.{branch}.remote")],
+    )?;
+    let merge = says(
+        dir,
+        "config",
+        &["--default", "", "--get"],
+        &[format!("branch.{branch}.merge")],
+    )?;
+    if !remote.is_empty() && !merge.is_empty() {
+        Ok(UpstreamConfig::Configured)
+    } else {
+        Ok(UpstreamConfig::None)
+    }
+}
+
+fn branch_upstream_fields(dir: &Dir, local_ref: &str) -> Result<(String, String, String), String> {
+    let mut git = Git::at(dir, "for-each-ref");
+    git.arg("--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)");
+    let ran = git
+        .named([local_ref])
+        .run(LIMIT)
+        .map_err(|error| format!("git for-each-ref in {dir} could not be run: {error}"))?;
+    let said = ran
+        .answer()
+        .map_err(|why| format!("git for-each-ref in {dir}: {why}"))?;
+    let text = String::from_utf8_lossy(&said);
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(format!("branch ref {local_ref} does not exist in {dir}"));
+    }
+    if trimmed.contains('\n') {
+        return Err(format!(
+            "git for-each-ref in {dir} returned multiple lines for {local_ref}"
+        ));
+    }
+    let mut fields = trimmed.split('\t');
+    let (Some(upstream_ref), Some(upstream_remote), Some(upstream_merge), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(format!(
+            "git for-each-ref in {dir} returned malformed fields for {local_ref}"
+        ));
+    };
+    Ok((
+        upstream_ref.to_owned(),
+        upstream_remote.to_owned(),
+        upstream_merge.to_owned(),
+    ))
+}
+
+fn push_tracking(dir: &Dir, target: &PushTarget) -> Result<PushTracking, String> {
+    let local = format!("refs/heads/{}", target.branch);
+    let (upstream_ref, upstream_remote, upstream_merge) = branch_upstream_fields(dir, &local)?;
+    let upstream = upstream_config(dir, &target.branch)?;
+    let matches_target = !upstream_ref.is_empty()
+        && upstream_remote == target.remote.as_str()
+        && upstream_merge == local;
+    let tracking_ref = if matches_target {
+        Some(upstream_ref)
+    } else {
+        let refspecs = fetch_refspecs(dir, &target.remote)?;
+        map_fetch_refspec(refspecs.iter().map(String::as_str), &local)
+    };
+    let target = match tracking_ref {
+        Some(tracking_ref) => {
+            let remote_head = commit_oid(dir, &tracking_ref)?;
+            TargetTracking::Mapped {
+                tracking_ref,
+                remote_head,
+            }
+        }
+        None => TargetTracking::Unmapped,
+    };
+    Ok(PushTracking { upstream, target })
+}
+
+fn remote_head_seen_by_branch(
+    dir: &Dir,
+    branch: &ShortBranch,
+    remote_head: &GitOid,
+) -> Result<bool, String> {
+    let local = format!("refs/heads/{branch}");
+    let mut log_git = Git::at(dir, "log");
+    log_git.args(["-g", "--format=%H", REFLOG_TIPS_MAX_ARG]);
+    let ran = log_git
+        .named([local.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git log -g {local} in {dir} could not be run: {error}"))?;
+    let said = ran
+        .answer()
+        .map_err(|why| format!("git log -g {local} in {dir}: {why}"))?;
+    let text = String::from_utf8_lossy(&said);
+    let tips: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert!(
+        tips.len() <= REFLOG_TIPS_MAX,
+        "bounded reflog walk never exceeds REFLOG_TIPS_MAX"
+    );
+    if tips.is_empty() {
+        return Ok(false);
+    }
+    let mut input = String::with_capacity((tips.len() + 1) * 42);
+    input.push_str(remote_head.as_str());
+    input.push('\n');
+    for tip in &tips {
+        let oid = GitOid::parse(tip)
+            .map_err(|why| format!("git log -g {local} in {dir} returned invalid oid: {why}"))?;
+        input.push('^');
+        input.push_str(oid.as_str());
+        input.push('\n');
+    }
+    let stdin = program::saying(&input).map_err(|error| {
+        format!("git rev-list stdin pipe in {dir} could not be created: {error}")
+    })?;
+    let mut rev_list = Git::at(dir, "rev-list");
+    rev_list.args(["-n", "1", "--stdin"]);
+    let ran = rev_list
+        .named(std::iter::empty::<&str>())
+        .run_reading(LIMIT, stdin)
+        .map_err(|error| format!("git rev-list in {dir} could not be run: {error}"))?;
+    let said = ran
+        .answer()
+        .map_err(|why| format!("git rev-list in {dir}: {why}"))?;
+    Ok(String::from_utf8_lossy(&said).trim().is_empty())
+}
+
+fn classify_remote_tip<'a>(
+    dir: &Dir,
+    branch: &ShortBranch,
+    remote_head: Option<&'a GitOid>,
+) -> Result<RemoteTip<'a>, String> {
+    let Some(remote_head) = remote_head else {
+        return Ok(RemoteTip::Absent);
+    };
+    if remote_head_seen_by_branch(dir, branch, remote_head)? {
+        Ok(RemoteTip::SeenOnBranch(remote_head))
+    } else {
+        Ok(RemoteTip::UnseenByBranch(remote_head))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushMode<'a> {
+    FastForward,
+    ForceWithLease(Lease<'a>),
 }
 
 fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
@@ -1435,59 +1748,76 @@ fn push_answer(ran: Ran) -> Result<(), String> {
 
 fn push_branch(
     dir: &Dir,
-    target: PushTarget<'_>,
+    target: &PushTarget,
     head: &GitOid,
-    lease: PushLease<'_>,
+    mode: PushMode<'_>,
 ) -> Result<(), String> {
-    assert!(
-        !target.branch.is_empty(),
-        "branch name to push is non-empty"
-    );
-    assert!(!target.remote.is_empty(), "push remote name is non-empty");
-    assert!(
-        !target.branch.contains(':'),
-        "branch name to push contains no refspec delimiter"
-    );
-    let refspec = pushed_refspec(head, target.branch);
+    let refspec = pushed_refspec(head, &target.branch);
     let mut git = Git::at(dir, "push");
     git.saying_in_english();
-    let label = match lease {
-        PushLease::Plain => "git push",
-        PushLease::Leased(expected) => {
-            git.leased(target.branch, expected.as_str());
-            "git push --force-with-lease"
-        }
-        PushLease::LeasedAbsent => {
-            git.leased(target.branch, "");
+    let label = match mode {
+        PushMode::FastForward => "git push",
+        PushMode::ForceWithLease(lease) => {
+            git.leased(&target.branch, lease);
             "git push --force-with-lease"
         }
     };
     let ran = git
-        .named([target.remote, refspec.as_str()])
+        .named([target.remote.as_str(), refspec.as_str()])
         .run_alone(PUSH_LIMIT)
         .map_err(|error| format!("{label} in {dir} could not be run: {error}"))?;
     push_answer(ran).map_err(|why| format!("{label} in {dir}: {why}"))
 }
 
-pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
+fn checked_out_branch(dir: &Dir) -> Result<Option<ShortBranch>, String> {
+    let Some(name) = branch(dir)? else {
+        return Ok(None);
+    };
+    ShortBranch::parse(&name)
+        .map(Some)
+        .map_err(|why| format!("git symbolic-ref HEAD in {dir}: {why}"))
+}
+
+fn verify_checked_out_branch(dir: &Dir, expected: &ShortBranch) -> Result<(), String> {
+    match checked_out_branch(dir)? {
+        Some(current) if current == *expected => Ok(()),
+        Some(other) => Err(format!(
+            "HEAD moved from {expected} to {other} in {dir}; not pushing"
+        )),
+        None => Err(format!(
+            "{dir} is no longer on branch {expected}; not pushing"
+        )),
+    }
+}
+
+fn branch_commit_oid(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, String> {
+    let local = format!("refs/heads/{branch}");
+    commit_oid(dir, &local)?.ok_or_else(|| format!("branch {branch} in {dir} has no commit"))
+}
+
+pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, String> {
     if !is_clean(dir)? {
         return Err(
             "working tree is not clean; commit or discard changes before pushing".to_owned(),
         );
     }
-    let Some(branch) = branch(dir)? else {
-        return Err(format!("{dir} is not on a branch"));
-    };
-    let head = head_oid(dir)?;
-    let remote = push_remote(dir, &branch)?;
+    verify_checked_out_branch(dir, branch)?;
+    let head = branch_commit_oid(dir, branch)?;
+    let remote = push_remote(dir, branch)?;
     let target = PushTarget {
-        remote: &remote,
-        branch: &branch,
+        remote,
+        branch: branch.clone(),
     };
-    let tracking = push_tracking(dir, target)?;
-    let lease = match &tracking.remote_head {
-        None => PushLease::Plain,
-        Some(remote_head) => {
+    let tracking = push_tracking(dir, &target)?;
+    let mode = match &tracking.target {
+        TargetTracking::Unmapped
+        | TargetTracking::Mapped {
+            remote_head: None, ..
+        } => PushMode::FastForward,
+        TargetTracking::Mapped {
+            remote_head: Some(remote_head),
+            ..
+        } => {
             if head == *remote_head {
                 return Ok(head);
             }
@@ -1495,83 +1825,112 @@ pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
                 return Ok(head);
             }
             if is_ancestor(dir, remote_head.as_str(), head.as_str())? {
-                PushLease::Plain
+                PushMode::FastForward
             } else {
-                assert_ne!(
-                    head, *remote_head,
-                    "diverged push never leases the commit being pushed"
-                );
-                PushLease::Leased(remote_head)
+                match classify_remote_tip(dir, &target.branch, Some(remote_head))? {
+                    RemoteTip::SeenOnBranch(expected) => {
+                        PushMode::ForceWithLease(Lease::At(expected))
+                    }
+                    RemoteTip::UnseenByBranch(unseen) => {
+                        return Err(format!(
+                            "remote tracking ref for {} on {} is at {unseen}, which was never \
+                             integrated into {}; integrate remote changes before pushing",
+                            target.branch, target.remote, target.branch
+                        ));
+                    }
+                    RemoteTip::Absent => {
+                        unreachable!("Some(remote_head) never classifies as Absent")
+                    }
+                }
             }
         }
     };
-    if tracking.remote_head.is_none() {
-        assert_eq!(
-            lease,
-            PushLease::Plain,
-            "untracked push never uses a force lease"
-        );
-    }
-    push_branch(dir, target, &head, lease)?;
-    if !tracking.has_upstream {
-        track(dir, &branch, &remote)?;
+    push_branch(dir, &target, &head, mode)?;
+    if tracking.upstream == UpstreamConfig::None {
+        track(dir, &target, &tracking.target)?;
     }
     Ok(head)
 }
 
-pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<(), String> {
+pub fn push_force_with_lease(
+    dir: &Dir,
+    branch: &ShortBranch,
+    expected_head: &GitOid,
+) -> Result<(), String> {
     if !is_clean(dir)? {
         return Err(
             "working tree is not clean; commit or discard changes before pushing".to_owned(),
         );
     }
-    let Some(branch) = branch(dir)? else {
-        return Err(format!("{dir} is not on a branch"));
-    };
-    let head = head_oid(dir)?;
+    verify_checked_out_branch(dir, branch)?;
+    let head = branch_commit_oid(dir, branch)?;
     if head != *expected_head {
         return Err(format!(
             "HEAD moved to {head} after the rebase was checked at {expected_head}; not pushing"
         ));
     }
-    let remote = push_remote(dir, &branch)?;
-    assert_eq!(
-        head, *expected_head,
-        "force push only runs when HEAD matches expected_head"
-    );
+    let remote = push_remote(dir, branch)?;
     let target = PushTarget {
-        remote: &remote,
-        branch: &branch,
+        remote,
+        branch: branch.clone(),
     };
-    let tracking = push_tracking(dir, target)?;
-    let lease = match &tracking.remote_head {
-        Some(remote_head) => PushLease::Leased(remote_head),
-        None => PushLease::LeasedAbsent,
+    let tracking = push_tracking(dir, &target)?;
+    let lease = match &tracking.target {
+        TargetTracking::Unmapped => {
+            return Err(format!(
+                "remote {} has no fetch refspec mapping refs/heads/{}; cannot compute a safe \
+                 force-with-lease expectation",
+                target.remote, target.branch
+            ));
+        }
+        TargetTracking::Mapped { remote_head, .. } => {
+            match classify_remote_tip(dir, &target.branch, remote_head.as_ref())? {
+                RemoteTip::Absent => Lease::Absent,
+                RemoteTip::SeenOnBranch(expected) => Lease::At(expected),
+                RemoteTip::UnseenByBranch(unseen) => {
+                    return Err(format!(
+                        "remote tracking ref for {} on {} is at {unseen}, which was never \
+                         integrated into {}; integrate remote changes before pushing",
+                        target.branch, target.remote, target.branch
+                    ));
+                }
+            }
+        }
     };
-    assert_ne!(
-        lease,
-        PushLease::Plain,
-        "push_force_with_lease always passes a lease"
-    );
-    push_branch(dir, target, expected_head, lease)?;
-    if !tracking.has_upstream {
-        track(dir, &branch, &remote)?;
+    push_branch(dir, &target, expected_head, PushMode::ForceWithLease(lease))?;
+    if tracking.upstream == UpstreamConfig::None {
+        track(dir, &target, &tracking.target)?;
     }
     Ok(())
 }
 
-fn pushed_refspec(head: &GitOid, branch: &str) -> String {
-    assert!(!branch.is_empty(), "branch name is non-empty");
+fn pushed_refspec(head: &GitOid, branch: &ShortBranch) -> String {
     format!("{head}:refs/heads/{branch}")
 }
 
-fn track(dir: &Dir, branch: &str, remote: &str) -> Result<(), String> {
-    assert!(!branch.is_empty(), "branch name is non-empty");
-    assert!(!remote.is_empty(), "remote name is non-empty");
-    let merge = format!("refs/heads/{branch}");
+fn track(dir: &Dir, target: &PushTarget, tracking: &TargetTracking) -> Result<(), String> {
+    if let TargetTracking::Mapped { tracking_ref, .. } = tracking
+        && commit_oid(dir, tracking_ref)?.is_some()
+    {
+        let mut git = Git::at(dir, "branch");
+        git.set_upstream_to(tracking_ref);
+        let ran = git
+            .named([target.branch.as_str()])
+            .run(LIMIT)
+            .map_err(|error| {
+                format!("git branch --set-upstream-to in {dir} could not be run: {error}")
+            })?;
+        ran.answer()
+            .map_err(|why| format!("git branch --set-upstream-to in {dir}: {why}"))?;
+        return Ok(());
+    }
+    let merge = format!("refs/heads/{}", target.branch);
     for (key, value) in [
-        (format!("branch.{branch}.remote"), remote),
-        (format!("branch.{branch}.merge"), merge.as_str()),
+        (
+            format!("branch.{}.remote", target.branch),
+            target.remote.as_str(),
+        ),
+        (format!("branch.{}.merge", target.branch), merge.as_str()),
     ] {
         says(dir, "config", &[], &[key.as_str(), value])?;
     }
@@ -5360,13 +5719,32 @@ mod tests {
     use super::{
         AbsPath, AddOutcome, BARE_UNREAD, Changed, Common, DIR_EVENTS_MAX, DefaultBranch,
         DirEvents, Dirs, EVENT_PATHS_MAX, FoldersOnly, Git, Ground, LIMIT, NonEmptyPathBuf,
-        ParsedEvent, Placed, PlacedKind, RECURSIVE_ADD_RETRIES, REPOSITORY_VARS, Symbolic,
-        TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches, Watching, add_one,
-        assert_watches_consistent, branch, config_count, handle_event, head_changed, head_oid,
-        is_ancestor, is_clean, locate, locked, place, pointed, push_answer, push_failure,
-        push_force_with_lease, push_if_ahead, rebase_in_progress, rebasing, reconcile,
+        ParsedEvent, Placed, PlacedKind, RECURSIVE_ADD_RETRIES, REPOSITORY_VARS, RemoteName,
+        ShortBranch, Symbolic, TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches,
+        Watching, add_one, assert_watches_consistent, branch, checked_out_branch, config_count,
+        handle_event, head_changed, head_oid, is_ancestor, is_clean, locate, locked,
+        map_fetch_refspec, place, pointed, push_answer, push_failure,
+        push_force_with_lease as push_branch_force_with_lease,
+        push_if_ahead as push_branch_if_ahead, rebase_in_progress, rebasing, reconcile,
         reconcile_with, scratch, stamp, status, upstream_oid, watched, watched_with,
     };
+
+    fn push_if_ahead(dir: &Dir) -> Result<lune_domain::flows::GitOid, String> {
+        let Some(branch) = checked_out_branch(dir)? else {
+            return Err(format!("{dir} is not on a branch"));
+        };
+        push_branch_if_ahead(dir, &branch)
+    }
+
+    fn push_force_with_lease(
+        dir: &Dir,
+        expected_head: &lune_domain::flows::GitOid,
+    ) -> Result<(), String> {
+        let Some(branch) = checked_out_branch(dir)? else {
+            return Err(format!("{dir} is not on a branch"));
+        };
+        push_branch_force_with_lease(dir, &branch, expected_head)
+    }
 
     fn git(dir: &Path, args: &[&str]) -> bool {
         scratch(dir, args).is_ok()
@@ -7573,6 +7951,280 @@ mod tests {
         let tri_two = head_oid(work_dir).unwrap();
         assert_eq!(push_if_ahead(work_dir).unwrap(), tri_two);
         assert_eq!(remote_ref(fork_str, "refs/heads/tri"), tri_two.as_str());
+    }
+
+    #[test]
+    fn leased_push_refuses_background_fetched_peer_commit_unseen_by_local_branch() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        let other = root.join("other");
+        fs::create_dir(&bare).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        scratch(&work, &["add", "README"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&root, &["clone", "-q", bare_str, other.to_str().unwrap()]).unwrap();
+
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "one\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
+        push_if_ahead(work_dir).unwrap();
+
+        // Peer pushes a new commit and a background fetch updates work's remote-tracking ref.
+        scratch(&other, &["fetch", "-q", "origin", "feat"]).unwrap();
+        scratch(&other, &["switch", "-q", "-c", "feat", "FETCH_HEAD"]).unwrap();
+        fs::write(other.join("peer.txt"), "peer\n").unwrap();
+        scratch(&other, &["add", "peer.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "peer commit"]).unwrap();
+        scratch(&other, &["push", "-q", "origin", "feat"]).unwrap();
+        let remote_feat = || {
+            let out = scratch(
+                &root,
+                &["--git-dir", bare_str, "rev-parse", "refs/heads/feat"],
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        let peer_oid = remote_feat();
+        scratch(&work, &["fetch", "-q", "origin", "feat"]).unwrap();
+
+        // Local rewrites without integrating the peer commit.
+        fs::write(work.join("feat.txt"), "amended locally\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "--amend", "-m", "amended"]).unwrap();
+        let amended = head_oid(work_dir).unwrap();
+
+        let err = push_if_ahead(work_dir).unwrap_err();
+        assert!(err.contains("never integrated"), "{err}");
+        assert_eq!(remote_feat(), peer_oid);
+
+        let lease_err = push_force_with_lease(work_dir, &amended).unwrap_err();
+        assert!(lease_err.contains("never integrated"), "{lease_err}");
+        assert_eq!(remote_feat(), peer_oid);
+
+        // Once the peer commit is integrated into the branch history, rewriting succeeds.
+        scratch(&work, &["reset", "-q", "--hard", "origin/feat"]).unwrap();
+        fs::write(work.join("peer.txt"), "peer + local\n").unwrap();
+        scratch(&work, &["add", "peer.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "--amend", "-m", "integrated"]).unwrap();
+        let integrated = head_oid(work_dir).unwrap();
+        assert_eq!(push_if_ahead(work_dir).unwrap(), integrated);
+        assert_eq!(remote_feat(), integrated.as_str());
+    }
+
+    #[test]
+    fn push_if_ahead_skips_local_dot_remote_and_rejects_dot_push_remote_or_no_remotes() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        let lone = root.join("lone");
+        fs::create_dir(&bare).unwrap();
+        fs::create_dir(&lone).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        scratch(&work, &["add", "README"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        // Tracking local main sets branch.feat.remote = "."; push must go to origin.
+        scratch(&work, &["switch", "-q", "-c", "feat", "--track", "main"]).unwrap();
+        fs::write(work.join("feat.txt"), "one\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
+        let feat_oid = head_oid(work_dir).unwrap();
+
+        assert_eq!(push_if_ahead(work_dir).unwrap(), feat_oid);
+        let remote_feat = String::from_utf8(
+            scratch(
+                &root,
+                &["--git-dir", bare_str, "rev-parse", "refs/heads/feat"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(remote_feat.trim(), feat_oid.as_str());
+
+        // Explicitly configuring branch.feat.pushRemote = "." must fail.
+        scratch(&work, &["config", "branch.feat.pushRemote", "."]).unwrap();
+        let dot_err = push_if_ahead(work_dir).unwrap_err();
+        assert!(dot_err.contains("no remote name"), "{dot_err}");
+
+        // Repository with no remotes must fail rather than inventing "origin".
+        scratch(&lone, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(lone.join("a"), "1\n").unwrap();
+        scratch(&lone, &["add", "a"]).unwrap();
+        scratch(&lone, &["commit", "-q", "-m", "init"]).unwrap();
+        scratch(&lone, &["switch", "-q", "-c", "feat"]).unwrap();
+        let lone_dir = &Dir::parse(lone.to_str().unwrap()).unwrap();
+        let no_remote = push_if_ahead(lone_dir).unwrap_err();
+        assert!(no_remote.contains("no git remote"), "{no_remote}");
+    }
+
+    #[test]
+    fn push_respects_custom_fetch_refspec_and_single_branch_clones() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let custom = root.join("custom");
+        let single = root.join("single");
+        fs::create_dir(&bare).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, custom.to_str().unwrap()]).unwrap();
+        let custom_dir = &Dir::parse(custom.to_str().unwrap()).unwrap();
+
+        fs::write(custom.join("README"), "v1\n").unwrap();
+        scratch(&custom, &["add", "README"]).unwrap();
+        scratch(&custom, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&custom, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        // Custom tracking namespace: remote.origin.fetch maps into refs/remotes/custom/*.
+        scratch(
+            &custom,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/custom/*",
+            ],
+        )
+        .unwrap();
+        scratch(&custom, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(custom.join("feat.txt"), "v1\n").unwrap();
+        scratch(&custom, &["add", "feat.txt"]).unwrap();
+        scratch(&custom, &["commit", "-q", "-m", "v1"]).unwrap();
+        let v1 = push_if_ahead(custom_dir).unwrap();
+        assert_eq!(upstream_oid(custom_dir, "feat").unwrap(), Some(v1));
+
+        fs::write(custom.join("feat.txt"), "v2\n").unwrap();
+        scratch(&custom, &["add", "feat.txt"]).unwrap();
+        scratch(&custom, &["commit", "-q", "--amend", "-m", "v2"]).unwrap();
+        let v2 = head_oid(custom_dir).unwrap();
+        assert_eq!(push_if_ahead(custom_dir).unwrap(), v2);
+        let remote_feat = String::from_utf8(
+            scratch(
+                &root,
+                &["--git-dir", bare_str, "rev-parse", "refs/heads/feat"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(remote_feat.trim(), v2.as_str());
+
+        // Single-branch clone: unmapped branch keeps configured upstream and refuses unsafe lease.
+        scratch(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "--single-branch",
+                "-b",
+                "main",
+                bare_str,
+                single.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let single_dir = &Dir::parse(single.to_str().unwrap()).unwrap();
+        scratch(&single, &["switch", "-q", "-c", "solo"]).unwrap();
+        scratch(&single, &["config", "branch.solo.remote", "origin"]).unwrap();
+        scratch(
+            &single,
+            &["config", "branch.solo.merge", "refs/heads/custom-merge"],
+        )
+        .unwrap();
+        fs::write(single.join("solo.txt"), "one\n").unwrap();
+        scratch(&single, &["add", "solo.txt"]).unwrap();
+        scratch(&single, &["commit", "-q", "-m", "solo one"]).unwrap();
+        let solo_one = head_oid(single_dir).unwrap();
+        assert_eq!(push_if_ahead(single_dir).unwrap(), solo_one);
+        let merge_after =
+            String::from_utf8(scratch(&single, &["config", "--get", "branch.solo.merge"]).unwrap())
+                .unwrap();
+        assert_eq!(
+            merge_after.trim(),
+            "refs/heads/custom-merge",
+            "existing upstream config must not be overwritten in a single-branch clone"
+        );
+        let lease_err = push_force_with_lease(single_dir, &solo_one).unwrap_err();
+        assert!(lease_err.contains("no fetch refspec"), "{lease_err}");
+    }
+
+    #[test]
+    fn push_branch_rejects_moved_head_and_validates_names_and_fetch_refspecs() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        fs::create_dir(&bare).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        scratch(&work, &["add", "README"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "one\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
+        let feat_oid = head_oid(work_dir).unwrap();
+        let feat_branch = ShortBranch::parse("feat").unwrap();
+
+        // Simulate HEAD switching to main after the caller verified feat.
+        scratch(&work, &["switch", "-q", "main"]).unwrap();
+        let err = push_branch_if_ahead(work_dir, &feat_branch).unwrap_err();
+        assert!(err.contains("HEAD moved from feat to main"), "{err}");
+        let lease_err =
+            push_branch_force_with_lease(work_dir, &feat_branch, &feat_oid).unwrap_err();
+        assert!(
+            lease_err.contains("HEAD moved from feat to main"),
+            "{lease_err}"
+        );
+
+        assert!(ShortBranch::parse("").is_err());
+        assert!(ShortBranch::parse("bad:branch").is_err());
+        assert!(ShortBranch::parse("bad branch").is_err());
+        assert!(RemoteName::parse("").is_err());
+        assert!(RemoteName::parse(".").is_err());
+        assert!(RemoteName::parse("bad\nremote").is_err());
+
+        assert_eq!(
+            map_fetch_refspec(["+refs/heads/*:refs/remotes/origin/*"], "refs/heads/feat"),
+            Some("refs/remotes/origin/feat".to_owned())
+        );
+        assert_eq!(
+            map_fetch_refspec(["+refs/heads/*:refs/remotes/custom/*"], "refs/heads/a/b"),
+            Some("refs/remotes/custom/a/b".to_owned())
+        );
+        assert_eq!(
+            map_fetch_refspec(
+                ["+refs/heads/main:refs/remotes/origin/main"],
+                "refs/heads/feat"
+            ),
+            None
+        );
+        assert_eq!(
+            map_fetch_refspec(
+                ["+refs/heads/*:refs/remotes/origin/*", "^refs/heads/priv/*"],
+                "refs/heads/priv/secret"
+            ),
+            None
+        );
     }
 
     #[test]
