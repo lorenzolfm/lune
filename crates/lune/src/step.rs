@@ -28,6 +28,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
+use crate::review_guard::ReviewGuard;
+
 pub const TIMEOUT_SECS_DEFAULT: u64 = STEP_TIMEOUT_SECS_DEFAULT;
 
 pub const TIMEOUT_SECS_MIN: u64 = 1;
@@ -180,13 +182,6 @@ impl StepHarness {
         self.flow().harness()
     }
 }
-
-const CLAUDE_REVIEW_DISALLOWED_TOOLS: &str = "Edit,NotebookEdit,\
-    Bash(git commit*),Bash(git push*),Bash(git add*),Bash(git checkout*),Bash(git switch*),\
-    Bash(git reset*),Bash(git rebase*),Bash(git merge*),\
-    Bash(gh pr review*),Bash(gh pr comment*),Bash(gh pr merge*),Bash(gh pr edit*),\
-    Bash(gh pr close*),Bash(gh issue create*),Bash(gh issue comment*),\
-    Bash(gh api *POST*),Bash(gh api *PUT*),Bash(gh api *PATCH*),Bash(gh api *DELETE*)";
 
 #[derive(Args, Clone, Debug)]
 #[command(group(
@@ -435,6 +430,13 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         file: args.stop_file.clone(),
         signalled,
     };
+    let review_guard = if args.review_only {
+        let worktree = std::env::current_dir()
+            .map_err(|error| format!("review-only step could not read cwd: {error}"))?;
+        Some(ReviewGuard::prepare(args.harness, &worktree)?)
+    } else {
+        None
+    };
     let step = StepPlan {
         harness: args.harness,
         stage,
@@ -443,7 +445,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         timeout_secs,
         deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
-        review_only: args.review_only,
+        review_guard,
     };
     assert!(!step.stage.is_empty(), "stage label is non-empty");
     Ok((stopping, step))
@@ -619,7 +621,7 @@ struct StepPlan<'a> {
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
-    review_only: bool,
+    review_guard: Option<ReviewGuard>,
 }
 
 fn execute(
@@ -647,7 +649,7 @@ pub fn build_command(
     harness: StepHarness,
     prompt: &Prompt,
     resume_handle: Option<&SessionId>,
-    review_only: bool,
+    review_guard: Option<&ReviewGuard>,
 ) -> Command {
     let mut command = Command::new(harness.into_harness().program());
     match harness {
@@ -659,8 +661,8 @@ pub fn build_command(
                 "--verbose",
                 "--dangerously-skip-permissions",
             ]);
-            if review_only {
-                command.args(["--disallowedTools", CLAUDE_REVIEW_DISALLOWED_TOOLS]);
+            if let Some(guard) = review_guard {
+                guard.apply_harness_args(&mut command);
             }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
@@ -673,6 +675,9 @@ pub fn build_command(
                 "stream-json",
                 "--dangerously-skip-permissions",
             ]);
+            if let Some(guard) = review_guard {
+                guard.apply_harness_args(&mut command);
+            }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
             }
@@ -680,14 +685,17 @@ pub fn build_command(
         }
         StepHarness::Pi => {
             command.args(["--mode", "json"]);
-            if review_only {
-                command.args(["--exclude-tools", "edit"]);
+            if let Some(guard) = review_guard {
+                guard.apply_harness_args(&mut command);
             }
             if let Some(session) = resume_handle {
                 command.args(["--session", session.as_str()]);
             }
             command.args(["-p", "--", prompt.as_str()]);
         }
+    }
+    if let Some(guard) = review_guard {
+        guard.apply_env(&mut command);
     }
     luned::local_git(&mut command);
     command
@@ -817,7 +825,7 @@ fn run_turn(
         step.harness,
         &step.prompt,
         step.session.resume_handle(),
-        step.review_only,
+        step.review_guard.as_ref(),
     );
     if step.harness == StepHarness::Agy {
         let extra_env = luned::agy_auth::resolve_for_step().map_err(Unfinished::Auth)?;
@@ -2134,11 +2142,12 @@ mod tests {
 
     #[test]
     fn build_command_matches_each_harness_cli_contract() {
+        let worktree = tempfile::tempdir().unwrap();
         let claude1 = build_command(
             StepHarness::Claude,
             &prompt("/tigerstyle PR #1"),
             None,
-            false,
+            None,
         );
         let args: Vec<&OsStr> = claude1.get_args().collect();
         assert_eq!(claude1.get_program(), OsStr::new("claude"));
@@ -2156,18 +2165,21 @@ mod tests {
             .map(OsStr::new)
         );
 
+        let claude_guard = ReviewGuard::prepare(StepHarness::Claude, worktree.path()).unwrap();
         let claude_review = build_command(
             StepHarness::Claude,
             &prompt("/thermo-nuclear-review"),
             None,
-            true,
+            Some(&claude_guard),
         );
         let review_args: Vec<&OsStr> = claude_review.get_args().collect();
+        let expected_claude_rules =
+            crate::review_guard::claude_disallowed_tools(worktree.path()).unwrap();
         assert!(
             review_args.windows(2).any(|w| {
                 w == [
                     OsStr::new("--disallowedTools"),
-                    OsStr::new(CLAUDE_REVIEW_DISALLOWED_TOOLS),
+                    OsStr::new(&expected_claude_rules),
                 ]
             }),
             "{review_args:?}"
@@ -2177,7 +2189,7 @@ mod tests {
             StepHarness::Claude,
             &prompt("act now"),
             Some(&session("sess-123")),
-            false,
+            None,
         );
         let args: Vec<&OsStr> = claude2.get_args().collect();
         assert_eq!(
@@ -2196,7 +2208,7 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy1 = build_command(StepHarness::Agy, &prompt("/tigerstyle"), None, false);
+        let agy1 = build_command(StepHarness::Agy, &prompt("/tigerstyle"), None, None);
         let args: Vec<&OsStr> = agy1.get_args().collect();
         assert_eq!(agy1.get_program(), OsStr::new("agy"));
         assert!(!args.contains(&OsStr::new("--verbose")));
@@ -2211,11 +2223,28 @@ mod tests {
             .map(OsStr::new)
         );
 
+        let agy_guard = ReviewGuard::prepare(StepHarness::Agy, worktree.path()).unwrap();
+        let agy_review = build_command(
+            StepHarness::Agy,
+            &prompt("/thermo-nuclear-review"),
+            None,
+            Some(&agy_guard),
+        );
+        let agy_review_args: Vec<&OsStr> = agy_review.get_args().collect();
+        let expected_agy_settings =
+            crate::review_guard::agy_review_settings(worktree.path()).unwrap();
+        assert!(
+            agy_review_args
+                .windows(2)
+                .any(|w| { w == [OsStr::new("--settings"), OsStr::new(&expected_agy_settings),] }),
+            "{agy_review_args:?}"
+        );
+
         let agy2 = build_command(
             StepHarness::Agy,
             &prompt("fix"),
             Some(&session("conv-9")),
-            false,
+            None,
         );
         let args: Vec<&OsStr> = agy2.get_args().collect();
         assert_eq!(
@@ -2231,7 +2260,7 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy_dash = build_command(StepHarness::Agy, &prompt("--help"), None, false);
+        let agy_dash = build_command(StepHarness::Agy, &prompt("--help"), None, None);
         let args: Vec<&OsStr> = agy_dash.get_args().collect();
         assert_eq!(
             args,
@@ -2248,7 +2277,7 @@ mod tests {
             StepHarness::Pi,
             &prompt("/skill:tigerstyle"),
             Some(&session("/tmp/pi-session.jsonl")),
-            false,
+            None,
         );
         let args: Vec<&OsStr> = pi.get_args().collect();
         assert_eq!(pi.get_program(), OsStr::new("pi"));
@@ -2266,17 +2295,26 @@ mod tests {
             .map(OsStr::new)
         );
 
+        let pi_guard = ReviewGuard::prepare(StepHarness::Pi, worktree.path()).unwrap();
         let pi_review = build_command(
             StepHarness::Pi,
             &prompt("/skill:thermo-nuclear-review"),
             None,
-            true,
+            Some(&pi_guard),
         );
         let pi_review_args: Vec<&OsStr> = pi_review.get_args().collect();
         assert!(
             pi_review_args
                 .windows(2)
                 .any(|w| w == [OsStr::new("--exclude-tools"), OsStr::new("edit")]),
+            "{pi_review_args:?}"
+        );
+        assert!(
+            pi_review_args.windows(2).any(|w| {
+                w[0] == OsStr::new("--extension")
+                    && Path::new(w[1]).is_file()
+                    && Path::new(w[1]).starts_with(pi_guard.shim_dir())
+            }),
             "{pi_review_args:?}"
         );
     }
@@ -2878,7 +2916,7 @@ mod tests {
             timeout_secs: NonZeroU64::new(TIMEOUT_SECS_DEFAULT).unwrap(),
             deadline: Instant::now() + Duration::from_secs(TIMEOUT_SECS_DEFAULT),
             idle_secs: NonZeroU64::new(IDLE_SECS_DEFAULT).unwrap(),
-            review_only: false,
+            review_guard: None,
         };
         let mut heard = Heard {
             session_capture: step.session.stream_capture(),
