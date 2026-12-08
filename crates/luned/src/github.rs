@@ -378,21 +378,74 @@ enum Answer {
     Moved,
 }
 
-fn find(dir: &Dir, target: Option<&str>, base: Option<&str>) -> Result<Option<Pulled>, String> {
+const BRANCH_NAME_BYTES_MAX: usize = {
+    assert!(git::HEAD_NAME_BYTES_MAX <= usize::MAX as u64);
+    git::HEAD_NAME_BYTES_MAX as usize
+};
+const _: () = assert!(BRANCH_NAME_BYTES_MAX > 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selector<'a> {
+    CheckedOut,
+    Named(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchView {
+    CheckedOut,
+    Rebasing,
+}
+
+impl BranchView {
+    fn selector(self, branch: &str) -> Selector<'_> {
+        assert!(!branch.is_empty(), "a branch name is non-empty");
+        match self {
+            BranchView::CheckedOut => Selector::CheckedOut,
+            BranchView::Rebasing => Selector::Named(branch),
+        }
+    }
+
+    fn stays(self, dir: &Dir, branch: &str) -> Result<bool, String> {
+        assert!(!branch.is_empty(), "a branch name is non-empty");
+        match self {
+            BranchView::CheckedOut => Ok(git::branch(dir)?.as_deref() == Some(branch)),
+            BranchView::Rebasing => Ok(git::branch_or_rebasing(dir)?
+                .is_some_and(|worktree| worktree.name().as_str() == branch)),
+        }
+    }
+}
+
+fn find(
+    dir: &Dir,
+    selector: Selector<'_>,
+    base: Option<&RepositoryName>,
+) -> Result<Option<Pulled>, String> {
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", "--json", VIEWED]).current_dir(dir));
-    if let Some(target) = target {
-        assert!(!target.is_empty(), "a named branch target is non-empty");
-        gh.args(["--", target]);
+    let target = match selector {
+        Selector::CheckedOut => None,
+        Selector::Named(target) => {
+            assert!(!target.is_empty(), "a named branch target is non-empty");
+            assert!(
+                !ambiguous_branch_selector(target),
+                "ambiguous branch selector {target:?} must be rejected before gh pr view"
+            );
+            gh.args(["--", target]);
+            Some(target)
+        }
+    };
+    if let Some(base) = base {
+        assert!(!base.owner.is_empty(), "a repository owner is non-empty");
+        assert!(!base.name.is_empty(), "a repository name is non-empty");
     }
     let asked = match (target, base) {
         (Some(target), Some(base)) => {
-            gh.env("GH_REPO", base);
+            gh.env("GH_REPO", base.to_string());
             format!("gh pr view {target} of {base} in {dir}")
         }
         (Some(target), None) => format!("gh pr view {target} in {dir}"),
         (None, Some(base)) => {
-            gh.env("GH_REPO", base);
+            gh.env("GH_REPO", base.to_string());
             format!("gh pr view of {base} in {dir}")
         }
         (None, None) => format!("gh pr view in {dir}"),
@@ -441,28 +494,34 @@ fn fork(dir: &Dir, repository: &OsDir, forks: &Forks) -> Result<Option<Fork>, St
 }
 
 fn ambiguous_branch_selector(name: &str) -> bool {
-    let digits = name
-        .strip_prefix('#')
-        .or_else(|| name.strip_prefix('+'))
-        .or_else(|| name.strip_prefix('-'))
-        .unwrap_or(name);
-    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())) || name.contains("://")
-}
-
-fn on_or_rebasing(dir: &Dir, branch: &str) -> Result<bool, String> {
-    if let Some(on) = git::branch(dir)? {
-        return Ok(on == branch);
+    assert!(!name.is_empty(), "a branch selector is non-empty");
+    assert!(
+        name.len() <= BRANCH_NAME_BYTES_MAX,
+        "branch selector length {} exceeds bound {BRANCH_NAME_BYTES_MAX}",
+        name.len()
+    );
+    if name.contains("://") {
+        return true;
     }
-    Ok(git::rebasing(dir)?.as_ref().map(said::Said::as_str) == Some(branch))
+    let without_hash = name.strip_prefix('#').unwrap_or(name);
+    let digits = without_hash
+        .strip_prefix('+')
+        .or_else(|| without_hash.strip_prefix('-'))
+        .unwrap_or(without_hash);
+    if digits.is_empty() {
+        return false;
+    }
+    digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn in_parent(
     dir: &Dir,
     repository: &OsDir,
     branch: &str,
-    target: Option<&str>,
+    mode: BranchView,
     forks: &Forks,
 ) -> Result<Option<Pulled>, String> {
+    assert!(!branch.is_empty(), "a branch name is non-empty");
     let Some(head) = git::named_head(dir, branch)? else {
         return Ok(None);
     };
@@ -472,30 +531,36 @@ fn in_parent(
     };
     let done = |found: &Pulled| !found.pull_request.is_open();
     let stale = |found: &Pulled| done(found) && branch == fork.default_branch;
-    Ok(find(dir, target, Some(&fork.parent.to_string()))?.filter(|found| !stale(found)))
+    Ok(find(dir, mode.selector(branch), Some(&fork.parent))?.filter(|found| !stale(found)))
 }
 
 fn view_branch(
     dir: &Dir,
     repository: &OsDir,
     branch: &str,
-    target: Option<&str>,
+    mode: BranchView,
     forks: &Forks,
-    stays: impl Fn(&Dir, &str) -> Result<bool, String>,
 ) -> Result<Answer, String> {
-    if !stays(dir, branch)? {
+    assert!(!branch.is_empty(), "a branch name is non-empty");
+    if mode == BranchView::Rebasing {
+        assert!(
+            !ambiguous_branch_selector(branch),
+            "ambiguous branch selector {branch:?} must be rejected before view_branch"
+        );
+    }
+    if !mode.stays(dir, branch)? {
         return Ok(Answer::Moved);
     }
-    let own = find(dir, target, None)?;
+    let own = find(dir, mode.selector(branch), None)?;
     let settled = own
         .as_ref()
         .is_some_and(|found| found.pull_request.state != State::Closed);
     let beyond = if settled {
         Ok(None)
     } else {
-        in_parent(dir, repository, branch, target, forks)
+        in_parent(dir, repository, branch, mode, forks)
     };
-    if !stays(dir, branch)? {
+    if !mode.stays(dir, branch)? {
         return Ok(Answer::Moved);
     }
     Ok(match beyond {
@@ -505,8 +570,8 @@ fn view_branch(
 }
 
 fn view(dir: &Dir, repository: &OsDir, branch: &str, forks: &Forks) -> Result<Answer, String> {
-    let on_branch = |dir: &Dir, branch: &str| Ok(git::branch(dir)?.as_deref() == Some(branch));
-    view_branch(dir, repository, branch, None, forks, on_branch)
+    assert!(!branch.is_empty(), "a branch name is non-empty");
+    view_branch(dir, repository, branch, BranchView::CheckedOut, forks)
 }
 
 fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRequest> {
@@ -541,21 +606,21 @@ impl Asker {
         &mut self,
         dir: &Dir,
         repository: &OsDir,
-        branch: &str,
+        branch: &said::Said,
     ) -> Result<Option<Pulled>, String> {
+        let branch = branch.as_str();
+        assert!(!branch.is_empty(), "Said is always non-empty");
+        assert!(
+            branch.len() <= BRANCH_NAME_BYTES_MAX,
+            "rebasing branch length {} exceeds bound {BRANCH_NAME_BYTES_MAX}",
+            branch.len()
+        );
         if ambiguous_branch_selector(branch) {
             return Err(format!(
                 "gh pr view would not read rebasing branch {branch:?} as a branch"
             ));
         }
-        match view_branch(
-            dir,
-            repository,
-            branch,
-            Some(branch),
-            &self.forks,
-            on_or_rebasing,
-        )? {
+        match view_branch(dir, repository, branch, BranchView::Rebasing, &self.forks)? {
             Answer::Stayed(found) => Ok(found),
             Answer::Partly { why, .. } => Err(why),
             Answer::Moved => Err(format!("{dir} is not on {branch}")),
@@ -568,7 +633,8 @@ impl Asker {
         repository: &OsDir,
         branch: &str,
     ) -> Result<Option<PullNumber>, String> {
-        let found = in_parent(dir, repository, branch, None, &self.forks)?;
+        assert!(!branch.is_empty(), "a branch name is non-empty");
+        let found = in_parent(dir, repository, branch, BranchView::CheckedOut, &self.forks)?;
         let open = |found: &Pulled| found.pull_request.is_open();
         Ok(found.filter(open).map(|found| found.pull_request.number()))
     }
@@ -1747,6 +1813,8 @@ mod tests {
         for ambiguous in [
             "123",
             "#42",
+            "#+42",
+            "#-1",
             "+7",
             "-1",
             "0",
@@ -1754,7 +1822,19 @@ mod tests {
         ] {
             assert!(ambiguous_branch_selector(ambiguous), "{ambiguous:?}");
         }
-        for clear in ["feat", "issue-1067", "123-fix", "fix/123", "#feat", "a:b"] {
+        for clear in [
+            "feat",
+            "issue-1067",
+            "123-fix",
+            "fix/123",
+            "#feat",
+            "#",
+            "+",
+            "-",
+            "#+",
+            "#-",
+            "a:b",
+        ] {
             assert!(!ambiguous_branch_selector(clear), "{clear:?}");
         }
     }

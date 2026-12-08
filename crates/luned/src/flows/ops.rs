@@ -299,20 +299,8 @@ pub fn poll_pr(dir: &Dir) -> Result<Option<PrSnapshot>, String> {
     Ok(pulled(dir, &mut github::Asker::default())?.map(snapshot_of_pulled))
 }
 
-enum PolledBranch {
-    CheckedOut(String),
-    Rebasing(Said),
-}
-
-fn polled_branch(dir: &Dir) -> Result<Option<PolledBranch>, String> {
-    if let Some(branch) = git::branch(dir)? {
-        return Ok(Some(PolledBranch::CheckedOut(branch)));
-    }
-    Ok(git::rebasing(dir)?.map(PolledBranch::Rebasing))
-}
-
 fn pulled(dir: &Dir, asker: &mut github::Asker) -> Result<Option<Pulled>, String> {
-    let Some(branch) = polled_branch(dir)? else {
+    let Some(branch) = git::branch_or_rebasing(dir)? else {
         return Ok(None);
     };
     let repository = match git::common(dir) {
@@ -323,8 +311,8 @@ fn pulled(dir: &Dir, asker: &mut github::Asker) -> Result<Option<Pulled>, String
         Common::Unsaid(why) => return Err(why),
     };
     match branch {
-        PolledBranch::CheckedOut(branch) => asker.pull_of(dir, &repository, &branch),
-        PolledBranch::Rebasing(branch) => asker.pull_of_rebasing(dir, &repository, branch.as_str()),
+        git::WorktreeBranch::CheckedOut(branch) => asker.pull_of(dir, &repository, &branch),
+        git::WorktreeBranch::Rebasing(branch) => asker.pull_of_rebasing(dir, &repository, &branch),
     }
 }
 
@@ -1077,8 +1065,9 @@ mod tests {
             .unwrap();
         let stdout = String::from_utf8_lossy(&ran.stdout);
         let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
         assert!(
-            ran.status.success() && stdout.contains("1 passed"),
+            stdout.contains("1 passed"),
             "stdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }

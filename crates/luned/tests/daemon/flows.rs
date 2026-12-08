@@ -433,15 +433,24 @@ fn a_step_that_runs_past_its_limit_raises_its_limit_and_resumes_the_same_session
 }
 
 fn head_oid(dir: &Path) -> String {
-    let mut cmd = Command::new("git");
-    luned::local_git(&mut cmd)
+    let mut command = Command::new("git");
+    luned::local_git(&mut command)
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"]);
-    String::from_utf8(cmd.output().unwrap().stdout)
-        .unwrap()
-        .trim()
-        .to_owned()
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "git rev-parse HEAD failed: {stderr}"
+    );
+    let oid = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    assert_eq!(oid.len(), 40, "unexpected HEAD oid: {oid:?}");
+    assert!(
+        oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "unexpected HEAD oid: {oid:?}"
+    );
+    oid
 }
 
 #[test]
@@ -608,17 +617,15 @@ fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase
     assert!(!waiting.contains("no pull request"), "{waiting}");
 
     said(&lune(&owned.host, &first, &["flow", "abort"]));
-    eventually(
+    let after = eventually(
         "second polls its PR mid-rebase and checks the rebase instead of pausing as NoPullRequest",
         || {
             let log = logged(&owned.host);
-            if log.matches(&second_said("Flow paused")).count() <= pauses_before {
-                return None;
-            }
-            Some(said(&lune(&owned.host, &second, &["flow", "status"])))
+            let pauses_now = log.matches(&second_said("Flow paused")).count();
+            (pauses_now > pauses_before)
+                .then(|| said(&lune(&owned.host, &second, &["flow", "status"])))
         },
     );
-    let after = said(&lune(&owned.host, &second, &["flow", "status"]));
     assert!(
         after.contains("rebase state (.git/rebase-merge or rebase-apply) still remains"),
         "{after}"

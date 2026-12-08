@@ -451,7 +451,29 @@ fn status(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>) -> Stood {
 
 const HEAD_NAMES: [&str; 2] = ["rebase-merge/head-name", "rebase-apply/head-name"];
 
-const HEAD_NAME_BYTES_MAX: u64 = 4096;
+pub(crate) const HEAD_NAME_BYTES_MAX: u64 = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeBranch {
+    CheckedOut(Said),
+    Rebasing(Said),
+}
+
+impl WorktreeBranch {
+    pub(crate) fn name(&self) -> &Said {
+        match self {
+            WorktreeBranch::CheckedOut(branch) | WorktreeBranch::Rebasing(branch) => branch,
+        }
+    }
+}
+
+pub(crate) fn branch_or_rebasing(dir: &Dir) -> Result<Option<WorktreeBranch>, String> {
+    if let Some(branch) = branch(dir)? {
+        let branch = Said::new(branch).expect("git::branch returns a non-empty branch name");
+        return Ok(Some(WorktreeBranch::CheckedOut(branch)));
+    }
+    Ok(rebasing(dir)?.map(WorktreeBranch::Rebasing))
+}
 
 pub(crate) fn rebasing(dir: &Dir) -> Result<Option<Said>, String> {
     let asked = ["--git-path", HEAD_NAMES[0], "--git-path", HEAD_NAMES[1]];
