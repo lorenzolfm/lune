@@ -32,7 +32,7 @@ const GROW: &str = "\x1b[61;3u";
 
 const SHRINK: &str = "\x1b[45;3u";
 
-const MENU: &str = "\x1b[32;5u ";
+const MENU: &str = "\x1b[27u ";
 
 const PALETTE: &str = "\x1b[107;9u";
 
@@ -46,15 +46,15 @@ const LEGEND: &str = " /  Search";
 
 const WELCOMES: &str = "d d  close it";
 
-const CLOSE: &str = "\x1b[32;5u td";
+const CLOSE: &str = "\x1b[27u td";
 
-const WELCOME: &str = "\x1b[32;5u th";
+const WELCOME: &str = "\x1b[27u th";
 
-const REVIEW: &str = "\x1b[32;5u rd";
+const REVIEW: &str = "\x1b[27u rd";
 
-const PANES: &str = "\x1b[32;5u lp";
+const PANES: &str = "\x1b[27u lp";
 
-const TABS: &str = "\x1b[32;5u lt";
+const TABS: &str = "\x1b[27u lt";
 
 fn as_panes(owned: &Owned, window: &mut Window, folder: &Path) {
     window.send(PANES);
@@ -1352,6 +1352,7 @@ fn new_worktree_in_from_the_palette_picks_another_project_and_makes_its_worktree
 #[test]
 fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view() {
     const LOCK: &str = "\x1b[103;5u";
+    const CTRL_SPACE: &str = "\x1b[32;5u";
     const CTRL_A: &str = "\x1b[97;5u";
     const CTRL_B: &str = "\x1b[98;5u";
     const CTRL_J: &str = "\x1b[106;5u";
@@ -1396,13 +1397,13 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     window.send(&format!("'{}'\r", capture_script.display()));
     eventually("raw capture is armed", || ready.is_file().then_some(()));
     window.send(&format!(
-        "{ESC}{CTRL_A}{CTRL_B}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
+        "{CTRL_SPACE}{CTRL_A}{CTRL_B}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
     ));
     window.send(LOCK);
     eventually("Ctrl g locks the view", || {
         window.shows("☾ LOCKED").then_some(())
     });
-    window.send(&format!("{NORMAL}{ESC}{ALT_R}{ALT_U}{CTRL_V}"));
+    window.send(&format!("{CTRL_SPACE}{ESC}{ALT_R}{ALT_U}{CTRL_V}"));
     let hex = eventually("all 15 Insert and Locked bytes reached the program", || {
         fs::read_to_string(&capture).ok()
     });
@@ -1410,10 +1411,10 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     assert_eq!(
         bytes,
         [
-            "1b", "01", "02", "08", "0a", "0b", "0c", "11", "00", "1b", "1b", "72", "1b", "75",
+            "00", "01", "02", "08", "0a", "0b", "0c", "11", "00", "1b", "1b", "72", "1b", "75",
             "16"
         ],
-        "Esc, Ctrl a/b/h/j/k/l/q in Insert and Ctrl Space, Esc, Alt r, Alt u, Ctrl v in Locked reached the PTY: {hex}"
+        "Ctrl Space, Ctrl a/b/h/j/k/l/q in Insert and Ctrl Space, Esc, Alt r, Alt u, Ctrl v in Locked reached the PTY: {hex}"
     );
     window.send(ALT_A);
     assert!(!window.shows(MENU_SHOWS), "Alt a does nothing in Locked");
@@ -1435,7 +1436,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     });
 
     window.send(NORMAL);
-    eventually("Ctrl Space enters NORMAL", || {
+    eventually("Esc enters NORMAL", || {
         window.shows("☾ NORMAL").then_some(())
     });
     window.send(&format!("{CTRL_W}l"));

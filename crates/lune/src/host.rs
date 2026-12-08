@@ -6204,6 +6204,9 @@ impl App {
             if press_kind == PressKind::Repeat {
                 return dirty;
             }
+            if target == InsertTarget::Home && self.home().is_some_and(Home::turning) {
+                return self.key_to_session(key, now) | dirty;
+            }
             self.enter_normal(now);
             return true;
         }
@@ -16899,7 +16902,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn insert_passes_esc_and_ctrl_a_b_h_j_k_l_q_to_terminal_and_status_bar_shows_modes() {
+    fn insert_passes_ctrl_space_and_ctrl_a_b_h_j_k_l_q_to_terminal_and_esc_enters_normal() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
@@ -16932,7 +16935,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let _ = app.shown().take_unsent_keys();
 
         let forwarded = [
-            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Char(' '), KeyModifiers::CONTROL),
             (KeyCode::Char('a'), KeyModifiers::CONTROL),
             (KeyCode::Char('b'), KeyModifiers::CONTROL),
             (KeyCode::Char('h'), KeyModifiers::CONTROL),
@@ -16967,7 +16970,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
             painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"),
-            "Ctrl Space shows NORMAL"
+            "Esc shows NORMAL"
         );
 
         press_key(
@@ -17013,7 +17016,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         for (code, modifiers) in [
             NORMAL,
-            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Char(' '), KeyModifiers::CONTROL),
             dictation::KEY,
             aloud::KEY,
             aloud::STOPS,
@@ -17064,6 +17067,56 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         assert_eq!(app.shown().take_unsent_keys(), []);
+    }
+
+    #[test]
+    fn esc_on_turning_home_stops_turn_in_insert_and_on_idle_home_enters_normal() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        let _ = app.take_effects();
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        let turn = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => pending.turn(),
+            other => panic!("expected Effect::Ask, got {other:?}"),
+        };
+        assert!(app.home().unwrap().turning());
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert!(
+            matches!(
+                app.take_effects().as_slice(),
+                [Effect::CancelAsk(canceled)] if *canceled == turn
+            ),
+            "Esc stops a running home turn instead of leaving Insert"
+        );
+        assert!(!app.home().unwrap().turning());
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "Esc on an idle home enters Normal"
+        );
     }
 
     #[test]

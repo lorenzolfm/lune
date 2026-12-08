@@ -23,7 +23,7 @@ use crate::worktree::{cloned_as_wt, git};
 
 const UNFINISHED: i32 = 4;
 
-const MENU: &str = "\x1b[32;5u ";
+const MENU: &str = "\x1b[27u ";
 
 const ESC: &str = "\x1b[27u";
 

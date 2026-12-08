@@ -7,7 +7,7 @@ use crate::dictation;
 
 pub type Chord = (KeyCode, KeyModifiers);
 
-pub const NORMAL: Chord = (KeyCode::Char(' '), KeyModifiers::CONTROL);
+pub const NORMAL: Chord = (KeyCode::Esc, KeyModifiers::NONE);
 
 pub const LOCK: Chord = (KeyCode::Char('g'), KeyModifiers::CONTROL);
 
