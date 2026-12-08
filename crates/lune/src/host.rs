@@ -7638,7 +7638,7 @@ impl App {
                     "Asked::Show keeps Normal mode"
                 );
                 if let Navigated::Shown = navigated {
-                    self.sidebar.light_place(&on, &place);
+                    self.sidebar.light_place(&on, &place, wall);
                 }
             }
             Asked::Go { on, place } => {
@@ -20574,5 +20574,229 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
         assert_eq!(app.pane.side(), SplitSide::Sidebar);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
+    }
+
+    #[test]
+    fn search_enter_and_click_on_folded_seated_rows_unfold_and_light_chosen_row() {
+        use luned::api::{self, projects};
+        let made_at = Some(prost_types::Timestamp::default());
+        let terminal_row = |id: u32, folder: &str, command: &str| api::Terminal {
+            id: u64::from(id),
+            found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+            folder: folder.to_owned(),
+            command: Some(command.to_owned()),
+            ..api::Terminal::default()
+        };
+        let worktree_row =
+            |id: u64, name: &str, folder: &str, terminals: Vec<api::Terminal>| api::Worktree {
+                id,
+                name: name.to_owned(),
+                folder: folder.to_owned(),
+                seen: Some(api::worktree::Seen::Unread(())),
+                terminals,
+                arranged: Some(api::Arrangement::Tabs.into()),
+                ..api::Worktree::default()
+            };
+        let host = Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(projects::Kept {
+                    projects: vec![
+                        api::Project {
+                            id: 1,
+                            name: "lune".to_owned(),
+                            dir: "/w/lune".to_owned(),
+                            missing: false,
+                            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                                worktrees: vec![
+                                    worktree_row(
+                                        100,
+                                        "main",
+                                        "/w/lune/main",
+                                        vec![terminal_row(1, "/w/lune/main", "fish")],
+                                    ),
+                                    worktree_row(
+                                        200,
+                                        "feat",
+                                        "/w/lune/feat",
+                                        vec![
+                                            terminal_row(2, "/w/lune/feat", "alpha"),
+                                            terminal_row(3, "/w/lune/feat", "beta"),
+                                        ],
+                                    ),
+                                ],
+                                listing: None,
+                            })),
+                        },
+                        api::Project {
+                            id: 2,
+                            name: "other".to_owned(),
+                            dir: "/w/other".to_owned(),
+                            missing: false,
+                            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                                worktrees: vec![worktree_row(
+                                    400,
+                                    "feat-exact",
+                                    "/w/other/feat-exact",
+                                    vec![terminal_row(4, "/w/other/feat-exact", "zsh")],
+                                )],
+                                listing: None,
+                            })),
+                        },
+                    ],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        };
+
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        let main_worktree = WorktreeId::of(100).unwrap();
+        let feat_worktree = WorktreeId::of(200).unwrap();
+
+        app.go_worktree(&Machine::Local, feat_worktree, None, now.system);
+        let feat_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                feat_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(200, &[(2, 2), (3, 3)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        for key in [
+            KeyCode::Char('/'),
+            KeyCode::Char('b'),
+            KeyCode::Char('e'),
+            KeyCode::Char('t'),
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+        ] {
+            press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
+        }
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+            ),
+            "Enter on beta in search unfolds folded seated worktree and lights beta: {:?}",
+            app.sidebar.lit_place()
+        );
+        app.handle_at(
+            Event::Shown(
+                feat_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(200, &[(2, 2), (3, 3)], 3),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+            ),
+            "Laid keeps highlight on beta after folded-worktree search Enter: {:?}",
+            app.sidebar.lit_place()
+        );
+
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let main_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                main_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('k'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        for key in [
+            KeyCode::Char('/'),
+            KeyCode::Char('f'),
+            KeyCode::Char('e'),
+            KeyCode::Char('a'),
+            KeyCode::Char('t'),
+        ] {
+            press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
+        }
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::End,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(4)
+            ),
+            "search highlight sits on other before clicking lune/feat: {:?}",
+            app.sidebar.lit_place()
+        );
+        let feat_y = sidebar_row_y(&mut app, now, "feat");
+        let click_x = app.layout().sidebar.x + 8;
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: feat_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: feat_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.worktree().worktree == feat_worktree
+            ),
+            "clicking feat under folded seated project unfolds it and lights inside feat: {:?}",
+            app.sidebar.lit_place()
+        );
     }
 }

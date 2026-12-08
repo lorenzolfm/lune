@@ -4219,8 +4219,8 @@ impl Sidebar {
         });
     }
 
-    pub fn light_place(&mut self, on: &Machine, place: &Place) {
-        self.edit(|state| state.light_place(on, place));
+    pub fn light_place(&mut self, on: &Machine, place: &Place, wall: SystemTime) {
+        self.edit(|state| state.light_place(on, place, wall));
     }
 
     pub fn light_making(&mut self, menu: MenuId) {
@@ -5126,6 +5126,10 @@ impl SidebarState {
             self.has_keys(),
             "pending worktree focus requires sidebar focus"
         );
+        if !self.modes.is_idle() {
+            self.lit = Some(Lit::On(spot));
+            return;
+        }
         let resolved = match sitting {
             Sitting::Worktree {
                 worktree: seated,
@@ -6655,7 +6659,41 @@ impl SidebarState {
         self.stop_at(index)
     }
 
-    fn light_place(&mut self, on: &Machine, place: &Place) {
+    fn unfold_ancestors(&mut self, on: &Machine, place: &Place) -> bool {
+        let mut changed = self.folds.set(Fold::Machine(on), false) == FoldSet::Changed;
+        match place {
+            Place::Session(_) => {}
+            Place::Worktree(worktree) => {
+                changed |= self
+                    .folds
+                    .set(Fold::Project(on, worktree.project.id()), false)
+                    == FoldSet::Changed;
+            }
+            Place::View(view) => {
+                changed |= self
+                    .folds
+                    .set(Fold::Project(on, view.worktree.project.id()), false)
+                    == FoldSet::Changed;
+                changed |= self
+                    .folds
+                    .set(Fold::Worktree(on, view.worktree.worktree), false)
+                    == FoldSet::Changed;
+            }
+            Place::Sleeping(sleeping) => {
+                changed |= self
+                    .folds
+                    .set(Fold::Project(on, sleeping.worktree.project.id()), false)
+                    == FoldSet::Changed;
+                changed |= self
+                    .folds
+                    .set(Fold::Worktree(on, sleeping.worktree.worktree), false)
+                    == FoldSet::Changed;
+            }
+        }
+        changed
+    }
+
+    fn light_place(&mut self, on: &Machine, place: &Place, wall: SystemTime) {
         assert!(
             self.has_keys(),
             "light_place runs while the sidebar holds keys"
@@ -6665,8 +6703,17 @@ impl SidebarState {
             return;
         }
         let spot = Spot::on(on, place.clone());
-        let Some(at) = self.row_of(&spot) else {
-            return;
+        let at = if let Some(at) = self.row_of(&spot) {
+            at
+        } else {
+            if !self.unfold_ancestors(on, place) {
+                return;
+            }
+            self.rebuild(wall);
+            let Some(at) = self.row_of(&spot) else {
+                return;
+            };
+            at
         };
         if let Some(stop) = self.stop_at(at) {
             self.light_stop(stop);
@@ -7719,6 +7766,7 @@ impl SidebarState {
     }
 
     fn paste(&mut self, text: &str, wall: SystemTime) -> Asked {
+        self.clear_pending_worktree_focus();
         if let Some(Menu::Interactive(menu)) = self.open_mut()
             && menu.paste(text)
         {
@@ -10407,7 +10455,7 @@ impl SidebarState {
         if room < 3 || !self.has_keys() {
             return (lines, Spots::default());
         }
-        let (keys, spots) = menu::keyed(width, &[(Hint::Enter, "Go"), (Hint::Esc, "Close")]);
+        let (keys, spots) = menu::keyed(width, &[(Hint::Enter, "Show"), (Hint::Esc, "Close")]);
         let at = lines.len();
         lines.push(keys);
         (lines, spots.down(at))
@@ -17086,7 +17134,7 @@ mod tests {
     fn what_is_typed_shows_where_the_keys_were() {
         let mut sidebar = searched();
         let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
-        let keys = " <ENTER> - Go, <ESC> - Close";
+        let keys = " <ENTER> - Show, <ESC> - Close";
         type_in(&mut sidebar, "/");
         let rule = format!("─ Search {}", "─".repeat(22));
         assert_eq!(search_shown(&mut sidebar), [rule.as_str(), " _", keys]);
@@ -25687,7 +25735,7 @@ mod tests {
             },
             wall,
         );
-        sidebar.light_place(&Machine::Local, &fix_place);
+        sidebar.light_place(&Machine::Local, &fix_place, wall);
         assert_eq!(
             sidebar.pending_worktree_focus(),
             Some((Machine::Local, fix_id))
@@ -25723,7 +25771,7 @@ mod tests {
             },
             wall,
         );
-        sidebar.light_place(&Machine::Local, &fix_place);
+        sidebar.light_place(&Machine::Local, &fix_place, wall);
         assert_eq!(
             sidebar.pending_worktree_focus(),
             Some((Machine::Local, fix_id))
@@ -25770,7 +25818,7 @@ mod tests {
                 },
                 wall,
             );
-            sidebar.light_place(&Machine::Local, &fix_place);
+            sidebar.light_place(&Machine::Local, &fix_place, wall);
             assert_eq!(
                 sidebar.pending_worktree_focus(),
                 Some((Machine::Local, fix_id))
@@ -25796,5 +25844,16 @@ mod tests {
         collapsed.collapse(Rect::new(0, 0, 2, 14));
         assert_eq!(collapsed.pending_worktree_focus(), None);
         assert_eq!(lit_place(&collapsed), lit_before_collapse);
+
+        let mut pasted = two_worktrees();
+        arm(&mut pasted);
+        let lit_before_paste = lit_place(&pasted);
+        assert_eq!(
+            pasted.paste("https://github.com/lorenzolfm/lune/pull/99", wall),
+            Asked::Nothing
+        );
+        assert!(pasted.open().is_some(), "pasting a PR link opens a menu");
+        assert_eq!(pasted.pending_worktree_focus(), None);
+        assert_eq!(lit_place(&pasted), lit_before_paste);
     }
 }

@@ -727,6 +727,10 @@ fn ctrl_h_on_a_project_s_home_gives_the_sidebar_the_keys() {
     eventually("a click on work's row shows its home", || {
         window.shows(UNHOSTED).then_some(())
     });
+    window.send("i");
+    eventually("i on work's row enters Insert on its home", || {
+        window.shows("☾ INSERT").then_some(())
+    });
     window.send(&format!("{NORMAL}{RIGHT}{LEFT}?"));
     eventually("? in the sidebar shows its legend", || {
         window.shows(LEGEND).then_some(())
