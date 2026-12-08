@@ -306,7 +306,6 @@ pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
         State::Merged => (PrState::Merged, None),
         State::Closed => (PrState::Closed, None),
     };
-    let (pending, failed, passed) = checks.map_or((0, 0, 0), |c| (c.pending, c.failed, c.passed));
     PrSnapshot {
         url: pulled.pull_request.page,
         state,
@@ -314,9 +313,7 @@ pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
         base_name: pulled.base_name,
         mergeable: pulled.mergeable,
         merge_state: pulled.merge_state,
-        pending_checks: pending,
-        failed_checks: failed,
-        passed_checks: passed,
+        checks,
     }
 }
 

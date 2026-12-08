@@ -488,7 +488,15 @@ pub fn parse_rfc3339_utc(raw: &str) -> Option<SystemTime> {
     let (date, time_full) = without_z
         .split_once('T')
         .or_else(|| without_z.split_once('t'))?;
-    let (time, _frac) = time_full.split_once('.').unwrap_or((time_full, ""));
+    let time = match time_full.split_once('.') {
+        Some((time, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            time
+        }
+        None => time_full,
+    };
     let mut date_parts = date.split('-');
     let year: i64 = date_parts.next()?.parse().ok()?;
     let month: u32 = date_parts.next()?.parse().ok()?;
@@ -782,6 +790,8 @@ mod tests {
             "2026-13-01T00:00:00Z",
             "2026-07-06T24:00:00Z",
             "2026-07-06T07:50:32+02:00",
+            "2026-07-06T07:50:32.Z",
+            "2026-07-06T07:50:32.abcZ",
             "not-a-date",
         ] {
             assert_eq!(parse_rfc3339_utc(bad), None, "{bad:?}");

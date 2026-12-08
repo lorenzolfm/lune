@@ -1093,10 +1093,12 @@ fn a_pull_request_s_head_pushed_from_elsewhere_is_fetched_at_once() {
     let head = |dir: &Path| git_says(dir, &["rev-parse", "--verify", "HEAD"]);
     let page = "https://github.com/owner/repo/pull/7";
     let pull = |head: String, pending: usize| {
-        let check = json!({ "__typename": "StatusContext", "context": "ci", "state": "PENDING" });
+        let checks: Vec<_> = (0..pending)
+            .map(|i| json!({ "__typename": "StatusContext", "context": format!("ci-{i}"), "state": "PENDING" }))
+            .collect();
         json!({
             "number": 7, "state": "OPEN", "isDraft": false, "url": page, "headRefOid": head,
-            "statusCheckRollup": vec![check; pending],
+            "statusCheckRollup": checks,
         })
     };
     commit(&elsewhere, "one", "new\n");
@@ -1170,12 +1172,12 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
         ]
     ));
     let page = |number| format!("https://github.com/owner/repo/pull/{number}");
-    let run = |conclusion: &str| {
+    let run = |name: &str, conclusion: &str| {
         json!({
-            "__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": conclusion,
+            "__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion,
         })
     };
-    let rollup = json!([run("FAILURE"), run("SUCCESS"), { "__typename": "StatusContext",
+    let rollup = json!([run("clippy", "FAILURE"), run("test", "SUCCESS"), { "__typename": "StatusContext",
         "context": "ci", "state": "PENDING" }]);
     let main = json!({
         "number": 7, "state": "OPEN", "isDraft": false, "url": page(7),

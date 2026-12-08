@@ -228,7 +228,7 @@ fn host_of(url: &str) -> Option<&str> {
         .filter(|host| !host.is_empty())
 }
 
-fn parse(said: &[u8]) -> Result<Pulled, String> {
+pub(crate) fn parse(said: &[u8]) -> Result<Pulled, String> {
     let viewed: Viewed = serde_json::from_slice(said).map_err(|error| error.to_string())?;
     let rollup = checks::rolled_up(viewed.status_check_rollup);
     let statuses_pending = rollup.is_none_or(|rollup| rollup.statuses_pending);

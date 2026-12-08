@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 
-use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullPage};
+use lune_protocol::github::{Checks, PULL_PAGE_BYTES_MAX, PullPage};
 use lune_protocol::moonlight::{self, Rgb};
 use lune_protocol::said::Said;
 use lune_protocol::v1 as api;
@@ -1101,9 +1101,7 @@ pub struct PrSnapshot {
     pub base_name: String,
     pub mergeable: Mergeable,
     pub merge_state: MergeStateStatus,
-    pub pending_checks: u32,
-    pub failed_checks: u32,
-    pub passed_checks: u32,
+    pub checks: Option<Checks>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5280,6 +5278,15 @@ impl FlowRun {
         }
         self.mark_unknown_streak(None);
 
+        let Some(checks) = snapshot.checks else {
+            self.pause_land_wait(
+                PauseReason::ChecksFetchFailed,
+                "GitHub returned a check rollup that could not be read".to_owned(),
+                effects,
+            );
+            return;
+        };
+
         let stepped_turn = match turn {
             WaitTurn::InLine(ticket) => WaitTurn::Placed(ticket),
             other => other,
@@ -5294,13 +5301,11 @@ impl FlowRun {
             pr: snapshot.url.clone(),
             since_secs: stepped_turn.since_secs().unwrap_or(now_secs),
         };
-        let checks_empty = snapshot.pending_checks == 0
-            && snapshot.failed_checks == 0
-            && snapshot.passed_checks == 0;
+        let checks_empty = checks.pending == 0 && checks.failed == 0 && checks.passed == 0;
         let in_settle_window =
             !settle_skipped && checks_empty && waited_secs < self.policy.ci_settle_secs;
-        let wait_pending = snapshot.pending_checks > 0
-            && (self.policy.wait_for_all_checks || snapshot.failed_checks == 0);
+        let wait_pending =
+            checks.pending > 0 && (self.policy.wait_for_all_checks || checks.failed == 0);
 
         if needs_rebase {
             if may_take_turn {
@@ -5327,7 +5332,7 @@ impl FlowRun {
                 self.set_waiting_turn(WaitTurn::InLine(ticket_now));
                 return;
             }
-            if snapshot.failed_checks > 0 {
+            if checks.failed > 0 {
                 self.start_fix_checks(expected_head, snapshot.url, Some(ticket_now), effects);
                 return;
             }
@@ -5342,21 +5347,21 @@ impl FlowRun {
             if waited_secs >= CHECKS_WAIT_SECS_MAX {
                 let detail = format!(
                     "{} checks are still pending after {waited_secs}s",
-                    snapshot.pending_checks
+                    checks.pending
                 );
                 self.pause_land_wait(PauseReason::ChecksTimedOut, detail, effects);
             }
             return;
         }
 
-        if snapshot.failed_checks > 0 {
+        if checks.failed > 0 {
             let place = stepped_turn.ticket().cloned();
             self.start_fix_checks(expected_head, snapshot.url, place, effects);
             return;
         }
 
-        assert_eq!(snapshot.pending_checks, 0);
-        assert_eq!(snapshot.failed_checks, 0);
+        assert_eq!(checks.pending, 0);
+        assert_eq!(checks.failed, 0);
         match snapshot.merge_state {
             MergeStateStatus::Blocked(Blocker::ReviewRequired) => {
                 let detail = "the pull request needs an approving review".to_owned();
@@ -6744,9 +6749,11 @@ mod tests {
             base_name: "main".to_owned(),
             mergeable,
             merge_state,
-            pending_checks: pending,
-            failed_checks: failed,
-            passed_checks: passed,
+            checks: Some(Checks {
+                pending,
+                failed,
+                passed,
+            }),
         }
     }
 
