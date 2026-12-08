@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyModifiers, MouseEvent};
 use lune_domain::projects::{Dir, ProjectId};
 use lune_protocol::github::Mergeability;
 use lune_protocol::said::Said;
@@ -15,6 +15,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
+use crate::actions::PressedKey;
 use crate::ask::{self, Ask};
 use crate::cadence::Cadence;
 use crate::machines::Machine;
@@ -116,9 +117,17 @@ pub struct Key {
     pub project: ProjectId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Insert,
+    Normal,
+    Unfocused,
+}
+
 #[derive(Debug)]
 pub enum Keyed {
-    Nothing,
+    Ignored,
+    Changed,
     Send(ask::Pending),
     Cancel(ask::TurnId),
 }
@@ -305,66 +314,68 @@ impl Home {
 
     pub fn key(
         &mut self,
-        key: &KeyEvent,
+        key: &PressedKey,
         asks: &mut Option<ask::AskId>,
         turns: &mut Option<ask::TurnId>,
         picked: Harness,
     ) -> Keyed {
-        let bare = key.modifiers.is_empty();
-        match key.code {
+        let bare = key.modifiers().is_empty();
+        match key.code() {
             KeyCode::Up if bare => {
                 self.step_up();
-                Keyed::Nothing
+                Keyed::Changed
             }
             KeyCode::Down if bare => {
                 self.step_down();
-                Keyed::Nothing
+                Keyed::Changed
             }
             KeyCode::Tab if bare => {
                 self.mark();
                 self.step_down();
-                Keyed::Nothing
+                Keyed::Changed
             }
-            KeyCode::BackTab if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
+            KeyCode::BackTab if key.modifiers().difference(KeyModifiers::SHIFT).is_empty() => {
                 self.mark();
                 self.step_up();
-                Keyed::Nothing
+                Keyed::Changed
             }
             _ => self.prompt(key, asks, turns, picked),
         }
     }
 
+    pub fn stop_turn(&mut self, asks: &mut Option<ask::AskId>) -> Option<ask::TurnId> {
+        let Named::As { ask, .. } = &mut self.named else {
+            return None;
+        };
+        let stopped_turn = ask.turning_turn()?;
+        let stopped = ask.number();
+        let next = ask::AskId::next(*asks);
+        *asks = Some(next);
+        ask.stop(next);
+        assert!(ask.number() > stopped, "stopping advances the ask number");
+        assert!(!ask.turning(), "stopping clears the active turn");
+        Some(stopped_turn)
+    }
+
     fn prompt(
         &mut self,
-        key: &KeyEvent,
+        key: &PressedKey,
         asks: &mut Option<ask::AskId>,
         turns: &mut Option<ask::TurnId>,
         picked: Harness,
     ) -> Keyed {
-        let Named::As { name, dir, ask } = &mut self.named else {
-            return Keyed::Nothing;
+        let Named::As { ask, .. } = &mut self.named else {
+            return Keyed::Ignored;
         };
-        match (ask.key(key), ask.turning_turn()) {
-            (ask::Keyed::Send, _) => ask
+        match ask.key_docked(key) {
+            ask::DockedKeyed::Ignored => Keyed::Ignored,
+            ask::DockedKeyed::Changed => Keyed::Changed,
+            ask::DockedKeyed::Send => ask
                 .prepare_turn(turns, self.marked.clone(), picked)
-                .map_or(Keyed::Nothing, Keyed::Send),
-            (ask::Keyed::Close | ask::Keyed::Interrupt, Some(stopped_turn)) => {
-                let stopped = ask.number();
-                let next = ask::AskId::next(*asks);
-                *asks = Some(next);
-                ask.stop(next);
-                assert!(ask.number() > stopped, "stopping advances the ask number");
-                assert!(!ask.turning(), "stopping clears the active turn");
-                Keyed::Cancel(stopped_turn)
+                .map_or(Keyed::Changed, Keyed::Send),
+            ask::DockedKeyed::Interrupt => {
+                self.stop_turn(asks).map_or(Keyed::Ignored, Keyed::Cancel)
             }
-            (ask::Keyed::Close, None) => {
-                let next = ask::AskId::next(*asks);
-                *asks = Some(next);
-                *ask = Ask::homed(next, &self.on, dir, name);
-                self.marked.clear();
-                Keyed::Nothing
-            }
-            (ask::Keyed::Nothing | ask::Keyed::Interrupt, _) => Keyed::Nothing,
         }
     }
 
@@ -437,7 +448,13 @@ impl Home {
         }
     }
 
-    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, wall: SystemTime) -> Cadence {
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        focus: Focus,
+        wall: SystemTime,
+    ) -> Cadence {
         let mut cadence = Cadence::default();
         for y in area.top()..area.bottom() {
             for x in area.left()..area.right() {
@@ -450,7 +467,7 @@ impl Home {
             self.unshown();
             return cadence;
         }
-        let hints = self.hints();
+        let hints = self.hints(focus);
         let on = &self.on;
         let Named::As { dir, ask, .. } = &mut self.named else {
             self.draw_lists(buffer, area);
@@ -462,7 +479,8 @@ impl Home {
             Machine::Local => sidebar::short_cwd(dir.as_str()),
             Machine::Remote(on) => format!("{} on {on}", sidebar::short_cwd(dir.as_str())),
         };
-        let (rows, ask_cadence) = ask.draw_docked(buffer, area, most, &right, &hints, wall);
+        let cursor = focus == Focus::Insert;
+        let (rows, ask_cadence) = ask.draw_docked(buffer, area, most, &right, &hints, cursor, wall);
         assert!(rows <= area.height, "docked ask height fits in home area");
         cadence.merge(ask_cadence);
         let lists = Rect::new(area.x, area.y, area.width, area.height - rows);
@@ -470,20 +488,21 @@ impl Home {
         cadence
     }
 
-    fn hints(&self) -> Vec<(Hint, &'static str)> {
-        if self.turning() {
-            return vec![
+    fn hints(&self, focus: Focus) -> Vec<(Hint, &'static str)> {
+        match focus {
+            Focus::Unfocused => Vec::new(),
+            Focus::Normal => vec![(Hint::Char('i'), "Insert"), (Hint::Space, "Menu")],
+            Focus::Insert if self.turning() => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Tab, "Mark"),
                 (Hint::Esc, "Stop"),
-            ];
+            ],
+            Focus::Insert => vec![
+                (Hint::Moves, "Move"),
+                (Hint::Tab, "Mark"),
+                (Hint::Enter, "Send"),
+            ],
         }
-        vec![
-            (Hint::Moves, "Move"),
-            (Hint::Tab, "Mark"),
-            (Hint::Enter, "Send"),
-            (Hint::Esc, "Start over"),
-        ]
     }
 
     fn draw_lists(&self, buffer: &mut Buffer, area: Rect) {
@@ -872,28 +891,15 @@ mod tests {
     fn press(home: &mut Home, code: KeyCode) {
         let mut asks = Some(ask::AskId::of(1));
         let mut turns = None;
-        let _ = home.key(
-            &KeyEvent::from(code),
-            &mut asks,
-            &mut turns,
-            Harness::ClaudeCode,
-        );
+        let pressed =
+            PressedKey::parse(crossterm::event::KeyEvent::from(code)).expect("test key is a press");
+        let _ = home.key(&pressed, &mut asks, &mut turns, Harness::ClaudeCode);
     }
 
-    fn start_over(home: &mut Home, asks: &mut Option<ask::AskId>) {
-        let mut turns = None;
-        let _ = home.key(
-            &KeyEvent::from(KeyCode::Esc),
-            asks,
-            &mut turns,
-            Harness::ClaudeCode,
-        );
-    }
-
-    fn shown(home: &mut Home, width: u16, height: u16) -> Vec<String> {
+    fn shown_with(home: &mut Home, width: u16, height: u16, focus: Focus) -> Vec<String> {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
-        home.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        home.draw(&mut buffer, area, focus, SystemTime::UNIX_EPOCH);
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != " ") {
             assert!(moonlight::all().contains(&cell.fg) || cell.fg == ratatui::style::Color::Reset);
         }
@@ -905,6 +911,10 @@ mod tests {
             })
             .map(|line| line.trim_end().to_owned())
             .collect()
+    }
+
+    fn shown(home: &mut Home, width: u16, height: u16) -> Vec<String> {
+        shown_with(home, width, height, Focus::Insert)
     }
 
     #[test]
@@ -949,7 +959,7 @@ mod tests {
             [
                 "┌─ Ask ─────────────────────────────────────────── w/lune ─┐",
                 "│ › _                                                      │",
-                "│ <↓↑> Move  <TAB> Mark  <ENTER> Send  <ESC> Start over    │",
+                "│ <↓↑> - Move, <TAB> - Mark, <ENTER> - Send                │",
                 "└──────────────────────────────────────────────────────────┘",
             ]
         );
@@ -1234,41 +1244,103 @@ mod tests {
     }
 
     #[test]
-    fn esc_starts_the_talk_over_and_forgets_the_marks_and_ctrl_c_with_no_turn_does_not() {
+    fn esc_and_ctrl_c_with_no_turn_keep_the_talk_and_marks() {
+        use crossterm::event::{KeyEvent, KeyEventKind};
+
         let (mut home, now) = (home(), Instant::now());
         home.listed(Ok(listed()), now);
         press(&mut home, KeyCode::Tab);
         press(&mut home, KeyCode::Char('x'));
         let mut asks = Some(ask::AskId::of(1));
         let mut turns = None;
-        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let _ = home.key(&interrupt, &mut asks, &mut turns, Harness::ClaudeCode);
-        assert_eq!(
-            (asks, home.marked.iter().count()),
-            (Some(ask::AskId::of(1)), 1),
-            "Ctrl c stops a turn, and there is none"
-        );
-        assert!(home.ask_numbered(ask::AskId::of(1)).is_some());
-        assert!(
-            shown(&mut home, 60, 14).contains(
+        for event in [
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::SHIFT, KeyEventKind::Repeat),
+        ] {
+            let key = PressedKey::parse(event).expect("test key is not a release");
+            let keyed = home.key(&key, &mut asks, &mut turns, Harness::ClaudeCode);
+            assert!(matches!(keyed, Keyed::Ignored), "{key:?} -> {keyed:?}");
+            assert_eq!(
+                (asks, home.marked.iter().count()),
+                (Some(ask::AskId::of(1)), 1),
+                "{key:?} keeps the idle home's ask and marks"
+            );
+            assert!(home.ask_numbered(ask::AskId::of(1)).is_some());
+            assert!(shown(&mut home, 60, 14).contains(
                 &"│ › x_                                                     │".to_owned()
-            )
-        );
-        start_over(&mut home, &mut asks);
+            ));
+        }
+    }
+
+    #[test]
+    fn turning_home_ignores_esc_and_repeats_and_stops_on_stop_turn_or_ctrl_c_press() {
+        use crossterm::event::{KeyEvent, KeyEventKind};
+
+        let mut home = home();
+        let mut asks = Some(ask::AskId::of(1));
+        let mut turns = None;
+        let turn = home
+            .ask_numbered(ask::AskId::of(1))
+            .expect("named home holds ask")
+            .in_a_turn(Harness::ClaudeCode, None);
+        for event in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::SHIFT, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Repeat,
+            ),
+        ] {
+            let key = PressedKey::parse(event).expect("test key is not a release");
+            let keyed = home.key(&key, &mut asks, &mut turns, Harness::ClaudeCode);
+            assert!(matches!(keyed, Keyed::Ignored), "{key:?} -> {keyed:?}");
+            assert_eq!(home.turning_ask_turn(), Some(turn));
+        }
+
+        assert_eq!(home.stop_turn(&mut asks), Some(turn));
+        assert!(!home.turning());
+        assert_eq!(asks, Some(ask::AskId::of(2)));
+        assert_eq!(home.stop_turn(&mut asks), None);
+
+        let second = home
+            .ask_numbered(ask::AskId::of(2))
+            .expect("stopped home advances ask id")
+            .in_a_turn(Harness::ClaudeCode, None);
+        let interrupt = PressedKey::parse(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .expect("Ctrl+c is a press");
+        assert!(matches!(
+            home.key(&interrupt, &mut asks, &mut turns, Harness::ClaudeCode),
+            Keyed::Cancel(canceled) if canceled == second
+        ));
+        assert!(!home.turning());
+    }
+
+    #[test]
+    fn normal_focus_on_home_hides_prompt_cursor_and_shows_normal_hints() {
+        let (mut home, now) = (home(), Instant::now());
+        home.listed(Ok(listed()), now);
+        press(&mut home, KeyCode::Char('x'));
         assert_eq!(
-            asks,
-            Some(ask::AskId::of(2)),
-            "a new talk takes the next number"
+            shown_with(&mut home, 60, 14, Focus::Normal)[10..],
+            [
+                "┌─ Ask ─────────────────────────────────────────── w/lune ─┐",
+                "│ › x                                                      │",
+                "│ <i> - Insert, <SPACE> - Menu                             │",
+                "└──────────────────────────────────────────────────────────┘",
+            ]
         );
-        assert_eq!(home.marked, Marked::default());
-        assert!(
-            home.ask_numbered(ask::AskId::of(1)).is_none()
-                && home.ask_numbered(ask::AskId::of(2)).is_some()
-        );
-        assert!(
-            shown(&mut home, 60, 14).contains(
-                &"│ › _                                                      │".to_owned()
-            )
+        assert_eq!(
+            shown_with(&mut home, 60, 14, Focus::Unfocused)[10..],
+            [
+                "┌─ Ask ─────────────────────────────────────────── w/lune ─┐",
+                "│ › x                                                      │",
+                "│                                                          │",
+                "└──────────────────────────────────────────────────────────┘",
+            ]
         );
     }
 
@@ -1294,7 +1366,7 @@ mod tests {
         asked.heard(turn, ask::Heard::Ended(Ok(())));
         let area = Rect::new(10, 0, 50, 16);
         let mut buffer = Buffer::empty(area);
-        home.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         let left = MouseButton::Left;
         assert_eq!(
             home.mouse(event(MouseEventKind::Down(left), 12, 0)),
@@ -1328,7 +1400,7 @@ mod tests {
         assert_eq!(&*excerpt, "Ready to merge #524.");
 
         let mut redrawn = Buffer::empty(area);
-        home.draw(&mut redrawn, area, SystemTime::UNIX_EPOCH);
+        home.draw(&mut redrawn, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         assert!(
             redrawn[(start_x, answer_y)]
                 .modifier
@@ -1341,7 +1413,7 @@ mod tests {
         );
         home.unsweep();
         let mut cleared = Buffer::empty(area);
-        home.draw(&mut cleared, area, SystemTime::UNIX_EPOCH);
+        home.draw(&mut cleared, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         assert!(
             !cleared[(start_x, answer_y)]
                 .modifier
@@ -1378,7 +1450,7 @@ mod tests {
         );
         let area = Rect::new(0, 0, 90, 10);
         let mut buffer = Buffer::empty(area);
-        home.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        home.draw(&mut buffer, area, Focus::Insert, SystemTime::UNIX_EPOCH);
         let line = |y: u16| {
             let text: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
             text.trim_end().to_owned()
@@ -1404,7 +1476,12 @@ mod tests {
         );
         let narrow = Rect::new(0, 0, 45, 10);
         let mut narrow_buffer = Buffer::empty(narrow);
-        home.draw(&mut narrow_buffer, narrow, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut narrow_buffer,
+            narrow,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+        );
         let narrow_line: String = (0..narrow.width)
             .map(|x| narrow_buffer[(x, 3)].symbol())
             .collect();
@@ -1416,7 +1493,12 @@ mod tests {
 
         let tight = Rect::new(0, 0, 48, 10);
         let mut tight_buffer = Buffer::empty(tight);
-        home.draw(&mut tight_buffer, tight, SystemTime::UNIX_EPOCH);
+        home.draw(
+            &mut tight_buffer,
+            tight,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+        );
         let tight_line: String = (0..tight.width)
             .map(|x| tight_buffer[(x, 3)].symbol())
             .collect();

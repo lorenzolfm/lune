@@ -40,7 +40,7 @@ use crate::host::{Host, PATIENT, Slot, Waits, folder_in, script, side_by_side, s
 use crate::own::{self, Owned, OwnedMux};
 use crate::projects::{self, asked, command, kept, project, running, worktree};
 use crate::remote::{FakeSsh, hosts, reached, skills_on};
-use crate::starts::{Window, directory, makes_shells, mouse, projects_of};
+use crate::starts::{MENU, Window, directory, makes_shells, mouse, projects_of};
 use crate::worktree::{cloned_as_wt, git, worktree_added};
 
 const WAITS: [&str; 2] = ["sleep", "600"];
@@ -3222,7 +3222,7 @@ fn lune_shows_another_machine_s_worktree_types_there_and_opens_a_terminal_beside
         let held = worktrees.find(|it| it.id == worktree);
         held.map_or(0, |it| it.terminals.len())
     };
-    window.send("\x1b[32;5u ");
+    window.send(MENU);
     window.spot_of("Terminal");
     window.send("to");
     eventually("t o opens a terminal beside it, there", || {

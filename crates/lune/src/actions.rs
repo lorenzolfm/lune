@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::FlowControl;
 use luned::skills::NameRef;
 
@@ -7,7 +7,69 @@ use crate::dictation;
 
 pub type Chord = (KeyCode, KeyModifiers);
 
-pub const NORMAL: Chord = (KeyCode::Char(' '), KeyModifiers::CONTROL);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PressKind {
+    Press,
+    Repeat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressedKey {
+    event: KeyEvent,
+    kind: PressKind,
+}
+
+impl PressedKey {
+    #[must_use]
+    pub fn press(code: KeyCode, modifiers: KeyModifiers) -> PressedKey {
+        PressedKey {
+            event: KeyEvent::new(code, modifiers),
+            kind: PressKind::Press,
+        }
+    }
+
+    #[must_use]
+    pub fn parse(event: KeyEvent) -> Option<PressedKey> {
+        let kind = match event.kind {
+            KeyEventKind::Press => PressKind::Press,
+            KeyEventKind::Repeat => PressKind::Repeat,
+            KeyEventKind::Release => return None,
+        };
+        Some(PressedKey { event, kind })
+    }
+
+    #[must_use]
+    pub const fn chord(&self) -> Chord {
+        (self.event.code, self.event.modifiers)
+    }
+
+    #[must_use]
+    pub const fn code(&self) -> KeyCode {
+        self.event.code
+    }
+
+    #[must_use]
+    pub const fn modifiers(&self) -> KeyModifiers {
+        self.event.modifiers
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> PressKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn is_press(&self) -> bool {
+        matches!(self.kind, PressKind::Press)
+    }
+
+    #[must_use]
+    pub const fn event(&self) -> &KeyEvent {
+        &self.event
+    }
+}
+
+pub const NORMAL: Chord = (KeyCode::Esc, KeyModifiers::NONE);
 
 pub const LOCK: Chord = (KeyCode::Char('g'), KeyModifiers::CONTROL);
 

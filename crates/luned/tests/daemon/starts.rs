@@ -29,15 +29,24 @@ use crate::own::Owned;
 use crate::projects::{project, worktree};
 use crate::worktree::{cloned_as_wt, git, worktree_added};
 
+macro_rules! from_normal {
+    ($keys:literal) => {
+        concat!("\x1b[27u", $keys)
+    };
+}
+pub(crate) use from_normal;
+
 pub const UNSHOWN: &str = "No worktree to show yet.";
 
-pub const NORMAL: &str = "\x1b[32;5u";
+pub const NORMAL: &str = from_normal!("");
 
-pub const SPLIT: &str = "\x1b[32;5u to";
+pub const MENU: &str = from_normal!(" ");
+
+pub const SPLIT: &str = from_normal!(" to");
 
 const NO_BUS: &str = "no notifications:";
 
-const DISMISS_NOTICE: &str = "\x1b[32;5u nxi";
+const DISMISS_NOTICE: &str = from_normal!(" nxi");
 
 const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
 
@@ -575,7 +584,7 @@ fn a_new_worktree_on_a_view_in_a_folder_of_a_project_shows_that_folder_in_the_pr
     });
     window.send(CD_FEAT);
     window.seated("work/feat");
-    window.send("\x1b[32;5u wnfeat\r");
+    window.send(from_normal!(" wnfeat\r"));
     eventually("lune shows feat", || shown(&owned, &feat));
     let projects = projects_of(&owned);
     let folders: Vec<(&str, Vec<&str>)> = projects
@@ -761,7 +770,7 @@ fn q_in_the_sidebar_quits_lune_and_its_terminal_runs_on_for_the_next_one() {
     eventually("the terminal runs what was typed", || {
         window.shows("before-42").then_some(())
     });
-    window.send("\x1b[32;5u\x1b[104;5u");
+    window.send(&format!("{NORMAL}\x1b[104;5u"));
     eventually("Ctrl h reaches the sidebar", || {
         window.shows("? keys").then_some(())
     });
@@ -1016,7 +1025,7 @@ fn super_shift_t_in_lune_revives_a_closed_view() {
         window.cursor().is_some().then_some(())
     });
 
-    window.send("\x1b[32;5u ");
+    window.send(MENU);
     eventually("menu opens over the view", || {
         (window.shows("t  Terminal ▸") && window.shows("w  Worktree ▸")).then_some(())
     });
