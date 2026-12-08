@@ -5,15 +5,16 @@ use std::process::{Command, Output, Stdio};
 use crate::host::{LUNED, Vars};
 
 pub fn git(dir: &Path, args: &[&str]) {
+    assert!(
+        !dir.as_os_str().is_empty(),
+        "worktree::git requires a directory"
+    );
+    assert!(
+        !args.is_empty(),
+        "worktree::git requires at least one argument"
+    );
     let mut git = Command::new("git");
-    for repository in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
-        git.env_remove(repository);
-    }
+    luned::local_git(&mut git);
     git.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([

@@ -113,14 +113,7 @@ fn git_at(dir: &Path, args: &[&str]) -> Command {
     assert!(!dir.as_os_str().is_empty(), "git_at requires a directory");
     assert!(!args.is_empty(), "git_at requires at least one argument");
     let mut git = Command::new("git");
-    for repository in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
-        git.env_remove(repository);
-    }
+    luned::local_git(&mut git);
     git.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([

@@ -108,14 +108,6 @@
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
       cachedPathsMax = 32;
-      allCiCacheGroups = [
-        "toolchain"
-        "checks"
-        "release"
-        "lint-linux"
-        "lint-cross"
-        "ios"
-      ];
 
       build =
         system:
@@ -734,7 +726,8 @@
           ciCacheHelper = import ./nix/ci-cache.nix {
             inherit pkgs system;
             root = ./.;
-            allGroupNames = allCiCacheGroups;
+            groupsBySystem = ciCacheGroupsBySystem;
+            allSystemsCiCache = allCiCache;
             rawGroups = {
               toolchain = [
                 toolchain
@@ -954,7 +947,7 @@
           ) rawCachedPaths cachedChecksList;
 
           cachedCheck = markerCheck "lune-cached" { } (
-            builtins.seq (builtins.deepSeq cachedPaths (builtins.deepSeq ciCache null)) ''
+            builtins.seq (builtins.deepSeq cachedPaths (builtins.deepSeq allCiCache null)) ''
               touch "$out"
             ''
           );
@@ -1062,6 +1055,8 @@
         };
 
       bySystem = nixpkgs.lib.genAttrs systems build;
+      allCiCache = nixpkgs.lib.mapAttrs (_: built: built.ciCache) bySystem;
+      ciCacheGroupsBySystem = nixpkgs.lib.mapAttrs (_: groups: builtins.attrNames groups) allCiCache;
     in
     {
       inherit ciRunners;
@@ -1085,6 +1080,6 @@
 
       cached = nixpkgs.lib.mapAttrs (_: built: built.cachedPaths) bySystem;
 
-      ciCache = nixpkgs.lib.mapAttrs (_: built: built.ciCache) bySystem;
+      ciCache = allCiCache;
     };
 }

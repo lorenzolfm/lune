@@ -271,7 +271,10 @@ let
   ]
   ++ map (dir: "crates/${dir}") closure.dirs;
 
-  requiredFiles = cargoBuildFiles ++ [ "nix/ios.nix" ];
+  requiredFiles = cargoBuildFiles ++ [
+    "nix/ci-cache.nix"
+    "nix/ios.nix"
+  ];
 
   requiredRegistryCacheFiles = [ "Cargo.lock" ];
 

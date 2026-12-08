@@ -57,6 +57,18 @@ impl<'a> Vars<'a> {
     pub fn command(self, program: &str) -> Command {
         const GIT_CONFIG_OVERRIDES: [(&str, &str); 2] =
             [("maintenance.auto", "false"), ("core.fsync", "none")];
+        const _: () = {
+            let mut i = 0;
+            while i < GIT_CONFIG_OVERRIDES.len() {
+                let (key, value) = GIT_CONFIG_OVERRIDES[i];
+                assert!(!key.is_empty(), "git config override key must not be empty");
+                assert!(
+                    !value.is_empty(),
+                    "git config override value must not be empty"
+                );
+                i += 1;
+            }
+        };
         assert!(!program.is_empty(), "Vars::command requires a program");
         let mut command = Command::new(program);
         let names = [
@@ -104,11 +116,6 @@ impl<'a> Vars<'a> {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         for (index, (key, value)) in GIT_CONFIG_OVERRIDES.iter().enumerate() {
-            assert!(!key.is_empty(), "git config override key must not be empty");
-            assert!(
-                !value.is_empty(),
-                "git config override value must not be empty"
-            );
             command
                 .env(format!("GIT_CONFIG_KEY_{index}"), key)
                 .env(format!("GIT_CONFIG_VALUE_{index}"), value);
