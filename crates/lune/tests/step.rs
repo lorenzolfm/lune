@@ -1475,15 +1475,146 @@ fn review_only_step_refuses_to_spawn_when_worktree_path_cannot_be_guarded() {
 }
 
 #[test]
-fn review_guard_shim_fails_closed_when_shim_dir_is_unknown() {
+fn review_guard_shim_rejects_missing_empty_relative_and_symlinked_shim_dirs() {
+    for bad_args in [
+        &["_review-guard", "git", "status"][..],
+        &["_review-guard", "--shim-dir", "", "git", "status"],
+        &[
+            "_review-guard",
+            "--shim-dir",
+            "relative/dir",
+            "git",
+            "status",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+            .env_remove("LUNE_REVIEW_GUARD_DIR")
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "expected failure for {bad_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "must not panic for {bad_args:?}: {stderr}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let guard_dir = dir.path().join("guard");
+    let alias_dir = dir.path().join("alias-bin");
+    let real_bin = dir.path().join("real-bin");
+    fs::create_dir_all(&guard_dir).unwrap();
+    fs::create_dir_all(&alias_dir).unwrap();
+    fs::create_dir_all(&real_bin).unwrap();
+
+    write_script(&guard_dir, "gh", "#!/bin/sh\necho shim-loop >&2\nexit 99\n");
+    std::os::unix::fs::symlink(guard_dir.join("gh"), alias_dir.join("gh")).unwrap();
+    write_script(&real_bin, "gh", "#!/bin/sh\necho real-gh-ok\n");
+
+    let joined_path = std::env::join_paths([&alias_dir, &guard_dir, &real_bin]).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_lune"))
-        .env_remove("LUNE_REVIEW_GUARD_DIR")
-        .args(["_review-guard", "git", "status"])
+        .env("PATH", joined_path)
+        .args(["_review-guard", "--shim-dir"])
+        .arg(&guard_dir)
+        .args(["gh", "version"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("shim directory is unknown"), "{stderr}");
+    assert!(
+        output.status.success(),
+        "symlinked shim in PATH should be skipped cleanly:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "real-gh-ok");
+}
+
+#[test]
+fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirectory() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    let failure_out = dir.path().join("failure.json");
+    fs::create_dir_all(&bin).unwrap();
+    let (_origin, worktree, _head) = init_git_worktree_with_origin(dir.path());
+    let subdir = worktree.join("nested");
+    fs::create_dir_all(&subdir).unwrap();
+    let ran_marker = dir.path().join("subdir-agent-ran");
+
+    write_script(
+        &bin,
+        "claude",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran_marker.display()),
+    );
+
+    let subdir_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .current_dir(&subdir)
+        .env("PATH", path_with_front(&bin))
+        .env("HOME", dir.path())
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--prompt",
+            "audit",
+            "--review-only",
+            "--failure-out",
+        ])
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!subdir_out.status.success());
+    assert!(!ran_marker.exists());
+    let failure = luned::flows::store::read_step_failure(&failure_out)
+        .unwrap()
+        .expect("subdirectory refusal writes failure record");
+    assert!(
+        failure.to_string().contains("not the git worktree root"),
+        "{failure}"
+    );
+
+    let _ = fs::remove_file(&failure_out);
+    write_script(
+        &bin,
+        "claude",
+        "#!/bin/sh\n\
+         printf 'tampered\\n' >> retry.rs\n\
+         printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'\n\
+         printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'\n",
+    );
+
+    let tampered_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .current_dir(&worktree)
+        .env("PATH", path_with_front(&bin))
+        .env("HOME", dir.path())
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--prompt",
+            "audit",
+            "--review-only",
+            "--failure-out",
+        ])
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!tampered_out.status.success());
+    let failure = luned::flows::store::read_step_failure(&failure_out)
+        .unwrap()
+        .expect("post-step worktree mutation writes failure record");
+    assert!(
+        failure
+            .to_string()
+            .contains("modified files in the repository worktree"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -1491,7 +1622,7 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
     let dir = tempfile::tempdir().unwrap();
     let worktree = dir.path().join("worktree");
     let outside = dir.path().join("outside");
-    fs::create_dir_all(&worktree).unwrap();
+    fs::create_dir_all(worktree.join("subdir")).unwrap();
     fs::create_dir_all(&outside).unwrap();
 
     let dangling = outside.join("escape.rs");
@@ -1510,14 +1641,35 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         (&["diff", "main..HEAD"], true),
         (&["status", "--porcelain"], true),
         (&["branch", "--merged", "main"], true),
+        (&["branch", "-v"], true),
+        (&["branch", "--list", "feature/*"], true),
+        (&["remote", "-v"], true),
+        (&["remote", "-v", "show", "origin"], true),
+        (&["hash-object", "-t", "blob", "Cargo.toml"], true),
         (&["--config-env", "color.ui=COLOR_VAR", "diff"], true),
         (&["--config-env=color.ui=COLOR_VAR", "diff"], true),
         (&["version"], true),
         (&["commit", "-m", "nope"], false),
+        (&["branch", "-v", "new-branch"], false),
+        (&["branch", "-a", "-Df", "main"], false),
+        (&["branch", "-uorigin/main"], false),
+        (&["branch", "--delete-merged", "main"], false),
         (&["branch", "--merged", "-D", "main"], false),
         (&["branch", "--contains", "-f", "x"], false),
+        (
+            &["remote", "-v", "add", "evil", "https://example.com"],
+            false,
+        ),
+        (&["remote", "-v", "remove", "origin"], false),
+        (&["remote", "--verbose", "update"], false),
+        (&["hash-object", "-w", "Cargo.toml"], false),
+        (&["hash-object", "-wt", "blob", "Cargo.toml"], false),
+        (&["grep", "-O", "sh", "foo"], false),
         (&["--config-env", "core.pager=evil", "diff"], false),
         (&["--config-env=core.pager=evil", "diff"], false),
+        (&["-c", "gpg.program=sh", "verify-commit", "HEAD"], false),
+        (&["-c", "diff.rs.textconv=sh", "diff"], false),
+        (&["--exec-path=/tmp/evil", "status"], false),
         (&["config", "--list", "--file=/tmp/evil"], false),
         (&["config", "--list", "-f/tmp/evil"], false),
         (&["version", "--output=retry.rs"], false),
@@ -1529,6 +1681,10 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
             true,
         ),
         (&["api", "-XHEAD", "repos/acme/widget/pulls/42"], true),
+        (
+            &["api", "-i", "--paginate", "repos/acme/widget/pulls/42"],
+            true,
+        ),
         (&["pr", "review", "42", "--approve"], false),
         (
             &["api", "repos/acme/widget/pulls/42/reviews", "--method=POST"],
@@ -1543,7 +1699,35 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
             ],
             false,
         ),
+        (
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
+                "-if",
+                "body=hi",
+            ],
+            false,
+        ),
+        (
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
+                "-iF",
+                "body=@x",
+            ],
+            false,
+        ),
+        (
+            &["api", "repos/acme/widget/pulls/42/reviews", "-iX", "POST"],
+            false,
+        ),
+        (
+            &["api", "repos/acme/widget/pulls/42/reviews", "-iXDELETE"],
+            false,
+        ),
         (&["api", "graphql"], false),
+        (&["api", "/graphql"], false),
+        (&["api", "https://api.github.com/graphql"], false),
     ];
 
     for (args, expected_allowed) in git_cases {
@@ -1591,6 +1775,17 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         { toolName: "write", input: { path: dangling } },
         { toolName: "bash", input: { command: `echo hack > ${dangling}` } },
         { toolName: "write", input: { path: loopA } },
+        { toolName: "unknown_tool", input: {} },
+        { toolName: "bash", input: { command: "cd subdir && echo hack > ../retry.rs" } },
+        { toolName: "bash", input: { command: "cd subdir && rm ../retry.rs" } },
+        { toolName: "bash", input: { command: "env -C subdir rm ../retry.rs" } },
+        { toolName: "bash", input: { command: "echo hack >& retry.rs" } },
+        { toolName: "bash", input: { command: "sh -euc 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "bash -xc 'git commit -m hack'" } },
+        { toolName: "bash", input: { command: "echo 'rm retry.rs' | sh" } },
+        { toolName: "bash", input: { command: "eval 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "d=worktree; echo hack > ../$d/retry.rs" } },
+        { toolName: "bash", input: { command: "rm -- -retry.rs" } },
         { toolName: "bash", input: { command: "echo " + "a".repeat(20_000) } },
         { toolName: "bash", input: { command: "echo " + "$(echo x)".repeat(80) } },
         { toolName: "bash", input: { command: "echo x; ".repeat(257) } },
@@ -1605,7 +1800,12 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
       }
 
       const allowed = [
+        { toolName: "read", input: { path: "retry.rs" } },
+        { toolName: "grep", input: { pattern: "retry" } },
         { toolName: "write", input: { path: safeOut } },
+        { toolName: "bash", input: { command: "cd subdir && git status --porcelain" } },
+        { toolName: "bash", input: { command: `cd subdir && echo ok > ${safeOut}` } },
+        { toolName: "bash", input: { command: "echo ok 2>&1" } },
         { toolName: "bash", input: { command: "echo x; ".repeat(256) } },
         { toolName: "bash", input: { command: Array.from({ length: 256 }, () => "echo x").join("; ") } },
       ];

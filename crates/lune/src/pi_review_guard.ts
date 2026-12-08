@@ -1,8 +1,8 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
-const WORKTREE_ROOTS: readonly string[] = ["LUNE_WORKTREE_ROOTS"];
-const WORKTREE_ROOTS_PLACEHOLDER = "LUNE_WORKTREE_ROOTS";
+const WORKTREE_ROOTS_RAW: unknown = JSON.parse("LUNE_WORKTREE_ROOTS");
+const POLICY_RAW: unknown = JSON.parse("LUNE_REVIEW_GUARD_POLICY");
 const WORKTREE_ROOTS_MAX = 2;
 const COMMAND_BYTES_MAX = 16 * 1024;
 const TOKENS_MAX = 4096;
@@ -19,15 +19,20 @@ type BlockDecision = {
   readonly reason: string;
 };
 
-type ToolCallEvent = {
-  readonly toolName?: unknown;
-  readonly input?: Readonly<Record<string, unknown>> | undefined;
-};
+type GuardDecision =
+  | { readonly kind: "allow" }
+  | { readonly kind: "block"; readonly reason: string };
+
+type PiToolCall =
+  | { readonly kind: "readonly_tool" }
+  | { readonly kind: "write"; readonly path: string }
+  | { readonly kind: "bash"; readonly command: string }
+  | { readonly kind: "denied"; readonly reason: string };
 
 type PiExtensionApi = {
   on(
     event: "tool_call",
-    handler: (event: ToolCallEvent) => Promise<BlockDecision | undefined>,
+    handler: (event: unknown) => Promise<BlockDecision | undefined>,
   ): void;
 };
 
@@ -37,23 +42,117 @@ type ShellToken =
   | { readonly kind: "redir"; readonly value: string }
   | { readonly kind: "redir_dup"; readonly value: string };
 
+type ShellSegment = {
+  readonly words: readonly string[];
+  readonly redirTargets: readonly string[];
+};
+
 type TokenizeResult =
   | { readonly ok: true; readonly tokens: readonly ShellToken[]; readonly nested: readonly string[] }
   | { readonly ok: false; readonly error: string };
 
 type SegmentSplitResult =
-  | { readonly ok: true; readonly segments: readonly (readonly string[])[] }
+  | { readonly ok: true; readonly segments: readonly ShellSegment[] }
   | { readonly ok: false; readonly error: string };
+
+type UnwrappedSegment = {
+  readonly words: readonly string[];
+  readonly changedDir: boolean;
+};
 
 type ResolvedPath =
   | { readonly ok: true; readonly path: string }
   | { readonly ok: false };
+
+type ReviewGuardPolicy = {
+  readonly gitReadonlySubcommands: ReadonlySet<string>;
+  readonly gitSafeGlobalBareFlags: ReadonlySet<string>;
+  readonly gitSafeGlobalValueFlags: ReadonlySet<string>;
+  readonly gitSafeConfigExact: ReadonlySet<string>;
+  readonly gitSafeConfigPrefixes: readonly string[];
+  readonly gitBranchReadonlyBareFlags: ReadonlySet<string>;
+  readonly gitBranchReadonlyValueFlags: ReadonlySet<string>;
+  readonly gitHashObjectReadonlyBareFlags: ReadonlySet<string>;
+  readonly gitHashObjectReadonlyValueFlags: ReadonlySet<string>;
+  readonly ghReadonlySubcommands: Readonly<Record<string, ReadonlySet<string>>>;
+  readonly ghApiReadonlyBoolFlags: ReadonlySet<string>;
+  readonly ghApiReadonlyValueFlags: ReadonlySet<string>;
+};
+
+const ALLOW: GuardDecision = { kind: "allow" };
+
+function block(reason: string): GuardDecision {
+  return { kind: "block", reason };
+}
+
+function assertNever(value: never): never {
+  throw new Error(`unhandled variant: ${String(value)}`);
+}
 
 function invariant(condition: boolean, message: string): asserts condition {
   if (!condition) {
     throw new Error(message);
   }
 }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseNonEmptyStringArray(raw: unknown, label: string): readonly string[] {
+  invariant(Array.isArray(raw), `${label} must be an array`);
+  invariant(raw.length > 0, `${label} must not be empty`);
+  const items: string[] = [];
+  for (const item of raw) {
+    invariant(typeof item === "string" && item.length > 0, `${label} entry must be a non-empty string`);
+    items.push(item);
+  }
+  return items;
+}
+
+function parseStringSet(record: Record<string, unknown>, key: string): ReadonlySet<string> {
+  return new Set(parseNonEmptyStringArray(record[key], key));
+}
+
+function parseGhReadonlyMap(
+  record: Record<string, unknown>,
+  key: string,
+): Readonly<Record<string, ReadonlySet<string>>> {
+  const raw = record[key];
+  invariant(isRecord(raw), `${key} must be an object`);
+  const entries = Object.entries(raw);
+  invariant(entries.length > 0, `${key} must not be empty`);
+  const result: Record<string, ReadonlySet<string>> = {};
+  for (const [command, subcommands] of entries) {
+    invariant(command.length > 0, `${key} key must not be empty`);
+    result[command] = new Set(parseNonEmptyStringArray(subcommands, `${key}.${command}`));
+  }
+  return result;
+}
+
+function parsePolicy(raw: unknown): ReviewGuardPolicy {
+  invariant(isRecord(raw), "review guard policy must be an object");
+  const prefixes = parseNonEmptyStringArray(raw["gitSafeConfigPrefixes"], "gitSafeConfigPrefixes");
+  for (const prefix of prefixes) {
+    invariant(prefix.endsWith("."), "gitSafeConfigPrefixes entries must end with '.'");
+  }
+  return {
+    gitReadonlySubcommands: parseStringSet(raw, "gitReadonlySubcommands"),
+    gitSafeGlobalBareFlags: parseStringSet(raw, "gitSafeGlobalBareFlags"),
+    gitSafeGlobalValueFlags: parseStringSet(raw, "gitSafeGlobalValueFlags"),
+    gitSafeConfigExact: parseStringSet(raw, "gitSafeConfigExact"),
+    gitSafeConfigPrefixes: prefixes,
+    gitBranchReadonlyBareFlags: parseStringSet(raw, "gitBranchReadonlyBareFlags"),
+    gitBranchReadonlyValueFlags: parseStringSet(raw, "gitBranchReadonlyValueFlags"),
+    gitHashObjectReadonlyBareFlags: parseStringSet(raw, "gitHashObjectReadonlyBareFlags"),
+    gitHashObjectReadonlyValueFlags: parseStringSet(raw, "gitHashObjectReadonlyValueFlags"),
+    ghReadonlySubcommands: parseGhReadonlyMap(raw, "ghReadonlySubcommands"),
+    ghApiReadonlyBoolFlags: parseStringSet(raw, "ghApiReadonlyBoolFlags"),
+    ghApiReadonlyValueFlags: parseStringSet(raw, "ghApiReadonlyValueFlags"),
+  };
+}
+
+const READONLY_PI_TOOLS = new Set<string>(["read", "grep", "find", "ls"]);
 
 const TRANSPARENT_WRAPPERS = new Set<string>([
   "builtin",
@@ -67,120 +166,7 @@ const TRANSPARENT_WRAPPERS = new Set<string>([
   "timeout",
 ]);
 
-const GIT_READONLY_SUBCOMMANDS = new Set<string>([
-  "annotate",
-  "blame",
-  "cat-file",
-  "check-attr",
-  "check-ignore",
-  "check-ref-format",
-  "count-objects",
-  "describe",
-  "diff",
-  "diff-files",
-  "diff-index",
-  "diff-tree",
-  "for-each-ref",
-  "grep",
-  "help",
-  "log",
-  "ls-files",
-  "ls-remote",
-  "ls-tree",
-  "merge-base",
-  "name-rev",
-  "rev-list",
-  "rev-parse",
-  "shortlog",
-  "show",
-  "show-ref",
-  "status",
-  "verify-commit",
-  "verify-tag",
-  "version",
-]);
-
-const GIT_GLOBAL_VALUE_FLAGS = new Set<string>([
-  "-C",
-  "-c",
-  "--attr-source",
-  "--config-env",
-  "--git-dir",
-  "--list-cmds",
-  "--namespace",
-  "--super-prefix",
-  "--work-tree",
-]);
-
-const GIT_DANGEROUS_CONFIG_PREFIXES: readonly string[] = [
-  "alias.",
-  "core.editor",
-  "core.fsmonitor",
-  "core.hookspath",
-  "core.pager",
-  "core.sshcommand",
-  "credential.",
-  "diff.external",
-  "pager.",
-];
-
-const GIT_BRANCH_FORBIDDEN_FLAGS = new Set<string>([
-  "-d",
-  "-D",
-  "--delete",
-  "-m",
-  "-M",
-  "--move",
-  "-c",
-  "-C",
-  "--copy",
-  "-f",
-  "--force",
-  "-u",
-  "--set-upstream-to",
-  "--unset-upstream",
-  "--edit-description",
-  "--create-reflog",
-  "-t",
-  "--track",
-  "--no-track",
-]);
-
-const GIT_BRANCH_VALUE_LIST_FLAGS = new Set<string>([
-  "--contains",
-  "--no-contains",
-  "--merged",
-  "--no-merged",
-  "--points-at",
-  "--format",
-  "--sort",
-]);
-
-const GIT_BRANCH_BARE_LIST_FLAGS = new Set<string>([
-  "-l",
-  "--list",
-  "-a",
-  "--all",
-  "-r",
-  "--remotes",
-  "-v",
-  "-vv",
-  "--verbose",
-  "--show-current",
-]);
-
-const GH_READONLY_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
-  auth: new Set(["status"]),
-  gist: new Set(["list", "view"]),
-  issue: new Set(["list", "status", "view"]),
-  label: new Set(["list"]),
-  pr: new Set(["checks", "diff", "list", "status", "view"]),
-  release: new Set(["list", "view"]),
-  repo: new Set(["list", "view"]),
-  run: new Set(["list", "view", "watch"]),
-  search: new Set(["code", "commits", "issues", "prs", "repos"]),
-  workflow: new Set(["list", "view"]),
-};
+const DIR_CHANGING_COMMANDS = new Set<string>(["cd", "pushd", "popd"]);
 
 const FILE_MUTATING_COMMANDS = new Set<string>([
   "chgrp",
@@ -202,27 +188,25 @@ const FILE_MUTATING_COMMANDS = new Set<string>([
 ]);
 
 function isNotFoundError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) {
+  if (!isRecord(error)) {
     return false;
   }
-  const code = (error as { readonly code?: unknown }).code;
+  const code = error["code"];
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-function resolveCanonicalRoots(rawRoots: readonly string[]): readonly string[] {
-  invariant(rawRoots.length > 0, "worktree roots must not be empty");
+function resolveCanonicalRoots(raw: unknown): readonly string[] {
+  const rawRoots = parseNonEmptyStringArray(raw, "worktreeRoots");
   invariant(rawRoots.length <= WORKTREE_ROOTS_MAX, "worktree roots exceed limit");
   const roots = new Set<string>();
-  for (const raw of rawRoots) {
-    invariant(raw.length > 0, "worktree root must not be empty");
-    invariant(
-      raw !== WORKTREE_ROOTS_PLACEHOLDER,
-      "worktree roots placeholder was not replaced",
-    );
-    const absolutePath = resolve(raw);
+  for (const item of rawRoots) {
+    const absolutePath = resolve(item);
+    invariant(absolutePath !== sep, "worktree root cannot be filesystem root");
     roots.add(absolutePath);
     try {
-      roots.add(realpathSync(absolutePath));
+      const canonical = realpathSync(absolutePath);
+      invariant(canonical !== sep, "canonical worktree root cannot be filesystem root");
+      roots.add(canonical);
     } catch (error) {
       if (!isNotFoundError(error)) {
         throw error;
@@ -234,7 +218,8 @@ function resolveCanonicalRoots(rawRoots: readonly string[]): readonly string[] {
   return resolved;
 }
 
-const CANONICAL_WORKTREE_ROOTS: readonly string[] = resolveCanonicalRoots(WORKTREE_ROOTS);
+const POLICY: ReviewGuardPolicy = parsePolicy(POLICY_RAW);
+const CANONICAL_WORKTREE_ROOTS: readonly string[] = resolveCanonicalRoots(WORKTREE_ROOTS_RAW);
 
 function resolveWithExistingAncestor(targetPath: string, cwd: string): ResolvedPath {
   invariant(targetPath.length > 0, "target path must not be empty");
@@ -323,14 +308,43 @@ function isInsideWorktree(targetPath: string, cwd: string, roots: readonly strin
   return false;
 }
 
-function isDangerousGitConfig(spec: string): boolean {
+function hasDynamicShellPath(target: string): boolean {
+  return target.startsWith("~") || /[$`*?\[\]]/.test(target);
+}
+
+function checkShellWriteTarget(
+  target: string,
+  cwd: string,
+  roots: readonly string[],
+  cwdDirty: boolean,
+  description: string,
+): GuardDecision {
+  if (target === "/dev/null") {
+    return ALLOW;
+  }
+  if (hasDynamicShellPath(target)) {
+    return block(`review-only step: dynamic shell target (${target}) is not allowed`);
+  }
+  if (cwdDirty && !isAbsolute(target)) {
+    return block(
+      `review-only step: relative target (${target}) after directory change is not allowed`,
+    );
+  }
+  if (isInsideWorktree(target, cwd, roots)) {
+    return block(description);
+  }
+  return ALLOW;
+}
+
+function isSafeGitConfig(spec: string): boolean {
   const equalsIndex = spec.indexOf("=");
   const key = (equalsIndex >= 0 ? spec.slice(0, equalsIndex) : spec).trim().toLowerCase();
   if (key.length === 0) {
-    return true;
+    return false;
   }
-  return GIT_DANGEROUS_CONFIG_PREFIXES.some((prefix) =>
-    prefix.endsWith(".") ? key.startsWith(prefix) : key === prefix,
+  return (
+    POLICY.gitSafeConfigExact.has(key) ||
+    POLICY.gitSafeConfigPrefixes.some((prefix) => key.startsWith(prefix))
   );
 }
 
@@ -339,36 +353,62 @@ function isReadonlyHttpMethod(method: string): boolean {
   return upper === "GET" || upper === "HEAD";
 }
 
-function isGhApiMutatingFlag(token: string): boolean {
-  invariant(token.length > 0, "gh api token must not be empty");
-  return (
-    token === "-f" ||
-    token === "-F" ||
-    token === "--field" ||
-    token === "--raw-field" ||
-    token === "--input" ||
-    token.startsWith("--field=") ||
-    token.startsWith("--raw-field=") ||
-    token.startsWith("--input=") ||
-    (token.startsWith("-f") && token.length > 2) ||
-    (token.startsWith("-F") && token.length > 2)
-  );
+function isInlineValueFlag(token: string, allowed: ReadonlySet<string>): boolean {
+  const eq = token.indexOf("=");
+  if (eq <= 0) {
+    return false;
+  }
+  return allowed.has(token.slice(0, eq));
 }
 
-function checkGitBranchArgs(rest: readonly string[]): string | undefined {
+function isInlineBoolFlag(token: string, allowed: ReadonlySet<string>): boolean {
+  const eq = token.indexOf("=");
+  if (eq <= 0) {
+    return false;
+  }
+  const flag = token.slice(0, eq);
+  const value = token.slice(eq + 1);
+  return allowed.has(flag) && (value === "true" || value === "false");
+}
+
+function isGraphqlEndpoint(token: string): boolean {
+  const queryIndex = token.indexOf("?");
+  const withoutQuery = queryIndex >= 0 ? token.slice(0, queryIndex) : token;
+  const hashIndex = withoutQuery.indexOf("#");
+  const withoutFragment = hashIndex >= 0 ? withoutQuery.slice(0, hashIndex) : withoutQuery;
+  const normalized = withoutFragment.replace(/^\/+|\/+$/g, "").toLowerCase();
+  return normalized === "graphql" || normalized.endsWith("/graphql");
+}
+
+function checkGitBranchArgs(rest: readonly string[]): GuardDecision {
   invariant(rest.length <= TOKENS_MAX, "git branch args exceed token limit");
-  let hasListFlag = false;
+  let explicitList = false;
   let positionalCount = 0;
+  let afterDoubleDash = false;
   let argIndex = 0;
   while (argIndex < rest.length) {
     const prevIndex = argIndex;
     const token = rest[argIndex];
     if (token === undefined) break;
-    if (GIT_BRANCH_FORBIDDEN_FLAGS.has(token) || token.startsWith("--set-upstream-to=")) {
-      return `review-only step: git branch ${token} is not allowed`;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "git branch parser must advance");
+      continue;
     }
-    if (GIT_BRANCH_VALUE_LIST_FLAGS.has(token)) {
-      hasListFlag = true;
+    if (afterDoubleDash || !token.startsWith("-")) {
+      positionalCount += 1;
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "git branch parser must advance");
+      continue;
+    }
+    if (token === "-l" || token === "--list") {
+      explicitList = true;
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "git branch parser must advance");
+      continue;
+    }
+    if (POLICY.gitBranchReadonlyValueFlags.has(token)) {
       argIndex += 1;
       const nextToken = rest[argIndex];
       if (nextToken !== undefined && !nextToken.startsWith("-")) {
@@ -378,37 +418,26 @@ function checkGitBranchArgs(rest: readonly string[]): string | undefined {
       continue;
     }
     if (
-      GIT_BRANCH_BARE_LIST_FLAGS.has(token) ||
-      token.startsWith("--contains=") ||
-      token.startsWith("--no-contains=") ||
-      token.startsWith("--merged=") ||
-      token.startsWith("--no-merged=") ||
-      token.startsWith("--points-at=") ||
-      token.startsWith("--format=") ||
-      token.startsWith("--sort=")
+      isInlineValueFlag(token, POLICY.gitBranchReadonlyValueFlags) ||
+      POLICY.gitBranchReadonlyBareFlags.has(token)
     ) {
-      hasListFlag = true;
       argIndex += 1;
       invariant(argIndex > prevIndex, "git branch parser must advance");
       continue;
     }
-    if (!token.startsWith("-")) {
-      positionalCount += 1;
-    }
-    argIndex += 1;
-    invariant(argIndex > prevIndex, "git branch parser must advance");
+    return block(`review-only step: git branch ${token} is not allowed`);
   }
   invariant(positionalCount <= rest.length, "positional count cannot exceed args length");
-  if (positionalCount > 0 && !hasListFlag) {
-    return "review-only step: creating a git branch is not allowed";
+  if (positionalCount > 0 && !explicitList) {
+    return block("review-only step: creating a git branch is not allowed");
   }
-  return undefined;
+  return ALLOW;
 }
 
-function checkGitTagArgs(rest: readonly string[]): string | undefined {
+function checkGitTagArgs(rest: readonly string[]): GuardDecision {
   invariant(rest.length <= TOKENS_MAX, "git tag args exceed token limit");
   if (rest.length === 0) {
-    return undefined;
+    return ALLOW;
   }
   let hasReadFlag = false;
   for (const token of rest) {
@@ -426,31 +455,29 @@ function checkGitTagArgs(rest: readonly string[]): string | undefined {
       !token.startsWith("--sort=") &&
       !token.startsWith("--format=")
     ) {
-      return `review-only step: git tag ${token} is not allowed`;
+      return block(`review-only step: git tag ${token} is not allowed`);
     }
   }
   if (hasReadFlag) {
-    return undefined;
+    return ALLOW;
   }
-  return "review-only step: creating a git tag is not allowed";
+  return block("review-only step: creating a git tag is not allowed");
 }
 
-function checkGitRemoteArgs(rest: readonly string[]): string | undefined {
+function checkGitRemoteArgs(rest: readonly string[]): GuardDecision {
   invariant(rest.length <= TOKENS_MAX, "git remote args exceed token limit");
-  const first = rest[0];
-  if (
-    first === undefined ||
-    first === "-v" ||
-    first === "--verbose" ||
-    first === "show" ||
-    first === "get-url"
-  ) {
-    return undefined;
+  let index = 0;
+  if (rest[0] === "-v" || rest[0] === "--verbose") {
+    index = 1;
   }
-  return `review-only step: git remote ${first} is not allowed`;
+  const subcommand = rest[index];
+  if (subcommand === undefined || subcommand === "show" || subcommand === "get-url") {
+    return ALLOW;
+  }
+  return block(`review-only step: git remote ${subcommand} is not allowed`);
 }
 
-function checkGitConfigArgs(rest: readonly string[]): string | undefined {
+function checkGitConfigArgs(rest: readonly string[]): GuardDecision {
   invariant(rest.length <= TOKENS_MAX, "git config args exceed token limit");
   let hasRead = false;
   for (const token of rest) {
@@ -468,7 +495,7 @@ function checkGitConfigArgs(rest: readonly string[]): string | undefined {
       token.startsWith("--file=") ||
       (token.startsWith("-f") && token.length > 2)
     ) {
-      return `review-only step: git config ${token} is not allowed`;
+      return block(`review-only step: git config ${token} is not allowed`);
     }
     if (
       token === "--get" ||
@@ -482,12 +509,52 @@ function checkGitConfigArgs(rest: readonly string[]): string | undefined {
     }
   }
   if (hasRead) {
-    return undefined;
+    return ALLOW;
   }
-  return "review-only step: modifying git config is not allowed";
+  return block("review-only step: modifying git config is not allowed");
 }
 
-function checkGitArgs(args: readonly string[]): string | undefined {
+function checkGitHashObjectArgs(rest: readonly string[]): GuardDecision {
+  invariant(rest.length <= TOKENS_MAX, "git hash-object args exceed token limit");
+  let afterDoubleDash = false;
+  let argIndex = 0;
+  while (argIndex < rest.length) {
+    const prevIndex = argIndex;
+    const token = rest[argIndex];
+    if (token === undefined) break;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "git hash-object parser must advance");
+      continue;
+    }
+    if (afterDoubleDash || !token.startsWith("-")) {
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "git hash-object parser must advance");
+      continue;
+    }
+    if (POLICY.gitHashObjectReadonlyValueFlags.has(token)) {
+      if (rest[argIndex + 1] === undefined) {
+        return block(`review-only step: malformed git hash-object ${token} option`);
+      }
+      argIndex += 2;
+      invariant(argIndex > prevIndex, "git hash-object parser must advance");
+      continue;
+    }
+    if (
+      isInlineValueFlag(token, POLICY.gitHashObjectReadonlyValueFlags) ||
+      POLICY.gitHashObjectReadonlyBareFlags.has(token)
+    ) {
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "git hash-object parser must advance");
+      continue;
+    }
+    return block(`review-only step: git hash-object ${token} is not allowed`);
+  }
+  return ALLOW;
+}
+
+function checkGitArgs(args: readonly string[]): GuardDecision {
   invariant(args.length <= TOKENS_MAX, "git args exceed token limit");
   let argIndex = 0;
   while (argIndex < args.length) {
@@ -499,32 +566,45 @@ function checkGitArgs(args: readonly string[]): string | undefined {
       break;
     }
     if (arg === "-v" || arg === "--version" || arg === "-h" || arg === "--help") {
-      return undefined;
+      return ALLOW;
     }
-    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
+    if (arg === "-c" || arg === "--config-env") {
       const value = args[argIndex + 1];
       if (value === undefined) {
-        return `review-only step: malformed git ${arg} option`;
+        return block(`review-only step: malformed git ${arg} option`);
       }
-      if ((arg === "-c" || arg === "--config-env") && isDangerousGitConfig(value)) {
-        return `review-only step: git ${arg} ${value} is not allowed`;
+      if (!isSafeGitConfig(value)) {
+        return block(`review-only step: git ${arg} ${value} is not allowed`);
       }
       argIndex += 2;
       invariant(argIndex > prevIndex, "git global flag parser must advance");
       continue;
     }
     if (arg.startsWith("--config-env=")) {
-      if (isDangerousGitConfig(arg.slice("--config-env=".length))) {
-        return `review-only step: git ${arg} is not allowed`;
+      if (!isSafeGitConfig(arg.slice("--config-env=".length))) {
+        return block(`review-only step: git ${arg} is not allowed`);
       }
       argIndex += 1;
       invariant(argIndex > prevIndex, "git global flag parser must advance");
       continue;
     }
     if (arg.startsWith("-c") && arg.length > 2) {
-      if (isDangerousGitConfig(arg.slice(2))) {
-        return `review-only step: git ${arg} is not allowed`;
+      if (!isSafeGitConfig(arg.slice(2))) {
+        return block(`review-only step: git ${arg} is not allowed`);
       }
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "git global flag parser must advance");
+      continue;
+    }
+    if (POLICY.gitSafeGlobalValueFlags.has(arg)) {
+      if (args[argIndex + 1] === undefined) {
+        return block(`review-only step: malformed git ${arg} option`);
+      }
+      argIndex += 2;
+      invariant(argIndex > prevIndex, "git global flag parser must advance");
+      continue;
+    }
+    if (isInlineValueFlag(arg, POLICY.gitSafeGlobalValueFlags)) {
       argIndex += 1;
       invariant(argIndex > prevIndex, "git global flag parser must advance");
       continue;
@@ -534,27 +614,42 @@ function checkGitArgs(args: readonly string[]): string | undefined {
       invariant(argIndex > prevIndex, "git global flag parser must advance");
       continue;
     }
-    if (arg.startsWith("-")) {
+    if (POLICY.gitSafeGlobalBareFlags.has(arg)) {
       argIndex += 1;
       invariant(argIndex > prevIndex, "git global flag parser must advance");
       continue;
+    }
+    if (arg.startsWith("-")) {
+      return block(`review-only step: git global flag ${arg} is not allowed`);
     }
     break;
   }
   const subcommand = args[argIndex];
   if (subcommand === undefined) {
-    return undefined;
+    return ALLOW;
   }
   const rest = args.slice(argIndex + 1);
   invariant(rest.length < args.length, "git rest slice must be strictly shorter than args");
 
-  if (GIT_READONLY_SUBCOMMANDS.has(subcommand)) {
+  if (POLICY.gitReadonlySubcommands.has(subcommand)) {
     for (const token of rest) {
       if (token === "--output" || token.startsWith("--output=")) {
-        return `review-only step: git ${subcommand} --output is not allowed`;
+        return block(`review-only step: git ${subcommand} --output is not allowed`);
+      }
+      if (token === "--ext-diff") {
+        return block(`review-only step: git ${subcommand} --ext-diff is not allowed`);
+      }
+      if (
+        subcommand === "grep" &&
+        (token === "-O" ||
+          token === "--open-files-in-pager" ||
+          token.startsWith("--open-files-in-pager=") ||
+          (token.startsWith("-O") && token.length > 2))
+      ) {
+        return block(`review-only step: git grep ${token} is not allowed`);
       }
     }
-    return undefined;
+    return ALLOW;
   }
 
   switch (subcommand) {
@@ -567,76 +662,99 @@ function checkGitArgs(args: readonly string[]): string | undefined {
     case "config":
       return checkGitConfigArgs(rest);
     case "stash":
-      if (rest[0] === "list" || rest[0] === "show") return undefined;
-      return "review-only step: modifying git stash is not allowed";
+      if (rest[0] === "list" || rest[0] === "show") return ALLOW;
+      return block("review-only step: modifying git stash is not allowed");
     case "worktree":
-      if (rest[0] === "list") return undefined;
-      return "review-only step: modifying git worktrees is not allowed";
+      if (rest[0] === "list") return ALLOW;
+      return block("review-only step: modifying git worktrees is not allowed");
     case "reflog":
-      if (rest.length === 0 || rest[0] === "show" || rest[0] === "exists") return undefined;
-      return "review-only step: modifying git reflog is not allowed";
+      if (rest.length === 0 || rest[0] === "show" || rest[0] === "exists") return ALLOW;
+      return block("review-only step: modifying git reflog is not allowed");
     case "submodule":
-      if (rest.length === 0 || rest[0] === "status" || rest[0] === "summary") return undefined;
-      return "review-only step: modifying git submodules is not allowed";
+      if (rest.length === 0 || rest[0] === "status" || rest[0] === "summary") return ALLOW;
+      return block("review-only step: modifying git submodules is not allowed");
     case "hash-object":
-      if (rest.some((token) => token === "-w" || token === "--literally")) {
-        return "review-only step: git hash-object -w is not allowed";
-      }
-      return undefined;
+      return checkGitHashObjectArgs(rest);
     default:
-      return `review-only step: git ${subcommand} is not allowed`;
+      return block(`review-only step: git ${subcommand} is not allowed`);
   }
 }
 
-function checkGhApiArgs(args: readonly string[]): string | undefined {
+function checkGhApiArgs(args: readonly string[]): GuardDecision {
   invariant(args.length <= TOKENS_MAX, "gh api args exceed token limit");
-  for (let argIndex = 0; argIndex < args.length; argIndex += 1) {
+  let afterDoubleDash = false;
+  let argIndex = 0;
+  while (argIndex < args.length) {
+    const prevIndex = argIndex;
     const token = args[argIndex];
     if (token === undefined) break;
-    if (token === "--") {
-      for (let restIndex = argIndex + 1; restIndex < args.length; restIndex += 1) {
-        if (args[restIndex]?.toLowerCase() === "graphql") {
-          return "review-only step: gh api graphql is not allowed";
-        }
-      }
-      break;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "gh api parser must advance");
+      continue;
     }
-    if (token.toLowerCase() === "graphql") {
-      return "review-only step: gh api graphql is not allowed";
+    if (afterDoubleDash || !token.startsWith("-")) {
+      if (isGraphqlEndpoint(token)) {
+        return block("review-only step: gh api graphql is not allowed");
+      }
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "gh api parser must advance");
+      continue;
     }
     if (token === "-X" || token === "--method") {
       const method = args[argIndex + 1] ?? "";
       if (isReadonlyHttpMethod(method)) {
-        argIndex += 1;
+        argIndex += 2;
+        invariant(argIndex > prevIndex, "gh api parser must advance");
         continue;
       }
-      return `review-only step: gh api --method ${method} is not allowed`;
+      return block(`review-only step: gh api --method ${method} is not allowed`);
     }
     if (token.startsWith("--method=")) {
       const method = token.slice("--method=".length);
       if (isReadonlyHttpMethod(method)) {
+        argIndex += 1;
+        invariant(argIndex > prevIndex, "gh api parser must advance");
         continue;
       }
-      return `review-only step: gh api ${token} is not allowed`;
+      return block(`review-only step: gh api ${token} is not allowed`);
     }
     if (token.startsWith("-X") && token.length > 2) {
       const method = token.startsWith("-X=") ? token.slice(3) : token.slice(2);
       if (isReadonlyHttpMethod(method)) {
+        argIndex += 1;
+        invariant(argIndex > prevIndex, "gh api parser must advance");
         continue;
       }
-      return `review-only step: gh api ${token} is not allowed`;
+      return block(`review-only step: gh api ${token} is not allowed`);
     }
-    if (token.length > 0 && isGhApiMutatingFlag(token)) {
-      return `review-only step: gh api ${token} sends a mutating request and is not allowed`;
+    if (POLICY.ghApiReadonlyValueFlags.has(token)) {
+      if (args[argIndex + 1] === undefined) {
+        return block(`review-only step: malformed gh api ${token} option`);
+      }
+      argIndex += 2;
+      invariant(argIndex > prevIndex, "gh api parser must advance");
+      continue;
     }
+    if (
+      isInlineValueFlag(token, POLICY.ghApiReadonlyValueFlags) ||
+      POLICY.ghApiReadonlyBoolFlags.has(token) ||
+      isInlineBoolFlag(token, POLICY.ghApiReadonlyBoolFlags)
+    ) {
+      argIndex += 1;
+      invariant(argIndex > prevIndex, "gh api parser must advance");
+      continue;
+    }
+    return block(`review-only step: gh api ${token} is not allowed`);
   }
-  return undefined;
+  return ALLOW;
 }
 
-function checkGhArgs(args: readonly string[]): string | undefined {
+function checkGhArgs(args: readonly string[]): GuardDecision {
   invariant(args.length <= TOKENS_MAX, "gh args exceed token limit");
   const first = args[0];
-  if (first === undefined) return undefined;
+  if (first === undefined) return ALLOW;
   if (
     first === "-h" ||
     first === "--help" ||
@@ -646,20 +764,22 @@ function checkGhArgs(args: readonly string[]): string | undefined {
     first === "version" ||
     first === "status"
   ) {
-    return undefined;
+    return ALLOW;
   }
   if (first === "api") {
     return checkGhApiArgs(args.slice(1));
   }
-  const allowed = GH_READONLY_SUBCOMMANDS[first];
+  const allowed = POLICY.ghReadonlySubcommands[first];
   const subcommand = args[1];
   if (subcommand === "-h" || subcommand === "--help") {
-    return undefined;
+    return ALLOW;
   }
   if (allowed !== undefined && subcommand !== undefined && allowed.has(subcommand)) {
-    return undefined;
+    return ALLOW;
   }
-  return `review-only step: gh ${first}${subcommand !== undefined ? ` ${subcommand}` : ""} is not allowed`;
+  return block(
+    `review-only step: gh ${first}${subcommand !== undefined ? ` ${subcommand}` : ""} is not allowed`,
+  );
 }
 
 function findMatchingParen(source: string, start: number): number {
@@ -762,7 +882,10 @@ function tokenizeShell(command: string): TokenizeResult {
           return { ok: false, error: "review-only step: unclosed command substitution" };
         }
         if (!pushNested(command.slice(index + 2, end))) {
-          return { ok: false, error: "review-only step: shell command exceeds nested command limit" };
+          return {
+            ok: false,
+            error: "review-only step: shell command exceeds nested command limit",
+          };
         }
         current += "$(...)";
         index = end;
@@ -774,7 +897,10 @@ function tokenizeShell(command: string): TokenizeResult {
           return { ok: false, error: "review-only step: unclosed backtick command" };
         }
         if (!pushNested(command.slice(index + 1, end))) {
-          return { ok: false, error: "review-only step: shell command exceeds nested command limit" };
+          return {
+            ok: false,
+            error: "review-only step: shell command exceeds nested command limit",
+          };
         }
         current += "`...`";
         index = end;
@@ -817,7 +943,10 @@ function tokenizeShell(command: string): TokenizeResult {
         return { ok: false, error: "review-only step: unclosed command substitution" };
       }
       if (!pushNested(command.slice(index + 2, end))) {
-        return { ok: false, error: "review-only step: shell command exceeds nested command limit" };
+        return {
+          ok: false,
+          error: "review-only step: shell command exceeds nested command limit",
+        };
       }
       current += "$(...)";
       inWord = true;
@@ -830,7 +959,10 @@ function tokenizeShell(command: string): TokenizeResult {
         return { ok: false, error: "review-only step: unclosed process substitution" };
       }
       if (!pushNested(command.slice(index + 2, end))) {
-        return { ok: false, error: "review-only step: shell command exceeds nested command limit" };
+        return {
+          ok: false,
+          error: "review-only step: shell command exceeds nested command limit",
+        };
       }
       current += `${character}(...)`;
       inWord = true;
@@ -843,7 +975,10 @@ function tokenizeShell(command: string): TokenizeResult {
         return { ok: false, error: "review-only step: unclosed backtick command" };
       }
       if (!pushNested(command.slice(index + 1, end))) {
-        return { ok: false, error: "review-only step: shell command exceeds nested command limit" };
+        return {
+          ok: false,
+          error: "review-only step: shell command exceeds nested command limit",
+        };
       }
       current += "`...`";
       inWord = true;
@@ -920,24 +1055,22 @@ function tokenizeShell(command: string): TokenizeResult {
   return { ok: true, tokens, nested };
 }
 
-function splitShellSegments(
-  tokens: readonly ShellToken[],
-  cwd: string,
-  roots: readonly string[],
-): SegmentSplitResult {
+function splitShellSegments(tokens: readonly ShellToken[]): SegmentSplitResult {
   invariant(tokens.length <= TOKENS_MAX, "tokens exceed limit");
-  const segments: string[][] = [];
-  let current: string[] = [];
+  const segments: ShellSegment[] = [];
+  let words: string[] = [];
+  let redirTargets: string[] = [];
 
   const pushSegment = (): boolean => {
-    if (current.length === 0) {
+    if (words.length === 0 && redirTargets.length === 0) {
       return true;
     }
     if (segments.length >= SEGMENTS_MAX) {
       return false;
     }
-    segments.push(current);
-    current = [];
+    segments.push({ words, redirTargets });
+    words = [];
+    redirTargets = [];
     return true;
   };
 
@@ -953,23 +1086,30 @@ function splitShellSegments(
     if (token.kind === "redir") {
       const next = tokens[tokenIndex + 1];
       if (next === undefined || next.kind !== "word") {
-        return { ok: false, error: "review-only step: ambiguous output redirection is not allowed" };
-      }
-      const target = next.value;
-      if (target !== "/dev/null" && isInsideWorktree(target, cwd, roots)) {
         return {
           ok: false,
-          error: `review-only step: output redirection into the worktree (${target}) is not allowed`,
+          error: "review-only step: ambiguous output redirection is not allowed",
         };
       }
+      redirTargets.push(next.value);
       tokenIndex += 1;
       continue;
     }
     if (token.kind === "redir_dup") {
+      const next = tokens[tokenIndex + 1];
+      if (next === undefined || next.kind !== "word") {
+        return {
+          ok: false,
+          error: "review-only step: ambiguous output redirection is not allowed",
+        };
+      }
+      if (!/^(?:-|\d+)$/.test(next.value)) {
+        redirTargets.push(next.value);
+      }
       tokenIndex += 1;
       continue;
     }
-    current.push(token.value);
+    words.push(token.value);
   }
   if (!pushSegment()) {
     return { ok: false, error: "review-only step: shell command has too many segments" };
@@ -978,9 +1118,10 @@ function splitShellSegments(
   return { ok: true, segments };
 }
 
-function unwrapSegment(words: readonly string[]): string[] {
+function unwrapSegment(words: readonly string[]): UnwrappedSegment {
   invariant(words.length <= TOKENS_MAX, "segment words exceed token limit");
   let wordIndex = 0;
+  let changedDir = false;
   while (wordIndex < words.length) {
     const prevIndex = wordIndex;
     const word = words[wordIndex];
@@ -1003,7 +1144,17 @@ function unwrapSegment(words: readonly string[]): string[] {
           wordIndex += 1;
           break;
         }
-        if (flag === "-u" || flag === "-C" || flag === "--chdir" || flag === "--unset") {
+        if (flag === "-C" || flag === "--chdir") {
+          changedDir = true;
+          wordIndex += 2;
+          continue;
+        }
+        if (flag.startsWith("--chdir=") || (flag.startsWith("-C") && flag.length > 2)) {
+          changedDir = true;
+          wordIndex += 1;
+          continue;
+        }
+        if (flag === "-u" || flag === "--unset") {
           wordIndex += 2;
           continue;
         }
@@ -1053,7 +1204,22 @@ function unwrapSegment(words: readonly string[]): string[] {
     }
     invariant(wordIndex > prevIndex, "wrapper unwrapper must advance");
   }
-  return words.slice(wordIndex);
+  return { words: words.slice(wordIndex), changedDir };
+}
+
+function extractOperands(args: readonly string[]): readonly string[] {
+  const operands: string[] = [];
+  let afterDoubleDash = false;
+  for (const arg of args) {
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (afterDoubleDash || !arg.startsWith("-")) {
+      operands.push(arg);
+    }
+  }
+  return operands;
 }
 
 function checkWorktreeMutation(
@@ -1061,7 +1227,8 @@ function checkWorktreeMutation(
   args: readonly string[],
   cwd: string,
   roots: readonly string[],
-): string | undefined {
+  cwdDirty: boolean,
+): GuardDecision {
   invariant(commandName.length > 0, "command name must not be empty");
   invariant(roots.length > 0, "worktree roots must not be empty");
   if (commandName === "sed" || commandName === "perl" || commandName === "ruby") {
@@ -1073,42 +1240,71 @@ function checkWorktreeMutation(
         arg.startsWith("--in-place="),
     );
     if (inPlace) {
-      return `review-only step: ${commandName} in-place edit is not allowed`;
+      return block(`review-only step: ${commandName} in-place edit is not allowed`);
     }
-    return undefined;
+    return ALLOW;
   }
 
   if (commandName === "dd") {
     for (const arg of args) {
       if (arg.startsWith("of=")) {
         const target = arg.slice(3);
-        if (target !== "/dev/null" && isInsideWorktree(target, cwd, roots)) {
-          return "review-only step: writing inside the worktree via dd is not allowed";
-        }
+        const decision = checkShellWriteTarget(
+          target,
+          cwd,
+          roots,
+          cwdDirty,
+          "review-only step: writing inside the worktree via dd is not allowed",
+        );
+        if (decision.kind === "block") return decision;
       }
     }
-    return undefined;
+    return ALLOW;
   }
 
   if (commandName === "tee") {
-    const targets = args.filter((arg) => !arg.startsWith("-"));
+    const targets = extractOperands(args);
     for (const target of targets) {
-      if (target !== "/dev/null" && isInsideWorktree(target, cwd, roots)) {
-        return `review-only step: writing ${target} inside the worktree is not allowed`;
-      }
+      const decision = checkShellWriteTarget(
+        target,
+        cwd,
+        roots,
+        cwdDirty,
+        `review-only step: writing ${target} inside the worktree is not allowed`,
+      );
+      if (decision.kind === "block") return decision;
     }
-    return undefined;
+    return ALLOW;
   }
 
   if (FILE_MUTATING_COMMANDS.has(commandName)) {
-    const paths = args.filter((arg) => arg !== "--" && !arg.startsWith("-"));
+    const paths = extractOperands(args);
     if (paths.length === 0) {
-      return `review-only step: ${commandName} is not allowed in the worktree`;
+      return block(`review-only step: ${commandName} is not allowed in the worktree`);
     }
     for (const target of paths) {
-      if (isInsideWorktree(target, cwd, roots)) {
-        return `review-only step: ${commandName} targeting the worktree (${target}) is not allowed`;
-      }
+      const decision = checkShellWriteTarget(
+        target,
+        cwd,
+        roots,
+        cwdDirty,
+        `review-only step: ${commandName} targeting the worktree (${target}) is not allowed`,
+      );
+      if (decision.kind === "block") return decision;
+    }
+  }
+  return ALLOW;
+}
+
+function findInlineShellCommand(args: readonly string[]): string | undefined {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === undefined) break;
+    if (arg === "--") {
+      return undefined;
+    }
+    if (arg === "-c" || /^-[A-Za-z]*c$/.test(arg)) {
+      return args[index + 1];
     }
   }
   return undefined;
@@ -1118,23 +1314,27 @@ function checkShellCommand(
   initialCommand: string,
   cwd: string,
   roots: readonly string[],
-): string | undefined {
+): GuardDecision {
   invariant(roots.length > 0, "worktree roots must not be empty");
   invariant(cwd.length > 0, "cwd must not be empty");
 
-  const pending: Array<{ readonly command: string; readonly depth: number }> = [
-    { command: initialCommand, depth: 0 },
+  const pending: Array<{ readonly command: string; readonly depth: number; readonly cwdDirty: boolean }> = [
+    { command: initialCommand, depth: 0, cwdDirty: false },
   ];
 
-  const enqueueSubcommand = (subcommand: string, nextDepth: number): string | undefined => {
+  const enqueueSubcommand = (
+    subcommand: string,
+    nextDepth: number,
+    cwdDirty: boolean,
+  ): GuardDecision => {
     if (nextDepth > NESTING_MAX) {
-      return "review-only step: shell command nesting exceeds limit";
+      return block("review-only step: shell command nesting exceeds limit");
     }
     if (pending.length >= SUBCOMMANDS_MAX) {
-      return "review-only step: shell command exceeds nested command limit";
+      return block("review-only step: shell command exceeds nested command limit");
     }
-    pending.push({ command: subcommand, depth: nextDepth });
-    return undefined;
+    pending.push({ command: subcommand, depth: nextDepth, cwdDirty });
+    return ALLOW;
   };
 
   for (let pendingIndex = 0; pendingIndex < pending.length; pendingIndex += 1) {
@@ -1143,53 +1343,66 @@ function checkShellCommand(
     if (entry === undefined) break;
 
     if (entry.depth > NESTING_MAX) {
-      return "review-only step: shell command nesting exceeds limit";
+      return block("review-only step: shell command nesting exceeds limit");
     }
     if (entry.command.trim().length === 0) {
-      return "review-only step: empty shell command";
+      return block("review-only step: empty shell command");
     }
     if (
       entry.command.length > COMMAND_BYTES_MAX ||
       Buffer.byteLength(entry.command, "utf8") > COMMAND_BYTES_MAX
     ) {
-      return "review-only step: shell command exceeds byte limit";
+      return block("review-only step: shell command exceeds byte limit");
     }
 
     const parsed = tokenizeShell(entry.command);
     if (!parsed.ok) {
-      return parsed.error;
+      return block(parsed.error);
     }
 
-    for (const nestedCommand of parsed.nested) {
-      const enqueueError = enqueueSubcommand(nestedCommand, entry.depth + 1);
-      if (enqueueError !== undefined) {
-        return enqueueError;
-      }
-    }
-
-    const split = splitShellSegments(parsed.tokens, cwd, roots);
+    const split = splitShellSegments(parsed.tokens);
     if (!split.ok) {
-      return split.error;
+      return block(split.error);
     }
 
+    let commandCwdDirty = entry.cwdDirty;
     for (const rawSegment of split.segments) {
-      const words = unwrapSegment(rawSegment);
-      const first = words[0];
+      const unwrapped = unwrapSegment(rawSegment.words);
+      const effectiveCwdDirty = commandCwdDirty || unwrapped.changedDir;
+
+      for (const target of rawSegment.redirTargets) {
+        const redirDecision = checkShellWriteTarget(
+          target,
+          cwd,
+          roots,
+          effectiveCwdDirty,
+          `review-only step: output redirection into the worktree (${target}) is not allowed`,
+        );
+        if (redirDecision.kind === "block") {
+          return redirDecision;
+        }
+      }
+
+      const first = unwrapped.words[0];
       if (first === undefined) continue;
       const commandName = basename(first);
-      const args = words.slice(1);
+      const args = unwrapped.words.slice(1);
 
-      if (commandName === "cd") {
+      if (DIR_CHANGING_COMMANDS.has(commandName)) {
+        commandCwdDirty = true;
         continue;
       }
+      if (commandName === "eval") {
+        return block("review-only step: eval is not allowed");
+      }
       if (commandName === "git") {
-        const gitError = checkGitArgs(args);
-        if (gitError !== undefined) return gitError;
+        const gitDecision = checkGitArgs(args);
+        if (gitDecision.kind === "block") return gitDecision;
         continue;
       }
       if (commandName === "gh") {
-        const ghError = checkGhArgs(args);
-        if (ghError !== undefined) return ghError;
+        const ghDecision = checkGhArgs(args);
+        if (ghDecision.kind === "block") return ghDecision;
         continue;
       }
       if (
@@ -1198,62 +1411,105 @@ function checkShellCommand(
         commandName === "dash" ||
         commandName === "zsh"
       ) {
-        const commandFlagIndex = args.findIndex(
-          (arg) => arg === "-c" || arg === "-lc" || arg === "-ec",
-        );
-        const subcommand = commandFlagIndex >= 0 ? args[commandFlagIndex + 1] : undefined;
-        if (subcommand !== undefined) {
-          const enqueueError = enqueueSubcommand(subcommand, entry.depth + 1);
-          if (enqueueError !== undefined) return enqueueError;
+        const subcommand = findInlineShellCommand(args);
+        if (subcommand === undefined) {
+          return block(`review-only step: non-inline ${commandName} invocation is not allowed`);
         }
+        const enqueueDecision = enqueueSubcommand(subcommand, entry.depth + 1, effectiveCwdDirty);
+        if (enqueueDecision.kind === "block") return enqueueDecision;
         continue;
       }
-      const mutationError = checkWorktreeMutation(commandName, args, cwd, roots);
-      if (mutationError !== undefined) return mutationError;
+      const mutationDecision = checkWorktreeMutation(
+        commandName,
+        args,
+        cwd,
+        roots,
+        effectiveCwdDirty,
+      );
+      if (mutationDecision.kind === "block") return mutationDecision;
+    }
+
+    for (const nestedCommand of parsed.nested) {
+      const enqueueDecision = enqueueSubcommand(nestedCommand, entry.depth + 1, commandCwdDirty);
+      if (enqueueDecision.kind === "block") {
+        return enqueueDecision;
+      }
     }
   }
-  return undefined;
+  return ALLOW;
+}
+
+function parseToolCall(event: unknown): PiToolCall {
+  if (!isRecord(event)) {
+    return { kind: "denied", reason: "review-only step: unrecognized tool call" };
+  }
+  const toolName = event["toolName"];
+  if (typeof toolName !== "string" || toolName.length === 0) {
+    return { kind: "denied", reason: "review-only step: unrecognized tool call" };
+  }
+  if (toolName === "edit") {
+    return { kind: "denied", reason: "review-only step: editing files is not allowed" };
+  }
+  if (toolName === "write") {
+    const input = event["input"];
+    const targetPath = isRecord(input) ? input["path"] : undefined;
+    if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
+      return { kind: "denied", reason: "review-only step: write path is missing" };
+    }
+    return { kind: "write", path: targetPath };
+  }
+  if (toolName === "bash") {
+    const input = event["input"];
+    const command = isRecord(input) ? input["command"] : undefined;
+    if (typeof command !== "string") {
+      return { kind: "denied", reason: "review-only step: bash command is missing" };
+    }
+    return { kind: "bash", command };
+  }
+  if (READONLY_PI_TOOLS.has(toolName)) {
+    return { kind: "readonly_tool" };
+  }
+  return { kind: "denied", reason: `review-only step: tool ${toolName} is not allowed` };
 }
 
 export function checkToolCall(
-  event: ToolCallEvent | null | undefined,
+  event: unknown,
   cwd: string = process.cwd(),
 ): BlockDecision | undefined {
   invariant(CANONICAL_WORKTREE_ROOTS.length > 0, "canonical worktree roots must not be empty");
-  if (event === null || event === undefined || typeof event.toolName !== "string") {
-    return { block: true, reason: "review-only step: unrecognized tool call" };
-  }
-  if (event.toolName === "edit") {
-    return { block: true, reason: "review-only step: editing files is not allowed" };
-  }
-  if (event.toolName === "write") {
-    const targetPath = event.input?.["path"];
-    if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
-      return { block: true, reason: "review-only step: write path is missing" };
+  const parsed = parseToolCall(event);
+  switch (parsed.kind) {
+    case "readonly_tool":
+      return undefined;
+    case "denied":
+      return { block: true, reason: parsed.reason };
+    case "write":
+      if (isInsideWorktree(parsed.path, cwd, CANONICAL_WORKTREE_ROOTS)) {
+        return {
+          block: true,
+          reason: `review-only step: writing inside the worktree (${parsed.path}) is not allowed`,
+        };
+      }
+      return undefined;
+    case "bash": {
+      const decision = checkShellCommand(parsed.command, cwd, CANONICAL_WORKTREE_ROOTS);
+      if (decision.kind === "block") {
+        return { block: true, reason: decision.reason };
+      }
+      return undefined;
     }
-    if (isInsideWorktree(targetPath, cwd, CANONICAL_WORKTREE_ROOTS)) {
-      return {
-        block: true,
-        reason: `review-only step: writing inside the worktree (${targetPath}) is not allowed`,
-      };
-    }
-    return undefined;
+    default:
+      return assertNever(parsed);
   }
-  if (event.toolName === "bash") {
-    const command = event.input?.["command"];
-    if (typeof command !== "string") {
-      return { block: true, reason: "review-only step: bash command is missing" };
-    }
-    const reason = checkShellCommand(command, cwd, CANONICAL_WORKTREE_ROOTS);
-    if (reason !== undefined) {
-      return { block: true, reason };
-    }
-    return undefined;
-  }
-  return undefined;
 }
 
 export default function reviewOnlyGuard(pi: PiExtensionApi): void {
   invariant(CANONICAL_WORKTREE_ROOTS.length > 0, "canonical worktree roots must not be empty");
-  pi.on("tool_call", async (event) => checkToolCall(event));
+  pi.on("tool_call", async (event: unknown) => {
+    try {
+      return checkToolCall(event);
+    } catch {
+      return { block: true, reason: "review-only step: tool call guard failed closed" };
+    }
+  });
 }

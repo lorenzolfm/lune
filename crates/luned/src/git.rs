@@ -1444,6 +1444,105 @@ pub fn head_oid(dir: &Dir) -> Result<GitOid, String> {
     GitOid::parse(&said).map_err(|why| format!("git rev-parse HEAD in {dir}: {why}"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewWorktreeSnapshot {
+    top: PathBuf,
+    head_file: Vec<u8>,
+    refs: Vec<u8>,
+    status: Vec<u8>,
+}
+
+impl ReviewWorktreeSnapshot {
+    pub fn capture(dir: &Path) -> Result<Option<Self>, String> {
+        match place_within(dir, LIMIT) {
+            PlaceOutcome::Outside => Ok(None),
+            PlaceOutcome::Unanswered => Err(format!(
+                "review-only step could not inspect git worktree at {}",
+                dir.display()
+            )),
+            PlaceOutcome::In(found) => {
+                let canonical = AbsPath::canonical(dir).map_err(|error| {
+                    format!(
+                        "review-only step could not canonicalize {}: {error}",
+                        dir.display()
+                    )
+                })?;
+                if canonical != found.top {
+                    return Err(format!(
+                        "review-only step refused: {} is not the git worktree root {}",
+                        canonical.display(),
+                        found.top.display()
+                    ));
+                }
+                Self::capture_place(&found).map(Some)
+            }
+        }
+    }
+
+    pub fn verify_unchanged(&self) -> Result<(), String> {
+        let Some(after) = Self::capture(&self.top)? else {
+            return Err(format!(
+                "review-only step invalidated git worktree at {}",
+                self.top.display()
+            ));
+        };
+        if after.head_file != self.head_file {
+            return Err("review-only step modified git HEAD".to_owned());
+        }
+        if after.refs != self.refs {
+            return Err("review-only step modified git refs".to_owned());
+        }
+        if after.status != self.status {
+            return Err("review-only step modified files in the repository worktree".to_owned());
+        }
+        Ok(())
+    }
+
+    fn capture_place(found: &Place) -> Result<Self, String> {
+        let head_path = found.own.join("HEAD");
+        let head_file = fs::read(head_path.as_path()).map_err(|error| {
+            format!(
+                "review-only step could not read {}: {error}",
+                head_path.display()
+            )
+        })?;
+        let mut refs_git = Git::at(&found.top, "for-each-ref");
+        refs_git.arg("--format=%(refname) %(objectname)");
+        let refs = refs_git
+            .run(LIMIT)
+            .map_err(|error| {
+                format!(
+                    "git for-each-ref in {} could not be run: {error}",
+                    found.top.display()
+                )
+            })?
+            .answer()
+            .map_err(|why| format!("git for-each-ref in {}: {why}", found.top.display()))?;
+        let mut status_git = Git::at(&found.top, "status");
+        status_git.args([
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules",
+        ]);
+        let status = status_git
+            .run(LIMIT)
+            .map_err(|error| {
+                format!(
+                    "git status in {} could not be run: {error}",
+                    found.top.display()
+                )
+            })?
+            .answer()
+            .map_err(|why| format!("git status in {}: {why}", found.top.display()))?;
+        Ok(Self {
+            top: found.top.as_path().to_path_buf(),
+            head_file,
+            refs,
+            status,
+        })
+    }
+}
+
 pub fn is_ancestor(dir: &Dir, ancestor: &str, descendant: &str) -> Result<bool, String> {
     assert!(!ancestor.is_empty(), "ancestor ref is non-empty");
     assert!(!descendant.is_empty(), "descendant ref is non-empty");

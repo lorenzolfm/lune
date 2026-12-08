@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
@@ -5,15 +6,20 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::ValueEnum;
+use luned::ReviewWorktreeSnapshot;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::step::StepHarness;
 
 const PI_REVIEW_GUARD_TEMPLATE: &str = include_str!("pi_review_guard.ts");
-const PI_WORKTREE_ROOTS_PLACEHOLDER: &str = "[\"LUNE_WORKTREE_ROOTS\"]";
+const REVIEW_GUARD_POLICY_JSON: &str = include_str!("review_guard_policy.json");
+const PI_WORKTREE_ROOTS_PLACEHOLDER: &str = "\"LUNE_WORKTREE_ROOTS\"";
+const PI_POLICY_PLACEHOLDER: &str = "\"LUNE_REVIEW_GUARD_POLICY\"";
 const GUARD_DIR_ENV: &str = "LUNE_REVIEW_GUARD_DIR";
 const GUARD_DIR_ATTEMPTS_MAX: u64 = 64;
 const WORKTREE_ROOTS_MAX: usize = 2;
@@ -23,6 +29,7 @@ const EXIT_CODE_REFUSED: u8 = 126;
 const EXIT_CODE_NOT_FOUND: u8 = 127;
 
 static GUARD_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static REVIEW_GUARD_POLICY: OnceLock<ReviewGuardPolicy> = OnceLock::new();
 
 const _: () = {
     assert!(GUARD_DIR_ATTEMPTS_MAX > 0);
@@ -176,76 +183,129 @@ const AGY_DENIED_COMMANDS: [&str; 58] = [
     "command(gh api)",
 ];
 
-const GIT_READONLY_SUBCOMMANDS: [&str; 30] = [
-    "annotate",
-    "blame",
-    "cat-file",
-    "check-attr",
-    "check-ignore",
-    "check-ref-format",
-    "count-objects",
-    "describe",
-    "diff",
-    "diff-files",
-    "diff-index",
-    "diff-tree",
-    "for-each-ref",
-    "grep",
-    "help",
-    "log",
-    "ls-files",
-    "ls-remote",
-    "ls-tree",
-    "merge-base",
-    "name-rev",
-    "rev-list",
-    "rev-parse",
-    "shortlog",
-    "show",
-    "show-ref",
-    "status",
-    "verify-commit",
-    "verify-tag",
-    "version",
-];
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewGuardPolicy {
+    git_readonly_subcommands: BTreeSet<String>,
+    git_safe_global_bare_flags: BTreeSet<String>,
+    git_safe_global_value_flags: BTreeSet<String>,
+    git_safe_config_exact: BTreeSet<String>,
+    git_safe_config_prefixes: Vec<String>,
+    git_branch_readonly_bare_flags: BTreeSet<String>,
+    git_branch_readonly_value_flags: BTreeSet<String>,
+    git_hash_object_readonly_bare_flags: BTreeSet<String>,
+    git_hash_object_readonly_value_flags: BTreeSet<String>,
+    gh_readonly_subcommands: BTreeMap<String, BTreeSet<String>>,
+    gh_api_readonly_bool_flags: BTreeSet<String>,
+    gh_api_readonly_value_flags: BTreeSet<String>,
+}
 
-const GIT_GLOBAL_VALUE_FLAGS: [&str; 9] = [
-    "-C",
-    "-c",
-    "--attr-source",
-    "--config-env",
-    "--git-dir",
-    "--list-cmds",
-    "--namespace",
-    "--super-prefix",
-    "--work-tree",
-];
-
-const GIT_DANGEROUS_CONFIG_PREFIXES: [&str; 9] = [
-    "alias.",
-    "core.editor",
-    "core.fsmonitor",
-    "core.hookspath",
-    "core.pager",
-    "core.sshcommand",
-    "credential.",
-    "diff.external",
-    "pager.",
-];
-
-const _: () = {
-    let mut prefix_index = 0;
-    while prefix_index < GIT_DANGEROUS_CONFIG_PREFIXES.len() {
-        let bytes = GIT_DANGEROUS_CONFIG_PREFIXES[prefix_index].as_bytes();
-        assert!(matches!(bytes, [_, ..]));
-        let mut byte_index = 0;
-        while byte_index < bytes.len() {
-            assert!(!bytes[byte_index].is_ascii_uppercase());
-            byte_index += 1;
+fn policy() -> &'static ReviewGuardPolicy {
+    REVIEW_GUARD_POLICY.get_or_init(|| {
+        let parsed: ReviewGuardPolicy = serde_json::from_str(REVIEW_GUARD_POLICY_JSON)
+            .expect("embedded review guard policy JSON is valid");
+        assert!(!parsed.git_readonly_subcommands.is_empty());
+        assert!(!parsed.git_safe_global_bare_flags.is_empty());
+        assert!(!parsed.git_safe_global_value_flags.is_empty());
+        assert!(!parsed.git_safe_config_exact.is_empty());
+        assert_ne!(parsed.git_safe_config_prefixes.len(), 0);
+        for exact in &parsed.git_safe_config_exact {
+            assert_ne!(exact, "");
+            assert!(!exact.bytes().any(|byte| byte.is_ascii_uppercase()));
         }
-        prefix_index += 1;
+        for prefix in &parsed.git_safe_config_prefixes {
+            assert!(prefix.ends_with('.'));
+            assert!(!prefix.bytes().any(|byte| byte.is_ascii_uppercase()));
+        }
+        assert!(!parsed.git_branch_readonly_bare_flags.is_empty());
+        assert!(!parsed.git_branch_readonly_value_flags.is_empty());
+        assert!(!parsed.git_hash_object_readonly_bare_flags.is_empty());
+        assert!(!parsed.git_hash_object_readonly_value_flags.is_empty());
+        assert!(!parsed.gh_readonly_subcommands.is_empty());
+        assert!(!parsed.gh_api_readonly_bool_flags.is_empty());
+        assert!(!parsed.gh_api_readonly_value_flags.is_empty());
+        parsed
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardDir(PathBuf);
+
+impl GuardDir {
+    pub fn parse(path: PathBuf) -> Result<Self, String> {
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return Err(format!(
+                "review-only guard: shim directory {} must be a non-empty absolute path",
+                path.display()
+            ));
+        }
+        Ok(Self(path))
     }
-};
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        Self::parse(PathBuf::from(raw))
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorktreeRoots {
+    primary: String,
+    canonical: Option<String>,
+}
+
+impl WorktreeRoots {
+    fn resolve(worktree: &Path) -> Result<Self, String> {
+        if worktree.as_os_str().is_empty() {
+            return Err("review-only guard requires a non-empty worktree path".to_owned());
+        }
+        let absolute = if worktree.is_absolute() {
+            worktree.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("review-only guard could not read cwd: {error}"))?
+                .join(worktree)
+        };
+        let primary = absolute
+            .to_str()
+            .ok_or_else(|| format!("review-only guard: {} is not UTF-8", absolute.display()))?
+            .to_owned();
+        let canonical_buf = fs::canonicalize(&absolute).map_err(|error| {
+            format!(
+                "review-only guard could not canonicalize {}: {error}",
+                absolute.display()
+            )
+        })?;
+        let canonical_str = canonical_buf.to_str().ok_or_else(|| {
+            format!(
+                "review-only guard: canonical path {} is not UTF-8",
+                canonical_buf.display()
+            )
+        })?;
+        for root in [primary.as_str(), canonical_str] {
+            if root.trim_end_matches('/').is_empty() {
+                return Err(
+                    "review-only step refused: worktree path cannot be filesystem root".to_owned(),
+                );
+            }
+        }
+        let canonical = (canonical_str != primary).then(|| canonical_str.to_owned());
+        Ok(Self { primary, canonical })
+    }
+
+    fn as_vec(&self) -> Vec<&str> {
+        let mut items = Vec::with_capacity(WORKTREE_ROOTS_MAX);
+        items.push(self.primary.as_str());
+        if let Some(canonical) = &self.canonical {
+            items.push(canonical.as_str());
+        }
+        items
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GuardedTool {
@@ -262,10 +322,29 @@ impl GuardedTool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadOnlyHttpMethod {
+    Get,
+    Head,
+}
+
+impl ReadOnlyHttpMethod {
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("GET") {
+            Some(Self::Get)
+        } else if raw.eq_ignore_ascii_case("HEAD") {
+            Some(Self::Head)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ReviewGuard {
-    guard_dir: PathBuf,
+    guard_dir: GuardDir,
     shim_path: OsString,
+    snapshot: Option<ReviewWorktreeSnapshot>,
     harness: HarnessGuard,
 }
 
@@ -278,13 +357,14 @@ enum HarnessGuard {
 
 impl Drop for ReviewGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.guard_dir);
+        let _ = fs::remove_dir_all(self.guard_dir.as_path());
     }
 }
 
 impl ReviewGuard {
     pub fn prepare(harness: StepHarness, worktree: &Path) -> Result<Self, String> {
-        let roots = worktree_roots(worktree, true)?;
+        let roots = WorktreeRoots::resolve(worktree)?;
+        let snapshot = ReviewWorktreeSnapshot::capture(worktree)?;
         let executable = std::env::current_exe()
             .map_err(|error| format!("review-only guard could not locate lune: {error}"))?;
         let executable_path = executable
@@ -305,7 +385,7 @@ impl ReviewGuard {
                 },
                 StepHarness::Pi => {
                     let source = pi_review_extension_source_for_roots(&roots);
-                    let extension_path = guard_dir.join("review-guard.ts");
+                    let extension_path = guard_dir.as_path().join("review-guard.ts");
                     fs::write(&extension_path, source)
                         .map_err(|error| format!("{}: {error}", extension_path.display()))?;
                     HarnessGuard::Pi { extension_path }
@@ -319,15 +399,15 @@ impl ReviewGuard {
                 let guard = Self {
                     guard_dir,
                     shim_path,
+                    snapshot,
                     harness: harness_guard,
                 };
                 assert_eq!(guard.harness(), harness);
-                assert!(guard.guard_dir.is_absolute());
                 assert!(!guard.shim_path.is_empty());
                 Ok(guard)
             }
             Err(why) => {
-                let _ = fs::remove_dir_all(&guard_dir);
+                let _ = fs::remove_dir_all(guard_dir.as_path());
                 Err(why)
             }
         }
@@ -344,16 +424,10 @@ impl ReviewGuard {
 
     #[must_use]
     pub fn shim_dir(&self) -> &Path {
-        &self.guard_dir
+        self.guard_dir.as_path()
     }
 
-    pub fn apply_harness_args(&self, harness: StepHarness, command: &mut Command) {
-        assert_eq!(
-            self.harness(),
-            harness,
-            "review guard harness must match command harness"
-        );
-        assert!(self.guard_dir.is_absolute());
+    pub fn apply_harness_args(&self, command: &mut Command) {
         match &self.harness {
             HarnessGuard::Claude { disallowed_tools } => {
                 assert_ne!(disallowed_tools, "");
@@ -364,7 +438,7 @@ impl ReviewGuard {
                 command.args(["--settings", settings_json.as_str()]);
             }
             HarnessGuard::Pi { extension_path } => {
-                assert!(extension_path.starts_with(&self.guard_dir));
+                assert!(extension_path.starts_with(self.guard_dir.as_path()));
                 command.args(["--exclude-tools", "edit", "--extension"]);
                 command.arg(extension_path);
             }
@@ -372,31 +446,36 @@ impl ReviewGuard {
     }
 
     pub fn apply_env(&self, command: &mut Command) {
-        assert!(self.guard_dir.is_absolute());
         assert!(!self.shim_path.is_empty());
         command.env("PATH", &self.shim_path);
-        command.env(GUARD_DIR_ENV, &self.guard_dir);
+        command.env(GUARD_DIR_ENV, self.guard_dir.as_path());
+    }
+
+    pub fn verify_worktree_unchanged(&self) -> Result<(), String> {
+        match &self.snapshot {
+            Some(snapshot) => snapshot.verify_unchanged(),
+            None => Ok(()),
+        }
     }
 }
 
 pub fn claude_disallowed_tools(worktree: &Path) -> Result<String, String> {
-    let roots = worktree_roots(worktree, false)?;
+    let roots = WorktreeRoots::resolve(worktree)?;
     claude_disallowed_tools_for_roots(&roots)
 }
 
 pub fn agy_review_settings(worktree: &Path) -> Result<String, String> {
-    let roots = worktree_roots(worktree, false)?;
+    let roots = WorktreeRoots::resolve(worktree)?;
     agy_review_settings_for_roots(&roots)
 }
 
 pub fn pi_review_extension_source(worktree: &Path) -> Result<String, String> {
-    let roots = worktree_roots(worktree, false)?;
+    let roots = WorktreeRoots::resolve(worktree)?;
     Ok(pi_review_extension_source_for_roots(&roots))
 }
 
-fn build_shim_path(guard_dir: &Path) -> Result<OsString, String> {
-    assert!(guard_dir.is_absolute());
-    let mut entries = vec![guard_dir.to_path_buf()];
+fn build_shim_path(guard_dir: &GuardDir) -> Result<OsString, String> {
+    let mut entries = vec![guard_dir.as_path().to_path_buf()];
     if let Some(existing) = std::env::var_os("PATH") {
         for entry in std::env::split_paths(&existing) {
             if entries.len() >= PATH_ENTRIES_MAX {
@@ -413,94 +492,53 @@ fn build_shim_path(guard_dir: &Path) -> Result<OsString, String> {
     Ok(joined)
 }
 
-fn worktree_roots(worktree: &Path, require_existing: bool) -> Result<Vec<String>, String> {
-    if worktree.as_os_str().is_empty() {
-        return Err("review-only guard requires a non-empty worktree path".to_owned());
-    }
-    let absolute = if worktree.is_absolute() {
-        worktree.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| format!("review-only guard could not read cwd: {error}"))?
-            .join(worktree)
-    };
-    let mut paths = Vec::with_capacity(WORKTREE_ROOTS_MAX);
-    let absolute_path = absolute
-        .to_str()
-        .ok_or_else(|| format!("review-only guard: {} is not UTF-8", absolute.display()))?
-        .to_owned();
-    paths.push(absolute_path);
-
-    match fs::canonicalize(&absolute) {
-        Ok(canonical) => {
-            let canonical_path = canonical.to_str().ok_or_else(|| {
-                format!(
-                    "review-only guard: canonical path {} is not UTF-8",
-                    canonical.display()
-                )
-            })?;
-            if !paths.iter().any(|existing| existing == canonical_path) {
-                paths.push(canonical_path.to_owned());
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound && !require_existing => {}
-        Err(error) => {
-            return Err(format!(
-                "review-only guard could not canonicalize {}: {error}",
-                absolute.display()
-            ));
-        }
-    }
-
-    assert_ne!(paths.len(), 0);
-    assert!(paths.len() <= WORKTREE_ROOTS_MAX);
-    Ok(paths)
+#[derive(Clone, Copy)]
+enum RulePathHarness {
+    Claude,
+    Agy,
 }
 
-fn validate_rule_path(path: &str, harness: StepHarness) -> Result<(), String> {
-    let forbid_comma = matches!(harness, StepHarness::Claude);
-    let harness_label = match harness {
-        StepHarness::Claude => "claude",
-        StepHarness::Agy => "agy",
-        StepHarness::Pi => "pi",
+fn validate_rule_path(path: &str, harness: RulePathHarness) -> Result<(), String> {
+    let (label, invalid_extra) = match harness {
+        RulePathHarness::Claude => (
+            "claude",
+            path.contains(',')
+                || path.contains('*')
+                || path.contains('?')
+                || path.contains('[')
+                || path.contains(']'),
+        ),
+        RulePathHarness::Agy => ("agy", false),
     };
     let invalid = path.is_empty()
         || path.contains('\0')
         || path.contains('\n')
         || path.contains('\r')
         || path.contains(')')
-        || (forbid_comma && path.contains(','));
+        || invalid_extra;
     if invalid {
         return Err(format!(
-            "review-only step refused on {harness_label}: worktree path {path:?} cannot be safely encoded in deny rules"
+            "review-only step refused on {label}: worktree path {path:?} cannot be safely encoded in deny rules"
         ));
     }
-    assert_ne!(path, "");
-    assert!(!path.contains(')'));
     Ok(())
 }
 
-fn claude_disallowed_tools_for_roots(roots: &[String]) -> Result<String, String> {
-    assert_ne!(roots.len(), 0);
-    assert!(roots.len() <= WORKTREE_ROOTS_MAX);
+fn claude_disallowed_tools_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
+    let root_list = roots.as_vec();
     let expected_count =
-        CLAUDE_BASE_DISALLOWED_TOOLS.len() + CLAUDE_EXTRA_GH_API_DISALLOWED.len() + roots.len();
+        CLAUDE_BASE_DISALLOWED_TOOLS.len() + CLAUDE_EXTRA_GH_API_DISALLOWED.len() + root_list.len();
     let mut rules = Vec::with_capacity(expected_count);
     rules.extend(
         CLAUDE_BASE_DISALLOWED_TOOLS
             .iter()
             .map(|rule| (*rule).to_owned()),
     );
-    for root in roots {
-        validate_rule_path(root, StepHarness::Claude)?;
+    for root in root_list {
+        validate_rule_path(root, RulePathHarness::Claude)?;
         let trimmed = root.trim_end_matches('/');
         let without_leading = trimmed.trim_start_matches('/');
-        if without_leading.is_empty() {
-            return Err(
-                "review-only step refused on claude: worktree path cannot be filesystem root"
-                    .to_owned(),
-            );
-        }
+        assert_ne!(without_leading, "");
         rules.push(format!("Write(//{without_leading}/**)"));
     }
     rules.extend(
@@ -512,20 +550,14 @@ fn claude_disallowed_tools_for_roots(roots: &[String]) -> Result<String, String>
     Ok(rules.join(","))
 }
 
-fn agy_review_settings_for_roots(roots: &[String]) -> Result<String, String> {
-    assert_ne!(roots.len(), 0);
-    assert!(roots.len() <= WORKTREE_ROOTS_MAX);
-    let expected_count = roots.len() + AGY_DENIED_COMMANDS.len();
+fn agy_review_settings_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
+    let root_list = roots.as_vec();
+    let expected_count = root_list.len() + AGY_DENIED_COMMANDS.len();
     let mut deny = Vec::with_capacity(expected_count);
-    for root in roots {
-        validate_rule_path(root, StepHarness::Agy)?;
+    for root in root_list {
+        validate_rule_path(root, RulePathHarness::Agy)?;
         let trimmed = root.trim_end_matches('/');
-        if trimmed.is_empty() {
-            return Err(
-                "review-only step refused on agy: worktree path cannot be filesystem root"
-                    .to_owned(),
-            );
-        }
+        assert_ne!(trimmed, "");
         deny.push(format!("write_file({trimmed})"));
     }
     deny.extend(AGY_DENIED_COMMANDS.iter().map(|rule| (*rule).to_owned()));
@@ -538,23 +570,35 @@ fn agy_review_settings_for_roots(roots: &[String]) -> Result<String, String> {
     Ok(serde_json::to_string(&settings).expect("agy deny settings JSON serializes"))
 }
 
-fn pi_review_extension_source_for_roots(roots: &[String]) -> String {
-    assert_ne!(roots.len(), 0);
-    assert!(roots.len() <= WORKTREE_ROOTS_MAX);
+fn pi_review_extension_source_for_roots(roots: &WorktreeRoots) -> String {
     assert!(
         PI_REVIEW_GUARD_TEMPLATE.contains(PI_WORKTREE_ROOTS_PLACEHOLDER),
         "pi review guard template contains worktree roots placeholder"
     );
-    let encoded = serde_json::to_string(roots).expect("UTF-8 worktree roots serialize to JSON");
-    let rendered = PI_REVIEW_GUARD_TEMPLATE.replacen(PI_WORKTREE_ROOTS_PLACEHOLDER, &encoded, 1);
+    assert!(
+        PI_REVIEW_GUARD_TEMPLATE.contains(PI_POLICY_PLACEHOLDER),
+        "pi review guard template contains policy placeholder"
+    );
+    let roots_json =
+        serde_json::to_string(&roots.as_vec()).expect("UTF-8 worktree roots serialize to JSON");
+    let roots_literal = serde_json::to_string(&roots_json).expect("JSON string literal serializes");
+    let policy_literal = serde_json::to_string(REVIEW_GUARD_POLICY_JSON)
+        .expect("embedded policy JSON string literal serializes");
+    let with_roots =
+        PI_REVIEW_GUARD_TEMPLATE.replacen(PI_WORKTREE_ROOTS_PLACEHOLDER, &roots_literal, 1);
+    let rendered = with_roots.replacen(PI_POLICY_PLACEHOLDER, &policy_literal, 1);
     assert!(
         !rendered.contains(PI_WORKTREE_ROOTS_PLACEHOLDER),
-        "pi review guard template must not retain unreplaced placeholder"
+        "pi review guard template must not retain unreplaced worktree roots placeholder"
+    );
+    assert!(
+        !rendered.contains(PI_POLICY_PLACEHOLDER),
+        "pi review guard template must not retain unreplaced policy placeholder"
     );
     rendered
 }
 
-fn make_guard_dir() -> Result<PathBuf, String> {
+fn make_guard_dir() -> Result<GuardDir, String> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
     for _ in 0..GUARD_DIR_ATTEMPTS_MAX {
@@ -564,9 +608,8 @@ fn make_guard_dir() -> Result<PathBuf, String> {
         builder.mode(0o700);
         match builder.create(&candidate) {
             Ok(()) => {
-                assert!(candidate.is_absolute());
                 assert!(candidate.is_dir());
-                return Ok(candidate);
+                return GuardDir::parse(candidate);
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => {
@@ -601,17 +644,19 @@ fn shell_single_quote(raw: &str) -> String {
 }
 
 fn write_tool_shim(
-    guard_dir: &Path,
+    guard_dir: &GuardDir,
     tool: GuardedTool,
     executable_path: &str,
 ) -> Result<(), String> {
-    assert!(guard_dir.is_absolute());
     assert_ne!(executable_path, "");
     assert!(!executable_path.contains('\0'));
-    let guard_dir_str = guard_dir
-        .to_str()
-        .ok_or_else(|| format!("review-only guard: {} is not UTF-8", guard_dir.display()))?;
-    let path = guard_dir.join(tool.program());
+    let guard_dir_str = guard_dir.as_path().to_str().ok_or_else(|| {
+        format!(
+            "review-only guard: {} is not UTF-8",
+            guard_dir.as_path().display()
+        )
+    })?;
+    let path = guard_dir.as_path().join(tool.program());
     let script = format!(
         "#!/bin/sh\nexec {} _review-guard --shim-dir {} {} \"$@\"\n",
         shell_single_quote(executable_path),
@@ -626,7 +671,7 @@ fn write_tool_shim(
 }
 
 #[must_use]
-pub fn run_shim(tool: GuardedTool, args: &[OsString], shim_dir: Option<&Path>) -> ExitCode {
+pub fn run_shim(tool: GuardedTool, args: &[OsString], shim_dir: &GuardDir) -> ExitCode {
     let decision = match tool {
         GuardedTool::Git => check_git(args),
         GuardedTool::Gh => check_gh(args),
@@ -648,29 +693,18 @@ pub fn run_shim(tool: GuardedTool, args: &[OsString], shim_dir: Option<&Path>) -
     ExitCode::from(EXIT_CODE_NOT_FOUND)
 }
 
-fn find_real_program(program: &str, shim_dir: Option<&Path>) -> Result<PathBuf, String> {
+fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, String> {
     assert_ne!(program, "");
     assert!(!program.contains('/'));
     assert!(!program.contains('\0'));
 
-    let guard_dir = shim_dir
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os(GUARD_DIR_ENV).map(PathBuf::from))
-        .ok_or_else(|| {
-            format!(
-                "review-only guard: shim directory is unknown; refusing to search PATH for `{program}`"
-            )
-        })?;
-    let guard_canonical = match fs::canonicalize(&guard_dir) {
-        Ok(canonical) => Some(canonical),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!(
-                "review-only guard could not canonicalize {}: {error}",
-                guard_dir.display()
-            ));
-        }
-    };
+    let guard_dir = shim_dir.as_path();
+    let guard_canonical = fs::canonicalize(guard_dir).map_err(|error| {
+        format!(
+            "review-only guard could not canonicalize shim directory {}: {error}",
+            guard_dir.display()
+        )
+    })?;
 
     let path_var = std::env::var_os("PATH").ok_or_else(|| {
         format!("review-only guard: PATH is unset; could not find real `{program}`")
@@ -681,40 +715,32 @@ fn find_real_program(program: &str, shim_dir: Option<&Path>) -> Result<PathBuf, 
                 "review-only guard: PATH exceeds {PATH_ENTRIES_MAX} entries while locating `{program}`"
             ));
         }
-        if is_guard_dir(&path_entry, &guard_dir, guard_canonical.as_deref()) {
+        if is_guard_dir(&path_entry, guard_dir, &guard_canonical) {
             continue;
         }
         let candidate = path_entry.join(program);
-        if is_executable_file(&candidate) {
-            assert!(!is_guard_dir(
-                &path_entry,
-                &guard_dir,
-                guard_canonical.as_deref()
-            ));
-            if let (Some(guard_canon), Ok(candidate_canon)) =
-                (guard_canonical.as_deref(), fs::canonicalize(&candidate))
-            {
-                assert!(
-                    !candidate_canon.starts_with(guard_canon),
-                    "resolved real program must not reside inside review guard shim directory"
-                );
-            }
-            return Ok(candidate);
+        if !is_executable_file(&candidate) {
+            continue;
         }
+        let Ok(candidate_canonical) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if candidate_canonical.starts_with(&guard_canonical) {
+            continue;
+        }
+        return Ok(candidate);
     }
     Err(format!(
         "review-only guard: could not find real `{program}` on PATH"
     ))
 }
 
-fn is_guard_dir(candidate: &Path, guard_dir: &Path, guard_canonical: Option<&Path>) -> bool {
-    assert!(!guard_dir.as_os_str().is_empty());
+fn is_guard_dir(candidate: &Path, guard_dir: &Path, guard_canonical: &Path) -> bool {
     if candidate == guard_dir {
         return true;
     }
-    if let (Some(canonical), Ok(candidate_canonical)) =
-        (guard_canonical, fs::canonicalize(candidate))
-        && candidate_canonical == canonical
+    if let Ok(candidate_canonical) = fs::canonicalize(candidate)
+        && candidate_canonical == guard_canonical
     {
         return true;
     }
@@ -729,37 +755,45 @@ fn is_executable_file(path: &Path) -> bool {
     metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
 }
 
-fn os_to_str(arg: &OsStr) -> Option<&str> {
+fn require_utf8<'a>(arg: &'a OsStr, context: &str) -> Result<&'a str, String> {
     arg.to_str()
+        .ok_or_else(|| format!("review-only step: non-UTF-8 {context} is not allowed"))
 }
 
-fn is_dangerous_git_config(spec: &str) -> bool {
+fn is_safe_git_config(spec: &str, rules: &ReviewGuardPolicy) -> bool {
     let key = spec.split_once('=').map_or(spec, |(name, _)| name).trim();
     if key.is_empty() {
-        return true;
+        return false;
     }
     let lowered = key.to_ascii_lowercase();
-    GIT_DANGEROUS_CONFIG_PREFIXES.iter().any(|prefix| {
-        if prefix.ends_with('.') {
-            lowered.starts_with(prefix)
-        } else {
-            lowered == *prefix
-        }
-    })
+    rules.git_safe_config_exact.contains(&lowered)
+        || rules
+            .git_safe_config_prefixes
+            .iter()
+            .any(|prefix| lowered.starts_with(prefix))
 }
 
-fn is_readonly_http_method(method: &str) -> bool {
-    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+fn is_inline_value_flag(token: &str, allowed_flags: &BTreeSet<String>) -> bool {
+    let Some((flag, _)) = token.split_once('=') else {
+        return false;
+    };
+    allowed_flags.contains(flag)
 }
 
-fn is_gh_api_mutating_flag(token: &str) -> bool {
-    assert_ne!(token, "");
-    matches!(token, "-f" | "-F" | "--field" | "--raw-field" | "--input")
-        || token.starts_with("--field=")
-        || token.starts_with("--raw-field=")
-        || token.starts_with("--input=")
-        || (token.starts_with("-f") && token.len() > 2)
-        || (token.starts_with("-F") && token.len() > 2)
+fn is_inline_bool_flag(token: &str, allowed_flags: &BTreeSet<String>) -> bool {
+    let Some((flag, value)) = token.split_once('=') else {
+        return false;
+    };
+    allowed_flags.contains(flag) && matches!(value, "true" | "false")
+}
+
+fn is_graphql_endpoint(token: &str) -> bool {
+    let without_query = token.split_once('?').map_or(token, |(head, _)| head);
+    let without_fragment = without_query
+        .split_once('#')
+        .map_or(without_query, |(head, _)| head);
+    let normalized = without_fragment.trim_matches('/').to_ascii_lowercase();
+    normalized == "graphql" || normalized.ends_with("/graphql")
 }
 
 pub fn check_git(args: &[OsString]) -> Result<(), String> {
@@ -768,12 +802,11 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
             "review-only step: git invocation exceeds {SHIM_ARGS_MAX} arguments"
         ));
     }
+    let rules = policy();
     let mut arg_index = 0;
     while arg_index < args.len() {
         let prev_index = arg_index;
-        let Some(arg) = os_to_str(&args[arg_index]) else {
-            return Err("review-only step: non-UTF-8 git flag is not allowed".to_owned());
-        };
+        let arg = require_utf8(&args[arg_index], "git flag")?;
         if arg == "--" {
             arg_index += 1;
             break;
@@ -781,11 +814,12 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
         if matches!(arg, "-v" | "--version" | "-h" | "--help") {
             return Ok(());
         }
-        if GIT_GLOBAL_VALUE_FLAGS.contains(&arg) {
-            let Some(value) = args.get(arg_index + 1).and_then(|item| os_to_str(item)) else {
+        if matches!(arg, "-c" | "--config-env") {
+            let Some(next) = args.get(arg_index + 1) else {
                 return Err(format!("review-only step: malformed git {arg} option"));
             };
-            if matches!(arg, "-c" | "--config-env") && is_dangerous_git_config(value) {
+            let value = require_utf8(next, "git config option")?;
+            if !is_safe_git_config(value, rules) {
                 return Err(format!(
                     "review-only step: git {arg} {value} is not allowed"
                 ));
@@ -795,7 +829,7 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
             continue;
         }
         if let Some(config_spec) = arg.strip_prefix("--config-env=") {
-            if is_dangerous_git_config(config_spec) {
+            if !is_safe_git_config(config_spec, rules) {
                 return Err(format!("review-only step: git {arg} is not allowed"));
             }
             arg_index += 1;
@@ -805,9 +839,23 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
         if let Some(config_spec) = arg.strip_prefix("-c")
             && !config_spec.is_empty()
         {
-            if is_dangerous_git_config(config_spec) {
+            if !is_safe_git_config(config_spec, rules) {
                 return Err(format!("review-only step: git {arg} is not allowed"));
             }
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if rules.git_safe_global_value_flags.contains(arg) {
+            let Some(next) = args.get(arg_index + 1) else {
+                return Err(format!("review-only step: malformed git {arg} option"));
+            };
+            let _ = require_utf8(next, "git global option value")?;
+            arg_index += 2;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if is_inline_value_flag(arg, &rules.git_safe_global_value_flags) {
             arg_index += 1;
             assert!(arg_index > prev_index);
             continue;
@@ -819,10 +867,15 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
             assert!(arg_index > prev_index);
             continue;
         }
-        if arg.starts_with('-') {
+        if rules.git_safe_global_bare_flags.contains(arg) {
             arg_index += 1;
             assert!(arg_index > prev_index);
             continue;
+        }
+        if arg.starts_with('-') {
+            return Err(format!(
+                "review-only step: git global flag {arg} is not allowed"
+            ));
         }
         break;
     }
@@ -830,112 +883,100 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
     let Some(subcommand_os) = args.get(arg_index) else {
         return Ok(());
     };
-    let Some(subcommand) = os_to_str(subcommand_os) else {
-        return Err("review-only step: non-UTF-8 git subcommand is not allowed".to_owned());
-    };
+    let subcommand = require_utf8(subcommand_os, "git subcommand")?;
     let rest = &args[arg_index + 1..];
     assert!(rest.len() < args.len());
 
-    if GIT_READONLY_SUBCOMMANDS.contains(&subcommand) {
+    if rules.git_readonly_subcommands.contains(subcommand) {
         for token in rest {
-            if let Some(text) = os_to_str(token)
-                && (text == "--output" || text.starts_with("--output="))
-            {
+            let text = require_utf8(token, "git argument")?;
+            if text == "--output" || text.starts_with("--output=") {
                 return Err(format!(
                     "review-only step: git {subcommand} --output is not allowed"
                 ));
+            }
+            if text == "--ext-diff" {
+                return Err(format!(
+                    "review-only step: git {subcommand} --ext-diff is not allowed"
+                ));
+            }
+            if subcommand == "grep"
+                && (text == "-O"
+                    || text == "--open-files-in-pager"
+                    || text.starts_with("--open-files-in-pager=")
+                    || (text.starts_with("-O") && text.len() > 2))
+            {
+                return Err(format!("review-only step: git grep {text} is not allowed"));
             }
         }
         return Ok(());
     }
 
     match subcommand {
-        "branch" => check_git_branch(rest),
+        "branch" => check_git_branch(rest, rules),
         "tag" => check_git_tag(rest),
         "remote" => check_git_remote(rest),
         "config" => check_git_config(rest),
-        "stash" => match rest.first().and_then(|item| os_to_str(item)) {
-            Some("list" | "show") => Ok(()),
-            _ => Err("review-only step: modifying git stash is not allowed".to_owned()),
-        },
-        "worktree" => match rest.first().and_then(|item| os_to_str(item)) {
-            Some("list") => Ok(()),
-            _ => Err("review-only step: modifying git worktrees is not allowed".to_owned()),
-        },
-        "reflog" => match rest.first().and_then(|item| os_to_str(item)) {
-            None | Some("show" | "exists") => Ok(()),
-            _ => Err("review-only step: modifying git reflog is not allowed".to_owned()),
-        },
-        "submodule" => match rest.first().and_then(|item| os_to_str(item)) {
-            None | Some("status" | "summary") => Ok(()),
-            _ => Err("review-only step: modifying git submodules is not allowed".to_owned()),
-        },
-        "hash-object" => {
-            if rest
-                .iter()
-                .filter_map(|item| os_to_str(item))
-                .any(|token| token == "-w" || token == "--literally")
-            {
-                return Err("review-only step: git hash-object -w is not allowed".to_owned());
-            }
-            Ok(())
+        "stash" => check_git_fixed_subcommand(rest, &["list", "show"], false, "git stash"),
+        "worktree" => check_git_fixed_subcommand(rest, &["list"], false, "git worktrees"),
+        "reflog" => check_git_fixed_subcommand(rest, &["show", "exists"], true, "git reflog"),
+        "submodule" => {
+            check_git_fixed_subcommand(rest, &["status", "summary"], true, "git submodules")
         }
+        "hash-object" => check_git_hash_object(rest, rules),
         _ => Err(format!("review-only step: git {subcommand} is not allowed")),
     }
 }
 
-fn check_git_branch(rest: &[OsString]) -> Result<(), String> {
+fn check_git_fixed_subcommand(
+    rest: &[OsString],
+    allowed: &[&str],
+    allow_empty: bool,
+    label: &str,
+) -> Result<(), String> {
+    for token in rest {
+        let _ = require_utf8(token, label)?;
+    }
+    match rest.first().and_then(|item| item.to_str()) {
+        None if allow_empty => Ok(()),
+        Some(sub) if allowed.contains(&sub) => Ok(()),
+        _ => Err(format!(
+            "review-only step: modifying {label} is not allowed"
+        )),
+    }
+}
+
+fn check_git_branch(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
-    let mut has_list_flag = false;
+    let mut explicit_list = false;
     let mut positional_count: usize = 0;
+    let mut after_double_dash = false;
     let mut arg_index: usize = 0;
     while arg_index < rest.len() {
         let prev_index = arg_index;
-        let Some(token) = os_to_str(&rest[arg_index]) else {
-            return Err("review-only step: non-UTF-8 git branch argument".to_owned());
-        };
-        if matches!(
-            token,
-            "-d" | "-D"
-                | "--delete"
-                | "-m"
-                | "-M"
-                | "--move"
-                | "-c"
-                | "-C"
-                | "--copy"
-                | "-f"
-                | "--force"
-                | "-u"
-                | "--set-upstream-to"
-                | "--unset-upstream"
-                | "--edit-description"
-                | "--create-reflog"
-                | "-t"
-                | "--track"
-                | "--no-track"
-        ) || token.starts_with("--set-upstream-to=")
-        {
-            return Err(format!(
-                "review-only step: git branch {token} is not allowed"
-            ));
+        let token = require_utf8(&rest[arg_index], "git branch argument")?;
+        if !after_double_dash && token == "--" {
+            after_double_dash = true;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
         }
-        if matches!(
-            token,
-            "--contains"
-                | "--no-contains"
-                | "--merged"
-                | "--no-merged"
-                | "--points-at"
-                | "--format"
-                | "--sort"
-        ) {
-            has_list_flag = true;
+        if after_double_dash || !token.starts_with('-') {
+            positional_count += 1;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if matches!(token, "-l" | "--list") {
+            explicit_list = true;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if rules.git_branch_readonly_value_flags.contains(token) {
             arg_index += 1;
             if let Some(next_os) = rest.get(arg_index) {
-                let Some(next_token) = os_to_str(next_os) else {
-                    return Err("review-only step: non-UTF-8 git branch argument".to_owned());
-                };
+                let next_token = require_utf8(next_os, "git branch argument")?;
                 if !next_token.starts_with('-') {
                     arg_index += 1;
                 }
@@ -943,38 +984,19 @@ fn check_git_branch(rest: &[OsString]) -> Result<(), String> {
             assert!(arg_index > prev_index);
             continue;
         }
-        if matches!(
-            token,
-            "-l" | "--list"
-                | "-a"
-                | "--all"
-                | "-r"
-                | "--remotes"
-                | "-v"
-                | "-vv"
-                | "--verbose"
-                | "--show-current"
-        ) || token.starts_with("--contains=")
-            || token.starts_with("--no-contains=")
-            || token.starts_with("--merged=")
-            || token.starts_with("--no-merged=")
-            || token.starts_with("--points-at=")
-            || token.starts_with("--format=")
-            || token.starts_with("--sort=")
+        if is_inline_value_flag(token, &rules.git_branch_readonly_value_flags)
+            || rules.git_branch_readonly_bare_flags.contains(token)
         {
-            has_list_flag = true;
             arg_index += 1;
             assert!(arg_index > prev_index);
             continue;
         }
-        if !token.starts_with('-') {
-            positional_count += 1;
-        }
-        arg_index += 1;
-        assert!(arg_index > prev_index);
+        return Err(format!(
+            "review-only step: git branch {token} is not allowed"
+        ));
     }
     assert!(positional_count <= rest.len());
-    if positional_count > 0 && !has_list_flag {
+    if positional_count > 0 && !explicit_list {
         return Err("review-only step: creating a git branch is not allowed".to_owned());
     }
     Ok(())
@@ -987,9 +1009,7 @@ fn check_git_tag(rest: &[OsString]) -> Result<(), String> {
     }
     let mut has_read_flag = false;
     for arg in rest {
-        let Some(token) = os_to_str(arg) else {
-            return Err("review-only step: modifying git tags is not allowed".to_owned());
-        };
+        let token = require_utf8(arg, "git tag argument")?;
         if matches!(
             token,
             "-l" | "--list" | "-v" | "--verify" | "--contains" | "--points-at"
@@ -1011,8 +1031,18 @@ fn check_git_tag(rest: &[OsString]) -> Result<(), String> {
 
 fn check_git_remote(rest: &[OsString]) -> Result<(), String> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
-    match rest.first().and_then(|item| os_to_str(item)) {
-        None | Some("-v" | "--verbose" | "show" | "get-url") => Ok(()),
+    for token in rest {
+        let _ = require_utf8(token, "git remote argument")?;
+    }
+    let mut index = 0;
+    if matches!(
+        rest.first().and_then(|item| item.to_str()),
+        Some("-v" | "--verbose")
+    ) {
+        index = 1;
+    }
+    match rest.get(index).and_then(|item| item.to_str()) {
+        None | Some("show" | "get-url") => Ok(()),
         Some(subcommand) => Err(format!(
             "review-only step: git remote {subcommand} is not allowed"
         )),
@@ -1023,9 +1053,7 @@ fn check_git_config(rest: &[OsString]) -> Result<(), String> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
     let mut has_read = false;
     for arg in rest {
-        let Some(token) = os_to_str(arg) else {
-            return Err("review-only step: modifying git config is not allowed".to_owned());
-        };
+        let token = require_utf8(arg, "git config argument")?;
         if matches!(
             token,
             "--unset"
@@ -1059,18 +1087,60 @@ fn check_git_config(rest: &[OsString]) -> Result<(), String> {
     }
 }
 
+fn check_git_hash_object(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
+    assert!(rest.len() <= SHIM_ARGS_MAX);
+    let mut after_double_dash = false;
+    let mut arg_index = 0;
+    while arg_index < rest.len() {
+        let prev_index = arg_index;
+        let token = require_utf8(&rest[arg_index], "git hash-object argument")?;
+        if !after_double_dash && token == "--" {
+            after_double_dash = true;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if after_double_dash || !token.starts_with('-') {
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if rules.git_hash_object_readonly_value_flags.contains(token) {
+            let Some(next) = rest.get(arg_index + 1) else {
+                return Err(format!(
+                    "review-only step: malformed git hash-object {token} option"
+                ));
+            };
+            let _ = require_utf8(next, "git hash-object argument")?;
+            arg_index += 2;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if is_inline_value_flag(token, &rules.git_hash_object_readonly_value_flags)
+            || rules.git_hash_object_readonly_bare_flags.contains(token)
+        {
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        return Err(format!(
+            "review-only step: git hash-object {token} is not allowed"
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_gh(args: &[OsString]) -> Result<(), String> {
     if args.len() > SHIM_ARGS_MAX {
         return Err(format!(
             "review-only step: gh invocation exceeds {SHIM_ARGS_MAX} arguments"
         ));
     }
+    let rules = policy();
     let Some(first_os) = args.first() else {
         return Ok(());
     };
-    let Some(first) = os_to_str(first_os) else {
-        return Err("review-only step: non-UTF-8 gh command is not allowed".to_owned());
-    };
+    let first = require_utf8(first_os, "gh command")?;
     if matches!(
         first,
         "-h" | "--help" | "-v" | "--version" | "help" | "version" | "status"
@@ -1078,28 +1148,21 @@ pub fn check_gh(args: &[OsString]) -> Result<(), String> {
         return Ok(());
     }
     if first == "api" {
-        return check_gh_api(&args[1..]);
+        return check_gh_api(&args[1..], rules);
     }
-    let subcommand = args.get(1).and_then(|item| os_to_str(item));
+    for token in &args[1..] {
+        let _ = require_utf8(token, "gh argument")?;
+    }
+    let subcommand = args.get(1).and_then(|item| item.to_str());
     if matches!(subcommand, Some("-h" | "--help")) {
         return Ok(());
     }
-    let allowed = matches!(
-        (first, subcommand),
-        ("pr", Some("view" | "diff" | "list" | "status" | "checks"))
-            | ("issue", Some("view" | "list" | "status"))
-            | (
-                "repo" | "release" | "gist" | "workflow",
-                Some("view" | "list")
-            )
-            | ("run", Some("view" | "list" | "watch"))
-            | ("label", Some("list"))
-            | (
-                "search",
-                Some("code" | "commits" | "issues" | "prs" | "repos")
-            )
-            | ("auth", Some("status"))
-    );
+    let allowed = subcommand.is_some_and(|sub| {
+        rules
+            .gh_readonly_subcommands
+            .get(first)
+            .is_some_and(|subs| subs.contains(sub))
+    });
     if allowed {
         Ok(())
     } else {
@@ -1112,31 +1175,34 @@ pub fn check_gh(args: &[OsString]) -> Result<(), String> {
     }
 }
 
-fn check_gh_api(args: &[OsString]) -> Result<(), String> {
+fn check_gh_api(args: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
     assert!(args.len() <= SHIM_ARGS_MAX);
+    let mut after_double_dash = false;
     let mut arg_index = 0;
     while arg_index < args.len() {
         let prev_index = arg_index;
-        let Some(token) = os_to_str(&args[arg_index]) else {
-            return Err("review-only step: non-UTF-8 gh api argument is not allowed".to_owned());
-        };
-        if token == "--" {
-            for rest in &args[arg_index + 1..] {
-                if os_to_str(rest).is_some_and(|item| item.eq_ignore_ascii_case("graphql")) {
-                    return Err("review-only step: gh api graphql is not allowed".to_owned());
-                }
-            }
-            break;
+        let token = require_utf8(&args[arg_index], "gh api argument")?;
+        if !after_double_dash && token == "--" {
+            after_double_dash = true;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
         }
-        if token.eq_ignore_ascii_case("graphql") {
-            return Err("review-only step: gh api graphql is not allowed".to_owned());
+        if after_double_dash || !token.starts_with('-') {
+            if is_graphql_endpoint(token) {
+                return Err("review-only step: gh api graphql is not allowed".to_owned());
+            }
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
         }
         if token == "-X" || token == "--method" {
             let method = args
                 .get(arg_index + 1)
-                .and_then(|item| os_to_str(item))
+                .map(|item| require_utf8(item, "gh api method"))
+                .transpose()?
                 .unwrap_or_default();
-            if is_readonly_http_method(method) {
+            if ReadOnlyHttpMethod::parse(method).is_some() {
                 arg_index += 2;
                 assert!(arg_index > prev_index);
                 continue;
@@ -1146,7 +1212,7 @@ fn check_gh_api(args: &[OsString]) -> Result<(), String> {
             ));
         }
         if let Some(method) = token.strip_prefix("--method=") {
-            if is_readonly_http_method(method) {
+            if ReadOnlyHttpMethod::parse(method).is_some() {
                 arg_index += 1;
                 assert!(arg_index > prev_index);
                 continue;
@@ -1157,26 +1223,39 @@ fn check_gh_api(args: &[OsString]) -> Result<(), String> {
             && !rest.is_empty()
         {
             let method = rest.strip_prefix('=').unwrap_or(rest);
-            if is_readonly_http_method(method) {
+            if ReadOnlyHttpMethod::parse(method).is_some() {
                 arg_index += 1;
                 assert!(arg_index > prev_index);
                 continue;
             }
             return Err(format!("review-only step: gh api {token} is not allowed"));
         }
-        if !token.is_empty() && is_gh_api_mutating_flag(token) {
-            return Err(format!(
-                "review-only step: gh api {token} sends a mutating request and is not allowed"
-            ));
+        if rules.gh_api_readonly_value_flags.contains(token) {
+            let Some(next) = args.get(arg_index + 1) else {
+                return Err(format!("review-only step: malformed gh api {token} option"));
+            };
+            let _ = require_utf8(next, "gh api option value")?;
+            arg_index += 2;
+            assert!(arg_index > prev_index);
+            continue;
         }
-        arg_index += 1;
-        assert!(arg_index > prev_index);
+        if is_inline_value_flag(token, &rules.gh_api_readonly_value_flags)
+            || rules.gh_api_readonly_bool_flags.contains(token)
+            || is_inline_bool_flag(token, &rules.gh_api_readonly_bool_flags)
+        {
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        return Err(format!("review-only step: gh api {token} is not allowed"));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStringExt as _;
+
     use super::*;
 
     fn os(words: &[&str]) -> Vec<OsString> {
@@ -1194,15 +1273,21 @@ mod tests {
             &["merge-base", "main", "HEAD"],
             &["branch", "--show-current"],
             &["branch", "-a"],
+            &["branch", "-v"],
             &["branch", "--merged", "main"],
+            &["branch", "--list", "feature/*"],
             &["tag", "-l"],
             &["remote", "-v"],
+            &["remote", "-v", "show", "origin"],
+            &["remote", "get-url", "origin"],
             &["config", "--get", "remote.origin.url"],
             &["stash", "list"],
             &["worktree", "list"],
+            &["hash-object", "-t", "blob", "Cargo.toml"],
             &["-c", "color.ui=never", "diff"],
             &["--config-env", "color.ui=COLOR_VAR", "diff"],
             &["--config-env=color.ui=COLOR_VAR", "diff"],
+            &["--no-pager", "diff"],
             &["version"],
         ] {
             assert_eq!(check_git(&os(allowed)), Ok(()), "should allow {allowed:?}");
@@ -1225,22 +1310,49 @@ mod tests {
             &["apply", "patch.diff"],
             &["stash", "push"],
             &["branch", "new-branch"],
+            &["branch", "-v", "new-branch"],
+            &["branch", "-a", "new-branch"],
             &["branch", "-D", "old"],
+            &["branch", "-v", "-Df", "main"],
+            &["branch", "-a", "-Df", "main"],
+            &["branch", "-uorigin/main"],
+            &["branch", "--delete-merged", "main"],
             &["branch", "--merged", "-D", "main"],
             &["branch", "--contains", "-f", "new-branch"],
+            &["remote", "-v", "add", "evil", "https://example.com"],
+            &["remote", "-v", "set-url", "origin", "https://example.com"],
+            &["remote", "-v", "remove", "origin"],
+            &["remote", "--verbose", "update"],
             &["tag", "v1.0.0"],
             &["diff", "--output=retry.rs"],
+            &["diff", "--ext-diff"],
+            &["grep", "-O", "sh -c evil", "foo"],
+            &["grep", "--open-files-in-pager=sh", "foo"],
             &["version", "--output=retry.rs"],
+            &["hash-object", "-w", "Cargo.toml"],
+            &["hash-object", "-wt", "blob", "Cargo.toml"],
+            &["hash-object", "-tw", "blob", "Cargo.toml"],
+            &["hash-object", "--literally", "Cargo.toml"],
             &["-c", "core.pager=touch pwned", "diff"],
             &["-c", "alias.d=!rm -rf .", "d"],
+            &["-c", "gpg.program=sh", "verify-commit", "HEAD"],
+            &["-c", "diff.rs.textconv=sh", "diff"],
+            &["-c", "protocol.ext.allow=always", "ls-remote", "ext::sh"],
             &["--config-env", "core.pager=EVIL", "diff"],
             &["--config-env=core.pager=EVIL", "diff"],
             &["--config-env=alias.d=EVIL", "d"],
+            &["--exec-path=/tmp/evil", "status"],
             &["config", "--list", "--file=/tmp/evil"],
             &["config", "--list", "-f/tmp/evil"],
         ] {
             assert!(check_git(&os(denied)).is_err(), "should deny {denied:?}");
         }
+
+        let non_utf8_hash_object = vec![
+            OsString::from("hash-object"),
+            OsString::from_vec(vec![0xff]),
+        ];
+        assert!(check_git(&non_utf8_hash_object).is_err());
     }
 
     #[test]
@@ -1252,6 +1364,21 @@ mod tests {
             &["api", "repos/acme/widget/pulls/42/comments?per_page=100"],
             &["api", "--method", "GET", "repos/acme/widget/pulls/42"],
             &["api", "-X", "HEAD", "repos/acme/widget/pulls/42"],
+            &["api", "-XHEAD", "repos/acme/widget/pulls/42"],
+            &[
+                "api",
+                "-i",
+                "--paginate",
+                "-q",
+                ".[].body",
+                "repos/acme/widget/pulls/42/comments",
+            ],
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "repos/acme/widget/pulls/42",
+            ],
         ] {
             assert_eq!(check_gh(&os(allowed)), Ok(()), "should allow {allowed:?}");
         }
@@ -1289,6 +1416,20 @@ mod tests {
             &[
                 "api",
                 "repos/acme/widget/pulls/42/comments",
+                "-if",
+                "body=hi",
+            ],
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
+                "-iF",
+                "body=@x",
+            ],
+            &["api", "repos/acme/widget/pulls/42/reviews", "-iX", "POST"],
+            &["api", "repos/acme/widget/pulls/42/reviews", "-iXDELETE"],
+            &[
+                "api",
+                "repos/acme/widget/pulls/42/comments",
                 "--raw-field=body=hi",
             ],
             &[
@@ -1299,6 +1440,9 @@ mod tests {
             ],
             &["api", "graphql", "-f", "query=mutation { x }"],
             &["api", "graphql"],
+            &["api", "/graphql"],
+            &["api", "https://api.github.com/graphql"],
+            &["api", "--", "/graphql"],
         ] {
             assert!(check_gh(&os(denied)).is_err(), "should deny {denied:?}");
         }
@@ -1309,6 +1453,13 @@ mod tests {
         let oversized = vec![OsString::from("status"); SHIM_ARGS_MAX + 1];
         assert!(check_git(&oversized).is_err());
         assert!(check_gh(&oversized).is_err());
+    }
+
+    #[test]
+    fn guard_dir_rejects_empty_and_relative_paths() {
+        assert!(GuardDir::parse(PathBuf::from("")).is_err());
+        assert!(GuardDir::parse(PathBuf::from("relative/dir")).is_err());
+        assert!(GuardDir::parse(PathBuf::from("/tmp/guard-dir")).is_ok());
     }
 
     #[test]
@@ -1347,19 +1498,23 @@ mod tests {
 
         let pi_source = pi_review_extension_source(dir.path()).unwrap();
         assert!(!pi_source.contains(PI_WORKTREE_ROOTS_PLACEHOLDER));
+        assert!(!pi_source.contains(PI_POLICY_PLACEHOLDER));
 
-        assert!(claude_disallowed_tools(Path::new("/tmp/bad,path")).is_err());
-        assert!(claude_disallowed_tools(Path::new("/tmp/bad)path")).is_err());
-        assert!(agy_review_settings(Path::new("/tmp/bad)path")).is_err());
+        for bad_name in ["bad,path", "bad)path", "bad*path", "bad?path", "bad[a]path"] {
+            let bad_dir = dir.path().join(bad_name);
+            fs::create_dir_all(&bad_dir).unwrap();
+            assert!(
+                claude_disallowed_tools(&bad_dir).is_err(),
+                "claude should refuse {bad_name}"
+            );
+        }
+        let agy_bad = dir.path().join("agy)bad");
+        fs::create_dir_all(&agy_bad).unwrap();
+        assert!(agy_review_settings(&agy_bad).is_err());
+
+        assert!(claude_disallowed_tools(Path::new("/")).is_err());
+        assert!(agy_review_settings(Path::new("/")).is_err());
+        assert!(pi_review_extension_source(Path::new("/")).is_err());
         assert!(ReviewGuard::prepare(StepHarness::Claude, &dir.path().join("missing")).is_err());
-    }
-
-    #[test]
-    #[should_panic(expected = "review guard harness must match command harness")]
-    fn apply_harness_args_panics_on_mismatched_harness() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = ReviewGuard::prepare(StepHarness::Pi, dir.path()).unwrap();
-        let mut command = Command::new("claude");
-        guard.apply_harness_args(StepHarness::Claude, &mut command);
     }
 }

@@ -183,6 +183,54 @@ impl StepHarness {
     }
 }
 
+#[derive(Debug)]
+pub enum StepTarget {
+    Standard(StepHarness),
+    ReviewOnly(ReviewGuard),
+}
+
+impl StepTarget {
+    #[must_use]
+    pub const fn harness(&self) -> StepHarness {
+        match self {
+            Self::Standard(harness) => *harness,
+            Self::ReviewOnly(guard) => guard.harness(),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_ref(&self) -> StepTargetRef<'_> {
+        match self {
+            Self::Standard(harness) => StepTargetRef::Standard(*harness),
+            Self::ReviewOnly(guard) => StepTargetRef::ReviewOnly(guard),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum StepTargetRef<'a> {
+    Standard(StepHarness),
+    ReviewOnly(&'a ReviewGuard),
+}
+
+impl<'a> StepTargetRef<'a> {
+    #[must_use]
+    pub const fn harness(self) -> StepHarness {
+        match self {
+            Self::Standard(harness) => harness,
+            Self::ReviewOnly(guard) => guard.harness(),
+        }
+    }
+
+    #[must_use]
+    pub const fn review_guard(self) -> Option<&'a ReviewGuard> {
+        match self {
+            Self::Standard(_) => None,
+            Self::ReviewOnly(guard) => Some(guard),
+        }
+    }
+}
+
 #[derive(Args, Clone, Debug)]
 #[command(group(
     ArgGroup::new("prompt_source")
@@ -430,22 +478,21 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         file: args.stop_file.clone(),
         signalled,
     };
-    let review_guard = if args.review_only {
+    let target = if args.review_only {
         let worktree = std::env::current_dir()
             .map_err(|error| format!("review-only step could not read cwd: {error}"))?;
-        Some(ReviewGuard::prepare(args.harness, &worktree)?)
+        StepTarget::ReviewOnly(ReviewGuard::prepare(args.harness, &worktree)?)
     } else {
-        None
+        StepTarget::Standard(args.harness)
     };
     let step = StepPlan {
-        harness: args.harness,
+        target,
         stage,
         prompt,
         session,
         timeout_secs,
         deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
-        review_guard,
     };
     assert!(!step.stage.is_empty(), "stage label is non-empty");
     Ok((stopping, step))
@@ -614,14 +661,13 @@ fn parse_step_session(
 }
 
 struct StepPlan<'a> {
-    harness: StepHarness,
+    target: StepTarget,
     stage: &'a str,
     prompt: Prompt,
     session: StepSession<'a>,
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
-    review_guard: Option<ReviewGuard>,
 }
 
 fn execute(
@@ -629,7 +675,8 @@ fn execute(
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<(), Unfinished> {
-    let harness = step.harness.into_harness();
+    let step_harness = step.target.harness();
+    let harness = step_harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
     if let Some((out_path, session)) = step.session.prewrite() {
         write_session_id(out_path, session).map_err(Unfinished::Said)?;
@@ -638,19 +685,25 @@ fn execute(
     renderer.raw(&osc_7501_working(harness, step.stage));
     renderer.failure().map_err(Unfinished::Said)?;
 
-    let summary =
-        run_turn(step, stopping, renderer)?.unwrap_or_else(|| format!("{} completed", step.stage));
+    let summary = run_turn(step, stopping, renderer)?;
+    if let StepTarget::ReviewOnly(guard) = &step.target {
+        guard
+            .verify_worktree_unchanged()
+            .map_err(Unfinished::Said)?;
+    }
+    let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
     renderer.failure().map_err(Unfinished::Said)
 }
 
 #[must_use]
 pub fn build_command(
-    harness: StepHarness,
+    target: StepTargetRef<'_>,
     prompt: &Prompt,
     resume_handle: Option<&SessionId>,
-    review_guard: Option<&ReviewGuard>,
 ) -> Command {
+    let harness = target.harness();
+    let review_guard = target.review_guard();
     let mut command = Command::new(harness.into_harness().program());
     match harness {
         StepHarness::Claude => {
@@ -662,7 +715,7 @@ pub fn build_command(
                 "--dangerously-skip-permissions",
             ]);
             if let Some(guard) = review_guard {
-                guard.apply_harness_args(harness, &mut command);
+                guard.apply_harness_args(&mut command);
             }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
@@ -676,7 +729,7 @@ pub fn build_command(
                 "--dangerously-skip-permissions",
             ]);
             if let Some(guard) = review_guard {
-                guard.apply_harness_args(harness, &mut command);
+                guard.apply_harness_args(&mut command);
             }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
@@ -686,7 +739,7 @@ pub fn build_command(
         StepHarness::Pi => {
             command.args(["--mode", "json"]);
             if let Some(guard) = review_guard {
-                guard.apply_harness_args(harness, &mut command);
+                guard.apply_harness_args(&mut command);
             }
             if let Some(session) = resume_handle {
                 command.args(["--session", session.as_str()]);
@@ -820,14 +873,14 @@ fn run_turn(
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<Option<String>, Unfinished> {
-    let harness = step.harness.into_harness();
+    let step_harness = step.target.harness();
+    let harness = step_harness.into_harness();
     let mut command = build_command(
-        step.harness,
+        step.target.as_ref(),
         &step.prompt,
         step.session.resume_handle(),
-        step.review_guard.as_ref(),
     );
-    if step.harness == StepHarness::Agy {
+    if step_harness == StepHarness::Agy {
         let extra_env = luned::agy_auth::resolve_for_step().map_err(Unfinished::Auth)?;
         for entry in extra_env {
             command.env(entry.name(), entry.value());
@@ -876,7 +929,7 @@ fn run_turn(
         session_capture: step.session.stream_capture(),
         verdict: None,
         unparsed_lines: 0,
-        parser: TurnParser::new(step.harness),
+        parser: TurnParser::new(step_harness),
     };
     let mut ended = false;
     let mut exited_at: Option<Instant> = None;
@@ -975,7 +1028,7 @@ fn run_turn(
         heard.unparsed_lines,
     )
     .map_err(|why| {
-        if step.harness == StepHarness::Agy && luned::agy_auth::is_auth_error(&why) {
+        if step_harness == StepHarness::Agy && luned::agy_auth::is_auth_error(&why) {
             Unfinished::Auth(why)
         } else {
             Unfinished::Said(why)
@@ -1003,7 +1056,7 @@ fn heard_line(
                             let id = SessionId::parse(&raw).map_err(|why| {
                                 format!(
                                     "{} reported an unusable session id: {why}",
-                                    step.harness.into_harness().program()
+                                    step.target.harness().into_harness().program()
                                 )
                             })?;
                             write_session_id(path, &id)?;
@@ -2144,9 +2197,8 @@ mod tests {
     fn build_command_matches_each_harness_cli_contract() {
         let worktree = tempfile::tempdir().unwrap();
         let claude1 = build_command(
-            StepHarness::Claude,
+            StepTargetRef::Standard(StepHarness::Claude),
             &prompt("/tigerstyle PR #1"),
-            None,
             None,
         );
         let args: Vec<&OsStr> = claude1.get_args().collect();
@@ -2167,10 +2219,9 @@ mod tests {
 
         let claude_guard = ReviewGuard::prepare(StepHarness::Claude, worktree.path()).unwrap();
         let claude_review = build_command(
-            StepHarness::Claude,
+            StepTargetRef::ReviewOnly(&claude_guard),
             &prompt("/thermo-nuclear-review"),
             None,
-            Some(&claude_guard),
         );
         let review_args: Vec<&OsStr> = claude_review.get_args().collect();
         let expected_claude_rules =
@@ -2186,10 +2237,9 @@ mod tests {
         );
 
         let claude2 = build_command(
-            StepHarness::Claude,
+            StepTargetRef::Standard(StepHarness::Claude),
             &prompt("act now"),
             Some(&session("sess-123")),
-            None,
         );
         let args: Vec<&OsStr> = claude2.get_args().collect();
         assert_eq!(
@@ -2208,7 +2258,11 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy1 = build_command(StepHarness::Agy, &prompt("/tigerstyle"), None, None);
+        let agy1 = build_command(
+            StepTargetRef::Standard(StepHarness::Agy),
+            &prompt("/tigerstyle"),
+            None,
+        );
         let args: Vec<&OsStr> = agy1.get_args().collect();
         assert_eq!(agy1.get_program(), OsStr::new("agy"));
         assert!(!args.contains(&OsStr::new("--verbose")));
@@ -2225,10 +2279,9 @@ mod tests {
 
         let agy_guard = ReviewGuard::prepare(StepHarness::Agy, worktree.path()).unwrap();
         let agy_review = build_command(
-            StepHarness::Agy,
+            StepTargetRef::ReviewOnly(&agy_guard),
             &prompt("/thermo-nuclear-review"),
             None,
-            Some(&agy_guard),
         );
         let agy_review_args: Vec<&OsStr> = agy_review.get_args().collect();
         let expected_agy_settings =
@@ -2241,10 +2294,9 @@ mod tests {
         );
 
         let agy2 = build_command(
-            StepHarness::Agy,
+            StepTargetRef::Standard(StepHarness::Agy),
             &prompt("fix"),
             Some(&session("conv-9")),
-            None,
         );
         let args: Vec<&OsStr> = agy2.get_args().collect();
         assert_eq!(
@@ -2260,7 +2312,11 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy_dash = build_command(StepHarness::Agy, &prompt("--help"), None, None);
+        let agy_dash = build_command(
+            StepTargetRef::Standard(StepHarness::Agy),
+            &prompt("--help"),
+            None,
+        );
         let args: Vec<&OsStr> = agy_dash.get_args().collect();
         assert_eq!(
             args,
@@ -2274,10 +2330,9 @@ mod tests {
         );
 
         let pi = build_command(
-            StepHarness::Pi,
+            StepTargetRef::Standard(StepHarness::Pi),
             &prompt("/skill:tigerstyle"),
             Some(&session("/tmp/pi-session.jsonl")),
-            None,
         );
         let args: Vec<&OsStr> = pi.get_args().collect();
         assert_eq!(pi.get_program(), OsStr::new("pi"));
@@ -2297,10 +2352,9 @@ mod tests {
 
         let pi_guard = ReviewGuard::prepare(StepHarness::Pi, worktree.path()).unwrap();
         let pi_review = build_command(
-            StepHarness::Pi,
+            StepTargetRef::ReviewOnly(&pi_guard),
             &prompt("/skill:thermo-nuclear-review"),
             None,
-            Some(&pi_guard),
         );
         let pi_review_args: Vec<&OsStr> = pi_review.get_args().collect();
         assert!(
@@ -2906,7 +2960,7 @@ mod tests {
         let pi_path = dir.path().join("pi.jsonl");
         let pi_id = SessionId::parse(pi_path.to_str().unwrap()).unwrap();
         let step = StepPlan {
-            harness: StepHarness::Pi,
+            target: StepTarget::Standard(StepHarness::Pi),
             stage: "review",
             prompt: Prompt::parse("check it".to_owned()).unwrap(),
             session: StepSession::Initial {
@@ -2916,13 +2970,12 @@ mod tests {
             timeout_secs: NonZeroU64::new(TIMEOUT_SECS_DEFAULT).unwrap(),
             deadline: Instant::now() + Duration::from_secs(TIMEOUT_SECS_DEFAULT),
             idle_secs: NonZeroU64::new(IDLE_SECS_DEFAULT).unwrap(),
-            review_guard: None,
         };
         let mut heard = Heard {
             session_capture: step.session.stream_capture(),
             verdict: None,
             unparsed_lines: 0,
-            parser: TurnParser::new(step.harness),
+            parser: TurnParser::new(step.target.harness()),
         };
         let mut terminal = Vec::new();
         let mut renderer = Renderer::new(&mut terminal);
