@@ -2480,13 +2480,49 @@ struct ActiveMaking {
 }
 
 mod menu_mode {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::time::Instant;
 
     use super::{
         AllKeys, ChordWait, FlashReturn, InteractiveMenu, Lead, Menu, MenuId, Movable, Pending,
         Placed, Search, Taken, WaitingMenu,
     };
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct WaitSlot(MenuId);
+
+    impl WaitSlot {
+        #[must_use]
+        pub fn menu(&self) -> MenuId {
+            self.0
+        }
+
+        #[cfg(test)]
+        #[must_use]
+        pub(crate) fn of(menu: MenuId) -> Self {
+            WaitSlot(menu)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct WaitFull;
+
+    impl WaitFull {
+        #[must_use]
+        pub fn message(self) -> String {
+            self.to_string()
+        }
+    }
+
+    impl std::fmt::Display for WaitFull {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "menu: {} tasks are already running; wait for one to finish",
+                super::WORKING_MAX
+            )
+        }
+    }
 
     pub(super) struct ActiveFlash {
         pub(super) session: crate::flash::Session,
@@ -2552,6 +2588,7 @@ mod menu_mode {
     pub(super) struct ModeStore {
         mode: Mode,
         working: BTreeMap<MenuId, WaitingMenu>,
+        reserved: BTreeSet<MenuId>,
         menus: Option<MenuId>,
     }
 
@@ -2560,6 +2597,7 @@ mod menu_mode {
             ModeStore {
                 mode: Mode::Idle,
                 working: BTreeMap::new(),
+                reserved: BTreeSet::new(),
                 menus: None,
             }
         }
@@ -2617,17 +2655,22 @@ mod menu_mode {
             {
                 let replaced = self.working.insert(waiting.number(), waiting);
                 assert!(replaced.is_none(), "a menu waits once");
+                assert!(
+                    self.working.len() <= super::WORKING_MAX,
+                    "at most {} waiting menus are kept at once",
+                    super::WORKING_MAX
+                );
             }
         }
 
         pub(super) fn open_fresh(
             &mut self,
             placed: Placed,
-            make: impl FnOnce(MenuId) -> Menu,
+            make: impl FnOnce(MenuId) -> InteractiveMenu,
         ) -> MenuId {
             let number = self.next_menu();
             self.enter(NonMenu::Idle);
-            self.mode = Mode::Menu(placed, Box::new(make(number)));
+            self.mode = Mode::Menu(placed, Box::new(Menu::Interactive(make(number))));
             number
         }
 
@@ -2640,23 +2683,52 @@ mod menu_mode {
             clippy::needless_pass_by_value,
             reason = "OpenSlot is an affine proof token consumed once when filling the vacated slot"
         )]
-        pub(super) fn place_in_slot(&mut self, slot: OpenSlot, menu: Menu) {
+        pub(super) fn place_in_slot(&mut self, slot: OpenSlot, menu: InteractiveMenu) {
             assert!(
                 matches!(self.mode, Mode::Idle),
                 "an open menu applies only when the sidebar mode is idle"
             );
             assert!(
-                !self.working.contains_key(&menu.number()),
-                "an open menu is not also tracked in working"
+                !self.working.contains_key(&menu.number())
+                    && !self.reserved.contains(&menu.number()),
+                "an open menu is not also tracked in working or reserved"
             );
-            self.mode = Mode::Menu(slot.0, Box::new(menu));
+            self.mode = Mode::Menu(slot.0, Box::new(Menu::Interactive(menu)));
         }
 
-        pub(super) fn open_when_idle(&mut self, placed: Placed, menu: Menu) -> bool {
-            if !matches!(self.mode, Mode::Idle) || self.working.contains_key(&menu.number()) {
+        #[expect(
+            clippy::needless_pass_by_value,
+            reason = "OpenSlot is an affine proof token consumed once when filling the vacated slot"
+        )]
+        pub(super) fn place_waiting(
+            &mut self,
+            slot: OpenSlot,
+            menu: WaitingMenu,
+        ) -> Result<(), WaitFull> {
+            assert!(
+                matches!(self.mode, Mode::Idle),
+                "an open menu applies only when the sidebar mode is idle"
+            );
+            assert!(
+                !self.working.contains_key(&menu.number())
+                    && !self.reserved.contains(&menu.number()),
+                "an open menu is not also tracked in working or reserved"
+            );
+            if self.waiting_count() >= super::WORKING_MAX {
+                return Err(WaitFull);
+            }
+            self.mode = Mode::Menu(slot.0, Box::new(Menu::Waiting(menu)));
+            Ok(())
+        }
+
+        pub(super) fn open_when_idle(&mut self, placed: Placed, menu: InteractiveMenu) -> bool {
+            if !matches!(self.mode, Mode::Idle)
+                || self.working.contains_key(&menu.number())
+                || self.reserved.contains(&menu.number())
+            {
                 return false;
             }
-            self.mode = Mode::Menu(placed, Box::new(menu));
+            self.mode = Mode::Menu(placed, Box::new(Menu::Interactive(menu)));
             true
         }
 
@@ -2899,24 +2971,53 @@ mod menu_mode {
         }
 
         pub(super) fn waiting_count(&self) -> usize {
-            self.working.len() + usize::from(matches!(self.open(), Some(Menu::Waiting(_))))
+            self.working.len()
+                + self.reserved.len()
+                + usize::from(matches!(self.open(), Some(Menu::Waiting(_))))
         }
 
-        pub(super) fn keep_waiting(&mut self, waiting: WaitingMenu) {
+        pub(super) fn reserve_wait(&mut self) -> Result<WaitSlot, WaitFull> {
+            if self.waiting_count() >= super::WORKING_MAX {
+                return Err(WaitFull);
+            }
+            let number = self.next_menu();
+            let inserted = self.reserved.insert(number);
+            assert!(inserted, "a reserved wait menu id is fresh");
             assert!(
-                self.menus.is_some_and(|last| waiting.number() <= last),
-                "kept waiting menu {} was issued by this sidebar",
-                waiting.number()
+                self.waiting_count() <= super::WORKING_MAX,
+                "at most {} waiting menus are active at once",
+                super::WORKING_MAX
             );
+            Ok(WaitSlot(number))
+        }
+
+        #[expect(
+            clippy::needless_pass_by_value,
+            reason = "WaitSlot is an affine proof token consumed once when releasing the wait"
+        )]
+        pub(super) fn release_wait(&mut self, slot: WaitSlot) {
+            let removed = self.reserved.remove(&slot.0);
+            assert!(removed, "released wait slot {} was reserved", slot.0);
+        }
+
+        #[expect(
+            clippy::needless_pass_by_value,
+            reason = "WaitSlot is an affine proof token consumed once when tucking the wait"
+        )]
+        pub(super) fn keep_waiting(&mut self, slot: WaitSlot, waiting: WaitingMenu) {
+            assert_eq!(
+                waiting.number(),
+                slot.0,
+                "kept waiting menu {} matches its reserved slot {}",
+                waiting.number(),
+                slot.0
+            );
+            let removed = self.reserved.remove(&slot.0);
+            assert!(removed, "kept wait slot {} was reserved", slot.0);
             assert!(
                 self.open()
                     .is_none_or(|open| open.number() != waiting.number()),
                 "a kept waiting menu is not also open"
-            );
-            assert!(
-                self.working.len() < super::WORKING_MAX,
-                "at most {} waiting menus are kept at once",
-                super::WORKING_MAX
             );
             let replaced = self.working.insert(waiting.number(), waiting);
             assert!(replaced.is_none(), "a menu waits once");
@@ -2954,6 +3055,7 @@ mod menu_mode {
 }
 
 use menu_mode::{ActiveFlash, IdleSlot, Mode, ModeStore, NonMenu, OpenSlot, TakenSlot};
+pub use menu_mode::{WaitFull, WaitSlot};
 
 enum MakingHere {
     Making(MenuId),
@@ -4255,20 +4357,16 @@ impl Sidebar {
         self.edit(|state| state.chained(done, origin))
     }
 
-    pub fn next_wait_menu(&mut self) -> Result<MenuId, String> {
-        self.edit_without_layout(|state| {
-            if state.modes.waiting_count() < WORKING_MAX {
-                Ok(state.modes.next_menu())
-            } else {
-                Err(format!(
-                    "menu: {WORKING_MAX} tasks are already running; wait for one to finish"
-                ))
-            }
-        })
+    pub fn reserve_wait(&mut self) -> Result<WaitSlot, WaitFull> {
+        self.edit_without_layout(|state| state.modes.reserve_wait())
     }
 
-    pub fn keep_waiting(&mut self, waiting: WaitingMenu) {
-        self.edit(|state| state.modes.keep_waiting(waiting));
+    pub fn release_wait(&mut self, slot: WaitSlot) {
+        self.edit_without_layout(|state| state.modes.release_wait(slot));
+    }
+
+    pub fn keep_waiting(&mut self, slot: WaitSlot, waiting: WaitingMenu) {
+        self.edit(|state| state.modes.keep_waiting(slot, waiting));
     }
 
     #[must_use]
@@ -6993,7 +7091,7 @@ impl SidebarState {
     fn open_menu_for(&mut self, context: Context) {
         let agent = self.agent_for(&context);
         let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
-            Menu::Interactive(InteractiveMenu::new(number, context, agent))
+            InteractiveMenu::new(number, context, agent)
         });
     }
 
@@ -7230,7 +7328,7 @@ impl SidebarState {
         let agent = self.agent_for(&context);
         let _ = self.let_go();
         let _ = self.modes.open_fresh(Placed::Afloat, |number| {
-            Menu::Interactive(InteractiveMenu::new(number, context, agent))
+            InteractiveMenu::new(number, context, agent)
         });
     }
 
@@ -7313,7 +7411,7 @@ impl SidebarState {
         };
         let harness = self.agent.harness();
         let _ = self.modes.open_fresh(placed, |number| {
-            Menu::Interactive(InteractiveMenu::pull(number, context, work, harness))
+            InteractiveMenu::pull(number, context, work, harness)
         });
         Asked::Nothing
     }
@@ -7479,9 +7577,7 @@ impl SidebarState {
                 match asks.wrong().map(str::to_owned) {
                     Some(wrong) if floats => {
                         self.making_here = Some(MakingHere::Unmade(menu, making.fail(wrong)));
-                        let opened = self
-                            .modes
-                            .open_when_idle(Placed::Afloat, Menu::Interactive(*asks));
+                        let opened = self.modes.open_when_idle(Placed::Afloat, *asks);
                         assert!(opened, "a floating pull choice opens when idle");
                         Asked::Nothing
                     }
@@ -7771,7 +7867,7 @@ impl SidebarState {
                 let plan = self.plan(planning.machine(), planning.session(), planning.scope());
                 match planning.planned(plan) {
                     PlannedDid::Ask(menu) => {
-                        self.modes.place_in_slot(slot, Menu::Interactive(*menu));
+                        self.modes.place_in_slot(slot, *menu);
                         Asked::Nothing
                     }
                     PlannedDid::Closed(done) => self.menu_closed(slot.taken(), done),
@@ -7784,19 +7880,23 @@ impl SidebarState {
                 if let Some(refused) = known.and_then(Known::refuses_new_worktree) {
                     self.notify(Level::Error, format!("menu: {refused}"));
                 } else {
-                    self.modes.place_in_slot(slot, Menu::Interactive(menu));
+                    self.modes.place_in_slot(slot, menu);
                 }
                 Asked::Nothing
             }
             InteractiveDid::Interactive(menu, wants) => {
                 let (number, on) = (menu.number(), menu.context().machine().clone());
-                self.modes.place_in_slot(slot, Menu::Interactive(menu));
+                self.modes.place_in_slot(slot, menu);
                 self.interactive_wants(number, on, wants)
             }
             InteractiveDid::Waiting(menu, wants) => {
                 let (number, on) = (menu.number(), menu.context().machine().clone());
-                self.modes.place_in_slot(slot, Menu::Waiting(menu));
-                Self::waiting_wants(number, on, wants)
+                if let Err(full) = self.modes.place_waiting(slot, menu) {
+                    self.notify(Level::Error, full.message());
+                    Asked::Nothing
+                } else {
+                    Self::waiting_wants(number, on, wants)
+                }
             }
             InteractiveDid::Pulls(pulling) => self.begin_making(pulling),
             InteractiveDid::Unread(on, project, view) => {
@@ -8033,7 +8133,7 @@ impl SidebarState {
         match sweeping.swept(plan) {
             SweptDid::Swept(menu) => match taken {
                 TakenSlot::Open(slot) => {
-                    self.modes.place_in_slot(slot, Menu::Interactive(*menu));
+                    self.modes.place_in_slot(slot, *menu);
                     Asked::Nothing
                 }
                 TakenSlot::Kept => {
@@ -8056,7 +8156,7 @@ impl SidebarState {
                 log_unasked(&plan);
                 if let Some((pruning, TakenSlot::Open(slot))) = waiting {
                     let menu = pruning.changed(plan);
-                    self.modes.place_in_slot(slot, Menu::Interactive(menu));
+                    self.modes.place_in_slot(slot, menu);
                 } else {
                     self.notify(
                         Level::Warn,
@@ -9823,23 +9923,13 @@ impl SidebarState {
             let going = format!("image on its way to {to}");
             notes.say(&going, width, Style::new().fg(NAME));
         }
-        for working in self.modes.working_values().take(WORKING_MAX) {
+        for working in self.modes.working_values() {
             notes.wait(
                 &working.doing(),
                 width,
                 Style::new().fg(NAME),
                 spinner_frame,
             );
-        }
-        let working_extra = self
-            .modes
-            .working_values()
-            .count()
-            .saturating_sub(WORKING_MAX);
-        if working_extra > 0 {
-            let noun = if working_extra == 1 { "task" } else { "tasks" };
-            let more = format!("…and {working_extra} more {noun} running");
-            notes.say(&more, width, Style::new().fg(NAME));
         }
         let mut buttons = Spots::default();
         if let Some(aloud) = &self.aloud

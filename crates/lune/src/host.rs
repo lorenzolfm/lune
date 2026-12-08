@@ -4805,30 +4805,40 @@ impl App {
                 true
             }
             Event::Printed { menu, printed } => {
-                if let Some(Over::Picker(picker)) = &mut self.over
-                    && picker.awaits(menu)
-                {
-                    let Some((machine, session, view)) = picker.reading_view(menu) else {
-                        unreachable!("printed event routed to a picker not reading a view");
-                    };
-                    let current = self.sidebar.ran_in(machine, session, view.key());
-                    let did = picker.printed(menu, printed, &current);
-                    self.picked(did, now);
-                } else {
-                    let asked = self.sidebar.printed(menu, printed);
-                    self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => {
+                        picker.printed(menu, printed, |on, session, key| {
+                            self.sidebar.ran_in(on, session, key)
+                        })
+                    }
+                    _ => Err(printed),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(printed) => {
+                        let asked = self.sidebar.printed(menu, printed);
+                        self.follow(asked, now);
+                    }
                 }
                 true
             }
             Event::Checks { menu, checks } => {
-                if let Some(Over::Picker(picker)) = &mut self.over
-                    && picker.awaits(menu)
-                {
-                    let did = picker.checks(menu, checks);
-                    self.picked(did, now);
-                } else {
-                    let asked = self.sidebar.checks(menu, checks);
-                    self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => picker.checks(menu, checks),
+                    _ => Err(checks),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(checks) => {
+                        let asked = self.sidebar.checks(menu, checks);
+                        self.follow(asked, now);
+                    }
                 }
                 true
             }
@@ -4881,44 +4891,67 @@ impl App {
                 true
             }
             Event::Rebased { menu, rebased } => {
-                if let Some(Over::Picker(picker)) = &mut self.over
-                    && picker.awaits(menu)
-                {
-                    let did = picker.rebased(menu, rebased);
-                    self.picked(did, now);
-                } else {
-                    let asked = self.sidebar.rebased(menu, rebased);
-                    self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => picker.rebased(menu, rebased),
+                    _ => Err(rebased),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(rebased) => {
+                        let asked = self.sidebar.rebased(menu, rebased);
+                        self.follow(asked, now);
+                    }
                 }
                 true
             }
             Event::Prunes { menu, plan } => {
-                if let Some(Over::Picker(picker)) = &mut self.over
-                    && picker.awaits(menu)
-                {
-                    if let Ok(plan) = &plan {
-                        sidebar::log_unasked(plan);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => {
+                        if picker.awaits(menu)
+                            && let Ok(plan) = &plan
+                        {
+                            sidebar::log_unasked(plan);
+                        }
+                        picker.prunes(menu, plan)
                     }
-                    let did = picker.prunes(menu, plan);
-                    self.picked(did, now);
-                } else {
-                    let asked = self.sidebar.prunes(menu, plan);
-                    self.follow(asked, now);
+                    _ => Err(plan),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(plan) => {
+                        let asked = self.sidebar.prunes(menu, plan);
+                        self.follow(asked, now);
+                    }
                 }
                 true
             }
             Event::Pruned { menu, pruned } => {
-                if let Some(Over::Picker(picker)) = &mut self.over
-                    && picker.awaits(menu)
-                {
-                    if let Ok(prunes::Pruned::Changed(plan)) = &pruned {
-                        sidebar::log_unasked(plan);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => {
+                        if picker.awaits(menu)
+                            && let Ok(prunes::Pruned::Changed(plan)) = &pruned
+                        {
+                            sidebar::log_unasked(plan);
+                        }
+                        picker.pruned(menu, pruned)
                     }
-                    let did = picker.pruned(menu, pruned);
-                    self.picked(did, now);
-                } else {
-                    let asked = self.sidebar.pruned(menu, pruned);
-                    self.follow(asked, now);
+                    _ => Err(pruned),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(pruned) => {
+                        let asked = self.sidebar.pruned(menu, pruned);
+                        self.follow(asked, now);
+                    }
                 }
                 true
             }
@@ -5356,14 +5389,8 @@ impl App {
         let Some(Over::Picker(picker)) = &mut self.over else {
             return;
         };
-        let ran = picker
-            .focused_view()
-            .map(|(on, session, key)| self.sidebar.ran_in(on, session, key));
-        let listing = self.sidebar.listing();
-        if let Some(ran) = ran {
-            picker.reran(ran);
-        }
-        picker.listed(listing);
+        picker.refresh_ran(|on, session, key| self.sidebar.ran_in(on, session, key));
+        picker.listed(self.sidebar.listing());
     }
 
     fn wait(&self, now: Moment) -> Duration {
@@ -8300,36 +8327,24 @@ impl App {
                     self.picked(did, now);
                 }
             }
-            Picked::StartWait { wait, wants } => {
-                assert!(
-                    wait.matches_wants(&wants),
-                    "wait stage matches its requested work"
-                );
-                match self.sidebar.next_wait_menu() {
-                    Ok(menu) => {
-                        let on = match &mut self.over {
-                            Some(Over::Picker(open)) => open.wait_started(menu, *wait),
-                            _ => unreachable!("Picked::StartWait came from an open picker"),
-                        };
-                        let asked = Sidebar::waiting_wants(menu, on, wants);
-                        self.follow(asked, now);
-                    }
-                    Err(why) => {
-                        let Some(Over::Picker(open)) = &mut self.over else {
-                            unreachable!("Picked::StartWait came from an open picker");
-                        };
-                        open.refuse(why);
-                    }
+            Picked::StartWait(start) => {
+                if let Some(Over::Picker(open)) = &mut self.over
+                    && let Some((menu, on, wants)) =
+                        open.admit_wait(*start, || self.sidebar.reserve_wait())
+                {
+                    let asked = Sidebar::waiting_wants(menu, on, wants);
+                    self.follow(asked, now);
                 }
             }
+            Picked::ReleaseWait(slot) => self.sidebar.release_wait(slot),
             Picked::KeepWaiting {
-                menu,
+                slot,
                 context,
                 agent,
                 wait,
             } => {
-                let waiting = wait.into_waiting_menu(menu, context, agent);
-                self.sidebar.keep_waiting(waiting);
+                let waiting = wait.into_waiting_menu(slot.menu(), context, agent);
+                self.sidebar.keep_waiting(slot, waiting);
             }
             Picked::Act { on, act } => {
                 let ticket = self.sidebar.ticket();
@@ -9310,8 +9325,8 @@ impl App {
                 }
             }
             Some(Over::Picker(picker)) => {
-                if let Some(waiting) = picker.into_waiting() {
-                    self.sidebar.keep_waiting(waiting);
+                if let Some((slot, waiting)) = picker.into_waiting() {
+                    self.sidebar.keep_waiting(slot, waiting);
                 }
             }
             Some(Over::Brief(_) | Over::Issue(_) | Over::Forwards(_) | Over::Dictation(..))
@@ -18761,6 +18776,23 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             shown.contains(&format!("{WORKING_MAX} tasks are already running")),
             "{shown}"
+        );
+
+        let menu_context = app.context();
+        let agent = agents::Picked::ByYou(agents::Harness::ClaudeCode);
+        assert_eq!(
+            app.sidebar.act_in_menu(
+                &menu_context,
+                crate::actions::Action::Rebase,
+                agent,
+                now.system
+            ),
+            Asked::Nothing,
+            "sidebar menu also refuses a waiting task at WORKING_MAX"
+        );
+        assert!(
+            app.sidebar.floating().is_none(),
+            "refused sidebar menu wait does not open a floating waiting menu"
         );
 
         app.handle_at(

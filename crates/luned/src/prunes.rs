@@ -1513,11 +1513,18 @@ impl TryFrom<PrunesResponse> for Plan {
     type Error = String;
 
     fn try_from(said: PrunesResponse) -> Result<Self, String> {
-        let goes = said
-            .goes
-            .into_iter()
-            .map(Goes::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen = BTreeSet::new();
+        let mut goes = Vec::with_capacity(said.goes.len());
+        for entry in said.goes {
+            let entry = Goes::try_from(entry)?;
+            if !seen.insert(entry.does()) {
+                return Err(format!(
+                    "duplicate worktree `{}` in prune plan",
+                    entry.folder
+                ));
+            }
+            goes.push(entry);
+        }
         let kept = said
             .kept
             .into_iter()
@@ -2886,6 +2893,24 @@ mod tests {
         assert_eq!(
             Deleting::try_from(zero_deleting),
             Err("a pruned pull request of number 0".to_owned())
+        );
+    }
+
+    #[test]
+    fn duplicate_goes_in_a_prune_plan_do_not_read() {
+        let duplicate = PrunesResponse::from(&plan_of(vec![
+            goes("/w/a", Pushed::Nowhere, Some(10)),
+            goes("/w/a", Pushed::Stays("remote kept".to_owned()), Some(20)),
+        ]));
+        assert_eq!(
+            Plan::try_from(duplicate.clone()),
+            Err("duplicate worktree `/w/a` in prune plan".to_owned())
+        );
+        assert_eq!(
+            pruned_of(PruneResponse {
+                answer: Some(api::prune_response::Answer::Changed(duplicate)),
+            }),
+            Err("duplicate worktree `/w/a` in prune plan".to_owned())
         );
     }
 
