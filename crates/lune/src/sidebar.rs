@@ -21632,6 +21632,56 @@ mod tests {
     }
 
     #[test]
+    fn flash_on_a_far_folded_project_unfolds_it_there_and_not_here() {
+        let now = moment(160_000);
+        let mut sidebar = fresh();
+        sidebar.hear(machines());
+        sidebar.place(Rect::new(0, 0, 34, 24));
+        sidebar.focus(Keys::Sidebar, now.system);
+        let far = Machine::Remote(nixos());
+        let (here_main, far_main) = (ProjectId::of(10).unwrap(), ProjectId::of(20).unwrap());
+        sidebar.edit(|state| {
+            let _ = state
+                .folds
+                .set(Fold::Project(&Machine::Local, here_main), true);
+            let _ = state.folds.set(Fold::Project(&far, far_main), true);
+            state.rebuild(now.system);
+        });
+
+        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        let session = sidebar.flash().expect("flash session is active");
+        let here_id = flash::TargetId::Project(Machine::Local, here_main);
+        let far_id = flash::TargetId::Project(far.clone(), far_main);
+        assert!(
+            session.label_of(&here_id).is_some(),
+            "this machine's folded main is labelled"
+        );
+        let Some(flash::Badge::One(far_key)) = session.label_of(&far_id) else {
+            panic!("the far folded main gets its own single-letter label");
+        };
+        assert_eq!(
+            sidebar.key(&char(far_key.as_char()), now),
+            Asked::FlashEnded(FlashReturn::Keep)
+        );
+
+        assert!(
+            !sidebar.folds.contains(Fold::Project(&far, far_main)),
+            "the far main unfolds"
+        );
+        assert!(
+            sidebar
+                .folds
+                .contains(Fold::Project(&Machine::Local, here_main)),
+            "this machine's main stays folded"
+        );
+        assert_eq!(
+            sidebar.lit_spot().cloned(),
+            Some(Spot::Remote(nixos(), Place::Session(listed("main", 20)))),
+            "the cursor lands on the far project's row"
+        );
+    }
+
+    #[test]
     fn space_g_r_on_a_far_row_rebases_there_and_g_g_still_goes_to_the_first_row() {
         let mut host = machines();
         let Reached::Host(there) = host.remotes[0].reached.as_mut().unwrap() else {
