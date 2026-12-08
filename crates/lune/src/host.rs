@@ -107,7 +107,9 @@ use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
 use crate::toasts;
-use crate::viewed::{self, Across, CursorStyle, DrawnTiles, Heeded, Viewed, VisualKeyed};
+use crate::viewed::{
+    self, Across, CursorStyle, DrawnTiles, Heeded, Viewed, VisualExit, VisualKeyed, VisualSync,
+};
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
@@ -753,12 +755,6 @@ enum KeyRoute {
     Locked(LockedView),
     Insert(InsertTarget),
     Normal,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VisualExit {
-    KeepScroll,
-    SnapToBottom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6134,19 +6130,20 @@ impl App {
         let Some(right) = self.viewed_mut() else {
             return false;
         };
-        let changed = match side {
-            SplitSide::Sidebar(_) => right.set_visual_active(false),
+        let sync = match side {
+            SplitSide::Sidebar(_) => VisualSync::Inactive(VisualExit::KeepScroll),
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
-                right.exit_visual_to_bottom(on_exit == VisualExit::SnapToBottom)
+                VisualSync::Inactive(on_exit)
             }
             SplitSide::Session(ViewMode::Normal(_)) | SplitSide::Collapsed(ViewMode::Normal(_)) => {
-                let mut changed = right.set_visual_active(true);
                 if overlay_open {
-                    changed |= right.cancel_visual_input();
+                    VisualSync::ActiveUnderOverlay
+                } else {
+                    VisualSync::Active
                 }
-                changed
             }
         };
+        let changed = right.sync_visual(sync);
         self.assert_visual_invariants();
         changed
     }

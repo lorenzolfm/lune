@@ -709,25 +709,50 @@ pub(crate) fn border(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScreenHighlight {
+    None,
+    Pointer {
+        selection: Option<Selection>,
+        pointed: Option<Selection>,
+    },
+    Visual(crate::visual::Selection),
+}
+
 pub(crate) fn draw_screen(
     buffer: &mut Buffer,
     area: Rect,
     screen: &Screen,
-    selection: Option<Selection>,
-    pointed: Option<Selection>,
-    visual_selection: Option<(crate::visual::Viewport, crate::visual::Selection)>,
+    highlight: ScreenHighlight,
 ) -> Option<Position> {
-    draw_rows(buffer, area, &screen.lines, |at| {
-        let holds = |span: Option<Selection>| span.is_some_and(|span| span.holds(at));
-        let holds_visual = visual_selection.is_some_and(|(viewport, selection)| {
-            selection.holds_screen_cell(viewport, crate::visual::ScreenPos::new(at.row, at.column))
-        });
-        let mut lit = Modifier::empty();
-        if holds(selection) || holds_visual {
-            lit |= Modifier::REVERSED;
+    let visual = match highlight {
+        ScreenHighlight::Visual(selection) => {
+            Some((crate::visual::Viewport::of_screen(screen), selection))
         }
-        if holds(pointed) {
-            lit |= Modifier::UNDERLINED;
+        ScreenHighlight::None | ScreenHighlight::Pointer { .. } => None,
+    };
+    draw_rows(buffer, area, &screen.lines, |at| {
+        let mut lit = Modifier::empty();
+        match highlight {
+            ScreenHighlight::None => {}
+            ScreenHighlight::Pointer { selection, pointed } => {
+                if selection.is_some_and(|span| span.holds(at)) {
+                    lit |= Modifier::REVERSED;
+                }
+                if pointed.is_some_and(|span| span.holds(at)) {
+                    lit |= Modifier::UNDERLINED;
+                }
+            }
+            ScreenHighlight::Visual(_) => {
+                if visual.is_some_and(|(viewport, selection)| {
+                    selection.holds_screen_cell(
+                        viewport,
+                        crate::visual::ScreenPos::new(at.row, at.column),
+                    )
+                }) {
+                    lit |= Modifier::REVERSED;
+                }
+            }
         }
         lit
     });
@@ -1573,16 +1598,19 @@ mod tests {
             &mut buffer,
             Rect::new(1, 0, 5, 1),
             &screen,
-            None,
-            None,
-            None,
+            ScreenHighlight::None,
         );
         assert_eq!(buffer[(2, 0)].symbol(), "👍🏽");
         assert_eq!(buffer[(2, 0)].diff_option, CellDiffOption::ForcedWidth(TWO));
         assert_eq!(buffer[(3, 0)].diff_option, CellDiffOption::Skip);
         assert_eq!(buffer[(4, 0)].symbol(), "b");
         let mut cut = Buffer::empty(Rect::new(0, 0, 2, 1));
-        draw_screen(&mut cut, Rect::new(0, 0, 2, 1), &screen, None, None, None);
+        draw_screen(
+            &mut cut,
+            Rect::new(0, 0, 2, 1),
+            &screen,
+            ScreenHighlight::None,
+        );
         assert_eq!((cut[(0, 0)].symbol(), cut[(1, 0)].symbol()), ("a", " "));
     }
 
@@ -1650,9 +1678,10 @@ mod tests {
             &mut buffer,
             Rect::new(0, 0, 6, 1),
             &screen,
-            selected,
-            None,
-            None,
+            ScreenHighlight::Pointer {
+                selection: selected,
+                pointed: None,
+            },
         );
         assert_eq!(
             buffer[(0, 0)].symbol(),
@@ -1747,9 +1776,7 @@ mod tests {
             &mut buffer,
             Rect::new(0, 0, 4, 1),
             &screen,
-            None,
-            None,
-            None,
+            ScreenHighlight::None,
         );
         assert_eq!(buffer[(0, 0)].symbol(), "日");
         assert_eq!(buffer[(0, 0)].fg, Color::Rgb(4, 5, 6));

@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::num::{NonZeroI32, NonZeroU16};
 use std::ops::RangeInclusive;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -17,6 +18,7 @@ use unicode_width::UnicodeWidthStr as _;
 use crate::attached::{Row, Screen};
 use crate::flash::{self, TARGETS_MAX, assign_labels};
 pub use crate::flash::{Badge, Label, Letter};
+use crate::fuzzy::SingleLine;
 use crate::moonlight;
 
 pub const TEXT_FLASH_KEY: char = 'S';
@@ -317,6 +319,7 @@ impl VisualRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowError {
     StaleSnapshot,
+    BudgetExceeded,
     Read(String),
 }
 
@@ -324,6 +327,9 @@ impl fmt::Display for RowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::StaleSnapshot => f.write_str("terminal scrollback changed while reading rows"),
+            Self::BudgetExceeded => {
+                f.write_str("scrollback read exceeded per-keystroke page limit")
+            }
             Self::Read(why) => f.write_str(why),
         }
     }
@@ -427,13 +433,46 @@ impl RowSource for LinesBuffer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageChunk {
+    size: Size,
+    scrollback: u32,
+    epoch: u64,
+    rows: Vec<VisualRow>,
+}
+
+impl PageChunk {
+    #[must_use]
+    pub fn new(size: Size, scrollback: u32, epoch: u64, rows: Vec<VisualRow>) -> Option<Self> {
+        Scrollback::new(scrollback, 0)?;
+        if rows.iter().any(|row| row.columns() > size.columns.get()) {
+            return None;
+        }
+        Some(Self {
+            size,
+            scrollback,
+            epoch,
+            rows,
+        })
+    }
+
+    #[must_use]
+    pub fn from_rows_read(read: &frames::RowsRead) -> Self {
+        let size = read.size();
+        let scrollback = read.scrollback();
+        let epoch = read.epoch();
+        let rows = read.lines().iter().map(VisualRow::from_line).collect();
+        Self {
+            size,
+            scrollback,
+            epoch,
+            rows,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageFetch {
-    Rows {
-        size: Size,
-        scrollback: u32,
-        epoch: u64,
-        rows: Vec<VisualRow>,
-    },
+    Rows(PageChunk),
     Changed,
 }
 
@@ -442,63 +481,72 @@ impl PageFetch {
     pub fn from_rows_outcome(outcome: RowsOutcome) -> Self {
         match outcome {
             RowsOutcome::Changed => Self::Changed,
-            RowsOutcome::Read(read) => {
-                let size = read.size();
-                let scrollback = read.scrollback();
-                let epoch = read.epoch();
-                let rows = read.lines().iter().map(VisualRow::from_line).collect();
-                Self::Rows {
-                    size,
-                    scrollback,
-                    epoch,
-                    rows,
-                }
-            }
+            RowsOutcome::Read(read) => Self::Rows(PageChunk::from_rows_read(&read)),
         }
     }
 }
 
-struct PageCache {
-    entries: VecDeque<(u32, Vec<VisualRow>)>,
-    epoch: Option<u64>,
+enum PageCache {
+    Empty,
+    Pinned {
+        epoch: u64,
+        entries: VecDeque<(u32, Vec<VisualRow>)>,
+    },
 }
 
 impl PageCache {
-    fn new() -> Self {
-        Self {
-            entries: VecDeque::with_capacity(CACHED_PAGES_MAX),
-            epoch: None,
+    const fn new() -> Self {
+        Self::Empty
+    }
+
+    const fn epoch(&self) -> Option<u64> {
+        match self {
+            Self::Empty => None,
+            Self::Pinned { epoch, .. } => Some(*epoch),
         }
     }
 
     fn get(&self, page_index: u32, offset: usize) -> Option<VisualRow> {
-        self.entries
+        let Self::Pinned { entries, .. } = self else {
+            return None;
+        };
+        entries
             .iter()
             .find(|(index, _)| *index == page_index)
             .and_then(|(_, rows)| rows.get(offset))
             .cloned()
     }
 
-    fn insert(&mut self, page_index: u32, rows: Vec<VisualRow>) {
-        if let Some((_, existing)) = self
-            .entries
-            .iter_mut()
-            .find(|(index, _)| *index == page_index)
-        {
+    fn insert(&mut self, epoch: u64, page_index: u32, rows: Vec<VisualRow>) {
+        let entries = match self {
+            Self::Empty => {
+                let mut entries = VecDeque::with_capacity(CACHED_PAGES_MAX);
+                entries.push_back((page_index, rows));
+                *self = Self::Pinned { epoch, entries };
+                return;
+            }
+            Self::Pinned {
+                epoch: pinned,
+                entries,
+            } => {
+                assert_eq!(*pinned, epoch, "cached pages share one pinned epoch");
+                entries
+            }
+        };
+        if let Some((_, existing)) = entries.iter_mut().find(|(index, _)| *index == page_index) {
             *existing = rows;
             return;
         }
-        if self.entries.len() >= CACHED_PAGES_MAX {
-            let removed = self.entries.pop_front();
+        if entries.len() >= CACHED_PAGES_MAX {
+            let removed = entries.pop_front();
             assert!(removed.is_some());
         }
-        self.entries.push_back((page_index, rows));
-        assert!(self.entries.len() <= CACHED_PAGES_MAX);
+        entries.push_back((page_index, rows));
+        assert!(entries.len() <= CACHED_PAGES_MAX);
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.epoch = None;
+        *self = Self::Empty;
     }
 }
 
@@ -507,6 +555,18 @@ pub struct PagedRows<F> {
     page_size: ReadRowsCount,
     fetch: F,
     cache: RefCell<PageCache>,
+}
+
+pub struct BudgetedRows<'a, F> {
+    pages: &'a PagedRows<F>,
+    remaining: Cell<u32>,
+}
+
+impl<F> BudgetedRows<'_, F> {
+    #[must_use]
+    pub fn remaining(&self) -> u32 {
+        self.remaining.get()
+    }
 }
 
 impl<F> PagedRows<F>
@@ -530,19 +590,26 @@ where
 
     #[must_use]
     pub fn epoch(&self) -> Option<u64> {
-        self.cache.borrow().epoch
+        self.cache.borrow().epoch()
     }
 
     pub fn clear_cache(&self) {
         self.cache.borrow_mut().clear();
     }
-}
 
-impl<F> RowSource for PagedRows<F>
-where
-    F: Fn(u32, ReadRowsCount, Option<u64>) -> Result<PageFetch, String>,
-{
-    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+    #[must_use]
+    pub fn with_budget(&self, max_fetches: u32) -> BudgetedRows<'_, F> {
+        BudgetedRows {
+            pages: self,
+            remaining: Cell::new(max_fetches),
+        }
+    }
+
+    fn fetch_row(
+        &self,
+        row: u32,
+        budget: Option<&Cell<u32>>,
+    ) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
         let total_rows = self.viewport.total_rows();
         if row >= total_rows {
             return Ok(None);
@@ -555,7 +622,7 @@ where
             if let Some(found) = cache.get(page_index, offset) {
                 return Ok(Some(Cow::Owned(found)));
             }
-            cache.epoch
+            cache.epoch()
         };
 
         let page_start = page_index
@@ -570,15 +637,22 @@ where
         let mut active_epoch = cached_epoch;
 
         while cursor < page_end && rounds < count {
+            if let Some(remaining_budget) = budget {
+                let left = remaining_budget.get();
+                let Some(next_left) = left.checked_sub(1) else {
+                    return Err(RowError::BudgetExceeded);
+                };
+                remaining_budget.set(next_left);
+            }
             let remaining = ReadRowsCount::new(page_end - cursor)
                 .expect("remaining page rows are within 1..=MUX_READ_ROWS_MAX");
             let outcome = (self.fetch)(cursor, remaining, active_epoch).map_err(RowError::Read)?;
-            let PageFetch::Rows {
+            let PageFetch::Rows(PageChunk {
                 size,
                 scrollback,
                 epoch,
                 rows: chunk,
-            } = outcome
+            }) = outcome
             else {
                 self.cache.borrow_mut().clear();
                 return Err(RowError::StaleSnapshot);
@@ -592,22 +666,15 @@ where
             }
             active_epoch = Some(epoch);
             if chunk.is_empty() {
-                break;
+                return Err(RowError::Read(format!(
+                    "paged fetch returned 0 rows at offset {cursor} of {total_rows}"
+                )));
             }
             if chunk.len() > remaining.as_usize() {
                 return Err(RowError::Read(format!(
                     "paged fetch returned {} rows, more than the {remaining} requested",
                     chunk.len()
                 )));
-            }
-            for line in &chunk {
-                if line.columns() > self.viewport.columns() {
-                    return Err(RowError::Read(format!(
-                        "paged fetch returned a row of {} columns, wider than {}",
-                        line.columns(),
-                        self.viewport.columns()
-                    )));
-                }
             }
             let chunk_len = u32::try_from(chunk.len()).expect("chunk len fits in u32");
             fetched.extend(chunk);
@@ -616,14 +683,30 @@ where
         }
         assert!(fetched.len() <= expected_count);
         let result = fetched.get(offset).cloned();
-        let mut cache = self.cache.borrow_mut();
-        if let Some(epoch) = active_epoch {
-            cache.epoch = Some(epoch);
-        }
-        if fetched.len() == expected_count {
-            cache.insert(page_index, fetched);
+        if fetched.len() == expected_count
+            && let Some(epoch) = active_epoch
+        {
+            self.cache.borrow_mut().insert(epoch, page_index, fetched);
         }
         Ok(result.map(Cow::Owned))
+    }
+}
+
+impl<F> RowSource for PagedRows<F>
+where
+    F: Fn(u32, ReadRowsCount, Option<u64>) -> Result<PageFetch, String>,
+{
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+        self.fetch_row(row, None)
+    }
+}
+
+impl<F> RowSource for BudgetedRows<'_, F>
+where
+    F: Fn(u32, ReadRowsCount, Option<u64>) -> Result<PageFetch, String>,
+{
+    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+        self.pages.fetch_row(row, Some(&self.remaining))
     }
 }
 
@@ -751,9 +834,106 @@ pub enum SelectionKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CharRange {
+    first: Pos,
+    last: Pos,
+}
+
+impl CharRange {
+    #[must_use]
+    pub const fn ordered(a: Pos, b: Pos) -> Self {
+        let b_before = b.row < a.row || (b.row == a.row && b.column < a.column);
+        if b_before {
+            Self { first: b, last: a }
+        } else {
+            Self { first: a, last: b }
+        }
+    }
+
+    #[must_use]
+    pub const fn new(first: Pos, last: Pos) -> Option<Self> {
+        let ordered =
+            first.row < last.row || (first.row == last.row && first.column <= last.column);
+        if ordered {
+            Some(Self { first, last })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn first(self) -> Pos {
+        self.first
+    }
+
+    #[must_use]
+    pub const fn last(self) -> Pos {
+        self.last
+    }
+
+    #[must_use]
+    pub fn contains(self, pos: Pos) -> bool {
+        self.first <= pos && pos <= self.last
+    }
+
+    #[must_use]
+    const fn single_row_columns(self) -> Option<ColumnRange> {
+        if self.first.row == self.last.row {
+            Some(ColumnRange {
+                from: self.first.column,
+                to: self.last.column,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowRange {
+    first: u32,
+    last: u32,
+}
+
+impl RowRange {
+    #[must_use]
+    pub const fn ordered(a: u32, b: u32) -> Self {
+        if a <= b {
+            Self { first: a, last: b }
+        } else {
+            Self { first: b, last: a }
+        }
+    }
+
+    #[must_use]
+    pub const fn new(first: u32, last: u32) -> Option<Self> {
+        if first <= last {
+            Some(Self { first, last })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn first(self) -> u32 {
+        self.first
+    }
+
+    #[must_use]
+    pub const fn last(self) -> u32 {
+        self.last
+    }
+
+    #[must_use]
+    pub const fn contains(self, row: u32) -> bool {
+        row >= self.first && row <= self.last
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NormalizedSelection {
-    Char { first: Pos, last: Pos },
-    Line { first_row: u32, last_row: u32 },
+    Char(CharRange),
+    Line(RowRange),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -768,31 +948,10 @@ impl Selection {
     pub const fn normalized(self) -> NormalizedSelection {
         match self.kind {
             SelectionKind::Char => {
-                let cursor_before = self.cursor.row < self.anchor.row
-                    || (self.cursor.row == self.anchor.row
-                        && self.cursor.column < self.anchor.column);
-                if cursor_before {
-                    NormalizedSelection::Char {
-                        first: self.cursor,
-                        last: self.anchor,
-                    }
-                } else {
-                    NormalizedSelection::Char {
-                        first: self.anchor,
-                        last: self.cursor,
-                    }
-                }
+                NormalizedSelection::Char(CharRange::ordered(self.anchor, self.cursor))
             }
             SelectionKind::Line => {
-                let (first_row, last_row) = if self.anchor.row <= self.cursor.row {
-                    (self.anchor.row, self.cursor.row)
-                } else {
-                    (self.cursor.row, self.anchor.row)
-                };
-                NormalizedSelection::Line {
-                    first_row,
-                    last_row,
-                }
+                NormalizedSelection::Line(RowRange::ordered(self.anchor.row, self.cursor.row))
             }
         }
     }
@@ -807,11 +966,8 @@ impl Selection {
     #[must_use]
     pub fn holds(self, pos: Pos) -> bool {
         match self.normalized() {
-            NormalizedSelection::Char { first, last } => first <= pos && pos <= last,
-            NormalizedSelection::Line {
-                first_row,
-                last_row,
-            } => (first_row..=last_row).contains(&pos.row),
+            NormalizedSelection::Char(range) => range.contains(pos),
+            NormalizedSelection::Line(range) => range.contains(pos.row),
         }
     }
 
@@ -824,16 +980,10 @@ impl Selection {
     }
 
     pub fn extract_text(self, source: &dyn RowSource) -> Result<String, RowError> {
-        let (first_row, last_row, kind_bounds) = match self.normalized() {
-            NormalizedSelection::Char { first, last } => {
-                (first.row, last.row, Some((first.column, last.column)))
-            }
-            NormalizedSelection::Line {
-                first_row,
-                last_row,
-            } => (first_row, last_row, None),
+        let (first_row, last_row, char_range) = match self.normalized() {
+            NormalizedSelection::Char(range) => (range.first.row, range.last.row, Some(range)),
+            NormalizedSelection::Line(range) => (range.first, range.last, None),
         };
-        assert!(first_row <= last_row);
         let span = last_row.saturating_sub(first_row).saturating_add(1);
         let limit = usize::try_from(span)
             .expect("u32 fits in usize")
@@ -845,16 +995,13 @@ impl Selection {
             let Some(glyphs) = source.row(row)? else {
                 break;
             };
-            let column_span = match kind_bounds {
+            let column_span = match char_range {
                 None => ColumnSpan::Full,
-                Some((first_col, last_col)) => match (row == first_row, row == last_row) {
-                    (true, true) => ColumnSpan::Between(
-                        ColumnRange::new(first_col, last_col)
-                            .expect("normalized single-row selection has first_col <= last_col"),
-                    ),
-                    (true, false) => ColumnSpan::From(first_col),
-                    (false, true) => ColumnSpan::To(last_col),
-                    (false, false) => ColumnSpan::Full,
+                Some(range) => match range.single_row_columns() {
+                    Some(columns) => ColumnSpan::Between(columns),
+                    None if row == first_row => ColumnSpan::From(range.first.column),
+                    None if row == last_row => ColumnSpan::To(range.last.column),
+                    None => ColumnSpan::Full,
                 },
             };
             rows.push(slice_row_text(glyphs.as_ref(), column_span));
@@ -865,21 +1012,121 @@ impl Selection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchQueryError {
+    Empty,
+    TooLong,
+    ControlChar,
+}
+
+impl fmt::Display for SearchQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("search query must not be empty"),
+            Self::TooLong => write!(f, "search query exceeds {SEARCH_QUERY_BYTES_MAX} bytes"),
+            Self::ControlChar => f.write_str("search query must not contain control characters"),
+        }
+    }
+}
+
+impl std::error::Error for SearchQueryError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchQuery(SingleLine<SEARCH_QUERY_BYTES_MAX>);
+
+impl SearchQuery {
+    #[must_use]
+    pub fn from_single_line(line: SingleLine<SEARCH_QUERY_BYTES_MAX>) -> Option<Self> {
+        (!line.is_empty()).then_some(Self(line))
+    }
+
+    pub fn parse(text: &str) -> Result<Self, SearchQueryError> {
+        if text.is_empty() {
+            return Err(SearchQueryError::Empty);
+        }
+        if text.len() > SEARCH_QUERY_BYTES_MAX {
+            return Err(SearchQueryError::TooLong);
+        }
+        let mut line = SingleLine::new();
+        for ch in text.chars() {
+            if ch.is_control() {
+                return Err(SearchQueryError::ControlChar);
+            }
+            let pushed = line.push(ch);
+            assert!(
+                pushed,
+                "validated search query fits within SEARCH_QUERY_BYTES_MAX"
+            );
+        }
+        Ok(Self(line))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollDelta {
+    delta: NonZeroI32,
+    scrolled_back: u32,
+}
+
+impl ScrollDelta {
+    #[must_use]
+    pub const fn delta(self) -> NonZeroI32 {
+        self.delta
+    }
+
+    #[must_use]
+    pub const fn scrolled_back(self) -> u32 {
+        self.scrolled_back
+    }
+
+    #[must_use]
+    pub const fn event(self) -> api::Scroll {
+        api::Scroll {
+            back: self.delta.get(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoveOutcome {
-    pub pos: Pos,
-    pub scroll_delta: i32,
-    pub scrolled_back: u32,
+    pos: Pos,
+    scrolled_back: u32,
+    scroll: Option<ScrollDelta>,
 }
 
 impl MoveOutcome {
     #[must_use]
+    pub const fn pos(self) -> Pos {
+        self.pos
+    }
+
+    #[must_use]
+    pub const fn scrolled_back(self) -> u32 {
+        self.scrolled_back
+    }
+
+    #[must_use]
+    pub const fn scroll(self) -> Option<ScrollDelta> {
+        self.scroll
+    }
+
+    #[must_use]
+    pub const fn scroll_delta(self) -> i32 {
+        match self.scroll {
+            Some(scroll) => scroll.delta.get(),
+            None => 0,
+        }
+    }
+
+    #[must_use]
     pub const fn scroll_event(self) -> Option<api::Scroll> {
-        if self.scroll_delta == 0 {
-            None
-        } else {
-            Some(api::Scroll {
-                back: self.scroll_delta,
-            })
+        match self.scroll {
+            Some(scroll) => Some(scroll.event()),
+            None => None,
         }
     }
 }
@@ -895,7 +1142,7 @@ pub struct VisualCursor {
     viewport: Viewport,
     cursor: ScreenPos,
     selection: Option<SelectionState>,
-    search: Option<String>,
+    search: Option<SearchQuery>,
 }
 
 impl VisualCursor {
@@ -952,7 +1199,7 @@ impl VisualCursor {
 
     #[must_use]
     pub fn search_query(&self) -> Option<&str> {
-        self.search.as_deref()
+        self.search.as_ref().map(SearchQuery::as_str)
     }
 
     #[must_use]
@@ -1088,27 +1335,18 @@ impl VisualCursor {
 
     pub fn search_forward(
         &mut self,
-        query: &str,
+        query: &SearchQuery,
         source: &dyn RowSource,
     ) -> Result<Option<MoveOutcome>, RowError> {
         self.assert_invariants();
-        let trimmed_query = truncate_utf8(query, SEARCH_QUERY_BYTES_MAX);
-        if trimmed_query.is_empty() {
-            return Ok(None);
-        }
-        let found = find_forward(
-            trimmed_query,
-            self.pos(),
-            self.viewport.total_rows(),
-            source,
-        )?;
-        self.search = Some(trimmed_query.to_owned());
+        let found = find_forward(query, self.pos(), self.viewport.total_rows(), source)?;
+        self.search = Some(query.clone());
         Ok(found.map(|target| self.commit_move(self.viewport, target)))
     }
 
     pub fn search_next(&mut self, source: &dyn RowSource) -> Result<Option<MoveOutcome>, RowError> {
         self.assert_invariants();
-        let Some(query) = self.search.as_deref() else {
+        let Some(query) = self.search.as_ref() else {
             return Ok(None);
         };
         let Some(found) = find_forward(query, self.pos(), self.viewport.total_rows(), source)?
@@ -1120,7 +1358,7 @@ impl VisualCursor {
 
     pub fn search_prev(&mut self, source: &dyn RowSource) -> Result<Option<MoveOutcome>, RowError> {
         self.assert_invariants();
-        let Some(query) = self.search.as_deref() else {
+        let Some(query) = self.search.as_ref() else {
             return Ok(None);
         };
         let Some(found) = find_backward(query, self.pos(), self.viewport.total_rows(), source)?
@@ -1154,12 +1392,16 @@ impl VisualCursor {
         self.viewport = final_viewport;
         self.cursor = final_cursor;
         self.assert_invariants();
-        let scroll_delta =
-            signed_scroll_delta(scrolled_back_previous, self.viewport.scrolled_back());
+        let scrolled_back = self.viewport.scrolled_back();
+        let scroll =
+            signed_scroll_delta(scrolled_back_previous, scrolled_back).map(|delta| ScrollDelta {
+                delta,
+                scrolled_back,
+            });
         MoveOutcome {
             pos: self.pos(),
-            scroll_delta,
-            scrolled_back: self.viewport.scrolled_back(),
+            scrolled_back,
+            scroll,
         }
     }
 
@@ -1173,7 +1415,10 @@ impl VisualCursor {
     }
 }
 
-fn signed_scroll_delta(scrolled_back_previous: u32, scrolled_back_current: u32) -> i32 {
+fn signed_scroll_delta(
+    scrolled_back_previous: u32,
+    scrolled_back_current: u32,
+) -> Option<NonZeroI32> {
     assert!(scrolled_back_previous <= MUX_SCROLLBACK_ROWS_MAX);
     assert!(scrolled_back_current <= MUX_SCROLLBACK_ROWS_MAX);
     let diff = i64::from(scrolled_back_current) - i64::from(scrolled_back_previous);
@@ -1183,7 +1428,7 @@ fn signed_scroll_delta(scrolled_back_previous: u32, scrolled_back_current: u32) 
         std::cmp::Ordering::Less => assert!(delta < 0),
         std::cmp::Ordering::Equal => assert_eq!(delta, 0),
     }
-    delta
+    NonZeroI32::new(delta)
 }
 
 fn snap_column(row: u32, column: u16, source: &dyn RowSource) -> Result<u16, RowError> {
@@ -1512,16 +1757,16 @@ fn step_row_backward(start_row: u32, step: u32, total_rows: u32) -> u32 {
 }
 
 fn find_forward(
-    query: &str,
+    query: &SearchQuery,
     start: Pos,
     total_rows: u32,
     source: &dyn RowSource,
 ) -> Result<Option<Pos>, RowError> {
-    if query.is_empty() || total_rows == 0 {
+    if total_rows == 0 {
         return Ok(None);
     }
+    let query = query.as_str();
     assert!(start.row < total_rows);
-    assert!(query.len() <= SEARCH_QUERY_BYTES_MAX);
     let case_sensitive = query.chars().any(char::is_uppercase);
     let needle: Vec<char> = query.chars().collect();
     let steps_max = if total_rows <= SCAN_ROWS_MAX {
@@ -1551,16 +1796,16 @@ fn find_forward(
 }
 
 fn find_backward(
-    query: &str,
+    query: &SearchQuery,
     start: Pos,
     total_rows: u32,
     source: &dyn RowSource,
 ) -> Result<Option<Pos>, RowError> {
-    if query.is_empty() || total_rows == 0 {
+    if total_rows == 0 {
         return Ok(None);
     }
+    let query = query.as_str();
     assert!(start.row < total_rows);
-    assert!(query.len() <= SEARCH_QUERY_BYTES_MAX);
     let case_sensitive = query.chars().any(char::is_uppercase);
     let needle: Vec<char> = query.chars().collect();
     let steps_max = if total_rows <= SCAN_ROWS_MAX {
@@ -1595,23 +1840,10 @@ fn find_backward(
     Ok(None)
 }
 
-fn truncate_utf8(text: &str, bytes_max: usize) -> &str {
-    if text.len() <= bytes_max {
-        return text;
-    }
-    let mut end = bytes_max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    assert!(end <= bytes_max);
-    assert!(text.is_char_boundary(end));
-    &text[..end]
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlashMatch {
     pub at: ScreenPos,
-    pub columns: u16,
+    pub columns: NonZeroU16,
     pub badge: Option<Badge>,
 }
 
@@ -1623,59 +1855,43 @@ pub enum FlashOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FlashChars {
+enum TypedChars {
     One(char),
     Two(char, char),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TypedChars {
-    chars: FlashChars,
-    utf8: [u8; 8],
-    len: u8,
-}
-
 impl TypedChars {
-    fn one(first: char) -> Self {
-        let mut utf8 = [0u8; 8];
-        let len = first.encode_utf8(&mut utf8).len();
-        Self {
-            chars: FlashChars::One(first),
-            utf8,
-            len: u8::try_from(len).expect("one char is at most 4 UTF-8 bytes"),
+    const fn one(first: char) -> Self {
+        Self::One(first)
+    }
+
+    const fn two(first: char, second: char) -> Self {
+        Self::Two(first, second)
+    }
+
+    const fn first_char(self) -> char {
+        match self {
+            Self::One(first) | Self::Two(first, _) => first,
         }
     }
 
-    fn two(first: char, second: char) -> Self {
-        let mut utf8 = [0u8; 8];
-        let first_len = first.encode_utf8(&mut utf8).len();
-        let second_len = second.encode_utf8(&mut utf8[first_len..]).len();
-        Self {
-            chars: FlashChars::Two(first, second),
-            utf8,
-            len: u8::try_from(first_len + second_len).expect("two chars are at most 8 UTF-8 bytes"),
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.utf8[..usize::from(self.len)])
-            .expect("TypedChars stores valid UTF-8 encoded from char")
-    }
-
-    fn first_char(self) -> char {
-        match self.chars {
-            FlashChars::One(first) | FlashChars::Two(first, _) => first,
-        }
-    }
-
-    fn is_two(self) -> bool {
-        matches!(self.chars, FlashChars::Two(_, _))
+    const fn is_two(self) -> bool {
+        matches!(self, Self::Two(_, _))
     }
 
     fn case_sensitive(self) -> bool {
-        match self.chars {
-            FlashChars::One(first) => first.is_uppercase(),
-            FlashChars::Two(first, second) => first.is_uppercase() || second.is_uppercase(),
+        match self {
+            Self::One(first) => first.is_uppercase(),
+            Self::Two(first, second) => first.is_uppercase() || second.is_uppercase(),
+        }
+    }
+}
+
+impl fmt::Display for TypedChars {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::One(first) => write!(f, "{first}"),
+            Self::Two(first, second) => write!(f, "{first}{second}"),
         }
     }
 }
@@ -1683,14 +1899,14 @@ impl TypedChars {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FlashEntry {
     at: ScreenPos,
-    columns: u16,
+    columns: NonZeroU16,
     label: Option<Label>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PrefixEntry {
     at: ScreenPos,
-    columns: u16,
+    columns: NonZeroU16,
     second: Letter,
 }
 
@@ -1720,7 +1936,7 @@ pub struct TextFlash {
 impl TextFlash {
     #[must_use]
     pub fn open(rows: Vec<VisualRow>, origin: ScreenPos) -> Option<Self> {
-        if rows.len() > usize::from(SIDE_MAX) {
+        if rows.is_empty() || rows.len() > usize::from(SIDE_MAX) {
             return None;
         }
         Some(Self {
@@ -1737,7 +1953,7 @@ impl TextFlash {
             .iter()
             .map(VisualRow::from_attached_row)
             .collect();
-        Self::open(rows, origin).expect("a screen's rows are at most SIDE_MAX")
+        Self::open(rows, origin).expect("a screen's rows are within 1..=SIDE_MAX")
     }
 
     #[must_use]
@@ -1760,6 +1976,11 @@ impl TextFlash {
     }
 
     #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        matches!(self.stage, FlashStage::Empty)
+    }
+
+    #[must_use]
     pub const fn has_matches(&self) -> bool {
         match &self.stage {
             FlashStage::Empty => false,
@@ -1769,10 +1990,12 @@ impl TextFlash {
     }
 
     #[must_use]
-    pub fn typed(&self) -> &str {
+    pub fn typed(&self) -> String {
         match &self.stage {
-            FlashStage::Empty => "",
-            FlashStage::Typing { typed, .. } | FlashStage::Prefix { typed, .. } => typed.as_str(),
+            FlashStage::Empty => String::new(),
+            FlashStage::Typing { typed, .. } | FlashStage::Prefix { typed, .. } => {
+                typed.to_string()
+            }
         }
     }
 
@@ -1877,11 +2100,11 @@ impl TextFlash {
                 FlashOutcome::Stay
             }
             FlashStage::Typing { typed, .. } => {
-                match typed.chars {
-                    FlashChars::One(_) => {
+                match typed {
+                    TypedChars::One(_) => {
                         self.stage = FlashStage::Empty;
                     }
-                    FlashChars::Two(first, _) => {
+                    TypedChars::Two(first, _) => {
                         let next_typed = TypedChars::one(first);
                         let entries =
                             compute_flash_entries(&self.rows, self.origin, next_typed, None);
@@ -1900,12 +2123,12 @@ impl TextFlash {
         if character.is_control() {
             return FlashOutcome::Stay;
         }
-        match &self.stage {
+        match &mut self.stage {
             FlashStage::Prefix { first, rest, .. } => {
                 let Some(second_key) = Letter::from_ascii(character) else {
                     return FlashOutcome::Stay;
                 };
-                let found = std::iter::once(first)
+                let found = std::iter::once(&*first)
                     .chain(rest.iter())
                     .find(|entry| entry.second == second_key);
                 match found {
@@ -1943,13 +2166,7 @@ impl TextFlash {
                     if let Some(first) = prefix_hits.next() {
                         let rest: Vec<PrefixEntry> = prefix_hits.collect();
                         let typed = *typed;
-                        let FlashStage::Typing {
-                            entries: all_entries,
-                            ..
-                        } = std::mem::replace(&mut self.stage, FlashStage::Empty)
-                        else {
-                            unreachable!("matched FlashStage::Typing above");
-                        };
+                        let all_entries = std::mem::take(entries);
                         self.stage = FlashStage::Prefix {
                             typed,
                             lead: key_letter,
@@ -1987,7 +2204,7 @@ impl TextFlash {
 
 struct FlashCandidate {
     at: ScreenPos,
-    columns: u16,
+    columns: NonZeroU16,
     next_letter: Option<Letter>,
 }
 
@@ -2006,9 +2223,9 @@ fn compute_flash_entries(
                 .collect()
         })
         .unwrap_or_default();
-    let needle_buf = match typed.chars {
-        FlashChars::One(first) => ([first, '\0'], 1usize),
-        FlashChars::Two(first, second) => ([first, second], 2usize),
+    let needle_buf = match typed {
+        TypedChars::One(first) => ([first, '\0'], 1usize),
+        TypedChars::Two(first, second) => ([first, second], 2usize),
     };
     let needle = &needle_buf.0[..needle_buf.1];
     let case_sensitive = typed.case_sensitive();
@@ -2084,8 +2301,8 @@ fn collect_row_flash_matches(
             let start_column = chars[index].column;
             let last_char = &chars[index + needle.len() - 1];
             let end_column = last_char.column + last_char.cell_width;
-            assert!(end_column > start_column);
-            let columns = end_column - start_column;
+            let columns = NonZeroU16::new(end_column - start_column)
+                .expect("matched flash span covers at least one column");
             let mut after = index + needle.len();
             while after < chars.len() && chars[after].column < end_column {
                 after += 1;
@@ -2214,7 +2431,7 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
         area,
         "text flash is painted inside the buffer"
     );
-    if area.is_empty() || flash.typed().is_empty() {
+    if area.is_empty() || flash.is_empty() {
         return;
     }
     let matches = flash.matches();
@@ -2244,7 +2461,7 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
         let end = found
             .at
             .column
-            .saturating_add(found.columns)
+            .saturating_add(found.columns.get())
             .min(area.width);
         for column in found.at.column..end {
             let cell = buffer
@@ -2259,35 +2476,61 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
             Badge::One(first) => {
                 overwrite_narrow_cell(buffer, area, found.at, first, active_badge);
             }
-            Badge::Two(first, second) | Badge::Second { first, second } => {
-                let first_style = match badge {
-                    Badge::Two(..) => active_badge,
-                    Badge::Second { .. } => done_badge,
-                    Badge::One(_) => unreachable!("two-letter badge arm"),
-                };
-                let start_column = if area.width >= 2 {
-                    found.at.column.min(area.width - 2)
-                } else {
-                    found.at.column
-                };
-                overwrite_narrow_cell(
+            Badge::Two(first, second) => {
+                draw_two_letter_badge(
                     buffer,
                     area,
-                    ScreenPos::new(found.at.row, start_column),
+                    found.at,
                     first,
-                    first_style,
+                    second,
+                    active_badge,
+                    active_badge,
                 );
-                if start_column + 1 < area.width {
-                    overwrite_narrow_cell(
-                        buffer,
-                        area,
-                        ScreenPos::new(found.at.row, start_column + 1),
-                        second,
-                        active_badge,
-                    );
-                }
+            }
+            Badge::Second { first, second } => {
+                draw_two_letter_badge(
+                    buffer,
+                    area,
+                    found.at,
+                    first,
+                    second,
+                    done_badge,
+                    active_badge,
+                );
             }
         }
+    }
+}
+
+fn draw_two_letter_badge(
+    buffer: &mut Buffer,
+    area: Rect,
+    at: ScreenPos,
+    first: Letter,
+    second: Letter,
+    first_style: Style,
+    second_style: Style,
+) {
+    let start_column = if area.width >= 2 {
+        at.column.min(area.width - 2)
+    } else {
+        at.column
+    };
+    overwrite_narrow_cell(
+        buffer,
+        area,
+        ScreenPos::new(at.row, start_column),
+        first,
+        first_style,
+    );
+    if start_column + 1 < area.width {
+        overwrite_narrow_cell(
+            buffer,
+            area,
+            ScreenPos::new(at.row, start_column + 1),
+            second,
+            second_style,
+        );
     }
 }
 
@@ -2355,7 +2598,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::attached::{self, At, Selection as MouseSelection};
+    use crate::attached::{self, At, ScreenHighlight, Selection as MouseSelection};
 
     fn letter(c: char) -> Letter {
         Letter::from_ascii(c).unwrap()
@@ -2452,33 +2695,33 @@ mod tests {
         assert_eq!(cursor.pos(), Pos::new(8, 6));
 
         let right1 = cursor.motion(Motion::Right, &buffer).unwrap();
-        assert_eq!(right1.pos, Pos::new(8, 7));
-        assert_eq!(right1.scroll_delta, 0);
+        assert_eq!(right1.pos(), Pos::new(8, 7));
+        assert_eq!(right1.scroll_delta(), 0);
 
         let right_over_wide = cursor.motion(Motion::Right, &buffer).unwrap();
-        assert_eq!(right_over_wide.pos, Pos::new(8, 9));
+        assert_eq!(right_over_wide.pos(), Pos::new(8, 9));
 
         let left_back_onto_wide = cursor.motion(Motion::Left, &buffer).unwrap();
-        assert_eq!(left_back_onto_wide.pos, Pos::new(8, 7));
+        assert_eq!(left_back_onto_wide.pos(), Pos::new(8, 7));
 
         let up_scrolls = cursor.motion(Motion::Up, &buffer).unwrap();
-        assert_eq!(up_scrolls.pos, Pos::new(7, 7));
-        assert_eq!(up_scrolls.scrolled_back, 1);
-        assert_eq!(up_scrolls.scroll_delta, 1);
+        assert_eq!(up_scrolls.pos(), Pos::new(7, 7));
+        assert_eq!(up_scrolls.scrolled_back(), 1);
+        assert_eq!(up_scrolls.scroll_delta(), 1);
         assert_eq!(up_scrolls.scroll_event(), Some(api::Scroll { back: 1 }));
         assert_eq!(cursor.screen_pos(), ScreenPos::new(0, 7));
 
         for _ in 0..3 {
             let outcome = cursor.motion(Motion::Down, &buffer).unwrap();
-            assert_eq!(outcome.scroll_delta, 0);
+            assert_eq!(outcome.scroll_delta(), 0);
         }
         assert_eq!(cursor.pos(), Pos::new(10, 7));
         assert_eq!(cursor.viewport().scrolled_back(), 1);
 
         let down_scrolls = cursor.motion(Motion::Down, &buffer).unwrap();
-        assert_eq!(down_scrolls.pos, Pos::new(11, 7));
-        assert_eq!(down_scrolls.scrolled_back, 0);
-        assert_eq!(down_scrolls.scroll_delta, -1);
+        assert_eq!(down_scrolls.pos(), Pos::new(11, 7));
+        assert_eq!(down_scrolls.scrolled_back(), 0);
+        assert_eq!(down_scrolls.scroll_delta(), -1);
         assert_eq!(down_scrolls.scroll_event(), Some(api::Scroll { back: -1 }));
     }
 
@@ -2499,98 +2742,98 @@ mod tests {
         let mut cursor = VisualCursor::at(viewport, Pos::new(0, 0));
 
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(0, 9)
         );
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(0, 13)
         );
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(0, 14)
         );
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(0, 19)
         );
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(0, 20)
         );
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(0, 21)
         );
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(2, 3)
         );
 
         let into_screen = cursor.motion(Motion::WordNext, &buffer).unwrap();
-        assert_eq!(into_screen.pos, Pos::new(3, 0));
-        assert_eq!(into_screen.scrolled_back, 1);
-        assert_eq!(into_screen.scroll_delta, -1);
+        assert_eq!(into_screen.pos(), Pos::new(3, 0));
+        assert_eq!(into_screen.scrolled_back(), 1);
+        assert_eq!(into_screen.scroll_delta(), -1);
 
         assert_eq!(
-            cursor.motion(Motion::WordNext, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
             Pos::new(3, 5)
         );
         let to_last = cursor.motion(Motion::WordNext, &buffer).unwrap();
-        assert_eq!(to_last.pos, Pos::new(4, 0));
-        assert_eq!(to_last.scrolled_back, 0);
+        assert_eq!(to_last.pos(), Pos::new(4, 0));
+        assert_eq!(to_last.scrolled_back(), 0);
 
         let end_of_last = cursor.motion(Motion::WordNext, &buffer).unwrap();
-        assert_eq!(end_of_last.pos, Pos::new(4, 2));
+        assert_eq!(end_of_last.pos(), Pos::new(4, 2));
 
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(4, 0)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(3, 5)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(3, 0)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(2, 3)
         );
 
         let back_to_scrollback = cursor.motion(Motion::WordPrev, &buffer).unwrap();
-        assert_eq!(back_to_scrollback.pos, Pos::new(0, 21));
-        assert_eq!(back_to_scrollback.scrolled_back, 2);
-        assert_eq!(back_to_scrollback.scroll_delta, 2);
+        assert_eq!(back_to_scrollback.pos(), Pos::new(0, 21));
+        assert_eq!(back_to_scrollback.scrolled_back(), 2);
+        assert_eq!(back_to_scrollback.scroll_delta(), 2);
 
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(0, 20)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(0, 19)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(0, 14)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(0, 13)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(0, 9)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(0, 0)
         );
         assert_eq!(
-            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos,
+            cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
             Pos::new(0, 0)
         );
     }
@@ -2606,36 +2849,36 @@ mod tests {
         assert_eq!(cursor.viewport().scrolled_back(), 0);
 
         let up1 = cursor.motion(Motion::HalfPageUp, &buffer).unwrap();
-        assert_eq!(up1.pos, Pos::new(24, 0));
-        assert_eq!(up1.scrolled_back, 5);
-        assert_eq!(up1.scroll_delta, 5);
+        assert_eq!(up1.pos(), Pos::new(24, 0));
+        assert_eq!(up1.scrolled_back(), 5);
+        assert_eq!(up1.scroll_delta(), 5);
 
         let up2 = cursor.motion(Motion::HalfPageUp, &buffer).unwrap();
-        assert_eq!(up2.pos, Pos::new(19, 0));
-        assert_eq!(up2.scrolled_back, 10);
-        assert_eq!(up2.scroll_delta, 5);
+        assert_eq!(up2.pos(), Pos::new(19, 0));
+        assert_eq!(up2.scrolled_back(), 10);
+        assert_eq!(up2.scroll_delta(), 5);
 
         let top = cursor.motion(Motion::Top, &buffer).unwrap();
-        assert_eq!(top.pos, Pos::new(0, 0));
-        assert_eq!(top.scrolled_back, 20);
-        assert_eq!(top.scroll_delta, 10);
+        assert_eq!(top.pos(), Pos::new(0, 0));
+        assert_eq!(top.scrolled_back(), 20);
+        assert_eq!(top.scroll_delta(), 10);
 
         let down1 = cursor.motion(Motion::HalfPageDown, &buffer).unwrap();
-        assert_eq!(down1.pos, Pos::new(5, 0));
-        assert_eq!(down1.scrolled_back, 15);
-        assert_eq!(down1.scroll_delta, -5);
+        assert_eq!(down1.pos(), Pos::new(5, 0));
+        assert_eq!(down1.scrolled_back(), 15);
+        assert_eq!(down1.scroll_delta(), -5);
 
         let bottom = cursor.motion(Motion::Bottom, &buffer).unwrap();
-        assert_eq!(bottom.pos, Pos::new(29, 0));
-        assert_eq!(bottom.scrolled_back, 0);
-        assert_eq!(bottom.scroll_delta, -15);
+        assert_eq!(bottom.pos(), Pos::new(29, 0));
+        assert_eq!(bottom.scrolled_back(), 0);
+        assert_eq!(bottom.scroll_delta(), -15);
 
         cursor.motion(Motion::Top, &buffer).unwrap();
         cursor.start_selection(SelectionKind::Line);
         let reset = cursor.to_bottom();
-        assert_eq!(reset.pos, Pos::new(29, 0));
-        assert_eq!(reset.scrolled_back, 0);
-        assert_eq!(reset.scroll_delta, -20);
+        assert_eq!(reset.pos(), Pos::new(29, 0));
+        assert_eq!(reset.scrolled_back(), 0);
+        assert_eq!(reset.scroll_delta(), -20);
         assert_eq!(cursor.selection(), None);
     }
 
@@ -2657,43 +2900,57 @@ mod tests {
         let mut cursor = VisualCursor::enter(viewport, None);
         assert_eq!(cursor.pos(), Pos::new(5, 0));
 
-        assert_eq!(cursor.search_forward("", &buffer).unwrap(), None);
-        assert_eq!(cursor.search_forward("missing", &buffer).unwrap(), None);
+        assert_eq!(SearchQuery::parse(""), Err(SearchQueryError::Empty));
+        assert_eq!(
+            SearchQuery::parse(&"a".repeat(SEARCH_QUERY_BYTES_MAX + 1)),
+            Err(SearchQueryError::TooLong)
+        );
+        assert_eq!(
+            SearchQuery::parse("a\nb"),
+            Err(SearchQueryError::ControlChar)
+        );
+        let missing = SearchQuery::parse("missing").unwrap();
+        assert_eq!(cursor.search_forward(&missing, &buffer).unwrap(), None);
         assert_eq!(cursor.pos(), Pos::new(5, 0));
 
-        let first = cursor.search_forward("foo", &buffer).unwrap().unwrap();
-        assert_eq!(first.pos, Pos::new(0, 6));
-        assert_eq!(first.scrolled_back, 3);
-        assert_eq!(first.scroll_delta, 3);
+        let foo = SearchQuery::parse("foo").unwrap();
+        let first = cursor.search_forward(&foo, &buffer).unwrap().unwrap();
+        assert_eq!(first.pos(), Pos::new(0, 6));
+        assert_eq!(first.scrolled_back(), 3);
+        assert_eq!(first.scroll_delta(), 3);
         assert_eq!(cursor.search_query(), Some("foo"));
 
         let second = cursor.search_next(&buffer).unwrap().unwrap();
-        assert_eq!(second.pos, Pos::new(0, 14));
-        assert_eq!(second.scroll_delta, 0);
+        assert_eq!(second.pos(), Pos::new(0, 14));
+        assert_eq!(second.scroll_delta(), 0);
 
         let third = cursor.search_next(&buffer).unwrap().unwrap();
-        assert_eq!(third.pos, Pos::new(2, 7));
+        assert_eq!(third.pos(), Pos::new(2, 7));
 
         let fourth = cursor.search_next(&buffer).unwrap().unwrap();
-        assert_eq!(fourth.pos, Pos::new(3, 8));
-        assert_eq!(fourth.scrolled_back, 2);
-        assert_eq!(fourth.scroll_delta, -1);
+        assert_eq!(fourth.pos(), Pos::new(3, 8));
+        assert_eq!(fourth.scrolled_back(), 2);
+        assert_eq!(fourth.scroll_delta(), -1);
 
         let wrapped = cursor.search_next(&buffer).unwrap().unwrap();
-        assert_eq!(wrapped.pos, Pos::new(0, 6));
-        assert_eq!(wrapped.scrolled_back, 3);
+        assert_eq!(wrapped.pos(), Pos::new(0, 6));
+        assert_eq!(wrapped.scrolled_back(), 3);
 
         let prev = cursor.search_prev(&buffer).unwrap().unwrap();
-        assert_eq!(prev.pos, Pos::new(3, 8));
-        assert_eq!(prev.scrolled_back, 2);
+        assert_eq!(prev.pos(), Pos::new(3, 8));
+        assert_eq!(prev.scrolled_back(), 2);
 
         let prev2 = cursor.search_prev(&buffer).unwrap().unwrap();
-        assert_eq!(prev2.pos, Pos::new(2, 7));
+        assert_eq!(prev2.pos(), Pos::new(2, 7));
 
-        let exact = cursor.search_forward("Foo", &buffer).unwrap().unwrap();
-        assert_eq!(exact.pos, Pos::new(0, 14));
+        let exact_query = SearchQuery::parse("Foo").unwrap();
+        let exact = cursor
+            .search_forward(&exact_query, &buffer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.pos(), Pos::new(0, 14));
         let exact_wrap = cursor.search_next(&buffer).unwrap().unwrap();
-        assert_eq!(exact_wrap.pos, Pos::new(0, 14));
+        assert_eq!(exact_wrap.pos(), Pos::new(0, 14));
     }
 
     #[test]
@@ -2710,12 +2967,15 @@ mod tests {
                 fetches.set(fetches.get() + 1);
                 let start = usize::try_from(from).unwrap();
                 let end = (start + count.as_usize()).min(12);
-                Ok(PageFetch::Rows {
-                    size: viewport.size(),
-                    scrollback: viewport.scrollback(),
-                    epoch: 7,
-                    rows: (start..end).map(|i| visual_row(20, refs[i])).collect(),
-                })
+                Ok(PageFetch::Rows(
+                    PageChunk::new(
+                        viewport.size(),
+                        viewport.scrollback(),
+                        7,
+                        (start..end).map(|i| visual_row(20, refs[i])).collect(),
+                    )
+                    .unwrap(),
+                ))
             },
         );
 
@@ -2751,10 +3011,7 @@ mod tests {
         cursor.toggle_selection(SelectionKind::Line);
         assert_eq!(
             cursor.selection().unwrap().normalized(),
-            NormalizedSelection::Line {
-                first_row: 1,
-                last_row: 10,
-            }
+            NormalizedSelection::Line(RowRange::new(1, 10).unwrap())
         );
         let line_selected = cursor.selected_text(&paged).unwrap().unwrap();
         let expected_lines: Vec<&str> = (1..=10).map(|i| refs[i]).collect();
@@ -2853,7 +3110,7 @@ mod tests {
             .iter()
             .find(|item| item.at == ScreenPos::new(2, 8))
             .unwrap();
-        assert_eq!(wide_match.columns, 2);
+        assert_eq!(wide_match.columns.get(), 2);
         let Some(Badge::One(pick)) = wide_match.badge else {
             panic!(
                 "expected single-letter badge on 3 matches, got {:?}",
@@ -2923,6 +3180,7 @@ mod tests {
             FlashOutcome::Jump(ScreenPos::new(0, 1))
         );
 
+        assert!(TextFlash::open(Vec::new(), ScreenPos::new(0, 0)).is_none());
         let too_many_rows: Vec<VisualRow> = (0..=usize::from(SIDE_MAX))
             .map(|_| visual_row(4, "a"))
             .collect();
@@ -2944,12 +3202,15 @@ mod tests {
         let paged = PagedRows::new(paged_viewport, ReadRowsCount::ONE, |from, count, _epoch| {
             assert_eq!(count, ReadRowsCount::ONE);
             fetches.set(fetches.get() + 1);
-            Ok(PageFetch::Rows {
-                size: paged_viewport.size(),
-                scrollback: paged_viewport.scrollback(),
-                epoch: 1,
-                rows: vec![visual_row(4, &format!("{from:04}"))],
-            })
+            Ok(PageFetch::Rows(
+                PageChunk::new(
+                    paged_viewport.size(),
+                    paged_viewport.scrollback(),
+                    1,
+                    vec![visual_row(4, &format!("{from:04}"))],
+                )
+                .unwrap(),
+            ))
         });
         for row in 0..total {
             assert_eq!(
@@ -3006,12 +3267,13 @@ mod tests {
         assert_eq!(scrolled_cursor.pos(), Pos::new(9, 2));
         assert_eq!(scrolled_cursor.viewport(), scrolled_vp);
 
-        assert!(scrolled_cursor.search_forward("needle", &failing).is_err());
+        let needle = SearchQuery::parse("needle").unwrap();
+        assert!(scrolled_cursor.search_forward(&needle, &failing).is_err());
         assert_eq!(scrolled_cursor.search_query(), None);
         assert_eq!(scrolled_cursor.pos(), Pos::new(9, 2));
 
         let reset = scrolled_cursor.to_bottom();
-        assert_eq!(reset.scrolled_back, 0);
+        assert_eq!(reset.scrolled_back(), 0);
         assert_eq!(scrolled_cursor.screen_pos(), ScreenPos::new(3, 0));
     }
 
@@ -3030,12 +3292,9 @@ mod tests {
                 let rows = (from..from + count.get())
                     .map(|idx| visual_row(8, &format!("r{idx:02}")))
                     .collect();
-                Ok(PageFetch::Rows {
-                    size: viewport.size(),
-                    scrollback: viewport.scrollback(),
-                    epoch,
-                    rows,
-                })
+                Ok(PageFetch::Rows(
+                    PageChunk::new(viewport.size(), viewport.scrollback(), epoch, rows).unwrap(),
+                ))
             },
         );
         assert_eq!(
@@ -3052,12 +3311,15 @@ mod tests {
             viewport,
             ReadRowsCount::new(4).unwrap(),
             |_from, _count, _epoch| {
-                Ok(PageFetch::Rows {
-                    size: Size::of(12, 4).unwrap(),
-                    scrollback: 12,
-                    epoch: 3,
-                    rows: vec![visual_row(12, "wider")],
-                })
+                Ok(PageFetch::Rows(
+                    PageChunk::new(
+                        Size::of(12, 4).unwrap(),
+                        12,
+                        3,
+                        vec![visual_row(12, "wider")],
+                    )
+                    .unwrap(),
+                ))
             },
         );
         assert_eq!(resized.row(0), Err(RowError::StaleSnapshot));
@@ -3066,12 +3328,10 @@ mod tests {
             viewport,
             ReadRowsCount::new(4).unwrap(),
             |_from, _count, _epoch| {
-                Ok(PageFetch::Rows {
-                    size: Size::of(8, 2).unwrap(),
-                    scrollback: 14,
-                    epoch: 4,
-                    rows: vec![visual_row(8, "r00")],
-                })
+                Ok(PageFetch::Rows(
+                    PageChunk::new(Size::of(8, 2).unwrap(), 14, 4, vec![visual_row(8, "r00")])
+                        .unwrap(),
+                ))
             },
         );
         assert_eq!(vertically_resized.row(0), Err(RowError::StaleSnapshot));
@@ -3087,8 +3347,35 @@ mod tests {
         assert_eq!(ColumnRange::new(5, 2), None);
         assert!(ColumnRange::new(2, 5).is_some());
 
-        assert_eq!(signed_scroll_delta(0, MUX_SCROLLBACK_ROWS_MAX), i32::MAX);
-        assert_eq!(signed_scroll_delta(MUX_SCROLLBACK_ROWS_MAX, 0), -i32::MAX);
+        assert_eq!(
+            signed_scroll_delta(0, MUX_SCROLLBACK_ROWS_MAX).map(NonZeroI32::get),
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            signed_scroll_delta(MUX_SCROLLBACK_ROWS_MAX, 0).map(NonZeroI32::get),
+            Some(-i32::MAX)
+        );
+        assert_eq!(signed_scroll_delta(5, 5), None);
+        assert_eq!(CharRange::new(Pos::new(2, 0), Pos::new(1, 0)), None);
+        assert_eq!(RowRange::new(5, 2), None);
+        assert!(
+            PageChunk::new(
+                Size::of(4, 4).unwrap(),
+                0,
+                1,
+                vec![visual_row(8, "too wide")]
+            )
+            .is_none()
+        );
+        assert!(
+            PageChunk::new(
+                Size::of(4, 4).unwrap(),
+                MUX_SCROLLBACK_ROWS_MAX + 1,
+                1,
+                Vec::new()
+            )
+            .is_none()
+        );
 
         let overflow_response = api::ReadRowsResponse {
             size: Some(api::Size {
@@ -3118,7 +3405,8 @@ mod tests {
             },
         );
         let mut cursor = VisualCursor::enter(viewport, None);
-        assert!(cursor.search_forward("needle", &failing).is_err());
+        let needle = SearchQuery::parse("needle").unwrap();
+        assert!(cursor.search_forward(&needle, &failing).is_err());
         assert_eq!(fetches.get(), 1, "search stops on first fetch error");
         cursor.start_selection(SelectionKind::Line);
         assert!(cursor.selected_text(&failing).is_err());
@@ -3128,12 +3416,15 @@ mod tests {
             small_vp,
             ReadRowsCount::new(2).unwrap(),
             |_from, _count, _epoch| {
-                Ok(PageFetch::Rows {
-                    size: small_vp.size(),
-                    scrollback: 0,
-                    epoch: 1,
-                    rows: vec![visual_row(8, "a"), visual_row(8, "b"), visual_row(8, "c")],
-                })
+                Ok(PageFetch::Rows(
+                    PageChunk::new(
+                        small_vp.size(),
+                        0,
+                        1,
+                        vec![visual_row(8, "a"), visual_row(8, "b"), visual_row(8, "c")],
+                    )
+                    .unwrap(),
+                ))
             },
         );
         assert!(matches!(oversized.row(0), Err(RowError::Read(_))));
@@ -3144,25 +3435,47 @@ mod tests {
             ReadRowsCount::new(4).unwrap(),
             |_from, _count, _epoch| {
                 partial_fetches.set(partial_fetches.get() + 1);
-                Ok(PageFetch::Rows {
-                    size: small_vp.size(),
-                    scrollback: 0,
-                    epoch: 1,
-                    rows: Vec::new(),
-                })
+                Ok(PageFetch::Rows(
+                    PageChunk::new(small_vp.size(), 0, 1, Vec::new()).unwrap(),
+                ))
             },
         );
-        assert_eq!(partial.row(0).unwrap(), None);
-        assert_eq!(partial.row(0).unwrap(), None);
+        assert!(matches!(partial.row(0), Err(RowError::Read(_))));
+        assert!(matches!(partial.row(0), Err(RowError::Read(_))));
         assert_eq!(
             partial_fetches.get(),
             2,
-            "empty short reads are not poisoned into the page cache"
+            "unexpected empty reads surface as errors and are not poisoned into the page cache"
         );
+        assert_eq!(partial.epoch(), None);
+
+        let budgeted_source = PagedRows::new(
+            viewport,
+            ReadRowsCount::new(4).unwrap(),
+            |from, count, _epoch| {
+                let rows = (from..from + count.get())
+                    .map(|idx| visual_row(8, &format!("r{idx:02}")))
+                    .collect();
+                Ok(PageFetch::Rows(
+                    PageChunk::new(viewport.size(), viewport.scrollback(), 1, rows).unwrap(),
+                ))
+            },
+        );
+        let budgeted = budgeted_source.with_budget(1);
+        assert!(budgeted.row(0).unwrap().is_some());
+        assert_eq!(budgeted.remaining(), 0);
+        assert_eq!(budgeted.row(4), Err(RowError::BudgetExceeded));
     }
 
     #[test]
     fn word_prev_stops_at_available_rows_without_jumping_into_unread_scrollback() {
+        struct EmptySource;
+        impl RowSource for EmptySource {
+            fn row(&self, _row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+                Ok(None)
+            }
+        }
+
         let screen = screen_from_lines(16, &["", "   alpha", "beta"], 0, 500);
         let viewport = Viewport::of_screen(&screen);
         let source = ScreenRows::new(&screen);
@@ -3172,30 +3485,18 @@ mod tests {
         assert_eq!(cursor.pos(), Pos::new(501, 3));
 
         let prev = cursor.motion(Motion::WordPrev, &source).unwrap();
-        assert_eq!(prev.pos, Pos::new(500, 0));
-        assert_eq!(prev.scroll_delta, 0);
-        assert_eq!(prev.scrolled_back, 0);
+        assert_eq!(prev.pos(), Pos::new(500, 0));
+        assert_eq!(prev.scroll_delta(), 0);
+        assert_eq!(prev.scrolled_back(), 0);
 
         let at_top = cursor.motion(Motion::WordPrev, &source).unwrap();
-        assert_eq!(at_top.pos, Pos::new(500, 0));
-        assert_eq!(at_top.scroll_delta, 0);
+        assert_eq!(at_top.pos(), Pos::new(500, 0));
+        assert_eq!(at_top.scroll_delta(), 0);
 
-        let empty_source = PagedRows::new(
-            viewport,
-            ReadRowsCount::new(4).unwrap(),
-            |_from, _count, _epoch| {
-                Ok(PageFetch::Rows {
-                    size: viewport.size(),
-                    scrollback: viewport.scrollback(),
-                    epoch: 1,
-                    rows: Vec::new(),
-                })
-            },
-        );
         let mut unavailable = VisualCursor::enter(viewport, Some(ScreenPos::new(2, 5)));
-        let stayed = unavailable.motion(Motion::WordPrev, &empty_source).unwrap();
-        assert_eq!(stayed.pos, Pos::new(502, 5));
-        assert_eq!(stayed.scroll_delta, 0);
+        let stayed = unavailable.motion(Motion::WordPrev, &EmptySource).unwrap();
+        assert_eq!(stayed.pos(), Pos::new(502, 5));
+        assert_eq!(stayed.scroll_delta(), 0);
     }
 
     #[test]
@@ -3223,7 +3524,7 @@ mod tests {
         let screen = screen_from_lines(6, &["a日b  "], 0, 0);
         let area = Rect::new(0, 0, 6, 1);
         let mut buffer = Buffer::empty(area);
-        let _ = crate::attached::draw_screen(&mut buffer, area, &screen, None, None, None);
+        let _ = crate::attached::draw_screen(&mut buffer, area, &screen, ScreenHighlight::None);
         assert_eq!(buffer[(1, 0)].symbol(), "日");
         assert_eq!(buffer[(2, 0)].diff_option, CellDiffOption::Skip);
 
@@ -3244,7 +3545,7 @@ mod tests {
         let screen = screen_from_lines(6, &["a日b  "], 0, 0);
         let area = Rect::new(0, 0, 6, 1);
         let mut buffer = Buffer::empty(area);
-        let _ = crate::attached::draw_screen(&mut buffer, area, &screen, None, None, None);
+        let _ = crate::attached::draw_screen(&mut buffer, area, &screen, ScreenHighlight::None);
         assert_eq!(buffer[(1, 0)].symbol(), "日");
         assert_eq!(buffer[(2, 0)].diff_option, CellDiffOption::Skip);
 
