@@ -12217,7 +12217,7 @@ fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
         FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
         FlowBadgeKind::Paused => ("⏸ ", true),
         FlowBadgeKind::Merged => ("✓ ", false),
-        FlowBadgeKind::ReadyToMerge | FlowBadgeKind::Reviewed => ("✓ ", true),
+        FlowBadgeKind::ReadyToMerge => ("✓ ", true),
     }
 }
 

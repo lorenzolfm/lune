@@ -183,6 +183,13 @@ impl StepHarness {
     }
 }
 
+const CLAUDE_REVIEW_DISALLOWED_TOOLS: &str = "Edit,NotebookEdit,\
+    Bash(git commit*),Bash(git push*),Bash(git add*),Bash(git checkout*),Bash(git switch*),\
+    Bash(git reset*),Bash(git rebase*),Bash(git merge*),\
+    Bash(gh pr review*),Bash(gh pr comment*),Bash(gh pr merge*),Bash(gh pr edit*),\
+    Bash(gh pr close*),Bash(gh issue create*),Bash(gh issue comment*),\
+    Bash(gh api *POST*),Bash(gh api *PUT*),Bash(gh api *PATCH*),Bash(gh api *DELETE*)";
+
 #[derive(Args, Clone, Debug)]
 #[command(group(
     ArgGroup::new("prompt_source")
@@ -225,6 +232,8 @@ pub struct StepArgs {
     pub output_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub text_out: Option<PathBuf>,
+    #[arg(long)]
+    pub review_only: bool,
     #[arg(
         long,
         default_value_t = TIMEOUT_SECS_DEFAULT,
@@ -460,6 +469,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         timeout_secs,
         deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
+        review_only: args.review_only,
     };
     Ok((stopping, step))
 }
@@ -527,6 +537,7 @@ struct StepPlan<'a> {
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
+    review_only: bool,
 }
 
 fn execute(
@@ -547,6 +558,7 @@ fn execute(
         timeout_secs: step.timeout_secs,
         deadline: step.deadline,
         idle_secs: step.idle_secs,
+        review_only: step.review_only,
     };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
@@ -583,6 +595,7 @@ pub fn build_command(
     harness: StepHarness,
     prompt: &Prompt,
     resume_handle: Option<&SessionId>,
+    review_only: bool,
 ) -> Command {
     let mut command = Command::new(harness.into_harness().program());
     match harness {
@@ -594,6 +607,9 @@ pub fn build_command(
                 "--verbose",
                 "--dangerously-skip-permissions",
             ]);
+            if review_only {
+                command.args(["--disallowedTools", CLAUDE_REVIEW_DISALLOWED_TOOLS]);
+            }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
             }
@@ -612,6 +628,9 @@ pub fn build_command(
         }
         StepHarness::Pi => {
             command.args(["--mode", "json"]);
+            if review_only {
+                command.args(["--exclude-tools", "edit"]);
+            }
             if let Some(session) = resume_handle {
                 command.args(["--session", session.as_str()]);
             }
@@ -636,6 +655,7 @@ struct TurnPlan<'a> {
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
+    review_only: bool,
 }
 
 mod agy_tools {
@@ -753,7 +773,7 @@ fn run_turn(
     renderer: &mut Renderer<impl Write>,
 ) -> Result<Turn, Unfinished> {
     let harness = plan.harness.into_harness();
-    let mut command = build_command(plan.harness, prompt, resume_handle);
+    let mut command = build_command(plan.harness, prompt, resume_handle, plan.review_only);
     if plan.harness == StepHarness::Agy {
         let extra_env = luned::agy_auth::resolve_for_step().map_err(Unfinished::Auth)?;
         for entry in extra_env {
@@ -2076,7 +2096,12 @@ mod tests {
 
     #[test]
     fn build_command_matches_each_harness_cli_contract() {
-        let claude1 = build_command(StepHarness::Claude, &prompt("/tigerstyle PR #1"), None);
+        let claude1 = build_command(
+            StepHarness::Claude,
+            &prompt("/tigerstyle PR #1"),
+            None,
+            false,
+        );
         let args: Vec<&OsStr> = claude1.get_args().collect();
         assert_eq!(claude1.get_program(), OsStr::new("claude"));
         assert_eq!(
@@ -2093,10 +2118,28 @@ mod tests {
             .map(OsStr::new)
         );
 
+        let claude_review = build_command(
+            StepHarness::Claude,
+            &prompt("/thermo-nuclear-review"),
+            None,
+            true,
+        );
+        let review_args: Vec<&OsStr> = claude_review.get_args().collect();
+        assert!(
+            review_args.windows(2).any(|w| {
+                w == [
+                    OsStr::new("--disallowedTools"),
+                    OsStr::new(CLAUDE_REVIEW_DISALLOWED_TOOLS),
+                ]
+            }),
+            "{review_args:?}"
+        );
+
         let claude2 = build_command(
             StepHarness::Claude,
             &prompt("act now"),
             Some(&session("sess-123")),
+            false,
         );
         let args: Vec<&OsStr> = claude2.get_args().collect();
         assert_eq!(
@@ -2115,7 +2158,7 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy1 = build_command(StepHarness::Agy, &prompt("/tigerstyle"), None);
+        let agy1 = build_command(StepHarness::Agy, &prompt("/tigerstyle"), None, false);
         let args: Vec<&OsStr> = agy1.get_args().collect();
         assert_eq!(agy1.get_program(), OsStr::new("agy"));
         assert!(!args.contains(&OsStr::new("--verbose")));
@@ -2130,7 +2173,12 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy2 = build_command(StepHarness::Agy, &prompt("fix"), Some(&session("conv-9")));
+        let agy2 = build_command(
+            StepHarness::Agy,
+            &prompt("fix"),
+            Some(&session("conv-9")),
+            false,
+        );
         let args: Vec<&OsStr> = agy2.get_args().collect();
         assert_eq!(
             args,
@@ -2145,7 +2193,7 @@ mod tests {
             .map(OsStr::new)
         );
 
-        let agy_dash = build_command(StepHarness::Agy, &prompt("--help"), None);
+        let agy_dash = build_command(StepHarness::Agy, &prompt("--help"), None, false);
         let args: Vec<&OsStr> = agy_dash.get_args().collect();
         assert_eq!(
             args,
@@ -2162,6 +2210,7 @@ mod tests {
             StepHarness::Pi,
             &prompt("/skill:tigerstyle"),
             Some(&session("/tmp/pi-session.jsonl")),
+            false,
         );
         let args: Vec<&OsStr> = pi.get_args().collect();
         assert_eq!(pi.get_program(), OsStr::new("pi"));
@@ -2177,6 +2226,20 @@ mod tests {
                 "/skill:tigerstyle"
             ]
             .map(OsStr::new)
+        );
+
+        let pi_review = build_command(
+            StepHarness::Pi,
+            &prompt("/skill:thermo-nuclear-review"),
+            None,
+            true,
+        );
+        let pi_review_args: Vec<&OsStr> = pi_review.get_args().collect();
+        assert!(
+            pi_review_args
+                .windows(2)
+                .any(|w| w == [OsStr::new("--exclude-tools"), OsStr::new("edit")]),
+            "{pi_review_args:?}"
         );
     }
 
@@ -2706,6 +2769,7 @@ mod tests {
             stop_file: None,
             output_file: None,
             text_out: None,
+            review_only: false,
             timeout_secs: TIMEOUT_SECS_DEFAULT,
             idle_secs: IDLE_SECS_DEFAULT,
         };

@@ -58,6 +58,11 @@ const _: () = assert!(
     "gh_user lookup must finish well inside the IssueRepositories RPC deadline"
 );
 
+const _: () = assert!(
+    luned::flows::ops::REVIEW_START_GH_LIMIT.as_secs() < ANSWER.waits().as_secs(),
+    "review start head lookup must finish well inside the StartReviewFlow RPC deadline"
+);
+
 const SLOW: Duration = Duration::from_secs(1);
 
 enum AnswerError {

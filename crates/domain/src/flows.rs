@@ -3158,7 +3158,6 @@ pub enum FlowBadgeKind {
     Paused,
     Merged,
     ReadyToMerge,
-    Reviewed,
 }
 
 impl FlowBadgeKind {
@@ -3167,9 +3166,7 @@ impl FlowBadgeKind {
         match self {
             FlowBadgeKind::Running => moonlight::CYAN,
             FlowBadgeKind::WaitingInteractive => moonlight::ACCENT,
-            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::ReadyToMerge | FlowBadgeKind::Reviewed => {
-                moonlight::GREEN
-            }
+            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::ReadyToMerge => moonlight::GREEN,
             FlowBadgeKind::Paused => moonlight::RED,
             FlowBadgeKind::Merged => moonlight::MAUVE,
         }
@@ -3180,10 +3177,7 @@ impl FlowBadgeKind {
             FlowBadgeKind::WaitingInteractive
             | FlowBadgeKind::ConfirmMerge
             | FlowBadgeKind::Paused => true,
-            FlowBadgeKind::Running
-            | FlowBadgeKind::Merged
-            | FlowBadgeKind::ReadyToMerge
-            | FlowBadgeKind::Reviewed => false,
+            FlowBadgeKind::Running | FlowBadgeKind::Merged | FlowBadgeKind::ReadyToMerge => false,
         }
     }
 
@@ -3196,7 +3190,6 @@ impl FlowBadgeKind {
             FlowBadgeKind::Paused => api::FlowBadgeKind::Paused,
             FlowBadgeKind::Merged => api::FlowBadgeKind::Merged,
             FlowBadgeKind::ReadyToMerge => api::FlowBadgeKind::ReadyToMerge,
-            FlowBadgeKind::Reviewed => api::FlowBadgeKind::Reviewed,
         }
     }
 
@@ -3208,7 +3201,6 @@ impl FlowBadgeKind {
             Ok(api::FlowBadgeKind::Paused) => Ok(FlowBadgeKind::Paused),
             Ok(api::FlowBadgeKind::Merged) => Ok(FlowBadgeKind::Merged),
             Ok(api::FlowBadgeKind::ReadyToMerge) => Ok(FlowBadgeKind::ReadyToMerge),
-            Ok(api::FlowBadgeKind::Reviewed) => Ok(FlowBadgeKind::Reviewed),
             Ok(api::FlowBadgeKind::Unspecified) | Err(_) => {
                 Err(format!("flow has unknown badge kind {raw}"))
             }
@@ -3241,8 +3233,7 @@ impl FlowStatus {
             FlowStatus::ConfirmMerge => FlowBadgeKind::ConfirmMerge,
             FlowStatus::Paused { .. } => FlowBadgeKind::Paused,
             FlowStatus::Merged => FlowBadgeKind::Merged,
-            FlowStatus::ReadyToMerge => FlowBadgeKind::ReadyToMerge,
-            FlowStatus::Reviewed => FlowBadgeKind::Reviewed,
+            FlowStatus::ReadyToMerge | FlowStatus::Reviewed => FlowBadgeKind::ReadyToMerge,
         }
     }
 
@@ -3411,7 +3402,6 @@ impl FlowStatus {
             (FlowBadgeKind::ReadyToMerge, None, false, false, false) => {
                 Ok(FlowStatus::ReadyToMerge)
             }
-            (FlowBadgeKind::Reviewed, None, false, false, false) => Ok(FlowStatus::Reviewed),
         }
     }
 }
@@ -8772,10 +8762,24 @@ mod tests {
             FlowBadgeKind::Paused,
             FlowBadgeKind::Merged,
             FlowBadgeKind::ReadyToMerge,
-            FlowBadgeKind::Reviewed,
         ] {
             assert_eq!(FlowBadgeKind::of_api(kind.to_api().into()), Ok(kind));
         }
+        let mut reviewed_wire = api::FlowSummary {
+            badge_kind: FlowStatus::Reviewed.kind().to_api().into(),
+            status: Some(FlowStatus::Reviewed.to_api_status()),
+            ..api::FlowSummary::default()
+        };
+        assert_eq!(
+            FlowStatus::of_api_summary(&reviewed_wire),
+            Ok(FlowStatus::Reviewed)
+        );
+        reviewed_wire.status = None;
+        assert_eq!(
+            FlowStatus::of_api_summary(&reviewed_wire),
+            Ok(FlowStatus::ReadyToMerge),
+            "an older client without oneof field 28 falls back cleanly to legacy badge_kind"
+        );
         assert!(FlowBadgeKind::of_api(api::FlowBadgeKind::Unspecified.into()).is_err());
     }
 

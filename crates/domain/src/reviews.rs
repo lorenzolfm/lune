@@ -16,6 +16,8 @@ pub const THERMO_NUCLEAR_FILE: &str = "thermo-nuclear.md";
 
 pub const FINDINGS_FILE: &str = "findings.md";
 
+pub const CONTEXT_FILE: &str = "context.md";
+
 pub const REVIEW_JSON_FILE: &str = "review.json";
 
 pub const REVIEW_JSON_BYTES_MAX: usize = 4 * 1024 * 1024;
@@ -979,13 +981,13 @@ pub fn review_dir(
     pr: &GitHubPullPage,
     head_sha: &GitOid,
 ) -> Result<PathBuf, String> {
-    let owner = pr.repository().owner();
-    let repo = pr.repository().name();
+    let owner = pr.repository().owner().to_ascii_lowercase();
+    let repo = pr.repository().name().to_ascii_lowercase();
     let number = pr.number().get().to_string();
     let sha = head_sha.as_str();
     for (field, component) in [
-        ("owner", owner),
-        ("repo", repo),
+        ("owner", owner.as_str()),
+        ("repo", repo.as_str()),
         ("number", number.as_str()),
         ("head_sha", sha),
     ] {
@@ -1146,11 +1148,17 @@ mod tests {
     #[test]
     fn builds_review_dir_under_state_folder() {
         let pr = GitHubPullPage::parse("https://github.com/lorenzolfm/lune/pull/1085").unwrap();
+        let mixed = GitHubPullPage::parse("https://github.com/LorenzoLFM/Lune/pull/1085").unwrap();
         let sha = GitOid::parse(SHA_A).unwrap();
         let dir = review_dir(Path::new("/state/lune"), &pr, &sha).unwrap();
         assert_eq!(
             dir,
             PathBuf::from(format!("/state/lune/reviews/lorenzolfm/lune/1085/{SHA_A}"))
+        );
+        assert_eq!(
+            review_dir(Path::new("/state/lune"), &mixed, &sha).unwrap(),
+            dir,
+            "mixed-case GitHub owner/repo must map to the same lowercase review directory"
         );
     }
 }

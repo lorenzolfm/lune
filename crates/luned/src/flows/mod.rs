@@ -591,6 +591,7 @@ enum StepWork {
         prompt: String,
         session: SessionId,
         wants_text_out: bool,
+        access: ops::StepAccess,
     },
 }
 
@@ -633,7 +634,7 @@ impl StepPrompt {
                     }
                 }
                 Ok((
-                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs),
+                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?,
                     None,
                 ))
             }
@@ -1784,7 +1785,7 @@ impl Actor {
                 replaces,
             } => {
                 let work = if let Some(session) = resume_session {
-                    let (review_dir, wants_text_out) = match &stage {
+                    let (review_dir, wants_text_out, access) = match &stage {
                         UnattendedStage::Review {
                             review,
                             stage: review_stage,
@@ -1794,13 +1795,15 @@ impl Actor {
                                 .review_dir_path(review.pr(), review.head_sha())
                                 .ok(),
                             matches!(review_stage, ReviewStage::Audit(_)),
+                            ops::StepAccess::ReviewOnly,
                         ),
-                        UnattendedStage::Ship(_) => (None, false),
+                        UnattendedStage::Ship(_) => (None, false, ops::StepAccess::Standard),
                     };
                     StepWork::Continue {
                         prompt: ops::continue_stage_prompt(&stage, review_dir.as_deref()),
                         session,
                         wants_text_out,
+                        access,
                     }
                 } else {
                     let dir = match self.worktree_dir(worktree) {
@@ -1871,6 +1874,7 @@ impl Actor {
                         prompt,
                         session,
                         wants_text_out: false,
+                        access: ops::StepAccess::Standard,
                     },
                     None => StepWork::FreshHelper(prompt),
                 };
@@ -1972,6 +1976,7 @@ impl Actor {
                 stage,
             } => {
                 let generation = self.current_generation(worktree);
+                let dir = self.worktree_dir(worktree);
                 let review_dir = self.store.review_dir_path(review.pr(), review.head_sha());
                 let text_outs = self
                     .step_files
@@ -1983,16 +1988,22 @@ impl Actor {
                     WorkerReport::Operation,
                     worker_tx,
                     move || {
-                        let result = match review_dir {
-                            Ok(review_dir) => match stage {
-                                ReviewStage::Audit(artifact) => {
-                                    ops::check_review_audit(&review_dir, artifact, &text_outs)
-                                }
+                        let result = match (dir, review_dir) {
+                            (Ok(dir), Ok(review_dir)) => match stage {
+                                ReviewStage::Audit(artifact) => ops::check_review_audit(
+                                    &dir,
+                                    review.head_sha(),
+                                    &review_dir,
+                                    artifact,
+                                    &text_outs,
+                                ),
                                 ReviewStage::Triage => {
-                                    ops::check_review_triage(&review_dir, review.head_sha())
+                                    ops::check_review_triage(&dir, &review_dir, review.head_sha())
                                 }
                             },
-                            Err(why) => Err(lune_domain::flows::StageGateFailure::Failed(why)),
+                            (Err(why), _) | (_, Err(why)) => {
+                                Err(lune_domain::flows::StageGateFailure::Failed(why))
+                            }
                         };
                         FlowEvent::StagePostConditionsChecked(result)
                     },
@@ -2231,6 +2242,11 @@ impl Actor {
             limits,
         } = plan;
         let harness = opening.harness;
+        let access = match &work {
+            StepWork::FreshReviewStage { .. } => ops::StepAccess::ReviewOnly,
+            StepWork::Continue { access, .. } => *access,
+            StepWork::FreshShipStage { .. } | StepWork::FreshHelper(_) => ops::StepAccess::Standard,
+        };
         let wants_text_out = matches!(
             &work,
             StepWork::FreshReviewStage {
@@ -2364,7 +2380,14 @@ impl Actor {
                 followup: followup_file,
                 ..files
             };
-            ops::unattended_step_argv(&lune_bin, runner.as_runner(), &stage_label, &files, limits)
+            ops::unattended_step_argv(
+                &lune_bin,
+                runner.as_runner(),
+                &stage_label,
+                &files,
+                limits,
+                access,
+            )
         };
         let view_name = opening.view_name.clone();
         let opens_step = Some(stop.clone());

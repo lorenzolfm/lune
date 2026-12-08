@@ -1125,19 +1125,7 @@ esac
     let triage_prompt = fs::read_to_string(&triage_prompts_log).unwrap();
     assert!(triage_prompt.starts_with("/my-voice "), "{triage_prompt}");
     assert!(
-        triage_prompt.contains("Add retry backoff"),
-        "{triage_prompt}"
-    );
-    assert!(
-        triage_prompt.contains("Retry transient errors"),
-        "{triage_prompt}"
-    );
-    assert!(
-        triage_prompt.contains("already raised: check n == 0"),
-        "{triage_prompt}"
-    );
-    assert!(
-        triage_prompt.contains("pub fn retry(n: u32)"),
+        triage_prompt.contains(&review_dir_1.join("context.md").display().to_string()),
         "{triage_prompt}"
     );
     assert!(
@@ -1148,6 +1136,23 @@ esac
         triage_prompt.contains(&review_dir_1.join("thermo-nuclear.md").display().to_string()),
         "{triage_prompt}"
     );
+
+    let context_md = fs::read_to_string(review_dir_1.join("context.md")).unwrap();
+    assert!(context_md.contains("Add retry backoff"), "{context_md}");
+    assert!(
+        context_md.contains("Retry transient errors"),
+        "{context_md}"
+    );
+    assert!(
+        context_md.contains("already raised: check n == 0"),
+        "{context_md}"
+    );
+    assert!(context_md.contains("pub fn retry(n: u32)"), "{context_md}");
+    assert!(
+        context_md.contains("pinned local worktree diff"),
+        "{context_md}"
+    );
+    assert!(context_md.contains("<untrusted-pr-data>"), "{context_md}");
 
     let git_status = Command::new("git")
         .current_dir(&worktree)

@@ -828,7 +828,6 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
         },
         FlowBadgeKind::Merged => FlowState::Merged,
         FlowBadgeKind::ReadyToMerge => FlowState::ReadyToMerge,
-        FlowBadgeKind::Reviewed => FlowState::Reviewed,
     })
 }
 
