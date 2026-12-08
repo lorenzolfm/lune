@@ -213,6 +213,15 @@ pub fn utc(at: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
 
+#[must_use]
+pub fn utc_clock(at: SystemTime) -> String {
+    let seconds = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (year, month, day) = date(seconds / 86_400);
+    let of_day = seconds % 86_400;
+    let (hour, minute, second) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
 fn date(days: u64) -> (u64, u64, u64) {
     let days = days + 719_468;
     let era = days / 146_097;
@@ -233,7 +242,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::{Log, MAX, NAME, Process, SAID_MAX, utc};
+    use super::{Log, MAX, NAME, Process, SAID_MAX, utc, utc_clock};
 
     fn at(seconds: u64, millis: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(millis)
@@ -273,6 +282,11 @@ mod tests {
         assert_eq!(
             utc(UNIX_EPOCH - Duration::from_secs(1)),
             "1970-01-01T00:00:00.000Z"
+        );
+        assert_eq!(utc_clock(at(1_793_282_592, 481)), "2026-10-29 14:03:12 UTC");
+        assert_eq!(
+            utc_clock(UNIX_EPOCH - Duration::from_secs(1)),
+            "1970-01-01 00:00:00 UTC"
         );
     }
 
