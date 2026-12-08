@@ -829,7 +829,7 @@ impl OpenHolder {
         match (holding, side, overlay) {
             (
                 Holding::Nothing | Holding::Press,
-                SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                SplitSide::Sidebar | SplitSide::SidebarPeek,
                 PanelOverlay::Log,
             ) => OpenHolder::Log(Beneath::Sidebar),
             (
@@ -839,7 +839,7 @@ impl OpenHolder {
             ) => OpenHolder::Log(Beneath::Terminal),
             (
                 Holding::Nothing | Holding::Press,
-                SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                SplitSide::Sidebar | SplitSide::SidebarPeek,
                 PanelOverlay::DiffPanel,
             ) => OpenHolder::DiffPanel(Beneath::Sidebar),
             (
@@ -848,7 +848,7 @@ impl OpenHolder {
                 PanelOverlay::DiffPanel,
             ) => OpenHolder::DiffPanel(Beneath::Terminal),
             (holding @ (Holding::Afloat | Holding::Press), _, _)
-            | (holding, SplitSide::Sidebar | SplitSide::PeekingSidebar, _) => {
+            | (holding, SplitSide::Sidebar | SplitSide::SidebarPeek, _) => {
                 OpenHolder::Sidebar(holding)
             }
             (
@@ -906,13 +906,13 @@ enum Reported {
 enum SplitSide {
     Session(ViewMode),
     Sidebar,
-    PeekingSidebar,
+    SidebarPeek,
     Collapsed(ViewMode),
 }
 
 impl SplitSide {
     fn is_sidebar(self) -> bool {
-        matches!(self, SplitSide::Sidebar | SplitSide::PeekingSidebar)
+        matches!(self, SplitSide::Sidebar | SplitSide::SidebarPeek)
     }
 
     fn is_insert(self) -> bool {
@@ -924,14 +924,14 @@ impl SplitSide {
 
     fn session(self, mode: ViewMode) -> SplitSide {
         match self {
-            SplitSide::Collapsed(_) | SplitSide::PeekingSidebar => SplitSide::Collapsed(mode),
+            SplitSide::Collapsed(_) | SplitSide::SidebarPeek => SplitSide::Collapsed(mode),
             SplitSide::Session(_) | SplitSide::Sidebar => SplitSide::Session(mode),
         }
     }
 
-    fn keep_sidebar(self) -> SplitSide {
+    fn sidebar(self) -> SplitSide {
         match self {
-            SplitSide::Collapsed(_) | SplitSide::PeekingSidebar => SplitSide::PeekingSidebar,
+            SplitSide::Collapsed(_) | SplitSide::SidebarPeek => SplitSide::SidebarPeek,
             SplitSide::Session(_) | SplitSide::Sidebar => SplitSide::Sidebar,
         }
     }
@@ -1019,7 +1019,7 @@ mod pane {
             match &self.0 {
                 Inner::SidebarOnly
                 | Inner::Split {
-                    side: SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                    side: SplitSide::Sidebar | SplitSide::SidebarPeek,
                     ..
                 } => PaneFocus::Sidebar,
                 Inner::Split {
@@ -1112,7 +1112,7 @@ mod pane {
 
         pub(super) fn keys(&self, over: Option<&Over>, overlay: PanelOverlay) -> Keys {
             match (over, overlay, self.side()) {
-                (None, PanelOverlay::None, SplitSide::Sidebar | SplitSide::PeekingSidebar) => {
+                (None, PanelOverlay::None, SplitSide::Sidebar | SplitSide::SidebarPeek) => {
                     Keys::Sidebar
                 }
                 (
@@ -1126,12 +1126,12 @@ mod pane {
                         | Over::Dictation(..),
                     ),
                     _,
-                    SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                    SplitSide::Sidebar | SplitSide::SidebarPeek,
                 )
                 | (
                     None,
                     PanelOverlay::Log | PanelOverlay::DiffPanel,
-                    SplitSide::Sidebar | SplitSide::PeekingSidebar,
+                    SplitSide::Sidebar | SplitSide::SidebarPeek,
                 ) => Keys::Lent,
                 (
                     None
@@ -6557,7 +6557,7 @@ impl App {
         if matches!(
             self.pane.side(),
             SplitSide::Sidebar
-                | SplitSide::PeekingSidebar
+                | SplitSide::SidebarPeek
                 | SplitSide::Session(ViewMode::Insert)
                 | SplitSide::Collapsed(ViewMode::Insert)
         ) {
@@ -6595,7 +6595,7 @@ impl App {
             || self.overlay() != PanelOverlay::None
             || self.sidebar.floating().is_some();
         let sync = match side {
-            SplitSide::Sidebar | SplitSide::PeekingSidebar => {
+            SplitSide::Sidebar | SplitSide::SidebarPeek => {
                 VisualSync::Inactive(VisualExit::KeepScroll)
             }
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
@@ -6640,7 +6640,7 @@ impl App {
     fn open_picker(&mut self, list: List, now: SystemTime) {
         self.pickers += 1;
         let aim = match (list, self.pane.side()) {
-            (List::Projects | List::Actions, SplitSide::Sidebar | SplitSide::PeekingSidebar) => {
+            (List::Projects | List::Actions, SplitSide::Sidebar | SplitSide::SidebarPeek) => {
                 self.sidebar.on_header()
             }
             _ => None,
@@ -6649,7 +6649,12 @@ impl App {
         let (listing, palette) = (self.sidebar.listing(), self.palette());
         let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
         let side = if self.sidebar.flash_return() == Some(FlashReturn::Collapse) {
-            SplitSide::Collapsed(ViewMode::Normal)
+            assert_eq!(
+                self.pane.side(),
+                SplitSide::SidebarPeek,
+                "collapsed flash keeps pane in SidebarPeek"
+            );
+            self.pane.side().session(ViewMode::Normal)
         } else {
             self.pane.side()
         };
@@ -6681,9 +6686,7 @@ impl App {
         let next = match self.pane.side() {
             SplitSide::Collapsed(mode) => SplitSide::Session(mode),
             SplitSide::Session(mode) => SplitSide::Collapsed(mode),
-            SplitSide::Sidebar | SplitSide::PeekingSidebar => {
-                SplitSide::Collapsed(ViewMode::Normal)
-            }
+            SplitSide::Sidebar | SplitSide::SidebarPeek => SplitSide::Collapsed(ViewMode::Normal),
         };
         self.give(next, None, now);
     }
@@ -6716,7 +6719,7 @@ impl App {
 
     fn context(&self) -> menu::Context {
         match self.pane.side() {
-            SplitSide::Sidebar | SplitSide::PeekingSidebar => self.sidebar.row_context(),
+            SplitSide::Sidebar | SplitSide::SidebarPeek => self.sidebar.row_context(),
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
@@ -6991,11 +6994,13 @@ impl App {
         self.seat(wall);
         match focus {
             MakingFocus::KeepSidebar => {
-                let keep = self.pane.side().keep_sidebar();
+                let keep = self.pane.side().sidebar();
+                assert!(keep.is_sidebar(), "sidebar() returns a sidebar side");
                 self.give(keep, None, wall);
-                assert!(
-                    self.pane.is_sidebar(),
-                    "sidebar ShowMaking keeps focus in the sidebar"
+                assert_eq!(
+                    self.pane.side(),
+                    keep,
+                    "sidebar ShowMaking preserves sidebar side"
                 );
                 assert_eq!(
                     self.mode(),
@@ -7325,7 +7330,7 @@ impl App {
     fn revive_machine(&self) -> Machine {
         match (self.pane.right(), self.pane.side()) {
             (None, _) => self.sidebar.lit_machine().unwrap_or(Machine::Local),
-            (Some(right), SplitSide::Sidebar | SplitSide::PeekingSidebar) => self
+            (Some(right), SplitSide::Sidebar | SplitSide::SidebarPeek) => self
                 .sidebar
                 .lit_machine()
                 .unwrap_or_else(|| right.machine().clone()),
@@ -7814,7 +7819,7 @@ impl App {
                 self.queue_effect(Effect::WakeView { on, view });
             }
             Asked::Take => {
-                let keep = self.pane.side().keep_sidebar();
+                let keep = self.pane.side().sidebar();
                 self.give(keep, None, wall);
             }
             Asked::Log(command) => self.log_command(command, wall),
@@ -7827,12 +7832,10 @@ impl App {
             Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
             Asked::Show { on, place } => {
                 let navigated = self.go(&on, &place, wall);
-                let keep = self.pane.side().keep_sidebar();
+                let keep = self.pane.side().sidebar();
+                assert!(keep.is_sidebar(), "sidebar() returns a sidebar side");
                 self.give(keep, None, wall);
-                assert!(
-                    self.pane.is_sidebar(),
-                    "Asked::Show keeps focus in the sidebar"
-                );
+                assert_eq!(self.pane.side(), keep, "Asked::Show preserves sidebar side");
                 assert_eq!(
                     self.mode(),
                     statusbar::Mode::Normal,
@@ -7851,7 +7854,17 @@ impl App {
             Asked::FlashGo { on, place, restore } => match (self.go(&on, &place, wall), restore) {
                 (Navigated::Shown, _) => self.enter_insert(wall),
                 (Navigated::Refused, FlashReturn::Collapse) => {
-                    self.give(SplitSide::Collapsed(ViewMode::Normal), None, wall);
+                    assert_eq!(
+                        self.pane.side(),
+                        SplitSide::SidebarPeek,
+                        "refused collapsed flash collapses from SidebarPeek"
+                    );
+                    let next = self.pane.side().session(ViewMode::Normal);
+                    self.give(next, None, wall);
+                    assert!(
+                        self.pane.collapsed(),
+                        "refused collapsed flash collapses the sidebar"
+                    );
                 }
                 (Navigated::Refused, FlashReturn::Keep) => {}
             },
@@ -7861,15 +7874,36 @@ impl App {
                 view,
                 mode,
             } => {
+                let was_peeking = self.pane.side() == SplitSide::SidebarPeek;
                 self.go_worktree(&on, worktree, Some(view), wall);
                 match mode {
-                    flash::LandMode::Show => self.enter_normal(wall),
+                    flash::LandMode::Normal => self.enter_normal(wall),
                     flash::LandMode::Insert => self.enter_insert(wall),
+                }
+                assert!(
+                    !self.pane.is_sidebar(),
+                    "Asked::FocusTile leaves the sidebar"
+                );
+                if was_peeking {
+                    assert!(
+                        self.pane.collapsed(),
+                        "Asked::FocusTile collapses a peeking sidebar"
+                    );
                 }
             }
             Asked::FlashEnded(restore) => {
                 if restore == FlashReturn::Collapse {
-                    self.give(SplitSide::Collapsed(ViewMode::Normal), None, wall);
+                    assert_eq!(
+                        self.pane.side(),
+                        SplitSide::SidebarPeek,
+                        "ending collapsed flash collapses from SidebarPeek"
+                    );
+                    let next = self.pane.side().session(ViewMode::Normal);
+                    self.give(next, None, wall);
+                    assert!(
+                        self.pane.collapsed(),
+                        "ending collapsed flash collapses the sidebar"
+                    );
                 }
             }
             Asked::Close { on, act, ticket } => self.project_act(on, act, ticket),
@@ -9260,8 +9294,8 @@ impl App {
 
     fn step(&mut self, direction: Direction, no_box: NoBox, now: SystemTime) {
         match (self.pane.side(), direction) {
-            (SplitSide::Sidebar | SplitSide::PeekingSidebar, Direction::Left) => {}
-            (SplitSide::Sidebar | SplitSide::PeekingSidebar, Direction::Right) => {
+            (SplitSide::Sidebar | SplitSide::SidebarPeek, Direction::Left) => {}
+            (SplitSide::Sidebar | SplitSide::SidebarPeek, Direction::Right) => {
                 self.enter_normal(now);
             }
             (SplitSide::Session(_) | SplitSide::Collapsed(_), Direction::Left) => {
@@ -9271,7 +9305,7 @@ impl App {
                     self.step_asked(direction, now);
                 }
             }
-            (SplitSide::Sidebar | SplitSide::PeekingSidebar, Direction::Up | Direction::Down)
+            (SplitSide::Sidebar | SplitSide::SidebarPeek, Direction::Up | Direction::Down)
             | (
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 Direction::Right | Direction::Up | Direction::Down,
@@ -9940,18 +9974,25 @@ impl App {
             FlashReturn::Keep
         };
         if !previous_side.is_sidebar() || self.over.is_some() {
-            self.give(previous_side.keep_sidebar(), None, wall);
+            self.give(previous_side.sidebar(), None, wall);
         }
         let views = self.layout().views;
         let tiles = self.right_flash_tiles(views);
         if self.sidebar.open_flash(&tiles, return_on_end) {
             assert_eq!(self.sidebar.holding(), Holding::Flash);
             assert_eq!(self.sidebar.flash_return(), Some(return_on_end));
+            assert!(self.pane.is_sidebar(), "open_flash focuses the sidebar");
             if return_on_end == FlashReturn::Collapse {
                 assert_eq!(
                     self.pane.side(),
-                    SplitSide::PeekingSidebar,
+                    SplitSide::SidebarPeek,
                     "collapsed flash remembers to collapse when leaving the sidebar"
+                );
+            } else if previous_side != SplitSide::SidebarPeek {
+                assert_eq!(
+                    self.pane.side(),
+                    SplitSide::Sidebar,
+                    "expanded flash stays on the pinned sidebar"
                 );
             }
             self.tell();
@@ -10014,8 +10055,24 @@ impl App {
             | Holder::DiffPanel(Beneath::Terminal) => false,
         };
         if enters {
+            let was_peeking = self.pane.side() == SplitSide::SidebarPeek;
             let next = self.pane.side().session(ViewMode::Insert);
             self.give(next, None, wall);
+            if !self.pane.is_sidebar_only() {
+                assert!(!self.pane.is_sidebar(), "enter_insert leaves the sidebar");
+                if self.pane.insert_target().is_some() {
+                    assert!(
+                        self.pane.side().is_insert(),
+                        "enter_insert enters Insert on an insertable right pane"
+                    );
+                }
+                if was_peeking {
+                    assert!(
+                        self.pane.collapsed(),
+                        "enter_insert collapses a peeking sidebar"
+                    );
+                }
+            }
         }
     }
 
@@ -17156,7 +17213,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             !app.pane.collapsed(),
             "plain label keeps the sidebar open while focus stays in it"
         );
-        assert_eq!(app.pane.side(), SplitSide::PeekingSidebar);
+        assert_eq!(app.pane.side(), SplitSide::SidebarPeek);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         press_key(
@@ -17450,7 +17507,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::PeekingSidebar,
+            SplitSide::SidebarPeek,
             "plain label on folded project from collapsed sidebar unfolds and stays in sidebar"
         );
         assert!(!app.pane.collapsed());

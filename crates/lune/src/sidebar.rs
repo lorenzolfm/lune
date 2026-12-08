@@ -9285,12 +9285,30 @@ impl SidebarState {
             flash::Outcome::Stay => Asked::Nothing,
             flash::Outcome::Cancel => {
                 self.end_mode();
+                assert_eq!(
+                    self.holding(),
+                    Holding::Nothing,
+                    "cancelling flash clears sidebar holding"
+                );
+                assert!(
+                    self.flash().is_none(),
+                    "cancelling flash closes the flash session"
+                );
                 Asked::FlashEnded(restore)
             }
             flash::Outcome::Land { target, mode } => {
                 self.end_mode();
+                assert_eq!(
+                    self.holding(),
+                    Holding::Nothing,
+                    "landing flash clears sidebar holding"
+                );
+                assert!(
+                    self.flash().is_none(),
+                    "landing flash closes the flash session"
+                );
                 match (mode, target) {
-                    (flash::LandMode::Show, flash::LandTarget::Project { on, project }) => {
+                    (flash::LandMode::Normal, flash::LandTarget::Project { on, project }) => {
                         self.light_project_row(&on, project);
                         self.unfold(Fold::Project(&on, project), now);
                         Asked::FlashEnded(FlashReturn::Keep)
@@ -9299,13 +9317,13 @@ impl SidebarState {
                         self.light_project_row(&on, project);
                         Asked::FlashEnded(restore)
                     }
-                    (flash::LandMode::Show, flash::LandTarget::Worktree { on, place }) => {
+                    (flash::LandMode::Normal, flash::LandTarget::Worktree { on, place }) => {
                         Asked::Show {
                             on,
                             place: Place::Worktree(place),
                         }
                     }
-                    (flash::LandMode::Show, flash::LandTarget::SidebarView { on, place, .. }) => {
+                    (flash::LandMode::Normal, flash::LandTarget::SidebarView { on, place, .. }) => {
                         Asked::Show {
                             on,
                             place: Place::View(place),
@@ -9374,6 +9392,10 @@ impl SidebarState {
         };
         if let Spot::Making(_, menu) = spot {
             self.close_search(now);
+            assert!(
+                !matches!(self.modes.mode(), Mode::Search(_)),
+                "Enter closes search before showing making"
+            );
             return Asked::ShowMaking {
                 menu,
                 focus: MakingFocus::TakeRight,
@@ -9383,7 +9405,12 @@ impl SidebarState {
             self.toggle(now);
             return Asked::Nothing;
         };
-        self.go_to(on, place, now)
+        let asked = self.go_to(on, place, now);
+        assert!(
+            !matches!(self.modes.mode(), Mode::Search(_)),
+            "Enter closes search before leaving sidebar"
+        );
+        asked
     }
 
     fn go_lit(&mut self, now: SystemTime) -> Asked {
@@ -25485,7 +25512,7 @@ mod tests {
                 on: Machine::Local,
                 worktree: docs_worktree,
                 view: docs_view,
-                mode: flash::LandMode::Show,
+                mode: flash::LandMode::Normal,
             },
             "plain label on a right tile focuses it in Normal"
         );

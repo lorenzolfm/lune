@@ -309,19 +309,19 @@ pub struct TileBadgeArea {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandMode {
-    Show,
+    Normal,
     Insert,
 }
 
 impl LandMode {
     const fn from_shifted(shifted: bool) -> Self {
-        if shifted { Self::Insert } else { Self::Show }
+        if shifted { Self::Insert } else { Self::Normal }
     }
 
     const fn or_shifted(self, shifted: bool) -> Self {
         match (self, shifted) {
             (Self::Insert, _) | (_, true) => Self::Insert,
-            (Self::Show, false) => Self::Show,
+            (Self::Normal, false) => Self::Normal,
         }
     }
 }
@@ -522,7 +522,9 @@ impl Session {
         match key.code {
             KeyCode::Esc => Outcome::Cancel,
             KeyCode::Backspace => self.backspace(),
-            KeyCode::Enter => self.enter(key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::Enter => self.enter(LandMode::from_shifted(
+                key.modifiers.contains(KeyModifiers::SHIFT),
+            )),
             KeyCode::Char(letter) => self.typed_char(letter, key.modifiers),
             _ => Outcome::Stay,
         }
@@ -563,7 +565,7 @@ impl Session {
         Outcome::Stay
     }
 
-    fn enter(&self, shifted: bool) -> Outcome {
+    fn enter(&self, mode: LandMode) -> Outcome {
         if self.prefix.is_some() {
             return Outcome::Stay;
         }
@@ -576,7 +578,7 @@ impl Session {
         };
         Outcome::Land {
             target: entry.target.land.clone(),
-            mode: LandMode::from_shifted(shifted),
+            mode,
         }
     }
 
@@ -1345,7 +1347,7 @@ mod tests {
             show_session.key(&key('a')),
             Outcome::Land {
                 target: targets[0].land.clone(),
-                mode: LandMode::Show,
+                mode: LandMode::Normal,
             }
         );
 
@@ -1440,7 +1442,14 @@ mod tests {
             session.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Outcome::Land {
                 target: targets[1].land.clone(),
-                mode: LandMode::Show,
+                mode: LandMode::Normal,
+            }
+        );
+        assert_eq!(
+            session.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Outcome::Land {
+                target: targets[1].land.clone(),
+                mode: LandMode::Insert,
             }
         );
     }
