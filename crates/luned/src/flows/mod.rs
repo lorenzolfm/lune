@@ -2478,15 +2478,7 @@ impl Actor {
                     .handle(worktree, FlowEvent::ViewOpenFailed { why });
             }
         };
-        let files = ops::StepFiles {
-            prompt: run_dir.join(format!("prompt-{stamp}.txt")),
-            session_out: run_dir.join(format!("session-{stamp}.id")),
-            failure_out: run_dir.join(format!("failure-{stamp}.json")),
-            report_file: run_dir.join(format!("report-{stamp}.json")),
-            stop: run_dir.join(format!("stop-{stamp}")),
-            output: run_dir.join(format!("output-{stamp}.txt")),
-            text_out: wants_text_out.then(|| run_dir.join(format!("text-{stamp}.md"))),
-        };
+        let files = ops::StepFiles::in_run_dir(&run_dir, &stamp, wants_text_out);
         let opening_line = match runner.resumed_session() {
             Some(session_id) => format!(
                 "step {} resumes session {}: lune _step runs {} until it prints nothing for {}s, \
@@ -2516,7 +2508,7 @@ impl Actor {
             output_view: None,
         };
         let opening = Opening {
-            step_stamp: Some(stamp),
+            step_stamp: Some(stamp.clone()),
             ..opening
         };
         assert!(
@@ -2544,7 +2536,9 @@ impl Actor {
                 &lune_bin,
                 runner.as_runner(),
                 &stage_label,
-                &files,
+                &run_dir,
+                &stamp,
+                wants_text_out,
                 limits,
                 access,
             )
@@ -4278,10 +4272,19 @@ mod tests {
         let first_words = first_argv.words();
         assert!(!first_words.contains(&"--resume".to_owned()));
         assert!(!first_words.contains(&"--followup-file".to_owned()));
-        let first_prompt_path = first_words
-            .windows(2)
-            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
-            .expect("step argv has --prompt-file");
+        let prompt_path_of = |words: &[String]| {
+            let run_dir = words
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--run-dir").then_some(pair[1].as_str()))
+                .expect("step argv has --run-dir");
+            let stamp = words
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--stamp").then_some(pair[1].as_str()))
+                .expect("step argv has --stamp");
+            let stamp = StepStamp::parse(stamp).expect("step argv stamp is valid");
+            ops::StepFiles::in_run_dir(Path::new(run_dir), &stamp, false).prompt
+        };
+        let first_prompt_path = prompt_path_of(first_words);
         let first_prompt = fs::read_to_string(first_prompt_path).unwrap();
         assert!(
             first_prompt.contains("Fix the findings you agree with cleanly"),
@@ -4354,10 +4357,7 @@ mod tests {
             "{words:?}"
         );
         assert!(!words.contains(&"--followup-file".to_owned()), "{words:?}");
-        let resumed_prompt_path = words
-            .windows(2)
-            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
-            .expect("resumed step argv has --prompt-file");
+        let resumed_prompt_path = prompt_path_of(words);
         let resumed_prompt = fs::read_to_string(resumed_prompt_path).unwrap();
         assert!(
             resumed_prompt.contains("fix the findings you agree with cleanly"),
@@ -4768,6 +4768,14 @@ mod tests {
                 .map(|pair| pair[1].clone())
         }
 
+        fn prompt_of(argv: &Argv) -> String {
+            let run_dir = flag_value(argv, "--run-dir").expect("step argv has --run-dir");
+            let stamp = flag_value(argv, "--stamp").expect("step argv has --stamp");
+            let stamp = StepStamp::parse(&stamp).expect("step argv stamp is valid");
+            let path = ops::StepFiles::in_run_dir(Path::new(&run_dir), &stamp, false).prompt;
+            fs::read_to_string(path).unwrap()
+        }
+
         fn limits_notice(prompt: &str) -> &str {
             let (_, notice) = prompt
                 .rsplit_once("\n\nTime limits ")
@@ -4796,8 +4804,7 @@ mod tests {
             .unwrap();
         let implement_view = h.open_the_step();
         let implement_argv = lune_waits::heard("implement step opens", &h.opened_argv);
-        let implement_prompt =
-            fs::read_to_string(flag_value(&implement_argv, "--prompt-file").unwrap()).unwrap();
+        let implement_prompt = prompt_of(&implement_argv);
         assert!(
             implement_prompt.contains("Implement the widget"),
             "{implement_prompt}"
@@ -4828,8 +4835,7 @@ mod tests {
         h.actor.handle_worker_done(checked, &h.worker_tx);
         let review_view = h.open_the_step();
         let review_argv = lune_waits::heard("review skill step opens", &h.opened_argv);
-        let review_prompt =
-            fs::read_to_string(flag_value(&review_argv, "--prompt-file").unwrap()).unwrap();
+        let review_prompt = prompt_of(&review_argv);
         assert!(flag_value(&review_argv, "--followup-file").is_none());
         let review_notice = limits_notice(&review_prompt);
         assert!(review_notice.contains("45m"), "{review_notice}");
@@ -4867,8 +4873,7 @@ mod tests {
             .unwrap();
         let _continued_view = h.open_the_step();
         let continued_argv = lune_waits::heard("continued step opens", &h.opened_argv);
-        let continued_prompt =
-            fs::read_to_string(flag_value(&continued_argv, "--prompt-file").unwrap()).unwrap();
+        let continued_prompt = prompt_of(&continued_argv);
         let continued_notice = limits_notice(&continued_prompt);
         assert!(
             continued_notice.contains("2h left on the wall cap"),

@@ -18,7 +18,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
     STEP_FAILURE_BYTES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN,
     STEP_PROMPT_BYTES_MAX, STEP_SAID_NOTHING, STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX,
-    STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure, StepReport, StepSaid,
+    STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure, StepFiles, StepReport, StepSaid, StepStamp,
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
@@ -235,13 +235,33 @@ impl<'a> StepTargetRef<'a> {
 #[command(group(
     ArgGroup::new("prompt_source")
         .required(true)
-        .args(["prompt", "prompt_file"])
+        .args(["prompt", "prompt_file", "run_dir"])
 ))]
 pub(crate) struct StepArgs {
     #[arg(long, value_enum)]
     harness: StepHarness,
     #[arg(long)]
     stage: String,
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "stamp",
+        conflicts_with_all = [
+            "prompt",
+            "prompt_file",
+            "session_out",
+            "failure_out",
+            "report_file",
+            "stop_file",
+            "output_file",
+            "text_out",
+        ]
+    )]
+    run_dir: Option<PathBuf>,
+    #[arg(long, value_name = "STAMP", requires = "run_dir")]
+    stamp: Option<String>,
+    #[arg(long, requires = "run_dir")]
+    capture_text: bool,
     #[arg(long)]
     prompt: Option<String>,
     #[arg(long, value_name = "PATH")]
@@ -411,19 +431,27 @@ impl fmt::Display for Unfinished {
 
 #[must_use]
 pub(crate) fn run(args: &StepArgs) -> ExitCode {
-    let (stopping, step) = match started(args) {
-        Ok(started) => started,
+    let files = match ResolvedStepFiles::from_args(args) {
+        Ok(files) => files,
         Err(why) => {
             eprintln!("lune _step: {why}");
             leave_failure(args.failure_out.as_deref(), &StepFailure::said(why));
             return ExitCode::FAILURE;
         }
     };
+    let (stopping, step) = match started(args, &files) {
+        Ok(started) => started,
+        Err(why) => {
+            eprintln!("lune _step: {why}");
+            leave_failure(files.failure_out.as_deref(), &StepFailure::said(why));
+            return ExitCode::FAILURE;
+        }
+    };
     let mut renderer = Renderer::new(io::stdout().lock());
-    if let Some(path) = &args.output_file {
+    if let Some(path) = &files.output_file {
         renderer.keep_in(path);
     }
-    if let Some(path) = &args.text_out {
+    if let Some(path) = &files.text_out {
         renderer.keep_text_in(path);
     }
     let result = execute(&step, &stopping, &mut renderer);
@@ -442,7 +470,7 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
             }
             let failure = unfinished.failure();
             if let Some(failure) = &failure {
-                leave_failure(args.failure_out.as_deref(), failure);
+                leave_failure(files.failure_out.as_deref(), failure);
             }
             let label = if matches!(unfinished, Unfinished::Reported(_)) {
                 "reported"
@@ -462,6 +490,86 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
     }
 }
 
+enum ResolvedPrompt {
+    Inline(String),
+    File(PathBuf),
+}
+
+struct ResolvedStepFiles {
+    prompt: ResolvedPrompt,
+    session_out: Option<PathBuf>,
+    failure_out: Option<PathBuf>,
+    report_file: Option<PathBuf>,
+    stop_file: Option<PathBuf>,
+    output_file: Option<PathBuf>,
+    text_out: Option<PathBuf>,
+}
+
+impl ResolvedStepFiles {
+    fn from_args(args: &StepArgs) -> Result<ResolvedStepFiles, String> {
+        if let Some(run_dir) = &args.run_dir {
+            if run_dir.as_os_str().is_empty() {
+                return Err("--run-dir must not be empty".to_owned());
+            }
+            if args.prompt.is_some()
+                || args.prompt_file.is_some()
+                || args.session_out.is_some()
+                || args.failure_out.is_some()
+                || args.report_file.is_some()
+                || args.stop_file.is_some()
+                || args.output_file.is_some()
+                || args.text_out.is_some()
+            {
+                return Err(
+                    "--run-dir cannot be combined with explicit prompt or file flags".to_owned(),
+                );
+            }
+            let raw_stamp = args
+                .stamp
+                .as_deref()
+                .ok_or_else(|| "--run-dir requires --stamp".to_owned())?;
+            let stamp = StepStamp::parse(raw_stamp).map_err(|why| format!("--stamp: {why}"))?;
+            let files = StepFiles::in_run_dir(run_dir, &stamp, args.capture_text);
+            return Ok(ResolvedStepFiles {
+                prompt: ResolvedPrompt::File(files.prompt),
+                session_out: Some(files.session_out),
+                failure_out: Some(files.failure_out),
+                report_file: Some(files.report_file),
+                stop_file: Some(files.stop),
+                output_file: Some(files.output),
+                text_out: files.text_out,
+            });
+        }
+        if args.stamp.is_some() {
+            return Err("--stamp requires --run-dir".to_owned());
+        }
+        if args.capture_text {
+            return Err("--capture-text requires --run-dir".to_owned());
+        }
+        let prompt = match PromptSource::parse(args.prompt.as_deref(), args.prompt_file.as_deref())?
+        {
+            PromptSource::Inline(text) => ResolvedPrompt::Inline(text.to_owned()),
+            PromptSource::File(path) => ResolvedPrompt::File(path.to_path_buf()),
+        };
+        Ok(ResolvedStepFiles {
+            prompt,
+            session_out: args.session_out.clone(),
+            failure_out: args.failure_out.clone(),
+            report_file: args.report_file.clone(),
+            stop_file: args.stop_file.clone(),
+            output_file: args.output_file.clone(),
+            text_out: args.text_out.clone(),
+        })
+    }
+
+    fn prompt_source(&self) -> PromptSource<'_> {
+        match &self.prompt {
+            ResolvedPrompt::Inline(text) => PromptSource::Inline(text),
+            ResolvedPrompt::File(path) => PromptSource::File(path),
+        }
+    }
+}
+
 fn parse_secs_bounded(flag: &str, raw: u64, min: u64, max: u64) -> Result<NonZeroU64, String> {
     if !(min..=max).contains(&raw) {
         return Err(format!("{flag} {raw} must be in {min}..={max}"));
@@ -469,7 +577,10 @@ fn parse_secs_bounded(flag: &str, raw: u64, min: u64, max: u64) -> Result<NonZer
     NonZeroU64::new(raw).ok_or_else(|| format!("{flag} must be above zero"))
 }
 
-fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
+fn started<'a>(
+    args: &'a StepArgs,
+    files: &'a ResolvedStepFiles,
+) -> Result<(Stopping, StepPlan<'a>), String> {
     let stage = args.stage.trim();
     if stage.is_empty() {
         return Err("stage name must not be empty".to_owned());
@@ -481,8 +592,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         TIMEOUT_SECS_MAX,
     )?;
     let idle_secs = parse_secs_bounded("idle_secs", args.idle_secs, IDLE_SECS_MIN, IDLE_SECS_MAX)?;
-    let prompt_source = PromptSource::parse(args.prompt.as_deref(), args.prompt_file.as_deref())?;
-    let prompt = read_prompt(prompt_source)?;
+    let prompt = read_prompt(files.prompt_source())?;
     let pi_session = parse_pi_session(args.harness, args.pi_session.as_deref())?;
     let resume_session = args
         .resume_session
@@ -493,7 +603,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         args.harness,
         pi_session,
         resume_session,
-        args.session_out.as_deref(),
+        files.session_out.as_deref(),
     )?;
     let signalled = Arc::new(AtomicBool::new(false));
     for signal in [SIGHUP, SIGINT, SIGTERM] {
@@ -501,7 +611,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
             .map_err(|error| format!("signal {signal} could not be handled: {error}"))?;
     }
     let stopping = Stopping {
-        file: args.stop_file.clone(),
+        file: files.stop_file.clone(),
         signalled,
     };
     let target = if args.review_only {
@@ -516,7 +626,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         stage,
         prompt,
         session,
-        report_file: args.report_file.as_deref(),
+        report_file: files.report_file.as_deref(),
         timeout_secs,
         deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
@@ -2955,6 +3065,9 @@ mod tests {
         let base = StepArgs {
             harness: StepHarness::Pi,
             stage: "review".to_owned(),
+            run_dir: None,
+            stamp: None,
+            capture_text: false,
             prompt: Some("check it".to_owned()),
             prompt_file: None,
             pi_session: None,
@@ -2969,23 +3082,54 @@ mod tests {
             timeout_secs: TIMEOUT_SECS_DEFAULT,
             idle_secs: IDLE_SECS_DEFAULT,
         };
+        let files = ResolvedStepFiles::from_args(&base).unwrap();
 
         let mut both_sessions = base.clone();
         both_sessions.pi_session = Some(PathBuf::from("/tmp/pi.jsonl"));
         both_sessions.resume_session = Some("existing-session".to_owned());
-        let err = started(&both_sessions).err().unwrap();
+        let err = started(&both_sessions, &files).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
 
         let mut over_timeout = base.clone();
         over_timeout.timeout_secs = u64::MAX;
-        let err = started(&over_timeout).err().unwrap();
+        let err = started(&over_timeout, &files).err().unwrap();
         assert!(err.contains("timeout_secs"), "{err}");
 
-        let mut over_idle = base;
+        let mut over_idle = base.clone();
         over_idle.idle_secs = IDLE_SECS_MAX + 1;
-        let err = started(&over_idle).err().unwrap();
+        let err = started(&over_idle, &files).err().unwrap();
         assert!(err.contains("idle_secs"), "{err}");
+
+        let mut with_run_dir = base.clone();
+        with_run_dir.run_dir = Some(PathBuf::from("/tmp/flows-run"));
+        with_run_dir.stamp = Some("123-4-5".to_owned());
+        with_run_dir.prompt = None;
+        with_run_dir.capture_text = true;
+        let resolved = ResolvedStepFiles::from_args(&with_run_dir).unwrap();
+        let expected = StepFiles::in_run_dir(
+            Path::new("/tmp/flows-run"),
+            &StepStamp::parse("123-4-5").unwrap(),
+            true,
+        );
+        assert_eq!(resolved.session_out, Some(expected.session_out));
+        assert_eq!(resolved.failure_out, Some(expected.failure_out));
+        assert_eq!(resolved.report_file, Some(expected.report_file));
+        assert_eq!(resolved.stop_file, Some(expected.stop));
+        assert_eq!(resolved.output_file, Some(expected.output));
+        assert_eq!(resolved.text_out, expected.text_out);
+
+        let mut mixed = with_run_dir.clone();
+        mixed.prompt = Some("conflict".to_owned());
+        assert!(ResolvedStepFiles::from_args(&mixed).is_err());
+
+        let mut bad_stamp = with_run_dir;
+        bad_stamp.stamp = Some("not-a-stamp".to_owned());
+        assert!(ResolvedStepFiles::from_args(&bad_stamp).is_err());
+
+        let mut stray_capture = base;
+        stray_capture.capture_text = true;
+        assert!(ResolvedStepFiles::from_args(&stray_capture).is_err());
     }
 
     #[test]

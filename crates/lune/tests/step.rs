@@ -2141,3 +2141,88 @@ fn a_corrupt_report_file_stops_after_turn_one_instead_of_running_turn_two() {
         "expected unreadable step report failure, got {failure:?}"
     );
 }
+
+#[test]
+fn run_dir_and_stamp_derive_every_step_file_including_startup_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("flows-run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let stamp = lune_domain::flows::StepStamp::parse("42-7-1").unwrap();
+    let files = lune_domain::flows::StepFiles::in_run_dir(&run_dir, &stamp, true);
+    fs::write(&files.prompt, "Review this change.").unwrap();
+
+    let encoded_report = lune_domain::flows::StepReport::new(
+        lune_domain::flows::StepSaid::parse("blocked on credentials").unwrap(),
+    )
+    .encoded();
+    let body = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-run-dir\"}}'\n\
+         printf '%s' '{}' > \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Captured findings text.\"}}]}} }}'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n",
+        encoded_report,
+        files.report_file.display(),
+    );
+    write_script(dir.path(), "claude", &body);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .env("PATH", path_with_front(dir.path()))
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--stamp",
+            stamp.as_str(),
+            "--capture-text",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "reported step exits non-zero");
+    assert_eq!(
+        fs::read_to_string(&files.session_out).unwrap().trim(),
+        "sess-run-dir"
+    );
+    assert!(
+        fs::read_to_string(&files.output)
+            .unwrap()
+            .contains("Captured findings text.")
+    );
+    assert!(
+        fs::read_to_string(files.text_out.as_ref().unwrap())
+            .unwrap()
+            .contains("Captured findings text.")
+    );
+    assert_eq!(
+        luned::flows::store::read_step_failure(&files.failure_out).unwrap(),
+        Some(StepFailure::reported("blocked on credentials").unwrap())
+    );
+
+    let missing_stamp = lune_domain::flows::StepStamp::parse("42-7-2").unwrap();
+    let missing_files = lune_domain::flows::StepFiles::in_run_dir(&run_dir, &missing_stamp, false);
+    let startup_err = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .env("PATH", path_with_front(dir.path()))
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--stamp",
+            missing_stamp.as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!startup_err.status.success());
+    let failure = luned::flows::store::read_step_failure(&missing_files.failure_out).unwrap();
+    assert!(
+        matches!(&failure, Some(StepFailure::Said(_))),
+        "startup error must write failure-<stamp>.json inside --run-dir, got {failure:?}"
+    );
+}

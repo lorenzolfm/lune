@@ -13,8 +13,9 @@ use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
     MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
     ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId,
-    StageGateFailure, StepLimits, StepPromptText, StepTimeout, UnattendedStage,
+    StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
+pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_PATH_BYTES_MAX, FINDINGS_FILE, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX,
@@ -33,8 +34,6 @@ use crate::program;
 use crate::rebases::{self, Came};
 
 const MERGE_LIMIT: Duration = Duration::from_mins(2);
-
-pub const STEP_FILES_TRANSIENT_MAX: usize = 6;
 
 pub const REPORT_BLOCKER_CLAUSE: &str = "If you can't finish for a reason you can't fix \
     (such as an expired `gh` login, a missing tool, or an unreachable service), run \
@@ -1936,38 +1935,6 @@ pub fn interactive_stage_argv(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StepFiles {
-    pub prompt: PathBuf,
-    pub session_out: PathBuf,
-    pub failure_out: PathBuf,
-    pub report_file: PathBuf,
-    pub stop: PathBuf,
-    pub output: PathBuf,
-    pub text_out: Option<PathBuf>,
-}
-
-impl StepFiles {
-    #[must_use]
-    pub fn transient(&self) -> Vec<PathBuf> {
-        let mut files = Vec::with_capacity(STEP_FILES_TRANSIENT_MAX);
-        files.push(self.prompt.clone());
-        files.push(self.session_out.clone());
-        files.push(self.failure_out.clone());
-        files.push(self.report_file.clone());
-        files.push(self.output.clone());
-        if let Some(text_out) = &self.text_out {
-            files.push(text_out.clone());
-        }
-        if self.text_out.is_some() {
-            assert_eq!(files.len(), STEP_FILES_TRANSIENT_MAX);
-        } else {
-            assert_eq!(files.len(), STEP_FILES_TRANSIENT_MAX - 1);
-        }
-        files
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PiStep<'a> {
     Fresh(&'a Path),
@@ -2002,12 +1969,18 @@ pub fn unattended_step_argv(
     lune_bin: &str,
     runner: StepRunner<'_>,
     stage_label: &str,
-    files: &StepFiles,
+    run_dir: &Path,
+    stamp: &StepStamp,
+    capture_text: bool,
     limits: StepLimits,
     access: StepAccess,
 ) -> Result<Argv, String> {
     assert!(!lune_bin.is_empty(), "lune binary path is non-empty");
     assert!(!stage_label.trim().is_empty(), "stage label is non-empty");
+    assert!(
+        !run_dir.as_os_str().is_empty(),
+        "step run directory is non-empty"
+    );
     let path = |path: &Path| -> Result<String, String> {
         path.to_str()
             .map(str::to_owned)
@@ -2020,26 +1993,17 @@ pub fn unattended_step_argv(
         runner.harness().program().to_owned(),
         "--stage".to_owned(),
         stage_label.to_owned(),
-        "--prompt-file".to_owned(),
-        path(&files.prompt)?,
-        "--session-out".to_owned(),
-        path(&files.session_out)?,
-        "--failure-out".to_owned(),
-        path(&files.failure_out)?,
-        "--report-file".to_owned(),
-        path(&files.report_file)?,
-        "--stop-file".to_owned(),
-        path(&files.stop)?,
-        "--output-file".to_owned(),
-        path(&files.output)?,
+        "--run-dir".to_owned(),
+        path(run_dir)?,
+        "--stamp".to_owned(),
+        stamp.as_str().to_owned(),
         "--timeout-secs".to_owned(),
         limits.timeout.secs().to_string(),
         "--idle-secs".to_owned(),
         limits.idle.secs().to_string(),
     ];
-    if let Some(text_out) = &files.text_out {
-        words.push("--text-out".to_owned());
-        words.push(path(text_out)?);
+    if capture_text {
+        words.push("--capture-text".to_owned());
     }
     if access == StepAccess::ReviewOnly {
         words.push("--review-only".to_owned());
@@ -2077,15 +2041,8 @@ mod tests {
 
     #[test]
     fn unattended_step_argv_encodes_session_flags_by_runner_variant() {
-        let files = StepFiles {
-            prompt: PathBuf::from("/tmp/prompt.txt"),
-            session_out: PathBuf::from("/tmp/session.id"),
-            failure_out: PathBuf::from("/tmp/failure.json"),
-            report_file: PathBuf::from("/tmp/report.json"),
-            stop: PathBuf::from("/tmp/stop"),
-            output: PathBuf::from("/tmp/output.txt"),
-            text_out: None,
-        };
+        let run_dir = Path::new("/tmp/flows-run");
+        let stamp = StepStamp::parse("12345-1-2").unwrap();
         let limits = StepLimits::of(
             lune_domain::flows::StepTimeout::of(1800).unwrap(),
             lune_domain::flows::StepIdle::of(300).unwrap(),
@@ -2096,11 +2053,26 @@ mod tests {
             "/usr/bin/lune",
             StepRunner::ClaudeCode(None),
             "review",
-            &files,
+            run_dir,
+            &stamp,
+            false,
             limits,
             StepAccess::Standard,
         )
         .unwrap();
+        assert!(
+            fresh_claude
+                .words()
+                .windows(2)
+                .any(|w| w == ["--run-dir", "/tmp/flows-run"])
+        );
+        assert!(
+            fresh_claude
+                .words()
+                .windows(2)
+                .any(|w| w == ["--stamp", "12345-1-2"])
+        );
+        assert!(!fresh_claude.words().iter().any(|w| w == "--capture-text"));
         assert!(!fresh_claude.words().iter().any(|w| w == "--resume"));
         assert!(!fresh_claude.words().iter().any(|w| w == "--pi-session"));
         assert!(!fresh_claude.words().iter().any(|w| w == "--review-only"));
@@ -2109,18 +2081,23 @@ mod tests {
             "/usr/bin/lune",
             StepRunner::ClaudeCode(None),
             "illegal-states",
-            &files,
+            run_dir,
+            &stamp,
+            true,
             limits,
             StepAccess::ReviewOnly,
         )
         .unwrap();
+        assert!(review_claude.words().iter().any(|w| w == "--capture-text"));
         assert!(review_claude.words().iter().any(|w| w == "--review-only"));
 
         let resumed_claude = unattended_step_argv(
             "/usr/bin/lune",
             StepRunner::ClaudeCode(Some(&session)),
             "review",
-            &files,
+            run_dir,
+            &stamp,
+            false,
             limits,
             StepAccess::Standard,
         )
@@ -2137,7 +2114,9 @@ mod tests {
             "/usr/bin/lune",
             StepRunner::Pi(PiStep::Fresh(Path::new("/tmp/pi.jsonl"))),
             "review",
-            &files,
+            run_dir,
+            &stamp,
+            false,
             limits,
             StepAccess::Standard,
         )
@@ -2154,7 +2133,9 @@ mod tests {
             "/usr/bin/lune",
             StepRunner::Pi(PiStep::Resume(&session)),
             "review",
-            &files,
+            run_dir,
+            &stamp,
+            false,
             limits,
             StepAccess::Standard,
         )
@@ -2166,6 +2147,37 @@ mod tests {
                 .any(|w| w == ["--resume", "sess-1"])
         );
         assert!(!resumed_pi.words().iter().any(|w| w == "--pi-session"));
+    }
+
+    #[test]
+    fn unattended_step_argv_stays_within_command_line_limit_under_long_sandbox_paths() {
+        let lune_bin = "/nix/var/nix/builds/nix-5025-1637829155/source/target/aarch64-apple-darwin/release/lune";
+        let run_dir = Path::new(
+            "/nix/var/nix/builds/nix-5025-1637829155/.tmpBMx4dP/home/.local/state/lune/flows-run",
+        );
+        let pi_session = Path::new(
+            "/nix/var/nix/builds/nix-5025-1637829155/.tmpBMx4dP/home/.local/state/lune/flows-pi/pi-999999-999999-999.jsonl",
+        );
+        let stamp = StepStamp::parse("999999-999999-999").unwrap();
+        let limits = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(10_800).unwrap(),
+            lune_domain::flows::StepIdle::of(1_200).unwrap(),
+        );
+        let argv = unattended_step_argv(
+            lune_bin,
+            StepRunner::Pi(PiStep::Fresh(pi_session)),
+            "make-illegal-states-unrepresentable",
+            run_dir,
+            &stamp,
+            true,
+            limits,
+            StepAccess::ReviewOnly,
+        )
+        .expect("worst-case unattended step argv fits within LINE_BYTES_MAX");
+        assert!(
+            lune_domain::projects::quoted(argv.words()).len()
+                <= lune_domain::projects::LINE_BYTES_MAX
+        );
     }
 
     #[test]

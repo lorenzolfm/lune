@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 
 use lune_protocol::github::{Checks, GitHubPullPage, PULL_PAGE_BYTES_MAX, PullPage};
 use lune_protocol::moonlight::{self, Rgb};
@@ -71,6 +72,8 @@ pub const STEP_SAID_NOTHING: &str = "it gave no reason";
 pub const STEP_STAMP_ENV: &str = "LUNE_FLOW_STEP_STAMP";
 
 pub const STEP_STAMP_BYTES_MAX: usize = 64;
+
+pub const STEP_FILES_TRANSIENT_MAX: usize = 6;
 
 pub const BADGE_BYTES_MAX: usize = NAME_BYTES_MAX + 32;
 
@@ -1451,6 +1454,55 @@ impl StepStamp {
 impl fmt::Display for StepStamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepFiles {
+    pub prompt: PathBuf,
+    pub session_out: PathBuf,
+    pub failure_out: PathBuf,
+    pub report_file: PathBuf,
+    pub stop: PathBuf,
+    pub output: PathBuf,
+    pub text_out: Option<PathBuf>,
+}
+
+impl StepFiles {
+    #[must_use]
+    pub fn in_run_dir(run_dir: &Path, stamp: &StepStamp, capture_text: bool) -> StepFiles {
+        assert!(
+            !run_dir.as_os_str().is_empty(),
+            "step run directory is non-empty"
+        );
+        StepFiles {
+            prompt: run_dir.join(format!("prompt-{stamp}.txt")),
+            session_out: run_dir.join(format!("session-{stamp}.id")),
+            failure_out: run_dir.join(format!("failure-{stamp}.json")),
+            report_file: run_dir.join(format!("report-{stamp}.json")),
+            stop: run_dir.join(format!("stop-{stamp}")),
+            output: run_dir.join(format!("output-{stamp}.txt")),
+            text_out: capture_text.then(|| run_dir.join(format!("text-{stamp}.md"))),
+        }
+    }
+
+    #[must_use]
+    pub fn transient(&self) -> Vec<PathBuf> {
+        let mut files = Vec::with_capacity(STEP_FILES_TRANSIENT_MAX);
+        files.push(self.prompt.clone());
+        files.push(self.session_out.clone());
+        files.push(self.failure_out.clone());
+        files.push(self.report_file.clone());
+        files.push(self.output.clone());
+        if let Some(text_out) = &self.text_out {
+            files.push(text_out.clone());
+        }
+        if self.text_out.is_some() {
+            assert_eq!(files.len(), STEP_FILES_TRANSIENT_MAX);
+        } else {
+            assert_eq!(files.len(), STEP_FILES_TRANSIENT_MAX - 1);
+        }
+        files
     }
 }
 
