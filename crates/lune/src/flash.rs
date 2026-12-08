@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lune_domain::projects::{LAYOUT_VIEWS_MAX, ViewId, WorktreeId};
+use lune_domain::projects::{LAYOUT_VIEWS_MAX, ProjectId, ViewId, WorktreeId};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -112,12 +112,17 @@ const _: () = {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TargetId {
+    Project(Machine, ProjectId),
     Worktree(Machine, WorktreeId),
     View(Machine, ViewId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LandTarget {
+    Project {
+        on: Machine,
+        project: ProjectId,
+    },
     Worktree {
         on: Machine,
         place: WorktreePlace,
@@ -138,6 +143,7 @@ impl LandTarget {
     #[must_use]
     pub fn id(&self) -> TargetId {
         match self {
+            LandTarget::Project { on, project } => TargetId::Project(on.clone(), *project),
             LandTarget::Worktree { on, place } => TargetId::Worktree(on.clone(), place.worktree),
             LandTarget::SidebarView { on, view, .. } | LandTarget::Tile { on, view, .. } => {
                 TargetId::View(on.clone(), *view)
