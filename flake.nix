@@ -478,6 +478,9 @@
             }
           );
 
+          testThreadsPerCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else 4;
+          testThreadsUncappedMax = 23 / testThreadsPerCore;
+
           tested = craneLib.mkCargoDerivation (
             checksArgs
             // {
@@ -510,11 +513,8 @@
                     echo "luned-tested: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
                     exit 1
                     ;;
-                  [1-4])
-                    test_threads=16
-                    ;;
-                  5)
-                    test_threads=20
+                  [1-${toString testThreadsUncappedMax}])
+                    test_threads=$((NIX_BUILD_CORES * ${toString testThreadsPerCore}))
                     ;;
                   *)
                     test_threads=24
