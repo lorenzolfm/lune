@@ -2302,6 +2302,10 @@ impl Picker {
         let Mode::Commands { stage, .. } = &mut self.mode else {
             unreachable!("only the command palette waits on actions");
         };
+        assert!(
+            !matches!(stage, CommandStage::Waiting { .. }),
+            "a palette admits one wait at a time"
+        );
         match reserve() {
             Ok(slot) => {
                 let menu = slot.menu();
@@ -2458,6 +2462,9 @@ impl Picker {
     pub fn planned(&mut self, plan: Result<Plan, String>) -> Picked {
         match &mut self.mode {
             Mode::Browse { stage, .. } => {
+                if !matches!(stage, BrowseStage::Planning { .. }) {
+                    return Picked::Nothing;
+                }
                 let BrowseStage::Planning {
                     on,
                     session,
@@ -2465,7 +2472,7 @@ impl Picker {
                     agreed,
                 } = std::mem::replace(stage, BrowseStage::search())
                 else {
-                    return Picked::Nothing;
+                    unreachable!("matched a browse planning stage");
                 };
                 let plan = match plan {
                     Ok(plan) => plan,
@@ -2495,6 +2502,9 @@ impl Picker {
                 }
             }
             Mode::Commands { stage, .. } => {
+                if !matches!(stage, CommandStage::Planning { .. }) {
+                    return Picked::Nothing;
+                }
                 let CommandStage::Planning {
                     on,
                     session,
@@ -2502,7 +2512,7 @@ impl Picker {
                     agreed,
                 } = std::mem::replace(stage, CommandStage::search())
                 else {
-                    return Picked::Nothing;
+                    unreachable!("matched a command planning stage");
                 };
                 let plan = match plan {
                     Ok(plan) => plan,
@@ -10159,7 +10169,8 @@ mod tests {
         ));
 
         let mut dup_plan = sample_plan(true);
-        let copy = dup_plan.goes[0].clone();
+        let mut copy = dup_plan.goes[0].clone();
+        copy.number = lune_protocol::github::PullNumber::of(99).unwrap();
         dup_plan.goes.push(copy);
         let Picked::StartWait(start) = press(&mut picker, KeyCode::Enter) else {
             panic!("Delete merged should start waiting");
@@ -10168,6 +10179,14 @@ mod tests {
             picker
                 .admit_wait(*start, || Ok(WaitSlot::of(MenuId::of(9))))
                 .is_some()
+        );
+        assert_eq!(
+            picker.planned(Err("stale close plan".to_owned())),
+            Picked::Nothing
+        );
+        assert!(
+            picker.awaits(MenuId::of(9)),
+            "planned outside Planning leaves an active wait intact"
         );
         assert_eq!(
             picker.prunes(MenuId::of(9), Ok(dup_plan)),

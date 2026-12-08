@@ -2488,6 +2488,7 @@ mod menu_mode {
         Placed, Search, Taken, WaitingMenu,
     };
 
+    #[must_use]
     #[derive(Debug, PartialEq, Eq)]
     pub struct WaitSlot(MenuId);
 
@@ -2498,7 +2499,6 @@ mod menu_mode {
         }
 
         #[cfg(test)]
-        #[must_use]
         pub(crate) fn of(menu: MenuId) -> Self {
             WaitSlot(menu)
         }

@@ -1078,10 +1078,16 @@ impl Swept {
         if plan.goes.is_empty() {
             return Ok(Swept::Empty(plan));
         }
-        let agreed = plan.deletes();
-        if agreed.len() != plan.goes.len() {
+        let mut folders = BTreeSet::new();
+        if !plan.goes.iter().all(|goes| folders.insert(&goes.folder)) {
             return Err("menu: nothing deleted: duplicate worktrees in prune plan".to_owned());
         }
+        let agreed = plan.deletes();
+        assert_eq!(
+            agreed.len(),
+            plan.goes.len(),
+            "distinct worktree folders produce distinct delete targets"
+        );
         let count =
             NonZeroUsize::new(agreed.len()).expect("non-empty prune plan has at least one go");
         Ok(Swept::Confirmable(ConfirmableSweep {

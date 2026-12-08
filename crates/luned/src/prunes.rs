@@ -1517,7 +1517,7 @@ impl TryFrom<PrunesResponse> for Plan {
         let mut goes = Vec::with_capacity(said.goes.len());
         for entry in said.goes {
             let entry = Goes::try_from(entry)?;
-            if !seen.insert(entry.does()) {
+            if !seen.insert(entry.folder.clone()) {
                 return Err(format!(
                     "duplicate worktree `{}` in prune plan",
                     entry.folder
@@ -2910,6 +2910,17 @@ mod tests {
             pruned_of(PruneResponse {
                 answer: Some(api::prune_response::Answer::Changed(duplicate)),
             }),
+            Err("duplicate worktree `/w/a` in prune plan".to_owned())
+        );
+
+        let mut distinct_meta = goes("/w/a", Pushed::Nowhere, Some(20));
+        distinct_meta.number = PullNumber::of(99).unwrap();
+        let duplicate_folder = PrunesResponse::from(&plan_of(vec![
+            goes("/w/a", Pushed::Nowhere, Some(10)),
+            distinct_meta,
+        ]));
+        assert_eq!(
+            Plan::try_from(duplicate_folder),
             Err("duplicate worktree `/w/a` in prune plan".to_owned())
         );
     }
