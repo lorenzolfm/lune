@@ -16,9 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_SAID_NOTHING,
-    STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN, SessionId,
-    StepFailure,
+    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_PROMPT_BYTES_MAX,
+    STEP_SAID_NOTHING, STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN,
+    SessionId, StepFailure,
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
@@ -59,8 +59,6 @@ const CONTENT_BLOCKS_MAX: usize = 1024;
 const EVENTS_PER_LINE_MAX: usize = CONTENT_BLOCKS_MAX + 1;
 
 const AGY_EVENTS_PER_LINE_MAX: usize = 3;
-
-const PROMPT_BYTES_MAX: usize = 1024 * 1024;
 
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 
@@ -145,7 +143,7 @@ const _: () = assert!(CONTENT_BLOCKS_MAX > 0);
 const _: () = assert!(EVENTS_PER_LINE_MAX > CONTENT_BLOCKS_MAX);
 const _: () = assert!(AGY_EVENTS_PER_LINE_MAX > 0);
 const _: () = assert!(AGY_EVENTS_PER_LINE_MAX <= EVENTS_PER_LINE_MAX);
-const _: () = assert!(PROMPT_BYTES_MAX > 0);
+const _: () = assert!(STEP_PROMPT_BYTES_MAX > 0);
 const _: () = assert!(STDERR_BYTES_MAX > 0);
 const _: () = assert!(STDERR_DRAIN_CHUNK_BYTES > 0);
 const _: () = assert!(STDERR_DRAIN_CHUNKS_MAX > 0);
@@ -496,7 +494,7 @@ fn parse_pi_session(
 fn read_prompt(inline: Option<&str>, file: Option<&Path>) -> Result<Option<Prompt>, String> {
     let raw = match (inline, file) {
         (Some(text), None) => text.to_owned(),
-        (None, Some(path)) => read_file_bounded(path, PROMPT_BYTES_MAX)?,
+        (None, Some(path)) => read_file_bounded(path, STEP_PROMPT_BYTES_MAX)?,
         (None, None) => return Ok(None),
         (Some(_), Some(_)) => unreachable!("clap rejects both inline text and file"),
     };
@@ -1244,18 +1242,59 @@ impl<W: Write> Renderer<W> {
     }
 
     fn keep_text(&mut self, text: &str) {
+        if self.kept_text.is_none() {
+            return;
+        }
         let shown = printable(text);
-        if let Some(kept) = self.kept_text.as_mut() {
-            match kept.keep(&shown) {
-                Ok(Room::Left) => {
-                    if let Some(last) = shown.chars().next_back() {
-                        self.text_mid_line = last != '\n';
+        assert!(
+            !shown.contains('\x1b'),
+            "kept text holds no terminal escapes"
+        );
+        let outcome = self
+            .kept_text
+            .as_mut()
+            .expect("kept_text checked present")
+            .keep(&shown);
+        match outcome {
+            Ok(Room::Left) => {
+                if let Some(last) = shown.chars().next_back() {
+                    self.text_mid_line = last != '\n';
+                }
+            }
+            Ok(Room::Full) => {
+                let path = self
+                    .kept_text
+                    .take()
+                    .expect("kept_text checked present")
+                    .path;
+                self.text_mid_line = false;
+                assert!(self.kept_text.is_none());
+                let start = if self.mid_line { "\n" } else { "" };
+                self.show(&format!(
+                    "{start}lune _step: {} reached the output limit; keeping no more text\n",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                let path = self
+                    .kept_text
+                    .take()
+                    .expect("kept_text checked present")
+                    .path;
+                self.text_mid_line = false;
+                assert!(self.kept_text.is_none());
+                let remove_note = match fs::remove_file(&path) {
+                    Ok(()) => String::new(),
+                    Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {
+                        String::new()
                     }
-                }
-                Ok(Room::Full) | Err(_) => {
-                    self.kept_text = None;
-                    self.text_mid_line = false;
-                }
+                    Err(remove_error) => format!(" (cleanup failed: {remove_error})"),
+                };
+                let start = if self.mid_line { "\n" } else { "" };
+                self.show(&format!(
+                    "{start}lune _step: {} keeps no more text output: {error}{remove_note}\n",
+                    path.display()
+                ));
             }
         }
     }
@@ -1264,6 +1303,7 @@ impl<W: Write> Renderer<W> {
         if self.text_mid_line {
             self.keep_text("\n");
         }
+        assert!(!self.text_mid_line);
     }
 
     fn keep(&mut self, shown: &str) -> Option<String> {

@@ -2438,7 +2438,7 @@ pub enum Asked {
         name: String,
         agent: Option<Argv>,
     },
-    MakeAndShip {
+    MakeAndStartFlow {
         menu: MenuId,
         on: Machine,
         cwd: Dir,
@@ -8010,7 +8010,7 @@ impl SidebarState {
                 let opening = match &wants {
                     MakingWants::Make { agent: None, .. } => OPENING,
                     MakingWants::Make { agent: Some(_), .. } => OPENING_AGENT,
-                    MakingWants::MakeAndShip { .. } => OPENING_FLOW,
+                    MakingWants::MakeAndStartFlow { .. } => OPENING_FLOW,
                 };
                 making.opens(opening);
                 let on = opening_menu.context().machine().clone();
@@ -8523,12 +8523,12 @@ impl SidebarState {
                 name,
                 agent,
             },
-            MakingWants::MakeAndShip {
+            MakingWants::MakeAndStartFlow {
                 cwd,
                 name,
                 harness,
                 start,
-            } => Asked::MakeAndShip {
+            } => Asked::MakeAndStartFlow {
                 menu: number,
                 on,
                 cwd,
@@ -18804,7 +18804,7 @@ mod tests {
         let made = |asked: &Asked| {
             matches!(
                 asked,
-                Asked::MakeAndShip {
+                Asked::MakeAndStartFlow {
                     menu,
                     start: FlowStart::Review { .. },
                     ..
@@ -22532,7 +22532,7 @@ mod tests {
         let there = |asked: &Asked| {
             matches!(
                 asked,
-                Asked::MakeAndShip {
+                Asked::MakeAndStartFlow {
                     on,
                     start: FlowStart::Review { .. },
                     ..

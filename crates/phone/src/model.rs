@@ -282,6 +282,7 @@ pub enum FlowState {
     Paused { notice_dismissed: bool },
     Merged,
     ReadyToMerge,
+    Reviewed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -328,7 +329,10 @@ impl Flow {
         match self.state {
             FlowState::Paused { notice_dismissed } => !notice_dismissed,
             FlowState::WaitingInteractive | FlowState::ConfirmMerge => true,
-            FlowState::Running | FlowState::Merged | FlowState::ReadyToMerge => false,
+            FlowState::Running
+            | FlowState::Merged
+            | FlowState::ReadyToMerge
+            | FlowState::Reviewed => false,
         }
     }
 }
@@ -796,8 +800,8 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
                 })
             }
             api::flow_summary::Status::Merged(()) => Ok(FlowState::Merged),
-            api::flow_summary::Status::ReadyToMerge(())
-            | api::flow_summary::Status::Reviewed(()) => Ok(FlowState::ReadyToMerge),
+            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowState::ReadyToMerge),
+            api::flow_summary::Status::Reviewed(()) => Ok(FlowState::Reviewed),
         };
     }
     let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
@@ -823,7 +827,8 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
             notice_dismissed: said.notice_dismissed,
         },
         FlowBadgeKind::Merged => FlowState::Merged,
-        FlowBadgeKind::ReadyToMerge | FlowBadgeKind::Reviewed => FlowState::ReadyToMerge,
+        FlowBadgeKind::ReadyToMerge => FlowState::ReadyToMerge,
+        FlowBadgeKind::Reviewed => FlowState::Reviewed,
     })
 }
 

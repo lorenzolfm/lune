@@ -445,7 +445,7 @@ impl Pull {
         }
     }
 
-    const fn wanted(self, _asks: Asks) -> Wanted {
+    const fn wanted(self) -> Wanted {
         match self {
             Pull::Review => Wanted::AtHead,
             Pull::Worktree | Pull::Agent | Pull::Ship => Wanted::AsItIs,
@@ -3174,7 +3174,7 @@ pub enum MakingWants {
         name: String,
         agent: Option<Argv>,
     },
-    MakeAndShip {
+    MakeAndStartFlow {
         cwd: Dir,
         name: String,
         harness: FlowHarness,
@@ -4711,7 +4711,7 @@ fn finish_rebased(
 impl MakingMenu {
     #[must_use]
     pub fn start_pull(number: MenuId, context: Context, work: Work, pulls: Pulls) -> Pulling {
-        let wanted = pulls.pull().wanted(Asks::of(&work));
+        let wanted = pulls.pull().wanted();
         let of = work.tab();
         let first = PullWants::Pull(work.clone(), wanted);
         let stage = MakingStage::Pulling { work, pulls };
@@ -4823,7 +4823,7 @@ impl MakingMenu {
     pub fn doing(&self) -> String {
         match &self.stage {
             MakingStage::ResolvingIssue { number, .. } => format!("Finding {number}…"),
-            MakingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
+            MakingStage::Pulling { work, pulls } => match pulls.pull().wanted() {
                 Wanted::AtHead => format!("Syncing {}…", work.tab()),
                 Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
             },
@@ -5005,7 +5005,7 @@ impl PullingMenu {
                     })
                 }
                 At::Unopened => {
-                    let wants = MakingWants::MakeAndShip {
+                    let wants = MakingWants::MakeAndStartFlow {
                         cwd: folder,
                         name: work.tab(),
                         harness,
@@ -8853,7 +8853,7 @@ mod tests {
         let (menu, wants) = pulled_opens(pulling('r').pulled(ready(At::Unopened), Watched::Shown));
         assert_eq!(
             wants,
-            MakingWants::MakeAndShip {
+            MakingWants::MakeAndStartFlow {
                 cwd,
                 name,
                 harness: FlowHarness::ClaudeCode,
@@ -8921,7 +8921,7 @@ mod tests {
         let (cwd, name) = (directory(&folder), "!2736".to_owned());
         assert_eq!(
             wants,
-            MakingWants::MakeAndShip {
+            MakingWants::MakeAndStartFlow {
                 cwd,
                 name,
                 harness: FlowHarness::Pi,
@@ -9088,7 +9088,7 @@ mod tests {
         );
         assert_eq!(
             wants,
-            MakingWants::MakeAndShip {
+            MakingWants::MakeAndStartFlow {
                 cwd: directory("/w/cdk/feat"),
                 name: "!2736".to_owned(),
                 harness: FlowHarness::Pi,
@@ -9120,7 +9120,7 @@ mod tests {
                 .pulled(Ok(here(ready(there))), Watched::Behind),
         );
         assert!(
-            matches!(wants, MakingWants::MakeAndShip { .. }),
+            matches!(wants, MakingWants::MakeAndStartFlow { .. }),
             "a worktree open behind another view ships through luned: {wants:?}"
         );
 
@@ -9302,7 +9302,7 @@ mod tests {
             assert!(
                 matches!(
                     wants,
-                    MakingWants::MakeAndShip {
+                    MakingWants::MakeAndStartFlow {
                         start: FlowStart::Review { .. },
                         ..
                     }
@@ -9318,7 +9318,7 @@ mod tests {
             assert!(
                 matches!(
                     wants,
-                    MakingWants::MakeAndShip {
+                    MakingWants::MakeAndStartFlow {
                         start: FlowStart::Review { .. },
                         ..
                     }
@@ -9824,14 +9824,14 @@ mod tests {
         };
         let PulledDid::Opening(
             _,
-            MakingWants::MakeAndShip {
+            MakingWants::MakeAndStartFlow {
                 name,
                 start: FlowStart::Ship { prompt, .. },
                 ..
             },
         ) = ship_menu.pulled(found(), Watched::Shown)
         else {
-            panic!("expected MakingWants::MakeAndShip for Linear ship");
+            panic!("expected MakingWants::MakeAndStartFlow for Linear ship");
         };
         assert_eq!(name, "ENG-123");
         assert_eq!(

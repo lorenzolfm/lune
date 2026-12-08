@@ -2154,6 +2154,15 @@ impl Daemon for Host {
                     )
                     .into());
                 }
+                if let Some(name) = flow_name.as_deref()
+                    && name != lune_domain::flows::FLOW_NAME_REVIEW
+                {
+                    return Err(InvalidRequest::new(format!(
+                        "flow_name: a pull request review flow uses {:?}, not {name:?}",
+                        lune_domain::flows::FLOW_NAME_REVIEW
+                    ))
+                    .into());
+                }
                 ParsedStartEntry::Review(pr)
             }
             None => {

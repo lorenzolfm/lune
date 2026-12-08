@@ -32,7 +32,7 @@ pub const FINDING_SUMMARY_BYTES_MAX: usize = 1024;
 
 pub const FINDING_BODY_BYTES_MAX: usize = 32 * 1024;
 
-pub const PR_SUMMARY_BYTES_MAX: usize = 8 * 1024;
+pub const REVIEW_SUMMARY_BYTES_MAX: usize = 8 * 1024;
 
 pub const POSTED_URL_BYTES_MAX: usize = 2048;
 
@@ -43,7 +43,7 @@ const _: () = assert!(FINDING_ID_BYTES_MAX > 0);
 const _: () = assert!(FINDING_PATH_BYTES_MAX > 0);
 const _: () = assert!(FINDING_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(FINDING_BODY_BYTES_MAX > 0);
-const _: () = assert!(PR_SUMMARY_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(POSTED_URL_BYTES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -347,6 +347,12 @@ impl ReviewFinding {
                     self.id
                 ));
             }
+            (FindingTag::FollowUp | FindingTag::Drop, Some(body)) if body.trim().is_empty() => {
+                return Err(format!(
+                    "finding {}: body must not be empty when present",
+                    self.id
+                ));
+            }
             (_, Some(body)) => {
                 if body.len() > FINDING_BODY_BYTES_MAX {
                     return Err(format!(
@@ -363,15 +369,43 @@ impl ReviewFinding {
             }
             (FindingTag::FollowUp | FindingTag::Drop, None) => {}
         }
-        if let Some(url) = &self.posted_url
-            && (!url.starts_with("https://")
-                || url.len() > POSTED_URL_BYTES_MAX
-                || url.chars().any(|c| c.is_control() || c.is_whitespace()))
-        {
-            return Err(format!(
-                "finding {}: posted_url {url:?} is not a valid https URL",
-                self.id
-            ));
+        if let Some(url) = &self.posted_url {
+            if self.tag == FindingTag::Drop {
+                return Err(format!(
+                    "finding {}: dropped finding cannot carry a posted_url",
+                    self.id
+                ));
+            }
+            if self.skipped {
+                return Err(format!(
+                    "finding {}: skipped finding cannot carry a posted_url",
+                    self.id
+                ));
+            }
+            let Some(rest) = url.strip_prefix("https://") else {
+                return Err(format!(
+                    "finding {}: posted_url {url:?} is not a valid https URL",
+                    self.id
+                ));
+            };
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err(format!(
+                    "finding {}: posted_url {url:?} must include a host",
+                    self.id
+                ));
+            }
+            if url.len() > POSTED_URL_BYTES_MAX {
+                return Err(format!(
+                    "finding {}: posted_url exceeds {POSTED_URL_BYTES_MAX} bytes",
+                    self.id
+                ));
+            }
+            if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(format!(
+                    "finding {}: posted_url {url:?} must not contain control or whitespace characters",
+                    self.id
+                ));
+            }
         }
         Ok(())
     }
@@ -402,9 +436,9 @@ impl ReviewReport {
             if summary.trim().is_empty() {
                 return Err("review summary must not be empty when present".to_owned());
             }
-            if summary.len() > PR_SUMMARY_BYTES_MAX {
+            if summary.len() > REVIEW_SUMMARY_BYTES_MAX {
                 return Err(format!(
-                    "review summary exceeds {PR_SUMMARY_BYTES_MAX} bytes"
+                    "review summary exceeds {REVIEW_SUMMARY_BYTES_MAX} bytes"
                 ));
             }
             if summary.as_bytes().contains(&0) {
@@ -425,6 +459,7 @@ impl ReviewReport {
             finding.validate()?;
         }
         assert!(self.findings.len() <= FINDINGS_MAX);
+        assert_eq!(seen.len(), self.findings.len());
         Ok(())
     }
 
@@ -436,7 +471,26 @@ impl ReviewReport {
                 self.head_sha
             ));
         }
+        assert_eq!(self.head_sha, *expected_head);
         Ok(())
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        assert_eq!(
+            self.validate(),
+            Ok(()),
+            "review report invariants hold before encoding"
+        );
+        let encoded = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("review.json did not encode: {error}"))?;
+        if encoded.len() > REVIEW_JSON_BYTES_MAX {
+            return Err(format!(
+                "encoded review.json ({} bytes) exceeds {REVIEW_JSON_BYTES_MAX} bytes",
+                encoded.len()
+            ));
+        }
+        assert!(encoded.len() <= REVIEW_JSON_BYTES_MAX);
+        Ok(encoded)
     }
 }
 
@@ -460,19 +514,19 @@ pub fn review_dir(state_dir: &Path, pr: &PullPage, head_sha: &GitOid) -> Result<
         let mut parts = Path::new(component).components();
         let single_normal = matches!(parts.next(), Some(Component::Normal(_)))
             && parts.next().is_none()
-            && !component.contains('/');
+            && !component.contains('/')
+            && !component.contains('\\');
         if !single_normal {
             return Err(format!(
                 "review folder {field} {component:?} is not a safe path component"
             ));
         }
     }
-    Ok(state_dir
-        .join(REVIEWS_DIR)
-        .join(owner)
-        .join(repo)
-        .join(number)
-        .join(sha))
+    let root = state_dir.join(REVIEWS_DIR);
+    let dir = root.join(owner).join(repo).join(number).join(sha);
+    assert!(dir.starts_with(state_dir));
+    assert!(dir.starts_with(&root));
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -540,7 +594,7 @@ mod tests {
         let other = GitOid::parse(SHA_B).unwrap();
         assert!(report.validate_for_head(&other).is_err());
 
-        let encoded = serde_json::to_string_pretty(&report).unwrap();
+        let encoded = report.to_json_pretty().unwrap();
         let round_tripped = ReviewReport::parse(&encoded).unwrap();
         assert_eq!(round_tripped, report);
     }
@@ -551,6 +605,26 @@ mod tests {
             r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug"}}]}}"#
         );
         assert!(ReviewReport::parse(&missing_body).is_err());
+
+        let blank_follow_up_body = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"follow-up","skill":"illegal-states","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"   "}}]}}"#
+        );
+        assert!(ReviewReport::parse(&blank_follow_up_body).is_err());
+
+        let bare_https_posted = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"fix?","posted_url":"https://"}}]}}"#
+        );
+        assert!(ReviewReport::parse(&bare_https_posted).is_err());
+
+        let dropped_with_posted = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"drop","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"dup","posted_url":"https://github.com/a/b/pull/1#discussion_r1"}}]}}"#
+        );
+        assert!(ReviewReport::parse(&dropped_with_posted).is_err());
+
+        let skipped_with_posted = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"fix?","skipped":true,"posted_url":"https://github.com/a/b/pull/1#discussion_r1"}}]}}"#
+        );
+        assert!(ReviewReport::parse(&skipped_with_posted).is_err());
 
         let dup_id = format!(
             r#"{{"head_sha":"{SHA_A}","findings":[

@@ -580,23 +580,29 @@ enum StepPrompt {
 }
 
 impl StepPrompt {
-    fn texts(self, harness: FlowHarness) -> (String, Option<String>) {
+    fn texts(self, harness: FlowHarness) -> Result<(String, Option<String>), String> {
         match self {
             StepPrompt::Stage {
                 dir,
                 stage,
                 pr_url,
                 review,
-            } => ops::stage_prompts(
-                &dir,
-                harness,
-                &stage,
-                pr_url.as_ref(),
-                review
-                    .as_deref()
-                    .map(|(ctx, review_dir)| (ctx, review_dir.as_path())),
-            ),
-            StepPrompt::Text(prompt) => (prompt, None),
+            } => {
+                if let Some((_, review_dir)) = review.as_deref() {
+                    fs::create_dir_all(review_dir)
+                        .map_err(|error| format!("{}: {error}", review_dir.display()))?;
+                }
+                Ok(ops::stage_prompts(
+                    &dir,
+                    harness,
+                    &stage,
+                    pr_url.as_ref(),
+                    review
+                        .as_deref()
+                        .map(|(context, review_dir)| (context, review_dir.as_path())),
+                ))
+            }
+            StepPrompt::Text(prompt) => Ok((prompt, None)),
         }
     }
 }
@@ -905,7 +911,7 @@ impl Actor {
         }
         let (name, spec, stage_labels): (&str, FlowSpec, Vec<String>) =
             if let FlowEntry::ReviewPullRequest(review) = &entry {
-                self.store.review_dir(&review.pr, &review.head_sha)?;
+                self.store.review_dir_path(&review.pr, &review.head_sha)?;
                 let default_policy = self
                     .config
                     .get(FLOW_NAME_DEFAULT)
@@ -914,15 +920,11 @@ impl Actor {
                     });
                 let mut spec = FlowSpec::default_spec();
                 spec.policy = default_policy;
-                (
-                    FLOW_NAME_REVIEW,
-                    spec,
-                    vec![
-                        "illegal-states".to_owned(),
-                        "thermo-nuclear".to_owned(),
-                        "triage".to_owned(),
-                    ],
-                )
+                let labels = lune_domain::flows::review_stages()
+                    .into_iter()
+                    .map(|stage| stage.label.as_str().to_owned())
+                    .collect();
+                (FLOW_NAME_REVIEW, spec, labels)
             } else {
                 let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
                 let Some(spec) = self.config.get(name).cloned() else {
@@ -1693,21 +1695,23 @@ impl Actor {
                         .registry
                         .get(worktree)
                         .and_then(|run| run.last_pr_url().cloned());
-                    let review_ctx = self
+                    let review_context = self
                         .registry
                         .get(worktree)
                         .and_then(|run| run.review().cloned());
-                    let review = match review_ctx {
-                        Some(ctx) => match self.store.review_dir(&ctx.pr, &ctx.head_sha) {
-                            Ok(review_dir) => Some(Box::new((ctx, review_dir))),
-                            Err(why) => {
-                                self.close_step_view(replaces);
-                                self.dirty = true;
-                                return self
-                                    .registry
-                                    .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                    let review = match review_context {
+                        Some(context) => {
+                            match self.store.review_dir_path(&context.pr, &context.head_sha) {
+                                Ok(review_dir) => Some(Box::new((context, review_dir))),
+                                Err(why) => {
+                                    self.close_step_view(replaces);
+                                    self.dirty = true;
+                                    return self
+                                        .registry
+                                        .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                                }
                             }
-                        },
+                        }
                         None => None,
                     };
                     let dir = match self.worktree_dir(worktree) {
@@ -1849,7 +1853,7 @@ impl Actor {
                 check,
             } => {
                 let generation = self.current_generation(worktree);
-                let review_dir = self.store.review_dir(&review.pr, &review.head_sha);
+                let review_dir = self.store.review_dir_path(&review.pr, &review.head_sha);
                 let text_out = self
                     .step_files
                     .get(&worktree)
@@ -2198,7 +2202,7 @@ impl Actor {
         let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let (prompt, followup) = prompt.texts(harness);
+            let (prompt, followup) = prompt.texts(harness)?;
             let written = |path: &PathBuf, text: &str| {
                 fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
             };

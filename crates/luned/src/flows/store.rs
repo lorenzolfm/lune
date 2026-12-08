@@ -170,12 +170,12 @@ impl FlowStore {
         Ok(dir.clone())
     }
 
-    pub fn review_dir(&self, pr: &PullPage, head_sha: &GitOid) -> Result<PathBuf, String> {
+    pub fn review_dir_path(&self, pr: &PullPage, head_sha: &GitOid) -> Result<PathBuf, String> {
         let Some(state_dir) = &self.state_dir else {
             return Err("reviews have no state folder to keep their files in".to_owned());
         };
         let dir = reviews::review_dir(state_dir, pr, head_sha)?;
-        fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        assert!(dir.starts_with(state_dir));
         Ok(dir)
     }
 

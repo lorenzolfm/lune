@@ -4,19 +4,20 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, MergeMethod,
-    MergeOutcome, PrSnapshot, PrState, RebaseOutcome, ReviewContext, SessionId, StageGateFailure,
-    StepLimits,
+    MergeOutcome, PrSnapshot, PrState, RebaseOutcome, ReviewContext, STEP_PROMPT_BYTES_MAX,
+    SessionId, StageGateFailure, StepLimits,
 };
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
-    FINDINGS_FILE, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX, REVIEW_JSON_BYTES_MAX,
-    REVIEW_JSON_FILE, ReviewArtifact, ReviewReport, THERMO_NUCLEAR_FILE,
+    FINDING_PATH_BYTES_MAX, FINDINGS_FILE, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewReport, THERMO_NUCLEAR_FILE,
 };
 use lune_protocol::github::{PullPage, State};
 use lune_protocol::said::Said;
@@ -33,19 +34,46 @@ const MERGE_LIMIT: Duration = Duration::from_mins(2);
 
 pub const STEP_FILES_TRANSIENT_MAX: usize = 6;
 
+const REVIEW_TITLE_BYTES_MAX: usize = 512;
+const REVIEW_URL_BYTES_MAX: usize = 512;
+const REVIEW_META_BYTES_MAX: usize = 128;
+const REVIEW_ERROR_BYTES_MAX: usize = 1024;
 const REVIEW_BODY_BYTES_MAX: usize = 16 * 1024;
 const REVIEW_ISSUE_BODY_BYTES_MAX: usize = 8 * 1024;
 const REVIEW_ISSUES_MAX: usize = 16;
 const REVIEW_COMMENTS_MAX: usize = 100;
-const REVIEW_COMMENT_BODY_BYTES_MAX: usize = 2048;
+const REVIEW_COMMENT_PAGES_MAX: usize = 8;
+const REVIEW_COMMENT_BODY_BYTES_MAX: usize = 1536;
 const REVIEW_DIFF_INLINE_BYTES_MAX: usize = 64 * 1024;
+const REVIEW_PROMPT_OVERHEAD_BYTES_MAX: usize = 32 * 1024;
 
+const REVIEW_PROMPT_WORST_CASE_BYTES: usize = REVIEW_PROMPT_OVERHEAD_BYTES_MAX
+    + REVIEW_TITLE_BYTES_MAX
+    + REVIEW_META_BYTES_MAX
+    + REVIEW_BODY_BYTES_MAX
+    + REVIEW_ISSUES_MAX
+        * (REVIEW_TITLE_BYTES_MAX + REVIEW_URL_BYTES_MAX + REVIEW_ISSUE_BODY_BYTES_MAX + 64)
+    + REVIEW_COMMENTS_MAX * (REVIEW_META_BYTES_MAX * 2 + REVIEW_COMMENT_BODY_BYTES_MAX + 32)
+    + REVIEW_COMMENTS_MAX * (REVIEW_META_BYTES_MAX + REVIEW_COMMENT_BODY_BYTES_MAX + 32)
+    + REVIEW_COMMENTS_MAX
+        * (FINDING_PATH_BYTES_MAX + REVIEW_META_BYTES_MAX * 2 + REVIEW_COMMENT_BODY_BYTES_MAX + 96)
+    + REVIEW_DIFF_INLINE_BYTES_MAX
+    + 3 * REVIEW_ERROR_BYTES_MAX;
+
+const _: () = assert!(REVIEW_TITLE_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_URL_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_META_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_ERROR_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_BODY_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_ISSUE_BODY_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_ISSUES_MAX > 0);
 const _: () = assert!(REVIEW_COMMENTS_MAX > 0);
+const _: () = assert!(REVIEW_COMMENT_PAGES_MAX > 0);
 const _: () = assert!(REVIEW_COMMENT_BODY_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_DIFF_INLINE_BYTES_MAX > 0);
+const _: () = assert!(REVIEW_PROMPT_WORST_CASE_BYTES <= STEP_PROMPT_BYTES_MAX);
+
+static ATOMIC_TMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -167,12 +195,10 @@ pub fn check_stage_post_conditions(
 
 pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
     if let FlowEntry::ReviewPullRequest(review) = entry {
-        if !review.pr.is_on_github() {
-            return Err(format!(
-                "only pull requests on github.com can be reviewed, not {}",
-                review.pr.url()
-            ));
-        }
+        assert!(
+            review.pr.is_on_github(),
+            "ReviewContext is validated as a github.com pull request at the boundary"
+        );
         return Ok(());
     }
     let branch = refuse_default_branch(dir)?;
@@ -203,14 +229,8 @@ pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
 }
 
 pub fn prepare_review_start(dir: &Dir, pr: PullPage) -> Result<ReviewContext, String> {
-    if !pr.is_on_github() {
-        return Err(format!(
-            "only pull requests on github.com can be reviewed, not {}",
-            pr.url()
-        ));
-    }
     let head_sha = git::head_oid(dir)?;
-    Ok(ReviewContext { pr, head_sha })
+    ReviewContext::new(pr, head_sha)
 }
 
 #[derive(Deserialize)]
@@ -295,18 +315,37 @@ struct ReviewPullContext {
     diff_error: Option<String>,
 }
 
-fn clamp_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
-    if text.len() <= max_bytes {
+fn clamp_utf8(text: &str, bytes_max: usize) -> (&str, bool) {
+    if text.len() <= bytes_max {
         return (text, false);
     }
-    let mut end = max_bytes;
+    let mut end = bytes_max;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
+    assert!(end <= bytes_max);
+    assert!(text.is_char_boundary(end));
     (&text[..end], true)
 }
 
 fn run_gh_read(dir: &Dir, args: &[&str]) -> Result<String, String> {
+    assert!(!args.is_empty(), "gh read invocation requires arguments");
+    let is_allowed_read = matches!(args, ["pr", "view", ..] | ["api", ..]);
+    assert!(
+        is_allowed_read,
+        "run_gh_read only invokes read-only gh subcommands"
+    );
+    let has_write_flag = args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "--method" | "-X" | "-f" | "-F" | "--raw-field" | "--field" | "--input"
+        ) || arg.starts_with("--method=")
+            || arg.starts_with("-X")
+    });
+    assert!(
+        !has_write_flag,
+        "run_gh_read never passes mutating gh api flags"
+    );
     let mut gh = Command::new("gh");
     git::local(gh.args(args).current_dir(dir));
     let ran = program::run(&mut gh, github::LIMIT)
@@ -316,19 +355,43 @@ fn run_gh_read(dir: &Dir, args: &[&str]) -> Result<String, String> {
 }
 
 fn fetch_review_base(dir: &Dir, pr: &PullPage) -> String {
+    assert!(pr.is_on_github());
     let number = pr.number().get().to_string();
     let repo = pr.repository().to_string();
-    if let Ok(raw) = run_gh_read(
+    match run_gh_read(
         dir,
         &["pr", "view", &number, "-R", &repo, "--json", "baseRefName"],
-    ) && let Ok(parsed) = serde_json::from_str::<GhReviewPr>(&raw)
-        && !parsed.base_ref_name.trim().is_empty()
-    {
-        return parsed.base_ref_name.trim().to_owned();
+    ) {
+        Ok(raw) => match serde_json::from_str::<GhReviewPr>(&raw) {
+            Ok(parsed) => {
+                let base = parsed.base_ref_name.trim();
+                if !base.is_empty() {
+                    return base.to_owned();
+                }
+                log::say(&format!(
+                    "review {repo}#{number}: gh pr view returned empty baseRefName"
+                ));
+            }
+            Err(error) => {
+                log::say(&format!(
+                    "review {repo}#{number}: baseRefName JSON did not parse: {error}"
+                ));
+            }
+        },
+        Err(error) => {
+            log::say(&format!(
+                "review {repo}#{number}: could not read base branch from GitHub: {error}"
+            ));
+        }
     }
     match git::default_branch(dir, DEFAULT_BRANCH_TIMEOUT) {
         Ok(branch) => branch.to_string(),
-        Err(_) => "main".to_owned(),
+        Err(error) => {
+            log::say(&format!(
+                "review {repo}#{number}: could not read local default branch ({error}); falling back to main"
+            ));
+            "main".to_owned()
+        }
     }
 }
 
@@ -337,22 +400,27 @@ fn parse_inline_comments(raw: &str) -> Result<Vec<GhInlineComment>, String> {
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut comments = Vec::new();
-    let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Vec<GhInlineComment>>();
+    let mut comments = Vec::with_capacity(REVIEW_COMMENTS_MAX);
+    let stream = serde_json::Deserializer::from_str(trimmed)
+        .into_iter::<Vec<GhInlineComment>>()
+        .take(REVIEW_COMMENT_PAGES_MAX);
     for page in stream {
         let page =
             page.map_err(|error| format!("inline review comments did not parse: {error}"))?;
         for comment in page {
             if comments.len() >= REVIEW_COMMENTS_MAX {
+                assert_eq!(comments.len(), REVIEW_COMMENTS_MAX);
                 return Ok(comments);
             }
             comments.push(comment);
         }
     }
+    assert!(comments.len() <= REVIEW_COMMENTS_MAX);
     Ok(comments)
 }
 
 fn fetch_review_context(dir: &Dir, pr: &PullPage) -> ReviewPullContext {
+    assert!(pr.is_on_github());
     let number = pr.number().get().to_string();
     let repo = pr.repository().to_string();
     let (pr_meta, pr_error) = match run_gh_read(
@@ -377,15 +445,15 @@ fn fetch_review_context(dir: &Dir, pr: &PullPage) -> ReviewPullContext {
         Err(why) => (None, Some(why)),
     };
 
-    let endpoint = format!("repos/{repo}/pulls/{number}/comments");
-    let (inline_comments, inline_error) = match run_gh_read(dir, &["api", "--paginate", &endpoint])
-    {
+    let endpoint = format!("repos/{repo}/pulls/{number}/comments?per_page={REVIEW_COMMENTS_MAX}");
+    let (inline_comments, inline_error) = match run_gh_read(dir, &["api", &endpoint]) {
         Ok(raw) => match parse_inline_comments(&raw) {
             Ok(comments) => (comments, None),
             Err(why) => (Vec::new(), Some(why)),
         },
         Err(why) => (Vec::new(), Some(why)),
     };
+    assert!(inline_comments.len() <= REVIEW_COMMENTS_MAX);
 
     let pull_endpoint = format!("repos/{repo}/pulls/{number}");
     let (diff, diff_error) = match run_gh_read(
@@ -411,12 +479,42 @@ fn fetch_review_context(dir: &Dir, pr: &PullPage) -> ReviewPullContext {
     }
 }
 
+struct ReviewInputPresence {
+    illegal_states: bool,
+    thermo_nuclear: bool,
+}
+
+fn indent_bounded(text: &str, bytes_max: usize) -> (String, bool) {
+    let (body, raw_truncated) = clamp_utf8(text, bytes_max);
+    let indented = body.replace('\n', "\n  ");
+    let (clamped, indent_truncated) = clamp_utf8(&indented, bytes_max);
+    assert!(clamped.len() <= bytes_max);
+    (clamped.to_owned(), raw_truncated || indent_truncated)
+}
+
 fn format_triage_prompt(
     dir: &Dir,
     harness: FlowHarness,
     review: &ReviewContext,
     review_dir: &Path,
 ) -> String {
+    let context = fetch_review_context(dir, &review.pr);
+    let presence = ReviewInputPresence {
+        illegal_states: review_dir.join(ILLEGAL_STATES_FILE).is_file(),
+        thermo_nuclear: review_dir.join(THERMO_NUCLEAR_FILE).is_file(),
+    };
+    render_triage_prompt(harness, review, review_dir, &context, &presence)
+}
+
+fn render_triage_prompt(
+    harness: FlowHarness,
+    review: &ReviewContext,
+    review_dir: &Path,
+    context: &ReviewPullContext,
+    presence: &ReviewInputPresence,
+) -> String {
+    assert!(review.pr.is_on_github());
+    assert!(context.inline_comments.len() <= REVIEW_COMMENTS_MAX);
     let my_voice = spelled_skill(harness, "my-voice");
     let illegal_path = review_dir.join(ILLEGAL_STATES_FILE);
     let thermo_path = review_dir.join(THERMO_NUCLEAR_FILE);
@@ -424,7 +522,6 @@ fn format_triage_prompt(
     let json_path = review_dir.join(REVIEW_JSON_FILE);
     let number = review.pr.number().get();
     let repo = review.pr.repository().to_string();
-    let ctx = fetch_review_context(dir, &review.pr);
 
     let mut prompt = String::new();
     let _ = writeln!(
@@ -445,7 +542,7 @@ fn format_triage_prompt(
         prompt,
         "- illegal-states: {} ({})",
         illegal_path.display(),
-        if illegal_path.is_file() {
+        if presence.illegal_states {
             "present"
         } else {
             "not present (step skipped)"
@@ -455,7 +552,7 @@ fn format_triage_prompt(
         prompt,
         "- thermo-nuclear: {} ({})",
         thermo_path.display(),
-        if thermo_path.is_file() {
+        if presence.thermo_nuclear {
             "present"
         } else {
             "not present (step skipped)"
@@ -474,11 +571,13 @@ fn format_triage_prompt(
     let _ = writeln!(prompt, "- Number: {number}");
     let _ = writeln!(prompt, "- Reviewed head SHA: {}", review.head_sha);
 
-    if let Some(pr) = &ctx.pr {
-        if !pr.base_ref_name.trim().is_empty() {
-            let _ = writeln!(prompt, "- Base branch: {}", pr.base_ref_name.trim());
+    if let Some(pr) = &context.pr {
+        let base_ref = clamp_utf8(pr.base_ref_name.trim(), REVIEW_META_BYTES_MAX).0;
+        if !base_ref.is_empty() {
+            let _ = writeln!(prompt, "- Base branch: {base_ref}");
         }
-        let _ = writeln!(prompt, "- Title: {}", pr.title.trim());
+        let title = clamp_utf8(pr.title.trim(), REVIEW_TITLE_BYTES_MAX).0;
+        let _ = writeln!(prompt, "- Title: {title}");
         let (body, truncated) = clamp_utf8(pr.body.trim(), REVIEW_BODY_BYTES_MAX);
         if !body.is_empty() {
             prompt.push_str("\n### PR Description\n");
@@ -491,15 +590,18 @@ fn format_triage_prompt(
         if !pr.closing_issues_references.is_empty() {
             prompt.push_str("\n### Closing Issues\n");
             for issue in pr.closing_issues_references.iter().take(REVIEW_ISSUES_MAX) {
+                let issue_title = clamp_utf8(issue.title.trim(), REVIEW_TITLE_BYTES_MAX).0;
+                let issue_url = clamp_utf8(issue.url.trim(), REVIEW_URL_BYTES_MAX).0;
                 let heading = match issue.number {
-                    Some(n) => format!("#{n} {} ({})", issue.title.trim(), issue.url.trim()),
-                    None => format!("{} ({})", issue.title.trim(), issue.url.trim()),
+                    Some(issue_number) => format!("#{issue_number} {issue_title} ({issue_url})"),
+                    None => format!("{issue_title} ({issue_url})"),
                 };
                 let _ = writeln!(prompt, "- {heading}");
-                let (ibody, itrunc) = clamp_utf8(issue.body.trim(), REVIEW_ISSUE_BODY_BYTES_MAX);
-                if !ibody.is_empty() {
-                    let _ = writeln!(prompt, "  {}", ibody.replace('\n', "\n  "));
-                    if itrunc {
+                let (issue_body, issue_truncated) =
+                    indent_bounded(issue.body.trim(), REVIEW_ISSUE_BODY_BYTES_MAX);
+                if !issue_body.is_empty() {
+                    let _ = writeln!(prompt, "  {issue_body}");
+                    if issue_truncated {
                         prompt.push_str("  [truncated]\n");
                     }
                 }
@@ -507,58 +609,74 @@ fn format_triage_prompt(
         }
         if !pr.reviews.is_empty() || !pr.comments.is_empty() {
             prompt.push_str("\n### Existing PR Discussion & Reviews\n");
-            for rev in pr.reviews.iter().take(REVIEW_COMMENTS_MAX) {
-                let body = rev.body.trim();
+            for review_summary in pr.reviews.iter().take(REVIEW_COMMENTS_MAX) {
+                let body = review_summary.body.trim();
                 if body.is_empty() {
                     continue;
                 }
-                let who = rev.author.as_ref().map_or("unknown", |a| a.login.as_str());
+                let who = review_summary
+                    .author
+                    .as_ref()
+                    .map_or("unknown", |author| author.login.as_str());
+                let who = clamp_utf8(who, REVIEW_META_BYTES_MAX).0;
+                let state = clamp_utf8(review_summary.state.trim(), REVIEW_META_BYTES_MAX).0;
                 let (text, _) = clamp_utf8(body, REVIEW_COMMENT_BODY_BYTES_MAX);
-                let _ = writeln!(prompt, "- @{who} ({}): {text}", rev.state);
+                let _ = writeln!(prompt, "- @{who} ({state}): {text}");
             }
-            for c in pr.comments.iter().take(REVIEW_COMMENTS_MAX) {
-                let body = c.body.trim();
+            for comment in pr.comments.iter().take(REVIEW_COMMENTS_MAX) {
+                let body = comment.body.trim();
                 if body.is_empty() {
                     continue;
                 }
-                let who = c.author.as_ref().map_or("unknown", |a| a.login.as_str());
+                let who = comment
+                    .author
+                    .as_ref()
+                    .map_or("unknown", |author| author.login.as_str());
+                let who = clamp_utf8(who, REVIEW_META_BYTES_MAX).0;
                 let (text, _) = clamp_utf8(body, REVIEW_COMMENT_BODY_BYTES_MAX);
                 let _ = writeln!(prompt, "- @{who}: {text}");
             }
         }
-    } else if let Some(err) = &ctx.pr_error {
+    } else if let Some(error) = &context.pr_error {
+        let error = clamp_utf8(error, REVIEW_ERROR_BYTES_MAX).0;
         let _ = writeln!(
             prompt,
-            "- Note: `gh pr view` failed ({err}); inspect with `gh pr view {number} -R {repo} --comments` if needed."
+            "- Note: `gh pr view` failed ({error}); inspect with `gh pr view {number} -R {repo} --comments` if needed."
         );
     }
 
-    if !ctx.inline_comments.is_empty() {
+    if !context.inline_comments.is_empty() {
         prompt.push_str("\n### Existing Inline Review Threads\n");
-        for c in &ctx.inline_comments {
-            let who = c.user.as_ref().map_or("unknown", |u| u.login.as_str());
-            let line = c.line.or(c.original_line).unwrap_or(0);
-            let side = c.side.as_deref().unwrap_or("RIGHT");
-            let reply = match c.in_reply_to_id {
+        for comment in &context.inline_comments {
+            let who = comment
+                .user
+                .as_ref()
+                .map_or("unknown", |user| user.login.as_str());
+            let who = clamp_utf8(who, REVIEW_META_BYTES_MAX).0;
+            let path = clamp_utf8(comment.path.trim(), FINDING_PATH_BYTES_MAX).0;
+            let line = comment.line.or(comment.original_line).unwrap_or(0);
+            let side = clamp_utf8(
+                comment.side.as_deref().unwrap_or("RIGHT"),
+                REVIEW_META_BYTES_MAX,
+            )
+            .0;
+            let reply = match comment.in_reply_to_id {
                 Some(parent) => format!(" (reply to {parent})"),
                 None => String::new(),
             };
-            let id = c.id.map_or(String::new(), |id| format!("#{id} "));
-            let (text, _) = clamp_utf8(c.body.trim(), REVIEW_COMMENT_BODY_BYTES_MAX);
-            let _ = writeln!(
-                prompt,
-                "- {id}{}:{line} [{side}] @{who}{reply}: {text}",
-                c.path
-            );
+            let id = comment.id.map_or(String::new(), |id| format!("#{id} "));
+            let (text, _) = clamp_utf8(comment.body.trim(), REVIEW_COMMENT_BODY_BYTES_MAX);
+            let _ = writeln!(prompt, "- {id}{path}:{line} [{side}] @{who}{reply}: {text}");
         }
-    } else if let Some(err) = &ctx.inline_error {
+    } else if let Some(error) = &context.inline_error {
+        let error = clamp_utf8(error, REVIEW_ERROR_BYTES_MAX).0;
         let _ = writeln!(
             prompt,
-            "\nNote: fetching inline review threads failed ({err}); check `gh api --paginate repos/{repo}/pulls/{number}/comments` if needed."
+            "\nNote: fetching inline review threads failed ({error}); check `gh api repos/{repo}/pulls/{number}/comments?per_page={REVIEW_COMMENTS_MAX}` if needed."
         );
     }
 
-    if let Some(diff) = &ctx.diff {
+    if let Some(diff) = &context.diff {
         let (excerpt, truncated) = clamp_utf8(diff, REVIEW_DIFF_INLINE_BYTES_MAX);
         prompt.push_str("\n### PR Diff\n```diff\n");
         prompt.push_str(excerpt);
@@ -572,10 +690,11 @@ fn format_triage_prompt(
                 "(Diff truncated to {REVIEW_DIFF_INLINE_BYTES_MAX} bytes; run `gh pr diff {number} -R {repo}` or inspect files in the worktree for the rest.)"
             );
         }
-    } else if let Some(err) = &ctx.diff_error {
+    } else if let Some(error) = &context.diff_error {
+        let error = clamp_utf8(error, REVIEW_ERROR_BYTES_MAX).0;
         let _ = writeln!(
             prompt,
-            "\nNote: `gh pr diff` failed ({err}); inspect the diff with `gh pr diff {number} -R {repo}` or `git diff`."
+            "\nNote: `gh pr diff` failed ({error}); inspect the diff with `gh pr diff {number} -R {repo}` or `git diff`."
         );
     }
 
@@ -637,10 +756,16 @@ fn format_triage_prompt(
         review.head_sha, review.head_sha
     );
 
+    assert!(
+        prompt.len() <= STEP_PROMPT_BYTES_MAX,
+        "triage prompt ({} bytes) exceeds STEP_PROMPT_BYTES_MAX ({STEP_PROMPT_BYTES_MAX})",
+        prompt.len()
+    );
     prompt
 }
 
 fn read_text_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+    assert!(bytes_max > 0);
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -654,25 +779,41 @@ fn read_text_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, St
     if bytes.len() > bytes_max {
         return Err(format!("{}: exceeds {bytes_max} bytes", path.display()));
     }
+    assert!(bytes.len() <= bytes_max);
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|error| format!("{}: not valid UTF-8: {error}", path.display()))
 }
 
 fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    assert!(path.file_name().is_some(), "atomic write target has a name");
+    assert!(!contents.is_empty(), "atomic write target has contents");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let sequence = ATOMIC_TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{sequence}", std::process::id()));
     let write_result = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })();
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                log::say(&format!(
+                    "review atomic write cleanup failed for {}: {error}",
+                    tmp.display()
+                ));
+            }
+        }
     }
     write_result.map_err(|error| format!("{}: {error}", path.display()))
 }
@@ -682,15 +823,20 @@ pub fn check_review_audit(
     artifact: ReviewArtifact,
     text_out: Option<&Path>,
 ) -> Result<(), StageGateFailure> {
+    assert!(!review_dir.as_os_str().is_empty());
     let target = review_dir.join(artifact.file_name());
     match read_text_bounded(&target, MARKDOWN_BYTES_MAX) {
-        Ok(Some(existing)) if !existing.trim().is_empty() => return Ok(()),
+        Ok(Some(existing)) if !existing.trim().is_empty() => {
+            assert!(existing.len() <= MARKDOWN_BYTES_MAX);
+            return Ok(());
+        }
         Ok(Some(_) | None) => {}
         Err(why) => return Err(StageGateFailure::Failed(why)),
     }
     if let Some(fallback) = text_out {
         match read_text_bounded(fallback, MARKDOWN_BYTES_MAX) {
             Ok(Some(captured)) if !captured.trim().is_empty() => {
+                assert!(captured.len() <= MARKDOWN_BYTES_MAX);
                 write_file_atomic(&target, &captured).map_err(StageGateFailure::Failed)?;
                 return Ok(());
             }
@@ -708,9 +854,12 @@ pub fn check_review_triage(
     review_dir: &Path,
     expected_head: &GitOid,
 ) -> Result<(), StageGateFailure> {
+    assert!(!review_dir.as_os_str().is_empty());
     let findings_path = review_dir.join(FINDINGS_FILE);
     match read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX) {
-        Ok(Some(text)) if !text.trim().is_empty() => {}
+        Ok(Some(text)) if !text.trim().is_empty() => {
+            assert!(text.len() <= MARKDOWN_BYTES_MAX);
+        }
         Ok(Some(_) | None) => {
             return Err(StageGateFailure::Failed(format!(
                 "{FINDINGS_FILE} was not written or is empty"
@@ -733,6 +882,7 @@ pub fn check_review_triage(
     report
         .validate_for_head(expected_head)
         .map_err(StageGateFailure::Failed)?;
+    assert_eq!(report.head_sha, *expected_head);
     Ok(())
 }
 
@@ -1238,7 +1388,7 @@ pub fn interactive_stage_argv(
             assert_ne!(prompt.trim(), "");
             Argv::on_words(harness.harness(), prompt.clone(), &[])
         }
-        AgentStage::ReviewSkill { skill } | AgentStage::AuditPullRequest { skill, .. } => {
+        AgentStage::ReviewSkill { skill } => {
             let spelled = spelled_skill(harness, skill.as_str());
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
             let prompt = format!("{spelled} {scope}");
@@ -1252,8 +1402,8 @@ pub fn interactive_stage_argv(
             };
             Argv::parse(words)
         }
-        AgentStage::TriagePullRequest => {
-            Err("triage runs only as an unattended review stage".to_owned())
+        AgentStage::AuditPullRequest { .. } | AgentStage::TriagePullRequest => {
+            Err("pull request review stages run only unattended".to_owned())
         }
     }
 }
@@ -2048,5 +2198,85 @@ mod tests {
         assert_eq!(comments.len(), 2);
         assert_eq!(comments[0].path, "a.rs");
         assert_eq!(comments[1].path, "b.rs");
+
+        let many_empty_pages = "[]".repeat(REVIEW_COMMENT_PAGES_MAX * 4);
+        assert!(parse_inline_comments(&many_empty_pages).unwrap().is_empty());
+    }
+
+    #[test]
+    fn render_triage_prompt_stays_within_step_prompt_limit_at_worst_case() {
+        let pr = PullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let review = ReviewContext::new(pr, head_sha).unwrap();
+        let big_newlines = "\n".repeat(REVIEW_ISSUE_BODY_BYTES_MAX * 2);
+        let big_text = "x".repeat(REVIEW_BODY_BYTES_MAX * 2);
+        let issues = (0..REVIEW_ISSUES_MAX * 2)
+            .map(|index| GhClosingIssue {
+                number: Some(index as u64),
+                title: big_text.clone(),
+                body: big_newlines.clone(),
+                url: big_text.clone(),
+            })
+            .collect();
+        let reviews = (0..REVIEW_COMMENTS_MAX * 2)
+            .map(|_| GhReviewSummary {
+                author: Some(GhAuthor {
+                    login: big_text.clone(),
+                }),
+                state: big_text.clone(),
+                body: big_text.clone(),
+            })
+            .collect();
+        let comments = (0..REVIEW_COMMENTS_MAX * 2)
+            .map(|_| GhConversationComment {
+                author: Some(GhAuthor {
+                    login: big_text.clone(),
+                }),
+                body: big_text.clone(),
+            })
+            .collect();
+        let inline_comments = (0..REVIEW_COMMENTS_MAX)
+            .map(|index| GhInlineComment {
+                id: Some(index as u64),
+                path: big_text.clone(),
+                line: Some(42),
+                original_line: None,
+                side: Some(big_text.clone()),
+                user: Some(GhAuthor {
+                    login: big_text.clone(),
+                }),
+                in_reply_to_id: Some(1),
+                body: big_text.clone(),
+            })
+            .collect();
+        let context = ReviewPullContext {
+            pr: Some(GhReviewPr {
+                title: big_text.clone(),
+                body: big_text.clone(),
+                base_ref_name: big_text.clone(),
+                closing_issues_references: issues,
+                comments,
+                reviews,
+            }),
+            pr_error: None,
+            inline_comments,
+            inline_error: None,
+            diff: Some("d".repeat(REVIEW_DIFF_INLINE_BYTES_MAX * 2)),
+            diff_error: None,
+        };
+        let presence = ReviewInputPresence {
+            illegal_states: true,
+            thermo_nuclear: true,
+        };
+        let prompt = render_triage_prompt(
+            FlowHarness::ClaudeCode,
+            &review,
+            Path::new(
+                "/state/lune/reviews/acme/widget/42/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            &context,
+            &presence,
+        );
+        assert!(prompt.len() <= STEP_PROMPT_BYTES_MAX, "{}", prompt.len());
     }
 }

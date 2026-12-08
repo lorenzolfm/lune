@@ -1711,7 +1711,7 @@ enum MakeWorktree {
         name: String,
         agent: Option<Argv>,
     },
-    AndShip {
+    AndStartFlow {
         menu: MenuId,
         on: Machine,
         cwd: Dir,
@@ -1729,7 +1729,9 @@ impl MakeWorktree {
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. } => None,
-            MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndShip { menu, .. } => Some(*menu),
+            MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
+                Some(*menu)
+            }
         }
     }
 }
@@ -3492,7 +3494,7 @@ impl Runner {
                     });
                     Made::Pulled { menu, made }
                 }
-                MakeWorktree::AndShip {
+                MakeWorktree::AndStartFlow {
                     menu,
                     on,
                     cwd,
@@ -7933,7 +7935,7 @@ impl App {
                     agent,
                 });
             }
-            Asked::MakeAndShip {
+            Asked::MakeAndStartFlow {
                 menu,
                 on,
                 cwd,
@@ -7945,7 +7947,7 @@ impl App {
                 if self.refuse_naming(Some(menu), busy) {
                     return;
                 }
-                self.naming_on(MakeWorktree::AndShip {
+                self.naming_on(MakeWorktree::AndStartFlow {
                     menu,
                     on,
                     cwd,

@@ -56,6 +56,8 @@ pub const NAME_BYTES_MAX: usize = 64;
 
 pub const PROMPT_BYTES_MAX: usize = 64 * 1024;
 
+pub const STEP_PROMPT_BYTES_MAX: usize = 1024 * 1024;
+
 pub const REASON_BYTES_MAX: usize = 512;
 
 pub const SESSION_ID_BYTES_MAX: usize = 512;
@@ -111,6 +113,7 @@ const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX > 0);
 const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX < PR_INDEX_SECS_MAX);
 const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
+const _: () = assert!(STEP_PROMPT_BYTES_MAX >= PROMPT_BYTES_MAX);
 const _: () = assert!(REASON_BYTES_MAX > 0);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(STEP_SAID_BYTES_MAX > ELLIPSIS.len());
@@ -578,7 +581,9 @@ impl FlowSpec {
     pub fn effective_stages(&self, entry: FlowEntry) -> Result<Vec<RunStage>, String> {
         self.validate()?;
         if let FlowEntry::ReviewPullRequest(_) = entry {
-            return Ok(review_stages());
+            let stages = review_stages();
+            validate_run_stages(FLOW_NAME_REVIEW, &stages, true)?;
+            return Ok(stages);
         }
         let (implement, rest) = match self.stages.split_first() {
             Some((first, rest)) if first.kind == StageKind::Implement => (Some(first), rest),
@@ -652,7 +657,8 @@ fn validate_stages(flow_name: &str, stages: &[StageSpec]) -> Result<(), String> 
     Ok(())
 }
 
-fn review_stages() -> Vec<RunStage> {
+#[must_use]
+pub fn review_stages() -> Vec<RunStage> {
     let label = |raw: &str| FlowLabel::parse("stage label", raw).expect("built-in stage label");
     let skill = |raw: &str| FlowLabel::parse("review skill", raw).expect("built-in skill label");
     vec![
@@ -691,6 +697,8 @@ fn validate_run_stages(
             stages.len()
         ));
     }
+    let mut seen_illegal_states = false;
+    let mut seen_thermo_nuclear = false;
     for (index, stage) in stages.iter().enumerate() {
         let last = index + 1 == stages.len();
         match &stage.kind {
@@ -719,11 +727,25 @@ fn validate_run_stages(
                     "flow {flow_name}: land stage may appear at most once and must be last"
                 ));
             }
-            RunStageKind::Agent(
-                AgentStage::ReviewSkill { .. }
-                | AgentStage::AuditPullRequest { .. }
-                | AgentStage::TriagePullRequest,
-            )
+            RunStageKind::Agent(AgentStage::TriagePullRequest) if !last => {
+                return Err(format!(
+                    "flow {flow_name}: triage stage may appear at most once and must be last"
+                ));
+            }
+            RunStageKind::Agent(AgentStage::AuditPullRequest { output_file, .. }) => {
+                let seen = match output_file {
+                    ReviewArtifact::IllegalStates => &mut seen_illegal_states,
+                    ReviewArtifact::ThermoNuclear => &mut seen_thermo_nuclear,
+                };
+                if *seen {
+                    return Err(format!(
+                        "flow {flow_name}: duplicate review audit artifact {:?}",
+                        output_file.file_name()
+                    ));
+                }
+                *seen = true;
+            }
+            RunStageKind::Agent(AgentStage::ReviewSkill { .. } | AgentStage::TriagePullRequest)
             | RunStageKind::Land => {}
         }
     }
@@ -817,6 +839,19 @@ pub struct ReviewContext {
     #[serde(with = "pull_page")]
     pub pr: PullPage,
     pub head_sha: GitOid,
+}
+
+impl ReviewContext {
+    pub fn new(pr: PullPage, head_sha: GitOid) -> Result<ReviewContext, String> {
+        if !pr.is_on_github() {
+            return Err(format!(
+                "only pull requests on github.com can be reviewed, not {}",
+                pr.url()
+            ));
+        }
+        assert!(pr.is_on_github());
+        Ok(ReviewContext { pr, head_sha })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3846,6 +3881,12 @@ impl FlowRun {
     ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
         let (review, last_pr_url) = match &entry {
             FlowEntry::ReviewPullRequest(review) => {
+                if !review.pr.is_on_github() {
+                    return Err(format!(
+                        "only pull requests on github.com can be reviewed, not {}",
+                        review.pr.url()
+                    ));
+                }
                 if mode != FlowMode::Unattended {
                     return Err("a pull request review flow runs unattended".to_owned());
                 }
@@ -3939,8 +3980,19 @@ impl FlowRun {
     pub fn validate(&self) -> Result<(), String> {
         self.policy.validate(self.flow_name.as_str())?;
         validate_run_stages(self.flow_name.as_str(), &self.stages, self.review.is_some())?;
-        if self.review.is_some() && self.mode != FlowMode::Unattended {
-            return Err("a pull request review flow must run unattended".to_owned());
+        if let Some(review) = &self.review {
+            if self.mode != FlowMode::Unattended {
+                return Err("a pull request review flow must run unattended".to_owned());
+            }
+            if !review.pr.is_on_github() {
+                return Err(format!(
+                    "only pull requests on github.com can be reviewed, not {}",
+                    review.pr.url()
+                ));
+            }
+            if self.last_pr_url.as_ref() != Some(&review.pr) {
+                return Err("review flow pull request disagrees with last_pr_url".to_owned());
+            }
         }
         let offset = usize::try_from(self.stage_index)
             .map_err(|_| format!("flow stage_index {} out of range", self.stage_index))?;
@@ -4051,6 +4103,15 @@ impl FlowRun {
                 Err("a merge confirmation is in an unattended flow".to_owned())
             }
             FlowPhase::Paused(paused) => self.validate_pause(paused, landing),
+            FlowPhase::Done(FlowDone::Reviewed) if self.review.is_none() => {
+                Err("a non-review flow cannot finish as reviewed".to_owned())
+            }
+            FlowPhase::Done(FlowDone::Merged | FlowDone::ReadyToMerge) if self.review.is_some() => {
+                Err(
+                    "a pull request review flow cannot finish as merged or ready to merge"
+                        .to_owned(),
+                )
+            }
             FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
             | FlowPhase::WaitingInteractive { .. }
@@ -4175,6 +4236,11 @@ impl FlowRun {
         assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
         assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
+        if let Some(review) = &self.review {
+            assert_eq!(self.mode, FlowMode::Unattended);
+            assert!(review.pr.is_on_github());
+            assert_eq!(self.last_pr_url.as_ref(), Some(&review.pr));
+        }
         let phase = self.validate_phase();
         assert!(phase.is_ok(), "flow phase invariant broken: {phase:?}");
     }
@@ -11141,5 +11207,34 @@ mod tests {
             e,
             FlowEffect::Alert { title, .. } if title == "Review complete"
         )));
+    }
+
+    #[test]
+    fn review_validation_rejects_misordered_stages_and_mismatched_done_states() {
+        let mut bad_triage_order = review_stages();
+        bad_triage_order.swap(0, 2);
+        assert!(validate_run_stages(FLOW_NAME_REVIEW, &bad_triage_order, true).is_err());
+
+        let mut duplicate_audit = review_stages();
+        duplicate_audit[1] = duplicate_audit[0].clone();
+        assert!(validate_run_stages(FLOW_NAME_REVIEW, &duplicate_audit, true).is_err());
+
+        let pr = PullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let review = ReviewContext::new(pr, head_sha).unwrap();
+        let (mut review_run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::ReviewPullRequest(review),
+        )
+        .unwrap();
+        review_run.phase = FlowPhase::Done(FlowDone::ReadyToMerge);
+        assert!(review_run.validate().is_err());
+
+        let mut ship_run = land_only(FlowMode::Unattended);
+        ship_run.phase = FlowPhase::Done(FlowDone::Reviewed);
+        assert!(ship_run.validate().is_err());
     }
 }

@@ -58,6 +58,7 @@ pub fn flow_hue(state: FlowState) -> Rgb {
         } => moonlight::MUTE.into(),
         FlowState::Merged => FlowBadgeKind::Merged.hue().into(),
         FlowState::ReadyToMerge => FlowBadgeKind::ReadyToMerge.hue().into(),
+        FlowState::Reviewed => FlowBadgeKind::Reviewed.hue().into(),
     }
 }
 
