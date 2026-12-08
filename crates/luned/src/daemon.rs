@@ -29,7 +29,7 @@ use lune_protocol::watch::{HostVersion, LocalVersion};
 use notify::RecursiveMode;
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, oneshot};
 use tokio::task;
 use tokio::time::{timeout, timeout_at};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
@@ -760,7 +760,7 @@ struct Host {
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
-    hardware: Arc<hardware::Gauge>,
+    hardware: Arc<AsyncMutex<hardware::Gauge>>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
     forwards: Arc<Forwards>,
 }
@@ -2132,7 +2132,7 @@ impl Daemon for Host {
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon.hardware(HardwareRequest { on: None }).await;
         }
-        let gauge = Arc::clone(&self.hardware);
+        let mut gauge = Arc::clone(&self.hardware).lock_owned().await;
         let used = blocking(move || gauge.read()).await??;
         Ok(Response::new(used.to_api()))
     }
