@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
-    MergeMethod, MergeOutcome, PrSnapshot, PrState, RebaseOutcome, ReviewAuditOutcomes,
-    ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, StageGateFailure, StepLimits,
-    StepPromptText, UnattendedStage,
+    MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
+    ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId,
+    StageGateFailure, StepLimits, StepPromptText, UnattendedStage,
 };
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
@@ -39,6 +39,7 @@ pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
 pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 
 const TRIAGE_PROMPT_ARGV_BYTES_MAX: usize = 32 * 1024;
+const STEP_LIMITS_SEPARATOR: &str = "\n\n";
 const STEP_LIMITS_NOTICE_BYTES_MAX: usize = 512;
 const UNTRUSTED_PR_OPEN_TAG: &str = "<untrusted-pr-data>";
 const UNTRUSTED_PR_CLOSE_TAG: &str = "</untrusted-pr-data>";
@@ -73,9 +74,22 @@ const _: () = assert!(REVIEW_START_GH_LIMIT.as_secs() > 0);
 const _: () = assert!(REVIEW_START_GH_LIMIT.as_secs() <= github::LIMIT.as_secs());
 const _: () = assert!(TRIAGE_PROMPT_ARGV_BYTES_MAX > 0);
 const _: () = assert!(STEP_LIMITS_NOTICE_BYTES_MAX > 0);
-const _: () =
-    assert!(TRIAGE_PROMPT_ARGV_BYTES_MAX + STEP_LIMITS_NOTICE_BYTES_MAX <= STEP_PROMPT_BYTES_MAX);
-const _: () = assert!(TRIAGE_PROMPT_ARGV_BYTES_MAX + STEP_LIMITS_NOTICE_BYTES_MAX < 128 * 1024);
+const _: () = assert!(
+    TRIAGE_PROMPT_ARGV_BYTES_MAX + STEP_LIMITS_SEPARATOR.len() + STEP_LIMITS_NOTICE_BYTES_MAX
+        <= STEP_PROMPT_BYTES_MAX
+);
+const _: () = assert!(
+    TRIAGE_PROMPT_ARGV_BYTES_MAX + STEP_LIMITS_SEPARATOR.len() + STEP_LIMITS_NOTICE_BYTES_MAX
+        < 128 * 1024
+);
+const _: () = assert!(
+    PROMPT_BYTES_MAX
+        + "\n\n".len()
+        + IMPLEMENT_SUFFIX.len()
+        + STEP_LIMITS_SEPARATOR.len()
+        + STEP_LIMITS_NOTICE_BYTES_MAX
+        <= STEP_PROMPT_BYTES_MAX
+);
 const _: () = assert!(REVIEW_TITLE_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_URL_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_META_BYTES_MAX > 0);
@@ -1773,35 +1787,46 @@ pub fn with_step_limits(
 ) -> String {
     let body = prompt.trim_end();
     assert!(!body.is_empty(), "step prompt is non-empty");
-    let timeout = limits.timeout.spoken();
-    let idle = limits.idle.spoken();
-    let started = log::utc_clock(started_at);
+    let timeout_spoken = limits.timeout.spoken();
+    let idle_spoken = limits.idle.spoken();
+    let started_at = started_at.max(UNIX_EPOCH);
+    let started_utc = log::utc_clock(started_at);
     let deadline_at = started_at
         .checked_add(Duration::from_secs(limits.timeout.secs()))
-        .unwrap_or(started_at);
-    let deadline = log::utc_clock(deadline_at);
-    let notice = match run {
+        .expect("step deadline fits SystemTime");
+    assert!(deadline_at > started_at);
+    let deadline_utc = log::utc_clock(deadline_at);
+    assert_ne!(started_utc, deadline_utc);
+    let wall = match run {
         StepLimitsRun::Fresh => format!(
-            "Time limits for this step: wall cap of {timeout} (started {started}, deadline \
-             {deadline}); idle limit of {idle} (no output for {idle} stops the step—a long build \
-             or test run that prints nothing counts as idle)."
+            "Time limits for this step: wall cap of {timeout_spoken} (started {started_utc}, \
+             deadline {deadline_utc})"
         ),
         StepLimitsRun::Continued => format!(
-            "Time limits for this continued run: {timeout} left on the wall cap (started \
-             {started}, deadline {deadline}); idle limit of {idle} (no output for {idle} stops \
-             the step—a long build or test run that prints nothing counts as idle)."
+            "Time limits for this continued run: {timeout_spoken} left on the wall cap (started \
+             {started_utc}, deadline {deadline_utc})"
         ),
     };
+    let notice = format!(
+        "{wall}; idle limit of {idle_spoken} (no output for {idle_spoken} stops the step—a long \
+         build or test run that prints nothing counts as idle)."
+    );
     assert!(
         notice.len() <= STEP_LIMITS_NOTICE_BYTES_MAX,
         "step limits notice ({} bytes) exceeds STEP_LIMITS_NOTICE_BYTES_MAX \
          ({STEP_LIMITS_NOTICE_BYTES_MAX})",
         notice.len()
     );
-    let rendered = format!("{body}\n\n{notice}");
-    assert!(rendered.contains(&timeout));
-    assert!(rendered.contains(&idle));
-    assert!(rendered.contains(&deadline));
+    assert!(notice.contains(&timeout_spoken));
+    assert!(notice.contains(&idle_spoken));
+    assert!(notice.contains(&started_utc));
+    assert!(notice.contains(&deadline_utc));
+    let rendered = format!("{body}{STEP_LIMITS_SEPARATOR}{notice}");
+    assert!(rendered.ends_with(&notice));
+    assert_eq!(
+        rendered.len(),
+        body.len() + STEP_LIMITS_SEPARATOR.len() + notice.len()
+    );
     rendered
 }
 
@@ -3215,7 +3240,8 @@ mod tests {
         );
         assert!(fresh.contains("idle limit of 7m"), "{fresh}");
         assert!(fresh.contains("no output for 7m"), "{fresh}");
-        assert!(!fresh.contains("3h") && !fresh.contains("20m"), "{fresh}");
+        assert!(!fresh.contains("3h"), "{fresh}");
+        assert!(!fresh.contains("20m"), "{fresh}");
 
         let continued =
             with_step_limits("Continue work.", limits, started, StepLimitsRun::Continued);
@@ -3228,5 +3254,48 @@ mod tests {
             "{continued}"
         );
         assert!(continued.contains("no output for 7m"), "{continued}");
+    }
+
+    #[test]
+    fn with_step_limits_handles_boundary_durations_and_pre_epoch_clock() {
+        let longest = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(3 * 3600 + 59 * 60 + 59).unwrap(),
+            lune_domain::flows::StepIdle::of(3 * 3600 + 59 * 60 + 59).unwrap(),
+        );
+        let started = std::time::UNIX_EPOCH + Duration::from_secs(1_793_282_592);
+        for run in [StepLimitsRun::Fresh, StepLimitsRun::Continued] {
+            let rendered = with_step_limits("Work.", longest, started, run);
+            assert!(rendered.contains("3h59m59s"), "{rendered}");
+        }
+
+        let shortest = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(lune_domain::flows::STEP_TIMEOUT_SECS_MIN).unwrap(),
+            lune_domain::flows::StepIdle::of(lune_domain::flows::STEP_IDLE_SECS_MIN).unwrap(),
+        );
+        let pre_epoch = std::time::UNIX_EPOCH - Duration::from_secs(60);
+        let clamped = with_step_limits("Work.", shortest, pre_epoch, StepLimitsRun::Fresh);
+        assert!(
+            clamped.contains("started 1970-01-01 00:00:00 UTC"),
+            "{clamped}"
+        );
+        assert!(
+            clamped.contains("deadline 1970-01-01 00:00:30 UTC"),
+            "{clamped}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "step prompt is non-empty")]
+    fn with_step_limits_rejects_whitespace_only_prompt() {
+        let limits = StepLimits::of(
+            lune_domain::flows::StepTimeout::DEFAULT,
+            lune_domain::flows::StepIdle::DEFAULT,
+        );
+        let _ = with_step_limits(
+            "   \n\t ",
+            limits,
+            std::time::UNIX_EPOCH,
+            StepLimitsRun::Fresh,
+        );
     }
 }

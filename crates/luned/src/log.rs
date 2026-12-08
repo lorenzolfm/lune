@@ -202,24 +202,66 @@ fn said(what: &str) -> String {
     said
 }
 
-#[must_use]
-pub fn utc(at: SystemTime) -> String {
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
+
+struct UtcParts {
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    milli: u32,
+}
+
+fn utc_parts(at: SystemTime) -> UtcParts {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let seconds = since.as_secs();
-    let (year, month, day) = date(seconds / 86_400);
-    let of_day = seconds % 86_400;
-    let (hour, minute, second) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
+    let (year, month, day) = date(seconds / SECONDS_PER_DAY);
+    let of_day = seconds % SECONDS_PER_DAY;
+    let hour = of_day / SECONDS_PER_HOUR;
+    let minute = of_day / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE;
+    let second = of_day % SECONDS_PER_MINUTE;
     let milli = since.subsec_millis();
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+    assert!(year >= 1970);
+    assert!((1..=12).contains(&month));
+    assert!((1..=31).contains(&day));
+    assert!(hour < 24);
+    assert!(minute < 60);
+    assert!(second < 60);
+    assert!(milli < 1000);
+    UtcParts {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        milli,
+    }
+}
+
+#[must_use]
+pub fn utc(at: SystemTime) -> String {
+    let parts = utc_parts(at);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.milli
+    )
 }
 
 #[must_use]
 pub fn utc_clock(at: SystemTime) -> String {
-    let seconds = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let (year, month, day) = date(seconds / 86_400);
-    let of_day = seconds % 86_400;
-    let (hour, minute, second) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+    let parts = utc_parts(at);
+    let rendered = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second
+    );
+    assert!(rendered.ends_with(" UTC"));
+    assert!(rendered.len() >= 23);
+    rendered
 }
 
 fn date(days: u64) -> (u64, u64, u64) {
