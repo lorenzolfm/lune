@@ -1,7 +1,7 @@
 { pkgs, toolchain, ... }:
 let
   rustfmt = pkgs.writeShellScript "rustfmt" ''
-    ${toolchain}/bin/rustfmt "$@" || exit
+    ${toolchain.availableComponents.rustfmt}/bin/rustfmt "$@" || exit
   '';
 in
 {
@@ -9,7 +9,8 @@ in
   usage = "[--check]";
   help = "format the rust, nix and proto files; --check only says what would change";
   tools = [
-    toolchain
+    toolchain.availableComponents.cargo
+    toolchain.availableComponents.rustfmt
     pkgs.buf
     pkgs.diffutils
     pkgs.findutils

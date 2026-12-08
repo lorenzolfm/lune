@@ -129,7 +129,7 @@ fn git_at(dir: &Path, args: &[&str]) -> Command {
             "-c",
             "commit.gpgsign=false",
         ])
-        .args(["-c", "maintenance.auto=false"])
+        .args(["-c", "maintenance.auto=false", "-c", "core.fsync=none"])
         .arg("-C")
         .arg(dir)
         .args(args);

@@ -292,10 +292,25 @@
             pkgs.stdenv.cc
           ]
           ++ speechBuild
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
             pkgs.gnused
             pkgs.stdenv.cc.bintools.bintools
           ];
+
+          linuxLinkerEnv =
+            if system == "x86_64-linux" then
+              { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold"; }
+            else if system == "aarch64-linux" then
+              { CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold"; }
+            else
+              { };
+
+          linuxLinkerExport = pkgs.lib.concatStringsSep "\n" (
+            pkgs.lib.mapAttrsToList (
+              name: value: "export ${name}=${pkgs.lib.escapeShellArg value}"
+            ) linuxLinkerEnv
+          );
 
           macBuildEnv = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
             export SDKROOT="${pkgs.apple-sdk.sdkroot}"
@@ -349,10 +364,15 @@
             inherit version src cargoVendorDir;
             strictDeps = true;
 
-            nativeBuildInputs = [ pkgs.protobuf ] ++ speechBuild;
+            nativeBuildInputs = [
+              pkgs.protobuf
+            ]
+            ++ speechBuild
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
             buildInputs = speechLibs ++ [ libghosttyVt.dev ];
             TRANSCRIBE_CMAKE_ARGS = ggmlCpu;
-          };
+          }
+          // linuxLinkerEnv;
 
           scrubCargoDeps =
             label: depsToolchains:
@@ -429,6 +449,7 @@
             pkgs.protobuf
             pkgs.cmake
           ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]
           ++ testTools;
 
           luned = craneLib.buildPackage (
@@ -481,8 +502,11 @@
                     echo "luned-tested: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
                     exit 1
                     ;;
-                  [1-7])
-                    test_threads=$((NIX_BUILD_CORES * 3))
+                  [1-4])
+                    test_threads=16
+                    ;;
+                  5)
+                    test_threads=20
                     ;;
                   *)
                     test_threads=24
@@ -493,7 +517,7 @@
                   --test-threads "$test_threads"
                 cargoWithProfile test --doc --locked ${devPackages}
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
-                  --package lune --lib --no-default-features --test-threads "$test_threads"
+                  --lib --no-default-features -E 'package(lune)' --test-threads "$test_threads"
               '';
             }
           );
@@ -691,6 +715,39 @@
 
           lintChecks = {
             inherit clippy deny;
+            fmt =
+              let
+                fmtSrc = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./Cargo.toml
+                    (pkgs.lib.fileset.fileFilter (file: file.hasExt "rs" || file.name == "Cargo.toml") ./crates)
+                    (pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.)
+                    ./proto
+                  ];
+                };
+                rustfmtWrapper = pkgs.writeShellScript "rustfmt" ''
+                  ${toolchain.availableComponents.rustfmt}/bin/rustfmt "$@" || exit
+                '';
+              in
+              markerCheck "lune-fmt"
+                {
+                  nativeBuildInputs = [
+                    toolchain.availableComponents.cargo
+                    toolchain.availableComponents.rustfmt
+                    pkgs.buf
+                    pkgs.findutils
+                    pkgs.nixfmt
+                  ];
+                }
+                ''
+                  export HOME="$TMPDIR"
+                  cd ${fmtSrc}
+                  RUSTFMT=${rustfmtWrapper} cargo fmt --all --check
+                  find . -name '*.nix' -print0 | xargs -0 nixfmt --check
+                  buf format --diff --exit-code proto
+                  touch "$out"
+                '';
             clippy-release = clippyRelease;
             clippy-cross = clippyCross;
             clippy-cross-release = clippyCrossRelease;
@@ -838,6 +895,23 @@
             ''
           );
 
+          crossLintChecks = {
+            clippy-cross = clippyCross;
+            clippy-cross-release = clippyCrossRelease;
+          };
+
+          linuxLintChecks = builtins.removeAttrs lintChecks (builtins.attrNames crossLintChecks);
+
+          lints-linux = pkgs.linkFarm "lune-lints-linux" (
+            pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) (
+              linuxLintChecks // { cached = cachedCheck; }
+            )
+          );
+
+          lints-cross = pkgs.linkFarm "lune-lints-cross" (
+            pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) crossLintChecks
+          );
+
           lints = pkgs.linkFarm "lune-lints" (
             pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) (
               lintChecks // { cached = cachedCheck; }
@@ -846,8 +920,39 @@
 
           checks = cachedChecks // {
             cached = cachedCheck;
-            inherit lints;
+            inherit lints lints-linux lints-cross;
           };
+
+          ciCache =
+            let
+              outPaths = map (drv: drv.outPath);
+            in
+            {
+              toolchain = outPaths (
+                [
+                  localToolchain
+                  libghosttyVt.dev
+                ]
+                ++ pkgs.lib.optionals (localToolchain != toolchain) [ toolchain ]
+              );
+              checks = outPaths [ checksDeps ];
+              release = outPaths [ releaseDeps ];
+              lint-linux = outPaths [
+                clippyReleaseDeps
+                tla.everystate
+              ];
+              lint-cross = outPaths [
+                cross.toolchain
+                clippyCrossDeps
+                clippyCrossReleaseDeps
+              ];
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+              ios = outPaths [
+                pkgs.xcodegen
+                (toolchain.override { targets = [ "aarch64-apple-ios-sim" ]; })
+              ];
+            };
 
           atticPush = pkgs.writeShellApplication {
             name = "attic-push";
@@ -894,6 +999,7 @@
               export PKG_CONFIG_PATH="${
                 pkgs.lib.makeSearchPathOutput "dev" "lib/pkgconfig" speechLibs
               }:${libghosttyVt.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+              ${linuxLinkerExport}
               ${macBuildEnv}
             '';
           };
@@ -904,23 +1010,27 @@
             luned
             checks
             cachedPaths
+            ciCache
             ;
-          shell = pkgs.mkShell {
-            packages = buildTools ++ [
-              dev
-              nextest
-              pkgs.cargo-nextest
-              pkgs.nodejs
-              tla.everystate
-            ];
-            buildInputs = speechLibs ++ [ libghosttyVt.dev ];
-            TRANSCRIBE_CMAKE_ARGS = ggmlCpu;
-            LUNE_TEST_RUN = devPackages;
+          shell = pkgs.mkShell (
+            {
+              packages = buildTools ++ [
+                dev
+                nextest
+                pkgs.cargo-nextest
+                pkgs.nodejs
+                tla.everystate
+              ];
+              buildInputs = speechLibs ++ [ libghosttyVt.dev ];
+              TRANSCRIBE_CMAKE_ARGS = ggmlCpu;
+              LUNE_TEST_RUN = devPackages;
 
-            shellHook = ''
-              echo "lune — rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"
-            '';
-          };
+              shellHook = ''
+                echo "lune — rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"
+              '';
+            }
+            // linuxLinkerEnv
+          );
         };
 
       bySystem = nixpkgs.lib.genAttrs systems build;
@@ -946,5 +1056,7 @@
       }) ciRunners;
 
       cached = nixpkgs.lib.mapAttrs (_: built: built.cachedPaths) bySystem;
+
+      ciCache = nixpkgs.lib.mapAttrs (_: built: built.ciCache) bySystem;
     };
 }

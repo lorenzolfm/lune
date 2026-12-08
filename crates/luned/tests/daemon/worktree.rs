@@ -24,7 +24,7 @@ pub fn git(dir: &Path, args: &[&str]) {
             "-c",
             "commit.gpgsign=false",
         ])
-        .args(["-c", "maintenance.auto=false"])
+        .args(["-c", "maintenance.auto=false", "-c", "core.fsync=none"])
         .arg("-C")
         .arg(dir)
         .args(args)

@@ -101,9 +101,11 @@ impl<'a> Vars<'a> {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         command
-            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_COUNT", "2")
             .env("GIT_CONFIG_KEY_0", "maintenance.auto")
-            .env("GIT_CONFIG_VALUE_0", "false");
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .env("GIT_CONFIG_KEY_1", "core.fsync")
+            .env("GIT_CONFIG_VALUE_1", "none");
         command
     }
 }

@@ -348,7 +348,7 @@ pub(crate) fn scratch(dir: impl AsRef<OsStr>, args: &[&str]) -> Result<Vec<u8>, 
             "-c",
             "commit.gpgsign=false",
         ])
-        .args(["-c", "maintenance.auto=false"])
+        .args(["-c", "maintenance.auto=false", "-c", "core.fsync=none"])
         .args(args);
     let ran = program::run(&mut git, LIMIT).map_err(|error| format!("git {args:?}: {error}"))?;
     ran.answer().map_err(|why| format!("git {args:?}: {why}"))

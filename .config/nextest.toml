@@ -16,6 +16,8 @@ or test(=bridge::a_client_is_told_why_a_command_reached_no_daemon)
 or test(=git::a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does)
 or test(=git::pull_requests_are_polled_where_gh_does_not_listen)
 or test(=flows::a_step_that_runs_past_its_limit_raises_its_limit_and_resumes_the_same_session)
+or test(=flows::waiting_flows_pause_and_release_turn_on_unreadable_selector_or_detached_head)
+or test(=flows::a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase)
 """
 priority = 100
 
