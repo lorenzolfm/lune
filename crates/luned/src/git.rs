@@ -1320,6 +1320,60 @@ fn push_remote(dir: &Dir, branch: &str) -> Result<String, String> {
     Ok("origin".to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushLease<'a> {
+    Plain,
+    Leased(&'a str),
+}
+
+fn push_failure(stderr: &[u8], status: std::process::ExitStatus) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let mut first = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if first.is_none() {
+            first = Some(line);
+        }
+        if line.starts_with('!') || line.starts_with("fatal:") || line.starts_with("error:") {
+            return line.to_owned();
+        }
+    }
+    first.map_or_else(|| status.to_string(), str::to_owned)
+}
+
+fn push_answer(ran: Ran) -> Result<(), String> {
+    match ran {
+        Ran::Ended { status, .. } if status.success() => Ok(()),
+        Ran::Ended { status, stderr, .. } => Err(push_failure(&stderr, status)),
+        Ran::Stuck => Err("it did not answer in time".to_owned()),
+    }
+}
+
+fn run_push(
+    dir: &Dir,
+    remote: &str,
+    branch: &str,
+    head: &GitOid,
+    lease: PushLease<'_>,
+) -> Result<(), String> {
+    assert!(!branch.is_empty(), "branch name to push is non-empty");
+    assert!(!remote.is_empty(), "push remote name is non-empty");
+    let refspec = pushed_refspec(head, branch);
+    let mut git = Git::at(dir, "push");
+    git.saying_in_english();
+    let label = match lease {
+        PushLease::Plain => "git push",
+        PushLease::Leased(expected) => {
+            git.leased(branch, expected);
+            "git push --force-with-lease"
+        }
+    };
+    let ran = git
+        .named([remote, refspec.as_str()])
+        .run_alone(PUSH_LIMIT)
+        .map_err(|error| format!("{label} in {dir} could not be run: {error}"))?;
+    push_answer(ran).map_err(|why| format!("{label} in {dir}: {why}"))
+}
+
 pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
     if !is_clean(dir)? {
         return Err(
@@ -1331,26 +1385,22 @@ pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
     };
     let head = head_oid(dir)?;
     let remote = push_remote(dir, &branch)?;
-    assert!(!branch.is_empty(), "branch name to push is non-empty");
-    assert!(!remote.is_empty(), "push remote name is non-empty");
-    let tracked = upstream_oid(dir, &branch)?.is_some();
-    if tracked {
-        let ahead_raw = says(dir, "rev-list", &["--count"], &[format!("@{{u}}..{head}")])?;
-        let ahead: u64 = ahead_raw
-            .parse()
-            .map_err(|_| format!("git rev-list --count said {ahead_raw:?}"))?;
-        if ahead == 0 {
-            return Ok(head);
+    let upstream = upstream_oid(dir, &branch)?;
+    let lease = match &upstream {
+        None => PushLease::Plain,
+        Some(upstream) => {
+            if head == *upstream || is_ancestor(dir, head.as_str(), upstream.as_str())? {
+                return Ok(head);
+            }
+            if is_ancestor(dir, upstream.as_str(), head.as_str())? {
+                PushLease::Plain
+            } else {
+                PushLease::Leased(upstream.as_str())
+            }
         }
-    }
-    let refspec = pushed_refspec(&head, &branch);
-    let ran = Git::at(dir, "push")
-        .named([remote.as_str(), refspec.as_str()])
-        .run_alone(PUSH_LIMIT)
-        .map_err(|error| format!("git push in {dir} could not be run: {error}"))?;
-    ran.answer()
-        .map_err(|why| format!("git push in {dir}: {why}"))?;
-    if !tracked {
+    };
+    run_push(dir, &remote, &branch, &head, lease)?;
+    if upstream.is_none() {
         track(dir, &branch, &remote)?;
     }
     Ok(head)
@@ -1376,20 +1426,9 @@ pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<(), St
         head, *expected_head,
         "force push only runs when HEAD matches expected_head"
     );
-    assert!(!branch.is_empty(), "branch name to push is non-empty");
-    assert!(!remote.is_empty(), "push remote name is non-empty");
-    let refspec = pushed_refspec(expected_head, &branch);
-    let mut git = Git::at(dir, "push");
     let upstream = upstream_oid(dir, &branch)?;
-    git.leased(&branch, upstream.as_ref().map_or("", GitOid::as_str));
-    let ran = git
-        .named([remote.as_str(), refspec.as_str()])
-        .run_alone(PUSH_LIMIT)
-        .map_err(|error| {
-            format!("git push --force-with-lease in {dir} could not be run: {error}")
-        })?;
-    ran.answer()
-        .map_err(|why| format!("git push --force-with-lease in {dir}: {why}"))?;
+    let lease = PushLease::Leased(upstream.as_ref().map_or("", GitOid::as_str));
+    run_push(dir, &remote, &branch, expected_head, lease)?;
     if upstream.is_none() {
         track(dir, &branch, &remote)?;
     }
@@ -7149,6 +7188,120 @@ mod tests {
         );
         let remote = String::from_utf8(remote.unwrap()).unwrap();
         assert_eq!(remote.trim(), pushed_head.as_str());
+    }
+
+    #[test]
+    fn push_if_ahead_leases_a_diverged_branch_and_uses_plain_push_when_only_ahead() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        let other = root.join("other");
+        fs::create_dir(&bare).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        scratch(&work, &["add", "README"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        let base_oid = head_oid(work_dir).unwrap();
+
+        scratch(&root, &["clone", "-q", bare_str, other.to_str().unwrap()]).unwrap();
+
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "one\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
+        let first_oid = push_if_ahead(work_dir).unwrap();
+        assert_eq!(
+            upstream_oid(work_dir, "feat").unwrap(),
+            Some(first_oid.clone())
+        );
+
+        let remote_feat = || {
+            let out = scratch(
+                &root,
+                &["--git-dir", bare_str, "rev-parse", "refs/heads/feat"],
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+
+        scratch(
+            &root,
+            &[
+                "--git-dir",
+                bare_str,
+                "update-ref",
+                "refs/heads/feat",
+                base_oid.as_str(),
+            ],
+        )
+        .unwrap();
+        fs::write(work.join("feat.txt"), "two\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat two"]).unwrap();
+        let second_oid = head_oid(work_dir).unwrap();
+        assert_eq!(
+            push_if_ahead(work_dir).unwrap(),
+            second_oid,
+            "ahead-only uses a plain push, so a behind remote ref still fast-forwards"
+        );
+        assert_eq!(remote_feat(), second_oid.as_str());
+
+        scratch(&other, &["fetch", "-q", "origin", "feat"]).unwrap();
+        scratch(&other, &["switch", "-q", "-c", "feat", "FETCH_HEAD"]).unwrap();
+        fs::write(other.join("other.txt"), "peer\n").unwrap();
+        scratch(&other, &["add", "other.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "peer commit"]).unwrap();
+        scratch(&other, &["push", "-q", "origin", "feat"]).unwrap();
+        let peer_oid = remote_feat();
+        scratch(&work, &["fetch", "-q", "origin", "feat"]).unwrap();
+        assert_eq!(
+            push_if_ahead(work_dir).unwrap(),
+            second_oid,
+            "strictly behind upstream does not push"
+        );
+        assert_eq!(remote_feat(), peer_oid);
+
+        scratch(&work, &["merge", "-q", "--ff-only", "origin/feat"]).unwrap();
+        scratch(&other, &["switch", "-q", "main"]).unwrap();
+        fs::write(other.join("README"), "v2\n").unwrap();
+        scratch(&other, &["add", "README"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "main v2"]).unwrap();
+        scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+
+        scratch(&work, &["fetch", "-q", "origin", "main"]).unwrap();
+        scratch(&work, &["rebase", "-q", "origin/main"]).unwrap();
+        let rebased_oid = head_oid(work_dir).unwrap();
+        assert_ne!(rebased_oid.as_str(), peer_oid);
+        assert_eq!(push_if_ahead(work_dir).unwrap(), rebased_oid);
+        assert_eq!(remote_feat(), rebased_oid.as_str());
+        assert_eq!(
+            upstream_oid(work_dir, "feat").unwrap(),
+            Some(rebased_oid.clone())
+        );
+
+        scratch(&other, &["fetch", "-q", "origin", "feat"]).unwrap();
+        scratch(&other, &["switch", "-q", "feat"]).unwrap();
+        scratch(&other, &["reset", "-q", "--hard", "FETCH_HEAD"]).unwrap();
+        fs::write(other.join("other.txt"), "peer two\n").unwrap();
+        scratch(&other, &["add", "other.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "peer two"]).unwrap();
+        scratch(&other, &["push", "-q", "origin", "feat"]).unwrap();
+        let remote_moved = remote_feat();
+        assert_ne!(remote_moved, rebased_oid.as_str());
+
+        fs::write(work.join("feat.txt"), "amended\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "--amend", "-m", "amended"]).unwrap();
+        let refused = push_if_ahead(work_dir).unwrap_err();
+        assert!(refused.contains("--force-with-lease"), "{refused}");
+        assert!(refused.contains("stale info"), "{refused}");
+        assert_eq!(remote_feat(), remote_moved);
     }
 
     #[test]

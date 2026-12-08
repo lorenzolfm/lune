@@ -4090,4 +4090,134 @@ mod tests {
             h.phase()
         );
     }
+
+    #[test]
+    fn resuming_a_flow_after_a_hand_rebase_pushes_with_lease_and_stops_on_stale_lease() {
+        use crate::git;
+
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        let other = root.join("other");
+        fs::create_dir(&bare).unwrap();
+        git::scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        let work_str = work.to_str().unwrap();
+        git::scratch(&root, &["clone", "-q", bare_str, work_str]).unwrap();
+        let work_dir = Dir::parse(work_str).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        git::scratch(&work, &["add", "README"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        git::scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        git::scratch(&root, &["clone", "-q", bare_str, other.to_str().unwrap()]).unwrap();
+
+        git::scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "one\n").unwrap();
+        git::scratch(&work, &["add", "feat.txt"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
+        let initial_feat = git::head_oid(&work_dir).unwrap();
+
+        let remote_feat = || {
+            let out = git::scratch(
+                &root,
+                &["--git-dir", bare_str, "rev-parse", "refs/heads/feat"],
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let drive_push = |h: &mut Harnessed| {
+            for _ in 0..8 {
+                let done = h.next_worker_done();
+                if matches!(
+                    done.report,
+                    WorkerReport::Operation(FlowEvent::PushFinished { .. })
+                ) {
+                    h.actor.handle_worker_done(done, &h.worker_tx);
+                    return;
+                }
+            }
+            panic!("no PushFinished event arrived from worker");
+        };
+
+        let rooted = Rooted {
+            dir: work_dir.clone(),
+            revision: Revision::default(),
+        };
+        h.actor
+            .start_flow(
+                wt(1),
+                rooted,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &h.worker_tx,
+            )
+            .unwrap();
+        drive_push(&mut h);
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::WaitingPr { expected_head, .. }) if expected_head == initial_feat
+        ));
+        assert_eq!(remote_feat(), initial_feat.as_str());
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+
+        fs::write(other.join("README"), "v2\n").unwrap();
+        git::scratch(&other, &["add", "README"]).unwrap();
+        git::scratch(&other, &["commit", "-q", "-m", "main v2"]).unwrap();
+        git::scratch(&other, &["push", "-q", "origin", "main"]).unwrap();
+
+        git::scratch(&work, &["fetch", "-q", "origin", "main"]).unwrap();
+        git::scratch(&work, &["rebase", "-q", "origin/main"]).unwrap();
+        let rebased = git::head_oid(&work_dir).unwrap();
+        assert_ne!(rebased, initial_feat);
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        drive_push(&mut h);
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::WaitingPr { expected_head, .. }) if expected_head == rebased
+        ));
+        assert_eq!(remote_feat(), rebased.as_str());
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        git::scratch(&other, &["fetch", "-q", "origin", "feat"]).unwrap();
+        git::scratch(&other, &["switch", "-q", "-c", "feat", "FETCH_HEAD"]).unwrap();
+        fs::write(other.join("other.txt"), "peer\n").unwrap();
+        git::scratch(&other, &["add", "other.txt"]).unwrap();
+        git::scratch(&other, &["commit", "-q", "-m", "peer commit"]).unwrap();
+        git::scratch(&other, &["push", "-q", "origin", "feat"]).unwrap();
+        let peer_head = remote_feat();
+        assert_ne!(peer_head, rebased.as_str());
+
+        fs::write(work.join("feat.txt"), "rewritten\n").unwrap();
+        git::scratch(&work, &["add", "feat.txt"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "--amend", "-m", "rewritten"]).unwrap();
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        drive_push(&mut h);
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("a stale lease must pause the flow, got {:?}", h.phase());
+        };
+        assert_eq!(paused.reason(), lune_domain::flows::PauseReason::PushFailed);
+        let detail = paused.detail().unwrap();
+        assert!(detail.contains("--force-with-lease"), "{detail}");
+        assert!(detail.contains("stale info"), "{detail}");
+        assert_eq!(remote_feat(), peer_head);
+    }
 }
