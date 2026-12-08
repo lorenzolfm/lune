@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use rustix::io::Errno;
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, MemoryRefreshKind, System};
 
 use crate::api;
+use crate::transcripts::Folder;
 
 const SPAN_MAX: Duration = Duration::from_secs(10);
 
@@ -40,6 +41,39 @@ impl fmt::Display for Unread {
 impl std::error::Error for Unread {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeasuredUse {
+    pub cpu: UsedPermille,
+    pub memory: UsedPermille,
+    pub disk: UsedPermille,
+}
+
+impl MeasuredUse {
+    #[must_use]
+    pub fn to_api(self) -> api::HardwareResponse {
+        let max = u32::from(USED_PERMILLE_MAX);
+        let response = api::HardwareResponse {
+            cpu_permille: u32::from(self.cpu.get()),
+            memory_permille: u32::from(self.memory.get()),
+            disk_permille: Some(u32::from(self.disk.get())),
+        };
+        assert!(response.cpu_permille <= max);
+        assert!(response.memory_permille <= max);
+        assert!(response.disk_permille.is_some_and(|disk| disk <= max));
+        response
+    }
+}
+
+impl From<MeasuredUse> for Use {
+    fn from(measured: MeasuredUse) -> Use {
+        Use {
+            cpu: measured.cpu,
+            memory: measured.memory,
+            disk: Some(measured.disk),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Use {
     pub cpu: UsedPermille,
     pub memory: UsedPermille,
@@ -47,23 +81,6 @@ pub struct Use {
 }
 
 impl Use {
-    #[must_use]
-    pub fn to_api(self) -> api::HardwareResponse {
-        let max = u32::from(USED_PERMILLE_MAX);
-        let response = api::HardwareResponse {
-            cpu_permille: u32::from(self.cpu.get()),
-            memory_permille: u32::from(self.memory.get()),
-            disk_permille: self.disk.map(|disk| u32::from(disk.get())),
-        };
-        assert!(response.cpu_permille <= max);
-        assert!(response.memory_permille <= max);
-        if let Some(disk_permille) = response.disk_permille {
-            assert!(disk_permille <= max);
-        }
-        assert_eq!(response.disk_permille.is_some(), self.disk.is_some());
-        response
-    }
-
     pub fn parse_api(said: &api::HardwareResponse) -> Result<Use, String> {
         let permille = |what: &str, said: u32| {
             UsedPermille::of_api(said)
@@ -91,7 +108,7 @@ struct Measured {
 
 struct Refreshed {
     at: Instant,
-    read: Result<Use, Unread>,
+    read: Result<MeasuredUse, Unread>,
 }
 
 impl Default for Gauge {
@@ -104,7 +121,7 @@ impl Default for Gauge {
 }
 
 impl Gauge {
-    pub fn read(&self) -> Result<Use, Unread> {
+    pub fn read(&self) -> Result<MeasuredUse, Unread> {
         let mut measured = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Measured { system, refreshed } = &mut *measured;
         let last = refreshed
@@ -132,7 +149,7 @@ impl Gauge {
     }
 }
 
-fn measure(system: &mut System) -> Result<Use, Unread> {
+fn measure(system: &mut System) -> Result<MeasuredUse, Unread> {
     system.refresh_cpu_usage();
     system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
     let busy = system.global_cpu_usage();
@@ -142,11 +159,7 @@ fn measure(system: &mut System) -> Result<Use, Unread> {
         .map(|total| UsedPermille::of_ratio(system.used_memory(), total))
         .ok_or(Unread::NoMemory)?;
     let disk = disk_read()?;
-    Ok(Use {
-        cpu,
-        memory,
-        disk: Some(disk),
-    })
+    Ok(MeasuredUse { cpu, memory, disk })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,50 +179,56 @@ impl DiskBlocks {
     }
 }
 
-fn disk_read() -> Result<UsedPermille, Unread> {
-    let stat =
-        disk_stat(home_directory().as_deref()).map_err(|error| Unread::Disk(error.to_string()))?;
-    disk_permille(DiskBlocks::from_statvfs(&stat)).ok_or(Unread::NoDisk)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UsableDisk {
+    used: u64,
+    usable: NonZeroU64,
 }
 
-fn home_directory() -> Option<PathBuf> {
+impl UsableDisk {
+    fn from_statvfs(stat: &StatVfs) -> Option<Self> {
+        Self::parse(DiskBlocks::from_statvfs(stat))
+    }
+
+    fn parse(blocks: DiskBlocks) -> Option<Self> {
+        let free = blocks.free.min(blocks.total);
+        let available = blocks.available.min(free);
+        let used = blocks.total - free;
+        let reserved = free - available;
+        let usable = NonZeroU64::new(blocks.total - reserved)?;
+        Some(Self { used, usable })
+    }
+
+    fn used_permille(self) -> UsedPermille {
+        UsedPermille::of_ratio(self.used, self.usable)
+    }
+}
+
+fn disk_read() -> Result<UsedPermille, Unread> {
+    let stat =
+        disk_stat(home_directory().as_ref()).map_err(|error| Unread::Disk(error.to_string()))?;
+    UsableDisk::from_statvfs(&stat)
+        .map(UsableDisk::used_permille)
+        .ok_or(Unread::NoDisk)
+}
+
+fn home_directory() -> Option<Folder> {
     home_directory_of(env::var_os("HOME"))
 }
 
-fn home_directory_of(raw: Option<OsString>) -> Option<PathBuf> {
-    let home = raw.map(PathBuf::from).filter(|path| path.is_absolute());
-    if let Some(ref path) = home {
-        assert!(path.is_absolute());
-    }
-    home
+fn home_directory_of(raw: Option<OsString>) -> Option<Folder> {
+    raw.map(PathBuf::from).and_then(Folder::parse)
 }
 
-fn disk_stat(home: Option<&Path>) -> Result<StatVfs, Errno> {
+fn disk_stat(home: Option<&Folder>) -> Result<StatVfs, Errno> {
     if let Some(home) = home {
-        assert!(
-            home.is_absolute(),
-            "home directory for disk stat is absolute"
-        );
-        match rustix::fs::statvfs(home) {
+        match rustix::fs::statvfs(home.as_path()) {
             Ok(stat) => return Ok(stat),
             Err(Errno::NOENT | Errno::NOTDIR) => {}
             Err(error) => return Err(error),
         }
     }
     rustix::fs::statvfs("/")
-}
-
-fn disk_permille(blocks: DiskBlocks) -> Option<UsedPermille> {
-    let free = blocks.free.min(blocks.total);
-    let available = blocks.available.min(free);
-    let used = blocks.total - free;
-    let usable = used
-        .checked_add(available)
-        .expect("used plus non-root available blocks stays within total blocks");
-    assert!(used <= usable);
-    assert!(usable <= blocks.total);
-    let usable = NonZeroU64::new(usable)?;
-    Some(UsedPermille::of_ratio(used, usable))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,16 +259,31 @@ mod tests {
         UsedPermille::try_new(value).unwrap()
     }
 
+    fn disk_permille(blocks: DiskBlocks) -> Option<UsedPermille> {
+        UsableDisk::parse(blocks).map(UsableDisk::used_permille)
+    }
+
     #[test]
     fn a_use_crosses_the_wire_whole_and_one_over_the_full_share_is_refused() {
-        for disk in [Some(permille(750)), None] {
-            let used = Use {
+        let measured = MeasuredUse {
+            cpu: permille(123),
+            memory: permille(1000),
+            disk: permille(750),
+        };
+        assert_eq!(Use::parse_api(&measured.to_api()), Ok(Use::from(measured)));
+        let legacy = api::HardwareResponse {
+            cpu_permille: 123,
+            memory_permille: 1000,
+            disk_permille: None,
+        };
+        assert_eq!(
+            Use::parse_api(&legacy),
+            Ok(Use {
                 cpu: permille(123),
                 memory: permille(1000),
-                disk,
-            };
-            assert_eq!(Use::parse_api(&used.to_api()), Ok(used));
-        }
+                disk: None,
+            })
+        );
         let over_cpu = api::HardwareResponse {
             cpu_permille: 1001,
             memory_permille: 0,
@@ -340,37 +374,38 @@ mod tests {
         );
         assert_eq!(
             home_directory_of(Some(OsString::from("/home/lune"))),
-            Some(PathBuf::from("/home/lune"))
+            Folder::parse(PathBuf::from("/home/lune"))
         );
     }
 
     #[test]
     fn disk_stat_falls_back_to_root_only_when_home_is_absent_or_not_a_directory() {
         let root = disk_stat(None).unwrap();
-        assert!(disk_permille(DiskBlocks::from_statvfs(&root)).is_some());
+        assert!(UsableDisk::from_statvfs(&root).is_some());
 
-        let missing = Path::new("/nonexistent-lune-disk-probe");
-        let from_missing = disk_stat(Some(missing)).unwrap();
-        assert!(disk_permille(DiskBlocks::from_statvfs(&from_missing)).is_some());
+        let missing = Folder::parse(PathBuf::from("/nonexistent-lune-disk-probe")).unwrap();
+        let from_missing = disk_stat(Some(&missing)).unwrap();
+        assert!(UsableDisk::from_statvfs(&from_missing).is_some());
 
         let file = tempfile::NamedTempFile::new().unwrap();
-        let under_file = file.path().join("child");
+        let under_file = Folder::parse(file.path().join("child")).unwrap();
         let from_not_dir = disk_stat(Some(&under_file)).unwrap();
-        assert!(disk_permille(DiskBlocks::from_statvfs(&from_not_dir)).is_some());
+        assert!(UsableDisk::from_statvfs(&from_not_dir).is_some());
 
         let dir = tempfile::tempdir().unwrap();
         let loop_path = dir.path().join("cycle");
         std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
-        assert_eq!(disk_stat(Some(&loop_path)).err(), Some(Errno::LOOP));
+        let loop_folder = Folder::parse(loop_path).unwrap();
+        assert_eq!(disk_stat(Some(&loop_folder)).err(), Some(Errno::LOOP));
     }
 
     #[test]
     fn a_reading_waits_only_when_no_sample_is_recent_and_a_recent_failure_is_repeated() {
         let minimum = MINIMUM_CPU_UPDATE_INTERVAL;
         let nanosecond = Duration::from_nanos(1);
-        let failed = Err::<Use, _>(Unread::CpuNotANumber("NaN".to_owned()));
+        let failed = Err::<MeasuredUse, _>(Unread::CpuNotANumber("NaN".to_owned()));
         let after = |since: Duration| Some((since, &failed));
-        assert_eq!(plan::<&Result<Use, Unread>>(None), Plan::StartOver);
+        assert_eq!(plan::<&Result<MeasuredUse, Unread>>(None), Plan::StartOver);
         assert_eq!(plan(after(Duration::ZERO)), Plan::RepeatLast(&failed));
         assert_eq!(
             plan(after(minimum.checked_sub(nanosecond).unwrap())),
@@ -385,6 +420,6 @@ mod tests {
     fn this_machine_s_use_is_read() {
         let used = Gauge::default().read().unwrap();
         assert_ne!(used.memory, UsedPermille::ZERO);
-        assert!(used.disk.is_some());
+        assert_eq!(Use::parse_api(&used.to_api()), Ok(Use::from(used)));
     }
 }

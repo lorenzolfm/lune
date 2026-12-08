@@ -1062,17 +1062,18 @@ fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
         return None;
     }
     let Use { cpu, memory, disk } = snapshot.hardware?;
-    let gauges = [("cpu", Some(cpu)), ("mem", Some(memory)), ("disk", disk)];
-    let gauge_count = 2 + usize::from(disk.is_some());
-    assert!(gauge_count >= 2);
-    assert!(gauge_count <= gauges.len());
-    let span_count = gauge_count * SPANS_PER_GAUGE + (gauge_count - 1);
+    let with_disk;
+    let without_disk;
+    let gauges: &[(&str, UsedPermille)] = if let Some(disk) = disk {
+        with_disk = [("cpu", cpu), ("mem", memory), ("disk", disk)];
+        &with_disk
+    } else {
+        without_disk = [("cpu", cpu), ("mem", memory)];
+        &without_disk
+    };
+    let span_count = gauges.len() * SPANS_PER_GAUGE + (gauges.len() - 1);
     let mut spans = Vec::with_capacity(span_count);
-    for (index, (label, used)) in gauges
-        .into_iter()
-        .filter_map(|(label, used)| used.map(|used| (label, used)))
-        .enumerate()
-    {
+    for (index, &(label, used)) in gauges.iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
         }
