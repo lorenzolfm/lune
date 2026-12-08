@@ -4805,13 +4805,41 @@ impl App {
                 true
             }
             Event::Printed { menu, printed } => {
-                let asked = self.sidebar.printed(menu, printed);
-                self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => {
+                        picker.printed(menu, printed, |on, session, key| {
+                            self.sidebar.ran_in(on, session, key)
+                        })
+                    }
+                    _ => Err(printed),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(printed) => {
+                        let asked = self.sidebar.printed(menu, printed);
+                        self.follow(asked, now);
+                    }
+                }
                 true
             }
             Event::Checks { menu, checks } => {
-                let asked = self.sidebar.checks(menu, checks);
-                self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => picker.checks(menu, checks),
+                    _ => Err(checks),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(checks) => {
+                        let asked = self.sidebar.checks(menu, checks);
+                        self.follow(asked, now);
+                    }
+                }
                 true
             }
             Event::Hardware { on, used } => self.hardware.heard(&on, used, now.steady),
@@ -4863,18 +4891,68 @@ impl App {
                 true
             }
             Event::Rebased { menu, rebased } => {
-                let asked = self.sidebar.rebased(menu, rebased);
-                self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => picker.rebased(menu, rebased),
+                    _ => Err(rebased),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(rebased) => {
+                        let asked = self.sidebar.rebased(menu, rebased);
+                        self.follow(asked, now);
+                    }
+                }
                 true
             }
             Event::Prunes { menu, plan } => {
-                let asked = self.sidebar.prunes(menu, plan);
-                self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => {
+                        if picker.awaits(menu)
+                            && let Ok(plan) = &plan
+                        {
+                            sidebar::log_unasked(plan);
+                        }
+                        picker.prunes(menu, plan)
+                    }
+                    _ => Err(plan),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(plan) => {
+                        let asked = self.sidebar.prunes(menu, plan);
+                        self.follow(asked, now);
+                    }
+                }
                 true
             }
             Event::Pruned { menu, pruned } => {
-                let asked = self.sidebar.pruned(menu, pruned);
-                self.follow(asked, now);
+                let handed = match &mut self.over {
+                    Some(Over::Picker(picker)) => {
+                        if picker.awaits(menu)
+                            && let Ok(prunes::Pruned::Changed(plan)) = &pruned
+                        {
+                            sidebar::log_unasked(plan);
+                        }
+                        picker.pruned(menu, pruned)
+                    }
+                    _ => Err(pruned),
+                };
+                match handed {
+                    Ok((slot, did)) => {
+                        self.sidebar.release_wait(slot);
+                        self.picked(did, now);
+                    }
+                    Err(pruned) => {
+                        let asked = self.sidebar.pruned(menu, pruned);
+                        self.follow(asked, now);
+                    }
+                }
                 true
             }
             Event::Briefed { number, written } => {
@@ -5308,13 +5386,11 @@ impl App {
     }
 
     fn relist(&mut self) {
-        if !matches!(self.over, Some(Over::Picker(_))) {
+        let Some(Over::Picker(picker)) = &mut self.over else {
             return;
-        }
-        let listing = self.sidebar.listing();
-        if let Some(Over::Picker(picker)) = &mut self.over {
-            picker.listed(listing);
-        }
+        };
+        picker.refresh_ran(|on, session, key| self.sidebar.ran_in(on, session, key));
+        picker.listed(self.sidebar.listing());
     }
 
     fn wait(&self, now: Moment) -> Duration {
@@ -8251,6 +8327,25 @@ impl App {
                     self.picked(did, now);
                 }
             }
+            Picked::StartWait(start) => {
+                if let Some(Over::Picker(open)) = &mut self.over
+                    && let Some((menu, on, wants)) =
+                        open.admit_wait(*start, || self.sidebar.reserve_wait())
+                {
+                    let asked = Sidebar::waiting_wants(menu, on, wants);
+                    self.follow(asked, now);
+                }
+            }
+            Picked::ReleaseWait(slot) => self.sidebar.release_wait(slot),
+            Picked::KeepWaiting {
+                slot,
+                context,
+                agent,
+                wait,
+            } => {
+                let waiting = wait.into_waiting_menu(slot.menu(), context, agent);
+                self.sidebar.keep_waiting(slot, waiting);
+            }
             Picked::Act { on, act } => {
                 let ticket = self.sidebar.ticket();
                 self.project_act(on, act, ticket);
@@ -9229,13 +9324,12 @@ impl App {
                     self.effects.cancel_ask(turn);
                 }
             }
-            Some(
-                Over::Brief(_)
-                | Over::Issue(_)
-                | Over::Picker(_)
-                | Over::Forwards(_)
-                | Over::Dictation(..),
-            )
+            Some(Over::Picker(picker)) => {
+                if let Some((slot, waiting)) = picker.into_waiting() {
+                    self.sidebar.keep_waiting(slot, waiting);
+                }
+            }
+            Some(Over::Brief(_) | Over::Issue(_) | Over::Forwards(_) | Over::Dictation(..))
             | None => {}
         }
     }
@@ -18295,6 +18389,435 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             VisualExit::KeepScroll,
             "toggling sidebar collapse while in Insert keeps scrollback"
+        );
+    }
+
+    #[test]
+    fn palette_close_and_waiting_actions_stay_in_the_palette_box_and_tuck_on_leave() {
+        use lune_domain::projects::{Arranged, Dir};
+        use lune_protocol::github::PullNumber;
+        use lune_protocol::said::Said;
+        use luned::prunes;
+        use luned::rebases::{Came, Rebased};
+
+        use crate::actions::PALETTE;
+        use crate::sidebar::{Seat, SeatedLayout, Sitting};
+
+        lune_protocol::stamp!();
+        let (mut terminal, _written) = test_terminal(100, 30);
+        let (mut app, _inbox, _state) = test_app(100, 30);
+        let now = Moment::now();
+
+        let host = swept_host();
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.sidebar.sit(
+            Seat {
+                on: Machine::Local,
+                project: ProjectId::of(1).unwrap(),
+                at: Sitting::Worktree {
+                    worktree,
+                    layout: SeatedLayout::Live {
+                        arranged: Arranged::Tabs,
+                        version: None,
+                        view: Some(ViewKey::terminal(2)),
+                    },
+                },
+            },
+            now.system,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+
+        let open_palette = |app: &mut App, terminal: &mut TestTerminal| {
+            press_key(app, terminal, PALETTE.0, PALETTE.1, now);
+            assert!(matches!(app.over, Some(Over::Picker(_))));
+            let _ = app.take_effects();
+        };
+        let type_word = |app: &mut App, terminal: &mut TestTerminal, word: &str| {
+            for c in word.chars() {
+                press_key(app, terminal, KeyCode::Char(c), KeyModifiers::NONE, now);
+            }
+        };
+        let picker_text = |app: &App| -> String {
+            let Some(Over::Picker(picker)) = &app.over else {
+                panic!("expected Picker overlay");
+            };
+            let area = Rect::new(0, 0, 100, 30);
+            let mut buffer = Buffer::empty(area);
+            let _ = picker.draw(&mut buffer, area, now.system);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        open_palette(&mut app, &mut terminal);
+        type_word(&mut app, &mut terminal, "terminal");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        type_word(&mut app, &mut terminal, "close");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        assert!(
+            app.sidebar.floating().is_none() && app.sidebar.holding() == Holding::Nothing,
+            "Close view stays in the palette box instead of opening a menu"
+        );
+        assert!(
+            picker_text(&app).contains("Close the view? 1 agent, 1 busy"),
+            "{}",
+            picker_text(&app)
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        let back_text = picker_text(&app);
+        assert!(
+            !back_text.contains("Close the view?"),
+            "Backspace leaves the confirmation: {back_text}"
+        );
+        assert!(
+            back_text.contains("close_"),
+            "Backspace returns to the palette list with query kept: {back_text}"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(picker_text(&app).contains("Close the view? 1 agent, 1 busy"));
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.over.is_none(), "confirming Close closes the palette");
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Close { .. })),
+            "confirming Close queues Effect::Close"
+        );
+
+        open_palette(&mut app, &mut terminal);
+        type_word(&mut app, &mut terminal, "worktree");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        type_word(&mut app, &mut terminal, "delete merged");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        assert!(app.sidebar.floating().is_none());
+        let sweep_menu = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Prunes { menu, .. } => Some(menu),
+                _ => None,
+            })
+            .expect("Delete merged queues Effect::Prunes");
+        let plan = prunes::Plan {
+            repository: "/w/lune".to_owned(),
+            goes: vec![prunes::Goes {
+                folder: Dir::parse("/w/lune-old").unwrap(),
+                branch: prunes::ShortBranch::parse("old").unwrap(),
+                head: lune_domain::flows::GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca")
+                    .unwrap(),
+                number: PullNumber::of(7).unwrap(),
+                bytes: Some(1024),
+                pushed: prunes::Pushed::Nowhere,
+            }],
+            kept: Vec::new(),
+            unasked: Vec::new(),
+        };
+        app.handle_at(
+            Event::Prunes {
+                menu: sweep_menu,
+                plan: Ok(plan),
+            },
+            now,
+        );
+        assert!(picker_text(&app).contains("Delete 1 merged worktree?"));
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let delete_menu = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Prune { menu, .. } => Some(menu),
+                _ => None,
+            })
+            .expect("confirming Swept queues Effect::Prune");
+        assert!(picker_text(&app).contains("Deleting 1 merged worktree…"));
+        press_key(&mut app, &mut terminal, PALETTE.0, PALETTE.1, now);
+        assert!(app.over.is_none());
+        assert!(
+            app.sidebar.turning(),
+            "closing the palette while Pruning tucks the wait into sidebar.working"
+        );
+        app.handle_at(
+            Event::Pruned {
+                menu: delete_menu,
+                pruned: Ok(prunes::Pruned::Went(Vec::new())),
+            },
+            now,
+        );
+
+        open_palette(&mut app, &mut terminal);
+        type_word(&mut app, &mut terminal, "git");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        type_word(&mut app, &mut terminal, "rebase");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        assert!(app.sidebar.floating().is_none());
+        let rebase_menu = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Rebase { menu, .. } => Some(menu),
+                _ => None,
+            })
+            .expect("Rebase queues Effect::Rebase");
+        assert!(picker_text(&app).contains("Rebasing "));
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        assert!(picker_text(&app).contains("rebase_"));
+        app.handle_at(
+            Event::Rebased {
+                menu: rebase_menu,
+                rebased: Ok(Rebased {
+                    branch: Said::new("main".to_owned()).unwrap(),
+                    onto: Said::new("origin/main".to_owned()).unwrap(),
+                    came: Came::Already,
+                }),
+            },
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::Picker(_))),
+            "a tucked Rebase finishing does not close the open palette"
+        );
+    }
+
+    #[test]
+    fn palette_refuses_new_waits_when_working_is_full_and_recovers_after_one_finishes() {
+        use lune_domain::projects::Arranged;
+        use lune_protocol::said::Said;
+        use luned::rebases::{Came, Rebased};
+
+        use crate::actions::PALETTE;
+        use crate::sidebar::{Seat, SeatedLayout, Sitting, WORKING_MAX};
+
+        lune_protocol::stamp!();
+        let (mut terminal, _written) = test_terminal(100, 30);
+        let (mut app, _inbox, _state) = test_app(100, 30);
+        let now = Moment::now();
+
+        let host = swept_host();
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.sidebar.sit(
+            Seat {
+                on: Machine::Local,
+                project: ProjectId::of(1).unwrap(),
+                at: Sitting::Worktree {
+                    worktree,
+                    layout: SeatedLayout::Live {
+                        arranged: Arranged::Tabs,
+                        version: None,
+                        view: Some(ViewKey::terminal(2)),
+                    },
+                },
+            },
+            now.system,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+
+        press_key(&mut app, &mut terminal, PALETTE.0, PALETTE.1, now);
+        for c in "git".chars() {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        for c in "rebase".chars() {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        let _ = app.take_effects();
+
+        let mut first_menu = None;
+        for _ in 0..WORKING_MAX {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                now,
+            );
+            let menu = app
+                .take_effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Rebase { menu, .. } => Some(menu),
+                    _ => None,
+                })
+                .expect("Rebase queues Effect::Rebase while below WORKING_MAX");
+            first_menu.get_or_insert(menu);
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Rebase { .. })),
+            "Rebase past WORKING_MAX does not queue another Effect::Rebase"
+        );
+        let Some(Over::Picker(picker)) = &app.over else {
+            panic!("palette stays open with the refusal");
+        };
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = Buffer::empty(area);
+        let _ = picker.draw(&mut buffer, area, now.system);
+        let shown = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shown.contains(&format!("{WORKING_MAX} tasks are already running")),
+            "{shown}"
+        );
+
+        let menu_context = app.context();
+        let agent = agents::Picked::ByYou(agents::Harness::ClaudeCode);
+        assert_eq!(
+            app.sidebar.act_in_menu(
+                &menu_context,
+                crate::actions::Action::Rebase,
+                agent,
+                now.system
+            ),
+            Asked::Nothing,
+            "sidebar menu also refuses a waiting task at WORKING_MAX"
+        );
+        assert!(
+            app.sidebar.floating().is_none(),
+            "refused sidebar menu wait does not open a floating waiting menu"
+        );
+
+        app.handle_at(
+            Event::Rebased {
+                menu: first_menu.unwrap(),
+                rebased: Ok(Rebased {
+                    branch: Said::new("main".to_owned()).unwrap(),
+                    onto: Said::new("origin/main".to_owned()).unwrap(),
+                    came: Came::Already,
+                }),
+            },
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Rebase { .. })),
+            "Rebase is admitted again once a tucked wait finishes"
         );
     }
 }

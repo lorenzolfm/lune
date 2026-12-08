@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -1053,6 +1053,346 @@ pub enum ChainTarget {
     Named(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelSize {
+    pub columns: usize,
+    pub rows: usize,
+}
+
+#[derive(Debug)]
+pub enum Swept {
+    Empty(prunes::Plan),
+    Confirmable(ConfirmableSweep),
+}
+
+#[derive(Debug)]
+pub struct ConfirmableSweep {
+    dir: Dir,
+    plan: prunes::Plan,
+    agreed: BTreeSet<prunes::Deleting>,
+    count: NonZeroUsize,
+}
+
+impl Swept {
+    fn from_plan(dir: Dir, plan: prunes::Plan) -> Result<Self, String> {
+        if plan.goes.is_empty() {
+            return Ok(Swept::Empty(plan));
+        }
+        let mut folders = BTreeSet::new();
+        if !plan.goes.iter().all(|goes| folders.insert(&goes.folder)) {
+            return Err("menu: nothing deleted: duplicate worktrees in prune plan".to_owned());
+        }
+        let agreed = plan.deletes();
+        assert_eq!(
+            agreed.len(),
+            plan.goes.len(),
+            "distinct worktree folders produce distinct delete targets"
+        );
+        let count =
+            NonZeroUsize::new(agreed.len()).expect("non-empty prune plan has at least one go");
+        Ok(Swept::Confirmable(ConfirmableSweep {
+            dir,
+            plan,
+            agreed,
+            count,
+        }))
+    }
+
+    fn plan(&self) -> &prunes::Plan {
+        match self {
+            Swept::Empty(plan) => plan,
+            Swept::Confirmable(sweep) => &sweep.plan,
+        }
+    }
+
+    #[must_use]
+    pub fn repository_name(&self) -> &str {
+        self.plan().repository_name()
+    }
+
+    #[must_use]
+    pub fn lines(&self, size: PanelSize) -> Vec<Line<'static>> {
+        swept_lines(self.plan(), size.columns, size.rows)
+    }
+}
+
+impl ConfirmableSweep {
+    #[must_use]
+    pub fn confirm(self) -> StartWait {
+        StartWait(StartWaitKind::Pruning {
+            dir: self.dir,
+            repository: self.plan.repository_name().to_owned(),
+            agreed: self.agreed,
+            count: self.count,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum WaitPruned {
+    Changed(Swept),
+    Done(Done),
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StartWait(StartWaitKind);
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartWaitKind {
+    Sweeping {
+        dir: Dir,
+    },
+    Pruning {
+        dir: Dir,
+        repository: String,
+        agreed: BTreeSet<prunes::Deleting>,
+        count: NonZeroUsize,
+    },
+    Reading {
+        last: Last,
+        beside: Beside,
+        terminal: TerminalKey,
+        ended: Ended,
+    },
+    Fetching {
+        resolves: Resolves,
+        page: PullPage,
+    },
+    Rebasing {
+        resolves: Resolves,
+        dir: Dir,
+        branch: Said,
+    },
+}
+
+impl StartWait {
+    #[must_use]
+    pub fn into_parts(self) -> (Wait, WaitingWants) {
+        match self.0 {
+            StartWaitKind::Sweeping { dir } => (
+                Wait(WaitKind::Sweeping { dir: dir.clone() }),
+                WaitingWants::Prunes { dir },
+            ),
+            StartWaitKind::Pruning {
+                dir,
+                repository,
+                agreed,
+                count,
+            } => (
+                Wait(WaitKind::Pruning {
+                    dir: dir.clone(),
+                    repository,
+                    count,
+                }),
+                WaitingWants::Prune { dir, agreed },
+            ),
+            StartWaitKind::Reading {
+                last,
+                beside,
+                terminal,
+                ended,
+            } => {
+                let wants = WaitingWants::Printed {
+                    session: beside.session.clone(),
+                    terminal,
+                    ended: ended.clone(),
+                };
+                (
+                    Wait(WaitKind::Reading {
+                        last,
+                        beside,
+                        ended,
+                    }),
+                    wants,
+                )
+            }
+            StartWaitKind::Fetching { resolves, page } => {
+                let wants = WaitingWants::Checks { page: page.clone() };
+                (Wait(WaitKind::Fetching { resolves, page }), wants)
+            }
+            StartWaitKind::Rebasing {
+                resolves,
+                dir,
+                branch,
+            } => {
+                let wants = WaitingWants::Rebase {
+                    dir,
+                    branch: branch.clone(),
+                };
+                (Wait(WaitKind::Rebasing { resolves, branch }), wants)
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Wait(WaitKind);
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitKind {
+    Sweeping {
+        dir: Dir,
+    },
+    Pruning {
+        dir: Dir,
+        repository: String,
+        count: NonZeroUsize,
+    },
+    Reading {
+        last: Last,
+        beside: Beside,
+        ended: Ended,
+    },
+    Fetching {
+        resolves: Resolves,
+        page: PullPage,
+    },
+    Rebasing {
+        resolves: Resolves,
+        branch: Said,
+    },
+}
+
+impl Wait {
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        match &self.0 {
+            WaitKind::Sweeping { .. } | WaitKind::Pruning { .. } => "Delete merged",
+            WaitKind::Reading {
+                last: Last::Fix, ..
+            } => "Fix last",
+            WaitKind::Reading {
+                last: Last::Explain,
+                ..
+            } => "Explain last",
+            WaitKind::Fetching { .. } => "Fix checks",
+            WaitKind::Rebasing { .. } => "Rebase",
+        }
+    }
+
+    #[must_use]
+    pub fn doing(&self, context: &Context) -> String {
+        match &self.0 {
+            WaitKind::Sweeping { .. } => sweeping(context.repository_name()),
+            WaitKind::Pruning { count, .. } => pruning(*count),
+            WaitKind::Reading { ended, .. } => reading(ended),
+            WaitKind::Fetching { page, .. } => fetching(page),
+            WaitKind::Rebasing { branch, .. } => rebasing(branch),
+        }
+    }
+
+    #[must_use]
+    pub fn right<'a>(&'a self, context: &'a Context) -> Option<&'a str> {
+        match &self.0 {
+            WaitKind::Sweeping { .. } => Some(context.repository_name()),
+            WaitKind::Pruning { repository, .. } => Some(repository.as_str()),
+            WaitKind::Reading { .. } | WaitKind::Fetching { .. } | WaitKind::Rebasing { .. } => {
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_mutating(&self) -> bool {
+        matches!(self.0, WaitKind::Pruning { .. } | WaitKind::Rebasing { .. })
+    }
+
+    #[must_use]
+    pub fn into_waiting_menu(self, number: MenuId, context: Context, agent: Picked) -> WaitingMenu {
+        let keys = Keys::new(&context, agent);
+        WaitingMenu {
+            number,
+            context,
+            keys,
+            skills_asked: None,
+            wait: self,
+        }
+    }
+
+    pub fn finish_prunes(self, plan: Result<prunes::Plan, String>) -> Result<Swept, String> {
+        let WaitKind::Sweeping { dir } = self.0 else {
+            unreachable!("prunes event routed to a non-sweeping wait");
+        };
+        match plan {
+            Ok(plan) => Swept::from_plan(dir, plan),
+            Err(why) => Err(format!("menu: nothing deleted: {why}")),
+        }
+    }
+
+    #[must_use]
+    pub fn finish_pruned(self, pruned: Result<prunes::Pruned, prunes::Unpruned>) -> WaitPruned {
+        let WaitKind::Pruning { dir, .. } = self.0 else {
+            unreachable!("pruned event routed to a non-pruning wait");
+        };
+        match pruned {
+            Ok(prunes::Pruned::Changed(plan)) => match Swept::from_plan(dir, plan) {
+                Ok(swept) => WaitPruned::Changed(swept),
+                Err(why) => WaitPruned::Failed(why),
+            },
+            Ok(prunes::Pruned::Went(outcomes)) => {
+                let done = match prune::note(&outcomes) {
+                    Some(note) => Done::Warned(note),
+                    None => Done::Nothing,
+                };
+                WaitPruned::Done(done)
+            }
+            Err(prunes::Unpruned::Refused(why)) => {
+                WaitPruned::Failed(format!("menu: nothing deleted: {why}"))
+            }
+            Err(prunes::Unpruned::InDoubt(why)) => {
+                WaitPruned::Failed(format!("menu: it may have deleted some worktrees: {why}"))
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn finish_printed(
+        self,
+        printed: Result<Printed, String>,
+        on: &Machine,
+        harness: Harness,
+        ran_in: impl FnOnce(&Machine, &Listed, TerminalKey) -> Ran,
+    ) -> Done {
+        let WaitKind::Reading {
+            last,
+            beside,
+            ended,
+        } = self.0
+        else {
+            unreachable!("printed event routed to a non-reading wait");
+        };
+        let current = ran_in(on, &beside.session, beside.view.key());
+        finish_printed(on, harness, last, beside, &ended, printed, &current)
+    }
+
+    #[must_use]
+    pub fn finish_checks(
+        self,
+        checks: Result<Failing, String>,
+        on: &Machine,
+        harness: Harness,
+    ) -> Done {
+        let WaitKind::Fetching { resolves, page } = self.0 else {
+            unreachable!("checks event routed to a non-fetching wait");
+        };
+        finish_checks(on, harness, resolves, &page, checks)
+    }
+
+    #[must_use]
+    pub fn finish_rebased(
+        self,
+        rebased: Result<Rebased, Unrebased>,
+        on: &Machine,
+        harness: Harness,
+    ) -> Done {
+        let WaitKind::Rebasing { resolves, branch } = self.0 else {
+            unreachable!("rebased event routed to a non-rebasing wait");
+        };
+        finish_rebased(on, harness, resolves, &branch, rebased)
+    }
+}
+
 #[derive(Debug)]
 pub enum ChainOffer {
     Chain(Box<Chain>),
@@ -1062,6 +1402,12 @@ pub enum ChainOffer {
         dir: Dir,
         ask: skills::AskId,
     },
+    Close {
+        on: Machine,
+        session: Listed,
+        scope: Scope,
+    },
+    Wait(Box<StartWait>),
     Refused(String),
     None,
 }
@@ -1337,11 +1683,57 @@ impl Chain {
                 on: on.clone(),
                 aimed: ChainTarget::Palette,
             })),
+            Offer::CloseView(at) => ChainOffer::Close {
+                on: on.clone(),
+                session: at.listed().clone(),
+                scope: Scope::View(at.view_key()),
+            },
+            Offer::CloseWorktree(row) => ChainOffer::Close {
+                on: on.clone(),
+                session: row.place.project.listed().clone(),
+                scope: Scope::Worktree(row.place.worktree),
+            },
+            Offer::CloseProject(listed) => ChainOffer::Close {
+                on: on.clone(),
+                session: (*listed).clone(),
+                scope: Scope::Project,
+            },
+            Offer::DeleteMerged(dir) => {
+                ChainOffer::Wait(Box::new(StartWait(StartWaitKind::Sweeping {
+                    dir: dir.clone(),
+                })))
+            }
+            Offer::Last(row, terminal, ran, last) => match row.ended(*terminal, ran) {
+                Ok((beside, ended)) => {
+                    ChainOffer::Wait(Box::new(StartWait(StartWaitKind::Reading {
+                        last: *last,
+                        beside,
+                        terminal: *terminal,
+                        ended,
+                    })))
+                }
+                Err(why) => ChainOffer::Refused(why),
+            },
+            Offer::FixChecks(where_in) => match resolve_checks(*where_in) {
+                Ok((resolves, page)) => {
+                    ChainOffer::Wait(Box::new(StartWait(StartWaitKind::Fetching {
+                        resolves,
+                        page,
+                    })))
+                }
+                Err(why) => ChainOffer::Refused(why),
+            },
+            Offer::Rebase(rebases) => {
+                let (resolves, dir, branch) = rebases.asked();
+                ChainOffer::Wait(Box::new(StartWait(StartWaitKind::Rebasing {
+                    resolves,
+                    dir,
+                    branch,
+                })))
+            }
             Offer::FlowStartPr { .. }
             | Offer::FlowControl(..)
             | Offer::Skill(..)
-            | Offer::Last(..)
-            | Offer::FixChecks(_)
             | Offer::OpenTerminal(_)
             | Offer::NewAgent(_)
             | Offer::SleepView(_)
@@ -1350,12 +1742,7 @@ impl Chain {
             | Offer::NewReview(..)
             | Offer::DiffPanel(_)
             | Offer::Arrange(..)
-            | Offer::CloseView(_)
-            | Offer::CloseWorktree(_)
-            | Offer::CloseProject(_)
             | Offer::ForgetMachine(_)
-            | Offer::DeleteMerged(_)
-            | Offer::Rebase(_)
             | Offer::OpenWorktree(_)
             | Offer::OpenPull(_)
             | Offer::YankPull(_)
@@ -1649,9 +2036,27 @@ enum SkillsIn<'t> {
     Worktree(&'t WorktreeRow),
 }
 
+#[derive(Clone, Copy)]
 enum ChecksIn<'t> {
     View(ViewAt<'t>),
     Worktree(&'t WorktreeRow),
+}
+
+fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String> {
+    match where_in {
+        ChecksIn::View(at) => at.view.folder().and_then(|folder| {
+            let pull_request = folder
+                .pull_request
+                .as_ref()
+                .or(at.worktree.pull_request.as_ref());
+            let page = open_pull_page(pull_request, &view_named(at.view_key()))?;
+            Ok((Resolves::Beside(at.beside()), page))
+        }),
+        ChecksIn::Worktree(worktree) => {
+            open_pull_page(worktree.pull_request.as_ref(), &worktree.name)
+                .map(|page| (Resolves::In(worktree.place.worktree), page))
+        }
+    }
 }
 
 enum Offer<'t> {
@@ -1838,6 +2243,18 @@ impl Context {
     #[must_use]
     pub fn focus(&self) -> &Focus {
         &self.focus
+    }
+
+    pub fn reran(&mut self, ran: Ran) {
+        if let Focus::View { view, .. } = &mut self.focus {
+            view.ran = ran;
+        }
+    }
+
+    pub fn refresh_ran(&mut self, lookup: impl FnOnce(&Machine, &Listed, TerminalKey) -> Ran) {
+        if let Focus::View { worktree, view, .. } = &mut self.focus {
+            view.ran = lookup(&self.machine, worktree.place.project.listed(), view.key);
+        }
     }
 
     #[must_use]
@@ -2521,15 +2938,17 @@ impl Resolves {
 }
 
 impl Rebases<'_> {
-    fn asked(self) -> (Resolves, Dir, Said) {
+    fn asked(&self) -> (Resolves, Dir, Said) {
         match self {
-            Rebases::View(beside, dir, branch) => {
-                (Resolves::Beside(beside), dir.clone(), branch.clone())
-            }
+            Rebases::View(beside, dir, branch) => (
+                Resolves::Beside(beside.clone()),
+                (*dir).clone(),
+                (*branch).clone(),
+            ),
             Rebases::Worktree(row, branch) => (
                 Resolves::In(row.place.worktree),
                 row.folder.clone(),
-                branch.clone(),
+                (*branch).clone(),
             ),
         }
     }
@@ -2785,6 +3204,7 @@ pub enum Done {
         control: FlowControl,
     },
     Said(String),
+    Warned(String),
     Rename(Machine, Rename),
     SleepView(Machine, ViewId),
     WakeView(Machine, ViewId),
@@ -2917,7 +3337,9 @@ impl PlanningMenu {
 pub struct WaitingMenu {
     number: MenuId,
     context: Context,
-    stage: WaitingStage,
+    keys: Keys,
+    skills_asked: Option<skills::AskId>,
+    wait: Wait,
 }
 
 pub struct MakingMenu {
@@ -3003,36 +3425,6 @@ enum InteractiveStage {
     Skills {
         keys: Keys,
         skills: SkillsChain,
-    },
-}
-
-enum WaitingStage {
-    Sweeping {
-        keys: Keys,
-        dir: Dir,
-        skills_asked: Option<skills::AskId>,
-    },
-    Pruning {
-        keys: Keys,
-        dir: Dir,
-        count: usize,
-        skills_asked: Option<skills::AskId>,
-    },
-    Reading {
-        keys: Keys,
-        last: Last,
-        beside: Beside,
-        ended: Ended,
-    },
-    Fetching {
-        keys: Keys,
-        resolves: Resolves,
-        page: PullPage,
-    },
-    Rebasing {
-        keys: Keys,
-        resolves: Resolves,
-        branch: Said,
     },
 }
 
@@ -3209,12 +3601,15 @@ impl InteractiveMenu {
                 wants,
             )
         };
-        let pending = |stage: WaitingStage, wants: WaitingWants| {
+        let pending = |keys: Keys, start: StartWait, skills_asked: Option<skills::AskId>| {
+            let (wait, wants) = start.into_parts();
             InteractiveDid::Waiting(
                 WaitingMenu {
                     number,
                     context: context.clone(),
-                    stage,
+                    keys,
+                    skills_asked,
+                    wait,
                 },
                 wants,
             )
@@ -3257,55 +3652,26 @@ impl InteractiveMenu {
                 }
             }
             Offer::Last(row, terminal, ran, last) => match row.ended(terminal, ran) {
-                Ok((beside, ended)) => {
-                    let session = beside.session.clone();
-                    let wants = WaitingWants::Printed {
-                        session,
+                Ok((beside, ended)) => pending(
+                    keys,
+                    StartWait(StartWaitKind::Reading {
+                        last,
+                        beside,
                         terminal,
-                        ended: ended.clone(),
-                    };
-                    pending(
-                        WaitingStage::Reading {
-                            keys,
-                            last,
-                            beside,
-                            ended,
-                        },
-                        wants,
-                    )
-                }
+                        ended,
+                    }),
+                    None,
+                ),
                 Err(reason) => wrong(reason),
             },
-            Offer::FixChecks(where_in) => {
-                let resolved = match where_in {
-                    ChecksIn::View(at) => at.view.folder().and_then(|folder| {
-                        let pull_request = folder
-                            .pull_request
-                            .as_ref()
-                            .or(at.worktree.pull_request.as_ref());
-                        let page = open_pull_page(pull_request, &view_named(at.view_key()))?;
-                        Ok((Resolves::Beside(at.beside()), page))
-                    }),
-                    ChecksIn::Worktree(worktree) => {
-                        open_pull_page(worktree.pull_request.as_ref(), &worktree.name)
-                            .map(|page| (Resolves::In(worktree.place.worktree), page))
-                    }
-                };
-                match resolved {
-                    Ok((target, page)) => {
-                        let wants = WaitingWants::Checks { page: page.clone() };
-                        pending(
-                            WaitingStage::Fetching {
-                                keys,
-                                resolves: target,
-                                page,
-                            },
-                            wants,
-                        )
-                    }
-                    Err(reason) => wrong(reason),
-                }
-            }
+            Offer::FixChecks(where_in) => match resolve_checks(where_in) {
+                Ok((resolves, page)) => pending(
+                    keys,
+                    StartWait(StartWaitKind::Fetching { resolves, page }),
+                    None,
+                ),
+                Err(reason) => wrong(reason),
+            },
             Offer::OpenTerminal(place) => {
                 InteractiveDid::Closed(place.resolves().open(context.machine(), Opens::Shell))
             }
@@ -3423,30 +3789,21 @@ impl InteractiveMenu {
             Offer::ForgetMachine(destination) => {
                 InteractiveDid::Closed(Done::Forget(destination.clone()))
             }
-            Offer::DeleteMerged(dir) => {
-                let wants = WaitingWants::Prunes { dir: dir.clone() };
-                pending(
-                    WaitingStage::Sweeping {
-                        keys,
-                        dir,
-                        skills_asked,
-                    },
-                    wants,
-                )
-            }
+            Offer::DeleteMerged(dir) => pending(
+                keys,
+                StartWait(StartWaitKind::Sweeping { dir }),
+                skills_asked,
+            ),
             Offer::Rebase(rebases) => {
                 let (resolves, dir, branch) = rebases.asked();
-                let wants = WaitingWants::Rebase {
-                    dir,
-                    branch: branch.clone(),
-                };
                 pending(
-                    WaitingStage::Rebasing {
-                        keys,
+                    keys,
+                    StartWait(StartWaitKind::Rebasing {
                         resolves,
+                        dir,
                         branch,
-                    },
-                    wants,
+                    }),
+                    None,
                 )
             }
             Offer::Brief(briefed) => InteractiveDid::Closed(Done::Brief(briefed)),
@@ -3481,12 +3838,15 @@ impl InteractiveMenu {
                 wants,
             )
         };
-        let pending = |stage: WaitingStage, wants: WaitingWants| {
+        let pending = |keys: Keys, start: StartWait, skills_asked: Option<skills::AskId>| {
+            let (wait, wants) = start.into_parts();
             InteractiveDid::Waiting(
                 WaitingMenu {
                     number,
                     context: context.clone(),
-                    stage,
+                    keys,
+                    skills_asked,
+                    wait,
                 },
                 wants,
             )
@@ -3612,18 +3972,18 @@ impl InteractiveMenu {
             InteractiveStage::Swept { keys, dir, plan } => {
                 match answer(key, Some(yes_key(Action::DeleteMerged))) {
                     Answer::Yes if !plan.goes.is_empty() => {
-                        let wants = WaitingWants::Prune {
-                            dir: dir.clone(),
-                            agreed: plan.deletes(),
-                        };
+                        let agreed = plan.deletes();
+                        let count = NonZeroUsize::new(agreed.len())
+                            .expect("non-empty prune plan has at least one deletion");
                         pending(
-                            WaitingStage::Pruning {
-                                keys,
+                            keys,
+                            StartWait(StartWaitKind::Pruning {
                                 dir,
-                                count: plan.goes.len(),
-                                skills_asked,
-                            },
-                            wants,
+                                repository: plan.repository_name().to_owned(),
+                                agreed,
+                                count,
+                            }),
+                            skills_asked,
                         )
                     }
                     Answer::Back => stays(
@@ -3674,9 +4034,7 @@ impl InteractiveMenu {
     }
 
     pub fn reran(&mut self, ran: Ran) {
-        if let Focus::View { view, .. } = &mut self.context.focus {
-            view.ran = ran;
-        }
+        self.context.reran(ran);
     }
 
     pub fn found(
@@ -3887,140 +4245,111 @@ impl WaitingMenu {
     #[cfg(test)]
     #[must_use]
     pub fn pruning(&self) -> bool {
-        matches!(self.stage, WaitingStage::Pruning { .. })
+        matches!(self.wait.0, WaitKind::Pruning { .. })
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn reading(&self) -> bool {
-        matches!(self.stage, WaitingStage::Reading { .. })
+        matches!(self.wait.0, WaitKind::Reading { .. })
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn rebasing(&self) -> bool {
-        matches!(self.stage, WaitingStage::Rebasing { .. })
+        matches!(self.wait.0, WaitKind::Rebasing { .. })
     }
 
     pub fn into_sweeping(self) -> Result<SweepingMenu, Self> {
-        match self.stage {
-            WaitingStage::Sweeping {
-                keys,
-                dir,
-                skills_asked,
-            } => Ok(SweepingMenu {
+        match self.wait.0 {
+            WaitKind::Sweeping { dir } => Ok(SweepingMenu {
                 number: self.number,
                 context: self.context,
-                keys,
+                keys: self.keys,
                 dir,
-                skills_asked,
+                skills_asked: self.skills_asked,
             }),
-            stage => Err(WaitingMenu {
-                number: self.number,
-                context: self.context,
-                stage,
+            kind => Err(WaitingMenu {
+                wait: Wait(kind),
+                ..self
             }),
         }
     }
 
     pub fn into_pruning(self) -> Result<PruningMenu, Self> {
-        match self.stage {
-            WaitingStage::Pruning {
-                keys,
-                dir,
-                skills_asked,
-                ..
-            } => Ok(PruningMenu {
+        match self.wait.0 {
+            WaitKind::Pruning { dir, .. } => Ok(PruningMenu {
                 number: self.number,
                 context: self.context,
-                keys,
+                keys: self.keys,
                 dir,
-                skills_asked,
+                skills_asked: self.skills_asked,
             }),
-            stage => Err(WaitingMenu {
-                number: self.number,
-                context: self.context,
-                stage,
+            kind => Err(WaitingMenu {
+                wait: Wait(kind),
+                ..self
             }),
         }
     }
 
     pub fn into_reading(self) -> Result<ReadingMenu, Self> {
-        match self.stage {
-            WaitingStage::Reading {
-                keys,
+        match self.wait.0 {
+            WaitKind::Reading {
                 last,
                 beside,
                 ended,
             } => Ok(ReadingMenu {
                 context: self.context,
-                keys,
+                keys: self.keys,
                 last,
                 beside,
                 ended,
             }),
-            stage => Err(WaitingMenu {
-                number: self.number,
-                context: self.context,
-                stage,
+            kind => Err(WaitingMenu {
+                wait: Wait(kind),
+                ..self
             }),
         }
     }
 
     pub fn into_fetching(self) -> Result<FetchingMenu, Self> {
-        match self.stage {
-            WaitingStage::Fetching {
-                keys,
-                resolves,
-                page,
-            } => Ok(FetchingMenu {
+        match self.wait.0 {
+            WaitKind::Fetching { resolves, page } => Ok(FetchingMenu {
                 context: self.context,
-                keys,
+                keys: self.keys,
                 resolves,
                 page,
             }),
-            stage => Err(WaitingMenu {
-                number: self.number,
-                context: self.context,
-                stage,
+            kind => Err(WaitingMenu {
+                wait: Wait(kind),
+                ..self
             }),
         }
     }
 
     pub fn into_rebasing(self) -> Result<RebasingMenu, Self> {
-        match self.stage {
-            WaitingStage::Rebasing {
-                keys,
-                resolves,
-                branch,
-            } => Ok(RebasingMenu {
+        match self.wait.0 {
+            WaitKind::Rebasing { resolves, branch } => Ok(RebasingMenu {
                 context: self.context,
-                keys,
+                keys: self.keys,
                 resolves,
                 branch,
             }),
-            stage => Err(WaitingMenu {
-                number: self.number,
-                context: self.context,
-                stage,
+            kind => Err(WaitingMenu {
+                wait: Wait(kind),
+                ..self
             }),
         }
     }
 
     #[must_use]
     pub fn doing(&self) -> String {
-        match &self.stage {
-            WaitingStage::Sweeping { .. } => sweeping(self.context.repository_name()),
-            WaitingStage::Pruning { count, .. } => pruning(*count),
-            WaitingStage::Reading { ended, .. } => reading(ended),
-            WaitingStage::Fetching { page, .. } => fetching(page),
-            WaitingStage::Rebasing { branch, .. } => rebasing(branch),
-        }
+        self.wait.doing(&self.context)
     }
 
     #[must_use]
     pub fn turning(&self) -> bool {
-        !matches!(self.stage, WaitingStage::Reading { .. })
+        !matches!(self.wait.0, WaitKind::Reading { .. })
     }
 
     #[must_use]
@@ -4050,24 +4379,27 @@ impl WaitingMenu {
             .context
             .cwd()
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
-        let (title, right, body, (footer, keys)) = match &self.stage {
-            WaitingStage::Reading { keys, .. } => {
-                return shown_keys(keys, false, right, width);
+        let (title, right, body, (footer, keys)) = match &self.wait.0 {
+            WaitKind::Reading { .. } => {
+                return shown_keys(&self.keys, false, right, width);
             }
-            WaitingStage::Sweeping { keys, .. } | WaitingStage::Pruning { keys, .. } => {
-                let repository = self.context.repository_name();
+            WaitKind::Sweeping { .. } | WaitKind::Pruning { .. } => {
+                let repository = self
+                    .wait
+                    .right(&self.context)
+                    .unwrap_or_else(|| self.context.repository_name());
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
-                    title(keys),
+                    title(&self.keys),
                     repository.to_owned(),
                     body,
                     keyed(width, &[(Hint::Esc, "Close")]),
                 )
             }
-            WaitingStage::Fetching { keys, .. } | WaitingStage::Rebasing { keys, .. } => {
+            WaitKind::Fetching { .. } | WaitKind::Rebasing { .. } => {
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
-                    title(keys),
+                    title(&self.keys),
                     right,
                     body,
                     keyed(width, &[(Hint::Esc, "Close")]),
@@ -4147,33 +4479,18 @@ impl ReadingMenu {
             context,
             keys,
             last,
-            beside: Beside { session, view, .. },
+            beside,
             ended,
         } = self;
-        let printed = match printed {
-            Ok(printed) => printed,
-            Err(why) => {
-                return Done::Wrong(format!("menu: what terminal {view} printed: {why}"));
-            }
-        };
-        if !matches!(current, Ran::Ended(now) if *now == ended) {
-            return Done::Wrong(format!(
-                "menu: terminal {view}'s shell went on as lune read what `{}` printed; ask again",
-                ended.command.as_str()
-            ));
-        }
-        let prompt = printed::prompt(&printed, last.asks(), &ended);
-        let files: Vec<&str> = printed.file().into_iter().collect();
-        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
-            Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
-        };
-        Done::Open {
-            on: context.machine().clone(),
-            session,
-            view,
-            opens,
-        }
+        finish_printed(
+            context.machine(),
+            keys.agent.harness(),
+            last,
+            beside,
+            &ended,
+            printed,
+            current,
+        )
     }
 }
 
@@ -4186,43 +4503,13 @@ impl FetchingMenu {
             resolves,
             page,
         } = self;
-        let pull = page.number();
-        let failing = match checks {
-            Ok(failing) => failing,
-            Err(why) => {
-                return Done::Wrong(format!("menu: the checks of {pull}: {why}"));
-            }
-        };
-        if failing.failed.is_empty() {
-            let pending = match failing.pending {
-                0 => String::new(),
-                1 => ", and one has yet to end".to_owned(),
-                pending => format!(", and {pending} have yet to end"),
-            };
-            return Done::Wrong(format!(
-                "menu: no check failed on the head of {pull}{pending}"
-            ));
-        }
-        let prompt = checks::prompt(&page, &failing);
-        let files = checks::files(&failing);
-        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
-            Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("the checks of {pull}"), &why),
-        };
-        let on = context.machine().clone();
-        match resolves {
-            Resolves::Beside(Beside { session, view, .. }) => Done::Open {
-                on,
-                session,
-                view,
-                opens,
-            },
-            Resolves::In(worktree) => Done::OpenIn {
-                on,
-                worktree,
-                opens,
-            },
-        }
+        finish_checks(
+            context.machine(),
+            keys.agent.harness(),
+            resolves,
+            &page,
+            checks,
+        )
     }
 }
 
@@ -4235,38 +4522,135 @@ impl RebasingMenu {
             resolves,
             branch,
         } = self;
-        let rebased = match rebased {
-            Ok(rebased) => rebased,
-            Err(Unrebased::Refused(why)) => {
-                return Done::Wrong(format!("menu: {branch}: {why}"));
-            }
-            Err(Unrebased::InDoubt(why)) => {
-                let why = format!("menu: {branch}: {}: {why}", rebase::IN_DOUBT);
-                return Done::Wrong(why);
-            }
-        };
-        let Came::Stopped(stopped) = &rebased.came else {
-            return Done::Said(format!("menu: {}", rebase::said(&rebased)));
-        };
-        let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
-        let command = match Argv::on_words(keys.agent.harness(), prompt, &[]) {
-            Ok(argv) => argv,
-            Err(why) => return unstarted(branch.as_str(), &why),
-        };
-        let on = context.machine().clone();
-        match resolves {
-            Resolves::Beside(Beside { session, view, .. }) => Done::Open {
-                on,
-                session,
-                view,
-                opens: Opens::Command(command),
-            },
-            Resolves::In(worktree) => Done::OpenIn {
-                on,
-                worktree,
-                opens: Opens::Command(command),
-            },
+        finish_rebased(
+            context.machine(),
+            keys.agent.harness(),
+            resolves,
+            &branch,
+            rebased,
+        )
+    }
+}
+
+fn finish_printed(
+    on: &Machine,
+    harness: Harness,
+    last: Last,
+    Beside { session, view, .. }: Beside,
+    ended: &Ended,
+    printed: Result<Printed, String>,
+    current: &Ran,
+) -> Done {
+    let printed = match printed {
+        Ok(printed) => printed,
+        Err(why) => {
+            return Done::Wrong(format!("menu: what terminal {view} printed: {why}"));
         }
+    };
+    if !matches!(current, Ran::Ended(now) if now == ended) {
+        return Done::Wrong(format!(
+            "menu: terminal {view}'s shell went on as lune read what `{}` printed; ask again",
+            ended.command.as_str()
+        ));
+    }
+    let prompt = printed::prompt(&printed, last.asks(), ended);
+    let files: Vec<&str> = printed.file().into_iter().collect();
+    let opens = match Argv::on_words(harness, prompt, &files) {
+        Ok(argv) => Opens::Command(argv),
+        Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
+    };
+    Done::Open {
+        on: on.clone(),
+        session,
+        view,
+        opens,
+    }
+}
+
+fn finish_checks(
+    on: &Machine,
+    harness: Harness,
+    resolves: Resolves,
+    page: &PullPage,
+    checks: Result<Failing, String>,
+) -> Done {
+    let pull = page.number();
+    let failing = match checks {
+        Ok(failing) => failing,
+        Err(why) => {
+            return Done::Wrong(format!("menu: the checks of {pull}: {why}"));
+        }
+    };
+    if failing.failed.is_empty() {
+        let pending = match failing.pending {
+            0 => String::new(),
+            1 => ", and one has yet to end".to_owned(),
+            pending => format!(", and {pending} have yet to end"),
+        };
+        return Done::Wrong(format!(
+            "menu: no check failed on the head of {pull}{pending}"
+        ));
+    }
+    let prompt = checks::prompt(page, &failing);
+    let files = checks::files(&failing);
+    let opens = match Argv::on_words(harness, prompt, &files) {
+        Ok(argv) => Opens::Command(argv),
+        Err(why) => return unstarted(format!("the checks of {pull}"), &why),
+    };
+    let on = on.clone();
+    match resolves {
+        Resolves::Beside(Beside { session, view, .. }) => Done::Open {
+            on,
+            session,
+            view,
+            opens,
+        },
+        Resolves::In(worktree) => Done::OpenIn {
+            on,
+            worktree,
+            opens,
+        },
+    }
+}
+
+fn finish_rebased(
+    on: &Machine,
+    harness: Harness,
+    resolves: Resolves,
+    branch: &Said,
+    rebased: Result<Rebased, Unrebased>,
+) -> Done {
+    let rebased = match rebased {
+        Ok(rebased) => rebased,
+        Err(Unrebased::Refused(why)) => {
+            return Done::Wrong(format!("menu: {branch}: {why}"));
+        }
+        Err(Unrebased::InDoubt(why)) => {
+            let why = format!("menu: {branch}: {}: {why}", rebase::IN_DOUBT);
+            return Done::Wrong(why);
+        }
+    };
+    let Came::Stopped(stopped) = &rebased.came else {
+        return Done::Said(format!("menu: {}", rebase::said(&rebased)));
+    };
+    let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
+    let command = match Argv::on_words(harness, prompt, &[]) {
+        Ok(argv) => argv,
+        Err(why) => return unstarted(branch.as_str(), &why),
+    };
+    let on = on.clone();
+    match resolves {
+        Resolves::Beside(Beside { session, view, .. }) => Done::Open {
+            on,
+            session,
+            view,
+            opens: Opens::Command(command),
+        },
+        Resolves::In(worktree) => Done::OpenIn {
+            on,
+            worktree,
+            opens: Opens::Command(command),
+        },
     }
 }
 
@@ -4871,8 +5255,8 @@ fn sweeping(repository: &str) -> String {
     format!("Asking gh about the worktrees of {repository}…")
 }
 
-fn pruning(count: usize) -> String {
-    format!("Deleting {}…", merged_worktrees(count))
+fn pruning(count: NonZeroUsize) -> String {
+    format!("Deleting {}…", merged_worktrees(count.get()))
 }
 
 fn reading(ended: &Ended) -> String {
@@ -9301,5 +9685,88 @@ mod tests {
             did,
             InteractiveDid::Closed(Done::WakeView(Machine::Local, id)) if id == terminal()
         ));
+    }
+
+    #[test]
+    fn every_unchained_palette_action_completes_without_opening_a_menu_box() {
+        let project_dir = directory("/w/lune");
+        let pr = PullRequest {
+            page: PullPage::parse("https://github.com/lorenzolfm/lune/pull/42").unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        let mut worktree = worktree_row_data();
+        worktree.branch = Some(said("fix"));
+        worktree.repository = Some("/w/lune".to_owned());
+        worktree.pull_request = Some(pr.clone());
+
+        let mut view = row_ran(Ran::Ended(cargo_test()));
+        let shelved = view.shelved.as_mut().unwrap();
+        shelved.has_agent = true;
+        shelved.folder.branch = Some(said("fix"));
+        shelved.folder.repository = Some("/w/lune".to_owned());
+        shelved.folder.pull_request = Some(pr);
+
+        let remote = Machine::Remote("me@vps".parse().unwrap());
+        let project_target = ProjectTarget {
+            project: ProjectRow::new("lune", 1),
+            dir: project_dir.clone(),
+        };
+        let contexts = [
+            Context::of_machine(Machine::Local, Origin::Views),
+            Context::of_machine(remote, Origin::Sidebar),
+            Context::of_project(Machine::Local, project_target, Origin::Views),
+            Context::of_worktree(
+                Machine::Local,
+                project_dir.clone(),
+                worktree.clone(),
+                Origin::Views,
+            ),
+            Context::of_view(
+                Machine::Local,
+                project_dir.clone(),
+                worktree.clone(),
+                view,
+                Origin::Views,
+            ),
+            Context::of_sleeping(
+                Machine::Local,
+                project_dir,
+                worktree,
+                terminal(),
+                Origin::Sidebar,
+            ),
+        ];
+
+        for context in &contexts {
+            for action in Action::ALL {
+                if !context.fits(action) || action.shortcut().is_some() {
+                    continue;
+                }
+                let mut skills_asked = None;
+                let offer = Chain::of(context, action, Harness::ClaudeCode, || {
+                    skills::AskId::bump(&mut skills_asked)
+                });
+                if !matches!(offer, ChainOffer::None) {
+                    continue;
+                }
+                let did = Menu::acting(
+                    MenuId::first(),
+                    context,
+                    action,
+                    Picked::ByYou(Harness::ClaudeCode),
+                    Begun::Menu,
+                );
+                assert!(
+                    matches!(did, InteractiveDid::Closed(_) | InteractiveDid::Unread(..)),
+                    "palette action {action:?} in {:?} escaped into a menu box",
+                    context.focus()
+                );
+            }
+        }
     }
 }
