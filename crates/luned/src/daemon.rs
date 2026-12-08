@@ -38,6 +38,7 @@ use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status, Streaming};
 use tower::layer::layer_fn;
 
+use crate::ack::{self, Inspection as AckInspection, Submission as AckSubmission, Unposted};
 use crate::answers::{self, Answer, Runs};
 use crate::api::change_projects_request::{self, AddWorktree, Join};
 use crate::api::clone_repository_response::Landed as ClonedLanded;
@@ -54,19 +55,20 @@ use crate::api::{
     CloseForwardResponse, ControlFlowRequest, CreateIssueRequest, DraftIssueRequest,
     DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest,
     HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
-    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse,
-    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
-    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
-    ListFlowsResponse, ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
+    InspectPullAckRequest, InspectPullAckResponse, IssueRepositoriesRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
+    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+    ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListListeningPortsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
     ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
     MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    WaitingRequest, WaitingResponse,
+    PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse, PrunesRequest,
+    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -1466,6 +1468,51 @@ impl Daemon for Host {
         .await?
         .map_err(PreconditionFailed::new)?;
         Ok(Response::new(listed.answer()))
+    }
+
+    type InspectPullAckStream = Counted<Result<InspectPullAckResponse, Status>>;
+
+    async fn inspect_pull_ack(
+        &self,
+        request: Request<InspectPullAckRequest>,
+    ) -> Result<Response<Self::InspectPullAckStream>, Status> {
+        let (on, inspection) =
+            AckInspection::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .inspect_pull_ack(inspection.asked(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late_cancellable(move |wanted| {
+            let inspected = inspection.inspect_while(wanted)?;
+            Some(
+                inspected
+                    .map(ack::InspectedAck::answer)
+                    .map_err(PreconditionFailed::new),
+            )
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type PostPullAckStream = Counted<Result<PostPullAckResponse, Status>>;
+
+    async fn post_pull_ack(
+        &self,
+        request: Request<PostPullAckRequest>,
+    ) -> Result<Response<Self::PostPullAckStream>, Status> {
+        let (on, submission) =
+            AckSubmission::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .post_pull_ack(submission.asked(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late(move || Ok::<_, Unposted>(submission.post()?.answer()));
+        Ok(Response::new(self.counted(answer)))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;

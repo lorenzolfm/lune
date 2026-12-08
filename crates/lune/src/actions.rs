@@ -369,6 +369,7 @@ actions! {
     DiffPanel,
     Review,
     ReviewFromLink,
+    AckPull,
     Ask,
     FileIssue,
     IssueFromLink,
@@ -785,6 +786,12 @@ impl Action {
             Action::ReviewFromLink => {
                 sub(Domain::Review, 'l', "From link…", &["url", "pr", "pull"])
             }
+            Action::AckPull => sub(
+                Domain::Review,
+                'a',
+                "ACK",
+                &["utack", "pull", "pr", "commit"],
+            ),
             Action::Ask => leaf(Domain::Ask, "Ask", &["question", "chat"]),
             Action::FileIssue => sub(
                 Domain::Issue,

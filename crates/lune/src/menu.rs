@@ -1762,6 +1762,7 @@ impl Chain {
             | Offer::YankPull(_)
             | Offer::OpenIssue(_)
             | Offer::YankIssue(_)
+            | Offer::AckPull(..)
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
@@ -2101,6 +2102,7 @@ enum Offer<'t> {
     YankPull(Option<&'t PullRequest>),
     OpenIssue(Option<&'t Issue>),
     YankIssue(Option<&'t Issue>),
+    AckPull(&'t PullPage, &'t Dir),
     FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -2532,6 +2534,10 @@ impl Context {
                 kind: LinkKind::Review,
                 from: self.link_dir(),
             }),
+            Action::AckPull => {
+                let (page, dir) = self.open_pull_target()?;
+                Offer::AckPull(page, dir)
+            }
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
             Action::IssueFromLink => Offer::Typed(Typing::Link {
@@ -2710,6 +2716,25 @@ impl Context {
             }
             Focus::Machine | Focus::Project(_) => None,
         }
+    }
+
+    fn open_pull_target(&self) -> Option<(&PullPage, &Dir)> {
+        let (pull_request, dir) = match &self.focus {
+            Focus::View { worktree, view, .. } => {
+                if let Some(folder) = view.cwd()
+                    && let Some(pr) = folder.pull_request.as_ref()
+                {
+                    (pr, &folder.dir)
+                } else {
+                    (worktree.pull_request.as_ref()?, &worktree.folder)
+                }
+            }
+            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                (worktree.pull_request.as_ref()?, &worktree.folder)
+            }
+            Focus::Machine | Focus::Project(_) => return None,
+        };
+        pull_request.is_open().then_some((&pull_request.page, dir))
     }
 
     fn issue(&self) -> Option<&Issue> {
@@ -3159,6 +3184,11 @@ pub enum Done {
     Brief(Briefed),
     Ask(Box<Context>),
     FileIssue(Machine),
+    AckPull {
+        on: Machine,
+        page: PullPage,
+        dir: Dir,
+    },
     Ssh(Destination),
     Forget(Destination),
     Worktree(Machine, ProjectId, Branch),
@@ -3769,6 +3799,11 @@ impl InteractiveMenu {
                 Ok(link) => InteractiveDid::Closed(Done::Copy(link)),
                 Err(reason) => wrong(reason),
             },
+            Offer::AckPull(page, dir) => InteractiveDid::Closed(Done::AckPull {
+                on: context.machine().clone(),
+                page: page.clone(),
+                dir: dir.clone(),
+            }),
             Offer::Shortcut(shortcut) => InteractiveDid::Closed(Done::Shortcut(shortcut)),
             Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => InteractiveDid::Closed(Done::StartFlow {
@@ -6749,6 +6784,22 @@ mod tests {
             terminal(),
             Origin::Sidebar,
         );
+        let mut with_open_pr = worktree_row_data();
+        with_open_pr.pull_request = Some(PullRequest {
+            page: PullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
+            state: State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        });
+        let open_pr_ctx = Context::of_worktree(
+            Machine::Local,
+            directory("/w/lune"),
+            with_open_pr,
+            Origin::Sidebar,
+        );
         let contexts = [
             own_view(),
             view_row(),
@@ -6756,6 +6807,7 @@ mod tests {
             sleeping_view,
             worktree_on(Machine::Local),
             flowing_ctx,
+            open_pr_ctx,
             project_on(Machine::Local),
             Context::of_machine(vps, Origin::Sidebar),
             view_context_arranged(Machine::Local, row(), Some(Arranged::Panes)),
@@ -9793,5 +9845,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn review_ack_is_offered_only_on_a_worktree_with_an_open_pull_request() {
+        let project_dir = directory("/w/lune");
+        let open_pr = PullRequest {
+            page: PullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
+            state: State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        let merged_pr = PullRequest {
+            state: State::Merged,
+            ..open_pr.clone()
+        };
+        let closed_pr = PullRequest {
+            state: State::Closed,
+            ..open_pr.clone()
+        };
+
+        let make_ctx = |pr: Option<PullRequest>| {
+            let mut worktree = worktree_row_data();
+            worktree.folder = directory("/w/lune/feat");
+            worktree.pull_request = pr;
+            Context::of_worktree(
+                Machine::Local,
+                project_dir.clone(),
+                worktree,
+                Origin::Sidebar,
+            )
+        };
+
+        assert!(!make_ctx(None).fits(Action::AckPull));
+        assert!(!make_ctx(Some(merged_pr)).fits(Action::AckPull));
+        assert!(!make_ctx(Some(closed_pr)).fits(Action::AckPull));
+
+        let open_ctx = make_ctx(Some(open_pr.clone()));
+        assert!(open_ctx.fits(Action::AckPull));
+
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            open_ctx,
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        let did = menu.key(&char('a'));
+        assert_eq!(
+            closed(did),
+            Done::AckPull {
+                on: Machine::Local,
+                page: open_pr.page,
+                dir: directory("/w/lune/feat"),
+            }
+        );
     }
 }

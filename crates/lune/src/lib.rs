@@ -1,3 +1,4 @@
+mod ack;
 mod actions;
 mod agents;
 mod agreed;
@@ -57,6 +58,7 @@ mod reach;
 mod rebase;
 mod resume;
 mod review;
+mod review_cli;
 mod screen;
 mod sidebar;
 mod skills;

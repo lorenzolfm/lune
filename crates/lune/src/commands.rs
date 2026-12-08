@@ -31,6 +31,7 @@ use crate::machines::{self, Added};
 use crate::prune;
 use crate::rebase;
 use crate::resume;
+use crate::review_cli;
 use crate::start;
 use crate::terminate;
 
@@ -374,6 +375,23 @@ pub enum Command {
         #[command(subcommand)]
         action: forward_cli::Action,
     },
+    #[command(
+        about = "Review a pull request from its GitHub link. With `--ack`, read its current head \
+                 commit from GitHub, warn if this worktree is on another commit, and post a \
+                 COMMENT review whose last line is `ACK <sha>` or `utACK <sha>` once confirmed"
+    )]
+    Review {
+        #[arg(
+            long,
+            help = "Post an ACK (or utACK) COMMENT review with the pull request's current head commit"
+        )]
+        ack: bool,
+        #[arg(
+            value_name = "PR",
+            help = "The pull request's GitHub link, with or without `https://`"
+        )]
+        link: String,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -487,6 +505,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Review { ack, link } => review_cli::run(link, *ack),
     }
 }
 

@@ -13,15 +13,16 @@ use crate::api::{
     ChangeProjectsResponse, CloneRepositoryRequest, CloseForwardRequest, CloseForwardResponse,
     ControlFlowRequest, CreateIssueRequest, DraftIssueRequest, FileIssueRequest, FlowStateResponse,
     FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, InfoResponse,
-    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest,
-    KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
-    ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListForwardsRequest,
-    ListForwardsResponse, ListGithubRepositoriesRequest, ListListeningPortsRequest,
-    ListListeningPortsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    MakeWorktreeRequest, OpenForwardRequest, OpenForwardResponse, PasteRequest, PruneRequest,
-    PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
-    SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
+    InspectPullAckRequest, IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
+    KeepImageRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+    ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
+    ListListeningPortsRequest, ListListeningPortsResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
+    ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, OpenForwardRequest,
+    OpenForwardResponse, PasteRequest, PostPullAckRequest, PruneRequest, PrunesRequest,
+    ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
+    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, WaitingRequest,
     WaitingResponse,
 };
@@ -107,12 +108,14 @@ impl Daemon for OverTailnet {
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
     type FramesStream = <Host as Daemon>::FramesStream;
     type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
+    type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
     type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
     type KeepImageStream = <Host as Daemon>::KeepImageStream;
     type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
     type ListWorkStream = <Host as Daemon>::ListWorkStream;
     type MakeWorktreeStream = <Host as Daemon>::MakeWorktreeStream;
     type PasteStream = <Host as Daemon>::PasteStream;
+    type PostPullAckStream = <Host as Daemon>::PostPullAckStream;
     type PruneStream = <Host as Daemon>::PruneStream;
     type PrunesStream = <Host as Daemon>::PrunesStream;
     type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
@@ -172,6 +175,20 @@ impl Daemon for OverTailnet {
         request: Request<IssueRepositoriesRequest>,
     ) -> Result<Response<IssueRepositoriesResponse>, Status> {
         Daemon::issue_repositories(&*self.0, request).await
+    }
+
+    async fn inspect_pull_ack(
+        &self,
+        _: Request<InspectPullAckRequest>,
+    ) -> Result<Response<Self::InspectPullAckStream>, Status> {
+        Err(unserved("InspectPullAck").into())
+    }
+
+    async fn post_pull_ack(
+        &self,
+        _: Request<PostPullAckRequest>,
+    ) -> Result<Response<Self::PostPullAckStream>, Status> {
+        Err(unserved("PostPullAck").into())
     }
 
     async fn list_work(
@@ -748,6 +765,20 @@ mod tests {
                         .map(drop),
                 ),
                 (
+                    "InspectPullAck",
+                    device
+                        .inspect_pull_ack(api::InspectPullAckRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "PostPullAck",
+                    device
+                        .post_pull_ack(api::PostPullAckRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
                     "AskReview",
                     device
                         .ask_review(api::AskReviewRequest::default())
@@ -968,15 +999,16 @@ mod tests {
             AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
             ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, CreateIssueRequest,
             DraftIssueRequest, FileIssueRequest, FlowStateResponse, HardwareRequest,
-            HardwareResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
-            KeepChecksRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-            ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-            ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-            ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse,
-            ListWorkRequest, MakeWorktreeRequest, On, PasteRequest, PruneRequest, PrunesRequest,
-            ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-            SetFlowLimitsRequest, SetFlowLimitsResponse, StartFlowRequest, TranscriptEndsRequest,
-            TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+            HardwareResponse, InfoResponse, InspectPullAckRequest, IssueRepositoriesRequest,
+            IssueRepositoriesResponse, KeepChecksRequest, KeepPrintedRequest, KeepPrintedResponse,
+            ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
+            ListFlowsResponse, ListGithubRepositoriesRequest, ListRepositoriesRequest,
+            ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
+            ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, On, PasteRequest,
+            PostPullAckRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
+            ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
+            SetFlowLimitsResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse,
+            WaitingRequest, WaitingResponse,
         };
         use crate::client::Within;
         use crate::mux::own::api::{self as mux, ToViewer, to_viewer};
@@ -996,12 +1028,14 @@ mod tests {
             type FileIssueStream = <Host as Daemon>::FileIssueStream;
             type FramesStream = NeverStream<ToViewer>;
             type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
+            type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
             type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
             type KeepImageStream = <Host as Daemon>::KeepImageStream;
             type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
             type ListWorkStream = <Host as Daemon>::ListWorkStream;
             type MakeWorktreeStream = <Host as Daemon>::MakeWorktreeStream;
             type PasteStream = <Host as Daemon>::PasteStream;
+            type PostPullAckStream = <Host as Daemon>::PostPullAckStream;
             type PruneStream = <Host as Daemon>::PruneStream;
             type PrunesStream = <Host as Daemon>::PrunesStream;
             type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
@@ -1079,6 +1113,18 @@ mod tests {
                 &self,
                 _: Request<IssueRepositoriesRequest>,
             ) -> Result<Response<IssueRepositoriesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn inspect_pull_ack(
+                &self,
+                _: Request<InspectPullAckRequest>,
+            ) -> Result<Response<Self::InspectPullAckStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn post_pull_ack(
+                &self,
+                _: Request<PostPullAckRequest>,
+            ) -> Result<Response<Self::PostPullAckStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(

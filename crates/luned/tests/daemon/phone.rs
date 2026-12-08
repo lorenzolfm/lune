@@ -1311,6 +1311,25 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        type InspectPullAckStream =
+            tokio_stream::Empty<Result<api::InspectPullAckResponse, Status>>;
+
+        async fn inspect_pull_ack(
+            &self,
+            _: Request<api::InspectPullAckRequest>,
+        ) -> Result<Response<Self::InspectPullAckStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type PostPullAckStream = tokio_stream::Empty<Result<api::PostPullAckResponse, Status>>;
+
+        async fn post_pull_ack(
+            &self,
+            _: Request<api::PostPullAckRequest>,
+        ) -> Result<Response<Self::PostPullAckStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn change_projects(
             &self,
             _: Request<ChangeProjectsRequest>,

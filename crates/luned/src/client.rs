@@ -983,6 +983,28 @@ impl Shared {
         .await
     }
 
+    pub async fn inspect_pull_ack(
+        &self,
+        answer: Answer,
+        request: api::InspectPullAckRequest,
+    ) -> Result<Held<Streaming<api::InspectPullAckResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.inspect_pull_ack(request).await
+        })
+        .await
+    }
+
+    pub async fn post_pull_ack(
+        &self,
+        answer: Answer,
+        request: api::PostPullAckRequest,
+    ) -> Result<Held<Streaming<api::PostPullAckResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.post_pull_ack(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -1906,17 +1928,18 @@ mod tests {
         self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
         ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
         CreateIssueRequest, DraftIssueRequest, DraftIssueResponse, FileIssueRequest,
-        FileIssueResponse, FramesRequest, InfoResponse, IssueRepositoriesRequest,
-        IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
-        KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-        ListContentsRequest, ListContentsResponse, ListGithubRepositoriesRequest,
-        ListGithubRepositoriesResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-        ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
-        MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest,
-        PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-        RebaseRequest, RebaseResponse, SayRequest, ShowRequest, ShowResponse,
-        TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
-        WatchChangesRequest, WatchLocalChangesRequest, WatchLocalResponse, WatchRequest,
+        FileIssueResponse, FramesRequest, InfoResponse, InspectPullAckRequest,
+        InspectPullAckResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
+        KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
+        KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
+        ListContentsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
+        ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse,
+        ListWorkRequest, ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest,
+        PasteResponse, PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse,
+        PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+        RebaseResponse, SayRequest, ShowRequest, ShowResponse, TranscriptEndsRequest,
+        TranscriptEndsResponse, WaitingRequest, WaitingResponse, WatchChangesRequest,
+        WatchLocalChangesRequest, WatchLocalResponse, WatchRequest,
     };
     use crate::changes::Unchanged;
     use crate::folder::{self, Folder};
@@ -2062,6 +2085,10 @@ mod tests {
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type DraftIssueStream =
             Pin<Box<dyn Stream<Item = Result<DraftIssueResponse, Status>> + Send>>;
+        type InspectPullAckStream =
+            Pin<Box<dyn Stream<Item = Result<InspectPullAckResponse, Status>> + Send>>;
+        type PostPullAckStream =
+            Pin<Box<dyn Stream<Item = Result<PostPullAckResponse, Status>> + Send>>;
         type FileIssueStream =
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
@@ -2343,6 +2370,20 @@ mod tests {
             &self,
             _: GrpcRequest<IssueRepositoriesRequest>,
         ) -> Result<GrpcResponse<IssueRepositoriesResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn inspect_pull_ack(
+            &self,
+            _: GrpcRequest<InspectPullAckRequest>,
+        ) -> Result<GrpcResponse<Self::InspectPullAckStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn post_pull_ack(
+            &self,
+            _: GrpcRequest<PostPullAckRequest>,
+        ) -> Result<GrpcResponse<Self::PostPullAckStream>, Status> {
             Err(unserved())
         }
 

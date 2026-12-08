@@ -34,6 +34,7 @@ use lune_protocol::git::GitStatus;
 use lune_protocol::github::{IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentUsage;
+use luned::ack::{AckKind, InspectedAck, PostedAck, Unposted};
 use luned::api::{Host, Version};
 use luned::asks::Marked;
 use luned::changes::Unchanged;
@@ -52,6 +53,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
+use crate::ack::{self, Ack, AckId};
 use crate::actions::{
     Chord, DOWN, GROW, LEADER, LEFT, LOCK, NORMAL, PressKind, PressedKey, RIGHT, SHRINK, Shortcut,
     UP, WINDOW, revives,
@@ -338,6 +340,16 @@ pub enum Event {
         to: OnGitHub,
         words: Said,
         filed: Result<Filed, Unfiled>,
+    },
+    AckInspected {
+        number: AckId,
+        inspected: Result<InspectedAck, String>,
+    },
+    AckPosted {
+        number: AckId,
+        page: PullPage,
+        kind: AckKind,
+        posted: Result<PostedAck, Unposted>,
     },
     Picker {
         number: u64,
@@ -1089,6 +1101,7 @@ mod pane {
                         Over::Brief(_)
                         | Over::Ask(_)
                         | Over::Issue(_)
+                        | Over::Ack(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Dictation(..),
@@ -1105,6 +1118,7 @@ mod pane {
                         Over::Brief(_)
                         | Over::Ask(_)
                         | Over::Issue(_)
+                        | Over::Ack(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Dictation(..),
@@ -1124,6 +1138,7 @@ enum Over {
     Brief(Briefing),
     Ask(Ask),
     Issue(Issue),
+    Ack(Ack),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
     Dictation(Dictation, Where),
@@ -1790,6 +1805,9 @@ enum Effect {
     DraftIssue(issue::Drafting),
     CancelDraftIssue(IssueId, issue::DraftId),
     FileIssue(issue::Prepared),
+    InspectAck(ack::Inspecting),
+    CancelInspectAck(AckId),
+    PostAck(ack::Submitting),
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -1880,6 +1898,7 @@ struct Effects {
     cancel_briefs: Vec<BriefId>,
     cancel_asks: Vec<ask::TurnId>,
     cancel_issue_drafts: Vec<(IssueId, issue::DraftId)>,
+    cancel_ack_inspects: Vec<AckId>,
     retire_remotes: Option<HashSet<Destination>>,
     keep_width: bool,
     panel_watch: Option<PanelWatch>,
@@ -1899,6 +1918,10 @@ impl Effects {
             }
             Effect::CancelDraftIssue(number, attempt) => {
                 self.cancel_issue_draft(number, attempt);
+                Ok(())
+            }
+            Effect::CancelInspectAck(number) => {
+                self.cancel_ack_inspect(number);
                 Ok(())
             }
             Effect::RetireRemotes(configured) => {
@@ -1977,6 +2000,27 @@ impl Effects {
         }
     }
 
+    fn cancel_ack_inspect(&mut self, number: AckId) {
+        if let Some(at) = self.queued.iter().position(|effect| {
+            matches!(effect, Effect::InspectAck(inspecting) if inspecting.number() == number)
+        }) {
+            let removed = self.queued.remove(at);
+            assert!(
+                removed.is_some(),
+                "matched queued InspectAck index must be removable"
+            );
+            return;
+        }
+        if !self.cancel_ack_inspects.contains(&number) {
+            if self.cancel_ack_inspects.len() == EFFECTS_MAX {
+                let _dropped = self.cancel_ack_inspects.remove(0);
+            }
+            assert!(self.cancel_ack_inspects.len() < EFFECTS_MAX);
+            self.cancel_ack_inspects.push(number);
+            assert!(self.cancel_ack_inspects.len() <= EFFECTS_MAX);
+        }
+    }
+
     fn has_room(&self) -> bool {
         self.queued.len() < EFFECTS_MAX
     }
@@ -1986,6 +2030,7 @@ impl Effects {
             self.cancel_briefs.len()
                 + self.cancel_asks.len()
                 + self.cancel_issue_drafts.len()
+                + self.cancel_ack_inspects.len()
                 + usize::from(self.retire_remotes.is_some())
                 + usize::from(self.keep_width)
                 + usize::from(self.panel_watch.is_some())
@@ -1997,6 +2042,11 @@ impl Effects {
             self.cancel_issue_drafts
                 .drain(..)
                 .map(|(number, attempt)| Effect::CancelDraftIssue(number, attempt)),
+        );
+        taken.extend(
+            self.cancel_ack_inspects
+                .drain(..)
+                .map(Effect::CancelInspectAck),
         );
         if mem::take(&mut self.keep_width) {
             taken.push(Effect::KeepWidth);
@@ -2016,6 +2066,7 @@ impl Effects {
         self.cancel_briefs.is_empty()
             && self.cancel_asks.is_empty()
             && self.cancel_issue_drafts.is_empty()
+            && self.cancel_ack_inspects.is_empty()
             && self.retire_remotes.is_none()
             && !self.keep_width
             && self.panel_watch.is_none()
@@ -2064,6 +2115,7 @@ pub struct App {
     asks: Option<AskId>,
     ask_turns: Option<ask::TurnId>,
     issues: Option<IssueId>,
+    acks: Option<AckId>,
     unfiled: issue::Kept,
     pickers: u64,
     inputs: u64,
@@ -2347,6 +2399,7 @@ struct Runner {
     brief: Option<(BriefId, Asking)>,
     asks: HashMap<ask::TurnId, Asking>,
     issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
+    ack_inspect: Option<(AckId, Asking)>,
     #[cfg_attr(
         not(test),
         expect(
@@ -2376,6 +2429,7 @@ impl Runner {
             brief: None,
             asks: HashMap::new(),
             issue_draft: None,
+            ack_inspect: None,
             watch,
             _watching: watching,
             diff_panel_watch: None,
@@ -2413,6 +2467,14 @@ impl Runner {
                 }) =>
             {
                 self.issue_draft = None;
+            }
+            Event::AckInspected { number, .. }
+                if self
+                    .ack_inspect
+                    .as_ref()
+                    .is_some_and(|(held_number, _)| held_number == number) =>
+            {
+                self.ack_inspect = None;
             }
             _ => {}
         }
@@ -2864,6 +2926,46 @@ impl Runner {
                     Ok(filing) => self.keep_change(filing),
                     Err((prepared, busy)) => {
                         app.apply_at(prepared.into_refused(busy.to_string()), now);
+                    }
+                }
+            }
+            Effect::InspectAck(inspecting) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(inspecting.into_failed(why), now);
+                        return Ok(());
+                    }
+                };
+                let number = inspecting.number();
+                match ack::inspect(inspecting, luned, &self.events) {
+                    Ok(asking) => self.ack_inspect = Some((number, asking)),
+                    Err((inspecting, busy)) => {
+                        app.apply_at(inspecting.into_failed(busy.to_string()), now);
+                    }
+                }
+            }
+            Effect::CancelInspectAck(number) => {
+                if self
+                    .ack_inspect
+                    .as_ref()
+                    .is_some_and(|(held_number, _)| *held_number == number)
+                {
+                    self.ack_inspect = None;
+                }
+            }
+            Effect::PostAck(submitting) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(submitting.into_refused(why), now);
+                        return Ok(());
+                    }
+                };
+                match ack::post(submitting, luned, &self.events) {
+                    Ok(posting) => self.keep_change(posting),
+                    Err((submitting, busy)) => {
+                        app.apply_at(submitting.into_refused(busy.to_string()), now);
                     }
                 }
             }
@@ -3743,6 +3845,7 @@ impl App {
             asks: None,
             ask_turns: None,
             issues: None,
+            acks: None,
             unfiled: issue::Kept::default(),
             pickers: 0,
             inputs: 0,
@@ -3902,6 +4005,12 @@ impl App {
     fn next_issue(&mut self) -> IssueId {
         let id = IssueId::next(self.issues);
         self.issues = Some(id);
+        id
+    }
+
+    fn next_ack(&mut self) -> AckId {
+        let id = AckId::next(self.acks);
+        self.acks = Some(id);
         id
     }
 
@@ -4078,6 +4187,8 @@ impl App {
             ),
             Effect::DraftIssue(drafting) => self.apply_at(drafting.into_failed(why), now),
             Effect::FileIssue(prepared) => self.apply_at(prepared.into_refused(why), now),
+            Effect::InspectAck(inspecting) => self.apply_at(inspecting.into_failed(why), now),
+            Effect::PostAck(submitting) => self.apply_at(submitting.into_refused(why), now),
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
                 self.apply_at(Event::Picker { number, heard }, now);
@@ -4143,6 +4254,9 @@ impl App {
             Effect::CancelAsk(turn) => self.effects.cancel_ask(turn),
             Effect::CancelDraftIssue(number, attempt) => {
                 self.effects.cancel_issue_draft(number, attempt);
+            }
+            Effect::CancelInspectAck(number) => {
+                self.effects.cancel_ack_inspect(number);
             }
             Effect::RetireRemotes(configured) => {
                 self.effects.retire_remotes = Some(configured);
@@ -5236,6 +5350,47 @@ impl App {
                 }
                 true
             }
+            Event::AckInspected { number, inspected } => {
+                if let Some(Over::Ack(ack)) = &mut self.over
+                    && ack.number() == number
+                {
+                    ack.inspected(inspected)
+                } else {
+                    false
+                }
+            }
+            Event::AckPosted {
+                number,
+                page,
+                kind,
+                posted,
+            } => {
+                let target = format!("{}{}", page.repository(), page.number());
+                match &posted {
+                    Ok(posted) => {
+                        let url = posted.review_url.url();
+                        log::say(&format!("ack: posted {kind} on {target}: {url}"));
+                        self.sidebar
+                            .notify(Level::Info, format!("posted {kind} on {target}: {url}"));
+                    }
+                    Err(Unposted::Refused(why)) => {
+                        if !matches!(&self.over, Some(Over::Ack(ack)) if ack.number() == number) {
+                            self.sidebar
+                                .notify(Level::Error, format!("ack {target}: {why}"));
+                        }
+                    }
+                    Err(Unposted::InDoubt(why)) => {
+                        self.sidebar
+                            .notify(Level::Warn, format!("ack {target} may be posted: {why}"));
+                    }
+                }
+                if let Some(Over::Ack(ack)) = &mut self.over
+                    && ack.number() == number
+                {
+                    ack.posted(posted);
+                }
+                true
+            }
             Event::Picker { number, heard } => {
                 if let Some(Over::Picker(picker)) = &mut self.over
                     && picker.number() == number
@@ -5423,6 +5578,7 @@ impl App {
                 Over::Brief(_)
                 | Over::Ask(_)
                 | Over::Issue(_)
+                | Over::Ack(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Dictation(..),
@@ -5879,6 +6035,10 @@ impl App {
                     issue.paste(&text);
                     true
                 }
+                Some(Over::Ack(ack)) => {
+                    ack.paste(&text);
+                    true
+                }
                 Some(Over::Picker(picker)) => {
                     picker.paste(&text);
                     true
@@ -5998,6 +6158,15 @@ impl App {
                         }
                         issue::Keyed::File => self.file_issue(now.system),
                         issue::Keyed::Close => self.close_issue(now.system),
+                    }
+                    return true;
+                }
+                Some(Over::Ack(ack)) => {
+                    match ack.key(key) {
+                        ack::Keyed::Nothing => {}
+                        ack::Keyed::Post => self.post_ack(),
+                        ack::Keyed::Yank(url) => self.yank(Some(url)),
+                        ack::Keyed::Close => self.give(self.pane.side(), None, now.system),
                     }
                     return true;
                 }
@@ -7298,7 +7467,9 @@ impl App {
                 }
                 return;
             }
-            Some(Over::Picker(_) | Over::Forwards(_) | Over::Dictation(..)) => return,
+            Some(Over::Ack(_) | Over::Picker(_) | Over::Forwards(_) | Over::Dictation(..)) => {
+                return;
+            }
             Some(Over::Brief(briefing)) => {
                 if down && briefing.clicked() {
                     self.give(self.pane.side(), None, now.system);
@@ -7931,6 +8102,7 @@ impl App {
             }
             Asked::Forward => self.open_forwards(wall),
             Asked::FileIssue { on } => self.open_file_issue(on, wall),
+            Asked::AckPull { on, page, dir } => self.open_ack(on, page, dir, wall),
             Asked::Ssh(destination) => self.queue_effect(Effect::Ssh(destination)),
             Asked::Forget(destination) => self.queue_effect(Effect::Forget(destination)),
             Asked::Move { on, order, ticket } => {
@@ -8687,6 +8859,24 @@ impl App {
 
     fn close_issue(&mut self, now: SystemTime) {
         self.give(self.pane.side(), None, now);
+    }
+
+    fn open_ack(&mut self, on: Machine, page: PullPage, dir: Dir, now: SystemTime) {
+        let number = self.next_ack();
+        let (ack, inspecting) = Ack::new(number, on, page, dir);
+        self.give(self.pane.side(), Some(Over::Ack(ack)), now);
+        self.queue_effect(Effect::InspectAck(inspecting));
+    }
+
+    fn post_ack(&mut self) {
+        let submitting = if let Some(Over::Ack(ack)) = &mut self.over {
+            ack.start_post()
+        } else {
+            None
+        };
+        if let Some(submitting) = submitting {
+            self.queue_effect(Effect::PostAck(submitting));
+        }
     }
 
     fn take_dictation_target(&mut self) -> Option<Where> {
@@ -9658,6 +9848,11 @@ impl App {
                 }
                 issue.close(&mut self.unfiled);
             }
+            Some(Over::Ack(ack)) => {
+                if ack.checking() {
+                    self.effects.cancel_ack_inspect(ack.number());
+                }
+            }
             Some(Over::Dictation(_, Where::Issue(issue))) => {
                 issue.close(&mut self.unfiled);
             }
@@ -10117,6 +10312,10 @@ impl App {
             }
             Some(Over::Issue(issue)) => {
                 cadence.merge(issue.draw(buffer, right, now.system));
+                Drawn::Nothing
+            }
+            Some(Over::Ack(ack)) => {
+                cadence.merge(ack.draw(buffer, right, now.system));
                 Drawn::Nothing
             }
             Some(Over::Picker(picker)) => {
@@ -20798,5 +20997,97 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "clicking feat under folded seated project unfolds it and lights inside feat: {:?}",
             app.sidebar.lit_place()
         );
+    }
+
+    #[test]
+    fn ack_overlay_handles_moved_head_posts_utack_and_yanks_posted_link() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let page = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
+        let dir = Dir::parse("/tmp/worktree").unwrap();
+        let local =
+            lune_domain::flows::GitOid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let remote =
+            lune_domain::flows::GitOid::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+
+        app.open_ack(Machine::Local, page.clone(), dir, now.system);
+        let effects = app.take_effects();
+        assert!(
+            matches!(effects.as_slice(), [Effect::InspectAck(_)]),
+            "opening ACK overlay queues InspectAck: {effects:?}"
+        );
+        let ack_id = match &app.over {
+            Some(Over::Ack(ack)) => ack.number(),
+            other => panic!("expected Over::Ack, got {other:?}"),
+        };
+
+        // Moved head triggers warning and confirmation gate.
+        app.apply_at(
+            Event::AckInspected {
+                number: ack_id,
+                inspected: Ok(InspectedAck {
+                    page: page.clone(),
+                    head: remote.clone(),
+                    local_head: Some(local),
+                }),
+            },
+            now,
+        );
+        let buffer = painted_buffer(&mut app, 100, 24, now);
+        let screen: String = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("You reviewed one commit and would ACK another"),
+            "{screen}"
+        );
+
+        // Confirm moved head (`y`), toggle utACK (`Tab`), type note, post (`Enter`).
+        let press = |code: KeyCode| Input::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(app.input(press(KeyCode::Char('y')), now));
+        assert!(app.input(press(KeyCode::Tab), now));
+        for ch in "lgtm".chars() {
+            assert!(app.input(press(KeyCode::Char(ch)), now));
+        }
+        assert!(app.input(press(KeyCode::Enter), now));
+
+        let effects = app.take_effects();
+        match effects.as_slice() {
+            [Effect::PostAck(submitting)] => {
+                assert_eq!(submitting.kind(), AckKind::UtAck);
+                assert_eq!(
+                    submitting.body(),
+                    "lgtm\n\nutACK bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                );
+            }
+            other => panic!("expected PostAck effect, got {other:?}"),
+        }
+
+        // Posted review shows link and `y` yanks it.
+        let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-999";
+        app.apply_at(
+            Event::AckPosted {
+                number: ack_id,
+                page: page.clone(),
+                kind: AckKind::UtAck,
+                posted: Ok(PostedAck {
+                    page,
+                    kind: AckKind::UtAck,
+                    head: remote,
+                    review_url: luned::ack::ReviewLink::parse(review_url).unwrap(),
+                }),
+            },
+            now,
+        );
+        assert!(app.input(press(KeyCode::Char('y')), now));
+        match app.clip_pending.take() {
+            Some(Clip::Excerpt(excerpt)) => assert_eq!(&*excerpt, review_url),
+            other => panic!("expected yanked review link, got {other:?}"),
+        }
     }
 }

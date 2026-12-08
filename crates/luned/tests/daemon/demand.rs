@@ -931,6 +931,24 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in reads no remotes"))
     }
 
+    type InspectPullAckStream = tokio_stream::Empty<Result<api::InspectPullAckResponse, Status>>;
+
+    async fn inspect_pull_ack(
+        &self,
+        _: Request<api::InspectPullAckRequest>,
+    ) -> Result<Response<Self::InspectPullAckStream>, Status> {
+        Err(Status::unimplemented("a stand-in asks gh nothing"))
+    }
+
+    type PostPullAckStream = tokio_stream::Empty<Result<api::PostPullAckResponse, Status>>;
+
+    async fn post_pull_ack(
+        &self,
+        _: Request<api::PostPullAckRequest>,
+    ) -> Result<Response<Self::PostPullAckStream>, Status> {
+        Err(Status::unimplemented("a stand-in asks gh nothing"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,
