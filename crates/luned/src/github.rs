@@ -1910,12 +1910,12 @@ pub fn follow(
                     let next = asked
                         .iter()
                         .filter_map(|(branch, ask)| plan.next(branch, ask));
-                    next.chain(streams.next(now))
+                    next.chain(streams.next())
                         .map(|next| next.saturating_duration_since(now))
                         .min()
                 } else {
                     streams
-                        .next(now)
+                        .next()
                         .map(|next| next.saturating_duration_since(now))
                 };
                 match woken.recv_timeout(next.unwrap_or(rests.settled())) {

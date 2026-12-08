@@ -172,6 +172,7 @@ pub(super) struct Streams {
     ids: Id,
     retries: HashMap<String, Retry>,
     off: Option<Off>,
+    checked: Option<Instant>,
 }
 
 impl Streams {
@@ -183,6 +184,7 @@ impl Streams {
             ids: 0,
             retries: HashMap::new(),
             off: None,
+            checked: None,
         }
     }
 
@@ -199,6 +201,11 @@ impl Streams {
     }
 
     pub(super) fn want(&mut self, wanted: &[Wanted], now: Instant) {
+        assert!(
+            self.checked.is_none_or(|was| was <= now),
+            "stream checks move forward in time"
+        );
+        self.checked = Some(now);
         let is_wanted = |url: &str| wanted.iter().any(|it| it.page.url() == url);
         let unwanted = |live: &mut HashMap<String, Live>| {
             let unwanted: Vec<Live> = live
@@ -276,13 +283,13 @@ impl Streams {
         off.chain(self.retries.values().map(|retry| retry.why.as_str()))
     }
 
-    pub(super) fn next(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn next(&self) -> Option<Instant> {
         let retries = self.retries.values().map(|retry| retry.at);
         self.off
             .iter()
             .map(|off| off.until)
             .chain(retries)
-            .filter(|at| now < *at)
+            .filter(|at| self.checked.is_none_or(|checked| checked < *at))
             .min()
     }
 
@@ -572,8 +579,15 @@ fn locked(children: &Mutex<Children>) -> MutexGuard<'_, Children> {
 #[cfg(test)]
 mod tests {
     use std::io::{self, Read};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
-    use super::{EVENTS, Failure, LINE_BYTES_MAX, Line, Stderr, each_line, failure};
+    use lune_protocol::github::PullPage;
+
+    use super::{
+        EVENTS, Failure, LINE_BYTES_MAX, Line, OFF, RETRY_FIRST, Stderr, Streams, Wanted,
+        each_line, failure,
+    };
 
     fn said(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
@@ -732,5 +746,59 @@ mod tests {
         });
         assert_eq!(heard, [b"a".to_vec()]);
         assert_eq!(read.unwrap_err().to_string(), "the pipe broke");
+    }
+
+    #[test]
+    fn a_retry_or_off_deadline_crossing_between_want_and_sleep_is_not_dropped() {
+        let (tell, _answers) = mpsc::channel();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut streams = Streams::new(tell, wake);
+        let page = PullPage::parse("https://github.com/owner/repo/pull/7").unwrap();
+        let wanted = [Wanted {
+            page: page.clone(),
+            pending: false,
+        }];
+        let t0 = Instant::now();
+        streams.failed(&page, Failure::Broke("reset".to_owned()), t0);
+        let retry_at = t0 + RETRY_FIRST;
+        let before = retry_at.checked_sub(Duration::from_millis(1)).unwrap();
+        let after = retry_at + Duration::from_millis(1);
+
+        streams.want(&wanted, before);
+        assert_eq!(
+            streams.next(),
+            Some(retry_at),
+            "retry skipped by want(before) must still wake when now has crossed retry_at"
+        );
+        assert_eq!(retry_at.saturating_duration_since(after), Duration::ZERO);
+
+        streams.children.end();
+        streams.want(&wanted, retry_at);
+        assert_eq!(
+            streams.next(),
+            None,
+            "retry already checked at retry_at must not spin-wake"
+        );
+
+        let (tell, _answers) = mpsc::channel();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut streams = Streams::new(tell, wake);
+        streams.failed(&page, Failure::Refused("HTTP 403".to_owned()), t0);
+        let off_until = t0 + OFF;
+        streams.want(
+            &wanted,
+            off_until.checked_sub(Duration::from_millis(1)).unwrap(),
+        );
+        assert_eq!(
+            streams.next(),
+            Some(off_until),
+            "off deadline skipped by want must still wake"
+        );
+        streams.want(&[], off_until);
+        assert_eq!(
+            streams.next(),
+            None,
+            "off deadline already checked must not spin-wake"
+        );
     }
 }

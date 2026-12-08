@@ -12,6 +12,8 @@
   nextest,
   testTools,
   atticPush,
+  ciCacheExport,
+  rustfmtWrapper,
 }:
 let
   inherit (pkgs) lib;
@@ -39,6 +41,7 @@ let
       devPackages
       nextest
       testKit
+      rustfmtWrapper
       ;
   };
 
@@ -138,6 +141,7 @@ pkgs.writeShellApplication {
   passthru.commands = {
     inherit (commands) lint deny fmt;
     attic-push = atticPush;
+    ci-cache-export = ciCacheExport;
     ios-build = command (import ./commands/ios.nix args).build;
   };
   text = ''

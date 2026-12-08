@@ -1,15 +1,16 @@
-{ pkgs, toolchain, ... }:
-let
-  rustfmt = pkgs.writeShellScript "rustfmt" ''
-    ${toolchain}/bin/rustfmt "$@" || exit
-  '';
-in
+{
+  pkgs,
+  toolchain,
+  rustfmtWrapper,
+  ...
+}:
 {
   name = "fmt";
   usage = "[--check]";
   help = "format the rust, nix and proto files; --check only says what would change";
   tools = [
-    toolchain
+    toolchain.availableComponents.cargo
+    toolchain.availableComponents.rustfmt
     pkgs.buf
     pkgs.diffutils
     pkgs.findutils
@@ -34,7 +35,7 @@ in
         ;;
     esac
 
-    RUSTFMT=${rustfmt} cargo fmt --all "''${rust[@]}"
+    RUSTFMT=${rustfmtWrapper} cargo fmt --all "''${rust[@]}"
     git ls-files -z --cached --others --exclude-standard '*.nix' | xargs -0 nixfmt "''${nix[@]}"
     buf format "''${proto[@]}" proto
   '';

@@ -292,10 +292,32 @@
             pkgs.stdenv.cc
           ]
           ++ speechBuild
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
             pkgs.gnused
             pkgs.stdenv.cc.bintools.bintools
           ];
+
+          hostTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+
+          linuxLinkerEnv =
+            let
+              envVar = "CARGO_TARGET_${
+                pkgs.lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] hostTarget)
+              }_RUSTFLAGS";
+              env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+                ${envVar} = "-C link-arg=-fuse-ld=mold";
+              };
+            in
+            pkgs.lib.throwIfNot (
+              !pkgs.stdenv.hostPlatform.isLinux || env != { }
+            ) "flake.nix: linuxLinkerEnv must configure mold for Linux system ${system}" env;
+
+          linuxLinkerExport = pkgs.lib.concatStringsSep "\n" (
+            pkgs.lib.mapAttrsToList (
+              name: value: "export ${name}=${pkgs.lib.escapeShellArg value}"
+            ) linuxLinkerEnv
+          );
 
           macBuildEnv = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
             export SDKROOT="${pkgs.apple-sdk.sdkroot}"
@@ -349,10 +371,15 @@
             inherit version src cargoVendorDir;
             strictDeps = true;
 
-            nativeBuildInputs = [ pkgs.protobuf ] ++ speechBuild;
+            nativeBuildInputs = [
+              pkgs.protobuf
+            ]
+            ++ speechBuild
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
             buildInputs = speechLibs ++ [ libghosttyVt.dev ];
             TRANSCRIBE_CMAKE_ARGS = ggmlCpu;
-          };
+          }
+          // linuxLinkerEnv;
 
           scrubCargoDeps =
             label: depsToolchains:
@@ -429,6 +456,7 @@
             pkgs.protobuf
             pkgs.cmake
           ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ]
           ++ testTools;
 
           luned = craneLib.buildPackage (
@@ -450,6 +478,9 @@
             }
           );
 
+          testThreadsPerCore = if pkgs.stdenv.hostPlatform.isDarwin then 3 else 4;
+          testThreadsUncappedMax = 23 / testThreadsPerCore;
+
           tested = craneLib.mkCargoDerivation (
             checksArgs
             // {
@@ -465,7 +496,8 @@
                 testSrc
                 pkgs.protobuf
                 pkgs.cmake
-              ];
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
 
               LUNE_BUILT = "1";
               NEXTEST_SHOW_PROGRESS = "counter";
@@ -481,8 +513,8 @@
                     echo "luned-tested: NIX_BUILD_CORES must be a positive integer, got ''${NIX_BUILD_CORES:-<unset>}" >&2
                     exit 1
                     ;;
-                  [1-7])
-                    test_threads=$((NIX_BUILD_CORES * 3))
+                  [1-${toString testThreadsUncappedMax}])
+                    test_threads=$((NIX_BUILD_CORES * ${toString testThreadsPerCore}))
                     ;;
                   *)
                     test_threads=24
@@ -493,7 +525,7 @@
                   --test-threads "$test_threads"
                 cargoWithProfile test --doc --locked ${devPackages}
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
-                  --package lune --lib --no-default-features --test-threads "$test_threads"
+                  --lib --no-default-features --filter-expr 'package(lune)' --test-threads "$test_threads"
               '';
             }
           );
@@ -523,8 +555,6 @@
               allowedReferences = [ ];
             }
           );
-
-          hostTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
 
           skipNative = triple: ''
             [target.${triple}.transcribe]
@@ -689,11 +719,87 @@
               touch "$out"
             '';
 
-          lintChecks = {
-            inherit clippy deny;
-            clippy-release = clippyRelease;
+          rustfmtWrapper = pkgs.writeShellScript "rustfmt" ''
+            ${toolchain.availableComponents.rustfmt}/bin/rustfmt "$@" || exit
+          '';
+
+          ciCacheHelper = import ./nix/ci-cache.nix {
+            inherit pkgs system cachedArtifactPaths;
+            root = ./.;
+            groupsBySystem = ciCacheGroupsBySystem;
+            allSystemsCiCache = allCiCache;
+            atticExemptGroups = [ "ios" ];
+            rawGroups = {
+              toolchain = [
+                toolchain
+                libghosttyVt.dev
+              ];
+              checks = [ checksDeps ];
+              release = [ releaseDeps ];
+              lint-linux = [
+                clippyReleaseDeps
+                tla.everystate
+              ];
+              lint-cross = [
+                cross.toolchain
+                clippyCrossDeps
+                clippyCrossReleaseDeps
+              ];
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+              ios = [
+                pkgs.xcodegen
+                (toolchain.override { targets = [ "aarch64-apple-ios-sim" ]; })
+              ];
+            };
+          };
+
+          ciCache = ciCacheHelper.groups;
+          ciCacheExport = ciCacheHelper.export;
+
+          crossLintChecks = {
             clippy-cross = clippyCross;
             clippy-cross-release = clippyCrossRelease;
+          };
+
+          linuxLintChecks = {
+            inherit clippy deny;
+            ci-cache = ciCacheHelper.check;
+            fmt =
+              let
+                fmtSrc = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./Cargo.toml
+                    (pkgs.lib.fileset.fileFilter (file: file.hasExt "rs" || file.name == "Cargo.toml") ./crates)
+                    (pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.)
+                    ./proto
+                  ];
+                };
+              in
+              markerCheck "lune-fmt"
+                {
+                  nativeBuildInputs = [
+                    toolchain.availableComponents.cargo
+                    toolchain.availableComponents.rustfmt
+                    pkgs.buf
+                    pkgs.findutils
+                    pkgs.nixfmt
+                  ];
+                }
+                ''
+                  export HOME="$TMPDIR"
+                  cd ${fmtSrc}
+                  RUSTFMT=${rustfmtWrapper} cargo fmt --all --check
+                  if [[ -z "$(find . -name '*.nix' -print -quit)" ]]; then
+                    echo "lune-fmt: no .nix files found in fmtSrc" >&2
+                    exit 1
+                  fi
+                  find . -name '*.nix' -print0 | xargs -0 nixfmt --check
+                  buf format --diff --exit-code proto
+                  touch "$out"
+                '';
+            clippy-release = clippyRelease;
             statix = nixLint pkgs.statix "check .";
             swift =
               let
@@ -785,6 +891,15 @@
                 '';
           };
 
+          crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (
+            builtins.attrNames crossLintChecks
+          );
+
+          lintChecks =
+            pkgs.lib.throwIfNot (crossLintOverlap == [ ])
+              "flake.nix: crossLintChecks overlaps linuxLintChecks: ${pkgs.lib.concatStringsSep ", " crossLintOverlap}"
+              (linuxLintChecks // crossLintChecks);
+
           cachedArtifacts = [
             cargoVendorDir
             checksDeps
@@ -794,16 +909,25 @@
             clippyReleaseDeps
             clippyCrossReleaseDeps
             libghosttyVt
+            toolchain
+            cross.toolchain
+            tla.everystate
           ];
+
+          cachedArtifactPaths = nixpkgs.lib.concatMap (
+            artifact: map (output: artifact.${output}.outPath) artifact.outputs
+          ) cachedArtifacts;
 
           cachedChecks = lintChecks // {
             luned = tested;
           };
 
           cachedDerivations = cachedArtifacts ++ builtins.attrValues cachedChecks;
-          rawCachedPaths = nixpkgs.lib.concatMap (
-            artifact: map (output: artifact.${output}.outPath) artifact.outputs
-          ) cachedDerivations;
+          rawCachedPaths =
+            cachedArtifactPaths
+            ++ nixpkgs.lib.concatMap (artifact: map (output: artifact.${output}.outPath) artifact.outputs) (
+              builtins.attrValues cachedChecks
+            );
           cachedChecksList = [
             {
               ok = builtins.all nixpkgs.lib.isDerivation cachedDerivations;
@@ -833,9 +957,19 @@
           ) rawCachedPaths cachedChecksList;
 
           cachedCheck = markerCheck "lune-cached" { } (
-            builtins.seq (builtins.deepSeq cachedPaths null) ''
+            builtins.seq (builtins.deepSeq cachedPaths (builtins.deepSeq allCiCache null)) ''
               touch "$out"
             ''
+          );
+
+          lints-linux = pkgs.linkFarm "lune-lints-linux" (
+            pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) (
+              linuxLintChecks // { cached = cachedCheck; }
+            )
+          );
+
+          lints-cross = pkgs.linkFarm "lune-lints-cross" (
+            pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) crossLintChecks
           );
 
           lints = pkgs.linkFarm "lune-lints" (
@@ -846,7 +980,7 @@
 
           checks = cachedChecks // {
             cached = cachedCheck;
-            inherit lints;
+            inherit lints lints-linux lints-cross;
           };
 
           atticPush = pkgs.writeShellApplication {
@@ -888,12 +1022,15 @@
               nextest
               testTools
               atticPush
+              ciCacheExport
+              rustfmtWrapper
               ;
             compileEnv = ''
               export TRANSCRIBE_CMAKE_ARGS="${ggmlCpu}"
               export PKG_CONFIG_PATH="${
                 pkgs.lib.makeSearchPathOutput "dev" "lib/pkgconfig" speechLibs
               }:${libghosttyVt.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+              ${linuxLinkerExport}
               ${macBuildEnv}
             '';
           };
@@ -904,26 +1041,32 @@
             luned
             checks
             cachedPaths
+            ciCache
             ;
-          shell = pkgs.mkShell {
-            packages = buildTools ++ [
-              dev
-              nextest
-              pkgs.cargo-nextest
-              pkgs.nodejs
-              tla.everystate
-            ];
-            buildInputs = speechLibs ++ [ libghosttyVt.dev ];
-            TRANSCRIBE_CMAKE_ARGS = ggmlCpu;
-            LUNE_TEST_RUN = devPackages;
+          shell = pkgs.mkShell (
+            {
+              packages = buildTools ++ [
+                dev
+                nextest
+                pkgs.cargo-nextest
+                pkgs.nodejs
+                tla.everystate
+              ];
+              buildInputs = speechLibs ++ [ libghosttyVt.dev ];
+              TRANSCRIBE_CMAKE_ARGS = ggmlCpu;
+              LUNE_TEST_RUN = devPackages;
 
-            shellHook = ''
-              echo "lune — rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"
-            '';
-          };
+              shellHook = ''
+                echo "lune — rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"
+              '';
+            }
+            // linuxLinkerEnv
+          );
         };
 
       bySystem = nixpkgs.lib.genAttrs systems build;
+      allCiCache = nixpkgs.lib.mapAttrs (_: built: built.ciCache) bySystem;
+      ciCacheGroupsBySystem = nixpkgs.lib.mapAttrs (_: groups: builtins.attrNames groups) allCiCache;
     in
     {
       inherit ciRunners;
@@ -946,5 +1089,7 @@
       }) ciRunners;
 
       cached = nixpkgs.lib.mapAttrs (_: built: built.cachedPaths) bySystem;
+
+      ciCache = allCiCache;
     };
 }

@@ -55,6 +55,7 @@ jobs:
             rust-toolchain.toml
             flake.nix
             flake.lock
+            nix/ci-cache.nix
             nix/ios.nix
             nix/dev/default.nix
             nix/dev/commands/ios.nix
@@ -146,7 +147,7 @@ jobs:
           echo "$files"
           printf 'plan=%s\n' "$plan" | tee -a "$GITHUB_OUTPUT"
 
-  clippy:
+  lint-linux:
     needs: code
     if: >-
       ${{ !cancelled() && needs.code.result == 'success'
@@ -163,6 +164,93 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: actions/cache/restore v6.1.0, Nix toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: actions/cache/restore v6.1.0, Nix checks deps cache
+        id: cache-checks
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-checks
+          key: nix-checks-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - name: actions/cache/restore v6.1.0, Nix Linux lint deps cache
+        id: cache-lint-linux
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-lint-linux
+          key: nix-lint-linux-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/tla.nix', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - &collect-nix-caches
+        name: Collect restored local Nix binary caches
+        id: nix-caches
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [[ -z ${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
+            echo "collect-nix-caches: RUNNER_TEMP must name an existing directory" >&2
+            exit 1
+          fi
+          if [[ $RUNNER_TEMP == *[[:space:]?#]* ]]; then
+            echo "collect-nix-caches: RUNNER_TEMP must not contain whitespace, ? or #: $RUNNER_TEMP" >&2
+            exit 1
+          fi
+          if [[ -z ${GITHUB_OUTPUT:-} ]]; then
+            echo "collect-nix-caches: GITHUB_OUTPUT must be set" >&2
+            exit 1
+          fi
+          case "${IS_FORK:-}" in
+            "" | true | false) ;;
+            *)
+              echo "collect-nix-caches: unexpected IS_FORK value: $IS_FORK" >&2
+              exit 1
+              ;;
+          esac
+          case "${USE_ATTIC:-true}" in
+            true | false) ;;
+            *)
+              echo "collect-nix-caches: unexpected USE_ATTIC value: ${USE_ATTIC:-}" >&2
+              exit 1
+              ;;
+          esac
+          runner_temp="${RUNNER_TEMP%/}"
+          cache_dirs=("$runner_temp"/nix-cache-*)
+          caches_max=8
+          if (( ${#cache_dirs[@]} > caches_max )); then
+            echo "collect-nix-caches: found ${#cache_dirs[@]} cache directories, exceeding $caches_max" >&2
+            exit 1
+          fi
+          urls=()
+          priority=1
+          if (( ${#cache_dirs[@]} > 0 )); then
+            for dir in "${cache_dirs[@]}"; do
+              if [[ ! -d $dir ]]; then
+                echo "collect-nix-caches: expected directory at $dir" >&2
+                exit 1
+              fi
+              if [[ -f $dir/nix-cache-info ]]; then
+                urls+=("file://$dir?trusted=1&priority=$priority")
+                priority=$((priority + 1))
+              else
+                echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
+              fi
+            done
+          fi
+          if [[ ${USE_ATTIC:-true} == true && ${IS_FORK:-} != true ]]; then
+            urls+=("https://attic.tail174781.ts.net/main")
+          fi
+          if (( ${#urls[@]} > 0 )); then
+            printf 'extra-substituters=%s\n' "${urls[*]}" >> "$GITHUB_OUTPUT"
+          else
+            printf 'extra-substituters=\n' >> "$GITHUB_OUTPUT"
+          fi
+
       - &install-nix
         name: cachix/install-nix-action v31
         uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
@@ -173,9 +261,13 @@ jobs:
             stalled-download-timeout = 30
             download-attempts = 3
             fallback = true
-            ${{ runner.os == 'macOS' && 'keep-outputs = true' || '' }}
-            ${{ !github.event.pull_request.head.repo.fork && 'extra-substituters = https://attic.tail174781.ts.net/main' || '' }}
+            access-tokens = github.com=${{ github.token }}
+            ${{ steps.nix-caches.outputs.extra-substituters != '' && format('extra-substituters = {0}', steps.nix-caches.outputs.extra-substituters) || '' }}
             ${{ !github.event.pull_request.head.repo.fork && 'extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=' || '' }}
+
+      - &prefetch-inputs
+        name: Prefetch flake inputs from GitHub and cache.nixos.org
+        run: nix flake prefetch-inputs --option extra-substituters ""
 
       - &tailscale
         name: tailscale/github-action v4.4.0, to reach the attic cache
@@ -194,13 +286,9 @@ jobs:
         if: fromJSON(needs.code.outputs.plan).dev != false
         run: nix build --no-link .#dev
 
-      - name: Formatting
+      - name: Formatting, lints, bans, licenses, sources, Linux clippy, and the TLA+ models
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
-        run: nix run .#dev.commands.fmt -- --check
-
-      - name: Lints, bans, licenses, sources, clippy for Linux and the Mac, and the TLA+ models
-        if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
-        run: nix build -L --keep-going --out-link checks .#checks.x86_64-linux.lints
+        run: nix build -L --keep-going --out-link checks-linux .#checks.x86_64-linux.lints-linux
 
       - name: Evaluate release derivations
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
@@ -212,12 +300,160 @@ jobs:
       - name: Advisories
         run: nix run .#dev.commands.deny -- advisories
 
+      - name: Export missing Linux lint caches
+        id: export-caches
+        if: >-
+          ${{ !cancelled() && success()
+          && (steps.cache-toolchain.outputs.cache-hit != 'true'
+          || steps.cache-checks.outputs.cache-hit != 'true'
+          || steps.cache-lint-linux.outputs.cache-hit != 'true') }}
+        env:
+          HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
+          HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
+          HIT_LINT: ${{ steps.cache-lint-linux.outputs.cache-hit }}
+          TAILSCALE: ${{ steps.tailscale.outcome }}
+        run: |
+          set -euo pipefail
+          for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}" "${HIT_LINT:-}"; do
+            case "$hit" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected cache-hit value: $hit" >&2
+                exit 1
+                ;;
+            esac
+          done
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
+          if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
+          fi
+          if [[ ${HIT_CHECKS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group checks ${export_args[@]+"${export_args[@]}"}
+          fi
+          if [[ ${HIT_LINT:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group lint-linux ${export_args[@]+"${export_args[@]}"}
+          fi
+
+      - name: actions/cache/save v6.1.0, Nix toolchain cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_toolchain == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: actions/cache/save v6.1.0, Nix checks deps cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_checks == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-checks
+          key: nix-checks-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - name: actions/cache/save v6.1.0, Nix Linux lint deps cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_lint_linux == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-lint-linux
+          key: nix-lint-linux-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/tla.nix', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
       - &attic-push
         name: Push what this job built to the attic cache
         if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: nix run .#dev.commands.attic-push
+
+  lint-cross:
+    needs: code
+    if: >-
+      ${{ !cancelled() && needs.code.result == 'success'
+      && fromJSON(needs.code.outputs.plan).kind == 'code' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - *checkout-head
+
+      - name: actions/cache/restore v6.1.0, Nix cross lint deps cache
+        id: cache-lint-cross
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-lint-cross
+          key: nix-lint-cross-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - *collect-nix-caches
+
+      - *install-nix
+
+      - *prefetch-inputs
+
+      - *tailscale
+
+      - name: Clippy for the Mac
+        run: nix build -L --keep-going --out-link checks-cross .#checks.x86_64-linux.lints-cross
+
+      - name: Export missing cross lint cache
+        id: export-caches
+        if: ${{ !cancelled() && success() && steps.cache-lint-cross.outputs.cache-hit != 'true' }}
+        env:
+          TAILSCALE: ${{ steps.tailscale.outcome }}
+        run: |
+          set -euo pipefail
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
+          nix run .#dev.commands.ci-cache-export -- --group lint-cross ${export_args[@]+"${export_args[@]}"}
+
+      - name: actions/cache/save v6.1.0, Nix cross lint deps cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_lint_cross == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-lint-cross
+          key: nix-lint-cross-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - *attic-push
+
+  clippy:
+    needs: [code, lint-linux, lint-cross]
+    if: >-
+      ${{ !cancelled() && always() && needs.code.result == 'success'
+      && fromJSON(needs.code.outputs.plan).kind == 'code' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Require Linux and cross lint jobs to pass
+        env:
+          LINUX: ${{ needs.lint-linux.result }}
+          CROSS: ${{ needs.lint-cross.result }}
+        run: |
+          set -euo pipefail
+          echo "lint-linux: $LINUX"
+          echo "lint-cross: $CROSS"
+          [[ $LINUX == success ]]
+          [[ $CROSS == success ]]
 
   breaking:
     needs: code
@@ -229,7 +465,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
 
     steps:
       - name: actions/checkout v7
@@ -237,9 +472,16 @@ jobs:
         with:
           fetch-depth: 2
 
-      - *install-nix
-
-      - *tailscale
+      - name: cachix/install-nix-action v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 5
+            stalled-download-timeout = 30
+            download-attempts = 3
+            fallback = true
+            access-tokens = github.com=${{ github.token }}
 
       - name: Breaking changes to the protocol
         run: |
@@ -258,7 +500,17 @@ jobs:
     steps:
       - *checkout-head
 
-      - *install-nix
+      - name: cachix/install-nix-action v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            connect-timeout = 5
+            stalled-download-timeout = 30
+            download-attempts = 3
+            fallback = true
+            access-tokens = github.com=${{ github.token }}
+            extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=
 
       - *tailscale
 
@@ -303,13 +555,30 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      actions: write
       id-token: write
 
     steps:
       - *checkout-head
 
+      - name: actions/cache/restore v6.1.0, Nix toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: actions/cache/restore v6.1.0, Nix checks deps cache
+        id: cache-checks
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-checks
+          key: nix-checks-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - *collect-nix-caches
+
       - *install-nix
+
+      - *prefetch-inputs
 
       - *tailscale
 
@@ -333,27 +602,6 @@ jobs:
             echo "::warning::attic did not answer, so this job goes on without it"
           fi
 
-      - name: nix-community/cache-nix-action v7
-        if: runner.os == 'macOS'
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'nix/**', 'flake.lock', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**', 'proto/**', 'skills/lune/SKILL.md', 'clippy.toml', '.config/nextest.toml', 'deny.toml', '.github/workflows/ci.yml') }}
-          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size: 0
-          purge: ${{ github.ref == 'refs/heads/main' }}
-          purge-prefixes: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-          purge-created: 0
-          purge-primary-key: never
-
-      - name: Root the flake's inputs so the saved store keeps them
-        if: runner.os == 'macOS'
-        shell: bash
-        run: >-
-          nix flake archive --json
-          | jq -er '.inputs | .. | objects | .path | strings'
-          | xargs -r nix build --out-link "$RUNNER_TEMP/inputs"
-
       - name: Give the Linux builder the inotify instances its luneds watch with side by side
         if: runner.os == 'Linux'
         run: |
@@ -366,6 +614,61 @@ jobs:
 
       - name: Build and test the daemon
         run: nix build -L ".#checks.${{ matrix.system }}.luned"
+
+      - name: Export missing daemon caches
+        id: export-caches
+        if: >-
+          ${{ !cancelled() && success()
+          && (steps.cache-toolchain.outputs.cache-hit != 'true'
+          || steps.cache-checks.outputs.cache-hit != 'true') }}
+        env:
+          HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
+          HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
+          TAILSCALE: ${{ steps.tailscale.outcome }}
+        run: |
+          set -euo pipefail
+          for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}"; do
+            case "$hit" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected cache-hit value: $hit" >&2
+                exit 1
+                ;;
+            esac
+          done
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
+          if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
+          fi
+          if [[ ${HIT_CHECKS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group checks ${export_args[@]+"${export_args[@]}"}
+          fi
+
+      - name: actions/cache/save v6.1.0, Nix toolchain cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_toolchain == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: actions/cache/save v6.1.0, Nix checks deps cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_checks == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-checks
+          key: nix-checks-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
 
       - *attic-push
 
@@ -397,7 +700,34 @@ jobs:
     steps:
       - *checkout-head
 
+      - name: actions/cache/restore v6.1.0, Nix toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: actions/cache/restore v6.1.0, Nix release deps cache
+        id: cache-release
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-release
+          key: nix-release-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - name: actions/cache/restore v6.1.0, probe main daemon checks cache
+        id: daemon-cache-check
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-checks
+          key: nix-checks-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+          lookup-only: true
+
+      - *collect-nix-caches
+
       - *install-nix
+
+      - *prefetch-inputs
 
       - *tailscale
 
@@ -405,6 +735,74 @@ jobs:
 
       - name: Build the release package
         run: nix build -L ".#packages.${{ matrix.system }}.luned"
+
+      - name: Export missing release and main daemon caches
+        id: export-caches
+        if: >-
+          ${{ !cancelled() && success()
+          && (steps.cache-toolchain.outputs.cache-hit != 'true'
+          || steps.cache-release.outputs.cache-hit != 'true'
+          || (github.ref == 'refs/heads/main' && steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true')) }}
+        env:
+          HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
+          HIT_RELEASE: ${{ steps.cache-release.outputs.cache-hit }}
+          WARM_CHECKS: ${{ github.ref == 'refs/heads/main' && steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true' }}
+          TAILSCALE: ${{ steps.tailscale.outcome }}
+        run: |
+          set -euo pipefail
+          for flag in "${HIT_TOOLCHAIN:-}" "${HIT_RELEASE:-}" "${WARM_CHECKS:-}"; do
+            case "$flag" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected boolean flag value: $flag" >&2
+                exit 1
+                ;;
+            esac
+          done
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
+          if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
+          fi
+          if [[ ${HIT_RELEASE:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group release ${export_args[@]+"${export_args[@]}"}
+          fi
+          if [[ ${WARM_CHECKS:-} == true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group checks --substitute
+          fi
+
+      - name: actions/cache/save v6.1.0, Nix toolchain cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_toolchain == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: actions/cache/save v6.1.0, Nix release deps cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_release == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-release
+          key: nix-release-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+
+      - name: actions/cache/save v6.1.0, Nix daemon checks deps cache
+        if: ${{ !cancelled() && success() && github.ref == 'refs/heads/main' && steps.export-caches.outputs.save_checks == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-checks
+          key: nix-checks-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
 
       - *attic-push
 
@@ -416,9 +814,20 @@ jobs:
       && fromJSON(needs.code.outputs.plan).ios != false }}
     runs-on: xcode-27
     timeout-minutes: 40
+    env:
+      USE_ATTIC: "false"
 
     steps:
       - *checkout-head
+
+      - name: actions/cache/restore v6.1.0, Nix iOS tools cache
+        id: cache-ios-nix
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-ios
+          key: nix-ios-v1-aarch64-darwin-${{ hashFiles('flake.nix', 'flake.lock', 'nix/ios.nix', 'nix/dev/commands/ios.nix', 'rust-toolchain.toml') }}
+
+      - *collect-nix-caches
 
       - name: cachix/install-nix-action v31
         uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
@@ -427,6 +836,8 @@ jobs:
             experimental-features = nix-command flakes
             connect-timeout = 5
             fallback = true
+            access-tokens = github.com=${{ github.token }}
+            ${{ steps.nix-caches.outputs.extra-substituters != '' && format('extra-substituters = {0}', steps.nix-caches.outputs.extra-substituters) || '' }}
 
       - name: Select the Xcode the app is built with
         run: |
@@ -458,6 +869,21 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
         run: nix run .#dev.commands.ios-build
+
+      - name: Export missing iOS Nix cache
+        id: export-caches
+        if: ${{ !cancelled() && success() && steps.cache-ios-nix.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          nix run .#dev.commands.ci-cache-export -- --group ios
+
+      - name: actions/cache/save v6.1.0, Nix iOS tools cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_ios == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-ios
+          key: nix-ios-v1-aarch64-darwin-${{ hashFiles('flake.nix', 'flake.lock', 'nix/ios.nix', 'nix/dev/commands/ios.nix', 'rust-toolchain.toml') }}
 
       - name: actions/upload-artifact v7, xcodebuild's whole output
         if: failure()
