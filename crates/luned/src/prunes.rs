@@ -67,75 +67,7 @@ const GIT_METADATA_DIRS: &[&str] = &[
     "worktrees",
 ];
 
-mod names {
-    use std::fmt;
-
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct ShortBranch(String);
-
-    impl ShortBranch {
-        pub fn parse(raw: &str) -> Result<Self, String> {
-            if raw.is_empty() {
-                return Err("branch name is empty".to_owned());
-            }
-            if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                return Err(format!("{raw:?} is no branch name"));
-            }
-            Ok(Self(raw.to_owned()))
-        }
-
-        #[must_use]
-        pub fn as_str(&self) -> &str {
-            &self.0
-        }
-    }
-
-    impl fmt::Display for ShortBranch {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
-    impl From<ShortBranch> for String {
-        fn from(branch: ShortBranch) -> Self {
-            branch.0
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct RemoteName(String);
-
-    impl RemoteName {
-        pub fn parse(raw: &str) -> Result<Self, String> {
-            if raw.is_empty() {
-                return Err("remote name is empty".to_owned());
-            }
-            if raw.chars().any(char::is_control) {
-                return Err(format!("{raw:?} is no remote name"));
-            }
-            Ok(Self(raw.to_owned()))
-        }
-
-        #[must_use]
-        pub fn as_str(&self) -> &str {
-            &self.0
-        }
-    }
-
-    impl fmt::Display for RemoteName {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
-    impl From<RemoteName> for String {
-        fn from(remote: RemoteName) -> Self {
-            remote.0
-        }
-    }
-}
-
-pub use names::{RemoteName, ShortBranch};
+pub use crate::git::{RemoteName, ShortBranch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -1424,7 +1356,7 @@ fn far_branch_deleted(
         "refusing to delete default branch {branch} on {remote}"
     );
     let mut git = Git::of(common, "push");
-    git.leased(branch.as_str(), head.as_str());
+    git.leased(branch, git::Lease::At(head));
     says(
         git.named([remote.as_str(), &format!(":refs/heads/{branch}")])
             .run_alone(GIT_SAYS),
