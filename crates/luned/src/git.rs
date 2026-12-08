@@ -943,7 +943,7 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
     let (untracked, untracked_truncated) = read_untracked(dir, &git)?;
     truncated |= untracked_truncated;
     let oid = match head_oid(dir) {
-        Ok(oid) => Some(oid.as_str().to_owned()),
+        Ok(oid) => Some(oid),
         Err(why) => {
             log::say(&format!(
                 "git in {dir} did not report HEAD OID for diff: {why}"
@@ -951,7 +951,7 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
             None
         }
     };
-    ReadDiff::new(base, head, raw, truncated, untracked)?.with_head_oid(oid)
+    Ok(ReadDiff::new(base, head, raw, truncated, untracked)?.with_head_oid(oid))
 }
 
 fn patch_base(

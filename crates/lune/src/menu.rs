@@ -2581,43 +2581,42 @@ impl Context {
                 Offer::AckPull(page, dir)
             }
             Action::ReviewFindings => match self.review_findings {
-                ReviewFindingsContext::Findings { .. } => {
+                ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings
+                | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::FindingsList)
                 }
                 ReviewFindingsContext::None => return None,
             },
             Action::ReviewNextFinding => match self.review_findings {
-                ReviewFindingsContext::Findings { .. } => {
+                ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::NextFinding)
                 }
-                ReviewFindingsContext::None => return None,
+                ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
             Action::ReviewPrevFinding => match self.review_findings {
-                ReviewFindingsContext::Findings { .. } => {
+                ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::PrevFinding)
                 }
-                ReviewFindingsContext::None => return None,
+                ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
             Action::ReviewEditFinding => match self.review_findings {
-                ReviewFindingsContext::Findings { has_current: true } => {
-                    Offer::ReviewCommand(ReviewCommand::EditDraft)
-                }
-                ReviewFindingsContext::Findings { has_current: false }
-                | ReviewFindingsContext::None => return None,
+                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::EditDraft),
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
             },
             Action::ReviewTagFinding => match self.review_findings {
-                ReviewFindingsContext::Findings { has_current: true } => {
-                    Offer::ReviewCommand(ReviewCommand::ChangeTag)
-                }
-                ReviewFindingsContext::Findings { has_current: false }
-                | ReviewFindingsContext::None => return None,
+                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::ChangeTag),
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
             },
             Action::ReviewSkipFinding => match self.review_findings {
-                ReviewFindingsContext::Findings { has_current: true } => {
-                    Offer::ReviewCommand(ReviewCommand::ToggleSkip)
-                }
-                ReviewFindingsContext::Findings { has_current: false }
-                | ReviewFindingsContext::None => return None,
+                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::ToggleSkip),
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
             },
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
@@ -6934,8 +6933,7 @@ mod tests {
             agent_view,
             sleeping_view,
             worktree_on(Machine::Local),
-            worktree_on(Machine::Local)
-                .with_review_findings(ReviewFindingsContext::Findings { has_current: true }),
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding),
             flowing_ctx,
             open_pr_ctx,
             project_on(Machine::Local),
@@ -10197,8 +10195,17 @@ mod tests {
         assert!(!no_findings.fits(Action::ReviewFindings));
         assert!(!no_findings.fits(Action::ReviewEditFinding));
 
-        let with_list_only = worktree_on(Machine::Local)
-            .with_review_findings(ReviewFindingsContext::Findings { has_current: false });
+        let summary_only =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::SummaryOnly);
+        assert!(summary_only.fits(Action::ReviewFindings));
+        assert!(!summary_only.fits(Action::ReviewNextFinding));
+        assert!(!summary_only.fits(Action::ReviewPrevFinding));
+        assert!(!summary_only.fits(Action::ReviewEditFinding));
+        assert!(!summary_only.fits(Action::ReviewTagFinding));
+        assert!(!summary_only.fits(Action::ReviewSkipFinding));
+
+        let with_list_only =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::Findings);
         assert!(with_list_only.fits(Action::ReviewFindings));
         assert!(with_list_only.fits(Action::ReviewNextFinding));
         assert!(with_list_only.fits(Action::ReviewPrevFinding));
@@ -10206,8 +10213,8 @@ mod tests {
         assert!(!with_list_only.fits(Action::ReviewTagFinding));
         assert!(!with_list_only.fits(Action::ReviewSkipFinding));
 
-        let on_finding = worktree_on(Machine::Local)
-            .with_review_findings(ReviewFindingsContext::Findings { has_current: true });
+        let on_finding =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding);
         assert!(on_finding.fits(Action::ReviewEditFinding));
         assert!(on_finding.fits(Action::ReviewTagFinding));
         assert!(on_finding.fits(Action::ReviewSkipFinding));

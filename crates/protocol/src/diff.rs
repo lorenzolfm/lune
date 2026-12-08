@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::{Component, Path};
 
+use crate::git::GitOid;
 use crate::said::Said;
 use crate::v1;
 use crate::{PATCH_BYTES_MAX, UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX, UNTRACKED_TOTAL_BYTES_MAX};
@@ -116,7 +117,7 @@ impl UntrackedFile {
 pub struct ReadDiff {
     base: Said,
     head: Said,
-    head_oid: Option<Said>,
+    head_oid: Option<GitOid>,
     patch: Vec<u8>,
     truncated: bool,
     untracked: Vec<UntrackedFile>,
@@ -134,33 +135,16 @@ fn parse_label(field: &str, raw: String) -> Result<Said, String> {
     Said::new(raw).ok_or_else(|| format!("diff {field} label is empty"))
 }
 
-pub const HEAD_OID_HEX_LENGTHS: [usize; 2] = [40, 64];
-
-const _: () = assert!(HEAD_OID_HEX_LENGTHS[0] < HEAD_OID_HEX_LENGTHS[1]);
-const _: () = assert!(HEAD_OID_HEX_LENGTHS[1] <= REF_LABEL_BYTES_MAX);
-
-fn parse_head_oid(raw: Option<String>) -> Result<Option<Said>, String> {
+fn parse_head_oid(raw: Option<String>) -> Result<Option<GitOid>, String> {
     let Some(raw) = raw else {
         return Ok(None);
     };
     if raw.len() > REF_LABEL_BYTES_MAX {
         return Err(format!("diff head_oid exceeds {REF_LABEL_BYTES_MAX} bytes"));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("diff head_oid must not be empty".to_owned());
-    }
-    if !HEAD_OID_HEX_LENGTHS.contains(&trimmed.len()) {
-        return Err(format!(
-            "diff head_oid {trimmed:?} must be 40 or 64 hex digits"
-        ));
-    }
-    if !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("diff head_oid {trimmed:?} is not a hex commit OID"));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    assert!(HEAD_OID_HEX_LENGTHS.contains(&lower.len()));
-    Ok(Some(Said::new(lower).expect("validated OID is non-empty")))
+    GitOid::parse(&raw)
+        .map(Some)
+        .map_err(|why| format!("diff head_oid: {why}"))
 }
 
 impl ReadDiff {
@@ -198,9 +182,10 @@ impl ReadDiff {
         })
     }
 
-    pub fn with_head_oid(mut self, head_oid: Option<String>) -> Result<Self, String> {
-        self.head_oid = parse_head_oid(head_oid)?;
-        Ok(self)
+    #[must_use]
+    pub fn with_head_oid(mut self, head_oid: Option<GitOid>) -> Self {
+        self.head_oid = head_oid;
+        self
     }
 
     pub fn of_api(raw: v1::ReadDiffResponse) -> Result<Self, String> {
@@ -238,10 +223,6 @@ impl ReadDiff {
 
     #[must_use]
     pub fn into_api(self) -> v1::ReadDiffResponse {
-        if let Some(oid) = &self.head_oid {
-            assert!(HEAD_OID_HEX_LENGTHS.contains(&oid.as_str().len()));
-            assert!(oid.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
-        }
         let untracked = self
             .untracked
             .into_iter()
@@ -271,7 +252,7 @@ impl ReadDiff {
     }
 
     #[must_use]
-    pub fn head_oid(&self) -> Option<&Said> {
+    pub fn head_oid(&self) -> Option<&GitOid> {
         self.head_oid.as_ref()
     }
 
@@ -390,16 +371,12 @@ mod tests {
     fn validates_head_oid_lengths_and_characters() {
         for valid in [
             "0123456789abcdef0123456789abcdef01234567",
-            "0123456789ABCDEF0123456789abcdef01234567",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ] {
             let mut raw = valid_response();
             raw.head_oid = Some(valid.to_owned());
             let parsed = ReadDiff::of_api(raw).unwrap();
-            assert_eq!(
-                parsed.head_oid().map(Said::as_str),
-                Some(valid.to_ascii_lowercase().as_str())
-            );
+            assert_eq!(parsed.head_oid().map(GitOid::as_str), Some(valid));
         }
 
         let mut absent = valid_response();
@@ -409,6 +386,8 @@ mod tests {
         for invalid in [
             "",
             "   ",
+            " 0123456789abcdef0123456789abcdef01234567",
+            "0123456789ABCDEF0123456789abcdef01234567",
             &"a".repeat(39),
             &"a".repeat(41),
             &"a".repeat(63),

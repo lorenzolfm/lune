@@ -4960,7 +4960,7 @@ impl App {
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
-                self.check_flow_transitions();
+                let reviewed = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -4995,7 +4995,7 @@ impl App {
                     self.diff.git_status = review_status;
                     changed |= self.maybe_fetch_diff(true);
                 }
-                changed |= self.sync_review_findings(false);
+                changed |= self.sync_review_findings(reviewed);
                 changed |= self.sync_diff_panel_after_daemon(panel_status, now.system);
                 if let Some(machines) = self.sidebar.reaches() {
                     let acts = self.alerts.heard(machines, now.steady);
@@ -8234,7 +8234,7 @@ impl App {
         });
     }
 
-    fn check_flow_transitions(&mut self) {
+    fn check_flow_transitions(&mut self) -> bool {
         let mut current = FlowStates::new();
         let mut transitions: Vec<FlowTransition> = Vec::new();
         for (machine, worktree_id, name, flow) in self.projected.flow_worktrees() {
@@ -8248,6 +8248,7 @@ impl App {
             current.insert(key, next);
         }
         self.flow_states = Some(current);
+        let mut reviewed = false;
         for transition in transitions {
             match transition {
                 FlowTransition::Paused {
@@ -8275,11 +8276,13 @@ impl App {
                         .notify(Level::Info, format!("flow {name}: ready to merge"));
                 }
                 FlowTransition::Reviewed { name } => {
+                    reviewed = true;
                     self.sidebar
                         .notify(Level::Info, format!("review {name}: findings ready"));
                 }
             }
         }
+        reviewed
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
@@ -8596,6 +8599,7 @@ impl App {
             let pr = self
                 .sidebar
                 .pull_request_for(&Machine::Local, &worktree.folder)?;
+            let pr = lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok()?;
             match lune_domain::reviews::review_dir(&state_dir, &pr, &head_oid) {
                 Ok(dir) => Some((dir, head_oid)),
                 Err(why) => {
@@ -21351,8 +21355,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             Vec::new(),
         )
         .unwrap()
-        .with_head_oid(Some(head_sha.to_owned()))
-        .unwrap();
+        .with_head_oid(Some(lune_domain::flows::GitOid::parse(head_sha).unwrap()));
         let rev = NonZeroU64::new(1).unwrap();
         app.handle_at(
             Event::DiffLoaded {
@@ -21415,10 +21418,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         )
         .unwrap();
         assert_eq!(
-            saved.findings[0].body.as_deref(),
+            saved.findings()[0].body_str(),
             Some("initial comment draft\nextra detail")
         );
-        assert!(saved.findings[0].edited);
+        assert!(saved.findings()[0].is_edited());
         let saved_md = std::fs::read_to_string(review_dir.join("findings.md")).unwrap();
         assert!(saved_md.contains("extra detail"));
 

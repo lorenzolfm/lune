@@ -1,15 +1,12 @@
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    FINDING_BODY_BYTES_MAX, FINDINGS_FILE, FINDINGS_MAX, FindingId, FindingTag, MARKDOWN_BYTES_MAX,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewFinding, ReviewReport, extract_findings_summary,
-    render_findings_markdown,
+    FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag, NonCommentTag, ReviewFinding,
+    ReviewReport,
 };
+use luned::flows::review_store::{self, LoadReviewOutcome, UpdateOutcome};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -25,8 +22,6 @@ const PASTE_SCAN_BYTES_MAX: usize = FINDING_BODY_BYTES_MAX * 2;
 
 const _: () = assert!(PASTE_SCAN_BYTES_MAX >= FINDING_BODY_BYTES_MAX);
 
-static SAVE_NONCE: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FindingCounts {
     pub comments: usize,
@@ -34,31 +29,31 @@ pub struct FindingCounts {
     pub drops: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationOutcome {
+    Saved,
+    Conflict,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFindings {
     pub dir: PathBuf,
     pub report: ReviewReport,
     pub pr_summary: Option<String>,
-    pub save_error: Option<String>,
 }
 
 impl LoadedFindings {
     #[must_use]
     pub fn finding(&self, id: &FindingId) -> Option<&ReviewFinding> {
-        self.report.findings.iter().find(|f| f.id == *id)
-    }
-
-    #[must_use]
-    pub fn finding_mut(&mut self, id: &FindingId) -> Option<&mut ReviewFinding> {
-        self.report.findings.iter_mut().find(|f| f.id == *id)
+        self.report.finding(id)
     }
 
     #[must_use]
     pub fn counts(&self) -> FindingCounts {
-        assert!(self.report.findings.len() <= FINDINGS_MAX);
+        assert!(self.report.findings().len() <= FINDINGS_MAX);
         let mut counts = FindingCounts::default();
-        for finding in &self.report.findings {
-            match finding.tag {
+        for finding in self.report.findings() {
+            match finding.tag() {
                 FindingTag::Comment => counts.comments += 1,
                 FindingTag::FollowUp => counts.follow_ups += 1,
                 FindingTag::Drop => counts.drops += 1,
@@ -66,20 +61,33 @@ impl LoadedFindings {
         }
         assert_eq!(
             counts.comments + counts.follow_ups + counts.drops,
-            self.report.findings.len()
+            self.report.findings().len()
         );
         counts
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
-        match save_review_dir(&self.dir, &self.report, self.pr_summary.as_deref()) {
-            Ok(()) => {
-                self.save_error = None;
-                Ok(())
+    pub fn mutate_and_save(
+        &mut self,
+        mutate: impl FnOnce(&mut ReviewReport) -> Result<(), String>,
+    ) -> Result<MutationOutcome, String> {
+        match review_store::update_review_dir(
+            &self.dir,
+            self.report.head_sha(),
+            self.report.revision(),
+            mutate,
+        )? {
+            UpdateOutcome::Saved { report, pr_summary } => {
+                self.report = report;
+                self.pr_summary = pr_summary;
+                Ok(MutationOutcome::Saved)
             }
-            Err(why) => {
-                self.save_error = Some(why.clone());
-                Err(why)
+            UpdateOutcome::Conflict {
+                latest_report,
+                latest_summary,
+            } => {
+                self.report = latest_report;
+                self.pr_summary = latest_summary;
+                Ok(MutationOutcome::Conflict)
             }
         }
     }
@@ -89,142 +97,22 @@ impl LoadedFindings {
 pub enum LoadOutcome {
     Absent,
     Loaded(Box<LoadedFindings>),
-    Failed { dir: PathBuf, error: String },
+    Failed { error: String },
 }
 
 #[must_use]
 pub fn load_review_dir(dir: &Path, expected_head: &GitOid) -> LoadOutcome {
-    let json_path = dir.join(REVIEW_JSON_FILE);
-    let raw = match read_text_bounded(&json_path, REVIEW_JSON_BYTES_MAX) {
-        Ok(Some(text)) => text,
-        Ok(None) => return LoadOutcome::Absent,
-        Err(error) => {
-            return LoadOutcome::Failed {
+    match review_store::load_review_dir(dir, expected_head) {
+        LoadReviewOutcome::Absent => LoadOutcome::Absent,
+        LoadReviewOutcome::Loaded { report, pr_summary } => {
+            LoadOutcome::Loaded(Box::new(LoadedFindings {
                 dir: dir.to_owned(),
-                error,
-            };
+                report,
+                pr_summary,
+            }))
         }
-    };
-    let report = match ReviewReport::parse(&raw) {
-        Ok(report) => report,
-        Err(error) => {
-            return LoadOutcome::Failed {
-                dir: dir.to_owned(),
-                error,
-            };
-        }
-    };
-    if let Err(error) = report.validate_for_head(expected_head) {
-        return LoadOutcome::Failed {
-            dir: dir.to_owned(),
-            error,
-        };
+        LoadReviewOutcome::Failed(error) => LoadOutcome::Failed { error },
     }
-
-    let findings_path = dir.join(FINDINGS_FILE);
-    let pr_summary = match read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX) {
-        Ok(Some(markdown)) => {
-            extract_findings_summary(&markdown).or_else(|| report.summary.clone())
-        }
-        Ok(None) => report.summary.clone(),
-        Err(error) => {
-            return LoadOutcome::Failed {
-                dir: dir.to_owned(),
-                error,
-            };
-        }
-    };
-
-    LoadOutcome::Loaded(Box::new(LoadedFindings {
-        dir: dir.to_owned(),
-        report,
-        pr_summary,
-        save_error: None,
-    }))
-}
-
-pub fn save_review_dir(
-    dir: &Path,
-    report: &ReviewReport,
-    pr_summary: Option<&str>,
-) -> Result<(), String> {
-    report.validate()?;
-    let encoded =
-        serde_json::to_string_pretty(report).map_err(|error| format!("review.json: {error}"))?;
-    let encoded_with_newline = format!("{encoded}\n");
-    if encoded_with_newline.len() > REVIEW_JSON_BYTES_MAX {
-        return Err(format!(
-            "{REVIEW_JSON_FILE}: encoded size ({} bytes) exceeds {REVIEW_JSON_BYTES_MAX} bytes",
-            encoded_with_newline.len()
-        ));
-    }
-    let markdown = render_findings_markdown(report, pr_summary);
-    if markdown.len() > MARKDOWN_BYTES_MAX {
-        return Err(format!(
-            "{FINDINGS_FILE}: rendered size ({} bytes) exceeds {MARKDOWN_BYTES_MAX} bytes",
-            markdown.len()
-        ));
-    }
-    assert!(encoded_with_newline.len() <= REVIEW_JSON_BYTES_MAX);
-    assert!(markdown.len() <= MARKDOWN_BYTES_MAX);
-    write_file_atomic(&dir.join(REVIEW_JSON_FILE), &encoded_with_newline)?;
-    write_file_atomic(&dir.join(FINDINGS_FILE), &markdown)?;
-    Ok(())
-}
-
-fn read_text_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
-    assert!(bytes_max > 0);
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    let limit = u64::try_from(bytes_max).expect("usize fits u64");
-    let read_limit = limit
-        .checked_add(1)
-        .expect("bytes_max + 1 fits u64 without overflow");
-    let mut bytes = Vec::new();
-    file.take(read_limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > bytes_max {
-        return Err(format!("{}: exceeds {bytes_max} bytes", path.display()));
-    }
-    let text = String::from_utf8(bytes)
-        .map_err(|error| format!("{}: not valid UTF-8: {error}", path.display()))?;
-    assert!(text.len() <= bytes_max);
-    Ok(Some(text))
-}
-
-fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
-    assert!(
-        path.file_name().is_some(),
-        "atomic write target has a file name: {}",
-        path.display()
-    );
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    }
-    let nonce = SAVE_NONCE.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("review");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            File::open(parent)?.sync_all()?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result.map_err(|error| format!("{}: {error}", path.display()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,13 +122,36 @@ pub enum EditorOutcome {
     Save(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftPurpose {
+    Edit(FindingTag),
+    PromoteToComment { from: NonCommentTag },
+}
+
+impl DraftPurpose {
+    #[must_use]
+    pub const fn source_tag(self) -> FindingTag {
+        match self {
+            DraftPurpose::Edit(tag) => tag,
+            DraftPurpose::PromoteToComment { from } => from.into_tag(),
+        }
+    }
+
+    #[must_use]
+    pub const fn target_tag(self) -> FindingTag {
+        match self {
+            DraftPurpose::Edit(tag) => tag,
+            DraftPurpose::PromoteToComment { .. } => FindingTag::Comment,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DraftEditor {
     pub finding_id: FindingId,
     pub location: String,
     pub summary: String,
-    pub from_tag: FindingTag,
-    pub target_tag: FindingTag,
+    pub purpose: DraftPurpose,
     pub return_to_list: bool,
     text: String,
     cursor: usize,
@@ -294,22 +205,35 @@ fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -
 
 impl DraftEditor {
     #[must_use]
-    pub fn new(
+    pub fn edit(finding: &ReviewFinding, return_to_list: bool) -> DraftEditor {
+        DraftEditor::build(finding, DraftPurpose::Edit(finding.tag()), return_to_list)
+    }
+
+    #[must_use]
+    pub fn promote_to_comment(
         finding: &ReviewFinding,
-        target_tag: FindingTag,
+        from: NonCommentTag,
         return_to_list: bool,
     ) -> DraftEditor {
-        let raw = finding.body.as_deref().unwrap_or("");
+        assert_eq!(finding.tag(), from.into_tag());
+        DraftEditor::build(
+            finding,
+            DraftPurpose::PromoteToComment { from },
+            return_to_list,
+        )
+    }
+
+    fn build(finding: &ReviewFinding, purpose: DraftPurpose, return_to_list: bool) -> DraftEditor {
+        let raw = finding.body_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
         let cursor = text.len();
         assert!(text.len() <= FINDING_BODY_BYTES_MAX);
         assert!(text.is_char_boundary(cursor));
         DraftEditor {
-            finding_id: finding.id.clone(),
+            finding_id: finding.id().clone(),
             location: finding.location_label(),
-            summary: finding.summary.clone(),
-            from_tag: finding.tag,
-            target_tag,
+            summary: finding.summary().as_str().to_owned(),
+            purpose,
             return_to_list,
             text,
             cursor,
@@ -434,7 +358,7 @@ impl DraftEditor {
     }
 
     fn try_save(&mut self) -> EditorOutcome {
-        if self.target_tag == FindingTag::Comment && self.text.trim().is_empty() {
+        if self.purpose.target_tag() == FindingTag::Comment && self.text.trim().is_empty() {
             self.error = Some("comment finding requires a non-empty draft".to_owned());
             return EditorOutcome::Continue;
         }
@@ -527,19 +451,18 @@ impl DraftEditor {
             return;
         }
         let dim = Style::new().fg(moonlight::MUTE);
-        let title = if self.from_tag == self.target_tag {
-            "Edit draft"
-        } else {
-            "Retag → comment"
+        let title = match self.purpose {
+            DraftPurpose::Edit(_) => "Edit draft",
+            DraftPurpose::PromoteToComment { .. } => "Retag → comment",
         };
         let right = format!("{} · {}", self.finding_id, self.location);
 
         let mut header = Vec::new();
-        if self.from_tag != self.target_tag {
+        if let DraftPurpose::PromoteToComment { from } = self.purpose {
             header.extend(brief::paragraphs(
                 &format!(
-                    "Changing {} from {} to comment (draft required):",
-                    self.finding_id, self.from_tag
+                    "Changing {} from {from} to comment (draft required):",
+                    self.finding_id
                 ),
                 inner,
                 Style::new().fg(moonlight::YELLOW),
@@ -726,7 +649,7 @@ impl FindingsListState {
             .and_then(|id| {
                 grouped
                     .iter()
-                    .position(|&idx| report.findings[idx].id == *id)
+                    .position(|&idx| report.findings()[idx].id() == id)
             })
             .unwrap_or(0);
         FindingsListState { cursor, scroll: 0 }
@@ -819,7 +742,7 @@ impl FindingsListState {
         loaded: &LoadedFindings,
         out_of_diff: &[bool],
     ) {
-        assert_eq!(out_of_diff.len(), loaded.report.findings.len());
+        assert_eq!(out_of_diff.len(), loaded.report.findings().len());
         let Some(box_room) = BoxRoom::of(area) else {
             return;
         };
@@ -848,15 +771,15 @@ impl FindingsListState {
         rows.push(Line::default());
 
         let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (idx, finding) in loaded.report.findings.iter().enumerate() {
-            let bucket = match finding.tag {
+        for (idx, finding) in loaded.report.findings().iter().enumerate() {
+            let bucket = match finding.tag() {
                 FindingTag::Comment => 0,
                 FindingTag::FollowUp => 1,
                 FindingTag::Drop => 2,
             };
             buckets[bucket].push(idx);
         }
-        let total = loaded.report.findings.len();
+        let total = loaded.report.findings().len();
         if total == 0 {
             self.cursor = 0;
         } else {
@@ -879,7 +802,7 @@ impl FindingsListState {
                 rows.push(Line::styled("   (none)", Style::new().fg(moonlight::MUTE)));
             } else {
                 for &idx in group {
-                    let finding = &loaded.report.findings[idx];
+                    let finding = &loaded.report.findings()[idx];
                     let active = flat_pos == self.cursor;
                     if active {
                         selected_row = rows.len();
@@ -926,16 +849,16 @@ impl FindingsListState {
 
 #[must_use]
 pub fn grouped_finding_indices(report: &ReviewReport) -> Vec<usize> {
-    assert!(report.findings.len() <= FINDINGS_MAX);
-    let mut out = Vec::with_capacity(report.findings.len());
+    assert!(report.findings().len() <= FINDINGS_MAX);
+    let mut out = Vec::with_capacity(report.findings().len());
     for tag in FindingTag::ALL {
-        for (idx, finding) in report.findings.iter().enumerate() {
-            if finding.tag == tag {
+        for (idx, finding) in report.findings().iter().enumerate() {
+            if finding.tag() == tag {
                 out.push(idx);
             }
         }
     }
-    assert_eq!(out.len(), report.findings.len());
+    assert_eq!(out.len(), report.findings().len());
     out
 }
 
@@ -954,25 +877,28 @@ fn format_finding_list_row(
     if off_diff {
         badges.push_str(" [off-diff]");
     }
-    if finding.edited {
+    if finding.is_edited() {
         badges.push_str(" [edited]");
     }
-    if finding.skipped {
+    if finding.is_skipped() {
         badges.push_str(" [skipped]");
     }
-    if finding.posted_url.is_some() {
+    if finding.is_posted() {
         badges.push_str(" [posted]");
     }
     let marker = if active { " ▸ " } else { "   " };
-    let loc = format!("{}  {}", finding.id, finding.location_label());
+    let loc = format!("{}  {}", finding.id(), finding.location_label());
     let prefix_width = marker.width() + loc.width() + badges.width() + 2;
     let summary_room = inner.saturating_sub(prefix_width);
     let summary = if summary_room > 0 {
-        format!("  {}", sidebar::cut(finding.summary.trim(), summary_room))
+        format!(
+            "  {}",
+            sidebar::cut(finding.summary().as_str().trim(), summary_room)
+        )
     } else {
         String::new()
     };
-    let text_fg = if finding.skipped {
+    let text_fg = if finding.is_skipped() {
         moonlight::MUTE
     } else {
         moonlight::TEXT
@@ -997,19 +923,19 @@ fn format_finding_list_row(
             Style::new().fg(moonlight::YELLOW).bg(bg),
         ));
     }
-    if finding.edited {
+    if finding.is_edited() {
         spans.push(Span::styled(
             " [edited]",
             Style::new().fg(moonlight::CYAN).bg(bg),
         ));
     }
-    if finding.skipped {
+    if finding.is_skipped() {
         spans.push(Span::styled(
             " [skipped]",
             Style::new().fg(moonlight::MUTE).bg(bg),
         ));
     }
-    if finding.posted_url.is_some() {
+    if finding.is_posted() {
         spans.push(Span::styled(
             " [posted]",
             Style::new().fg(moonlight::GREEN).bg(bg),
@@ -1043,13 +969,13 @@ impl TagPickerState {
     pub fn open(finding: &ReviewFinding, return_to_list: bool) -> TagPickerState {
         let cursor = FindingTag::ALL
             .iter()
-            .position(|&tag| tag == finding.tag)
+            .position(|&tag| tag == finding.tag())
             .unwrap_or(0);
         TagPickerState {
-            finding_id: finding.id.clone(),
+            finding_id: finding.id().clone(),
             location: finding.location_label(),
-            summary: finding.summary.clone(),
-            current_tag: finding.tag,
+            summary: finding.summary().as_str().to_owned(),
+            current_tag: finding.tag(),
             return_to_list,
             cursor,
         }
@@ -1213,25 +1139,29 @@ pub fn wrap_box_text(text: &str, cols_max: usize) -> Vec<String> {
 mod tests {
     use std::num::NonZeroU32;
 
-    use lune_domain::reviews::{DiffSide, FindingSkill, ReviewPath};
+    use lune_domain::reviews::{
+        CommentState, DiffSide, FINDINGS_FILE, FindingBody, FindingDisposition, FindingSkill,
+        FindingSummary, LineRange, ReviewPath,
+    };
 
     use super::*;
 
-    fn sample_finding(body: Option<&str>) -> ReviewFinding {
-        ReviewFinding {
-            id: FindingId::parse("f1").unwrap(),
-            tag: FindingTag::Comment,
-            skill: FindingSkill::ThermoNuclear,
-            path: ReviewPath::parse("src/lib.rs").unwrap(),
-            line: NonZeroU32::new(10).unwrap(),
-            start_line: None,
-            side: DiffSide::Right,
-            summary: "check bounds".to_owned(),
-            body: body.map(str::to_owned),
-            skipped: false,
-            edited: false,
-            posted_url: None,
-        }
+    fn sample_finding(body: &str) -> ReviewFinding {
+        ReviewFinding::new(
+            FindingId::parse("f1").unwrap(),
+            FindingSkill::ThermoNuclear,
+            ReviewPath::parse("src/lib.rs").unwrap(),
+            LineRange::single(NonZeroU32::new(10).unwrap()),
+            DiffSide::Right,
+            FindingSummary::parse("check bounds").unwrap(),
+            FindingDisposition::Comment {
+                draft: FindingBody::parse(body).unwrap(),
+                state: CommentState::Pending {
+                    edited: false,
+                    skipped: false,
+                },
+            },
+        )
     }
 
     #[test]
@@ -1245,8 +1175,8 @@ mod tests {
 
     #[test]
     fn draft_editor_paste_bounds_large_control_input_and_sanitizes_cursor_glyph() {
-        let finding = sample_finding(Some("hi\x1bthere\r\nnext"));
-        let mut editor = DraftEditor::new(&finding, FindingTag::Comment, false);
+        let finding = sample_finding("hi\x1bthere\r\nnext");
+        let mut editor = DraftEditor::edit(&finding, false);
         assert_eq!(editor.text, "hithere\nnext");
 
         let (lines, row) = wrap_editable_lines("a\x1bb", 1, 20);
@@ -1267,12 +1197,8 @@ mod tests {
     fn load_review_dir_surfaces_unreadable_findings_markdown_instead_of_swallowing() {
         let dir = tempfile::tempdir().unwrap();
         let head = GitOid::parse(&"1".repeat(40)).unwrap();
-        let report = ReviewReport {
-            head_sha: head.clone(),
-            summary: None,
-            findings: vec![sample_finding(Some("draft"))],
-        };
-        save_review_dir(dir.path(), &report, Some("Original summary.")).unwrap();
+        let report = ReviewReport::new(head.clone(), None, vec![sample_finding("draft")]).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Original summary.")).unwrap();
 
         std::fs::write(dir.path().join(FINDINGS_FILE), [0xff, 0xfe, 0xfd]).unwrap();
         assert!(matches!(
