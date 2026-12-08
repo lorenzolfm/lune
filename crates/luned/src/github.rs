@@ -101,6 +101,7 @@ struct Viewed {
     url: String,
     base_ref_name: String,
     head_ref_name: String,
+    #[serde(with = "lune_domain::flows::git_oid")]
     head_ref_oid: GitOid,
     author: Option<Owner>,
     head_repository: Option<HeadRepository>,

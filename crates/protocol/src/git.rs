@@ -1,12 +1,62 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fmt;
 
 use crate::said::Said;
 use crate::v1;
 
 pub const GIT_STATUSES_MAX: usize = 2048;
 
+pub const GIT_OID_HEX_LENGTHS: [usize; 2] = [40, 64];
+
 const _: () = assert!(GIT_STATUSES_MAX > 0);
+const _: () = assert!(GIT_OID_HEX_LENGTHS[0] < GIT_OID_HEX_LENGTHS[1]);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitOid(String);
+
+impl GitOid {
+    pub fn parse(raw: &str) -> Result<GitOid, String> {
+        let valid = GIT_OID_HEX_LENGTHS.contains(&raw.len())
+            && raw
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !valid {
+            let preview_end = raw.floor_char_boundary(80);
+            let preview = &raw[..preview_end];
+            if preview_end < raw.len() {
+                return Err(format!("{preview:?}... is no git object id"));
+            }
+            return Err(format!("{preview:?} is no git object id"));
+        }
+        Ok(GitOid(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GitOid {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<GitOid, String> {
+        GitOid::parse(&raw)
+    }
+}
+
+impl From<GitOid> for String {
+    fn from(oid: GitOid) -> String {
+        oid.0
+    }
+}
+
+impl fmt::Display for GitOid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 const DETACHED: &str = "(detached)";
 

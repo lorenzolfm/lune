@@ -785,6 +785,7 @@ impl GhPullState {
 #[serde(rename_all = "camelCase")]
 struct ViewedPull {
     state: GhPullState,
+    #[serde(with = "lune_domain::flows::git_oid")]
     head_ref_oid: GitOid,
 }
 
@@ -829,7 +830,7 @@ enum ReviewEvent {
 
 #[derive(Serialize)]
 struct ReviewPayload<'a> {
-    commit_id: &'a GitOid,
+    commit_id: &'a str,
     event: ReviewEvent,
     body: &'a str,
 }
@@ -858,7 +859,7 @@ fn post_review(
     }
     let body = format_body(kind, head, note);
     let payload = ReviewPayload {
-        commit_id: head,
+        commit_id: head.as_str(),
         event: ReviewEvent::Comment,
         body: &body,
     };

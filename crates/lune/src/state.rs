@@ -30,6 +30,16 @@ impl Folder {
         Folder(Ok(folder))
     }
 
+    pub fn root(&self) -> Result<&Path, Unset> {
+        let root = self.0.as_deref().map_err(|unset| *unset)?;
+        assert!(
+            root.is_absolute(),
+            "state folder root must be absolute: {}",
+            root.display()
+        );
+        Ok(root)
+    }
+
     pub fn path(&self, name: &str) -> Result<PathBuf, Unset> {
         let file = Path::new(name).file_name();
         assert_eq!(

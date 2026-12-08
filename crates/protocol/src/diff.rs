@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::{Component, Path};
 
+use crate::git::GitOid;
 use crate::said::Said;
 use crate::v1;
 use crate::{PATCH_BYTES_MAX, UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX, UNTRACKED_TOTAL_BYTES_MAX};
@@ -116,6 +117,7 @@ impl UntrackedFile {
 pub struct ReadDiff {
     base: Said,
     head: Said,
+    head_oid: Option<GitOid>,
     patch: Vec<u8>,
     truncated: bool,
     untracked: Vec<UntrackedFile>,
@@ -131,6 +133,18 @@ fn parse_label(field: &str, raw: String) -> Result<Said, String> {
         return Err(format!("diff {field} label contains a control character"));
     }
     Said::new(raw).ok_or_else(|| format!("diff {field} label is empty"))
+}
+
+fn parse_head_oid(raw: Option<String>) -> Result<Option<GitOid>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.len() > REF_LABEL_BYTES_MAX {
+        return Err(format!("diff head_oid exceeds {REF_LABEL_BYTES_MAX} bytes"));
+    }
+    GitOid::parse(&raw)
+        .map(Some)
+        .map_err(|why| format!("diff head_oid: {why}"))
 }
 
 impl ReadDiff {
@@ -161,15 +175,23 @@ impl ReadDiff {
         Ok(ReadDiff {
             base,
             head,
+            head_oid: None,
             patch,
             truncated,
             untracked,
         })
     }
 
+    #[must_use]
+    pub fn with_head_oid(mut self, head_oid: Option<GitOid>) -> Self {
+        self.head_oid = head_oid;
+        self
+    }
+
     pub fn of_api(raw: v1::ReadDiffResponse) -> Result<Self, String> {
         let base = parse_label("base", raw.base)?;
         let head = parse_label("head", raw.head)?;
+        let head_oid = parse_head_oid(raw.head_oid)?;
         if raw.patch.len() > PATCH_BYTES_MAX {
             return Err(format!("diff patch exceeds {PATCH_BYTES_MAX} bytes"));
         }
@@ -192,6 +214,7 @@ impl ReadDiff {
         Ok(ReadDiff {
             base,
             head,
+            head_oid,
             patch: raw.patch,
             truncated: raw.truncated,
             untracked,
@@ -211,6 +234,7 @@ impl ReadDiff {
         v1::ReadDiffResponse {
             base: String::from(self.base),
             head: String::from(self.head),
+            head_oid: self.head_oid.map(String::from),
             patch: self.patch,
             truncated: self.truncated,
             untracked,
@@ -225,6 +249,11 @@ impl ReadDiff {
     #[must_use]
     pub fn head(&self) -> &Said {
         &self.head
+    }
+
+    #[must_use]
+    pub fn head_oid(&self) -> Option<&GitOid> {
+        self.head_oid.as_ref()
     }
 
     #[must_use]
@@ -251,6 +280,7 @@ mod tests {
         v1::ReadDiffResponse {
             base: "main".to_owned(),
             head: "feat".to_owned(),
+            head_oid: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
             patch: b"diff --git a/a.rs b/a.rs\n".to_vec(),
             truncated: false,
             untracked: vec![v1::read_diff_response::Untracked {
@@ -335,5 +365,42 @@ mod tests {
             })
             .collect();
         assert!(ReadDiff::of_api(total_overflow).is_err());
+    }
+
+    #[test]
+    fn validates_head_oid_lengths_and_characters() {
+        for valid in [
+            "0123456789abcdef0123456789abcdef01234567",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            let mut raw = valid_response();
+            raw.head_oid = Some(valid.to_owned());
+            let parsed = ReadDiff::of_api(raw).unwrap();
+            assert_eq!(parsed.head_oid().map(GitOid::as_str), Some(valid));
+        }
+
+        let mut absent = valid_response();
+        absent.head_oid = None;
+        assert!(ReadDiff::of_api(absent).unwrap().head_oid().is_none());
+
+        for invalid in [
+            "",
+            "   ",
+            " 0123456789abcdef0123456789abcdef01234567",
+            "0123456789ABCDEF0123456789abcdef01234567",
+            &"a".repeat(39),
+            &"a".repeat(41),
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"g".repeat(40),
+            &"a".repeat(REF_LABEL_BYTES_MAX + 1),
+        ] {
+            let mut raw = valid_response();
+            raw.head_oid = Some(invalid.to_owned());
+            assert!(
+                ReadDiff::of_api(raw).is_err(),
+                "expected head_oid {invalid:?} to be rejected"
+            );
+        }
     }
 }

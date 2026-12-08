@@ -909,7 +909,7 @@ fn install_fake_review_gh(bin: &Path, state_dir: &Path) {
     let script_body = format!(
         r#"printf '%s\n' "$*" >> '{gh_log}'
 case "$*" in
-  *--method*POST*|*--method*PUT*|*--method*PATCH*|*--method*DELETE*|"pr review"*|"pr comment"*|"pr merge"*|"pr edit"*|"issue create"*)
+  *--method*POST*|*--method*PUT*|*--method*PATCH*|*--method*DELETE*|*"-X POST"*|*"-X PUT"*|*"-X PATCH"*|*"-X DELETE"*|*" -f "*|*" -F "*|*--field*|*--raw-field*|*--input*|"pr review"*|"pr comment"*|"pr merge"*|"pr edit"*|"issue create"*)
     echo "FORBIDDEN WRITE CALL: $*" >&2
     exit 99
     ;;
@@ -999,14 +999,14 @@ MD
   "/my-voice "*)
     printf '%s' "$prompt" > '{triage_prompt}'
     mkdir -p "$review_dir"
-    cat > "$review_dir/findings.md" <<'MD'
+    cat > "$review_dir/findings.incoming.md" <<'MD'
 Adds exponential backoff in `retry.rs`.
 
 - `retry.rs:1` (`thermo-nuclear`, `comment`): shift overflow on `n >= 64` -> `should we cap n or use checked_shl?`
 - `retry.rs:1` (`illegal-states`, `follow-up`): bound retry attempts in a newtype
 - `retry.rs:1` (`thermo-nuclear`, `drop`): already raised by @alice
 MD
-    cat > "$review_dir/review.json" <<JSON
+    cat > "$review_dir/review.incoming.json" <<JSON
 {{
   "head_sha": "$head_sha",
   "summary": "Adds exponential backoff in retry.rs.",
@@ -1247,8 +1247,8 @@ case "$prompt" in
     printf '%s\n' '# Thermo nuclear' > "$review_dir/thermo-nuclear.md"
     ;;
   "/my-voice "*)
-    printf '%s\n' '# Findings' > "$review_dir/findings.md"
-    printf '{{"head_sha":"%s","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"retry.rs","line":1,"side":"RIGHT","summary":"bug"}}]}}' "$head_sha" > "$review_dir/review.json"
+    printf '%s\n' '# Findings' > "$review_dir/findings.incoming.md"
+    printf '{{"head_sha":"%s","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"retry.rs","line":1,"side":"RIGHT","summary":"bug"}}]}}' "$head_sha" > "$review_dir/review.incoming.json"
     ;;
 esac
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-bad"}}'
@@ -1291,7 +1291,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     let review_json = lune_state_dir
         .join("reviews/acme/widget/42")
         .join(&head)
-        .join("review.json");
+        .join("review.incoming.json");
     fs::write(
         &review_json,
         format!(

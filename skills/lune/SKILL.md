@@ -131,9 +131,9 @@ terminal instead.
 
 ## What the user does in lune
 
-Past what `start` and `rebase` open, the worktrees `prune` deletes, and what
+Past what `start`, `review`, and `rebase` open, the worktrees `prune` deletes, and what
 `terminate` ends and forgets, no command opens, closes, moves or renames a terminal,
-a worktree's row or a project, and only `start` takes the user anywhere.
+a worktree's row or a project, and only `start` and `review` take the user anywhere.
 The user does those in lune, whose which-key menu (`Space` in the sidebar —
 where `Esc` from Insert lands, opening the sidebar if collapsed — or in Normal
 on a view, review, diff panel or log) and two-step command palette (`Super k`)
@@ -192,11 +192,11 @@ tell them which:
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.
-- A link pasted in lune's sidebar offers `t` to tackle an issue or `r` for
-  /thermo-nuclear-review on a pull request, `s` to ship it, and `w` for its
-  worktree. A pull request's link goes straight to its worktree when the
-  sidebar has one row of it. Pasted in the palette (`Super k`), a link lists
-  the same choices, `Tab` cycles the agent harness, and Enter starts the agent.
+- A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
+  a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
+  pull request's link goes straight to its worktree when the sidebar has one row
+  of it. Pasted in the palette (`Super k`), a link lists the same choices, `Tab`
+  cycles the agent harness, and Enter starts the agent.
 
 ## Start a worktree
 

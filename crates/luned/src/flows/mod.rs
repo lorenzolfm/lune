@@ -1,5 +1,6 @@
 pub mod config;
 pub mod ops;
+pub mod review_store;
 pub mod store;
 mod worktrees;
 

@@ -2188,6 +2188,7 @@ pub struct App {
     diff: DiffFetch,
     ribbons: Ribbons,
     events: Events,
+    state_folder: Option<state::Folder>,
     dir: PathBuf,
     gave_up: Option<String>,
     naming: Naming,
@@ -2434,6 +2435,7 @@ struct Parts {
     news: News,
     agent: Kept,
     luned: Option<RuntimeFolder>,
+    state_folder: Option<state::Folder>,
     dir: PathBuf,
     columns: u16,
     rows: u16,
@@ -3738,6 +3740,7 @@ impl App {
             news: News::default(),
             agent: Kept::default(),
             luned: None,
+            state_folder: None,
             dir: PathBuf::from("/"),
             columns,
             rows,
@@ -3782,6 +3785,7 @@ impl App {
             news,
             agent,
             luned,
+            state_folder: Some(state_folder),
             dir,
             columns,
             rows,
@@ -3827,6 +3831,7 @@ impl App {
             news,
             agent,
             luned,
+            state_folder,
             dir,
             columns,
             rows,
@@ -3914,6 +3919,7 @@ impl App {
             diff: DiffFetch::new(),
             ribbons: Ribbons::new(graphics.supported()),
             events,
+            state_folder,
             dir,
             gave_up: None,
             naming: Naming::Idle,
@@ -3976,6 +3982,7 @@ impl App {
             news,
             agent,
             luned: luned.clone(),
+            state_folder: Some(state_folder.clone()),
             dir,
             columns,
             rows,
@@ -4921,6 +4928,7 @@ impl App {
                         }
                     })
                     .unwrap_or(false);
+                dirty |= self.sync_review_findings(false);
                 dirty |= self.maybe_fetch_diff(refetch);
                 dirty
             }
@@ -5000,7 +5008,7 @@ impl App {
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
-                self.check_flow_transitions();
+                let reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -5035,6 +5043,12 @@ impl App {
                     self.diff.git_status = review_status;
                     changed |= self.maybe_fetch_diff(true);
                 }
+                let force_findings = self.viewed().is_some_and(|right| {
+                    reviewed_worktrees
+                        .iter()
+                        .any(|(m, wt)| m == right.machine() && *wt == right.worktree())
+                });
+                changed |= self.sync_review_findings(force_findings);
                 changed |= self.sync_diff_panel_after_daemon(panel_status, now.system);
                 if let Some(machines) = self.sidebar.reaches() {
                     let acts = self.alerts.heard(machines, now.steady);
@@ -6130,6 +6144,9 @@ impl App {
                         {
                             self.paste(&text) | left
                         }
+                        OpenHolder::Terminal(_) if self.viewed().is_some_and(Viewed::reviews) => {
+                            self.paste(&text) | left
+                        }
                         OpenHolder::Terminal(ViewMode::Normal) => {
                             let pasted = self
                                 .pane
@@ -6757,7 +6774,14 @@ impl App {
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
-                    if viewed.welcomes() || viewed.reviews() {
+                    if viewed.reviews() {
+                        let ctx = self.sidebar.worktree_context();
+                        if ctx.worktree_row().is_some() {
+                            ctx.with_review_findings(viewed.review_findings_context())
+                        } else {
+                            ctx
+                        }
+                    } else if viewed.welcomes() {
                         self.sidebar.worktree_context()
                     } else if let Some(view) = viewed.focused_sleeping() {
                         self.sidebar.sleeping_context(view)
@@ -6837,19 +6861,32 @@ impl App {
             return true;
         }
         let mut dirty = home_dirty | self.heeded(heeded, now);
+        dirty |= self.handle_review_action(action, now);
+        dirty
+    }
+
+    #[must_use]
+    fn handle_review_action(&mut self, action: ReviewAction, now: SystemTime) -> bool {
         match action {
-            ReviewAction::None => {}
-            ReviewAction::Reload => dirty |= self.fetch_diff(),
+            ReviewAction::None => false,
+            ReviewAction::Reload => {
+                let mut dirty = self.sync_review_findings(true);
+                dirty |= self.fetch_diff();
+                dirty
+            }
             ReviewAction::Explain(excerpt) => {
                 self.open_review_ask(&excerpt, true, now);
-                dirty = true;
+                true
             }
             ReviewAction::Ask(excerpt) => {
                 self.open_review_ask(&excerpt, false, now);
-                dirty = true;
+                true
+            }
+            ReviewAction::Notice(message) => {
+                self.sidebar.notify(Level::Error, message);
+                true
             }
         }
-        dirty
     }
 
     #[must_use]
@@ -7960,6 +7997,13 @@ impl App {
             } => {
                 self.review(asking, &on, worktree, view, wall);
             }
+            Asked::ReviewCommand(command) => {
+                let action = self
+                    .pane
+                    .with_viewed_mut(|viewed| viewed.review_command(command))
+                    .unwrap_or(ReviewAction::None);
+                let _ = self.handle_review_action(action, wall);
+            }
             Asked::DiffPanel { on, worktree } => {
                 self.toggle_diff_panel(on, worktree, wall);
             }
@@ -8285,21 +8329,22 @@ impl App {
         });
     }
 
-    fn check_flow_transitions(&mut self) {
+    fn check_flow_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
         let mut current = FlowStates::new();
-        let mut transitions: Vec<FlowTransition> = Vec::new();
+        let mut transitions: Vec<((Machine, WorktreeId), FlowTransition)> = Vec::new();
         for (machine, worktree_id, name, flow) in self.projected.flow_worktrees() {
             let key = (machine, worktree_id);
             let next = FlowState::of(flow.status, flow.detail.as_deref());
             if let Some(previous) = self.flow_states.as_ref()
                 && let Some(transition) = flow_transition(previous.get(&key), name, flow, &next)
             {
-                transitions.push(transition);
+                transitions.push((key.clone(), transition));
             }
             current.insert(key, next);
         }
         self.flow_states = Some(current);
-        for transition in transitions {
+        let mut reviewed = Vec::new();
+        for (key, transition) in transitions {
             match transition {
                 FlowTransition::Paused {
                     name,
@@ -8326,11 +8371,13 @@ impl App {
                         .notify(Level::Info, format!("flow {name}: ready to merge"));
                 }
                 FlowTransition::Reviewed { name } => {
+                    reviewed.push(key);
                     self.sidebar
                         .notify(Level::Info, format!("review {name}: findings ready"));
                 }
             }
         }
+        reviewed
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
@@ -8622,6 +8669,47 @@ impl App {
             revision,
         });
         false
+    }
+
+    #[must_use]
+    fn sync_review_findings(&mut self, force: bool) -> bool {
+        let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
+            Some(Ok(root)) => root.to_path_buf(),
+            Some(Err(unset)) => {
+                log::say(&format!("review findings: {unset}"));
+                return false;
+            }
+            None => return false,
+        };
+        let target = self.viewed().and_then(|right| {
+            if !right.has_review() {
+                return None;
+            }
+            if *right.machine() != Machine::Local {
+                return None;
+            }
+            let worktree_id = right.worktree();
+            let head_oid = right.review_head_oid()?.clone();
+            let (_, worktree) = self.projected.holding(&Machine::Local, worktree_id)?;
+            let pr = self
+                .sidebar
+                .pull_request_for(&Machine::Local, &worktree.folder)?;
+            let pr = lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok()?;
+            match lune_domain::reviews::review_dir(&state_dir, &pr, &head_oid) {
+                Ok(dir) => Some((dir, head_oid)),
+                Err(why) => {
+                    log::say(&format!("review findings: {why}"));
+                    None
+                }
+            }
+        });
+        self.pane
+            .with_viewed_mut(|right| match target {
+                Some((dir, head_oid)) => right.sync_review_findings(&dir, &head_oid, force),
+                None if right.has_review() => right.clear_review_findings(),
+                None => false,
+            })
+            .unwrap_or(false)
     }
 
     #[must_use]
@@ -22148,5 +22236,199 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.take_effects().as_slice(),
             [Effect::InspectAck(_)]
         ));
+    }
+
+    #[test]
+    fn pr_review_view_loads_findings_saves_edits_and_surfaces_invalid_json() {
+        let (mut terminal, written) = test_terminal(120, 30);
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+
+        let head_sha = "0123456789abcdef0123456789abcdef01234567";
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let review_dir = state
+            .path()
+            .join("reviews/lorenzolfm/lune/42")
+            .join(head_sha);
+        std::fs::create_dir_all(&review_dir).unwrap();
+        std::fs::write(
+            review_dir.join("findings.md"),
+            "# Review Findings\n\nFixes retry shift overflow.\n\n## Comments\n- f1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            review_dir.join("review.json"),
+            format!(
+                r#"{{
+  "head_sha": "{head_sha}",
+  "summary": "Fixes retry shift overflow.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 2,
+      "side": "RIGHT",
+      "summary": "Magic value",
+      "body": "initial comment draft"
+    }}
+  ]
+}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut host = busy_host(2, "work");
+        let pr = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        host.pull_requests.push(pr.to_api("/w/lune"));
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: worktree.get(),
+                size: Some(show_request::Size {
+                    columns: 88,
+                    rows: 26,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 88,
+                        rows: 26,
+                    }),
+                    found: Some(show_response::view::Found::Review(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn main() {
+-    let x = 1;
++    let x = 2;
+ }
+";
+        let diff = lune_protocol::diff::ReadDiff::new(
+            lune_protocol::said::Said::new("main".to_owned()).unwrap(),
+            lune_protocol::said::Said::new("pr-42".to_owned()).unwrap(),
+            patch.as_bytes().to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_head_oid(Some(lune_domain::flows::GitOid::parse(head_sha).unwrap()));
+        let rev = NonZeroU64::new(1).unwrap();
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: rev,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&diff))),
+            },
+            now,
+        );
+
+        let drawn_text = || -> String {
+            let bytes: Vec<u8> = written.take().into_iter().flatten().collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
+        app.draw_at(&mut terminal, now).unwrap();
+        let screen = drawn_text();
+        assert!(
+            screen.contains("initial comment draft"),
+            "review view shows PR comment draft:\n{screen}"
+        );
+
+        assert!(app.context().fits(crate::actions::Action::ReviewFindings));
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char(')'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(
+            app.context()
+                .fits(crate::actions::Action::ReviewEditFinding)
+        );
+        assert!(app.context().fits(crate::actions::Action::ReviewTagFinding));
+        assert!(
+            app.context()
+                .fits(crate::actions::Action::ReviewSkipFinding)
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('i')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        app.handle_at(Event::Input(Input::Paste("extra detail".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        let saved = lune_domain::reviews::ReviewReport::parse(
+            &std::fs::read_to_string(review_dir.join("review.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved.findings()[0].body_str(),
+            Some("initial comment draft\nextra detail")
+        );
+        assert!(saved.findings()[0].is_edited());
+        let saved_md = std::fs::read_to_string(review_dir.join("findings.md")).unwrap();
+        assert!(saved_md.contains("extra detail"));
+
+        std::fs::write(review_dir.join("review.json"), "{ broken").unwrap();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('r')))),
+            now,
+        );
+        app.draw_at(&mut terminal, now).unwrap();
+        let err_screen = drawn_text();
+        assert!(
+            err_screen.contains("review.json error:"),
+            "corrupted review.json shows inline error:\n{err_screen}"
+        );
     }
 }

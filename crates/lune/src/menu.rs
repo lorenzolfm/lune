@@ -25,9 +25,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{
-    self, Action, ChordScope, Command, Domain, Pasted, Placement, REVIEW, Shortcut,
-};
+use crate::actions::{self, Action, ChordScope, Command, Domain, Pasted, Placement, Shortcut};
 use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
@@ -44,6 +42,7 @@ use crate::printed::{self, Printed};
 use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
+use crate::review::{ReviewCommand, ReviewFindingsContext};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -248,6 +247,22 @@ pub(crate) const VISUAL_KEYS: [(Label, &str); 17] = [
     (Label::chord('g', 't'), "Next tab (Normal)"),
     (Label::chord('g', 'T'), "Tab before (Normal)"),
     (Label::code(KeyCode::Esc), "Leave Visual / cancel"),
+];
+
+pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
+    (Label::two(')', '('), "Next, previous finding"),
+    (Label::char('F'), "Findings list"),
+    (Label::char('i'), "Edit finding draft (multi-line)"),
+    (Label::char('t'), "Change finding tag"),
+    (Label::char('x'), "Toggle skip finding"),
+    (Label::two(']', '['), "Next, previous hunk"),
+    (Label::two('}', '{'), "Next, previous file"),
+    (Label::char('s'), "Toggle split / unified"),
+    (Label::char('f'), "Toggle files tree"),
+    (Label::char('m'), "Mark file viewed"),
+    (Label::char('v'), "Select diff lines"),
+    (Label::char('e'), "Explain selected lines"),
+    (Label::char('?'), "Ask about selected lines"),
 ];
 
 pub const TITLE: &str = "lune";
@@ -1776,6 +1791,7 @@ impl Chain {
             | Offer::WakeView(_)
             | Offer::NewWelcome(..)
             | Offer::NewReview(..)
+            | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
@@ -1966,6 +1982,7 @@ pub struct Context {
     machine: Machine,
     focus: Focus,
     origin: Origin,
+    review_findings: ReviewFindingsContext,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2106,6 +2123,7 @@ enum Offer<'t> {
     WakeView(ViewId),
     NewWelcome(WorktreeId, Option<ViewKey>),
     NewReview(WorktreeId, Option<ViewKey>),
+    ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
@@ -2205,6 +2223,7 @@ impl Context {
             machine,
             focus: Focus::Machine,
             origin,
+            review_findings: ReviewFindingsContext::None,
         }
     }
 
@@ -2214,6 +2233,7 @@ impl Context {
             machine,
             focus: Focus::Project(project),
             origin,
+            review_findings: ReviewFindingsContext::None,
         }
     }
 
@@ -2231,6 +2251,7 @@ impl Context {
                 worktree,
             },
             origin,
+            review_findings: ReviewFindingsContext::None,
         }
     }
 
@@ -2250,6 +2271,7 @@ impl Context {
                 view: Box::new(view),
             },
             origin,
+            review_findings: ReviewFindingsContext::None,
         }
     }
 
@@ -2269,7 +2291,16 @@ impl Context {
                 view,
             },
             origin,
+            review_findings: ReviewFindingsContext::None,
         }
+    }
+
+    #[must_use]
+    pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
+        if self.worktree_row().is_some() {
+            self.review_findings = findings;
+        }
+        self
     }
 
     #[must_use]
@@ -2561,6 +2592,44 @@ impl Context {
                 let (page, dir) = self.open_pull_target()?;
                 Offer::AckPull(page, dir)
             }
+            Action::ReviewFindings => match self.review_findings {
+                ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings
+                | ReviewFindingsContext::OnFinding => {
+                    Offer::ReviewCommand(ReviewCommand::FindingsList)
+                }
+                ReviewFindingsContext::None => return None,
+            },
+            Action::ReviewNextFinding => match self.review_findings {
+                ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
+                    Offer::ReviewCommand(ReviewCommand::NextFinding)
+                }
+                ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
+            },
+            Action::ReviewPrevFinding => match self.review_findings {
+                ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
+                    Offer::ReviewCommand(ReviewCommand::PrevFinding)
+                }
+                ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
+            },
+            Action::ReviewEditFinding => match self.review_findings {
+                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::EditDraft),
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
+            },
+            Action::ReviewTagFinding => match self.review_findings {
+                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::ChangeTag),
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
+            },
+            Action::ReviewSkipFinding => match self.review_findings {
+                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::ToggleSkip),
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
+            },
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
             Action::IssueFromLink => Offer::Typed(Typing::Link {
@@ -3245,6 +3314,7 @@ pub enum Done {
         worktree: WorktreeId,
         view: Option<ViewKey>,
     },
+    ReviewCommand(ReviewCommand),
     DiffPanel {
         on: Machine,
         worktree: WorktreeId,
@@ -3770,6 +3840,7 @@ impl InteractiveMenu {
                 worktree,
                 view,
             }),
+            Offer::ReviewCommand(command) => InteractiveDid::Closed(Done::ReviewCommand(command)),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
@@ -5064,11 +5135,22 @@ impl PullingMenu {
             };
         }
         let argv = match (pulls, &readied) {
-            (Pulls::Worktree | Pulls::Review(_) | Pulls::Ship(_), _) => None,
-            (Pulls::Agent(agent), Readied::Link(link)) => Some(match Asks::of_link(link) {
-                Asks::Review => agents::on_skill(agent, REVIEW, Some(&link.url())),
-                Asks::Tackle => Argv::on_words(agent, format!("{TACKLE} {}", link.url()), &[]),
-            }),
+            (Pulls::Worktree, _) => None,
+            (Pulls::Review(_) | Pulls::Ship(_), _) => {
+                unreachable!("flow pulls returned early above")
+            }
+            (Pulls::Agent(agent), Readied::Link(link)) => {
+                assert_eq!(
+                    Asks::of_link(link),
+                    Asks::Tackle,
+                    "PR links use Pulls::Review rather than Pulls::Agent"
+                );
+                Some(Argv::on_words(
+                    agent,
+                    format!("{TACKLE} {}", link.url()),
+                    &[],
+                ))
+            }
             (Pulls::Agent(agent), Readied::Linear(page)) => Some(Argv::on_words(
                 agent,
                 format!("{TACKLE} {}", page.url()),
@@ -5749,7 +5831,7 @@ const _: () = {
 };
 
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 7] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 8] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -5794,6 +5876,7 @@ impl AllKeys {
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
         let visual = named(&VISUAL_KEYS);
+        let review = named(&REVIEW_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: command.key().to_string(),
             does: command.name().to_owned(),
@@ -5829,6 +5912,7 @@ impl AllKeys {
             ("Move", named(&MOVES)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
+            ("Review", review),
             ("Commands", commands),
             ("Pasted link", pasted.collect()),
             ("Anywhere", anywhere.collect()),
@@ -6899,6 +6983,7 @@ mod tests {
             agent_view,
             sleeping_view,
             worktree_on(Machine::Local),
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding),
             flowing_ctx,
             open_pr_ctx,
             project_on(Machine::Local),
@@ -10126,5 +10211,72 @@ mod tests {
                 dir: directory("/w/lune/feat"),
             }
         );
+    }
+
+    #[test]
+    fn review_findings_keys_appear_in_space_r_and_all_keys() {
+        let rows = AllKeys::rows(80);
+        let text: String = rows
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Review"), "AllKeys has Review group:\n{text}");
+        assert!(
+            text.contains("Next, previous finding"),
+            "AllKeys names finding navigation:\n{text}"
+        );
+        assert!(
+            text.contains("Findings list"),
+            "AllKeys names findings list:\n{text}"
+        );
+        assert!(
+            text.contains("Edit finding draft"),
+            "AllKeys names draft editing:\n{text}"
+        );
+        assert!(
+            text.contains("Change finding tag"),
+            "AllKeys names tag changes:\n{text}"
+        );
+        assert!(
+            text.contains("Toggle skip finding"),
+            "AllKeys names skip toggle:\n{text}"
+        );
+        assert!(
+            text.contains("r f") && text.contains("Review: Findings"),
+            "AllKeys lists Space r f:\n{text}"
+        );
+        assert!(
+            text.contains("r e") && text.contains("Review: Edit draft"),
+            "AllKeys lists Space r e:\n{text}"
+        );
+
+        let no_findings = worktree_on(Machine::Local);
+        assert!(!no_findings.fits(Action::ReviewFindings));
+        assert!(!no_findings.fits(Action::ReviewEditFinding));
+
+        let summary_only =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::SummaryOnly);
+        assert!(summary_only.fits(Action::ReviewFindings));
+        assert!(!summary_only.fits(Action::ReviewNextFinding));
+        assert!(!summary_only.fits(Action::ReviewPrevFinding));
+        assert!(!summary_only.fits(Action::ReviewEditFinding));
+        assert!(!summary_only.fits(Action::ReviewTagFinding));
+        assert!(!summary_only.fits(Action::ReviewSkipFinding));
+
+        let with_list_only =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::Findings);
+        assert!(with_list_only.fits(Action::ReviewFindings));
+        assert!(with_list_only.fits(Action::ReviewNextFinding));
+        assert!(with_list_only.fits(Action::ReviewPrevFinding));
+        assert!(!with_list_only.fits(Action::ReviewEditFinding));
+        assert!(!with_list_only.fits(Action::ReviewTagFinding));
+        assert!(!with_list_only.fits(Action::ReviewSkipFinding));
+
+        let on_finding =
+            worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding);
+        assert!(on_finding.fits(Action::ReviewEditFinding));
+        assert!(on_finding.fits(Action::ReviewTagFinding));
+        assert!(on_finding.fits(Action::ReviewSkipFinding));
     }
 }

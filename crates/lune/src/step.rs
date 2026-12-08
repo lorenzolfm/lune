@@ -605,6 +605,16 @@ fn started<'a>(
         resume_session,
         files.session_out.as_deref(),
     )?;
+    if let (Some(output_path), Some(text_path)) = (&files.output_file, &files.text_out) {
+        let same_raw = output_path == text_path;
+        let same_canon = match (fs::canonicalize(output_path), fs::canonicalize(text_path)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same_raw || same_canon {
+            return Err("--output-file and --text-out must not target the same file".to_owned());
+        }
+    }
     let signalled = Arc::new(AtomicBool::new(false));
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&signalled))
@@ -1050,6 +1060,9 @@ fn run_turn(
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<Option<String>, Unfinished> {
+    if let Some(stopped) = stopping.requested() {
+        return Err(stopped);
+    }
     let step_harness = step.target.harness();
     let harness = step_harness.into_harness();
     let mut command = build_command(
@@ -1531,6 +1544,12 @@ impl<W: Write> Renderer<W> {
             self.kept_text.is_none(),
             "a step keeps its text output in one file"
         );
+        if let Some(kept) = &self.kept {
+            assert_ne!(
+                kept.path, path,
+                "output_file and text_out must not target the same file"
+            );
+        }
         match KeptOutput::create(path) {
             Ok(output) => {
                 self.kept_text = Some(KeptText {
@@ -3090,6 +3109,14 @@ mod tests {
         let err = started(&both_sessions, &files).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
+
+        let mut same_path = base.clone();
+        same_path.output_file = Some(PathBuf::from("/tmp/same.txt"));
+        same_path.text_out = Some(PathBuf::from("/tmp/same.txt"));
+        let same_files = ResolvedStepFiles::from_args(&same_path).unwrap();
+        let same_err = started(&same_path, &same_files).err().unwrap();
+        assert!(same_err.contains("--output-file"), "{same_err}");
+        assert!(same_err.contains("--text-out"), "{same_err}");
 
         let mut over_timeout = base.clone();
         over_timeout.timeout_secs = u64::MAX;
