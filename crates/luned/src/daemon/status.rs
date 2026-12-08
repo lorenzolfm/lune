@@ -6,6 +6,7 @@ use lune_protocol::status::ErrorCode;
 use tokio::task;
 use tonic::{Code, Status};
 
+use crate::ack::Unposted;
 use crate::answers::Unanswered;
 use crate::flows;
 use crate::hardware;
@@ -45,6 +46,7 @@ pub(crate) enum DaemonError {
     CloneUnopened(CloneUnopened),
     Unrebased(Unrebased),
     Unfiled(Unfiled),
+    Unposted(Unposted),
     Unanswered(Unanswered),
     Flows(flows::Unreached),
     Hardware(hardware::Unread),
@@ -77,6 +79,7 @@ impl DaemonError {
             | DaemonError::Clone(CloneError::Failed(_))
             | DaemonError::Unrebased(Unrebased::Refused(_))
             | DaemonError::Unfiled(Unfiled::Refused(_))
+            | DaemonError::Unposted(Unposted::Refused(_))
             | DaemonError::Unanswered(Unanswered::Refused(_))
             | DaemonError::Relay(Unrelayed::Socket(_)) => ErrorCode::FailedPrecondition,
 
@@ -98,6 +101,7 @@ impl DaemonError {
             | DaemonError::CloneUnopened(_)
             | DaemonError::Unrebased(Unrebased::InDoubt(_))
             | DaemonError::Unfiled(Unfiled::InDoubt(_))
+            | DaemonError::Unposted(Unposted::InDoubt(_))
             | DaemonError::Unanswered(Unanswered::Changed) => ErrorCode::Aborted,
 
             DaemonError::Core(CoreError::TooManyQuestions | CoreError::TooManyWatchers)
@@ -175,6 +179,7 @@ impl fmt::Display for DaemonError {
             DaemonError::CloneUnopened(error) => write!(f, "{error}"),
             DaemonError::Unrebased(error) => write!(f, "{error}"),
             DaemonError::Unfiled(error) => write!(f, "{error}"),
+            DaemonError::Unposted(error) => write!(f, "{error}"),
             DaemonError::Unanswered(error) => write!(f, "{error}"),
             DaemonError::Flows(error) => write!(f, "{error}"),
             DaemonError::Hardware(error) => write!(f, "{error}"),
@@ -696,6 +701,7 @@ daemon_error_from! {
     CloneUnopened => CloneUnopened,
     Unrebased => Unrebased,
     Unfiled => Unfiled,
+    Unposted => Unposted,
     Unanswered => Unanswered,
     flows::Unreached => Flows,
     hardware::Unread => Hardware,
@@ -1404,6 +1410,23 @@ mod tests {
             PhoneUnanswered::InDoubt {
                 why: "lost".to_owned(),
             }
+        );
+
+        let posted_refused = Status::from(Unposted::Refused("no gh".to_owned()));
+        assert_eq!(
+            Unposted::of(
+                posted_refused.message().to_owned(),
+                Some(posted_refused.code())
+            ),
+            Unposted::Refused("no gh".to_owned())
+        );
+        let posted_in_doubt = Status::from(Unposted::InDoubt("cut off".to_owned()));
+        assert_eq!(
+            Unposted::of(
+                posted_in_doubt.message().to_owned(),
+                Some(posted_in_doubt.code())
+            ),
+            Unposted::InDoubt("cut off".to_owned())
         );
 
         let pruned_refused = [

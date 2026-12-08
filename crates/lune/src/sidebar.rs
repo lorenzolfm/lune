@@ -2496,6 +2496,11 @@ pub enum Asked {
     FileIssue {
         on: Machine,
     },
+    AckPull {
+        on: Machine,
+        page: checks::PullPage,
+        dir: Dir,
+    },
     Ssh(Destination),
     Forget(Destination),
     Move {
@@ -8437,6 +8442,7 @@ impl SidebarState {
             Done::Ask(context) => Asked::Ask(context),
             Done::Forward => Asked::Forward,
             Done::FileIssue(on) => Asked::FileIssue { on },
+            Done::AckPull { on, page, dir } => Asked::AckPull { on, page, dir },
             Done::Ssh(destination) => Asked::Ssh(destination),
             Done::Forget(destination) => Asked::Forget(destination),
             Done::Quit => Asked::Quit,

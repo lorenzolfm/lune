@@ -44,6 +44,7 @@ gh pr view          # the pull request of the branch you run on
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] <folder|branch|'#issue'|issue or PR link>
+lune review --ack <PR link>
 lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
@@ -61,6 +62,13 @@ lune info
   answer: see [Hand a task to Claude Code](#hand-a-task-to-claude-code).
 - `start` starts a worktree, with an agent on an issue (or a worktree flow with
   `--ship`), and takes the user there: see [Start a worktree](#start-a-worktree).
+- `review --ack <PR link>` reads the pull request's current head commit from
+  GitHub (`gh pr view --json headRefOid`), warns if this worktree is checked out
+  on a different commit, asks for `ACK` or `utACK` plus an optional note and
+  confirmation, posts a `COMMENT` review ending with `ACK <full head sha>` (or
+  `utACK <full head sha>`), and prints the posted review's link. In the TUI,
+  **Review => ACK** (`r a`) does the same on a worktree whose branch has an open
+  PR and lets you yank the review link.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.

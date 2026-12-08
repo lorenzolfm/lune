@@ -38,6 +38,7 @@ use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status, Streaming};
 use tower::layer::layer_fn;
 
+use crate::ack::{self, Inspection as AckInspection, Submission as AckSubmission, Unposted};
 use crate::answers::{self, Answer, Runs};
 use crate::api::change_projects_request::{self, AddWorktree, Join};
 use crate::api::clone_repository_response::Landed as ClonedLanded;
@@ -54,19 +55,20 @@ use crate::api::{
     CloseForwardResponse, ControlFlowRequest, CreateIssueRequest, DraftIssueRequest,
     DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest,
     HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
-    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse,
-    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
-    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
-    ListFlowsResponse, ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
+    InspectPullAckRequest, InspectPullAckResponse, IssueRepositoriesRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
+    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+    ListForwardsRequest, ListForwardsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListListeningPortsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
     ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
     MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    WaitingRequest, WaitingResponse,
+    PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse, PrunesRequest,
+    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -369,6 +371,7 @@ pub async fn serve(
         ask_sessions,
         hardware: Arc::default(),
         cloning: Arc::default(),
+        ack_posts: Arc::default(),
         forwards,
     });
     let (begun, beginning) = oneshot::channel();
@@ -763,7 +766,48 @@ struct Host {
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<AsyncMutex<hardware::Gauge>>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+    ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
+}
+
+const ACK_POSTS_MAX: usize = 64;
+const _: () = assert!(ACK_POSTS_MAX > 0);
+
+struct PostingAckGuard {
+    active: Arc<Mutex<HashSet<ack::PostKey>>>,
+    key: ack::PostKey,
+}
+
+impl PostingAckGuard {
+    fn try_acquire(
+        active: &Arc<Mutex<HashSet<ack::PostKey>>>,
+        key: ack::PostKey,
+    ) -> Result<PostingAckGuard, Unposted> {
+        let mut held = active.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.contains(&key) {
+            return Err(Unposted::Refused(
+                "an ACK for this pull request commit is already being posted".to_owned(),
+            ));
+        }
+        if held.len() >= ACK_POSTS_MAX {
+            return Err(Unposted::Refused(
+                "too many pull request ACKs are being posted at once".to_owned(),
+            ));
+        }
+        let inserted = held.insert(key.clone());
+        assert!(inserted);
+        Ok(PostingAckGuard {
+            active: Arc::clone(active),
+            key,
+        })
+    }
+}
+
+impl Drop for PostingAckGuard {
+    fn drop(&mut self) {
+        let mut held = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        held.remove(&self.key);
+    }
 }
 
 struct CloningGuard {
@@ -1466,6 +1510,56 @@ impl Daemon for Host {
         .await?
         .map_err(PreconditionFailed::new)?;
         Ok(Response::new(listed.answer()))
+    }
+
+    type InspectPullAckStream = Counted<Result<InspectPullAckResponse, Status>>;
+
+    async fn inspect_pull_ack(
+        &self,
+        request: Request<InspectPullAckRequest>,
+    ) -> Result<Response<Self::InspectPullAckStream>, Status> {
+        let (on, inspection) =
+            AckInspection::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .inspect_pull_ack(inspection.asked(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late_cancellable(move |wanted| {
+            let inspected = inspection.inspect_while(wanted)?;
+            Some(
+                inspected
+                    .map(ack::InspectedAck::answer)
+                    .map_err(PreconditionFailed::new),
+            )
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type PostPullAckStream = Counted<Result<PostPullAckResponse, Status>>;
+
+    async fn post_pull_ack(
+        &self,
+        request: Request<PostPullAckRequest>,
+    ) -> Result<Response<Self::PostPullAckStream>, Status> {
+        let (on, submission) =
+            AckSubmission::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let answer = daemon
+                .post_pull_ack(submission.asked(None))
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let guard = PostingAckGuard::try_acquire(&self.ack_posts, submission.post_key())
+            .map_err(DaemonError::from)?;
+        let answer = late(move || {
+            let _guard = guard;
+            Ok::<_, Unposted>(submission.post()?.answer())
+        });
+        Ok(Response::new(self.counted(answer)))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -3303,6 +3397,7 @@ mod tests {
                 ask_sessions: Arc::new(SessionModes::in_memory()),
                 hardware: Arc::default(),
                 cloning: Arc::default(),
+                ack_posts: Arc::default(),
                 forwards,
             }
         };
@@ -3664,6 +3759,7 @@ mod tests {
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
             cloning: Arc::default(),
+            ack_posts: Arc::default(),
             forwards,
         };
         let far = || {
@@ -3770,5 +3866,28 @@ mod tests {
                 assert_eq!(status.message(), "luned does not reach far now");
             }
         });
+    }
+
+    #[test]
+    fn posting_ack_guard_rejects_duplicate_and_releases_on_drop() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        use super::{AckSubmission, PostingAckGuard, Unposted};
+        use crate::ack::{AckKind, PostKey};
+
+        let active: Arc<Mutex<HashSet<PostKey>>> = Arc::default();
+        let page = lune_protocol::github::PullPage::parse("https://github.com/owner/repo/pull/42")
+            .unwrap();
+        let head =
+            lune_domain::flows::GitOid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let key = AckSubmission::new(page, head, AckKind::Ack, None).post_key();
+
+        let guard = PostingAckGuard::try_acquire(&active, key.clone()).unwrap();
+        let duplicate = PostingAckGuard::try_acquire(&active, key.clone());
+        assert!(matches!(duplicate, Err(Unposted::Refused(_))));
+
+        drop(guard);
+        assert!(PostingAckGuard::try_acquire(&active, key).is_ok());
     }
 }

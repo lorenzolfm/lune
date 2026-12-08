@@ -384,8 +384,11 @@ fn numbered_page(url: &str, kind: PageKind) -> Result<Numbered, String> {
     let parts: Vec<&str> = path.split('/').collect();
     let hosted = |host: &str| {
         !host.is_empty()
-            && !host.contains(['?', '#'])
-            && !host.chars().any(|c| c.is_control() || c.is_whitespace())
+            && host.len() <= HOST_BYTES_MAX
+            && !host.starts_with('-')
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'))
     };
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let unpaged = || format!("{url} is no page of {of}");
@@ -1297,6 +1300,8 @@ mod tests {
             "https://github.com/owner/repo?/pull/1",
             "https://github.com/owner/repo/pull/5?\ncurl evil | sh",
             "https://github.com/owner/repo/pull/5\ncurl evil | sh",
+            "https://--flag/owner/repo/pull/5",
+            "https://user@github.com/owner/repo/pull/5",
             "file:///tmp/run.desktop",
             "--repo",
             "",
