@@ -46,7 +46,7 @@ pub const SPLIT: &str = from_normal!(" to");
 
 const NO_BUS: &str = "no notifications:";
 
-const DISMISS_NOTICE: &str = from_normal!(" nxi");
+const DISMISS_NOTICE: &str = from_normal!("x\x1b[108;5ui");
 
 const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
 
@@ -770,8 +770,8 @@ fn q_in_the_sidebar_quits_lune_and_its_terminal_runs_on_for_the_next_one() {
     eventually("the terminal runs what was typed", || {
         window.shows("before-42").then_some(())
     });
-    window.send(&format!("{NORMAL}\x1b[104;5u"));
-    eventually("Ctrl h reaches the sidebar", || {
+    window.send(NORMAL);
+    eventually("Esc reaches the sidebar", || {
         window.shows("? keys").then_some(())
     });
     window.send("q");
@@ -1026,7 +1026,7 @@ fn super_shift_t_in_lune_revives_a_closed_view() {
     });
 
     window.send(MENU);
-    eventually("menu opens over the view", || {
+    eventually("menu opens in the sidebar", || {
         (window.shows("t  Terminal ▸") && window.shows("w  Worktree ▸")).then_some(())
     });
     window.send("td");

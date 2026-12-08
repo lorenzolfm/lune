@@ -63,16 +63,17 @@ terminal. Lune has four modes, shown on the status bar: **Normal** (lune has
 the keys, in the sidebar and on views), **Insert** (the focused terminal has the
 keys), **Locked** (per view: the program gets every key except `Ctrl g` and
 `Super` chords) and **Visual** (selecting text in a terminal's scrollback).
-`Esc` moves from Insert to Normal, `Ctrl g` switches between Insert and Locked,
-and `i`, `a` or `Enter` on a view returns to Insert (or Locked) and snaps the
-scrollback to the bottom. In Insert, lune takes only `Esc`, `Ctrl g`, `Ctrl v`
-(image paste), `Alt r` (dictation), `Alt u` (read aloud) and `Super` chords;
-lock the view with `Ctrl g` when the program needs `Esc`. In Normal,
-`Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move between views and the sidebar, `s`
-jumps with flash labels to a view, a worktree or a folded project (which it
-unfolds), and `Space` opens the which-key command menu from the sidebar, a view,
-the review view, the diff panel or the log window. In Normal on a terminal view,
-a cursor moves through the screen and scrollback with
+`Esc` moves from Insert to Normal in the sidebar (opening it if collapsed, on
+the row of the view you left), `Ctrl g` switches between Insert and Locked, and
+`i`, `a` or `Enter` on a view (or `Enter` in the sidebar) returns to Insert (or
+Locked) and snaps the scrollback to the bottom. In Insert, lune takes only
+`Esc`, `Ctrl g`, `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read
+aloud) and `Super` chords; lock the view with `Ctrl g` when the program needs
+`Esc`. In Normal, `Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move between views and the
+sidebar, `s` jumps with flash labels to a view, a worktree or a folded project
+(which it unfolds), and `Space` opens the which-key command menu from the
+sidebar, a view, the review view, the diff panel or the log window. In Normal on
+a terminal view, a cursor moves through the screen and scrollback with
 `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen); `v`/`V` enter Visual by character or line, `y` copies the
 selection over OSC52 and returns to Normal, and `Esc` leaves Visual. In the
