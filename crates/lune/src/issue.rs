@@ -574,7 +574,9 @@ impl Issue {
     pub fn accepts_dictation(&self) -> bool {
         match &self.stage {
             Stage::Listing { .. } => true,
-            Stage::Found(found) => matches!(found.step, FoundStep::Typing { .. }),
+            Stage::Found(found) => {
+                matches!(found.step, FoundStep::Picking | FoundStep::Typing { .. })
+            }
             Stage::Nowhere(_) => false,
         }
     }
@@ -792,12 +794,14 @@ impl Issue {
     pub fn paste(&mut self, text: &str) {
         match &mut self.stage {
             Stage::Listing { .. } => self.typed.push_str(&plain(text)),
-            Stage::Found(found) => {
-                if let FoundStep::Typing { error } = &mut found.step {
+            Stage::Found(found) => match &mut found.step {
+                FoundStep::Picking => self.typed.push_str(&plain(text)),
+                FoundStep::Typing { error } => {
                     *error = None;
                     self.typed.push_str(&plain(text));
                 }
-            }
+                FoundStep::Writing { .. } | FoundStep::Review(_) => {}
+            },
             Stage::Nowhere(_) => {}
         }
     }
@@ -1016,7 +1020,7 @@ impl Issue {
                         let mut header = target_header(machine, gh_user.as_ref(), on, inner);
                         header.push(Line::default());
                         let title_style = Style::new().add_modifier(Modifier::BOLD);
-                        let mut body = menu::wrap(review.draft.title(), inner, title_style);
+                        let mut body = brief::paragraphs(review.draft.title(), inner, title_style);
                         if let Some(label) = review.draft.label() {
                             body.extend(menu::wrap(&format!("label: {label}"), inner, dim));
                         }
@@ -1760,5 +1764,39 @@ mod tests {
             .prepare(&mut Kept::default())
             .expect_err("prepare outside Review must return Err(self)");
         assert_eq!(returned.writing_attempt(), Some(attempt));
+    }
+
+    #[test]
+    fn dictation_and_paste_survive_listing_to_picking_transition() {
+        let mut issue = Issue::new(
+            IssueId::of(1),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            &Kept::default(),
+        );
+        assert!(issue.accepts_dictation());
+        issue.listed(Ok(listed(fork(), None)));
+        assert!(
+            issue.accepts_dictation(),
+            "Picking must accept dictation so words spoken while remotes load are not dropped"
+        );
+        issue.dictated("spoken while remotes loaded");
+        assert!(
+            !issue.ready(),
+            "Picking is not ready to draft until a remote is chosen"
+        );
+        issue.paste("and pasted");
+        let picking_lines = shown(&mut issue, 54, 10);
+        assert!(
+            picking_lines
+                .iter()
+                .any(|line| line.contains("spoken while remotes loaded")),
+            "dictated words should remain visible while picking a remote: {picking_lines:?}"
+        );
+
+        assert_eq!(issue.key(&key(KeyCode::Char('1'))), Keyed::Nothing);
+        assert!(issue.ready());
+        let drafting = issue.start_draft().unwrap();
+        assert_eq!(drafting.words(), "spoken while remotes loadedand pasted");
     }
 }

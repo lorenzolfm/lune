@@ -1093,6 +1093,7 @@ enum PromptBack {
     PickProject {
         query: ProjectQuery,
         back: ChainBack,
+        selected: WorktreeProjectKey,
     },
 }
 
@@ -1967,13 +1968,19 @@ impl Picker {
                 Prompted::Back => {
                     match back {
                         PromptBack::Search => {}
-                        PromptBack::PickProject { query, back } => {
+                        PromptBack::PickProject {
+                            query,
+                            back,
+                            selected,
+                        } => {
+                            let (built, aimed) = self.worktree_project_rows(query.as_str());
+                            let mut rows = Rows::default();
+                            rows.replace(built, Some(&selected), aimed.unwrap_or(0));
                             self.set_command_stage(CommandStage::PickProject {
-                                kind: PickProjectKind::of(ProjectPurpose::NewWorktree),
+                                kind: PickProjectKind::NewWorktree { error: None, rows },
                                 query,
                                 back,
                             });
-                            self.rebuild_pick_project(true);
                         }
                     }
                     Picked::Nothing
@@ -2095,6 +2102,7 @@ impl Picker {
                         Picked::Nothing,
                     );
                 };
+                let selected = key.clone();
                 let (on, target) = match key {
                     WorktreeProjectKey::Existing(IssueProjectKey::Housed { on, goes, .. }) => {
                         let project = goes.project().clone();
@@ -2141,7 +2149,11 @@ impl Picker {
                         prompt: Prompt::branch_in(target),
                         on,
                         aimed,
-                        back: PromptBack::PickProject { query, back },
+                        back: PromptBack::PickProject {
+                            query,
+                            back,
+                            selected,
+                        },
                     },
                     Picked::Nothing,
                 )
@@ -4639,7 +4651,7 @@ impl Picker {
             ActiveList::PickIssueProject { rows, .. } => {
                 self.render_rows(rows, active, width, room, &mut lines, &mut spots, |shown| {
                     (
-                        self.existing_project_row_line(shown, &shown.key, width),
+                        self.issue_project_row_line(shown, width),
                         Pick::ProjectRow(shown.key.to_project_key()),
                     )
                 });
@@ -4781,6 +4793,15 @@ impl Picker {
             } else {
                 line
             });
+        }
+    }
+
+    fn issue_project_row_line(&self, row: &Row<IssueProjectKey>, width: usize) -> Line<'static> {
+        match &row.key {
+            IssueProjectKey::Absolute { .. } => issue_folder_row_line(row, width),
+            IssueProjectKey::Housed { .. } | IssueProjectKey::Repository { .. } => {
+                self.existing_project_row_line(row, &row.key, width)
+            }
         }
     }
 
@@ -5950,6 +5971,22 @@ fn folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
     let mut spans = vec![Span::raw(" "), lead, Span::raw(" ")];
     spans.extend(name);
     let gap = width.saturating_sub(1 + lead_width + named + right_width + 1);
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(right);
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+fn issue_folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let grey = Style::new().fg(moonlight::MUTE);
+    let right = Span::styled("folder", grey);
+    let right_width = right.content.width();
+    let room = width.saturating_sub(1 + Fill::Blank.least() + 1 + right_width);
+    let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, bold);
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(name);
+    let gap = width.saturating_sub(1 + named + right_width + 1);
     spans.push(Span::raw(" ".repeat(gap)));
     spans.push(right);
     spans.push(Span::raw(" "));
@@ -11018,6 +11055,12 @@ mod tests {
 
         let mut picker = Picker::file_issue(2, works(), Machine::Local, at_host());
         typed(&mut picker, "/tmp/custom-repo");
+        let drawn = said(&picker);
+        assert!(drawn.contains("folder"), "{drawn}");
+        assert!(
+            !drawn.contains("new project"),
+            "File issue picker should not label an absolute folder as new project: {drawn}"
+        );
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
             Picked::Issue(issue::Repository {
@@ -11026,6 +11069,21 @@ mod tests {
                 home: "/tmp/custom-repo".to_owned(),
                 name: "custom-repo".to_owned(),
             })
+        );
+    }
+
+    #[test]
+    fn backing_out_of_new_worktree_branch_prompt_preserves_selected_project() {
+        let mut picker = Picker::new_worktree_in(1, works(), Machine::Local, at_host());
+        down_in_palette(&mut picker, "notes");
+        assert_eq!(lit_in_palette(&picker), "notes");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(said(&picker).contains("─ notes ─"), "{}", said(&picker));
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+        assert_eq!(
+            lit_in_palette(&picker),
+            "notes",
+            "backing out of branch prompt should keep the previously selected project highlighted"
         );
     }
 }

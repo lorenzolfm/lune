@@ -280,6 +280,16 @@ impl ListedRemotes {
     }
 }
 
+fn validate_title(raw: &str) -> Result<Said, String> {
+    if raw.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return Err("title: a title cannot contain control characters".to_owned());
+    }
+    let title =
+        Said::new(one_line(raw)).ok_or_else(|| "title: an issue needs a title".to_owned())?;
+    assert!(!title.as_str().chars().any(char::is_control));
+    Ok(title)
+}
+
 fn validate_label(raw: &str) -> Result<Said, String> {
     if raw.chars().any(char::is_control) {
         return Err("label: a label cannot contain control characters".to_owned());
@@ -299,8 +309,7 @@ pub struct DraftIssue {
 
 impl DraftIssue {
     pub fn new(title: &str, body: &str, label: Option<&str>) -> Result<Self, String> {
-        let title =
-            Said::new(one_line(title)).ok_or_else(|| "title: an issue needs a title".to_owned())?;
+        let title = validate_title(title)?;
         let label = label.map(validate_label).transpose()?;
         Ok(DraftIssue {
             title,
@@ -342,8 +351,13 @@ impl DraftIssue {
         let program = harness.program();
         let RawWritten { title, body, label } = serde_json::from_value(structured)
             .map_err(|error| format!("{program} wrote no issue lune reads: {error}"))?;
-        let title = Said::new(one_line(&title))
-            .ok_or_else(|| format!("{program} wrote an issue with no title"))?;
+        let title = validate_title(&title).map_err(|why| {
+            if why.contains("control characters") {
+                format!("{program} wrote a title with control characters")
+            } else {
+                format!("{program} wrote an issue with no title")
+            }
+        })?;
         if let Some(label) = label.as_ref().filter(|label| !labels.contains(label)) {
             return Err(format!(
                 "{program} took the label {label:?}, which the repository has not"
@@ -1163,7 +1177,11 @@ fn said_as_issue(harness: Harness, said: &str) -> Result<Value, String> {
 }
 
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn names(listed: &str) -> Result<Vec<String>, String> {
@@ -1942,6 +1960,49 @@ mod tests {
         }
         let ok = DraftIssue::new("Valid title", "body", Some("good first issue")).unwrap();
         assert_eq!(ok.label(), Some("good first issue"));
+
+        for bad_title in [
+            "\x1b]52;c;abc\x07Red button",
+            "\x1b[31mRed button",
+            "\u{009b}2JRed button",
+            "Red\x00button",
+            "Red\x07button",
+            "Red\x7fbutton",
+        ] {
+            assert!(
+                DraftIssue::new(bad_title, "body", None).is_err(),
+                "{bad_title:?}"
+            );
+            assert!(
+                DraftIssue::of(DraftIssueResponse {
+                    title: bad_title.to_owned(),
+                    body: "body".to_owned(),
+                    label: None,
+                })
+                .is_err(),
+                "{bad_title:?}"
+            );
+            let req = CreateIssueRequest {
+                on: None,
+                dir: "/w/lune/main".to_owned(),
+                repository: "o/lune".to_owned(),
+                title: bad_title.to_owned(),
+                body: "body".to_owned(),
+                label: None,
+            };
+            assert!(Creation::of(req).is_err(), "{bad_title:?}");
+            assert!(
+                DraftIssue::parse(
+                    Harness::ClaudeCode,
+                    json!({"title": bad_title, "body": "body", "label": null}),
+                    &[],
+                )
+                .is_err(),
+                "{bad_title:?}"
+            );
+        }
+        let collapsed = DraftIssue::new(" Red\n\tbutton ", "body", None).unwrap();
+        assert_eq!(collapsed.title(), "Red button");
 
         assert!(NonEmptyRemotes::try_new(Vec::new()).is_err());
         let orphan_user = IssueRepositoriesResponse {
