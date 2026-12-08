@@ -170,4 +170,30 @@ fn review_ack_cli_checks_head_posts_comment_and_handles_moved_head_and_repush() 
     assert_eq!(payloads[1]["event"], "COMMENT");
     assert_eq!(payloads[1]["commit_id"], repushed_sha);
     assert_eq!(payloads[1]["body"], format!("utACK {repushed_sha}"));
+
+    let missing_ack = Command::new(LUNE)
+        .args(["review", PR_URL])
+        .current_dir(&repo)
+        .output()
+        .expect("spawn lune without --ack");
+    assert!(!missing_ack.status.success());
+
+    let bare = scratch.path().join("bare.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare"]);
+    git(
+        &bare,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ],
+    );
+    let (ok, stdout, stderr) = run_lune_ack(&bare, &bin, "a\n\ny\n");
+    assert!(
+        ok,
+        "bare repo should skip worktree head check: stdout={stdout}\nstderr={stderr}"
+    );
+    assert_eq!(stdout.trim(), REVIEW_URL);
 }

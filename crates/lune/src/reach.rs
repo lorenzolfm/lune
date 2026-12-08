@@ -10,7 +10,7 @@ use lune_domain::projects::{self, Dir, OwnedFolder, WorktreeId};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use luned::ack::{
-    self, InspectedAck, Inspection as AckInspection, PostedAck, Submission as AckSubmission,
+    self, InspectedAck, Inspection as AckInspection, ReviewLink, Submission as AckSubmission,
     Unposted,
 };
 use luned::api::keep_checks_response::{self, failed};
@@ -384,7 +384,6 @@ impl Luned {
         if !wanted.still() {
             return None;
         }
-        let page = inspection.page().clone();
         let expects_local_head = inspection.dir().is_some();
         let request = inspection.asked(self.asked_on());
         let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
@@ -421,21 +420,8 @@ impl Luned {
                 }
                 if let Poll::Ready(message) = next.as_mut().poll(cx) {
                     return Poll::Ready(Some(match message {
-                        Ok(Some(inspected)) => match InspectedAck::of(page.clone(), inspected) {
-                            Ok(inspected)
-                                if expects_local_head && inspected.local_head.is_none() =>
-                            {
-                                Err(told_by(on, "luned omitted local_head_oid"))
-                            }
-                            Ok(inspected) => {
-                                assert_eq!(inspected.page, page);
-                                if expects_local_head {
-                                    assert!(inspected.local_head.is_some());
-                                }
-                                Ok(inspected)
-                            }
-                            Err(why) => Err(told_by(on, &why)),
-                        },
+                        Ok(Some(inspected)) => InspectedAck::of(expects_local_head, inspected)
+                            .map_err(|why| told_by(on, &why)),
                         Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
                         Err(status) => Err(said_by(on, &status)),
                     }));
@@ -447,7 +433,7 @@ impl Luned {
         })
     }
 
-    pub fn post_pull_ack(&mut self, submission: &AckSubmission) -> Result<PostedAck, Unposted> {
+    pub fn post_pull_ack(&mut self, submission: &AckSubmission) -> Result<ReviewLink, Unposted> {
         let request = submission.asked(self.asked_on());
         let answer = self.answer_or_code(ack::POSTING, |daemon, patience| async move {
             daemon.post_pull_ack(patience, request).await
@@ -457,17 +443,8 @@ impl Luned {
             AnswerError::Asked(why, code) => Unposted::of(why, Some(code)),
             AnswerError::InDoubt(why) => Unposted::InDoubt(why),
         })?;
-        let posted = PostedAck::of(
-            submission.page().clone(),
-            submission.kind(),
-            submission.head().clone(),
-            &answer,
-        )
-        .map_err(|why| Unposted::InDoubt(told_by(self.on.destination(), &why)))?;
-        assert_eq!(posted.page, *submission.page());
-        assert_eq!(posted.head, *submission.head());
-        assert_eq!(posted.kind, submission.kind());
-        Ok(posted)
+        ReviewLink::of_answer(submission.page(), &answer)
+            .map_err(|why| Unposted::InDoubt(told_by(self.on.destination(), &why)))
     }
 
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {

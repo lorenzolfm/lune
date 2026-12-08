@@ -7,8 +7,8 @@ use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_protocol::github::PullPage;
 use luned::ack::{
-    AckKind, AckNote, InspectedAck, Inspection, NOTE_BYTES_MAX, PostedAck, Submission, Unposted,
-    format_body, is_allowed_note_char, short_sha,
+    AckKind, CheckedWorktree, InspectedAck, Inspection, MovedHead, NOTE_BYTES_MAX, NoteBuffer,
+    ReviewLink, Submission, Unposted, format_body, is_allowed_note_char, short_sha,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -91,6 +91,21 @@ pub struct Submitting {
 }
 
 impl Submitting {
+    #[must_use]
+    pub fn number(&self) -> AckId {
+        self.number
+    }
+
+    #[must_use]
+    pub fn on(&self) -> &Machine {
+        &self.on
+    }
+
+    #[must_use]
+    pub fn page(&self) -> &PullPage {
+        self.submission.page()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn kind(&self) -> AckKind {
@@ -132,7 +147,7 @@ pub fn inspect(
     Ok(Asking::on_slot_due(
         slot,
         events,
-        move |inspected: Result<InspectedAck, String>| Event::AckInspected { number, inspected },
+        move |inspected: Result<CheckedWorktree, String>| Event::AckInspected { number, inspected },
         move |wanted, due| {
             let inspected = match Luned::at(&luned, &on, reach::ANSWER) {
                 Ok(mut luned) => {
@@ -140,7 +155,7 @@ pub fn inspect(
                         due.forgone();
                         return;
                     };
-                    inspected
+                    inspected.and_then(InspectedAck::into_checked)
                 }
                 Err(why) => Err(why),
             };
@@ -168,7 +183,7 @@ pub fn post(
     let luned = luned.to_owned();
     Ok(slot.run_due(
         events,
-        move |posted: Result<Result<PostedAck, Unposted>, String>| {
+        move |posted: Result<Result<ReviewLink, Unposted>, String>| {
             let posted = posted.unwrap_or_else(|why| Err(Unposted::InDoubt(why)));
             Event::AckPosted {
                 number,
@@ -187,28 +202,51 @@ pub fn post(
     ))
 }
 
+#[derive(Clone, Debug)]
+enum AckTarget {
+    Matched(GitOid),
+    MovedConfirmed(MovedHead),
+}
+
+impl AckTarget {
+    fn head(&self) -> &GitOid {
+        match self {
+            AckTarget::Matched(head) => head,
+            AckTarget::MovedConfirmed(moved) => moved.head(),
+        }
+    }
+
+    fn moved_from(&self) -> Option<&GitOid> {
+        match self {
+            AckTarget::Matched(_) => None,
+            AckTarget::MovedConfirmed(moved) => Some(moved.local_head()),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Draft {
-    head: GitOid,
-    moved_from: Option<GitOid>,
+    target: AckTarget,
     kind: AckKind,
-    note: String,
+    note: NoteBuffer,
 }
 
 impl Draft {
-    fn new(head: GitOid, moved_from: Option<GitOid>) -> Draft {
+    fn new(target: AckTarget) -> Draft {
         Draft {
-            head,
-            moved_from,
+            target,
             kind: AckKind::Ack,
-            note: String::new(),
+            note: NoteBuffer::new(),
         }
+    }
+
+    fn head(&self) -> &GitOid {
+        self.target.head()
     }
 
     fn take_owned(&mut self) -> Draft {
         Draft {
-            head: self.head.clone(),
-            moved_from: self.moved_from.clone(),
+            target: self.target.clone(),
             kind: self.kind,
             note: std::mem::take(&mut self.note),
         }
@@ -219,10 +257,18 @@ impl Draft {
 enum Stage {
     Checking,
     Failed(String),
-    HeadMoved { head: GitOid, local_head: GitOid },
-    Compose { draft: Draft, error: Option<String> },
+    HeadMoved(MovedHead),
+    Compose {
+        draft: Draft,
+        error: Option<String>,
+    },
     Posting(Draft),
-    Posted { posted: PostedAck, yanked: bool },
+    Posted {
+        head: GitOid,
+        kind: AckKind,
+        review_url: ReviewLink,
+        yanked: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -266,47 +312,28 @@ impl Ack {
         matches!(self.stage, Stage::Checking)
     }
 
-    pub fn inspected(&mut self, inspected: Result<InspectedAck, String>) -> bool {
+    pub fn inspected(&mut self, inspected: Result<CheckedWorktree, String>) -> bool {
         let Stage::Checking = self.stage else {
             return false;
         };
         self.stage = match inspected {
-            Ok(inspected) => {
-                assert_eq!(inspected.page, self.page);
-                match inspected.head_moved().cloned() {
-                    Some(local_head) => {
-                        assert_ne!(local_head, inspected.head);
-                        Stage::HeadMoved {
-                            head: inspected.head,
-                            local_head,
-                        }
-                    }
-                    None => Stage::Compose {
-                        draft: Draft::new(inspected.head, None),
-                        error: None,
-                    },
-                }
-            }
+            Ok(CheckedWorktree::Moved(moved)) => Stage::HeadMoved(moved),
+            Ok(CheckedWorktree::Matched(head)) => Stage::Compose {
+                draft: Draft::new(AckTarget::Matched(head)),
+                error: None,
+            },
             Err(why) => Stage::Failed(why),
         };
         true
     }
 
     pub fn start_post(&mut self) -> Option<Submitting> {
-        let Stage::Compose { draft, error } = &mut self.stage else {
+        let Stage::Compose { draft, .. } = &mut self.stage else {
             return None;
         };
-        assert!(draft.note.len() <= NOTE_BYTES_MAX);
-        let parsed = match AckNote::parse(&draft.note) {
-            Ok(parsed) => parsed,
-            Err(why) => {
-                *error = Some(why);
-                return None;
-            }
-        };
-        let submission = Submission::new(self.page.clone(), draft.head.clone(), draft.kind, parsed);
-        assert_eq!(submission.page(), &self.page);
-        assert_eq!(submission.head(), &draft.head);
+        let parsed = draft.note.to_ack_note();
+        let submission =
+            Submission::new(self.page.clone(), draft.head().clone(), draft.kind, parsed);
         let draft = draft.take_owned();
         self.stage = Stage::Posting(draft);
         Some(Submitting {
@@ -316,21 +343,18 @@ impl Ack {
         })
     }
 
-    pub fn posted(&mut self, posted: Result<PostedAck, Unposted>) {
+    pub fn posted(&mut self, posted: Result<ReviewLink, Unposted>) {
         let Stage::Posting(draft) = &mut self.stage else {
             return;
         };
         let draft = draft.take_owned();
         self.stage = match posted {
-            Ok(posted) => {
-                assert_eq!(posted.page, self.page);
-                assert_eq!(posted.head, draft.head);
-                assert_eq!(posted.kind, draft.kind);
-                Stage::Posted {
-                    posted,
-                    yanked: false,
-                }
-            }
+            Ok(review_url) => Stage::Posted {
+                head: draft.head().clone(),
+                kind: draft.kind,
+                review_url,
+                yanked: false,
+            },
             Err(Unposted::Refused(why)) => Stage::Compose {
                 draft,
                 error: Some(why),
@@ -362,12 +386,11 @@ impl Ack {
                     Keyed::Nothing
                 }
             }
-            Stage::HeadMoved { head, local_head } => match key.code {
+            Stage::HeadMoved(moved) => match key.code {
                 KeyCode::Char('y' | 'Y') if bare => {
-                    let head = head.clone();
-                    let local_head = local_head.clone();
+                    let moved = moved.clone();
                     self.stage = Stage::Compose {
-                        draft: Draft::new(head, Some(local_head)),
+                        draft: Draft::new(AckTarget::MovedConfirmed(moved)),
                         error: None,
                     };
                     Keyed::Nothing
@@ -376,20 +399,16 @@ impl Ack {
                 _ => Keyed::Nothing,
             },
             Stage::Compose { draft, error } => {
-                assert!(draft.note.len() <= NOTE_BYTES_MAX);
                 if key.code == KeyCode::Esc && bare {
                     return Keyed::Close;
                 }
                 let newline_key = key.code == KeyCode::Enter
                     && (key.modifiers == KeyModifiers::SHIFT || key.modifiers == KeyModifiers::ALT);
                 if newline_key {
-                    if draft.note.len() < NOTE_BYTES_MAX {
-                        *error = None;
-                        draft.note.push('\n');
-                    } else {
-                        *error = Some(format!("note exceeds {NOTE_BYTES_MAX} bytes"));
+                    match draft.note.push_newline() {
+                        Ok(()) => *error = None,
+                        Err(why) => *error = Some(why),
                     }
-                    assert!(draft.note.len() <= NOTE_BYTES_MAX);
                     return Keyed::Nothing;
                 }
                 match key.code {
@@ -406,22 +425,21 @@ impl Ack {
                         draft.note.clear();
                     }
                     KeyCode::Char(c) if bare && is_allowed_note_char(c) => {
-                        if draft.note.len() + c.len_utf8() <= NOTE_BYTES_MAX {
-                            *error = None;
-                            draft.note.push(c);
-                        } else {
-                            *error = Some(format!("note exceeds {NOTE_BYTES_MAX} bytes"));
+                        match draft.note.push_char(c) {
+                            Ok(()) => *error = None,
+                            Err(why) => *error = Some(why),
                         }
                     }
                     _ => {}
                 }
-                assert!(draft.note.len() <= NOTE_BYTES_MAX);
                 Keyed::Nothing
             }
-            Stage::Posted { posted, yanked } => match key.code {
+            Stage::Posted {
+                review_url, yanked, ..
+            } => match key.code {
                 KeyCode::Char('y' | 'Y') if bare => {
                     *yanked = true;
-                    Keyed::Yank(posted.review_url.url().to_owned())
+                    Keyed::Yank(review_url.url().to_owned())
                 }
                 KeyCode::Enter | KeyCode::Esc if bare => Keyed::Close,
                 _ => Keyed::Nothing,
@@ -433,34 +451,9 @@ impl Ack {
         let Stage::Compose { draft, error } = &mut self.stage else {
             return;
         };
-        assert!(draft.note.len() <= NOTE_BYTES_MAX);
-        let mut appended = false;
-        let mut scanned_bytes: usize = 0;
-        let mut previous_cr = false;
-        for ch in text.chars() {
-            scanned_bytes += ch.len_utf8();
-            if scanned_bytes > PASTE_SCAN_BYTES_MAX {
-                break;
-            }
-            if previous_cr && ch == '\n' {
-                previous_cr = false;
-                continue;
-            }
-            previous_cr = ch == '\r';
-            let normalized = if ch == '\r' { '\n' } else { ch };
-            if !is_allowed_note_char(normalized) {
-                continue;
-            }
-            if draft.note.len() + normalized.len_utf8() > NOTE_BYTES_MAX {
-                break;
-            }
-            draft.note.push(normalized);
-            appended = true;
-        }
-        if appended {
+        if draft.note.paste(text, PASTE_SCAN_BYTES_MAX) {
             *error = None;
         }
-        assert!(draft.note.len() <= NOTE_BYTES_MAX);
     }
 
     pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
@@ -495,7 +488,9 @@ impl Ack {
                 append_fitted(&mut lines, header, body, content_room, Overflow::KeepTop);
                 (vec![(Hint::Esc, "Close")], false)
             }
-            Stage::HeadMoved { head, local_head } => {
+            Stage::HeadMoved(moved) => {
+                let head = moved.head();
+                let local_head = moved.local_head();
                 let header = menu::wrap(&right, inner, accent_bold);
                 let mut body = Vec::new();
                 body.push(Line::default());
@@ -529,16 +524,16 @@ impl Ack {
             }
             Stage::Compose { draft, error } => {
                 let mut header = menu::wrap(
-                    &format!("{right}  ({})", short_sha(&draft.head)),
+                    &format!("{right}  ({})", short_sha(draft.head())),
                     inner,
                     accent_bold,
                 );
-                if let Some(local) = &draft.moved_from {
+                if let Some(local) = draft.target.moved_from() {
                     header.extend(menu::wrap(
                         &format!(
                             "Warning: worktree is on {}, ACKing PR head {}.",
                             short_sha(local),
-                            short_sha(&draft.head),
+                            short_sha(draft.head()),
                         ),
                         inner,
                         warn_style,
@@ -552,16 +547,15 @@ impl Ack {
                     body.extend(menu::wrap("› _  (optional note)", inner, dim));
                 } else {
                     body.extend(menu::wrap(
-                        &format!("› {}_", draft.note),
+                        &format!("› {}_", draft.note.as_str()),
                         inner,
                         Style::new().fg(ACCENT),
                     ));
                 }
                 body.push(Line::default());
                 body.extend(menu::wrap("COMMENT review:", inner, dim));
-                let parsed_note = AckNote::parse(&draft.note)
-                    .expect("compose note obeys AckNote bounds and character rules");
-                let preview = format_body(draft.kind, &draft.head, parsed_note.as_ref());
+                let parsed_note = draft.note.to_ack_note();
+                let preview = format_body(draft.kind, draft.head(), parsed_note.as_ref());
                 body.extend(brief::paragraphs(&preview, inner, Style::new()));
                 if let Some(why) = error {
                     body.push(Line::default());
@@ -579,7 +573,7 @@ impl Ack {
             }
             Stage::Posting(draft) => {
                 let header = menu::wrap(
-                    &format!("{right}  ({})", short_sha(&draft.head)),
+                    &format!("{right}  ({})", short_sha(draft.head())),
                     inner,
                     accent_bold,
                 );
@@ -589,22 +583,23 @@ impl Ack {
                 append_fitted(&mut lines, header, body, content_room, Overflow::KeepTop);
                 (vec![(Hint::Esc, "Close")], visible)
             }
-            Stage::Posted { posted, yanked } => {
+            Stage::Posted {
+                head,
+                kind,
+                review_url,
+                yanked,
+            } => {
                 let header = menu::wrap(
-                    &format!("Posted {} COMMENT review on {target}", posted.kind),
+                    &format!("Posted {kind} COMMENT review on {target}"),
                     inner,
                     ok_style.add_modifier(Modifier::BOLD),
                 );
                 let mut body = Vec::new();
                 body.push(Line::default());
-                body.extend(menu::wrap(
-                    &format!("{} {}", posted.kind, posted.head),
-                    inner,
-                    Style::new(),
-                ));
+                body.extend(menu::wrap(&format!("{kind} {head}"), inner, Style::new()));
                 body.push(Line::default());
                 body.extend(menu::wrap(
-                    posted.review_url.url(),
+                    review_url.url(),
                     inner,
                     Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED),
                 ));
@@ -717,11 +712,7 @@ mod tests {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         assert!(ack.checking());
         let sha = GitOid::parse(SHA_A).unwrap();
-        assert!(ack.inspected(Ok(InspectedAck {
-            page: page(),
-            head: sha.clone(),
-            local_head: Some(sha.clone()),
-        })));
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha.clone()))));
         assert!(!ack.checking());
 
         let screen = render(&ack);
@@ -750,11 +741,8 @@ mod tests {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let local = GitOid::parse(SHA_A).unwrap();
         let remote = GitOid::parse(SHA_B).unwrap();
-        assert!(ack.inspected(Ok(InspectedAck {
-            page: page(),
-            head: remote.clone(),
-            local_head: Some(local),
-        })));
+        let moved = MovedHead::compare(remote.clone(), local).unwrap_err();
+        assert!(ack.inspected(Ok(CheckedWorktree::Moved(moved))));
 
         let screen = render(&ack);
         assert!(
@@ -778,19 +766,10 @@ mod tests {
     fn posted_review_shows_link_and_yanks_on_y() {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let sha = GitOid::parse(SHA_A).unwrap();
-        ack.inspected(Ok(InspectedAck {
-            page: page(),
-            head: sha.clone(),
-            local_head: Some(sha.clone()),
-        }));
+        ack.inspected(Ok(CheckedWorktree::Matched(sha)));
         let _ = ack.start_post().unwrap();
         let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-999";
-        ack.posted(Ok(PostedAck {
-            page: page(),
-            kind: AckKind::Ack,
-            head: sha,
-            review_url: luned::ack::ReviewLink::parse(review_url).unwrap(),
-        }));
+        ack.posted(Ok(ReviewLink::parse_for_pull(review_url, &page()).unwrap()));
 
         let screen = render(&ack);
         assert!(screen.contains(review_url), "{screen}");
@@ -807,11 +786,7 @@ mod tests {
     fn key_rejects_control_chars_and_paste_bounds_note_in_one_pass() {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let sha = GitOid::parse(SHA_A).unwrap();
-        assert!(ack.inspected(Ok(InspectedAck {
-            page: page(),
-            head: sha.clone(),
-            local_head: Some(sha),
-        })));
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha))));
 
         assert_eq!(ack.key(&key(KeyCode::Char('\x1b'))), Keyed::Nothing);
         assert_eq!(ack.key(&key(KeyCode::Char('o'))), Keyed::Nothing);
@@ -851,11 +826,8 @@ mod tests {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let local = GitOid::parse(SHA_A).unwrap();
         let remote = GitOid::parse(SHA_B).unwrap();
-        assert!(ack.inspected(Ok(InspectedAck {
-            page: page(),
-            head: remote,
-            local_head: Some(local),
-        })));
+        let moved = MovedHead::compare(remote, local).unwrap_err();
+        assert!(ack.inspected(Ok(CheckedWorktree::Moved(moved))));
 
         let area = Rect::new(0, 0, 90, 10);
         let mut buffer = Buffer::empty(area);

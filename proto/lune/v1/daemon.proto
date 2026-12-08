@@ -1940,7 +1940,11 @@ message InspectPullAckRequest {
 
 message InspectPullAckResponse {
   string head_oid = 1;
-  optional string local_head_oid = 2;
+  oneof worktree {
+    google.protobuf.Empty unchecked = 2;
+    google.protobuf.Empty matched = 3;
+    string moved_from_oid = 4;
+  }
 }
 
 message PostPullAckRequest {

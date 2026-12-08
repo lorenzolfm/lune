@@ -371,6 +371,7 @@ pub async fn serve(
         ask_sessions,
         hardware: Arc::default(),
         cloning: Arc::default(),
+        ack_posts: Arc::default(),
         forwards,
     });
     let (begun, beginning) = oneshot::channel();
@@ -765,7 +766,48 @@ struct Host {
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<AsyncMutex<hardware::Gauge>>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+    ack_posts: Arc<Mutex<HashSet<ack::PostKey>>>,
     forwards: Arc<Forwards>,
+}
+
+const ACK_POSTS_MAX: usize = 64;
+const _: () = assert!(ACK_POSTS_MAX > 0);
+
+struct PostingAckGuard {
+    active: Arc<Mutex<HashSet<ack::PostKey>>>,
+    key: ack::PostKey,
+}
+
+impl PostingAckGuard {
+    fn try_acquire(
+        active: &Arc<Mutex<HashSet<ack::PostKey>>>,
+        key: ack::PostKey,
+    ) -> Result<PostingAckGuard, Unposted> {
+        let mut held = active.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.contains(&key) {
+            return Err(Unposted::Refused(
+                "an ACK for this pull request commit is already being posted".to_owned(),
+            ));
+        }
+        if held.len() >= ACK_POSTS_MAX {
+            return Err(Unposted::Refused(
+                "too many pull request ACKs are being posted at once".to_owned(),
+            ));
+        }
+        let inserted = held.insert(key.clone());
+        assert!(inserted);
+        Ok(PostingAckGuard {
+            active: Arc::clone(active),
+            key,
+        })
+    }
+}
+
+impl Drop for PostingAckGuard {
+    fn drop(&mut self) {
+        let mut held = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        held.remove(&self.key);
+    }
 }
 
 struct CloningGuard {
@@ -1511,7 +1553,12 @@ impl Daemon for Host {
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let answer = late(move || Ok::<_, Unposted>(submission.post()?.answer()));
+        let guard = PostingAckGuard::try_acquire(&self.ack_posts, submission.post_key())
+            .map_err(DaemonError::from)?;
+        let answer = late(move || {
+            let _guard = guard;
+            Ok::<_, Unposted>(submission.post()?.answer())
+        });
         Ok(Response::new(self.counted(answer)))
     }
 
@@ -3350,6 +3397,7 @@ mod tests {
                 ask_sessions: Arc::new(SessionModes::in_memory()),
                 hardware: Arc::default(),
                 cloning: Arc::default(),
+                ack_posts: Arc::default(),
                 forwards,
             }
         };
@@ -3711,6 +3759,7 @@ mod tests {
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
             cloning: Arc::default(),
+            ack_posts: Arc::default(),
             forwards,
         };
         let far = || {
@@ -3817,5 +3866,28 @@ mod tests {
                 assert_eq!(status.message(), "luned does not reach far now");
             }
         });
+    }
+
+    #[test]
+    fn posting_ack_guard_rejects_duplicate_and_releases_on_drop() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        use super::{AckSubmission, PostingAckGuard, Unposted};
+        use crate::ack::{AckKind, PostKey};
+
+        let active: Arc<Mutex<HashSet<PostKey>>> = Arc::default();
+        let page = lune_protocol::github::PullPage::parse("https://github.com/owner/repo/pull/42")
+            .unwrap();
+        let head =
+            lune_domain::flows::GitOid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let key = AckSubmission::new(page, head, AckKind::Ack, None).post_key();
+
+        let guard = PostingAckGuard::try_acquire(&active, key.clone()).unwrap();
+        let duplicate = PostingAckGuard::try_acquire(&active, key.clone());
+        assert!(matches!(duplicate, Err(Unposted::Refused(_))));
+
+        drop(guard);
+        assert!(PostingAckGuard::try_acquire(&active, key).is_ok());
     }
 }

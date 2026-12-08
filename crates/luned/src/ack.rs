@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
-use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullPage, WorkNumber};
+use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullNumber, PullPage, WorkNumber};
 use lune_protocol::status::RefusalScope;
 use serde::{Deserialize, Serialize};
 use tonic::Code;
 
+use crate::api::inspect_pull_ack_response::Worktree as WireWorktree;
 use crate::api::{
     AckKind as WireAckKind, InspectPullAckRequest, InspectPullAckResponse, On, PostPullAckRequest,
     PostPullAckResponse,
@@ -24,7 +25,7 @@ const GIT: Duration = Duration::from_secs(30);
 
 pub const INSPECTING: Duration = GH.saturating_add(GIT);
 
-pub const POSTING: Duration = GH.saturating_mul(2);
+pub const POSTING: Duration = GH.saturating_mul(2).saturating_add(Duration::from_secs(30));
 
 pub const NOTE_BYTES_MAX: usize = 8 * 1024;
 
@@ -32,19 +33,16 @@ pub const REVIEW_URL_BYTES_MAX: usize = PULL_PAGE_BYTES_MAX + 64;
 
 pub const SHORT_SHA_BYTES: usize = 12;
 
-pub const REVIEW_EVENT: &str = "COMMENT";
-
 const GH_UNAUTHENTICATED: i32 = 4;
 
 const _: () = assert!(GH.as_secs() > 0);
 const _: () = assert!(GIT.as_secs() > 0);
 const _: () = assert!(INSPECTING.as_secs() > GH.as_secs());
-const _: () = assert!(POSTING.as_secs() > GH.as_secs());
+const _: () = assert!(POSTING.as_secs() > GH.saturating_mul(2).as_secs());
 const _: () = assert!(NOTE_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_URL_BYTES_MAX > PULL_PAGE_BYTES_MAX);
 const _: () = assert!(SHORT_SHA_BYTES > 0);
 const _: () = assert!(SHORT_SHA_BYTES <= 40);
-const _: () = assert!(REVIEW_EVENT.len() == "COMMENT".len());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AckKind {
@@ -102,12 +100,12 @@ pub struct AckNote(String);
 
 impl AckNote {
     pub fn parse(raw: &str) -> Result<Option<AckNote>, String> {
+        if raw.len() > NOTE_BYTES_MAX {
+            return Err(format!("note exceeds {NOTE_BYTES_MAX} bytes"));
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(None);
-        }
-        if trimmed.len() > NOTE_BYTES_MAX {
-            return Err(format!("note exceeds {NOTE_BYTES_MAX} bytes"));
         }
         if trimmed
             .chars()
@@ -116,11 +114,11 @@ impl AckNote {
             return Err("note may not contain control characters".to_owned());
         }
         let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
-        let normalized = normalized.trim().to_owned();
-        assert_ne!(normalized, "");
-        assert!(normalized.len() <= NOTE_BYTES_MAX);
-        assert!(!normalized.contains('\r'));
         Ok(Some(AckNote(normalized)))
+    }
+
+    pub fn parse_present(raw: &str) -> Result<AckNote, String> {
+        AckNote::parse(raw)?.ok_or_else(|| "note: must not be blank when present".to_owned())
     }
 
     #[must_use]
@@ -135,18 +133,96 @@ impl fmt::Display for AckNote {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoteBuffer(String);
+
+impl NoteBuffer {
+    #[must_use]
+    pub fn new() -> NoteBuffer {
+        NoteBuffer(String::new())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn push_char(&mut self, c: char) -> Result<(), String> {
+        if !is_allowed_note_char(c) {
+            return Err("note may not contain control characters".to_owned());
+        }
+        if self.0.len() + c.len_utf8() > NOTE_BYTES_MAX {
+            return Err(format!("note exceeds {NOTE_BYTES_MAX} bytes"));
+        }
+        self.0.push(c);
+        Ok(())
+    }
+
+    pub fn push_newline(&mut self) -> Result<(), String> {
+        self.push_char('\n')
+    }
+
+    pub fn pop(&mut self) {
+        self.0.pop();
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn paste(&mut self, text: &str, scan_bytes_max: usize) -> bool {
+        let mut appended = false;
+        let mut scanned_bytes: usize = 0;
+        let mut previous_cr = false;
+        for ch in text.chars() {
+            scanned_bytes += ch.len_utf8();
+            if scanned_bytes > scan_bytes_max {
+                break;
+            }
+            if previous_cr && ch == '\n' {
+                previous_cr = false;
+                continue;
+            }
+            previous_cr = ch == '\r';
+            let normalized = if ch == '\r' { '\n' } else { ch };
+            if !is_allowed_note_char(normalized) {
+                continue;
+            }
+            if self.0.len() + normalized.len_utf8() > NOTE_BYTES_MAX {
+                break;
+            }
+            self.0.push(normalized);
+            appended = true;
+        }
+        appended
+    }
+
+    #[must_use]
+    pub fn to_ack_note(&self) -> Option<AckNote> {
+        let trimmed = self.0.trim();
+        (!trimmed.is_empty()).then(|| AckNote(trimmed.to_owned()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewLink(String);
 
 impl ReviewLink {
-    pub fn parse(raw: &str) -> Result<ReviewLink, String> {
+    pub fn parse_for_pull(raw: &str, page: &PullPage) -> Result<ReviewLink, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("gh returned an empty review url".to_owned());
         }
-        let Some(after_scheme) = trimmed.strip_prefix("https://") else {
-            return Err(format!("gh returned {trimmed:?}, not an https review url"));
-        };
         if trimmed.len() > REVIEW_URL_BYTES_MAX {
             return Err(format!(
                 "gh returned a review url over {REVIEW_URL_BYTES_MAX} bytes"
@@ -158,49 +234,36 @@ impl ReviewLink {
         {
             return Err(format!("gh returned {trimmed:?}, not a valid review url"));
         }
-        let Some((host, path)) = after_scheme.split_once('/') else {
-            return Err(format!("gh returned {trimmed:?}, not a valid review url"));
+        let (base, fragment) = match trimmed.split_once('#') {
+            Some((base, fragment)) => (base, Some(fragment)),
+            None => (trimmed, None),
         };
-        let valid_host = !host.is_empty()
-            && host
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'));
-        if !valid_host || path.is_empty() {
+        if fragment == Some("") {
             return Err(format!("gh returned {trimmed:?}, not a valid review url"));
         }
-        assert!(trimmed.starts_with("https://"));
-        assert!(trimmed.len() <= REVIEW_URL_BYTES_MAX);
-        Ok(ReviewLink(trimmed.to_owned()))
-    }
-
-    pub fn parse_for_pull(raw: &str, page: &PullPage) -> Result<ReviewLink, String> {
-        let link = ReviewLink::parse(raw)?;
-        if !link.host().eq_ignore_ascii_case(page.host()) {
+        let review_page = PullPage::parse(base)
+            .map_err(|_| format!("gh returned {trimmed:?}, not a valid review url"))?;
+        if !review_page.same_repository(page) || review_page.number() != page.number() {
             return Err(format!(
-                "gh returned review url on {:?}, expected {:?}",
-                link.host(),
-                page.host()
+                "gh returned review url {trimmed:?}, expected a review for {}",
+                page.url()
             ));
         }
-        Ok(link)
-    }
-
-    #[must_use]
-    pub fn host(&self) -> &str {
-        let after_scheme = self
-            .0
-            .strip_prefix("https://")
-            .expect("ReviewLink always starts with https://");
-        let (host, _) = after_scheme
-            .split_once('/')
-            .expect("ReviewLink always contains a host and path");
-        assert_ne!(host, "");
-        host
+        Ok(ReviewLink(trimmed.to_owned()))
     }
 
     #[must_use]
     pub fn url(&self) -> &str {
         &self.0
+    }
+
+    #[must_use]
+    pub fn answer(self) -> PostPullAckResponse {
+        PostPullAckResponse { review_url: self.0 }
+    }
+
+    pub fn of_answer(page: &PullPage, answer: &PostPullAckResponse) -> Result<ReviewLink, String> {
+        ReviewLink::parse_for_pull(&answer.review_url, page)
     }
 }
 
@@ -225,13 +288,15 @@ pub fn ack_line(kind: AckKind, head: &GitOid) -> String {
 #[must_use]
 pub fn format_body(kind: AckKind, head: &GitOid, note: Option<&AckNote>) -> String {
     let tail = ack_line(kind, head);
-    let body = match note {
+    match note {
         Some(note) => format!("{}\n\n{tail}", note.as_str()),
-        None => tail.clone(),
-    };
-    assert_eq!(body.lines().last(), Some(tail.as_str()));
-    assert!(body.ends_with(&tail));
-    body
+        None => tail,
+    }
+}
+
+enum PullUrlError {
+    Issue,
+    Invalid,
 }
 
 pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
@@ -257,45 +322,82 @@ pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
     };
     let canonical = match canonical_pull_url(&with_scheme) {
         Ok(canonical) => canonical,
-        Err("issue") => {
+        Err(PullUrlError::Issue) => {
             return Err(format!("{trimmed:?} is an issue link, not a pull request"));
         }
-        Err(_) => {
+        Err(PullUrlError::Invalid) => {
             return Err(format!("{trimmed:?} is no GitHub pull request link"));
         }
     };
     PullPage::parse(&canonical).map_err(|_| format!("{trimmed:?} is no GitHub pull request link"))
 }
 
-fn canonical_pull_url(url: &str) -> Result<String, &'static str> {
-    let after_scheme = url.strip_prefix("https://").ok_or("missing scheme")?;
+fn canonical_pull_url(url: &str) -> Result<String, PullUrlError> {
+    let after_scheme = url.strip_prefix("https://").ok_or(PullUrlError::Invalid)?;
     let mut parts = after_scheme.split('/');
     let host = parts
         .next()
         .filter(|part| !part.is_empty())
-        .ok_or("missing host")?;
+        .ok_or(PullUrlError::Invalid)?;
     let owner = parts
         .next()
         .filter(|part| !part.is_empty())
-        .ok_or("missing owner")?;
+        .ok_or(PullUrlError::Invalid)?;
     let repository = parts
         .next()
         .filter(|part| !part.is_empty())
-        .ok_or("missing repository")?;
-    let kind = parts.next().ok_or("missing kind")?;
+        .ok_or(PullUrlError::Invalid)?;
+    let kind = parts.next().ok_or(PullUrlError::Invalid)?;
     let number = parts
         .next()
         .filter(|part| !part.is_empty())
-        .ok_or("missing number")?;
+        .ok_or(PullUrlError::Invalid)?;
     if kind == "issues" {
-        return Err("issue");
+        return Err(PullUrlError::Issue);
     }
     if kind != "pull" {
-        return Err("not a pull");
+        return Err(PullUrlError::Invalid);
     }
-    let canonical = format!("https://{host}/{owner}/{repository}/pull/{number}");
-    assert!(canonical.starts_with("https://"));
-    Ok(canonical)
+    Ok(format!("https://{host}/{owner}/{repository}/pull/{number}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedHead {
+    head: GitOid,
+    local_head: GitOid,
+}
+
+impl MovedHead {
+    pub fn compare(head: GitOid, local_head: GitOid) -> Result<GitOid, MovedHead> {
+        if head == local_head {
+            Ok(head)
+        } else {
+            Err(MovedHead { head, local_head })
+        }
+    }
+
+    #[must_use]
+    pub fn head(&self) -> &GitOid {
+        &self.head
+    }
+
+    #[must_use]
+    pub fn local_head(&self) -> &GitOid {
+        &self.local_head
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeHead {
+    Unchecked,
+    Matched,
+    Moved(MovedHead),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckedWorktree {
+    Matched(GitOid),
+    Moved(MovedHead),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,21 +452,14 @@ impl Inspection {
         if !wanted.still() {
             return None;
         }
-        let local_head = match &self.dir {
+        let inspected = match &self.dir {
             Some(dir) => match git::head_oid(dir) {
-                Ok(oid) => Some(oid),
+                Ok(local_head) => InspectedAck::checked(head, local_head),
                 Err(why) => return Some(Err(why)),
             },
-            None => None,
+            None => InspectedAck::unchecked(head),
         };
-        if self.dir.is_some() {
-            assert!(local_head.is_some());
-        }
-        Some(Ok(InspectedAck {
-            page: self.page.clone(),
-            head,
-            local_head,
-        }))
+        Some(Ok(inspected))
     }
 
     pub fn inspect(&self) -> Result<InspectedAck, String> {
@@ -375,42 +470,106 @@ impl Inspection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedAck {
-    pub page: PullPage,
-    pub head: GitOid,
-    pub local_head: Option<GitOid>,
+    head: GitOid,
+    worktree: WorktreeHead,
 }
 
 impl InspectedAck {
     #[must_use]
-    pub fn head_moved(&self) -> Option<&GitOid> {
-        self.local_head
-            .as_ref()
-            .filter(|local| *local != &self.head)
+    pub fn unchecked(head: GitOid) -> InspectedAck {
+        InspectedAck {
+            head,
+            worktree: WorktreeHead::Unchecked,
+        }
+    }
+
+    #[must_use]
+    pub fn checked(head: GitOid, local_head: GitOid) -> InspectedAck {
+        match MovedHead::compare(head, local_head) {
+            Ok(head) => InspectedAck {
+                head,
+                worktree: WorktreeHead::Matched,
+            },
+            Err(moved) => InspectedAck {
+                head: moved.head().clone(),
+                worktree: WorktreeHead::Moved(moved),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn head(&self) -> &GitOid {
+        &self.head
+    }
+
+    #[must_use]
+    pub fn worktree(&self) -> &WorktreeHead {
+        &self.worktree
+    }
+
+    pub fn into_checked(self) -> Result<CheckedWorktree, String> {
+        match self.worktree {
+            WorktreeHead::Unchecked => Err("luned omitted worktree head".to_owned()),
+            WorktreeHead::Matched => Ok(CheckedWorktree::Matched(self.head)),
+            WorktreeHead::Moved(moved) => Ok(CheckedWorktree::Moved(moved)),
+        }
     }
 
     #[must_use]
     pub fn answer(self) -> InspectPullAckResponse {
+        let worktree = match self.worktree {
+            WorktreeHead::Unchecked => WireWorktree::Unchecked(()),
+            WorktreeHead::Matched => WireWorktree::Matched(()),
+            WorktreeHead::Moved(moved) => WireWorktree::MovedFromOid(moved.local_head.into()),
+        };
         InspectPullAckResponse {
             head_oid: self.head.into(),
-            local_head_oid: self.local_head.map(String::from),
+            worktree: Some(worktree),
         }
     }
 
-    pub fn of(page: PullPage, answer: InspectPullAckResponse) -> Result<InspectedAck, String> {
-        let InspectPullAckResponse {
-            head_oid,
-            local_head_oid,
-        } = answer;
+    pub fn of(
+        expects_local_head: bool,
+        answer: InspectPullAckResponse,
+    ) -> Result<InspectedAck, String> {
+        let InspectPullAckResponse { head_oid, worktree } = answer;
         let head = GitOid::parse(&head_oid).map_err(|why| format!("head_oid: {why}"))?;
-        let local_head = local_head_oid
-            .map(|oid| GitOid::parse(&oid).map_err(|why| format!("local_head_oid: {why}")))
-            .transpose()?;
-        Ok(InspectedAck {
-            page,
-            head,
-            local_head,
-        })
+        let worktree = match worktree {
+            None => return Err("worktree: missing".to_owned()),
+            Some(WireWorktree::Unchecked(())) => {
+                if expects_local_head {
+                    return Err("worktree: luned omitted worktree head".to_owned());
+                }
+                WorktreeHead::Unchecked
+            }
+            Some(WireWorktree::Matched(())) => {
+                if !expects_local_head {
+                    return Err("worktree: unexpected worktree head".to_owned());
+                }
+                WorktreeHead::Matched
+            }
+            Some(WireWorktree::MovedFromOid(raw)) => {
+                if !expects_local_head {
+                    return Err("worktree: unexpected worktree head".to_owned());
+                }
+                let local = GitOid::parse(&raw).map_err(|why| format!("moved_from_oid: {why}"))?;
+                match MovedHead::compare(head.clone(), local) {
+                    Ok(_) => {
+                        return Err("moved_from_oid: matches head_oid".to_owned());
+                    }
+                    Err(moved) => WorktreeHead::Moved(moved),
+                }
+            }
+        };
+        Ok(InspectedAck { head, worktree })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PostKey {
+    repository: String,
+    number: PullNumber,
+    head: GitOid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -443,10 +602,7 @@ impl Submission {
         let page = PullPage::parse(&url).map_err(|why| format!("url: {why}"))?;
         let head = GitOid::parse(&head_oid).map_err(|why| format!("head_oid: {why}"))?;
         let kind = AckKind::of_api(kind)?;
-        let note = match note {
-            Some(raw) => AckNote::parse(&raw)?,
-            None => None,
-        };
+        let note = note.map(|raw| AckNote::parse_present(&raw)).transpose()?;
         Ok((
             on,
             Submission {
@@ -485,44 +641,21 @@ impl Submission {
     }
 
     #[must_use]
+    pub fn post_key(&self) -> PostKey {
+        PostKey {
+            repository: self.page.repository_key(),
+            number: self.page.number(),
+            head: self.head.clone(),
+        }
+    }
+
+    #[must_use]
     pub fn body(&self) -> String {
         format_body(self.kind, &self.head, self.note.as_ref())
     }
 
-    pub fn post(&self) -> Result<PostedAck, Unposted> {
+    pub fn post(&self) -> Result<ReviewLink, Unposted> {
         post_review(&self.page, &self.head, self.kind, self.note.as_ref())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PostedAck {
-    pub page: PullPage,
-    pub kind: AckKind,
-    pub head: GitOid,
-    pub review_url: ReviewLink,
-}
-
-impl PostedAck {
-    #[must_use]
-    pub fn answer(self) -> PostPullAckResponse {
-        PostPullAckResponse {
-            review_url: self.review_url.url().to_owned(),
-        }
-    }
-
-    pub fn of(
-        page: PullPage,
-        kind: AckKind,
-        head: GitOid,
-        answer: &PostPullAckResponse,
-    ) -> Result<PostedAck, String> {
-        let review_url = ReviewLink::parse_for_pull(&answer.review_url, &page)?;
-        Ok(PostedAck {
-            page,
-            kind,
-            head,
-            review_url,
-        })
     }
 }
 
@@ -569,8 +702,8 @@ pub fn inspect_for_cli(page: &PullPage, cwd: Option<&Dir>) -> Result<InspectedAc
 
 fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
     let listed = match links::remotes_gh_reads(dir) {
-        Remotes::Listed(listed) | Remotes::InBare(listed) => listed,
-        Remotes::Unlisted => return Ok(false),
+        Remotes::Listed(listed) => listed,
+        Remotes::InBare(_) | Remotes::Unlisted => return Ok(false),
         Remotes::Unsaid(why) => {
             return Err(format!("git did not say the remotes of {dir}: {why}"));
         }
@@ -597,16 +730,33 @@ fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
     Ok(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum GhPullState {
+    Open,
+    Closed,
+    Merged,
+}
+
+impl GhPullState {
+    const fn label(self) -> &'static str {
+        match self {
+            GhPullState::Open => "open",
+            GhPullState::Closed => "closed",
+            GhPullState::Merged => "merged",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ViewedPull {
-    state: String,
-    head_ref_oid: String,
+    state: GhPullState,
+    head_ref_oid: GitOid,
 }
 
 fn read_pull_head_while(page: &PullPage, wanted: &Wanted) -> Option<Result<GitOid, String>> {
     let url = page.url();
-    assert!(url.starts_with("https://"));
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", url, "--json", "state,headRefOid"]));
     let ran = match program::run_while(&mut gh, GH, wanted) {
@@ -628,29 +778,26 @@ fn read_pull_head_while(page: &PullPage, wanted: &Wanted) -> Option<Result<GitOi
             )));
         }
     };
-    if viewed.state != "OPEN" {
+    if viewed.state != GhPullState::Open {
         return Some(Err(format!(
             "{} is {} now",
             page.number(),
-            viewed.state.to_lowercase()
+            viewed.state.label()
         )));
     }
-    let head = match GitOid::parse(&viewed.head_ref_oid) {
-        Ok(head) => head,
-        Err(why) => {
-            return Some(Err(format!(
-                "gh pr view {url} returned an invalid headRefOid: {why}"
-            )));
-        }
-    };
-    assert!(head.as_str().len() >= SHORT_SHA_BYTES);
-    Some(Ok(head))
+    Some(Ok(viewed.head_ref_oid))
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ReviewEvent {
+    Comment,
 }
 
 #[derive(Serialize)]
 struct ReviewPayload<'a> {
-    commit_id: &'a str,
-    event: &'static str,
+    commit_id: &'a GitOid,
+    event: ReviewEvent,
     body: &'a str,
 }
 
@@ -664,26 +811,32 @@ fn post_review(
     head: &GitOid,
     kind: AckKind,
     note: Option<&AckNote>,
-) -> Result<PostedAck, Unposted> {
+) -> Result<ReviewLink, Unposted> {
+    let live_head = read_pull_head_while(page, &Wanted::always())
+        .expect("Wanted::always() never cancels ack pre-check")
+        .map_err(Unposted::Refused)?;
+    if live_head != *head {
+        return Err(Unposted::Refused(format!(
+            "{} moved from {} to {} on GitHub; inspect again before ACKing",
+            page.number(),
+            short_sha(head),
+            short_sha(&live_head),
+        )));
+    }
     let body = format_body(kind, head, note);
     let payload = ReviewPayload {
-        commit_id: head.as_str(),
-        event: REVIEW_EVENT,
+        commit_id: head,
+        event: ReviewEvent::Comment,
         body: &body,
     };
-    assert_eq!(payload.event, "COMMENT");
-    assert_eq!(payload.commit_id, head.as_str());
     let json = serde_json::to_string(&payload).map_err(|error| {
         Unposted::Refused(format!("review payload could not be built: {error}"))
     })?;
-    assert_ne!(json, "");
     let endpoint = format!(
         "repos/{}/pulls/{}/reviews",
         page.repository(),
         page.number().get()
     );
-    assert!(endpoint.starts_with("repos/"));
-    assert!(endpoint.ends_with("/reviews"));
     let mut gh = Command::new("gh");
     gh.args([
         "api",
@@ -727,14 +880,7 @@ fn post_review(
             "gh api {endpoint} said what does not read: {error}"
         ))
     })?;
-    let review_url =
-        ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
-    Ok(PostedAck {
-        page: page.clone(),
-        kind,
-        head: head.clone(),
-        review_url,
-    })
+    ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)
 }
 
 fn first_error_line(stderr: &[u8], status: ExitStatus) -> String {
@@ -790,14 +936,47 @@ mod tests {
     }
 
     #[test]
-    fn ack_note_rejects_control_chars_and_bounds_size() {
+    fn ack_note_rejects_control_chars_bounds_raw_size_and_blank_rpc_presence() {
         assert_eq!(AckNote::parse("   \n\t  ").unwrap(), None);
+        assert!(AckNote::parse_present("   \n\t  ").is_err());
+        assert!(AckNote::parse_present("").is_err());
         assert!(AckNote::parse("ok\x1b[31mred").is_err());
         assert!(AckNote::parse("ok\0nul").is_err());
         let ok = "a".repeat(NOTE_BYTES_MAX);
         assert!(AckNote::parse(&ok).unwrap().is_some());
+        assert!(AckNote::parse_present(&ok).is_ok());
         let too_big = "a".repeat(NOTE_BYTES_MAX + 1);
         assert!(AckNote::parse(&too_big).is_err());
+        let padded_too_big = format!("{}ok", " ".repeat(NOTE_BYTES_MAX));
+        assert!(AckNote::parse(&padded_too_big).is_err());
+
+        let request = PostPullAckRequest {
+            on: None,
+            url: "https://github.com/owner/repo/pull/42".to_owned(),
+            head_oid: SHA_A.to_owned(),
+            kind: WireAckKind::Ack.into(),
+            note: Some("   ".to_owned()),
+        };
+        assert!(Submission::of(request).is_err());
+    }
+
+    #[test]
+    fn note_buffer_enforces_bounds_and_converts_infallibly() {
+        let mut buf = NoteBuffer::new();
+        assert_eq!(buf.to_ack_note(), None);
+        assert!(buf.push_char('\x1b').is_err());
+        assert!(buf.push_char('\0').is_err());
+        assert!(buf.push_char('o').is_ok());
+        assert!(buf.push_char('k').is_ok());
+        assert!(buf.push_newline().is_ok());
+        assert!(buf.paste("\r\nline\x07 2\rline 3", NOTE_BYTES_MAX * 4));
+        assert_eq!(buf.to_ack_note().unwrap().as_str(), "ok\n\nline 2\nline 3");
+        buf.clear();
+        assert!(buf.paste(&"z".repeat(NOTE_BYTES_MAX * 2), NOTE_BYTES_MAX * 4));
+        assert_eq!(buf.len(), NOTE_BYTES_MAX);
+        assert!(buf.push_char('x').is_err());
+        assert!(buf.push_newline().is_err());
+        assert!(!buf.paste("extra", NOTE_BYTES_MAX * 4));
     }
 
     #[test]
@@ -825,61 +1004,86 @@ mod tests {
         assert!(parse_pull_link("https://github.com/owner/repo/issues/42").is_err());
         let ghe_issue = parse_pull_link("https://ghe.example/owner/repo/issues/42").unwrap_err();
         assert!(ghe_issue.contains("issue link"), "{ghe_issue}");
+        assert!(parse_pull_link("https://--flag/owner/repo/pull/42").is_err());
         assert!(parse_pull_link("not a link").is_err());
         assert!(parse_pull_link("").is_err());
     }
 
     #[test]
-    fn inspected_ack_reports_head_moved_only_when_commits_differ() {
-        let page = PullPage::parse("https://github.com/owner/repo/pull/7").unwrap();
+    fn inspected_ack_distinguishes_unchecked_matched_moved_and_validates_wire() {
         let a = GitOid::parse(SHA_A).unwrap();
         let b = GitOid::parse(SHA_B).unwrap();
 
-        let same = InspectedAck {
-            page: page.clone(),
-            head: a.clone(),
-            local_head: Some(a.clone()),
-        };
-        assert_eq!(same.head_moved(), None);
+        let matched = InspectedAck::checked(a.clone(), a.clone());
+        assert_eq!(matched.worktree(), &WorktreeHead::Matched);
+        let wire = matched.clone().answer();
+        assert_eq!(InspectedAck::of(true, wire.clone()).unwrap(), matched);
+        assert!(InspectedAck::of(false, wire).is_err());
 
-        let moved = InspectedAck {
-            page: page.clone(),
-            head: b.clone(),
-            local_head: Some(a.clone()),
-        };
-        assert_eq!(moved.head_moved(), Some(&a));
+        let moved = InspectedAck::checked(b.clone(), a.clone());
+        assert!(matches!(
+            moved.worktree(),
+            WorktreeHead::Moved(m) if m.head() == &b && m.local_head() == &a
+        ));
+        let wire = moved.clone().answer();
+        assert_eq!(InspectedAck::of(true, wire.clone()).unwrap(), moved);
+        assert!(InspectedAck::of(false, wire).is_err());
 
-        let no_local = InspectedAck {
-            page,
-            head: b,
-            local_head: None,
+        let unchecked = InspectedAck::unchecked(b.clone());
+        assert_eq!(unchecked.worktree(), &WorktreeHead::Unchecked);
+        let wire = unchecked.clone().answer();
+        assert_eq!(InspectedAck::of(false, wire.clone()).unwrap(), unchecked);
+        assert!(InspectedAck::of(true, wire).is_err());
+        assert!(unchecked.into_checked().is_err());
+
+        let equal_moved = InspectPullAckResponse {
+            head_oid: SHA_A.to_owned(),
+            worktree: Some(WireWorktree::MovedFromOid(SHA_A.to_owned())),
         };
-        assert_eq!(no_local.head_moved(), None);
+        assert!(InspectedAck::of(true, equal_moved).is_err());
+
+        let missing = InspectPullAckResponse {
+            head_oid: SHA_A.to_owned(),
+            worktree: None,
+        };
+        assert!(InspectedAck::of(true, missing).is_err());
     }
 
     #[test]
-    fn review_link_validates_https_host_and_rejects_whitespace_or_control() {
+    fn review_link_validates_target_pull_host_www_and_rejects_other_pulls() {
         let page = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
         let valid = "https://github.com/owner/repo/pull/42#pullrequestreview-12345";
         assert_eq!(
             ReviewLink::parse_for_pull(valid, &page).unwrap().url(),
             valid
         );
-        assert!(ReviewLink::parse("").is_err());
-        assert!(ReviewLink::parse("https://").is_err());
-        assert!(ReviewLink::parse("https:///owner/repo/pull/42").is_err());
-        assert!(ReviewLink::parse("https://github.com").is_err());
-        assert!(ReviewLink::parse("https://github.com/").is_err());
-        assert!(ReviewLink::parse("http://github.com/owner/repo/pull/42").is_err());
-        assert!(ReviewLink::parse("https://github.com/owner/repo/pull/42 bad").is_err());
-        assert!(ReviewLink::parse("https://github.com/owner/repo/pull/42\x1b").is_err());
-        assert!(
-            ReviewLink::parse_for_pull(
-                "https://evil.example/owner/repo/pull/42#pullrequestreview-1",
-                &page
-            )
-            .is_err()
+
+        let www_page = PullPage::parse("https://www.github.com/owner/repo/pull/42").unwrap();
+        assert_eq!(
+            ReviewLink::parse_for_pull(valid, &www_page).unwrap().url(),
+            valid
         );
+
+        let mixed_case = "https://GitHub.com/Owner/Repo/pull/42#pullrequestreview-12345";
+        assert!(ReviewLink::parse_for_pull(mixed_case, &page).is_ok());
+
+        for bad in [
+            "",
+            "https://",
+            "https:///owner/repo/pull/42",
+            "https://github.com",
+            "https://github.com/",
+            "http://github.com/owner/repo/pull/42",
+            "https://github.com/owner/repo/pull/42#",
+            "https://github.com/owner/repo/pull/42 bad",
+            "https://github.com/owner/repo/pull/42\x1b",
+            "https://evil.example/owner/repo/pull/42#pullrequestreview-1",
+            "https://github.com/other/repo/pull/42#pullrequestreview-1",
+            "https://github.com/owner/repo/pull/43#pullrequestreview-1",
+            "https://github.com/settings/tokens",
+        ] {
+            assert!(ReviewLink::parse_for_pull(bad, &page).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -914,11 +1118,28 @@ mod tests {
     }
 
     #[test]
-    fn cwd_matches_repo_supports_github_enterprise_and_non_git_dirs() {
+    fn cwd_matches_repo_supports_ghe_ignores_non_git_and_bare_repos() {
         let scratch = tempfile::tempdir().unwrap();
         let non_git = Dir::parse(&scratch.path().display().to_string()).unwrap();
         let ghe_page = PullPage::parse("https://ghe.example/owner/repo/pull/42").unwrap();
         assert!(!cwd_matches_repo(&non_git, &ghe_page).unwrap());
+
+        let bare = scratch.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git::scratch(&bare, &["init", "-q", "--bare"]).unwrap();
+        git::scratch(
+            &bare,
+            &[
+                "--git-dir=.",
+                "remote",
+                "add",
+                "origin",
+                "https://ghe.example/owner/repo.git",
+            ],
+        )
+        .unwrap();
+        let bare_dir = Dir::parse(&bare.display().to_string()).unwrap();
+        assert!(!cwd_matches_repo(&bare_dir, &ghe_page).unwrap());
 
         let work = scratch.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -938,6 +1159,30 @@ mod tests {
 
         let other_page = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
         assert!(!cwd_matches_repo(&work_dir, &other_page).unwrap());
+    }
+
+    #[test]
+    fn viewed_pull_rejects_unknown_states_and_invalid_oids() {
+        assert!(
+            serde_json::from_str::<ViewedPull>(&format!(
+                r#"{{"state":"","headRefOid":"{SHA_A}"}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ViewedPull>(&format!(
+                r#"{{"state":"DRAFT","headRefOid":"{SHA_A}"}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ViewedPull>(r#"{"state":"OPEN","headRefOid":"not-a-sha"}"#)
+                .is_err()
+        );
+        let parsed: ViewedPull =
+            serde_json::from_str(&format!(r#"{{"state":"OPEN","headRefOid":"{SHA_A}"}}"#)).unwrap();
+        assert_eq!(parsed.state, GhPullState::Open);
+        assert_eq!(parsed.head_ref_oid.as_str(), SHA_A);
     }
 
     #[test]
@@ -967,35 +1212,43 @@ mod tests {
             let inspected = Inspection::new(page.clone(), Some(work.clone()))
                 .inspect()
                 .unwrap();
-            assert_eq!(inspected.head, local_sha);
-            assert_eq!(inspected.head_moved(), None);
+            assert_eq!(inspected.head(), &local_sha);
+            assert_eq!(inspected.worktree(), &WorktreeHead::Matched);
 
             let note = AckNote::parse("checked `$var` & `code`\nline 2")
                 .unwrap()
                 .unwrap();
             let posted = Submission::new(
                 page.clone(),
-                inspected.head.clone(),
+                inspected.head().clone(),
                 AckKind::UtAck,
                 Some(note),
             )
             .post()
             .unwrap();
-            assert_eq!(posted.review_url.url(), REVIEW_URL);
+            assert_eq!(posted.url(), REVIEW_URL);
 
             let new_sha = GitOid::parse(SHA_B).unwrap();
             fs::write(&head_file, new_sha.as_str()).unwrap();
             let inspected2 = Inspection::new(page.clone(), Some(work.clone()))
                 .inspect()
                 .unwrap();
-            assert_eq!(inspected2.head, new_sha);
-            assert_eq!(inspected2.head_moved(), Some(&local_sha));
+            assert_eq!(inspected2.head(), &new_sha);
+            assert!(matches!(
+                inspected2.worktree(),
+                WorktreeHead::Moved(moved) if moved.local_head() == &local_sha
+            ));
+
+            let stale_err = Submission::new(page.clone(), local_sha.clone(), AckKind::Ack, None)
+                .post()
+                .unwrap_err();
+            assert!(matches!(stale_err, Unposted::Refused(_)), "{stale_err:?}");
 
             let posted2 =
-                Submission::new(page.clone(), inspected2.head.clone(), AckKind::Ack, None)
+                Submission::new(page.clone(), inspected2.head().clone(), AckKind::Ack, None)
                     .post()
                     .unwrap();
-            assert_eq!(posted2.review_url.url(), REVIEW_URL);
+            assert_eq!(posted2.url(), REVIEW_URL);
 
             let logged = fs::read_to_string(&posts_file).unwrap();
             let payloads: Vec<serde_json::Value> = logged
@@ -1022,6 +1275,16 @@ mod tests {
                 .unwrap_err();
             assert!(merged_err.contains("merged"), "{merged_err}");
 
+            let merged_post_err =
+                Submission::new(page.clone(), new_sha.clone(), AckKind::Ack, None)
+                    .post()
+                    .unwrap_err();
+            assert!(
+                matches!(merged_post_err, Unposted::Refused(ref why) if why.contains("merged")),
+                "{merged_post_err:?}"
+            );
+
+            fs::write(&state_file, "OPEN").unwrap();
             fs::write(&status_file, "403").unwrap();
             let err = Submission::new(page, new_sha, AckKind::Ack, None)
                 .post()

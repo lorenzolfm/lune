@@ -2,9 +2,10 @@ use std::io::{self, BufRead, Read as _, Write};
 use std::process::ExitCode;
 
 use lune_domain::projects::Dir;
+use lune_protocol::github::PullPage;
 use luned::ack::{
-    self, AckKind, AckNote, InspectedAck, NOTE_BYTES_MAX, PostedAck, Submission, Unposted,
-    format_body, parse_pull_link, short_sha,
+    self, AckKind, AckNote, InspectedAck, NOTE_BYTES_MAX, ReviewLink, Submission, Unposted,
+    WorktreeHead, short_sha,
 };
 
 use crate::agreed;
@@ -21,11 +22,7 @@ enum CliError {
     PromptIo,
 }
 
-pub fn run(link: &str, ack: bool) -> ExitCode {
-    if !ack {
-        eprintln!("lune: `lune review` currently requires `--ack <PR link>`");
-        return ExitCode::FAILURE;
-    }
+pub fn run(page: &PullPage) -> ExitCode {
     let cwd = match agreed::directory(None) {
         Ok(dir) => dir,
         Err(why) => {
@@ -37,37 +34,32 @@ pub fn run(link: &str, ack: bool) -> ExitCode {
     let mut input = stdin.lock();
     let mut err = io::stderr().lock();
     let mut out = io::stdout().lock();
-    run_ack_with(link, Some(&cwd), &mut input, &mut err, &mut out)
+    run_ack_with(page, Some(&cwd), &mut input, &mut err, &mut out)
 }
 
 pub fn run_ack_with(
-    link: &str,
+    page: &PullPage,
     cwd: Option<&Dir>,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
     out: &mut impl Write,
 ) -> ExitCode {
-    let page = match parse_pull_link(link) {
-        Ok(page) => page,
-        Err(why) => return report_error(prompt, &why),
-    };
-    let inspected = match ack::inspect_for_cli(&page, cwd) {
+    let inspected = match ack::inspect_for_cli(page, cwd) {
         Ok(inspected) => inspected,
         Err(why) => return report_error(prompt, &why),
     };
-    run_ack_inspected(&inspected, input, prompt, out, |submission| {
-        submission.post()
-    })
+    run_ack_inspected(page, &inspected, input, prompt, out, Submission::post)
 }
 
 fn run_ack_inspected(
+    page: &PullPage,
     inspected: &InspectedAck,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
     out: &mut impl Write,
-    post: impl FnOnce(&Submission) -> Result<PostedAck, Unposted>,
+    post: impl FnOnce(&Submission) -> Result<ReviewLink, Unposted>,
 ) -> ExitCode {
-    match run_ack_inspected_checked(inspected, input, prompt, out, post) {
+    match run_ack_inspected_checked(page, inspected, input, prompt, out, post) {
         Ok(code) => code,
         Err(CliError::Message(why)) => report_error(prompt, &why),
         Err(CliError::PromptIo) => ExitCode::FAILURE,
@@ -75,23 +67,23 @@ fn run_ack_inspected(
 }
 
 fn run_ack_inspected_checked(
+    page: &PullPage,
     inspected: &InspectedAck,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
     out: &mut impl Write,
-    post: impl FnOnce(&Submission) -> Result<PostedAck, Unposted>,
+    post: impl FnOnce(&Submission) -> Result<ReviewLink, Unposted>,
 ) -> Result<ExitCode, CliError> {
-    let target = format!("{}{}", inspected.page.repository(), inspected.page.number());
-    assert_ne!(target, "");
-    if let Some(local) = inspected.head_moved() {
-        assert_ne!(local, &inspected.head);
+    let target = format!("{}{}", page.repository(), page.number());
+    if let WorktreeHead::Moved(moved) = inspected.worktree() {
+        let local = moved.local_head();
+        let head = moved.head();
         write_prompt_line(
             prompt,
             &format!(
-                "warning: worktree is on {} ({local}), but {target} on GitHub is on {} ({})",
+                "warning: worktree is on {} ({local}), but {target} on GitHub is on {} ({head})",
                 short_sha(local),
-                short_sha(&inspected.head),
-                inspected.head,
+                short_sha(head),
             ),
         )?;
         write_prompt_line(prompt, "you reviewed one commit and would ACK another.")?;
@@ -106,7 +98,7 @@ fn run_ack_inspected_checked(
         input,
         &format!(
             "ACK or utACK for {target} at {}? [a=ACK / u=utACK / q=cancel] (a): ",
-            short_sha(&inspected.head)
+            short_sha(inspected.head())
         ),
     )?
     else {
@@ -115,9 +107,8 @@ fn run_ack_inspected_checked(
     };
 
     let note = ask_note(prompt, input)?;
-
-    let body = format_body(kind, &inspected.head, note.as_ref());
-    assert_ne!(body, "");
+    let submission = Submission::new(page.clone(), inspected.head().clone(), kind, note);
+    let body = submission.body();
     write_prompt_line(prompt, &format!("Will post COMMENT review on {target}:"))?;
     for line in body.lines() {
         write_prompt_line(prompt, &format!("  {line}"))?;
@@ -127,14 +118,9 @@ fn run_ack_inspected_checked(
         return Ok(ExitCode::FAILURE);
     }
 
-    let submission = Submission::new(inspected.page.clone(), inspected.head.clone(), kind, note);
-    assert_eq!(submission.body(), body);
     match post(&submission) {
-        Ok(posted) => {
-            assert_eq!(posted.page, inspected.page);
-            assert_eq!(posted.head, inspected.head);
-            assert_eq!(posted.kind, kind);
-            writeln!(out, "{}", posted.review_url.url())
+        Ok(review_url) => {
+            writeln!(out, "{}", review_url.url())
                 .map_err(|error| CliError::Message(format!("stdout does not write: {error}")))?;
             Ok(ExitCode::SUCCESS)
         }
@@ -178,7 +164,6 @@ fn read_line(input: &mut impl BufRead) -> Result<Option<String>, CliError> {
             "input line exceeds {INPUT_LINE_BYTES_MAX} bytes"
         )));
     }
-    assert!(line.len() <= INPUT_LINE_BYTES_MAX);
     Ok(Some(line))
 }
 
@@ -250,26 +235,25 @@ mod tests {
 
     #[test]
     fn posts_utack_with_note_and_prints_review_link_when_confirmed() {
-        let inspected = InspectedAck {
-            page: page(),
-            head: GitOid::parse(SHA_A).unwrap(),
-            local_head: Some(GitOid::parse(SHA_A).unwrap()),
-        };
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let inspected = InspectedAck::checked(sha.clone(), sha);
         let mut input = Cursor::new("u\nread the diff carefully\ny\n");
         let mut prompt = Vec::new();
         let mut out = Vec::new();
         let posted_submission = RefCell::new(None);
         let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-101";
 
-        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |sub| {
-            *posted_submission.borrow_mut() = Some(sub.clone());
-            Ok(PostedAck {
-                page: sub.page().clone(),
-                kind: sub.kind(),
-                head: sub.head().clone(),
-                review_url: ReviewLink::parse(review_url).unwrap(),
-            })
-        });
+        let code = run_ack_inspected(
+            &page(),
+            &inspected,
+            &mut input,
+            &mut prompt,
+            &mut out,
+            |sub| {
+                *posted_submission.borrow_mut() = Some(sub.clone());
+                Ok(ReviewLink::parse_for_pull(review_url, sub.page()).unwrap())
+            },
+        );
 
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(String::from_utf8(out).unwrap().trim(), review_url);
@@ -283,20 +267,24 @@ mod tests {
 
     #[test]
     fn moved_head_warns_and_aborts_when_not_confirmed() {
-        let inspected = InspectedAck {
-            page: page(),
-            head: GitOid::parse(SHA_B).unwrap(),
-            local_head: Some(GitOid::parse(SHA_A).unwrap()),
-        };
+        let inspected =
+            InspectedAck::checked(GitOid::parse(SHA_B).unwrap(), GitOid::parse(SHA_A).unwrap());
         let mut input = Cursor::new("n\n");
         let mut prompt = Vec::new();
         let mut out = Vec::new();
         let called = RefCell::new(false);
 
-        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |_| {
-            *called.borrow_mut() = true;
-            unreachable!("must not post when moved-head is declined")
-        });
+        let code = run_ack_inspected(
+            &page(),
+            &inspected,
+            &mut input,
+            &mut prompt,
+            &mut out,
+            |_| {
+                *called.borrow_mut() = true;
+                unreachable!("must not post when moved-head is declined")
+            },
+        );
 
         assert_eq!(code, ExitCode::FAILURE);
         assert!(!*called.borrow());
@@ -310,20 +298,23 @@ mod tests {
 
     #[test]
     fn declines_post_when_final_confirmation_is_no() {
-        let inspected = InspectedAck {
-            page: page(),
-            head: GitOid::parse(SHA_A).unwrap(),
-            local_head: None,
-        };
+        let inspected = InspectedAck::unchecked(GitOid::parse(SHA_A).unwrap());
         let mut input = Cursor::new("a\n\nn\n");
         let mut prompt = Vec::new();
         let mut out = Vec::new();
         let called = RefCell::new(false);
 
-        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |_| {
-            *called.borrow_mut() = true;
-            unreachable!("must not post without final confirmation")
-        });
+        let code = run_ack_inspected(
+            &page(),
+            &inspected,
+            &mut input,
+            &mut prompt,
+            &mut out,
+            |_| {
+                *called.borrow_mut() = true;
+                unreachable!("must not post without final confirmation")
+            },
+        );
 
         assert_eq!(code, ExitCode::FAILURE);
         assert!(!*called.borrow());
@@ -344,18 +335,19 @@ mod tests {
 
     #[test]
     fn rejects_oversized_stdin_line_without_unbounded_read() {
-        let inspected = InspectedAck {
-            page: page(),
-            head: GitOid::parse(SHA_A).unwrap(),
-            local_head: None,
-        };
+        let inspected = InspectedAck::unchecked(GitOid::parse(SHA_A).unwrap());
         let huge = format!("a\n{}", "x".repeat(INPUT_LINE_BYTES_MAX + 64));
         let mut input = Cursor::new(huge);
         let mut prompt = Vec::new();
         let mut out = Vec::new();
-        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |_| {
-            unreachable!("must not post on oversized input line")
-        });
+        let code = run_ack_inspected(
+            &page(),
+            &inspected,
+            &mut input,
+            &mut prompt,
+            &mut out,
+            |_| unreachable!("must not post on oversized input line"),
+        );
         assert_eq!(code, ExitCode::FAILURE);
         let shown = String::from_utf8(prompt).unwrap();
         assert!(shown.contains("exceeds"), "{shown}");
@@ -363,40 +355,37 @@ mod tests {
 
     #[test]
     fn aborts_before_posting_when_prompt_write_fails() {
-        let inspected = InspectedAck {
-            page: page(),
-            head: GitOid::parse(SHA_A).unwrap(),
-            local_head: None,
-        };
+        let inspected = InspectedAck::unchecked(GitOid::parse(SHA_A).unwrap());
         let mut input = Cursor::new("a\n\ny\n");
         let mut prompt = FailingWriter;
         let mut out = Vec::new();
-        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |_| {
-            unreachable!("must not post when prompt could not be written")
-        });
+        let code = run_ack_inspected(
+            &page(),
+            &inspected,
+            &mut input,
+            &mut prompt,
+            &mut out,
+            |_| unreachable!("must not post when prompt could not be written"),
+        );
         assert_eq!(code, ExitCode::FAILURE);
         assert_eq!(out, Vec::<u8>::new());
     }
 
     #[test]
     fn returns_failure_when_stdout_write_fails() {
-        let inspected = InspectedAck {
-            page: page(),
-            head: GitOid::parse(SHA_A).unwrap(),
-            local_head: None,
-        };
+        let inspected = InspectedAck::unchecked(GitOid::parse(SHA_A).unwrap());
         let mut input = Cursor::new("a\n\ny\n");
         let mut prompt = Vec::new();
         let mut out = FailingWriter;
         let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-101";
-        let code = run_ack_inspected(&inspected, &mut input, &mut prompt, &mut out, |sub| {
-            Ok(PostedAck {
-                page: sub.page().clone(),
-                kind: sub.kind(),
-                head: sub.head().clone(),
-                review_url: ReviewLink::parse(review_url).unwrap(),
-            })
-        });
+        let code = run_ack_inspected(
+            &page(),
+            &inspected,
+            &mut input,
+            &mut prompt,
+            &mut out,
+            |sub| Ok(ReviewLink::parse_for_pull(review_url, sub.page()).unwrap()),
+        );
         assert_eq!(code, ExitCode::FAILURE);
         let shown = String::from_utf8(prompt).unwrap();
         assert!(shown.contains("stdout does not write"), "{shown}");

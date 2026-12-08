@@ -34,7 +34,7 @@ use lune_protocol::git::GitStatus;
 use lune_protocol::github::{IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentUsage;
-use luned::ack::{AckKind, InspectedAck, PostedAck, Unposted};
+use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
 use luned::asks::Marked;
 use luned::changes::Unchanged;
@@ -343,13 +343,13 @@ pub enum Event {
     },
     AckInspected {
         number: AckId,
-        inspected: Result<InspectedAck, String>,
+        inspected: Result<CheckedWorktree, String>,
     },
     AckPosted {
         number: AckId,
         page: PullPage,
         kind: AckKind,
-        posted: Result<PostedAck, Unposted>,
+        posted: Result<ReviewLink, Unposted>,
     },
     Picker {
         number: u64,
@@ -2116,6 +2116,7 @@ pub struct App {
     ask_turns: Option<ask::TurnId>,
     issues: Option<IssueId>,
     acks: Option<AckId>,
+    posting_acks: HashMap<AckId, (Machine, PullPage)>,
     unfiled: issue::Kept,
     pickers: u64,
     inputs: u64,
@@ -3846,6 +3847,7 @@ impl App {
             ask_turns: None,
             issues: None,
             acks: None,
+            posting_acks: HashMap::new(),
             unfiled: issue::Kept::default(),
             pickers: 0,
             inputs: 0,
@@ -5365,10 +5367,11 @@ impl App {
                 kind,
                 posted,
             } => {
+                self.posting_acks.remove(&number);
                 let target = format!("{}{}", page.repository(), page.number());
                 match &posted {
-                    Ok(posted) => {
-                        let url = posted.review_url.url();
+                    Ok(review_url) => {
+                        let url = review_url.url();
                         log::say(&format!("ack: posted {kind} on {target}: {url}"));
                         self.sidebar
                             .notify(Level::Info, format!("posted {kind} on {target}: {url}"));
@@ -8860,6 +8863,18 @@ impl App {
     }
 
     fn open_ack(&mut self, on: Machine, page: PullPage, dir: Dir, now: SystemTime) {
+        if self.posting_acks.values().any(|(machine, posting_page)| {
+            machine == &on
+                && posting_page.same_repository(&page)
+                && posting_page.number() == page.number()
+        }) {
+            let target = format!("{}{}", page.repository(), page.number());
+            self.sidebar.notify(
+                Level::Warn,
+                format!("an ACK for {target} is already being posted"),
+            );
+            return;
+        }
         let number = self.next_ack();
         let (ack, inspecting) = Ack::new(number, on, page, dir);
         self.give(self.pane.side(), Some(Over::Ack(ack)), now);
@@ -8873,6 +8888,10 @@ impl App {
             None
         };
         if let Some(submitting) = submitting {
+            self.posting_acks.insert(
+                submitting.number(),
+                (submitting.on().clone(), submitting.page().clone()),
+            );
             self.queue_effect(Effect::PostAck(submitting));
         }
     }
@@ -21019,14 +21038,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
             other => panic!("expected Over::Ack, got {other:?}"),
         };
 
+        let moved = luned::ack::MovedHead::compare(remote.clone(), local).unwrap_err();
         app.apply_at(
             Event::AckInspected {
                 number: ack_id,
-                inspected: Ok(InspectedAck {
-                    page: page.clone(),
-                    head: remote.clone(),
-                    local_head: Some(local),
-                }),
+                inspected: Ok(CheckedWorktree::Moved(moved)),
             },
             now,
         );
@@ -21070,12 +21086,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 number: ack_id,
                 page: page.clone(),
                 kind: AckKind::UtAck,
-                posted: Ok(PostedAck {
-                    page,
-                    kind: AckKind::UtAck,
-                    head: remote,
-                    review_url: luned::ack::ReviewLink::parse(review_url).unwrap(),
-                }),
+                posted: Ok(ReviewLink::parse_for_pull(review_url, &page).unwrap()),
             },
             now,
         );
@@ -21084,5 +21095,60 @@ diff --git a/src/two.rs b/src/two.rs\n\
             Some(Clip::Excerpt(excerpt)) => assert_eq!(&*excerpt, review_url),
             other => panic!("expected yanked review link, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ack_overlay_refuses_second_open_while_post_is_in_flight() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let page = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
+        let dir = Dir::parse("/tmp/worktree").unwrap();
+        let sha =
+            lune_domain::flows::GitOid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+
+        app.open_ack(Machine::Local, page.clone(), dir.clone(), now.system);
+        let _ = app.take_effects();
+        let ack_id = match &app.over {
+            Some(Over::Ack(ack)) => ack.number(),
+            other => panic!("expected Over::Ack, got {other:?}"),
+        };
+        app.apply_at(
+            Event::AckInspected {
+                number: ack_id,
+                inspected: Ok(CheckedWorktree::Matched(sha)),
+            },
+            now,
+        );
+        let press = |code: KeyCode| Input::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(app.input(press(KeyCode::Enter), now));
+        assert!(matches!(
+            app.take_effects().as_slice(),
+            [Effect::PostAck(_)]
+        ));
+
+        assert!(app.input(press(KeyCode::Esc), now));
+        assert!(app.over.is_none());
+
+        app.open_ack(Machine::Local, page.clone(), dir.clone(), now.system);
+        assert!(app.over.is_none());
+        assert!(app.take_effects().is_empty());
+
+        let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-999";
+        app.apply_at(
+            Event::AckPosted {
+                number: ack_id,
+                page: page.clone(),
+                kind: AckKind::Ack,
+                posted: Ok(ReviewLink::parse_for_pull(review_url, &page).unwrap()),
+            },
+            now,
+        );
+
+        app.open_ack(Machine::Local, page, dir, now.system);
+        assert!(matches!(app.over, Some(Over::Ack(_))));
+        assert!(matches!(
+            app.take_effects().as_slice(),
+            [Effect::InspectAck(_)]
+        ));
     }
 }

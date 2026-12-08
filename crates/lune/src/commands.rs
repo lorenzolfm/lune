@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use clap::Subcommand;
 use lune_domain::mux::TerminalKey;
 use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::github::PullPage;
 use lune_protocol::unread::Unread;
 use lune_protocol::watch::HostVersion;
 use luned::api::projects::Held;
@@ -383,14 +384,16 @@ pub enum Command {
     Review {
         #[arg(
             long,
+            required = true,
             help = "Post an ACK (or utACK) COMMENT review with the pull request's current head commit"
         )]
         ack: bool,
         #[arg(
             value_name = "PR",
+            value_parser = luned::ack::parse_pull_link,
             help = "The pull request's GitHub link, with or without `https://`"
         )]
-        link: String,
+        link: PullPage,
     },
 }
 
@@ -505,7 +508,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
-        Command::Review { ack, link } => review_cli::run(link, *ack),
+        Command::Review { ack: _, link } => review_cli::run(link),
     }
 }
 

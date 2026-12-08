@@ -648,6 +648,7 @@ mod tests {
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
                 cloning: Arc::default(),
+                ack_posts: Arc::default(),
                 forwards,
             };
             let incoming = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
@@ -1394,6 +1395,7 @@ mod tests {
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                     hardware: Arc::default(),
                     cloning: Arc::default(),
+                    ack_posts: Arc::default(),
                     forwards,
                 }
             };
