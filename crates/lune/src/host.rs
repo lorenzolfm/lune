@@ -99,8 +99,8 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
-    self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder,
-    RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
+    self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place,
+    Reorder, RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
     SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
@@ -866,6 +866,13 @@ impl<'a> Holder<'a> {
             OpenHolder::DiffPanel(beneath) => Holder::DiffPanel(beneath),
         }
     }
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Navigated {
+    Shown,
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5742,8 +5749,9 @@ impl App {
             return false;
         }
         self.queue_effect(Effect::RaiseWindow(self.title.clone()));
-        self.go(&key.on, &Place::View(place), now);
-        self.enter_insert(now);
+        if let Navigated::Shown = self.go(&key.on, &Place::View(place), now) {
+            self.enter_insert(now);
+        }
         true
     }
 
@@ -5763,8 +5771,9 @@ impl App {
             return true;
         };
         self.queue_effect(Effect::RaiseWindow(self.title.clone()));
-        self.go(&going.on, &place, now);
-        self.enter_insert(now);
+        if let Navigated::Shown = self.go(&going.on, &place, now) {
+            self.enter_insert(now);
+        }
         true
     }
 
@@ -6766,7 +6775,7 @@ impl App {
         true
     }
 
-    fn show_making(&mut self, menu: MenuId, wall: SystemTime) {
+    fn show_making(&mut self, menu: MenuId, focus: MakingFocus, wall: SystemTime) {
         let making = self.sidebar.making(menu);
         let on = making.expect("lune shows a making there is").on().clone();
         if self.pane.right().and_then(Right::making) != Some(menu) {
@@ -6784,7 +6793,23 @@ impl App {
             "the sidebar marks the making lune shows"
         );
         self.seat(wall);
-        self.let_new_view_hold(wall);
+        match focus {
+            MakingFocus::KeepSidebar => {
+                self.give(SplitSide::Sidebar, None, wall);
+                assert_eq!(
+                    self.pane.side(),
+                    SplitSide::Sidebar,
+                    "sidebar ShowMaking keeps focus in the sidebar"
+                );
+                assert_eq!(
+                    self.mode(),
+                    statusbar::Mode::Normal,
+                    "sidebar ShowMaking keeps Normal mode"
+                );
+                self.sidebar.light_making(menu);
+            }
+            MakingFocus::TakeRight => self.let_new_view_hold(wall),
+        }
     }
 
     fn let_new_view_hold(&mut self, now: SystemTime) {
@@ -7599,20 +7624,39 @@ impl App {
                 self.clip_after(Clip::Excerpt(excerpt));
             }
             Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
-            Asked::Go { on, place } => {
-                self.go(&on, &place, wall);
-                self.enter_insert(wall);
-            }
-            Asked::Flash => self.open_flash(wall),
-            Asked::FlashGo { on, place, restore } => {
-                self.go(&on, &place, wall);
-                match restore {
-                    FlashReturn::Collapse => {
-                        self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
-                    }
-                    FlashReturn::Keep => self.enter_insert(wall),
+            Asked::Show { on, place } => {
+                let navigated = self.go(&on, &place, wall);
+                self.give(SplitSide::Sidebar, None, wall);
+                assert_eq!(
+                    self.pane.side(),
+                    SplitSide::Sidebar,
+                    "Asked::Show keeps focus in the sidebar"
+                );
+                assert_eq!(
+                    self.mode(),
+                    statusbar::Mode::Normal,
+                    "Asked::Show keeps Normal mode"
+                );
+                if let Navigated::Shown = navigated {
+                    self.sidebar.light_place(&on, &place, wall);
                 }
             }
+            Asked::Go { on, place } => {
+                if let Navigated::Shown = self.go(&on, &place, wall) {
+                    self.enter_insert(wall);
+                }
+            }
+            Asked::Flash => self.open_flash(wall),
+            Asked::FlashGo { on, place, restore } => match (self.go(&on, &place, wall), restore) {
+                (Navigated::Shown, FlashReturn::Collapse) => {
+                    self.give(SplitSide::Collapsed(ViewMode::Insert), None, wall);
+                }
+                (Navigated::Shown, FlashReturn::Keep) => self.enter_insert(wall),
+                (Navigated::Refused, FlashReturn::Collapse) => {
+                    self.give(SplitSide::Collapsed(ViewMode::Normal), None, wall);
+                }
+                (Navigated::Refused, FlashReturn::Keep) => {}
+            },
             Asked::FocusTile {
                 on,
                 worktree,
@@ -7747,8 +7791,9 @@ impl App {
                 prompt,
                 go,
             } => {
-                if let Some(place) = go {
-                    self.go(&on, &place, wall);
+                if let Some(place) = go
+                    && let Navigated::Shown = self.go(&on, &place, wall)
+                {
                     self.enter_insert(wall);
                 }
                 self.start_flow(on, worktree, mode, harness, prompt);
@@ -7778,7 +7823,7 @@ impl App {
                 self.queue_effect(Effect::Pull { menu, asking });
             }
             Asked::Making { menu, then } => {
-                self.show_making(menu, wall);
+                self.show_making(menu, MakingFocus::TakeRight, wall);
                 match then {
                     MakingFirst::Pull(asking) => self.queue_effect(Effect::Pull { menu, asking }),
                     MakingFirst::ResolveIssue { on, dir, number } => {
@@ -7866,7 +7911,7 @@ impl App {
             Asked::Checks { menu, on, page } => {
                 self.queue_effect(Effect::Checks { menu, on, page });
             }
-            Asked::ShowMaking(menu) => self.show_making(menu, wall),
+            Asked::ShowMaking { menu, focus } => self.show_making(menu, focus, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
                 let number = self.next_brief();
@@ -8490,10 +8535,14 @@ impl App {
             Picked::Nothing => {}
             Picked::Close => self.give(self.pane.side(), None, wall),
             Picked::KeepAgent(harness) => self.sidebar.keep_agent(harness),
-            Picked::Go { on, place } => {
-                self.go(&on, &place, wall);
-                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
-            }
+            Picked::Go { on, place } => match self.go(&on, &place, wall) {
+                Navigated::Shown => {
+                    self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+                }
+                Navigated::Refused => {
+                    self.give(self.pane.side(), None, wall);
+                }
+            },
             Picked::Add {
                 on,
                 project,
@@ -9064,12 +9113,14 @@ impl App {
         }
     }
 
-    fn go(&mut self, machine: &Machine, place: &Place, now: SystemTime) -> bool {
-        let gone = self.go_project(machine, place, now);
-        if let Err(why) = &gone {
-            self.sidebar.notify(Level::Error, why.clone());
+    fn go(&mut self, machine: &Machine, place: &Place, now: SystemTime) -> Navigated {
+        match self.go_project(machine, place, now) {
+            Ok(()) => Navigated::Shown,
+            Err(why) => {
+                self.sidebar.notify(Level::Error, why);
+                Navigated::Refused
+            }
         }
-        gone.is_ok()
     }
 
     fn go_project(
@@ -11187,7 +11238,13 @@ mod tests {
             panic!("a pull makes a worktree");
         };
         assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
-        app.follow(Asked::ShowMaking(menu), now);
+        app.follow(
+            Asked::ShowMaking {
+                menu,
+                focus: MakingFocus::TakeRight,
+            },
+            now,
+        );
         menu
     }
 
@@ -17005,6 +17062,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     fn terminal_laid(views: &[(u64, u32)], focused: u64) -> luned::Laid {
+        terminal_laid_for(100, views, focused)
+    }
+
+    fn terminal_laid_for(worktree: u64, views: &[(u64, u32)], focused: u64) -> luned::Laid {
         use luned::api::{show_request, show_response};
         let columns = u32::try_from(views.len() * 40).unwrap();
         let views = views
@@ -17028,7 +17089,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             })
             .collect();
         luned::Laid::heard(show_response::Laid {
-            worktree: 100,
+            worktree,
             size: Some(show_request::Size { columns, rows: 22 }),
             views,
             shown: Some(show_response::laid::Shown::Tiled(focused)),
@@ -18567,14 +18628,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Enter,
+            KeyCode::Char('i'),
             KeyModifiers::NONE,
             now,
         );
         assert_eq!(
             app.pane.side(),
             SplitSide::Session(ViewMode::Insert),
-            "Enter on the lit row returns straight back in Insert"
+            "i on the lit row returns straight back in Insert"
         );
         assert_eq!(
             app.viewed().and_then(Viewed::focused),
@@ -18784,14 +18845,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(
             &mut app,
             &mut terminal,
-            KeyCode::Enter,
+            KeyCode::Char('i'),
             KeyModifiers::NONE,
             now,
         );
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         assert!(
             app.home().is_some(),
-            "Enter from the landed project row returns to Home in Insert"
+            "i from the landed project row returns to Home in Insert"
         );
 
         app.go_worktree(&Machine::Local, worktree, None, now.system);
@@ -19827,5 +19888,915 @@ diff --git a/src/two.rs b/src/two.rs\n\
         reopened.listed(Ok(test_listed_remotes("origin", "lorenzolfm/lune")));
         let drafting = reopened.start_draft().unwrap();
         assert_eq!(drafting.words(), "initial words edited");
+    }
+
+    fn three_worktree_host() -> Host {
+        use luned::api::{self, projects};
+        let made_at = Some(prost_types::Timestamp::default());
+        let terminal = |id: u32, folder: &str| api::Terminal {
+            id: u64::from(id),
+            found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+            folder: folder.to_owned(),
+            command: Some("fish".to_owned()),
+            ..api::Terminal::default()
+        };
+        let worktree =
+            |id: u64, name: &str, folder: &str, terminals: Vec<api::Terminal>| api::Worktree {
+                id,
+                name: name.to_owned(),
+                folder: folder.to_owned(),
+                seen: Some(api::worktree::Seen::Unread(())),
+                terminals,
+                arranged: Some(api::Arrangement::Tabs.into()),
+                ..api::Worktree::default()
+            };
+        let project = api::Project {
+            id: 1,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![
+                    worktree(
+                        100,
+                        "main",
+                        "/w/lune/main",
+                        vec![terminal(1, "/w/lune/main")],
+                    ),
+                    worktree(
+                        200,
+                        "feat",
+                        "/w/lune/feat",
+                        vec![terminal(2, "/w/lune/feat"), terminal(3, "/w/lune/feat")],
+                    ),
+                    worktree(300, "empty", "/w/lune/empty", Vec::new()),
+                ],
+                listing: None,
+            })),
+        };
+        Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(projects::Kept {
+                    projects: vec![project],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        }
+    }
+
+    fn sidebar_row_y(app: &mut App, now: Moment, needle: &str) -> u16 {
+        let buffer = painted_buffer(app, 120, 24, now);
+        let sidebar = app.layout().sidebar;
+        (sidebar.y..sidebar.bottom())
+            .find(|&y| {
+                let row: String = (sidebar.x..sidebar.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.contains(needle)
+            })
+            .unwrap_or_else(|| panic!("row containing {needle:?} not drawn in sidebar"))
+    }
+
+    #[test]
+    fn sidebar_enter_and_click_show_row_and_keep_focus_in_sidebar_normal() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        let feat_worktree = WorktreeId::of(200).unwrap();
+        let empty_worktree = WorktreeId::of(300).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let main_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                main_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        app.give(SplitSide::Sidebar, None, now.system);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.viewed().map(Viewed::worktree),
+            Some(feat_worktree),
+            "Enter on feat view row shows feat on the right"
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar,
+            "Enter on view row keeps focus in the sidebar"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        let lit_after_first_view_enter = app.sidebar.lit_place().cloned();
+        assert!(
+            matches!(
+                lit_after_first_view_enter,
+                Some(Place::View(ref view)) if view.view() == ViewKey::terminal(2)
+            ),
+            "sidebar highlight stays on feat's first view row: {lit_after_first_view_enter:?}"
+        );
+
+        let feat_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                feat_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(200, &[(2, 2), (3, 3)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.sidebar.lit_place().cloned(), lit_after_first_view_enter);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar,
+            "Enter on a second view row keeps focus in the sidebar"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+            ),
+            "sidebar highlight stays on the chosen view row: {:?}",
+            app.sidebar.lit_place()
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.viewed().map(Viewed::worktree),
+            Some(empty_worktree),
+            "Enter on empty worktree row shows empty on the right"
+        );
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::Worktree(worktree)) if worktree.worktree == empty_worktree
+            ),
+            "sidebar highlight stays on the worktree row: {:?}",
+            app.sidebar.lit_place()
+        );
+
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let main_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                main_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        let feat_y = sidebar_row_y(&mut app, now, "feat");
+        let click_x = app.layout().sidebar.x + 8;
+        let view_3_y = feat_y + 2;
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: view_3_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: view_3_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(
+            app.viewed().map(Viewed::worktree),
+            Some(feat_worktree),
+            "clicking feat view row shows feat on the right"
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar,
+            "clicking a sidebar view row from Insert moves focus to sidebar in Normal"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+            ),
+            "clicking a view row lights the clicked view row: {:?}",
+            app.sidebar.lit_place()
+        );
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        let empty_y = sidebar_row_y(&mut app, now, "empty");
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(empty_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::Worktree(worktree)) if worktree.worktree == empty_worktree
+            ),
+            "clicking a worktree row lights the clicked worktree row: {:?}",
+            app.sidebar.lit_place()
+        );
+    }
+
+    #[test]
+    fn sidebar_i_and_a_show_row_and_enter_insert_or_locked() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        let feat_worktree = WorktreeId::of(200).unwrap();
+
+        for enter_key in [KeyCode::Char('i'), KeyCode::Char('a')] {
+            app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+            let shown = app.viewed().unwrap().number();
+            app.handle_at(
+                Event::Shown(
+                    shown,
+                    luned::Heard::Laid {
+                        laid: terminal_laid_for(100, &[(1, 1)], 1),
+                        heard: luned::Echoed::Unnumbered,
+                    },
+                ),
+                now,
+            );
+            app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+            app.give(SplitSide::Sidebar, None, now.system);
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char('j'),
+                KeyModifiers::NONE,
+                now,
+            );
+            press_key(&mut app, &mut terminal, enter_key, KeyModifiers::NONE, now);
+            assert_eq!(
+                app.viewed().map(Viewed::worktree),
+                Some(feat_worktree),
+                "{enter_key:?} on feat row shows feat on the right"
+            );
+            assert_eq!(
+                app.pane.side(),
+                SplitSide::Session(ViewMode::Insert),
+                "{enter_key:?} moves focus into the view"
+            );
+            assert_eq!(app.mode(), statusbar::Mode::Insert);
+        }
+
+        let feat_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                feat_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(200, &[(2, 2), (3, 3)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Locked);
+
+        for enter_key in [KeyCode::Char('i'), KeyCode::Char('a')] {
+            app.give(SplitSide::Sidebar, None, now.system);
+            assert_eq!(app.mode(), statusbar::Mode::Normal);
+            press_key(&mut app, &mut terminal, enter_key, KeyModifiers::NONE, now);
+            assert_eq!(
+                app.pane.side(),
+                SplitSide::Session(ViewMode::Insert),
+                "{enter_key:?} on locked view row focuses the view"
+            );
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Locked,
+                "{enter_key:?} on a locked view row enters Locked"
+            );
+        }
+
+        app.give(SplitSide::Sidebar, None, now.system);
+        let right = app.layout().views;
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: right.x + 2,
+                row: right.y + 2,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Locked,
+            "clicking the locked terminal itself still enters Locked"
+        );
+    }
+
+    #[test]
+    fn clicking_unfolded_worktree_row_lights_its_focused_view_once_laid() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        let feat_worktree = WorktreeId::of(200).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+
+        let feat_y = sidebar_row_y(&mut app, now, "feat");
+        let click_x = app.layout().sidebar.x + 8;
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: feat_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: feat_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        let feat_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                feat_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(200, &[(2, 2), (3, 3)], 3),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+            ),
+            "sidebar lights the worktree's focused view once laid: {:?}",
+            app.sidebar.lit_place()
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('i'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert_eq!(
+            app.viewed().and_then(Viewed::focused),
+            Some(ViewId::of(3).unwrap())
+        );
+    }
+
+    #[test]
+    fn asked_show_failure_keeps_sidebar_normal_without_lighting_failed_place() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        let empty_y = sidebar_row_y(&mut app, now, "empty");
+        let click_x = app.layout().sidebar.x + 8;
+
+        app.projected = Projected::default();
+
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(1)
+            ),
+            "failed Asked::Show from Insert does not light the failed row: {:?}",
+            app.sidebar.lit_place()
+        );
+
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: empty_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(1)
+            ),
+            "failed Asked::Show from sidebar Normal does not light the failed row: {:?}",
+            app.sidebar.lit_place()
+        );
+    }
+
+    #[test]
+    fn asked_go_failure_stays_in_sidebar_normal_instead_of_entering_insert_on_previous_view() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            now,
+        );
+        app.projected = Projected::default();
+
+        for key in [KeyCode::Char('i'), KeyCode::Char('a')] {
+            press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
+            assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+            assert_eq!(
+                app.pane.side(),
+                SplitSide::Sidebar,
+                "failed {key:?} keeps focus in sidebar"
+            );
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Normal,
+                "failed {key:?} does not enter Insert on the previous terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_enter_and_click_on_making_row_keep_focus_in_sidebar_normal() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+
+        let menu = start_test_pull(
+            &mut app,
+            "https://github.com/lorenzolfm/lune/pull/5",
+            menu::Pull::Worktree,
+            Origin::Sidebar,
+            now,
+        );
+        assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
+
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        app.give(SplitSide::Sidebar, None, now.system);
+
+        let making_y = sidebar_row_y(&mut app, now, "!5");
+        let click_x = app.layout().sidebar.x + 8;
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: making_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: making_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('G'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('i'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+    }
+
+    #[test]
+    fn search_enter_and_click_on_folded_seated_rows_unfold_and_light_chosen_row() {
+        use luned::api::{self, projects};
+        let made_at = Some(prost_types::Timestamp::default());
+        let terminal_row = |id: u32, folder: &str, command: &str| api::Terminal {
+            id: u64::from(id),
+            found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+            folder: folder.to_owned(),
+            command: Some(command.to_owned()),
+            ..api::Terminal::default()
+        };
+        let worktree_row =
+            |id: u64, name: &str, folder: &str, terminals: Vec<api::Terminal>| api::Worktree {
+                id,
+                name: name.to_owned(),
+                folder: folder.to_owned(),
+                seen: Some(api::worktree::Seen::Unread(())),
+                terminals,
+                arranged: Some(api::Arrangement::Tabs.into()),
+                ..api::Worktree::default()
+            };
+        let host = Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(projects::Kept {
+                    projects: vec![
+                        api::Project {
+                            id: 1,
+                            name: "lune".to_owned(),
+                            dir: "/w/lune".to_owned(),
+                            missing: false,
+                            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                                worktrees: vec![
+                                    worktree_row(
+                                        100,
+                                        "main",
+                                        "/w/lune/main",
+                                        vec![terminal_row(1, "/w/lune/main", "fish")],
+                                    ),
+                                    worktree_row(
+                                        200,
+                                        "feat",
+                                        "/w/lune/feat",
+                                        vec![
+                                            terminal_row(2, "/w/lune/feat", "alpha"),
+                                            terminal_row(3, "/w/lune/feat", "beta"),
+                                        ],
+                                    ),
+                                ],
+                                listing: None,
+                            })),
+                        },
+                        api::Project {
+                            id: 2,
+                            name: "other".to_owned(),
+                            dir: "/w/other".to_owned(),
+                            missing: false,
+                            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                                worktrees: vec![worktree_row(
+                                    400,
+                                    "feat-exact",
+                                    "/w/other/feat-exact",
+                                    vec![terminal_row(4, "/w/other/feat-exact", "zsh")],
+                                )],
+                                listing: None,
+                            })),
+                        },
+                    ],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        };
+
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        let main_worktree = WorktreeId::of(100).unwrap();
+        let feat_worktree = WorktreeId::of(200).unwrap();
+
+        app.go_worktree(&Machine::Local, feat_worktree, None, now.system);
+        let feat_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                feat_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(200, &[(2, 2), (3, 3)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        for key in [
+            KeyCode::Char('/'),
+            KeyCode::Char('b'),
+            KeyCode::Char('e'),
+            KeyCode::Char('t'),
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+        ] {
+            press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
+        }
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+            ),
+            "Enter on beta in search unfolds folded seated worktree and lights beta: {:?}",
+            app.sidebar.lit_place()
+        );
+        app.handle_at(
+            Event::Shown(
+                feat_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(200, &[(2, 2), (3, 3)], 3),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(3)
+            ),
+            "Laid keeps highlight on beta after folded-worktree search Enter: {:?}",
+            app.sidebar.lit_place()
+        );
+
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let main_shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                main_shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('k'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        for key in [
+            KeyCode::Char('/'),
+            KeyCode::Char('f'),
+            KeyCode::Char('e'),
+            KeyCode::Char('a'),
+            KeyCode::Char('t'),
+        ] {
+            press_key(&mut app, &mut terminal, key, KeyModifiers::NONE, now);
+        }
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::End,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.view() == ViewKey::terminal(4)
+            ),
+            "search highlight sits on other before clicking lune/feat: {:?}",
+            app.sidebar.lit_place()
+        );
+        let feat_y = sidebar_row_y(&mut app, now, "feat");
+        let click_x = app.layout().sidebar.x + 8;
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click_x,
+                row: feat_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: click_x,
+                row: feat_y,
+                modifiers: KeyModifiers::NONE,
+            })),
+            now,
+        );
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(
+            matches!(
+                app.sidebar.lit_place(),
+                Some(Place::View(view)) if view.worktree().worktree == feat_worktree
+            ),
+            "clicking feat under folded seated project unfolds it and lights inside feat: {:?}",
+            app.sidebar.lit_place()
+        );
     }
 }

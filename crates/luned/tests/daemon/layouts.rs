@@ -3200,7 +3200,7 @@ fn lune_shows_another_machine_s_worktree_types_there_and_opens_a_terminal_beside
     });
     let prompt = shell::PROMPT.trim_end();
     eventually("far's shell prompts", || window.shows(prompt).then_some(()));
-    window.send("echo typed-$((40 + 2))\r");
+    window.send("iecho typed-$((40 + 2))\r");
     eventually("far's terminal shows what was typed here", || {
         window.shows("typed-42").then_some(())
     });

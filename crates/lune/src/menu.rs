@@ -185,7 +185,7 @@ impl std::fmt::Display for Label {
     }
 }
 
-pub(crate) const MOVES: [(Label, &str); 12] = [
+pub(crate) const MOVES: [(Label, &str); 13] = [
     (Label::two('j', 'k'), "Next row, row before"),
     (SidebarChord::Go.label(), "First row"),
     (SidebarChord::Close.label(), "Close the view or worktree"),
@@ -194,7 +194,8 @@ pub(crate) const MOVES: [(Label, &str); 12] = [
     (Label::two('h', 'l'), "Fold, unfold"),
     (SidebarChord::Fold.label(), "Fold or unfold"),
     (Label::two('J', 'K'), "Move what v holds"),
-    (Label::code(KeyCode::Enter), "Go to the row"),
+    (Label::code(KeyCode::Enter), "Show the row (Normal)"),
+    (Label::two('i', 'a'), "Show and enter Insert"),
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
     (Label::code(KeyCode::Esc), "Cancel pending"),
@@ -275,6 +276,7 @@ pub enum Top {
     Flash,
     Shift(isize),
     Fold(bool),
+    Insert,
     Menu,
     AllKeys,
     Command(Command),
@@ -294,6 +296,7 @@ impl Top {
             'h' => Some(Top::Fold(true)),
             'l' => Some(Top::Fold(false)),
             FOLD_LEAD => Some(Top::Chord(SidebarChord::Fold)),
+            'i' | 'a' => Some(Top::Insert),
             SIDEBAR_MENU => Some(Top::Menu),
             ALL_KEYS => Some(Top::AllKeys),
             _ => None,
@@ -5662,6 +5665,10 @@ impl AllKeys {
                 does: "Normal on view to Insert (snaps to bottom)".to_owned(),
             },
             KeysRow {
+                keys: "i / a".to_owned(),
+                does: "Sidebar row to Insert (or Locked)".to_owned(),
+            },
+            KeysRow {
                 keys: format!("{window_prefix} h/j/k/l"),
                 does: "Move views or sidebar (Normal)".to_owned(),
             },
@@ -6655,7 +6662,8 @@ mod tests {
         assert_eq!(Top::of('o'), None);
         assert_eq!(Top::of('y'), None);
         assert_eq!(Top::of('V'), None);
-        assert_eq!(Top::of('a'), None);
+        assert_eq!(Top::of('i'), Some(Top::Insert));
+        assert_eq!(Top::of('a'), Some(Top::Insert));
         assert_eq!(Top::of('c'), None);
         assert_eq!(Top::of('r'), None);
         assert_eq!(Top::of('d'), Some(Top::Chord(SidebarChord::Close)));
