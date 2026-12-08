@@ -2044,3 +2044,185 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn a_step_with_a_report_stops_after_turn_one_and_records_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls_log = dir.path().join("calls.log");
+    let report_file = dir.path().join("report.json");
+    let failure_out = dir.path().join("failure.json");
+    let encoded_report = lune_domain::flows::StepReport::new(
+        lune_domain::flows::StepSaid::parse("gh login expired; run gh auth login").unwrap(),
+    )
+    .encoded();
+    let body = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-report\"}}'\n\
+         printf '%s' '{}' > \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Reported blocker and stopping.\"}}]}} }}'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n",
+        calls_log.display(),
+        encoded_report,
+        report_file.display(),
+    );
+    write_script(dir.path(), "claude", &body);
+
+    let output = step_command(dir.path(), "claude")
+        .arg("--report-file")
+        .arg(&report_file)
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "a reported step exits non-zero");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("reported: gh login expired; run gh auth login"),
+        "{stdout}"
+    );
+    let calls = fs::read_to_string(&calls_log).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "step must invoke harness only once:\n{calls}"
+    );
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert_eq!(
+        failure,
+        Some(StepFailure::reported("gh login expired; run gh auth login").unwrap())
+    );
+}
+
+#[test]
+fn a_corrupt_report_file_stops_after_turn_one_instead_of_running_turn_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls_log = dir.path().join("calls.log");
+    let report_file = dir.path().join("report.json");
+    let failure_out = dir.path().join("failure.json");
+    let body = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-corrupt\"}}'\n\
+         printf '%s' '{{\"said\":\"not a report\"}}' > \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n",
+        calls_log.display(),
+        report_file.display(),
+    );
+    write_script(dir.path(), "claude", &body);
+
+    let output = step_command(dir.path(), "claude")
+        .arg("--report-file")
+        .arg(&report_file)
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a corrupt or wrong-variant report file fails the step"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("unreadable step report"),
+        "step::run must not re-read and log duplicate stderr on an already-unreadable report:\n{stderr}"
+    );
+
+    let calls = fs::read_to_string(&calls_log).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "turn 2 must not run when report_file is corrupt:\n{calls}"
+    );
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert!(
+        matches!(&failure, Some(StepFailure::Said(said)) if said.as_str().contains("unreadable step report")),
+        "expected unreadable step report failure, got {failure:?}"
+    );
+}
+
+#[test]
+fn run_dir_and_stamp_derive_every_step_file_including_startup_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("flows-run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let stamp = lune_domain::flows::StepStamp::parse("42-7-1").unwrap();
+    let files = lune_domain::flows::StepFiles::in_run_dir(&run_dir, &stamp, true);
+    fs::write(&files.prompt, "Review this change.").unwrap();
+
+    let encoded_report = lune_domain::flows::StepReport::new(
+        lune_domain::flows::StepSaid::parse("blocked on credentials").unwrap(),
+    )
+    .encoded();
+    let body = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-run-dir\"}}'\n\
+         printf '%s' '{}' > \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Captured findings text.\"}}]}} }}'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n",
+        encoded_report,
+        files.report_file.display(),
+    );
+    write_script(dir.path(), "claude", &body);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .env("PATH", path_with_front(dir.path()))
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--stamp",
+            stamp.as_str(),
+            "--capture-text",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "reported step exits non-zero");
+    assert_eq!(
+        fs::read_to_string(&files.session_out).unwrap().trim(),
+        "sess-run-dir"
+    );
+    assert!(
+        fs::read_to_string(&files.output)
+            .unwrap()
+            .contains("Captured findings text.")
+    );
+    assert!(
+        fs::read_to_string(files.text_out.as_ref().unwrap())
+            .unwrap()
+            .contains("Captured findings text.")
+    );
+    assert_eq!(
+        luned::flows::store::read_step_failure(&files.failure_out).unwrap(),
+        Some(StepFailure::reported("blocked on credentials").unwrap())
+    );
+
+    let missing_stamp = lune_domain::flows::StepStamp::parse("42-7-2").unwrap();
+    let missing_files = lune_domain::flows::StepFiles::in_run_dir(&run_dir, &missing_stamp, false);
+    let startup_err = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .env("PATH", path_with_front(dir.path()))
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--stamp",
+            missing_stamp.as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!startup_err.status.success());
+    let failure = luned::flows::store::read_step_failure(&missing_files.failure_out).unwrap();
+    assert!(
+        matches!(&failure, Some(StepFailure::Said(_))),
+        "startup error must write failure-<stamp>.json inside --run-dir, got {failure:?}"
+    );
+}

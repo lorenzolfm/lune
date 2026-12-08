@@ -20,13 +20,13 @@ use lune_domain::flows::{
     AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
-    ReviewAuditOutcomes, ReviewContext, ReviewStage, SessionId, StepFailure, StepLimits,
-    StepLimitsUpdate, StepPromptText, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, step_and_skill,
+    ReportStepEffect, ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_STAMP_ENV, SessionId,
+    StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
+    TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
-use lune_protocol::env::MuxEnv;
+use lune_protocol::env::{MuxEnv, MuxEnvVar};
 use lune_protocol::github::PullPage;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -173,6 +173,13 @@ pub enum Command {
         update: StepLimitsUpdate,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
+    ReportStep {
+        worktree: WorktreeId,
+        folder: Rooted,
+        reason: StepSaid,
+        step_stamp: StepStamp,
+        answer: oneshot::Sender<Result<api::ReportFlowStepResponse, String>>,
+    },
     List {
         answer: oneshot::Sender<api::ListFlowsResponse>,
     },
@@ -189,6 +196,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StepRunFiles {
+    stamp: StepStamp,
     files: ops::StepFiles,
     prior_text_outs: Vec<PathBuf>,
     output_view: Option<ViewId>,
@@ -566,6 +574,7 @@ struct Opening {
     view_name: String,
     harness: FlowHarness,
     replaces: Option<ViewId>,
+    step_stamp: Option<StepStamp>,
 }
 
 struct UnattendedStep {
@@ -658,6 +667,7 @@ impl StepPrompt {
                 ops::StepLimitsRun::Continued,
             ),
         };
+        let with_report = ops::with_report_instruction(raw.as_str())?;
         let window = ops::StepClockWindow::of(now(), limits.timeout);
         if window.is_none() {
             log::say(
@@ -665,7 +675,7 @@ impl StepPrompt {
                  omitting UTC timestamps from step limits notice",
             );
         }
-        ops::with_step_limits(raw.as_str(), limits, window, run)
+        ops::with_step_limits(with_report.as_str(), limits, window, run)
     }
 }
 
@@ -680,7 +690,7 @@ impl OwnedStepRunner {
     fn fresh(
         harness: FlowHarness,
         store: &store::FlowStore,
-        stamp: &str,
+        stamp: &StepStamp,
     ) -> Result<OwnedStepRunner, String> {
         match harness {
             FlowHarness::ClaudeCode => Ok(OwnedStepRunner::ClaudeCode(None)),
@@ -1162,6 +1172,98 @@ impl Actor {
         Ok(summary_to_api(&summary))
     }
 
+    fn report_flow_step(
+        &mut self,
+        worktree: WorktreeId,
+        reason: &StepSaid,
+        step_stamp: &StepStamp,
+    ) -> Result<api::ReportFlowStepResponse, String> {
+        self.read_session_file_for(worktree);
+        if self
+            .step_files
+            .get(&worktree)
+            .is_none_or(|run| run.stamp != *step_stamp)
+        {
+            let why =
+                "step report does not match the currently running step on this flow".to_owned();
+            self.say(worktree, &format!("report refused: {why}"));
+            return Err(why);
+        }
+        let reported = match self.registry.report_step(worktree, reason.clone()) {
+            Ok(reported) => reported,
+            Err(why) => {
+                self.say(worktree, &format!("report refused: {why}"));
+                return Err(why);
+            }
+        };
+        if reported.effect == ReportStepEffect::Recorded {
+            let was_dirty = self.dirty;
+            let persist_error = if self.persist_blocked {
+                Some(
+                    "flows state cannot be saved until the unreadable flows file is moved"
+                        .to_owned(),
+                )
+            } else {
+                match self.store.save(&self.registry) {
+                    Ok(()) => {
+                        self.dirty = false;
+                        self.persist_failure = None;
+                        None
+                    }
+                    Err(why) => {
+                        if was_dirty {
+                            if self.persist_failure.as_ref() != Some(&why) {
+                                log::say(&format!("flows state not saved, retrying: {why}"));
+                            }
+                            self.persist_failure = Some(why.clone());
+                        }
+                        Some(format!("flows state not saved: {why}"))
+                    }
+                }
+            };
+            if let Some(why) = persist_error {
+                self.registry.revert_report_step(worktree);
+                self.dirty = was_dirty;
+                self.say(worktree, &format!("report not saved: {why}"));
+                return Err(why);
+            }
+            let report_file = self
+                .step_files
+                .get(&worktree)
+                .expect("a running unattended step has its step files tracked")
+                .files
+                .report_file
+                .clone();
+            if let Err(why) = store::write_step_report(&report_file, reason) {
+                self.registry.revert_report_step(worktree);
+                if let Err(revert_why) = self.store.save(&self.registry) {
+                    self.dirty = true;
+                    self.persist_failure = Some(revert_why);
+                }
+                let err = format!("step report file not written: {why}");
+                self.say(worktree, &err);
+                return Err(err);
+            }
+            self.say(
+                worktree,
+                &format!(
+                    "{} reported: {}",
+                    reported.step_name.as_str(),
+                    reason.as_str()
+                ),
+            );
+        }
+        let summary = self
+            .registry
+            .summary(worktree)
+            .expect("a flow whose running step just reported is active");
+        Ok(api::ReportFlowStepResponse {
+            flow: Some(summary_to_api(&summary)),
+            step_name: reported.step_name.as_str().to_owned(),
+            reason: reason.as_str().to_owned(),
+        })
+    }
+
     fn applied_control(
         &mut self,
         worktree: WorktreeId,
@@ -1379,6 +1481,23 @@ impl Actor {
                         Err(why)
                     }
                     Seen::Known => self.set_flow_limits(worktree, update),
+                };
+                let _caller_dropped = answer.send(result);
+            }
+            Command::ReportStep {
+                worktree,
+                folder,
+                reason,
+                step_stamp,
+                answer,
+            } => {
+                let result = match self.saw(worktree, folder) {
+                    Seen::Gone => {
+                        let why = unknown_worktree(worktree);
+                        self.say(worktree, &format!("report refused: {why}"));
+                        Err(why)
+                    }
+                    Seen::Known => self.report_flow_step(worktree, &reason, &step_stamp),
                 };
                 let _caller_dropped = answer.send(result);
             }
@@ -1815,6 +1934,7 @@ impl Actor {
                     view_name,
                     harness,
                     replaces,
+                    step_stamp: None,
                 };
                 self.spawn_open_terminal(
                     worktree, generation, report, None, opening, argv, worker_tx,
@@ -1899,6 +2019,7 @@ impl Actor {
                         view_name,
                         harness,
                         replaces,
+                        step_stamp: None,
                     },
                     work,
                     limits,
@@ -1930,6 +2051,7 @@ impl Actor {
                             view_name,
                             harness,
                             replaces,
+                            step_stamp: None,
                         },
                         work,
                         limits,
@@ -2356,14 +2478,7 @@ impl Actor {
                     .handle(worktree, FlowEvent::ViewOpenFailed { why });
             }
         };
-        let files = ops::StepFiles {
-            prompt: run_dir.join(format!("prompt-{stamp}.txt")),
-            session_out: run_dir.join(format!("session-{stamp}.id")),
-            failure_out: run_dir.join(format!("failure-{stamp}.json")),
-            stop: run_dir.join(format!("stop-{stamp}")),
-            output: run_dir.join(format!("output-{stamp}.txt")),
-            text_out: wants_text_out.then(|| run_dir.join(format!("text-{stamp}.md"))),
-        };
+        let files = ops::StepFiles::in_run_dir(&run_dir, &stamp, wants_text_out);
         let opening_line = match runner.resumed_session() {
             Some(session_id) => format!(
                 "step {} resumes session {}: lune _step runs {} until it prints nothing for {}s, \
@@ -2387,13 +2502,22 @@ impl Actor {
         };
         self.say(worktree, &opening_line);
         let run_files = StepRunFiles {
+            stamp: stamp.clone(),
             files: files.clone(),
             prior_text_outs,
             output_view: None,
         };
+        let opening = Opening {
+            step_stamp: Some(stamp.clone()),
+            ..opening
+        };
         assert!(
             files.transient().contains(&files.failure_out),
             "the step's failure file goes when its step files go"
+        );
+        assert!(
+            files.transient().contains(&files.report_file),
+            "the step's report file goes when its step files go"
         );
         assert!(self.step_files.insert(worktree, run_files).is_none());
         self.session_files
@@ -2412,7 +2536,9 @@ impl Actor {
                 &lune_bin,
                 runner.as_runner(),
                 &stage_label,
-                &files,
+                &run_dir,
+                &stamp,
+                wants_text_out,
                 limits,
                 access,
             )
@@ -2627,8 +2753,9 @@ impl Actor {
                     view_name,
                     harness,
                     replaces,
+                    step_stamp,
                 } = opening;
-                let env = match harness {
+                let mut env = match harness {
                     FlowHarness::Antigravity => match crate::agy_auth::resolve_for_step() {
                         Ok(env) => env,
                         Err(why) => {
@@ -2642,6 +2769,18 @@ impl Actor {
                     },
                     FlowHarness::ClaudeCode | FlowHarness::Pi => MuxEnv::new(),
                 };
+                if let Some(step_stamp) = step_stamp {
+                    let var = MuxEnvVar::parse(STEP_STAMP_ENV, step_stamp.as_str())
+                        .expect("step stamp env var is valid");
+                    if let Err(error) = env.try_push(var) {
+                        if let Some(view) = replaces {
+                            close_flow_view(&layouts, view);
+                        }
+                        return FlowEvent::ViewOpenFailed {
+                            why: format!("could not pass {STEP_STAMP_ENV}: {error}"),
+                        };
+                    }
+                }
                 let argv = match argv() {
                     Ok(argv) => argv,
                     Err(why) => {
@@ -3787,7 +3926,7 @@ mod tests {
 
         h.actor.handle_worker_done(earlier, &h.worker_tx);
         assert!(
-            matches!(h.phase(), FlowPhase::RunningStage(_)),
+            matches!(h.phase(), FlowPhase::OpeningInteractive { .. }),
             "the earlier flow's view is not the new flow's: {:?}",
             h.phase()
         );
@@ -3860,7 +3999,7 @@ mod tests {
             lune_waits::heard("the held view gives way", &h.closed),
             view(501)
         );
-        assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+        assert!(matches!(h.phase(), FlowPhase::OpeningInteractive { .. }));
     }
 
     #[test]
@@ -4133,10 +4272,19 @@ mod tests {
         let first_words = first_argv.words();
         assert!(!first_words.contains(&"--resume".to_owned()));
         assert!(!first_words.contains(&"--followup-file".to_owned()));
-        let first_prompt_path = first_words
-            .windows(2)
-            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
-            .expect("step argv has --prompt-file");
+        let prompt_path_of = |words: &[String]| {
+            let run_dir = words
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--run-dir").then_some(pair[1].as_str()))
+                .expect("step argv has --run-dir");
+            let stamp = words
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--stamp").then_some(pair[1].as_str()))
+                .expect("step argv has --stamp");
+            let stamp = StepStamp::parse(stamp).expect("step argv stamp is valid");
+            ops::StepFiles::in_run_dir(Path::new(run_dir), &stamp, false).prompt
+        };
+        let first_prompt_path = prompt_path_of(first_words);
         let first_prompt = fs::read_to_string(first_prompt_path).unwrap();
         assert!(
             first_prompt.contains("Fix the findings you agree with cleanly"),
@@ -4209,10 +4357,7 @@ mod tests {
             "{words:?}"
         );
         assert!(!words.contains(&"--followup-file".to_owned()), "{words:?}");
-        let resumed_prompt_path = words
-            .windows(2)
-            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
-            .expect("resumed step argv has --prompt-file");
+        let resumed_prompt_path = prompt_path_of(words);
         let resumed_prompt = fs::read_to_string(resumed_prompt_path).unwrap();
         assert!(
             resumed_prompt.contains("fix the findings you agree with cleanly"),
@@ -4623,6 +4768,14 @@ mod tests {
                 .map(|pair| pair[1].clone())
         }
 
+        fn prompt_of(argv: &Argv) -> String {
+            let run_dir = flag_value(argv, "--run-dir").expect("step argv has --run-dir");
+            let stamp = flag_value(argv, "--stamp").expect("step argv has --stamp");
+            let stamp = StepStamp::parse(&stamp).expect("step argv stamp is valid");
+            let path = ops::StepFiles::in_run_dir(Path::new(&run_dir), &stamp, false).prompt;
+            fs::read_to_string(path).unwrap()
+        }
+
         fn limits_notice(prompt: &str) -> &str {
             let (_, notice) = prompt
                 .rsplit_once("\n\nTime limits ")
@@ -4651,8 +4804,7 @@ mod tests {
             .unwrap();
         let implement_view = h.open_the_step();
         let implement_argv = lune_waits::heard("implement step opens", &h.opened_argv);
-        let implement_prompt =
-            fs::read_to_string(flag_value(&implement_argv, "--prompt-file").unwrap()).unwrap();
+        let implement_prompt = prompt_of(&implement_argv);
         assert!(
             implement_prompt.contains("Implement the widget"),
             "{implement_prompt}"
@@ -4683,8 +4835,7 @@ mod tests {
         h.actor.handle_worker_done(checked, &h.worker_tx);
         let review_view = h.open_the_step();
         let review_argv = lune_waits::heard("review skill step opens", &h.opened_argv);
-        let review_prompt =
-            fs::read_to_string(flag_value(&review_argv, "--prompt-file").unwrap()).unwrap();
+        let review_prompt = prompt_of(&review_argv);
         assert!(flag_value(&review_argv, "--followup-file").is_none());
         let review_notice = limits_notice(&review_prompt);
         assert!(review_notice.contains("45m"), "{review_notice}");
@@ -4722,8 +4873,7 @@ mod tests {
             .unwrap();
         let _continued_view = h.open_the_step();
         let continued_argv = lune_waits::heard("continued step opens", &h.opened_argv);
-        let continued_prompt =
-            fs::read_to_string(flag_value(&continued_argv, "--prompt-file").unwrap()).unwrap();
+        let continued_prompt = prompt_of(&continued_argv);
         let continued_notice = limits_notice(&continued_prompt);
         assert!(
             continued_notice.contains("2h left on the wall cap"),
@@ -4803,5 +4953,246 @@ mod tests {
             .text(FlowHarness::ClaudeCode, non_default, || started);
         let err = oversized.unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn every_unattended_step_prompt_names_lune_flow_report() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
+        let review_dir = scratch.path().join("review");
+        let pr =
+            lune_protocol::github::GitHubPullPage::parse("https://github.com/acme/widget/pull/42")
+                .unwrap();
+        let head = lune_domain::flows::GitOid::parse(&"a".repeat(40)).unwrap();
+        let review = ReviewContext::new(pr, head);
+        let limits = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(45 * 60).unwrap(),
+            lune_domain::flows::StepIdle::of(7 * 60).unwrap(),
+        );
+        let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
+
+        let implement_prompt = StepPrompt::ShipStage {
+            dir: dir.clone(),
+            stage: AgentStage::Implement {
+                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
+                    .unwrap(),
+            },
+            pr_url: None,
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            implement_prompt.as_str().contains("lune flow report"),
+            "{}",
+            implement_prompt.as_str()
+        );
+
+        let review_prompt = StepPrompt::ShipStage {
+            dir: dir.clone(),
+            stage: AgentStage::ReviewSkill {
+                skill: lune_domain::flows::FlowLabel::parse("skill", "tigerstyle").unwrap(),
+            },
+            pr_url: None,
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            review_prompt.as_str().contains("lune flow report"),
+            "{}",
+            review_prompt.as_str()
+        );
+
+        let audit_prompt = StepPrompt::ReviewStage {
+            dir: dir.clone(),
+            review: Box::new((review.clone(), review_dir.clone())),
+            stage: ReviewStage::Audit(ReviewArtifact::IllegalStates),
+            inputs: ReviewAuditOutcomes::default(),
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            audit_prompt.as_str().contains("lune flow report"),
+            "{}",
+            audit_prompt.as_str()
+        );
+
+        let triage_prompt = StepPrompt::ReviewStage {
+            dir: dir.clone(),
+            review: Box::new((review, review_dir)),
+            stage: ReviewStage::Triage,
+            inputs: ReviewAuditOutcomes::default(),
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            triage_prompt.as_str().contains("lune flow report"),
+            "{}",
+            triage_prompt.as_str()
+        );
+
+        let helper_prompt = StepPrompt::Helper("fix failing checks".to_owned())
+            .text(FlowHarness::ClaudeCode, limits, || started)
+            .unwrap();
+        assert!(
+            helper_prompt.as_str().contains("lune flow report"),
+            "{}",
+            helper_prompt.as_str()
+        );
+
+        let continue_prompt = StepPrompt::Continue("continue work".to_owned())
+            .text(FlowHarness::ClaudeCode, limits, || started)
+            .unwrap();
+        assert!(
+            continue_prompt.as_str().contains("lune flow report"),
+            "{}",
+            continue_prompt.as_str()
+        );
+
+        let interactive = ops::interactive_stage_argv(
+            &dir,
+            FlowHarness::ClaudeCode,
+            &AgentStage::Implement {
+                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
+                    .unwrap(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            !interactive
+                .words()
+                .iter()
+                .any(|word| word.contains("lune flow report")),
+            "interactive stages do not include the unattended report instruction: {:?}",
+            interactive.words()
+        );
+    }
+
+    #[test]
+    fn report_flow_step_records_report_file_pauses_on_exit_and_cleans_up_on_retry() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let (report_path, stamp) = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
+            .unwrap();
+        assert!(!report_path.exists());
+
+        let stale_stamp = store::step_stamp(std::process::id(), wt(1), 999);
+        assert!(
+            h.actor
+                .report_flow_step(
+                    wt(1),
+                    &StepSaid::parse("stale step report").unwrap(),
+                    &stale_stamp,
+                )
+                .is_err(),
+            "a report from a stale step stamp must be refused"
+        );
+        assert!(!report_path.exists());
+
+        h.actor.persist_blocked = true;
+        assert!(
+            h.actor
+                .report_flow_step(
+                    wt(1),
+                    &StepSaid::parse("blocked while unreadable").unwrap(),
+                    &stamp,
+                )
+                .is_err(),
+            "reporting while persistence is blocked must fail and revert"
+        );
+        assert!(!report_path.exists());
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed persistence must revert the in-memory report"
+        );
+        h.actor.persist_blocked = false;
+
+        let reason = StepSaid::parse("gh login expired").unwrap();
+        let response = h.actor.report_flow_step(wt(1), &reason, &stamp).unwrap();
+        assert_eq!(response.step_name, "tigerstyle");
+        assert_eq!(response.reason, "gh login expired");
+        assert_eq!(
+            response.flow.as_ref().and_then(|f| f.detail.as_deref()),
+            Some("tigerstyle reported: gh login expired")
+        );
+        assert_eq!(
+            store::read_step_report(&report_path).unwrap(),
+            Some(lune_domain::flows::StepReport::new(reason.clone()))
+        );
+        assert!(
+            h.actor.report_flow_step(wt(1), &reason, &stamp).is_ok(),
+            "repeating the exact same report is idempotent"
+        );
+        assert!(
+            h.actor
+                .report_flow_step(
+                    wt(1),
+                    &StepSaid::parse("conflicting second report").unwrap(),
+                    &stamp,
+                )
+                .is_err(),
+            "a conflicting second report on the same step must be refused"
+        );
+
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("expected paused flow, got {:?}", h.phase());
+        };
+        assert_eq!(paused.reason(), lune_domain::flows::PauseReason::StepFailed);
+        assert_eq!(
+            paused.detail(),
+            Some("tigerstyle reported: gh login expired")
+        );
+
+        h.actor
+            .control_flow(wt(1), FlowControl::RetryStep, &h.worker_tx)
+            .unwrap();
+        assert!(
+            !report_path.exists(),
+            "retrying the step removes the prior step's report file"
+        );
+    }
+
+    #[test]
+    fn report_flow_step_reverts_when_report_file_cannot_be_written() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _step_view = h.open_the_step();
+        let (report_path, stamp) = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
+            .unwrap();
+        fs::create_dir_all(&report_path).unwrap();
+
+        let err = h
+            .actor
+            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap(), &stamp)
+            .unwrap_err();
+        assert!(err.contains("step report file not written"), "{err}");
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed report file write must revert in-memory report"
+        );
+        let persisted = h.actor.store.load().unwrap();
+        assert!(
+            persisted.summary(wt(1)).unwrap().detail.is_none(),
+            "failed report file write must revert flows.json too"
+        );
+        fs::remove_dir(&report_path).unwrap();
     }
 }

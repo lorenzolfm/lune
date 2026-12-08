@@ -50,6 +50,7 @@ service Daemon {
   rpc StartReviewFlow(StartReviewFlowRequest) returns (FlowStateResponse);
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
   rpc SetFlowLimits(SetFlowLimitsRequest) returns (SetFlowLimitsResponse);
+  rpc ReportFlowStep(ReportFlowStepRequest) returns (ReportFlowStepResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
   rpc ListListeningPorts(ListListeningPortsRequest) returns (ListListeningPortsResponse);
@@ -1770,6 +1771,19 @@ message SetFlowLimitsRequest {
 
 message SetFlowLimitsResponse {
   FlowSummary flow = 1;
+}
+
+message ReportFlowStepRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  string reason = 3;
+  string step_stamp = 4;
+}
+
+message ReportFlowStepResponse {
+  FlowSummary flow = 1;
+  string step_name = 2;
+  string reason = 3;
 }
 
 message FlowStateResponse {

@@ -1305,3 +1305,136 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         status.contains("status: reviewed").then_some(status)
     });
 }
+
+#[test]
+fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (main, feat) = (clone.join("main"), clone.join("feat"));
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+
+    script(
+        &owned.host.bin().join("lune"),
+        &format!("exec '{}' \"$@\"\n", *LUNE),
+    );
+    let calls = scratch.join("calls.log");
+    let stamp_file = scratch.join("stage1.stamp");
+    let claude_script = format!(
+        "printf '%s\\n' \"$*\" | tr '\\n' ' ' >> '{calls}'\n\
+         printf '\\n' >> '{calls}'\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-report\"}}'\n\
+         test -n \"$LUNE_FLOW_STEP_STAMP\" || exit 97\n\
+         case \"$*\" in\n\
+           *tigerstyle*)\n\
+             old_stamp=$(cat '{stamp_file}')\n\
+             if LUNE_FLOW_STEP_STAMP=\"$old_stamp\" lune flow report \"stale report from stage 1\"; then\n\
+               exit 98\n\
+             fi\n\
+             if LUNE_FLOW_STEP_STAMP=\"\" lune flow report \"empty stamp bypass\"; then\n\
+               exit 96\n\
+             fi\n\
+             if env -u LUNE_FLOW_STEP_STAMP lune flow report \"unset stamp bypass\"; then\n\
+               exit 95\n\
+             fi\n\
+             lune flow report \"missing cargo clippy component\" || exit 99\n\
+             ;;\n\
+           *)\n\
+             printf '%s' \"$LUNE_FLOW_STEP_STAMP\" > '{stamp_file}'\n\
+             printf 'wip\\n' > dirty.txt\n\
+             lune flow report \"gh login expired; run gh auth login\" || exit 99\n\
+             ;;\n\
+         esac\n\
+         printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Reported blocker and stopping.\"}}]}} }}'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"blocked\"}}'\n",
+        calls = calls.display(),
+        stamp_file = stamp_file.display()
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+    let dir = feat.display().to_string();
+
+    said(&lune(
+        &owned.host,
+        &feat,
+        &["flow", "start", "--harness", "claude", "--prompt", "fix it"],
+    ));
+
+    let paused = eventually(
+        "implement pauses with the agent's report instead of dirty tree or no pull request",
+        || {
+            let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+            out.contains("status: step failed").then_some(out)
+        },
+    );
+    assert!(paused.contains("pause: step failed"), "{paused}");
+    assert!(
+        paused.contains("implement reported: gh login expired; run gh auth login"),
+        "{paused}"
+    );
+    assert!(
+        !paused.contains("uncommitted changes") && !paused.contains("no pull request"),
+        "report must supersede dirty tree and missing PR:\n{paused}"
+    );
+    assert!(paused.contains("session: sess-report"), "{paused}");
+
+    let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
+    assert!(
+        listed.contains("implement reported: gh login expired; run gh auth login"),
+        "{listed}"
+    );
+    let log = logged(&owned.host);
+    assert!(
+        log.contains(&format!(
+            "flow {dir}: implement reported: gh login expired; run gh auth login"
+        )),
+        "{log}"
+    );
+
+    let refused = lune(&owned.host, &feat, &["flow", "report", "too late"]);
+    assert!(
+        !refused.status.success(),
+        "reporting without LUNE_FLOW_STEP_STAMP must be refused"
+    );
+    let stage1_stamp = fs::read_to_string(&stamp_file).unwrap();
+    let mut paused_report = owned.host.vars().command(&LUNE);
+    luned::local_git(&mut paused_report);
+    let refused_paused = paused_report
+        .current_dir(&feat)
+        .env(lune_domain::flows::STEP_STAMP_ENV, &stage1_stamp)
+        .args(["flow", "report", "too late"])
+        .output()
+        .unwrap();
+    assert!(
+        !refused_paused.status.success(),
+        "reporting on a paused flow with its prior stamp must be refused"
+    );
+
+    said(&lune(&owned.host, &feat, &["flow", "skip"]));
+    let review_paused = eventually("tigerstyle pauses after turn 1 with its report", || {
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        (out.contains("stage: 2/5 tigerstyle") && out.contains("status: step failed"))
+            .then_some(out)
+    });
+    assert!(
+        review_paused.contains("tigerstyle reported: missing cargo clippy component"),
+        "{review_paused}"
+    );
+    let recorded = fs::read_to_string(&calls).unwrap();
+    let tiger_calls = recorded
+        .lines()
+        .filter(|line| line.contains("tigerstyle"))
+        .count();
+    assert_eq!(
+        tiger_calls, 1,
+        "turn 2 of tigerstyle must not run after reporting in turn 1:\n{recorded}"
+    );
+    assert!(
+        recorded.contains("lune flow report"),
+        "the step prompt must name lune flow report:\n{recorded}"
+    );
+
+    said(&lune(&owned.host, &feat, &["flow", "abort"]));
+}

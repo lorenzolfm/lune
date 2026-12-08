@@ -230,15 +230,16 @@ pub enum Command {
         #[arg(
             value_enum,
             help = "Action: status, list, start, advance, auto, pause, resume, retry, skip, \
-                    takeover, dismiss, limit, or abort"
+                    takeover, dismiss, limit, report, or abort"
         )]
         action: Option<flow::Action>,
         #[arg(
             value_name = "ARG",
-            num_args = 0..=2,
-            help = "For `lune flow limit`: `<SECS>`, `<DIR> <SECS>`, or `<DIR>` with `--timeout-secs`/`--idle-secs`"
+            num_args = 0..,
+            help = "For `lune flow limit`: `<SECS>`, `<DIR> <SECS>`, or `<DIR>` with \
+                    `--timeout-secs`/`--idle-secs`. For `lune flow report`: `\"<WHY>\"`"
         )]
-        limit: Vec<String>,
+        positional: Vec<String>,
         #[arg(
             long,
             value_name = "DIR",
@@ -505,7 +506,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         ),
         Command::Flow {
             action,
-            limit,
+            positional,
             dir,
             prompt,
             flow,
@@ -516,7 +517,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         } => flow::run(
             &flow::Args {
                 action: *action,
-                limit: limit.clone(),
+                positional: positional.clone(),
                 dir: dir.clone(),
                 prompt: prompt.clone(),
                 flow: flow.clone(),

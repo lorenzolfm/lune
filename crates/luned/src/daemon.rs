@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{FlowEntry, StepLimitsUpdate};
+use lune_domain::flows::{FlowEntry, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
     AskedFolder, CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName,
@@ -66,10 +66,10 @@ use crate::api::{
     MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
     PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse, PrunesRequest,
     PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartReviewFlowRequest,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    WaitingRequest, WaitingResponse,
+    ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
+    SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, ShowResponse,
+    StartFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse,
+    TunnelFromClient, TunnelFromServer, WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -2309,6 +2309,48 @@ impl Daemon for Host {
         Ok(Response::new(SetFlowLimitsResponse {
             flow: Some(updated),
         }))
+    }
+
+    async fn report_flow_step(
+        &self,
+        request: Request<ReportFlowStepRequest>,
+    ) -> Result<Response<ReportFlowStepResponse>, Status> {
+        let ReportFlowStepRequest {
+            on,
+            worktree,
+            reason,
+            step_stamp,
+        } = request.into_inner();
+        let worktree_id = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let parsed_reason = StepSaid::parse(&reason).map_err(InvalidRequest::new)?;
+        let parsed_stamp = StepStamp::parse(&step_stamp).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .report_flow_step(ReportFlowStepRequest {
+                    on: None,
+                    worktree,
+                    reason: parsed_reason.as_str().to_owned(),
+                    step_stamp: parsed_stamp.as_str().to_owned(),
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let response = blocking(move || -> Result<_, DaemonError> {
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            let result = flows::ask(&flows, |answer| flows::Command::ReportStep {
+                worktree: worktree_id,
+                folder,
+                reason: parsed_reason,
+                step_stamp: parsed_stamp,
+                answer,
+            })?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
     }
 
     async fn list_flows(

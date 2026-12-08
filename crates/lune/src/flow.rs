@@ -11,7 +11,7 @@ use lune_domain::rows::{FlowRow, Project};
 use lune_protocol::github::GitHubPullPage;
 use luned::api::{
     ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
-    SetFlowLimitsRequest,
+    ReportFlowStepRequest, SetFlowLimitsRequest,
 };
 
 use crate::agents;
@@ -36,12 +36,13 @@ pub enum Action {
     Takeover,
     Dismiss,
     Limit,
+    Report,
     Abort,
 }
 
 pub struct Args {
     pub action: Option<Action>,
-    pub limit: Vec<String>,
+    pub positional: Vec<String>,
     pub dir: Option<PathBuf>,
     pub prompt: Option<String>,
     pub flow: Option<String>,
@@ -74,6 +75,10 @@ enum ResolvedAction<'a> {
         dir: Option<PathBuf>,
         update: flows::StepLimitsUpdate,
     },
+    Report {
+        dir: Option<&'a Path>,
+        reason: flows::StepSaid,
+    },
 }
 
 pub fn run(args: &Args, folder: &Path) -> ExitCode {
@@ -102,6 +107,9 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         ResolvedAction::Limit { dir, update } => {
             set_limits(&tasks, &daemon, folder, dir.as_deref(), update)
         }
+        ResolvedAction::Report { dir, reason } => {
+            report_step(&tasks, &daemon, folder, dir, &reason)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -124,10 +132,24 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             "--prompt, --flow, --interactive and --harness apply to `lune flow start`".to_owned(),
         );
     }
-    if !matches!(action, Action::Limit)
-        && (!args.limit.is_empty() || args.timeout_secs.is_some() || args.idle_secs.is_some())
-    {
-        return Err("<SECS>, --timeout-secs and --idle-secs apply to `lune flow limit`".to_owned());
+    match action {
+        Action::Limit => {}
+        _ => {
+            if args.timeout_secs.is_some() || args.idle_secs.is_some() {
+                return Err("--timeout-secs and --idle-secs apply to `lune flow limit`".to_owned());
+            }
+        }
+    }
+    match action {
+        Action::Limit | Action::Report => {}
+        _ => {
+            if !args.positional.is_empty() {
+                return Err(
+                    "positional arguments apply only to `lune flow limit` and `lune flow report`"
+                        .to_owned(),
+                );
+            }
+        }
     }
     let dir = args.dir.as_deref();
     let resolved = match action {
@@ -185,6 +207,18 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             let (dir, update) = parse_limit_args(args)?;
             ResolvedAction::Limit { dir, update }
         }
+        Action::Report => {
+            if args.positional.is_empty() {
+                return Err(
+                    "`lune flow report` needs a reason, e.g. `lune flow report \"<why>\"`"
+                        .to_owned(),
+                );
+            }
+            let joined = args.positional.join(" ");
+            let reason = flows::StepSaid::parse(&joined)
+                .map_err(|_| "`lune flow report` needs a non-empty reason".to_owned())?;
+            ResolvedAction::Report { dir, reason }
+        }
         Action::Abort => ResolvedAction::Control {
             dir,
             control: FlowControl::Abort,
@@ -199,7 +233,7 @@ fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUp
             .map_err(|_| format!("{raw:?} is not a number of seconds"))
     };
     let has_flag_limit = args.timeout_secs.is_some() || args.idle_secs.is_some();
-    let (dir, positional_timeout) = match args.limit.as_slice() {
+    let (dir, positional_timeout) = match args.positional.as_slice() {
         [] => (args.dir.clone(), None),
         [one] => match one.parse::<u64>() {
             Ok(secs) => (args.dir.clone(), Some(secs)),
@@ -503,6 +537,72 @@ fn set_limits(
     Ok(())
 }
 
+fn parse_step_stamp_env(raw: Result<String, env::VarError>) -> Result<flows::StepStamp, String> {
+    let raw = match raw {
+        Ok(raw) => raw,
+        Err(env::VarError::NotPresent) => {
+            return Err(format!(
+                "`lune flow report` only runs inside an unattended flow step ({} is not set)",
+                flows::STEP_STAMP_ENV
+            ));
+        }
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(format!("{} is not valid UTF-8", flows::STEP_STAMP_ENV));
+        }
+    };
+    flows::StepStamp::parse(&raw).map_err(|why| format!("invalid {}: {why}", flows::STEP_STAMP_ENV))
+}
+
+fn report_step(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    folder: &Path,
+    dir: Option<&Path>,
+    reason: &flows::StepSaid,
+) -> Result<(), String> {
+    let step_stamp = parse_step_stamp_env(env::var(flows::STEP_STAMP_ENV))?;
+    let projects = worktrees::kept(folder)?;
+    let worktree = resolve_worktree(&projects, dir)?;
+    let folders = Folders::of(&projects);
+    let request = ReportFlowStepRequest {
+        on: None,
+        worktree: worktree.get(),
+        reason: reason.as_str().to_owned(),
+        step_stamp: step_stamp.as_str().to_owned(),
+    };
+    let response = tasks
+        .block_on(daemon.report_flow_step(luned::ANSWER, request))
+        .map_err(|unasked| unasked.said(None))?;
+    let summary = response
+        .flow
+        .as_ref()
+        .ok_or_else(|| "luned recorded the step report without returning the flow".to_owned())?;
+    let flow = ListedFlow::of(summary)?;
+    if flow.worktree != worktree {
+        return Err(format!(
+            "luned recorded the step report for worktree {}, not {worktree}",
+            flow.worktree
+        ));
+    }
+    if response.step_name.trim().is_empty() {
+        return Err("luned recorded the step report without naming the step".to_owned());
+    }
+    if response.reason != reason.as_str() {
+        return Err(format!(
+            "luned recorded {:?}, not {:?}",
+            response.reason,
+            reason.as_str()
+        ));
+    }
+    println!(
+        "reported on {} ({}): {}",
+        folders.named(worktree),
+        response.step_name,
+        response.reason
+    );
+    Ok(())
+}
+
 fn fetch_list(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
@@ -667,7 +767,7 @@ mod tests {
     ) -> Args {
         Args {
             action: Some(Action::Limit),
-            limit: limit.iter().map(|s| (*s).to_owned()).collect(),
+            positional: limit.iter().map(|s| (*s).to_owned()).collect(),
             dir: dir.map(PathBuf::from),
             prompt: None,
             flow: None,
@@ -729,7 +829,7 @@ mod tests {
     fn resolve_action_refuses_dir_for_list_and_carries_start_fields() {
         let list_with_dir = Args {
             action: Some(Action::List),
-            limit: Vec::new(),
+            positional: Vec::new(),
             dir: Some(PathBuf::from("/wt")),
             prompt: None,
             flow: None,
@@ -742,7 +842,7 @@ mod tests {
 
         let start_args = Args {
             action: Some(Action::Start),
-            limit: Vec::new(),
+            positional: Vec::new(),
             dir: Some(PathBuf::from("/wt")),
             prompt: Some("fix bug".to_owned()),
             flow: Some("quick".to_owned()),
@@ -759,5 +859,66 @@ mod tests {
         assert_eq!(resolved.harness, Some(StepHarness::Pi));
         assert_eq!(resolved.flow_name, Some("quick"));
         assert_eq!(resolved.prompt, Some("fix bug"));
+    }
+
+    #[test]
+    fn resolve_action_parses_report_and_refuses_blank_or_stray_args() {
+        let report = |positional: &[&str], dir: Option<&str>| Args {
+            action: Some(Action::Report),
+            positional: positional.iter().map(|s| (*s).to_owned()).collect(),
+            dir: dir.map(PathBuf::from),
+            prompt: None,
+            flow: None,
+            interactive: false,
+            harness: None,
+            timeout_secs: None,
+            idle_secs: None,
+        };
+
+        let with_dir = report(&["gh login expired"], Some("/wt"));
+        let ResolvedAction::Report { dir, reason } = resolve_action(&with_dir).unwrap() else {
+            panic!("expected ResolvedAction::Report");
+        };
+        assert_eq!(dir, Some(Path::new("/wt")));
+        assert_eq!(reason.as_str(), "gh login expired");
+
+        let multi_word = report(&["missing", "tool:", "protoc"], None);
+        let ResolvedAction::Report { dir, reason } = resolve_action(&multi_word).unwrap() else {
+            panic!("expected ResolvedAction::Report");
+        };
+        assert_eq!(dir, None);
+        assert_eq!(reason.as_str(), "missing tool: protoc");
+
+        assert!(resolve_action(&report(&[], None)).is_err());
+        assert!(resolve_action(&report(&["   \n\t "], None)).is_err());
+
+        let mut report_with_limit_flag = report(&["blocked"], None);
+        report_with_limit_flag.timeout_secs = Some(60);
+        assert!(resolve_action(&report_with_limit_flag).is_err());
+
+        let status_with_extra = Args {
+            action: Some(Action::Status),
+            positional: vec!["unexpected".to_owned()],
+            dir: None,
+            prompt: None,
+            flow: None,
+            interactive: false,
+            harness: None,
+            timeout_secs: None,
+            idle_secs: None,
+        };
+        assert!(resolve_action(&status_with_extra).is_err());
+
+        assert!(parse_step_stamp_env(Err(env::VarError::NotPresent)).is_err());
+        assert!(
+            parse_step_stamp_env(Err(env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad"
+            ))))
+            .is_err()
+        );
+        assert!(parse_step_stamp_env(Ok(String::new())).is_err());
+        assert!(parse_step_stamp_env(Ok("not-a-stamp".to_owned())).is_err());
+        let valid = parse_step_stamp_env(Ok("42-7-3".to_owned())).unwrap();
+        assert_eq!(valid.as_str(), "42-7-3");
     }
 }
