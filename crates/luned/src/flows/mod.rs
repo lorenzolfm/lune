@@ -4012,12 +4012,12 @@ mod tests {
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
         let snapshot = ops::snapshot_of_pulled(pulled);
         assert_eq!(
-            (
-                snapshot.pending_checks,
-                snapshot.failed_checks,
-                snapshot.passed_checks,
-            ),
-            (0, 0, 2)
+            snapshot.checks,
+            Some(lune_protocol::github::Checks {
+                pending: 0,
+                failed: 0,
+                passed: 2,
+            })
         );
         let seen = worker_done(
             &h,
@@ -4030,6 +4030,63 @@ mod tests {
         assert!(
             matches!(h.phase(), FlowPhase::Landing(LandState::Merging { .. })),
             "flow goes ahead to merge instead of stopping on the superseded failure: {:?}",
+            h.phase()
+        );
+    }
+
+    #[test]
+    fn an_unreadable_check_rollup_pauses_instead_of_merging_unattended() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let head = "1".repeat(40);
+        let pushed = worker_done(
+            &h,
+            FlowEvent::PushFinished {
+                result: Ok(GitOid::parse(&head).unwrap()),
+                now_secs: 10,
+            },
+        );
+        h.actor.handle_worker_done(pushed, &h.worker_tx);
+        let viewed = serde_json::json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/lorenzolfm/lune/pull/994",
+            "baseRefName": "main",
+            "headRefName": "issue-994",
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "completedAt": "not-a-timestamp",
+                    "conclusion": "FAILURE",
+                    "name": "test",
+                    "startedAt": "not-a-timestamp",
+                    "status": "COMPLETED",
+                    "workflowName": "ci"
+                }
+            ]
+        });
+        let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
+        let snapshot = ops::snapshot_of_pulled(pulled);
+        assert_eq!(snapshot.checks, None);
+        let seen = worker_done(
+            &h,
+            FlowEvent::PrSnapshot {
+                snapshot,
+                now_secs: 100,
+            },
+        );
+        h.actor.handle_worker_done(seen, &h.worker_tx);
+        assert!(
+            matches!(
+                h.phase(),
+                FlowPhase::Paused(paused)
+                    if paused.reason() == lune_domain::flows::PauseReason::ChecksFetchFailed
+            ),
+            "unreadable rollup pauses instead of merging: {:?}",
             h.phase()
         );
     }
