@@ -197,6 +197,11 @@ const _: () = assert!(
 
 const PROJECT: usize = 3;
 
+const _: () = assert!(
+    PROJECT == flash::GUTTER_WIDTH,
+    "a folded project's flash badge replaces its gutter without shifting its name"
+);
+
 const NAME_KEPT: usize = 12;
 
 const LONG: Duration = Duration::from_secs(1);
@@ -1878,22 +1883,101 @@ impl Known {
     }
 }
 
-fn flash_target_id(row: &Row) -> Option<flash::TargetId> {
-    match row {
-        Row::Project {
-            machine,
-            project,
-            under: Under::Folded(_),
-            ..
-        } => Some(flash::TargetId::Project(machine.clone(), project.id())),
-        Row::Worktree { machine, place, .. } => {
-            Some(flash::TargetId::Worktree(machine.clone(), place.worktree))
+enum FlashRow<'a> {
+    Project {
+        on: &'a Machine,
+        project: &'a ProjectRow,
+    },
+    Worktree {
+        on: &'a Machine,
+        place: &'a WorktreePlace,
+        name: &'a str,
+    },
+    View {
+        on: &'a Machine,
+        place: &'a ViewPlace,
+        view: ViewId,
+        name: &'a str,
+    },
+}
+
+impl<'a> FlashRow<'a> {
+    fn of(row: &'a Row) -> Option<Self> {
+        match row {
+            Row::Project {
+                machine,
+                project,
+                under: Under::Folded(_),
+                ..
+            } => Some(FlashRow::Project {
+                on: machine,
+                project,
+            }),
+            Row::Worktree {
+                machine,
+                place,
+                named,
+                ..
+            } => Some(FlashRow::Worktree {
+                on: machine,
+                place,
+                name: named.name(),
+            }),
+            Row::View {
+                machine,
+                place,
+                view_id,
+                label,
+                ..
+            } => Some(FlashRow::View {
+                on: machine,
+                place,
+                view: *view_id,
+                name: label,
+            }),
+            Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Sleeping { .. }
+            | Row::Making { .. } => None,
         }
-        Row::View {
-            machine, view_id, ..
-        } => Some(flash::TargetId::View(machine.clone(), *view_id)),
-        Row::Machine { .. } | Row::Project { .. } | Row::Sleeping { .. } | Row::Making { .. } => {
-            None
+    }
+
+    fn id(&self) -> flash::TargetId {
+        match self {
+            FlashRow::Project { on, project } => {
+                flash::TargetId::Project((*on).clone(), project.id())
+            }
+            FlashRow::Worktree { on, place, .. } => {
+                flash::TargetId::Worktree((*on).clone(), place.worktree)
+            }
+            FlashRow::View { on, view, .. } => flash::TargetId::View((*on).clone(), *view),
+        }
+    }
+
+    fn name(&self) -> &'a str {
+        match self {
+            FlashRow::Project { project, .. } => project.listed().name.as_str(),
+            FlashRow::Worktree { name, .. } | FlashRow::View { name, .. } => name,
+        }
+    }
+
+    fn land(&self) -> flash::LandTarget {
+        match self {
+            FlashRow::Project { on, project } => flash::LandTarget::Project {
+                on: (*on).clone(),
+                project: project.id(),
+            },
+            FlashRow::Worktree { on, place, .. } => flash::LandTarget::Worktree {
+                on: (*on).clone(),
+                place: (*place).clone(),
+            },
+            FlashRow::View {
+                on, place, view, ..
+            } => flash::LandTarget::SidebarView {
+                on: (*on).clone(),
+                place: (*place).clone(),
+                view: *view,
+            },
         }
     }
 }
@@ -6543,17 +6627,26 @@ impl SidebarState {
             Folding::Project(project) => (Fold::Project(&machine, project), project_of(spot)),
             Folding::Worktree(worktree) => (Fold::Worktree(&machine, worktree), spot.worktree()),
         };
-        match self.folds.set(fold, folded) {
+        if !folded {
+            self.unfold(fold, now);
+            return;
+        }
+        match self.folds.set(fold, true) {
             FoldSet::Unchanged | FoldSet::SharingLost => return,
             FoldSet::Changed => {}
         }
-        if folded {
-            match row {
-                Some(row) => self.light(row),
-                None => self.lit = None,
-            }
+        match row {
+            Some(row) => self.light(row),
+            None => self.lit = None,
         }
         self.rebuild(now);
+    }
+
+    fn unfold(&mut self, fold: Fold<'_>, now: SystemTime) {
+        match self.folds.set(fold, false) {
+            FoldSet::Unchanged | FoldSet::SharingLost => {}
+            FoldSet::Changed => self.rebuild(now),
+        }
     }
 
     fn key_from(&mut self, key: &KeyEvent, now: Moment, came: Came) -> Asked {
@@ -8834,77 +8927,30 @@ impl SidebarState {
                 } else {
                     flash::TieOrder::Below(placed.at)
                 };
-                let target = match placed.row {
-                    Row::Project {
-                        machine,
-                        project,
-                        under: Under::Folded(_),
-                        ..
-                    } => Some(flash::Target {
-                        name: project.listed().name.as_str().to_owned(),
-                        distance,
-                        tie,
-                        land: flash::LandTarget::Project {
-                            on: machine.clone(),
-                            project: project.id(),
-                        },
-                    }),
-                    Row::Worktree {
-                        machine,
-                        place,
-                        named,
-                        ..
-                    } => Some(flash::Target {
-                        name: named.name().to_owned(),
-                        distance,
-                        tie,
-                        land: flash::LandTarget::Worktree {
-                            on: machine.clone(),
-                            place: place.clone(),
-                        },
-                    }),
-                    Row::View {
-                        machine,
-                        place,
-                        view_id,
-                        label,
-                        ..
-                    } => {
+                let Some(flash_row) = FlashRow::of(placed.row) else {
+                    continue;
+                };
+                let (distance, tie) = match flash_row {
+                    FlashRow::View { on, view, .. } => {
                         let tile_index = tiles
                             .as_slice()
                             .iter()
-                            .position(|tile| &tile.machine == machine && tile.view == *view_id);
-                        let (view_distance, view_tie) = match tile_index {
+                            .position(|tile| &tile.machine == on && tile.view == view);
+                        match tile_index {
                             Some(_) if distance == 0 => (0, tie),
                             Some(tile_index) => (0, flash::TieOrder::Tile(tile_index)),
                             None => (distance, tie),
-                        };
-                        Some(flash::Target {
-                            name: label.clone(),
-                            distance: view_distance,
-                            tie: view_tie,
-                            land: flash::LandTarget::SidebarView {
-                                on: machine.clone(),
-                                place: place.clone(),
-                                view: *view_id,
-                            },
-                        })
+                        }
                     }
-                    Row::Machine { .. }
-                    | Row::Project { .. }
-                    | Row::Sleeping { .. }
-                    | Row::Making { .. } => None,
+                    FlashRow::Project { .. } | FlashRow::Worktree { .. } => (distance, tie),
                 };
-                assert_eq!(
-                    target.as_ref().map(flash::Target::id),
-                    flash_target_id(placed.row),
-                    "a row is labelled under the id it is drawn with"
-                );
-                let Some(target) = target else {
-                    continue;
-                };
-                let pushed = targets.push(target);
-                if let Row::Project { .. } = placed.row {
+                let pushed = targets.push(flash::Target {
+                    name: flash_row.name().to_owned(),
+                    distance,
+                    tie,
+                    land: flash_row.land(),
+                });
+                if let FlashRow::Project { .. } = flash_row {
                     assert!(pushed, "a folded project is listed once per machine");
                 }
             }
@@ -8940,7 +8986,7 @@ impl SidebarState {
                 self.light_flash_target(&target);
                 match (mode, target) {
                     (flash::LandMode::Open, flash::LandTarget::Project { on, project }) => {
-                        self.unfold_landed(&on, project, now);
+                        self.unfold(Fold::Project(&on, project), now);
                         Asked::FlashEnded(restore)
                     }
                     (flash::LandMode::Open, flash::LandTarget::Worktree { on, place }) => {
@@ -8979,27 +9025,6 @@ impl SidebarState {
                     if machine == on && shown.id() == project
             )
         })
-    }
-
-    fn unfold_landed(&mut self, on: &Machine, project: ProjectId, now: SystemTime) {
-        let Some(at) = self.project_row_of(on, project) else {
-            return;
-        };
-        let spot = self.rows[at].spot();
-        assert!(
-            matches!(
-                &spot,
-                Spot::Local(Place::Session(listed)) | Spot::Remote(_, Place::Session(listed))
-                    if listed.project() == project
-            ),
-            "a landed project unfolds from its own row"
-        );
-        assert_eq!(
-            spot.machine(),
-            *on,
-            "a landed project unfolds on its machine"
-        );
-        self.set_fold(&spot, Folding::Project(project), false, now);
     }
 
     fn light_flash_target(&mut self, target: &flash::LandTarget) {
@@ -9647,8 +9672,8 @@ impl SidebarState {
             };
             let on = lit.as_ref().filter(lights);
             let background = on.map(|(_, _, background)| *background);
-            let row_flash = self.flash().map(|session| match flash_target_id(row) {
-                Some(id) => session.row_lookup(&id),
+            let row_flash = self.flash().map(|session| match FlashRow::of(row) {
+                Some(flash_row) => session.row_lookup(&flash_row.id()),
                 None => flash::RowLookup::Dimmed,
             });
             let RowLines {
@@ -11340,11 +11365,6 @@ fn row_lines(
                     Span::raw(" "),
                 ],
             };
-            assert_eq!(
-                spans.iter().map(Span::width).sum::<usize>(),
-                PROJECT,
-                "a project's gutter takes the cells its name starts after"
-            );
             spans.extend(name);
             spans.push(Span::raw(" ".repeat(gap)));
             let mut spinner_visible = false;
