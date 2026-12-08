@@ -1458,6 +1458,13 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn report_flow_step(
+            &self,
+            _: Request<api::ReportFlowStepRequest>,
+        ) -> Result<Response<api::ReportFlowStepResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn list_flows(
             &self,
             _: Request<api::ListFlowsRequest>,

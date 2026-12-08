@@ -21,10 +21,11 @@ use crate::api::{
     ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
     ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, OpenForwardRequest,
     OpenForwardResponse, PasteRequest, PostPullAckRequest, PruneRequest, PrunesRequest,
-    ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-    SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    WaitingRequest, WaitingResponse,
+    ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse,
+    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, StartFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, WaitingRequest,
+    WaitingResponse,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -414,6 +415,13 @@ impl Daemon for OverTailnet {
         request: Request<SetFlowLimitsRequest>,
     ) -> Result<Response<SetFlowLimitsResponse>, Status> {
         Daemon::set_flow_limits(&*self.0, request).await
+    }
+
+    async fn report_flow_step(
+        &self,
+        request: Request<ReportFlowStepRequest>,
+    ) -> Result<Response<ReportFlowStepResponse>, Status> {
+        Daemon::report_flow_step(&*self.0, request).await
     }
 
     async fn list_flows(
@@ -1307,6 +1315,12 @@ mod tests {
                 &self,
                 _: Request<SetFlowLimitsRequest>,
             ) -> Result<Response<SetFlowLimitsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn report_flow_step(
+                &self,
+                _: Request<api::ReportFlowStepRequest>,
+            ) -> Result<Response<api::ReportFlowStepResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_flows(

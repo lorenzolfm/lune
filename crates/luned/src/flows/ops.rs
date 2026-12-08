@@ -34,7 +34,11 @@ use crate::rebases::{self, Came};
 
 const MERGE_LIMIT: Duration = Duration::from_mins(2);
 
-pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
+pub const STEP_FILES_TRANSIENT_MAX: usize = 6;
+
+pub const REPORT_BLOCKER_CLAUSE: &str = "If you can't finish for a reason you can't fix \
+    (such as an expired `gh` login, a missing tool, or an unreachable service), run \
+    `lune flow report \"<why>\"` and stop.";
 
 pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 
@@ -75,17 +79,27 @@ const _: () = assert!(REVIEW_START_GH_LIMIT.as_secs() <= github::LIMIT.as_secs()
 const _: () = assert!(TRIAGE_PROMPT_ARGV_BYTES_MAX > 0);
 const _: () = assert!(STEP_LIMITS_NOTICE_BYTES_MAX > 0);
 const _: () = assert!(
-    TRIAGE_PROMPT_ARGV_BYTES_MAX + STEP_LIMITS_SEPARATOR.len() + STEP_LIMITS_NOTICE_BYTES_MAX
+    TRIAGE_PROMPT_ARGV_BYTES_MAX
+        + "\n\n".len()
+        + REPORT_BLOCKER_CLAUSE.len()
+        + STEP_LIMITS_SEPARATOR.len()
+        + STEP_LIMITS_NOTICE_BYTES_MAX
         <= STEP_PROMPT_BYTES_MAX
 );
 const _: () = assert!(
-    TRIAGE_PROMPT_ARGV_BYTES_MAX + STEP_LIMITS_SEPARATOR.len() + STEP_LIMITS_NOTICE_BYTES_MAX
+    TRIAGE_PROMPT_ARGV_BYTES_MAX
+        + "\n\n".len()
+        + REPORT_BLOCKER_CLAUSE.len()
+        + STEP_LIMITS_SEPARATOR.len()
+        + STEP_LIMITS_NOTICE_BYTES_MAX
         < 128 * 1024
 );
 const _: () = assert!(
     PROMPT_BYTES_MAX
         + "\n\n".len()
         + IMPLEMENT_SUFFIX.len()
+        + "\n\n".len()
+        + REPORT_BLOCKER_CLAUSE.len()
         + STEP_LIMITS_SEPARATOR.len()
         + STEP_LIMITS_NOTICE_BYTES_MAX
         <= STEP_PROMPT_BYTES_MAX
@@ -1721,6 +1735,16 @@ pub fn pr_scope(dir: &Dir, pr_url: Option<&str>) -> String {
     }
 }
 
+#[must_use]
+pub fn with_report_instruction(prompt: &str) -> String {
+    assert!(!prompt.trim().is_empty(), "step prompt is non-empty");
+    if prompt.ends_with('\n') {
+        format!("{prompt}\n{REPORT_BLOCKER_CLAUSE}")
+    } else {
+        format!("{prompt}\n\n{REPORT_BLOCKER_CLAUSE}")
+    }
+}
+
 pub fn stage_prompt(
     dir: &Dir,
     harness: FlowHarness,
@@ -1917,6 +1941,7 @@ pub struct StepFiles {
     pub prompt: PathBuf,
     pub session_out: PathBuf,
     pub failure_out: PathBuf,
+    pub report_file: PathBuf,
     pub stop: PathBuf,
     pub output: PathBuf,
     pub text_out: Option<PathBuf>,
@@ -1929,6 +1954,7 @@ impl StepFiles {
         files.push(self.prompt.clone());
         files.push(self.session_out.clone());
         files.push(self.failure_out.clone());
+        files.push(self.report_file.clone());
         files.push(self.output.clone());
         if let Some(text_out) = &self.text_out {
             files.push(text_out.clone());
@@ -2000,6 +2026,8 @@ pub fn unattended_step_argv(
         path(&files.session_out)?,
         "--failure-out".to_owned(),
         path(&files.failure_out)?,
+        "--report-file".to_owned(),
+        path(&files.report_file)?,
         "--stop-file".to_owned(),
         path(&files.stop)?,
         "--output-file".to_owned(),
@@ -2053,6 +2081,7 @@ mod tests {
             prompt: PathBuf::from("/tmp/prompt.txt"),
             session_out: PathBuf::from("/tmp/session.id"),
             failure_out: PathBuf::from("/tmp/failure.json"),
+            report_file: PathBuf::from("/tmp/report.json"),
             stop: PathBuf::from("/tmp/stop"),
             output: PathBuf::from("/tmp/output.txt"),
             text_out: None,

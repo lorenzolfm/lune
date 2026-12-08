@@ -16,9 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_PROMPT_BYTES_MAX,
-    STEP_SAID_NOTHING, STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN,
-    SessionId, StepFailure,
+    STEP_FAILURE_BYTES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN,
+    STEP_PROMPT_BYTES_MAX, STEP_SAID_NOTHING, STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX,
+    STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure, StepSaid,
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
@@ -259,6 +259,8 @@ pub(crate) struct StepArgs {
     #[arg(long, value_name = "PATH")]
     failure_out: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
+    report_file: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
     stop_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     output_file: Option<PathBuf>,
@@ -354,6 +356,7 @@ enum Unfinished {
     },
     Auth(String),
     Said(String),
+    Reported(StepSaid),
 }
 
 impl Unfinished {
@@ -368,6 +371,7 @@ impl Unfinished {
             }),
             Unfinished::Auth(why) => Some(StepFailure::auth(why)),
             Unfinished::Said(why) => Some(StepFailure::said(why)),
+            Unfinished::Reported(why) => Some(StepFailure::Reported(why.clone())),
         }
     }
 }
@@ -381,6 +385,7 @@ impl fmt::Display for Unfinished {
             Unfinished::StoppedByFlow(why) | Unfinished::Auth(why) | Unfinished::Said(why) => {
                 f.write_str(why)
             }
+            Unfinished::Reported(why) => f.write_str(why.as_str()),
             Unfinished::TimedOut(limit_secs) => StepFailure::TimedOut {
                 limit_secs: *limit_secs,
             }
@@ -418,12 +423,24 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
     let result = execute(&step, &stopping, &mut renderer);
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(unfinished) => {
+        Err(mut unfinished) => {
+            if !matches!(
+                unfinished,
+                Unfinished::StoppedByFlow(_) | Unfinished::Reported(_)
+            ) && let Some(reported) = read_reported(step.report_file)
+            {
+                unfinished = Unfinished::Reported(reported);
+            }
             let failure = unfinished.failure();
             if let Some(failure) = &failure {
                 leave_failure(args.failure_out.as_deref(), failure);
             }
-            renderer.note(&format!("\nerror: {unfinished}"));
+            let label = if matches!(unfinished, Unfinished::Reported(_)) {
+                "reported"
+            } else {
+                "error"
+            };
+            renderer.note(&format!("\n{label}: {unfinished}"));
             let status =
                 failure.map_or_else(|| unfinished.to_string(), |failure| failure.to_string());
             renderer.raw(&osc_7501_error(
@@ -490,6 +507,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         stage,
         prompt,
         session,
+        report_file: args.report_file.as_deref(),
         timeout_secs,
         deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
@@ -558,6 +576,19 @@ fn read_prompt(source: PromptSource<'_>) -> Result<Prompt, String> {
 
 fn read_file_bounded(path: &Path, limit: usize) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    read_opened_bounded(file, path, limit)
+}
+
+fn read_optional_bounded(path: &Path, limit: usize) -> Result<Option<String>, String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    read_opened_bounded(file, path, limit).map(Some)
+}
+
+fn read_opened_bounded(file: fs::File, path: &Path, limit: usize) -> Result<String, String> {
     let cap = u64::try_from(limit).expect("usize fits u64");
     let mut bytes = Vec::new();
     file.take(cap + 1)
@@ -660,11 +691,41 @@ fn parse_step_session(
     })
 }
 
+fn read_reported(path: Option<&Path>) -> Option<StepSaid> {
+    let path = path?;
+    let text = match read_optional_bounded(path, STEP_FAILURE_BYTES_MAX) {
+        Ok(Some(text)) => text,
+        Ok(None) => return None,
+        Err(why) => {
+            eprintln!("lune _step: unreadable step report: {why}");
+            return None;
+        }
+    };
+    match StepFailure::decode(&text) {
+        Ok(StepFailure::Reported(said)) => Some(said),
+        Ok(other) => {
+            eprintln!(
+                "lune _step: unexpected step report {}: {other}",
+                path.display()
+            );
+            None
+        }
+        Err(why) => {
+            eprintln!(
+                "lune _step: unreadable step report {}: {why}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 struct StepPlan<'a> {
     target: StepTarget,
     stage: &'a str,
     prompt: Prompt,
     session: StepSession<'a>,
+    report_file: Option<&'a Path>,
     timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
@@ -690,6 +751,9 @@ fn execute(
         guard
             .verify_worktree_unchanged()
             .map_err(Unfinished::Said)?;
+    }
+    if let Some(reported) = read_reported(step.report_file) {
+        return Err(Unfinished::Reported(reported));
     }
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
@@ -2894,6 +2958,7 @@ mod tests {
             resume_session: None,
             session_out: None,
             failure_out: None,
+            report_file: None,
             stop_file: None,
             output_file: None,
             text_out: None,
@@ -2967,6 +3032,7 @@ mod tests {
                 id: pi_id,
                 out: InitialSessionOut::Fixed(&session_out),
             },
+            report_file: None,
             timeout_secs: NonZeroU64::new(TIMEOUT_SECS_DEFAULT).unwrap(),
             deadline: Instant::now() + Duration::from_secs(TIMEOUT_SECS_DEFAULT),
             idle_secs: NonZeroU64::new(IDLE_SECS_DEFAULT).unwrap(),

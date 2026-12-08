@@ -46,7 +46,7 @@ lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy>] <PR link>
 lune review --ack <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -91,7 +91,9 @@ lune info
   step limits without aborting it, and `resume` uses the new limits. After a
   timeout with a captured session, `resume` continues the same session while
   `retry` starts the stage over. After `takeover`, `resume` checks the stage and
-  moves on instead of rerunning it. Each step runs in a
+  moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
+  records why the step is blocked so the flow pauses with that reason when the step ends.
+  Each step runs in a
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
   on. `past steps:` lists how to resume each passed step's agent session from

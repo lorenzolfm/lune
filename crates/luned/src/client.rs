@@ -1129,6 +1129,17 @@ impl Shared {
         .await
     }
 
+    pub async fn report_flow_step(
+        &self,
+        answer: Answer,
+        request: api::ReportFlowStepRequest,
+    ) -> Result<api::ReportFlowStepResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.report_flow_step(request).await
+        })
+        .await
+    }
+
     pub async fn list_flows(
         &self,
         answer: Answer,
@@ -2493,6 +2504,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::SetFlowLimitsRequest>,
         ) -> Result<GrpcResponse<api::SetFlowLimitsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn report_flow_step(
+            &self,
+            _: GrpcRequest<api::ReportFlowStepRequest>,
+        ) -> Result<GrpcResponse<api::ReportFlowStepResponse>, Status> {
             Err(unserved())
         }
 

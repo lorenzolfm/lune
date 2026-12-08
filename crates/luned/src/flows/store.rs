@@ -30,7 +30,7 @@ const FILE_BYTES_MAX: usize = 4 * 1024 * 1024;
 const RUN_FILES_MAX: usize = 4096;
 
 const _: () = assert!(FILE_BYTES_MAX > 0);
-const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 6);
+const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * (super::ops::STEP_FILES_TRANSIENT_MAX + 1));
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 
 struct StoreDirs {
@@ -307,6 +307,29 @@ pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
     StepFailure::decode(&text)
         .map(Some)
         .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+pub fn write_step_report(path: &Path, encoded: &str) -> Result<(), String> {
+    assert!(!encoded.is_empty(), "a step report is non-empty");
+    assert!(
+        encoded.len() <= STEP_FAILURE_BYTES_MAX,
+        "a step report fits the step failure bound"
+    );
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(encoded.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result.map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {

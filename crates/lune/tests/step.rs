@@ -2044,3 +2044,50 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn a_step_with_a_report_stops_after_turn_one_and_records_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls_log = dir.path().join("calls.log");
+    let report_file = dir.path().join("report.json");
+    let failure_out = dir.path().join("failure.json");
+    let encoded_report = StepFailure::reported("gh login expired; run gh auth login").encoded();
+    let body = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-report\"}}'\n\
+         printf '%s' '{}' > \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Reported blocker and stopping.\"}}]}} }}'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n",
+        calls_log.display(),
+        encoded_report,
+        report_file.display(),
+    );
+    write_script(dir.path(), "claude", &body);
+
+    let output = step_command(dir.path(), "claude")
+        .arg("--report-file")
+        .arg(&report_file)
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "a reported step exits non-zero");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("reported: gh login expired; run gh auth login"),
+        "{stdout}"
+    );
+    let calls = fs::read_to_string(&calls_log).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "step must invoke harness only once:\n{calls}"
+    );
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert_eq!(
+        failure,
+        Some(StepFailure::reported("gh login expired; run gh auth login"))
+    );
+}

@@ -173,6 +173,12 @@ pub enum Command {
         update: StepLimitsUpdate,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
+    ReportStep {
+        worktree: WorktreeId,
+        folder: Rooted,
+        reason: StepSaid,
+        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
     List {
         answer: oneshot::Sender<api::ListFlowsResponse>,
     },
@@ -445,6 +451,7 @@ impl Actor {
             steps_opened_count: 0,
             session_files: BTreeMap::new(),
             failure_files: BTreeMap::new(),
+            report_files: BTreeMap::new(),
             delivered_sessions: BTreeMap::new(),
             step_files: BTreeMap::new(),
             stop_files: BTreeMap::new(),
@@ -539,6 +546,7 @@ struct Actor {
     steps_opened_count: u64,
     session_files: BTreeMap<WorktreeId, PathBuf>,
     failure_files: BTreeMap<WorktreeId, PathBuf>,
+    report_files: BTreeMap<WorktreeId, PathBuf>,
     delivered_sessions: BTreeMap<WorktreeId, SessionId>,
     step_files: BTreeMap<WorktreeId, StepRunFiles>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
@@ -658,6 +666,7 @@ impl StepPrompt {
                 ops::StepLimitsRun::Continued,
             ),
         };
+        let with_report = ops::with_report_instruction(raw.as_str());
         let window = ops::StepClockWindow::of(now(), limits.timeout);
         if window.is_none() {
             log::say(
@@ -665,7 +674,7 @@ impl StepPrompt {
                  omitting UTC timestamps from step limits notice",
             );
         }
-        ops::with_step_limits(raw.as_str(), limits, window, run)
+        ops::with_step_limits(&with_report, limits, window, run)
     }
 }
 
@@ -894,6 +903,7 @@ impl Actor {
     fn cleanup_step_files(&mut self, worktree: WorktreeId) {
         self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
+        self.report_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
             store::remove_run_files(&files.prior_text_outs);
@@ -904,6 +914,7 @@ impl Actor {
     fn cleanup_step_files_keeping_text(&mut self, worktree: WorktreeId) -> Vec<PathBuf> {
         self.session_files.remove(&worktree);
         self.failure_files.remove(&worktree);
+        self.report_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         let Some(files) = self.step_files.remove(&worktree) else {
             return Vec::new();
@@ -1162,6 +1173,38 @@ impl Actor {
         Ok(summary_to_api(&summary))
     }
 
+    fn report_flow_step(
+        &mut self,
+        worktree: WorktreeId,
+        reason: StepSaid,
+    ) -> Result<api::FlowSummary, String> {
+        self.read_session_file_for(worktree);
+        let step_name = match self.registry.report_step(worktree, reason.clone()) {
+            Ok(step_name) => step_name,
+            Err(why) => {
+                self.say(worktree, &format!("report refused: {why}"));
+                return Err(why);
+            }
+        };
+        self.dirty = true;
+        self.say(
+            worktree,
+            &format!("{step_name} reported: {}", reason.as_str()),
+        );
+        if let Some(path) = self.report_files.get(&worktree) {
+            let encoded = StepFailure::Reported(reason).encoded();
+            if let Err(why) = store::write_step_report(path, &encoded) {
+                self.say(worktree, &format!("step report file not written: {why}"));
+            }
+        }
+        self.flush_dirty();
+        let summary = self
+            .registry
+            .summary(worktree)
+            .expect("a flow whose running step just reported is active");
+        Ok(summary_to_api(&summary))
+    }
+
     fn applied_control(
         &mut self,
         worktree: WorktreeId,
@@ -1382,6 +1425,22 @@ impl Actor {
                 };
                 let _caller_dropped = answer.send(result);
             }
+            Command::ReportStep {
+                worktree,
+                folder,
+                reason,
+                answer,
+            } => {
+                let result = match self.saw(worktree, folder) {
+                    Seen::Gone => {
+                        let why = unknown_worktree(worktree);
+                        self.say(worktree, &format!("report refused: {why}"));
+                        Err(why)
+                    }
+                    Seen::Known => self.report_flow_step(worktree, reason),
+                };
+                let _caller_dropped = answer.send(result);
+            }
             Command::List { answer } => {
                 self.config = config::load();
                 let flows = self
@@ -1434,6 +1493,7 @@ impl Actor {
                 self.generations.retain(|id, _| worktrees.holds(*id));
                 self.session_files.retain(|id, _| worktrees.holds(*id));
                 self.failure_files.retain(|id, _| worktrees.holds(*id));
+                self.report_files.retain(|id, _| worktrees.holds(*id));
                 self.last_pr_poll.retain(|id, _| worktrees.holds(*id));
                 self.pr_poll_in_flight.retain(|id, _| worktrees.holds(*id));
                 if self.registry.len() != before {
@@ -1781,6 +1841,7 @@ impl Actor {
                 replaces,
             } => {
                 self.failure_files.remove(&worktree);
+                self.report_files.remove(&worktree);
                 self.say(
                     worktree,
                     &format!(
@@ -2360,6 +2421,7 @@ impl Actor {
             prompt: run_dir.join(format!("prompt-{stamp}.txt")),
             session_out: run_dir.join(format!("session-{stamp}.id")),
             failure_out: run_dir.join(format!("failure-{stamp}.json")),
+            report_file: run_dir.join(format!("report-{stamp}.json")),
             stop: run_dir.join(format!("stop-{stamp}")),
             output: run_dir.join(format!("output-{stamp}.txt")),
             text_out: wants_text_out.then(|| run_dir.join(format!("text-{stamp}.md"))),
@@ -2395,11 +2457,17 @@ impl Actor {
             files.transient().contains(&files.failure_out),
             "the step's failure file goes when its step files go"
         );
+        assert!(
+            files.transient().contains(&files.report_file),
+            "the step's report file goes when its step files go"
+        );
         assert!(self.step_files.insert(worktree, run_files).is_none());
         self.session_files
             .insert(worktree, files.session_out.clone());
         self.failure_files
             .insert(worktree, files.failure_out.clone());
+        self.report_files
+            .insert(worktree, files.report_file.clone());
         self.stop_files.insert(worktree, files.stop.clone());
         let lune_bin = ops::lune_binary();
         let generation = self.current_generation(worktree);
@@ -4803,5 +4871,160 @@ mod tests {
             .text(FlowHarness::ClaudeCode, non_default, || started);
         let err = oversized.unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn every_unattended_step_prompt_names_lune_flow_report() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
+        let review_dir = scratch.path().join("review");
+        let pr =
+            lune_protocol::github::GitHubPullPage::parse("https://github.com/acme/widget/pull/42")
+                .unwrap();
+        let head = lune_domain::flows::GitOid::parse(&"a".repeat(40)).unwrap();
+        let review = ReviewContext::new(pr, head);
+        let limits = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(45 * 60).unwrap(),
+            lune_domain::flows::StepIdle::of(7 * 60).unwrap(),
+        );
+        let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
+
+        let implement_prompt = StepPrompt::ShipStage {
+            dir: dir.clone(),
+            stage: AgentStage::Implement {
+                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
+                    .unwrap(),
+            },
+            pr_url: None,
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            implement_prompt.as_str().contains("lune flow report"),
+            "{}",
+            implement_prompt.as_str()
+        );
+
+        let review_prompt = StepPrompt::ShipStage {
+            dir: dir.clone(),
+            stage: AgentStage::ReviewSkill {
+                skill: lune_domain::flows::FlowLabel::parse("skill", "tigerstyle").unwrap(),
+            },
+            pr_url: None,
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            review_prompt.as_str().contains("lune flow report"),
+            "{}",
+            review_prompt.as_str()
+        );
+
+        let audit_prompt = StepPrompt::ReviewStage {
+            dir: dir.clone(),
+            review: Box::new((review.clone(), review_dir.clone())),
+            stage: ReviewStage::Audit(ReviewArtifact::IllegalStates),
+            inputs: ReviewAuditOutcomes::default(),
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            audit_prompt.as_str().contains("lune flow report"),
+            "{}",
+            audit_prompt.as_str()
+        );
+
+        let triage_prompt = StepPrompt::ReviewStage {
+            dir: dir.clone(),
+            review: Box::new((review, review_dir)),
+            stage: ReviewStage::Triage,
+            inputs: ReviewAuditOutcomes::default(),
+        }
+        .text(FlowHarness::ClaudeCode, limits, || started)
+        .unwrap();
+        assert!(
+            triage_prompt.as_str().contains("lune flow report"),
+            "{}",
+            triage_prompt.as_str()
+        );
+
+        let helper_prompt = StepPrompt::Helper("fix failing checks".to_owned())
+            .text(FlowHarness::ClaudeCode, limits, || started)
+            .unwrap();
+        assert!(
+            helper_prompt.as_str().contains("lune flow report"),
+            "{}",
+            helper_prompt.as_str()
+        );
+
+        let continue_prompt = StepPrompt::Continue("continue work".to_owned())
+            .text(FlowHarness::ClaudeCode, limits, || started)
+            .unwrap();
+        assert!(
+            continue_prompt.as_str().contains("lune flow report"),
+            "{}",
+            continue_prompt.as_str()
+        );
+
+        let interactive = ops::interactive_stage_argv(
+            &dir,
+            FlowHarness::ClaudeCode,
+            &AgentStage::Implement {
+                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
+                    .unwrap(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            !interactive
+                .words()
+                .iter()
+                .any(|word| word.contains("lune flow report")),
+            "interactive stages do not include the unattended report instruction: {:?}",
+            interactive.words()
+        );
+    }
+
+    #[test]
+    fn report_flow_step_records_report_file_pauses_on_exit_and_cleans_up_on_retry() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let report_path = h.actor.report_files.get(&wt(1)).cloned().unwrap();
+        assert!(!report_path.exists());
+
+        h.actor
+            .report_flow_step(wt(1), StepSaid::parse("gh login expired").unwrap())
+            .unwrap();
+        assert_eq!(
+            store::read_step_failure(&report_path).unwrap(),
+            Some(StepFailure::reported("gh login expired"))
+        );
+
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("expected paused flow, got {:?}", h.phase());
+        };
+        assert_eq!(paused.reason(), lune_domain::flows::PauseReason::StepFailed);
+        assert_eq!(
+            paused.detail(),
+            Some("tigerstyle reported: gh login expired")
+        );
+
+        h.actor
+            .control_flow(wt(1), FlowControl::RetryStep, &h.worker_tx)
+            .unwrap();
+        assert!(
+            !report_path.exists(),
+            "retrying the step removes the prior step's report file"
+        );
     }
 }
