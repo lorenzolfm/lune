@@ -38,6 +38,12 @@ pub const REVIEW_SUMMARY_BYTES_MAX: usize = 8 * 1024;
 
 pub const POSTED_URL_BYTES_MAX: usize = 2048;
 
+pub const REPORT_TEXT_BYTES_TOTAL_MAX: usize = 2 * 1024 * 1024;
+
+const SUMMARY_LINES_MAX: usize = 2048;
+
+const FINDING_ID_DEDUPE_ATTEMPTS_MAX: u32 = 1000;
+
 const _: () = assert!(REVIEW_JSON_BYTES_MAX > 0);
 const _: () = assert!(MARKDOWN_BYTES_MAX > 0);
 const _: () = assert!(FINDINGS_MAX > 0);
@@ -47,6 +53,11 @@ const _: () = assert!(FINDING_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(FINDING_BODY_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(POSTED_URL_BYTES_MAX > 0);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX > 0);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 2 <= REVIEW_JSON_BYTES_MAX);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 2 <= MARKDOWN_BYTES_MAX);
+const _: () = assert!(SUMMARY_LINES_MAX > 0);
+const _: () = assert!(FINDING_ID_DEDUPE_ATTEMPTS_MAX > 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -127,7 +138,14 @@ pub enum FindingSkill {
 
 impl FindingSkill {
     pub fn parse(raw: &str) -> Result<FindingSkill, String> {
-        match raw.trim().trim_start_matches('/') {
+        if raw.len() > FINDING_ID_BYTES_MAX {
+            return Err(format!(
+                "finding skill exceeds {FINDING_ID_BYTES_MAX} bytes"
+            ));
+        }
+        let trimmed = raw.trim();
+        let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        match normalized {
             "illegal-states" | "make-illegal-states-unrepresentable" => {
                 Ok(FindingSkill::IllegalStates)
             }
@@ -198,18 +216,20 @@ pub struct FindingId(String);
 
 impl FindingId {
     pub fn parse(raw: &str) -> Result<FindingId, String> {
+        if raw.len() > FINDING_ID_BYTES_MAX {
+            return Err(format!("finding id exceeds {FINDING_ID_BYTES_MAX} bytes"));
+        }
         if raw.trim().is_empty() {
             return Err("finding id must not be empty".to_owned());
         }
         if raw.trim() != raw {
             return Err("finding id must not start or end with whitespace".to_owned());
         }
-        if raw.len() > FINDING_ID_BYTES_MAX {
-            return Err(format!("finding id exceeds {FINDING_ID_BYTES_MAX} bytes"));
-        }
         if raw.chars().any(char::is_control) {
             return Err("finding id must not contain control characters".to_owned());
         }
+        assert_ne!(raw, "");
+        assert!(raw.len() <= FINDING_ID_BYTES_MAX);
         Ok(FindingId(raw.to_owned()))
     }
 
@@ -245,16 +265,16 @@ pub struct ReviewPath(String);
 
 impl ReviewPath {
     pub fn parse(raw: &str) -> Result<ReviewPath, String> {
+        if raw.len() > FINDING_PATH_BYTES_MAX {
+            return Err(format!(
+                "finding path exceeds {FINDING_PATH_BYTES_MAX} bytes"
+            ));
+        }
         if raw.trim().is_empty() {
             return Err("finding path must not be empty".to_owned());
         }
         if raw.trim() != raw {
             return Err("finding path must not start or end with whitespace".to_owned());
-        }
-        if raw.len() > FINDING_PATH_BYTES_MAX {
-            return Err(format!(
-                "finding path exceeds {FINDING_PATH_BYTES_MAX} bytes"
-            ));
         }
         if raw.chars().any(char::is_control) {
             return Err("finding path must not contain control characters".to_owned());
@@ -271,6 +291,8 @@ impl ReviewPath {
                 ));
             }
         }
+        assert_ne!(raw, "");
+        assert!(raw.len() <= FINDING_PATH_BYTES_MAX);
         Ok(ReviewPath(raw.to_owned()))
     }
 
@@ -620,7 +642,10 @@ impl FindingAction {
     #[must_use]
     pub fn location_label(&self) -> String {
         match self.start_line {
-            Some(start) => format!("{}:{start}-{}", self.path, self.line),
+            Some(start) => {
+                assert!(start < self.line);
+                format!("{}:{start}-{}", self.path, self.line)
+            }
             None => format!("{}:{}", self.path, self.line),
         }
     }
@@ -633,6 +658,10 @@ impl FindingAction {
             Some(draft)
         };
         self.edited = true;
+        assert!(self.edited);
+        if self.tag == FindingTag::Comment {
+            assert!(self.body.is_some());
+        }
         Ok(())
     }
 
@@ -651,6 +680,10 @@ impl FindingAction {
         self.tag = tag;
         self.body = next_body;
         self.edited = true;
+        assert!(self.edited);
+        if self.tag == FindingTag::Comment {
+            assert!(self.body.is_some());
+        }
         Ok(())
     }
 
@@ -658,9 +691,29 @@ impl FindingAction {
         self.skipped = !self.skipped;
         self.skipped
     }
+
+    fn text_bytes(&self) -> usize {
+        self.id
+            .as_str()
+            .len()
+            .saturating_add(self.path.as_str().len())
+            .saturating_add(self.summary.len())
+            .saturating_add(self.body.as_deref().map_or(0, str::len))
+            .saturating_add(self.posted_url.as_deref().map_or(0, str::len))
+    }
 }
 
 fn validate_body_text(id: &FindingId, tag: FindingTag, body: Option<&str>) -> Result<(), String> {
+    if let Some(text) = body {
+        if text.len() > FINDING_BODY_BYTES_MAX {
+            return Err(format!(
+                "finding {id}: body exceeds {FINDING_BODY_BYTES_MAX} bytes"
+            ));
+        }
+        if text.as_bytes().contains(&0) {
+            return Err(format!("finding {id}: body must not contain NUL bytes"));
+        }
+    }
     match (tag, body) {
         (FindingTag::Comment, None) => Err(format!(
             "finding {id}: comment finding must include a non-empty draft body"
@@ -668,18 +721,7 @@ fn validate_body_text(id: &FindingId, tag: FindingTag, body: Option<&str>) -> Re
         (FindingTag::Comment, Some(text)) if text.trim().is_empty() => Err(format!(
             "finding {id}: comment finding must include a non-empty draft body"
         )),
-        (_, Some(text)) => {
-            if text.len() > FINDING_BODY_BYTES_MAX {
-                return Err(format!(
-                    "finding {id}: body exceeds {FINDING_BODY_BYTES_MAX} bytes"
-                ));
-            }
-            if text.as_bytes().contains(&0) {
-                return Err(format!("finding {id}: body must not contain NUL bytes"));
-            }
-            Ok(())
-        }
-        (FindingTag::FollowUp | FindingTag::Drop, None) => Ok(()),
+        (FindingTag::Comment | FindingTag::FollowUp | FindingTag::Drop, _) => Ok(()),
     }
 }
 
@@ -1087,7 +1129,8 @@ pub fn review_dir(
 
 #[must_use]
 pub fn extract_findings_summary(markdown: &str) -> Option<String> {
-    let mut lines = markdown.lines().peekable();
+    assert!(markdown.len() <= MARKDOWN_BYTES_MAX);
+    let mut lines = markdown.lines().take(SUMMARY_LINES_MAX).peekable();
     while let Some(line) = lines.peek() {
         if line.trim().is_empty() {
             lines.next();
@@ -1114,7 +1157,8 @@ pub fn extract_findings_summary(markdown: &str) -> Option<String> {
         lines.next();
     }
 
-    let mut out = Vec::new();
+    let mut summary_lines = Vec::new();
+    let mut accumulated_bytes = 0usize;
     let mut saw_text = false;
     let mut saw_blank_after_text = false;
     for line in lines {
@@ -1131,23 +1175,31 @@ pub fn extract_findings_summary(markdown: &str) -> Option<String> {
         if trimmed.is_empty() {
             if saw_text {
                 saw_blank_after_text = true;
-                out.push("");
+                summary_lines.push("");
+                accumulated_bytes = accumulated_bytes.saturating_add(1);
             }
             continue;
         }
         saw_text = true;
         saw_blank_after_text = false;
-        out.push(line.trim_end());
+        let line_clean = line.trim_end();
+        summary_lines.push(line_clean);
+        accumulated_bytes = accumulated_bytes.saturating_add(line_clean.len().saturating_add(1));
+        if accumulated_bytes >= PR_SUMMARY_BYTES_MAX {
+            break;
+        }
     }
-    while out.last().is_some_and(|line| line.is_empty()) {
-        out.pop();
+    while summary_lines.last().is_some_and(|line| line.is_empty()) {
+        summary_lines.pop();
     }
-    let joined = out.join("\n");
+    let joined = summary_lines.join("\n");
     let trimmed = joined.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let bounded = truncate_utf8(trimmed, PR_SUMMARY_BYTES_MAX);
+    let (bounded, _) = clamp_utf8(trimmed, PR_SUMMARY_BYTES_MAX);
+    assert_ne!(bounded, "");
+    assert!(bounded.len() <= PR_SUMMARY_BYTES_MAX);
     Some(bounded.to_owned())
 }
 
@@ -1163,33 +1215,38 @@ fn is_summary_heading(trimmed: &str) -> bool {
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
-    trimmed.len() >= 3
-        && (trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.contains("---")
-            || trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***"))
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let dashes = trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.contains("---");
+    let stars = trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***");
+    dashes || stars
 }
 
 fn is_list_item(trimmed: &str) -> bool {
-    trimmed.starts_with("- ") || trimmed.starts_with("* ") || {
-        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-        digits > 0 && trimmed[digits..].starts_with(". ")
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        return true;
     }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && trimmed.as_bytes()[digits..].starts_with(b". ")
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
+#[must_use]
+pub fn clamp_utf8(text: &str, bytes_max: usize) -> (&str, bool) {
+    if text.len() <= bytes_max {
+        return (text, false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    let end = text.floor_char_boundary(bytes_max);
+    assert!(end <= bytes_max);
+    assert!(text.is_char_boundary(end));
+    (&text[..end], true)
 }
 
 #[must_use]
 pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>) -> String {
-    let mut out = String::new();
-    out.push_str("# Review Findings\n\n");
+    assert!(report.findings.len() <= FINDINGS_MAX);
+    let mut markdown = String::with_capacity(256 + report.findings.len() * 192);
+    markdown.push_str("# Review Findings\n\n");
     let summary = pr_summary
         .map(str::trim)
         .filter(|text| !text.is_empty())
@@ -1201,22 +1258,16 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
                 .filter(|text| !text.is_empty())
         });
     if let Some(summary) = summary {
-        out.push_str(summary);
-        out.push_str("\n\n");
+        markdown.push_str(summary);
+        markdown.push_str("\n\n");
     }
 
     for tag in FindingTag::ALL {
-        let _ = writeln!(out, "## {}\n", tag.section_heading());
-        let matching: Vec<&ReviewFinding> = report
-            .findings
-            .iter()
-            .filter(|finding| finding.tag == tag)
-            .collect();
-        if matching.is_empty() {
-            out.push_str("_None._\n\n");
-            continue;
-        }
-        for finding in matching {
+        writeln!(markdown, "## {}\n", tag.section_heading())
+            .expect("writing to String is infallible");
+        let mut wrote_any = false;
+        for finding in report.findings.iter().filter(|finding| finding.tag == tag) {
+            wrote_any = true;
             let mut flags = String::new();
             if finding.edited {
                 flags.push_str(" [edited]");
@@ -1227,8 +1278,8 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
             if finding.posted_url.is_some() {
                 flags.push_str(" [posted]");
             }
-            let _ = writeln!(
-                out,
+            writeln!(
+                markdown,
                 "- **`{}`** (`{}`, {}, `{}`){} — {}",
                 finding.id,
                 finding.location_label(),
@@ -1236,108 +1287,157 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
                 finding.skill,
                 flags,
                 finding.summary.trim(),
-            );
+            )
+            .expect("writing to String is infallible");
             if let Some(body) = finding.body.as_deref()
                 && !body.trim().is_empty()
             {
+                assert!(body.len() <= FINDING_BODY_BYTES_MAX);
                 for line in body.lines() {
                     if line.is_empty() {
-                        out.push_str("  >\n");
+                        markdown.push_str("  >\n");
                     } else {
-                        let _ = writeln!(out, "  > {line}");
+                        writeln!(markdown, "  > {line}").expect("writing to String is infallible");
                     }
                 }
             }
             if let Some(url) = finding.posted_url.as_deref() {
-                let _ = writeln!(out, "  - Posted: {url}");
+                writeln!(markdown, "  - Posted: {url}").expect("writing to String is infallible");
             }
         }
-        out.push('\n');
+        if !wrote_any {
+            markdown.push_str("_None._\n");
+        }
+        markdown.push('\n');
     }
-    out
+    markdown
 }
 
 pub fn preserve_edited_findings(previous: &ReviewReport, incoming: &mut ReviewReport) -> bool {
+    assert!(previous.findings.len() <= FINDINGS_MAX);
+    assert!(incoming.findings.len() <= FINDINGS_MAX);
+
     let mut changed = false;
     let mut matched_incoming = BTreeSet::new();
+    let mut matched_previous = BTreeSet::new();
     let mut append = Vec::new();
 
-    for prev in &previous.findings {
-        if !prev.edited && !prev.skipped && prev.posted_url.is_none() {
+    for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
+        if !previous_finding.edited
+            && !previous_finding.skipped
+            && previous_finding.posted_url.is_none()
+        {
+            continue;
+        }
+        if let Some(target_index) =
+            incoming
+                .findings
+                .iter()
+                .enumerate()
+                .find_map(|(idx, candidate)| {
+                    (!matched_incoming.contains(&idx) && candidate.id == previous_finding.id)
+                        .then_some(idx)
+                })
+        {
+            assert!(matched_incoming.insert(target_index));
+            assert!(matched_previous.insert(previous_index));
+            if merge_preserved_finding(previous_finding, &mut incoming.findings[target_index]) {
+                changed = true;
+            }
+        }
+    }
+
+    for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
+        if matched_previous.contains(&previous_index) {
+            continue;
+        }
+        if !previous_finding.edited
+            && !previous_finding.skipped
+            && previous_finding.posted_url.is_none()
+        {
             continue;
         }
         let target_index = incoming
             .findings
             .iter()
-            .position(|candidate| candidate.id == prev.id)
-            .or_else(|| {
-                incoming
-                    .findings
-                    .iter()
-                    .enumerate()
-                    .find_map(|(idx, cand)| {
-                        (!matched_incoming.contains(&idx)
-                            && cand.path == prev.path
-                            && cand.line == prev.line
-                            && cand.side == prev.side)
-                            .then_some(idx)
-                    })
+            .enumerate()
+            .find_map(|(idx, candidate)| {
+                (!matched_incoming.contains(&idx)
+                    && candidate.path == previous_finding.path
+                    && candidate.line == previous_finding.line
+                    && candidate.side == previous_finding.side)
+                    .then_some(idx)
             });
 
         if let Some(idx) = target_index {
-            matched_incoming.insert(idx);
-            let target = &mut incoming.findings[idx];
-            if prev.edited {
-                if target.tag != prev.tag
-                    || target.body != prev.body
-                    || !target.edited
-                    || target.skipped != prev.skipped
-                {
-                    target.tag = prev.tag;
-                    target.body.clone_from(&prev.body);
-                    target.edited = true;
-                    target.skipped = prev.skipped;
-                    changed = true;
-                }
-            } else if prev.skipped && !target.skipped {
-                target.skipped = true;
+            assert!(matched_incoming.insert(idx));
+            if merge_preserved_finding(previous_finding, &mut incoming.findings[idx]) {
                 changed = true;
             }
-            if target.posted_url.is_none() && prev.posted_url.is_some() {
-                target.posted_url.clone_from(&prev.posted_url);
-                changed = true;
-            }
-        } else if prev.edited {
-            append.push(prev.clone());
+        } else if previous_finding.edited {
+            append.push(previous_finding.clone());
         }
     }
+
+    let mut existing_ids: BTreeSet<String> = incoming
+        .findings
+        .iter()
+        .map(|finding| finding.id.as_str().to_owned())
+        .collect();
 
     for mut kept in append {
         if incoming.findings.len() >= FINDINGS_MAX {
             break;
         }
-        if incoming.findings.iter().any(|f| f.id == kept.id) {
-            let mut suffix = 2u32;
-            loop {
-                let candidate = format!("{}-{suffix}", kept.id);
-                if let Ok(id) = FindingId::parse(&candidate)
-                    && !incoming.findings.iter().any(|f| f.id == id)
+        if existing_ids.contains(kept.id.as_str()) {
+            let mut reassigned = None;
+            for suffix in 2u32..=(FINDING_ID_DEDUPE_ATTEMPTS_MAX + 1) {
+                let suffix_str = format!("-{suffix}");
+                let prefix_bytes_max = FINDING_ID_BYTES_MAX.saturating_sub(suffix_str.len());
+                let (prefix, _) = clamp_utf8(kept.id.as_str(), prefix_bytes_max);
+                let candidate = format!("{}{suffix_str}", prefix.trim_end());
+                if !existing_ids.contains(&candidate)
+                    && let Ok(id) = FindingId::parse(&candidate)
                 {
-                    kept.id = id;
-                    break;
-                }
-                suffix = suffix.saturating_add(1);
-                if suffix > 1000 {
+                    reassigned = Some(id);
                     break;
                 }
             }
+            if let Some(id) = reassigned {
+                kept.id = id;
+            }
         }
-        if !incoming.findings.iter().any(|f| f.id == kept.id) {
+        if existing_ids.insert(kept.id.as_str().to_owned()) {
             incoming.findings.push(kept);
             changed = true;
         }
     }
     assert!(incoming.findings.len() <= FINDINGS_MAX);
+    changed
+}
+
+fn merge_preserved_finding(previous: &ReviewFinding, target: &mut ReviewFinding) -> bool {
+    let mut changed = false;
+    if previous.edited {
+        if target.tag != previous.tag
+            || target.body != previous.body
+            || !target.edited
+            || target.skipped != previous.skipped
+        {
+            target.tag = previous.tag;
+            target.body.clone_from(&previous.body);
+            target.edited = true;
+            target.skipped = previous.skipped;
+            changed = true;
+        }
+    } else if previous.skipped && !target.skipped {
+        target.skipped = true;
+        changed = true;
+    }
+    if target.posted_url.is_none() && previous.posted_url.is_some() {
+        target.posted_url.clone_from(&previous.posted_url);
+        changed = true;
+    }
     changed
 }
 
@@ -1505,7 +1605,6 @@ mod tests {
         assert!(report.findings[0].edited);
         assert_eq!(report.findings[0].body.as_deref(), Some("line 1\nline 2"));
 
-        // Turning a drop finding without a body into comment requires a draft.
         assert_eq!(report.findings[2].tag, FindingTag::Drop);
         assert!(report.findings[2].body.is_none());
         assert!(
@@ -1526,7 +1625,6 @@ mod tests {
             Some("actually worth mentioning?")
         );
 
-        // Turning a comment into follow-up succeeds and preserves text.
         report.findings[0]
             .set_tag(FindingTag::FollowUp, None)
             .unwrap();
@@ -1574,7 +1672,7 @@ mod tests {
 
         let mut incoming = ReviewReport::parse(&valid_json()).unwrap();
         incoming.findings[0].body = Some("agent rewrote this".to_owned());
-        incoming.findings.remove(1); // agent dropped f2
+        incoming.findings.remove(1);
 
         assert!(preserve_edited_findings(&previous, &mut incoming));
         assert_eq!(
@@ -1582,7 +1680,7 @@ mod tests {
             Some("my hand-written draft")
         );
         assert!(incoming.findings[0].edited);
-        assert!(incoming.findings[1].skipped); // f3
+        assert!(incoming.findings[1].skipped);
         let kept_f2 = incoming
             .findings
             .iter()
@@ -1592,5 +1690,111 @@ mod tests {
         assert_eq!(kept_f2.body.as_deref(), Some("promoted to comment"));
         assert!(kept_f2.edited);
         assert!(incoming.validate().is_ok());
+    }
+
+    #[test]
+    fn preserve_edited_findings_prioritizes_id_matches_and_handles_max_len_id_collisions() {
+        let mut previous = ReviewReport::parse(&valid_json()).unwrap();
+        previous.findings.truncate(2);
+        previous.findings[0].id = FindingId::parse("old-id").unwrap();
+        previous.findings[0].path = ReviewPath::parse("src/client.rs").unwrap();
+        previous.findings[0].line = NonZeroU32::new(42).unwrap();
+        previous.findings[0].side = DiffSide::Right;
+        previous.findings[0]
+            .set_draft("edited via old-id".to_owned())
+            .unwrap();
+        previous.findings[1].id = FindingId::parse("f1").unwrap();
+        previous.findings[1]
+            .set_draft("edited via exact f1".to_owned())
+            .unwrap();
+
+        let mut incoming = ReviewReport::parse(&valid_json()).unwrap();
+        incoming.findings.truncate(1);
+        assert!(preserve_edited_findings(&previous, &mut incoming));
+        assert_eq!(incoming.findings[0].id.as_str(), "f1");
+        assert_eq!(
+            incoming.findings[0].body.as_deref(),
+            Some("edited via exact f1")
+        );
+        assert!(
+            incoming.findings.iter().any(
+                |f| f.id.as_str() == "old-id" && f.body.as_deref() == Some("edited via old-id")
+            )
+        );
+
+        let max_id = "x".repeat(FINDING_ID_BYTES_MAX);
+        let mut prev_collide = ReviewReport::parse(&valid_json()).unwrap();
+        prev_collide.findings.truncate(1);
+        prev_collide.findings[0].id = FindingId::parse(&max_id).unwrap();
+        prev_collide.findings[0]
+            .set_draft("kept edited".to_owned())
+            .unwrap();
+        let mut inc_collide = ReviewReport::parse(&valid_json()).unwrap();
+        inc_collide.findings.truncate(1);
+        inc_collide.findings[0].id = FindingId::parse(&max_id).unwrap();
+        assert!(preserve_edited_findings(&prev_collide, &mut inc_collide));
+        assert!(inc_collide.validate().is_ok());
+
+        let mut prev_dup = prev_collide.clone();
+        let mut second = prev_collide.findings[0].clone();
+        second.line = NonZeroU32::new(99).unwrap();
+        second.set_draft("second edited".to_owned()).unwrap();
+        prev_dup.findings.push(second);
+        let mut inc_dup = ReviewReport::parse(&valid_json()).unwrap();
+        inc_dup.findings.truncate(1);
+        inc_dup.findings[0].id = FindingId::parse(&max_id).unwrap();
+        assert!(preserve_edited_findings(&prev_dup, &mut inc_dup));
+        assert_eq!(inc_dup.findings.len(), 2);
+        assert!(inc_dup.findings[1].id.as_str().ends_with("-2"));
+        assert!(inc_dup.findings[1].id.as_str().len() <= FINDING_ID_BYTES_MAX);
+        assert!(inc_dup.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_skill_summary_posted_url_and_total_payload() {
+        assert!(FindingSkill::parse("//////both").is_err());
+        assert!(FindingSkill::parse(&"a".repeat(FINDING_ID_BYTES_MAX + 1)).is_err());
+        assert_eq!(FindingSkill::parse("/both").unwrap(), FindingSkill::Both);
+
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        report.findings[0].summary = "line1\nline2".to_owned();
+        assert!(report.validate().is_err());
+
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        report.findings[0].posted_url = Some("https://".to_owned());
+        assert!(report.validate().is_err());
+
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        report.findings[0].posted_url = Some("https:///path".to_owned());
+        assert!(report.validate().is_err());
+
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        report.findings[0].posted_url = Some("https://github.com/o/r/pull/1#r1".to_owned());
+        assert!(report.validate().is_ok());
+
+        let mut huge = ReviewReport::parse(&valid_json()).unwrap();
+        let template = huge.findings[0].clone();
+        huge.findings.clear();
+        let chunk = "a".repeat(FINDING_BODY_BYTES_MAX);
+        let needed = REPORT_TEXT_BYTES_TOTAL_MAX / FINDING_BODY_BYTES_MAX + 2;
+        for index in 0..needed {
+            let mut finding = template.clone();
+            finding.id = FindingId::parse(&format!("f{index}")).unwrap();
+            finding.body = Some(chunk.clone());
+            huge.findings.push(finding);
+        }
+        assert!(huge.validate().is_err());
+    }
+
+    #[test]
+    fn extract_findings_summary_caps_output_at_utf8_boundary() {
+        let mut huge = String::from("# Review Findings\n\n");
+        let line = "é".repeat(500);
+        for _ in 0..40 {
+            huge.push_str(&line);
+            huge.push('\n');
+        }
+        let summary = extract_findings_summary(&huge).unwrap();
+        assert!(summary.len() <= PR_SUMMARY_BYTES_MAX);
     }
 }

@@ -2214,6 +2214,7 @@ impl Viewed {
 
     #[must_use]
     pub fn review_head_oid(&self) -> Option<&lune_domain::flows::GitOid> {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         self.layout.reviews.values().find_map(ReviewPane::head_oid)
     }
 
@@ -2224,6 +2225,12 @@ impl Viewed {
         expected_head: &lune_domain::flows::GitOid,
         force: bool,
     ) -> bool {
+        assert!(
+            dir.is_absolute(),
+            "review findings dir must be absolute: {}",
+            dir.display()
+        );
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         let mut dirty = false;
         for pane in self.layout.reviews.values_mut() {
             dirty |= pane.sync_findings(dir, expected_head, force);
@@ -2233,6 +2240,7 @@ impl Viewed {
 
     #[must_use]
     pub fn clear_review_findings(&mut self) -> bool {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         let mut dirty = false;
         for pane in self.layout.reviews.values_mut() {
             dirty |= pane.clear_findings();
@@ -2251,6 +2259,7 @@ impl Viewed {
             .map_or(ReviewFindingsContext::None, ReviewPane::findings_context)
     }
 
+    #[must_use]
     pub fn review_command(&mut self, command: ReviewCommand) -> ReviewAction {
         let Some(view) = self.layout.focused() else {
             return ReviewAction::None;

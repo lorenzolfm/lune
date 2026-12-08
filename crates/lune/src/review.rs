@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
@@ -12,7 +13,7 @@ use lune_diff::highlight::{SyntaxRole, TokenSpan};
 use lune_diff::layout::{LeftRow, RightRow, SplitLine, UnifiedRow};
 use lune_diff::patch::{FilePath, PATCH_BYTES_MAX, Patch};
 use lune_diff::ribbon::{
-    GUTTER_COLS, Rgb, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
+    GUTTER_COLS, Rgb, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
 };
 use lune_diff::tree::TreeNode;
 use lune_diff::viewer::{
@@ -21,7 +22,7 @@ use lune_diff::viewer::{
 };
 use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
-use lune_domain::reviews::{DiffSide, FindingId, FindingTag, ReviewFinding};
+use lune_domain::reviews::{DiffSide, FINDINGS_MAX, FindingId, FindingTag, ReviewFinding};
 use lune_protocol::diff::ReadDiff;
 use lune_protocol::said::Said;
 use luned::api::ReadDiffResponse;
@@ -90,9 +91,9 @@ impl LoadedDiff {
                 patch.push_untracked(path, file.content());
             }
         }
-        let head_oid = diff
-            .head_oid()
-            .and_then(|oid| GitOid::parse(oid.as_str()).ok());
+        let head_oid = diff.head_oid().map(|oid| {
+            GitOid::parse(oid.as_str()).expect("ReadDiff validated head_oid as a 40/64 hex GitOid")
+        });
         LoadedDiff {
             base: diff.base().clone(),
             head: diff.head().clone(),
@@ -263,8 +264,23 @@ impl RenderedBox {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepDirection {
+    Next,
+    Prev,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplayCacheKey {
+    diff_revision: NonZeroU64,
+    active_layout: ActiveLayout,
+    diff_width: u16,
+    findings_revision: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct DisplayPlan {
+    anchors: Vec<AnchoredFinding>,
     rows: Vec<DisplayRow>,
     boxes: Vec<RenderedBox>,
     diff_to_display: Vec<usize>,
@@ -277,11 +293,13 @@ pub struct ReviewPane {
     head_oid: Option<GitOid>,
     findings: FindingsState,
     findings_source: Option<(PathBuf, GitOid)>,
+    findings_revision: u64,
     selected_finding: Option<FindingId>,
     modal: Option<FindingsModal>,
     display_scroll: usize,
     last_area: Rect,
     tree_scroll: usize,
+    cached_plan: Option<(DisplayCacheKey, DisplayPlan)>,
     cached_ribbon: Option<(RibbonCacheKey, Option<Arc<RibbonImage>>)>,
 }
 
@@ -293,13 +311,21 @@ impl ReviewPane {
             head_oid: None,
             findings: FindingsState::None,
             findings_source: None,
+            findings_revision: 0,
             selected_finding: None,
             modal: None,
             display_scroll: 0,
             last_area: Rect::default(),
             tree_scroll: 0,
+            cached_plan: None,
             cached_ribbon: None,
         }
+    }
+
+    fn invalidate_plan(&mut self) {
+        self.findings_revision = self.findings_revision.wrapping_add(1);
+        self.cached_plan = None;
+        self.cached_ribbon = None;
     }
 
     #[must_use]
@@ -325,7 +351,12 @@ impl ReviewPane {
         match response {
             Ok(diff) => {
                 self.cached_ribbon = None;
+                self.cached_plan = None;
+                let head_changed = self.head_oid != diff.head_oid;
                 self.head_oid.clone_from(&diff.head_oid);
+                if head_changed {
+                    let _ = self.clear_findings();
+                }
                 match &mut self.state {
                     PaneState::Loaded {
                         viewer,
@@ -377,14 +408,21 @@ impl ReviewPane {
     #[must_use]
     pub fn sync_findings(&mut self, dir: &Path, expected_head: &GitOid, force: bool) -> bool {
         let key = (dir.to_owned(), expected_head.clone());
-        if !force && self.findings_source.as_ref() == Some(&key) {
-            return false;
-        }
-        if !force && matches!(self.modal, Some(FindingsModal::Edit(_))) {
-            return false;
+        if !force {
+            if self.findings_source.as_ref() == Some(&key) {
+                return false;
+            }
+            if matches!(self.modal, Some(FindingsModal::Edit(_)))
+                && self
+                    .findings_source
+                    .as_ref()
+                    .is_some_and(|(_, head)| head == expected_head)
+            {
+                return false;
+            }
         }
         let outcome = load_review_dir(dir, expected_head);
-        self.apply_findings_outcome(Some(key), outcome)
+        self.apply_findings_outcome(key, outcome)
     }
 
     #[must_use]
@@ -397,15 +435,13 @@ impl ReviewPane {
         self.selected_finding = None;
         self.modal = None;
         self.display_scroll = 0;
+        self.invalidate_plan();
         true
     }
 
-    fn apply_findings_outcome(
-        &mut self,
-        source: Option<(PathBuf, GitOid)>,
-        outcome: LoadOutcome,
-    ) -> bool {
-        self.findings_source = source;
+    fn apply_findings_outcome(&mut self, source: (PathBuf, GitOid), outcome: LoadOutcome) -> bool {
+        self.findings_source = Some(source);
+        self.invalidate_plan();
         match outcome {
             LoadOutcome::Absent => {
                 let had = !matches!(self.findings, FindingsState::None);
@@ -429,8 +465,19 @@ impl ReviewPane {
                 if !keep {
                     self.selected_finding = None;
                 }
+                let modal_stale = match &self.modal {
+                    Some(FindingsModal::Edit(editor)) => loaded
+                        .finding(&editor.finding_id)
+                        .is_none_or(|finding| finding.tag != editor.from_tag),
+                    Some(FindingsModal::Tag(picker)) => loaded
+                        .finding(&picker.finding_id)
+                        .is_none_or(|finding| finding.tag != picker.current_tag),
+                    Some(FindingsModal::List(_)) | None => false,
+                };
+                if modal_stale {
+                    self.modal = None;
+                }
                 self.findings = FindingsState::Loaded(loaded);
-                self.cached_ribbon = None;
                 true
             }
         }
@@ -501,11 +548,11 @@ impl ReviewPane {
                 ReviewAction::None
             }
             ReviewCommand::NextFinding => {
-                self.step_finding(1, body);
+                self.step_finding(StepDirection::Next, body);
                 ReviewAction::None
             }
             ReviewCommand::PrevFinding => {
-                self.step_finding(-1, body);
+                self.step_finding(StepDirection::Prev, body);
                 ReviewAction::None
             }
             ReviewCommand::EditDraft => {
@@ -558,11 +605,11 @@ impl ReviewPane {
                     return ReviewAction::None;
                 }
                 KeyCode::Char(')') if shift || bare => {
-                    self.step_finding(1, body);
+                    self.step_finding(StepDirection::Next, body);
                     return ReviewAction::None;
                 }
                 KeyCode::Char('(') if shift || bare => {
-                    self.step_finding(-1, body);
+                    self.step_finding(StepDirection::Prev, body);
                     return ReviewAction::None;
                 }
                 KeyCode::Char('i') if bare => {
@@ -839,11 +886,16 @@ impl ReviewPane {
         if let Err(why) = finding.set_draft(draft) {
             return ReviewAction::Notice(format!("review: {why}"));
         }
-        self.cached_ribbon = None;
-        match loaded.save() {
+        let action = match loaded.save() {
             Ok(()) => ReviewAction::None,
             Err(why) => ReviewAction::Notice(format!("review save failed: {why}")),
+        };
+        self.invalidate_plan();
+        if !self.last_area.is_empty() {
+            let (_, diff_area, _) = self.sync_geometry(self.last_area);
+            self.keep_display_visible(diff_area, None);
         }
+        action
     }
 
     fn apply_tag_change(
@@ -861,11 +913,16 @@ impl ReviewPane {
         if let Err(why) = finding.set_tag(new_tag, draft) {
             return ReviewAction::Notice(format!("review: {why}"));
         }
-        self.cached_ribbon = None;
-        match loaded.save() {
+        let action = match loaded.save() {
             Ok(()) => ReviewAction::None,
             Err(why) => ReviewAction::Notice(format!("review save failed: {why}")),
+        };
+        self.invalidate_plan();
+        if !self.last_area.is_empty() {
+            let (_, diff_area, _) = self.sync_geometry(self.last_area);
+            self.keep_display_visible(diff_area, None);
         }
+        action
     }
 
     fn toggle_skip_for_current(&mut self) -> ReviewAction {
@@ -880,11 +937,12 @@ impl ReviewPane {
             return ReviewAction::None;
         };
         let _ = finding.toggle_skipped();
-        self.cached_ribbon = None;
-        match loaded.save() {
+        let action = match loaded.save() {
             Ok(()) => ReviewAction::None,
             Err(why) => ReviewAction::Notice(format!("review save failed: {why}")),
-        }
+        };
+        self.invalidate_plan();
+        action
     }
 
     fn open_findings_list(&mut self) {
@@ -938,6 +996,45 @@ impl ReviewPane {
         }
     }
 
+    fn ensure_display_plan(&mut self, diff_width: u16) -> Option<&DisplayPlan> {
+        let (
+            PaneState::Loaded {
+                viewer, revision, ..
+            },
+            FindingsState::Loaded(loaded),
+        ) = (&self.state, &self.findings)
+        else {
+            return None;
+        };
+        let key = DisplayCacheKey {
+            diff_revision: *revision,
+            active_layout: viewer.active_layout(),
+            diff_width,
+            findings_revision: self.findings_revision,
+        };
+        let hit = self
+            .cached_plan
+            .as_ref()
+            .is_some_and(|(cached_key, _)| *cached_key == key);
+        if !hit {
+            let plan = build_display_plan(viewer, loaded, diff_width);
+            self.cached_plan = Some((key, plan));
+        }
+        self.cached_plan.as_ref().map(|(_, plan)| plan)
+    }
+
+    fn current_anchors(&self, viewer: &Viewer, loaded: &LoadedFindings) -> Vec<AnchoredFinding> {
+        if let PaneState::Loaded { revision, .. } = &self.state
+            && let Some((key, plan)) = &self.cached_plan
+            && key.diff_revision == *revision
+            && key.active_layout == viewer.active_layout()
+            && key.findings_revision == self.findings_revision
+        {
+            return plan.anchors.clone();
+        }
+        anchor_findings(viewer, &loaded.report.findings)
+    }
+
     fn current_finding_id(&self) -> Option<FindingId> {
         let FindingsState::Loaded(loaded) = &self.findings else {
             return None;
@@ -950,7 +1047,7 @@ impl ReviewPane {
         let PaneState::Loaded { viewer, .. } = &self.state else {
             return None;
         };
-        let anchors = anchor_findings(viewer, &loaded.report.findings);
+        let anchors = self.current_anchors(viewer, loaded);
         let cursor = viewer.cursor();
         for (idx, anchored) in anchors.iter().enumerate() {
             if anchored.anchor.diff_row() == Some(cursor)
@@ -975,7 +1072,7 @@ impl ReviewPane {
         let PaneState::Loaded { viewer, .. } = &self.state else {
             return indices;
         };
-        let anchors = anchor_findings(viewer, &loaded.report.findings);
+        let anchors = self.current_anchors(viewer, loaded);
         indices.sort_by_key(|&idx| {
             let key_row = match anchors[idx].anchor {
                 FindingAnchor::OffDiffUnattached => (0usize, 0usize),
@@ -988,25 +1085,25 @@ impl ReviewPane {
         indices
     }
 
-    fn step_finding(&mut self, delta: isize, body: Rect) {
+    fn step_finding(&mut self, direction: StepDirection, body: Rect) {
         let order = self.finding_navigation_order();
         if order.is_empty() {
             return;
         }
+        let current_id = self.current_finding_id();
         let FindingsState::Loaded(loaded) = &self.findings else {
             return;
         };
-        let current_pos = self.selected_finding.as_ref().and_then(|id| {
+        let current_pos = current_id.as_ref().and_then(|id| {
             order
                 .iter()
                 .position(|&idx| loaded.report.findings[idx].id == *id)
         });
-        let next_pos = match current_pos {
-            Some(pos) if delta >= 0 => (pos + 1) % order.len(),
-            Some(0) => order.len() - 1,
-            Some(pos) => pos - 1,
-            None if delta >= 0 => 0,
-            None => order.len() - 1,
+        let next_pos = match (current_pos, direction) {
+            (Some(pos), StepDirection::Next) => (pos + 1) % order.len(),
+            (Some(0) | None, StepDirection::Prev) => order.len() - 1,
+            (Some(pos), StepDirection::Prev) => pos - 1,
+            (None, StepDirection::Next) => 0,
         };
         self.jump_to_finding_index(order[next_pos], body);
     }
@@ -1021,7 +1118,7 @@ impl ReviewPane {
             };
             let anchor_row = match &self.state {
                 PaneState::Loaded { viewer, .. } => {
-                    let anchors = anchor_findings(viewer, &loaded.report.findings);
+                    let anchors = self.current_anchors(viewer, loaded);
                     anchors[finding_index].anchor.diff_row()
                 }
                 PaneState::Loading | PaneState::Failed { .. } => None,
@@ -1042,7 +1139,7 @@ impl ReviewPane {
     fn sync_selection_from_cursor(&mut self, body: Rect) {
         let next = match (&self.state, &self.findings) {
             (PaneState::Loaded { viewer, .. }, FindingsState::Loaded(loaded)) => {
-                let anchors = anchor_findings(viewer, &loaded.report.findings);
+                let anchors = self.current_anchors(viewer, loaded);
                 let cursor = viewer.cursor();
                 let keep = self.selected_finding.as_ref().and_then(|id| {
                     loaded
@@ -1071,17 +1168,21 @@ impl ReviewPane {
     }
 
     fn keep_display_visible(&mut self, body: Rect, focus_finding: Option<usize>) {
-        let PaneState::Loaded { viewer, .. } = &self.state else {
-            return;
+        let (cursor, viewer_scroll) = match &self.state {
+            PaneState::Loaded { viewer, .. } => (viewer.cursor(), viewer.scroll()),
+            PaneState::Loading | PaneState::Failed { .. } => return,
         };
-        let FindingsState::Loaded(loaded) = &self.findings else {
-            self.display_scroll = viewer.scroll();
+        if !matches!(self.findings, FindingsState::Loaded(_)) {
+            self.display_scroll = viewer_scroll;
             return;
-        };
+        }
         let viewport = usize::from(body.height).max(1);
-        let plan = build_display_plan(viewer, loaded, body.width);
+        let Some(plan) = self.ensure_display_plan(body.width) else {
+            self.display_scroll = viewer_scroll;
+            return;
+        };
         if plan.boxes.is_empty() {
-            self.display_scroll = viewer.scroll();
+            self.display_scroll = viewer_scroll;
             return;
         }
         let (focus_start, focus_end) = if let Some(idx) = focus_finding
@@ -1089,23 +1190,23 @@ impl ReviewPane {
         {
             let diff_start = plan
                 .diff_to_display
-                .get(viewer.cursor())
+                .get(cursor)
                 .copied()
                 .map_or(box_start, |d| d.min(box_start));
             (diff_start, box_end.saturating_sub(1).max(diff_start))
-        } else if let Some(&disp) = plan.diff_to_display.get(viewer.cursor()) {
+        } else if let Some(&disp) = plan.diff_to_display.get(cursor) {
             (disp, disp)
         } else {
             (0, 0)
         };
+        let scroll_max = plan.rows.len().saturating_sub(viewport);
         if focus_start < self.display_scroll {
             self.display_scroll = focus_start;
         } else if focus_end >= self.display_scroll + viewport {
             let want = focus_end + 1 - viewport;
             self.display_scroll = want.min(focus_start);
         }
-        let max_scroll = plan.rows.len().saturating_sub(viewport);
-        self.display_scroll = self.display_scroll.min(max_scroll);
+        self.display_scroll = self.display_scroll.min(scroll_max);
     }
 
     fn search_key(&mut self, key: &KeyEvent, body: Rect) -> ReviewAction {
@@ -1135,103 +1236,78 @@ impl ReviewPane {
         }
         let (tree_area, diff_area, _) = self.sync_geometry(area);
         let viewport = usize::from(diff_area.height).max(1);
-        let has_boxes = match (&self.state, &self.findings) {
-            (PaneState::Loaded { .. }, FindingsState::Loaded(loaded)) => loaded
-                .report
-                .findings
-                .iter()
-                .any(|f| f.tag == FindingTag::Comment),
-            _ => false,
-        };
-        if !has_boxes {
-            let PaneState::Loaded { viewer, .. } = &mut self.state else {
-                return;
-            };
-            match mouse.kind {
-                MouseEventKind::ScrollDown => {
-                    if !tree_area.is_empty() && local.x < tree_area.width {
-                        viewer.scroll_tree_by(3);
-                    } else {
-                        viewer.scroll_by(3, viewport);
-                    }
-                }
-                MouseEventKind::ScrollUp => {
-                    if !tree_area.is_empty() && local.x < tree_area.width {
-                        viewer.scroll_tree_by(-3);
-                    } else {
-                        viewer.scroll_by(-3, viewport);
-                    }
-                }
-                MouseEventKind::Down(MouseButton::Left)
-                    if local.y >= diff_area.y.saturating_sub(area.y)
-                        && local.y < diff_area.bottom().saturating_sub(area.y) =>
-                {
-                    let body_row = usize::from(local.y - diff_area.y.saturating_sub(area.y));
-                    if !tree_area.is_empty() && local.x < tree_area.width {
-                        let index = self.tree_scroll.saturating_add(body_row);
-                        viewer.activate_tree_index(index, viewport);
-                    } else {
-                        let index = viewer.scroll().saturating_add(body_row);
-                        viewer.click_diff_row(index, viewport);
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
+        let has_boxes = self
+            .ensure_display_plan(diff_area.width)
+            .is_some_and(|plan| !plan.boxes.is_empty());
+        let diff_top = diff_area.y.saturating_sub(area.y);
+        let diff_bottom = diff_area.bottom().saturating_sub(area.y);
+        let in_tree = !tree_area.is_empty() && local.x < tree_area.width;
 
-        let plan = match (&self.state, &self.findings) {
-            (PaneState::Loaded { viewer, .. }, FindingsState::Loaded(loaded)) => {
-                build_display_plan(viewer, loaded, diff_area.width)
-            }
-            _ => return,
-        };
         match mouse.kind {
             MouseEventKind::ScrollDown => {
-                if !tree_area.is_empty() && local.x < tree_area.width {
+                if in_tree {
                     if let PaneState::Loaded { viewer, .. } = &mut self.state {
                         viewer.scroll_tree_by(3);
                     }
-                } else {
-                    let max_scroll = plan.rows.len().saturating_sub(viewport);
-                    self.display_scroll = self.display_scroll.saturating_add(3).min(max_scroll);
+                } else if has_boxes {
+                    if let Some((_, plan)) = &self.cached_plan {
+                        let scroll_max = plan.rows.len().saturating_sub(viewport);
+                        self.display_scroll = self.display_scroll.saturating_add(3).min(scroll_max);
+                    }
+                } else if let PaneState::Loaded { viewer, .. } = &mut self.state {
+                    viewer.scroll_by(3, viewport);
                 }
             }
             MouseEventKind::ScrollUp => {
-                if !tree_area.is_empty() && local.x < tree_area.width {
+                if in_tree {
                     if let PaneState::Loaded { viewer, .. } = &mut self.state {
                         viewer.scroll_tree_by(-3);
                     }
-                } else {
+                } else if has_boxes {
                     self.display_scroll = self.display_scroll.saturating_sub(3);
+                } else if let PaneState::Loaded { viewer, .. } = &mut self.state {
+                    viewer.scroll_by(-3, viewport);
                 }
             }
             MouseEventKind::Down(MouseButton::Left)
-                if local.y >= diff_area.y.saturating_sub(area.y)
-                    && local.y < diff_area.bottom().saturating_sub(area.y) =>
+                if local.y >= diff_top && local.y < diff_bottom =>
             {
-                let body_row = usize::from(local.y - diff_area.y.saturating_sub(area.y));
-                if !tree_area.is_empty() && local.x < tree_area.width {
+                let body_row = usize::from(local.y - diff_top);
+                if in_tree {
                     let index = self.tree_scroll.saturating_add(body_row);
                     if let PaneState::Loaded { viewer, .. } = &mut self.state {
                         viewer.activate_tree_index(index, viewport);
                     }
                     self.sync_selection_from_cursor(diff_area);
-                } else {
+                } else if has_boxes {
                     let disp_index = self.display_scroll.saturating_add(body_row);
-                    match plan.rows.get(disp_index).copied() {
-                        Some(DisplayRow::Diff(diff_row)) => {
+                    let hit = self.cached_plan.as_ref().and_then(|(_, plan)| {
+                        match plan.rows.get(disp_index).copied() {
+                            Some(DisplayRow::Diff(diff_row)) => Some(Ok(diff_row)),
+                            Some(DisplayRow::CommentBox { box_index, .. }) => {
+                                Some(Err(plan.boxes[box_index].finding_index))
+                            }
+                            None => None,
+                        }
+                    });
+                    match hit {
+                        Some(Ok(diff_row)) => {
                             if let PaneState::Loaded { viewer, .. } = &mut self.state {
                                 viewer.click_diff_row(diff_row, viewport);
                             }
                             self.sync_selection_from_cursor(diff_area);
                         }
-                        Some(DisplayRow::CommentBox { box_index, .. }) => {
-                            let finding_idx = plan.boxes[box_index].finding_index;
+                        Some(Err(finding_idx)) => {
                             self.jump_to_finding_index(finding_idx, diff_area);
                         }
                         None => {}
                     }
+                } else {
+                    if let PaneState::Loaded { viewer, .. } = &mut self.state {
+                        let index = viewer.scroll().saturating_add(body_row);
+                        viewer.click_diff_row(index, viewport);
+                    }
+                    self.sync_selection_from_cursor(diff_area);
                 }
             }
             _ => {}
@@ -1282,6 +1358,7 @@ impl ReviewPane {
         let has_error_banner = self.findings_error_text().is_some() && area.height >= 3;
         let has_selected_strip = self.selected_non_comment_finding().is_some() && area.height >= 4;
         let (tree_area, diff_area, _) = self.sync_geometry(area);
+        let _ = self.ensure_display_plan(diff_area.width);
 
         if has_error_banner && let Some(error) = self.findings_error_text() {
             let banner_area = Rect::new(area.x, area.y + 1, area.width, 1);
@@ -1359,13 +1436,8 @@ impl ReviewPane {
                         }
                     }
                 }
-                let plan = match &self.findings {
-                    FindingsState::Loaded(loaded) => {
-                        Some(build_display_plan(viewer, loaded, diff_area.width))
-                    }
-                    FindingsState::None | FindingsState::Failed { .. } => None,
-                };
-                let has_boxes = plan.as_ref().is_some_and(|p| !p.boxes.is_empty());
+                let cached_plan = self.cached_plan.as_ref().map(|(_, plan)| plan);
+                let has_boxes = cached_plan.is_some_and(|plan| !plan.boxes.is_empty());
 
                 if viewer.patch().files.is_empty() && !has_boxes {
                     if !diff_area.is_empty() {
@@ -1383,12 +1455,12 @@ impl ReviewPane {
                         );
                     }
                     None
-                } else if let (Some(plan), FindingsState::Loaded(loaded)) = (
-                    plan.as_ref().filter(|p| !p.boxes.is_empty()),
-                    &self.findings,
-                ) {
-                    let max_scroll = plan.rows.len().saturating_sub(viewport);
-                    self.display_scroll = self.display_scroll.min(max_scroll);
+                } else if has_boxes
+                    && let (Some(plan), FindingsState::Loaded(loaded)) =
+                        (cached_plan, &self.findings)
+                {
+                    let scroll_max = plan.rows.len().saturating_sub(viewport);
+                    self.display_scroll = self.display_scroll.min(scroll_max);
                     draw_with_comment_boxes(
                         buffer,
                         diff_area,
@@ -1421,13 +1493,11 @@ impl ReviewPane {
         };
 
         if has_selected_strip && let Some((idx, finding)) = self.selected_non_comment_finding() {
-            let off_diff = match (&self.state, &self.findings) {
-                (PaneState::Loaded { viewer, .. }, FindingsState::Loaded(loaded)) => {
-                    let anchors = anchor_findings(viewer, &loaded.report.findings);
-                    anchors.get(idx).is_some_and(|a| a.out_of_diff)
-                }
-                _ => false,
-            };
+            let off_diff = self
+                .cached_plan
+                .as_ref()
+                .and_then(|(_, plan)| plan.anchors.get(idx))
+                .is_some_and(|anchored| anchored.out_of_diff);
             let strip_area = Rect::new(area.x, footer_y.saturating_sub(1), area.width, 1);
             draw_selected_finding_strip(buffer, strip_area, finding, off_diff);
         }
@@ -1446,16 +1516,13 @@ impl ReviewPane {
             match modal {
                 FindingsModal::List(list) => {
                     if let FindingsState::Loaded(loaded) = &self.findings {
-                        let out_of_diff: Vec<bool> = match &self.state {
-                            PaneState::Loaded { viewer, .. } => {
-                                anchor_findings(viewer, &loaded.report.findings)
-                                    .into_iter()
-                                    .map(|a| a.out_of_diff)
-                                    .collect()
+                        let out_of_diff: Vec<bool> = match &self.cached_plan {
+                            Some((_, plan))
+                                if plan.anchors.len() == loaded.report.findings.len() =>
+                            {
+                                plan.anchors.iter().map(|a| a.out_of_diff).collect()
                             }
-                            PaneState::Loading | PaneState::Failed { .. } => {
-                                vec![false; loaded.report.findings.len()]
-                            }
+                            _ => vec![false; loaded.report.findings.len()],
                         };
                         list.draw(buffer, area, loaded, &out_of_diff);
                     }
@@ -1527,108 +1594,129 @@ impl ReviewPane {
     }
 }
 
-fn anchor_findings(viewer: &Viewer, findings: &[ReviewFinding]) -> Vec<AnchoredFinding> {
-    let mut out = Vec::with_capacity(findings.len());
-    for finding in findings {
-        let file_index = viewer
-            .patch()
-            .files
-            .iter()
-            .position(|file| file.path().as_str() == finding.path.as_str());
-        let Some(file_index) = file_index else {
-            out.push(AnchoredFinding {
-                anchor: FindingAnchor::OffDiffUnattached,
-                out_of_diff: true,
-            });
-            continue;
-        };
-        let target_line = finding.line.get();
-        let start_line = finding.start_line.map(NonZeroU32::get);
-        let (line_row, start_present, header_row) =
-            find_line_in_layout(viewer, file_index, finding.side, target_line, start_line);
-        let anchored = match line_row {
-            Some(diff_row) => AnchoredFinding {
-                anchor: FindingAnchor::InDiff { diff_row },
-                out_of_diff: !start_present,
-            },
-            None => match header_row {
-                Some(diff_row) => AnchoredFinding {
-                    anchor: FindingAnchor::OffDiffInFile { diff_row },
-                    out_of_diff: true,
-                },
-                None => AnchoredFinding {
-                    anchor: FindingAnchor::OffDiffUnattached,
-                    out_of_diff: true,
-                },
-            },
-        };
-        out.push(anchored);
-    }
-    out
+fn comment_box_text_cols(diff_width: u16) -> usize {
+    let box_width = if diff_width >= 8 {
+        diff_width - 2
+    } else {
+        diff_width
+    };
+    usize::from(box_width).saturating_sub(4).max(1)
 }
 
-fn find_line_in_layout(
-    viewer: &Viewer,
-    file_index: usize,
-    side: DiffSide,
-    target_line: u32,
-    start_line: Option<u32>,
-) -> (Option<usize>, bool, Option<usize>) {
-    let mut line_row = None;
-    let mut start_present = start_line.is_none();
-    let mut header_row = None;
+fn anchor_findings(viewer: &Viewer, findings: &[ReviewFinding]) -> Vec<AnchoredFinding> {
+    assert!(findings.len() <= FINDINGS_MAX);
+    let file_count = viewer.patch().files.len();
+    let path_to_file: HashMap<&str, usize> = viewer
+        .patch()
+        .files
+        .iter()
+        .enumerate()
+        .map(|(file_index, file)| (file.path().as_str(), file_index))
+        .collect();
+
+    let mut finding_file: Vec<Option<usize>> = Vec::with_capacity(findings.len());
+    let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); file_count];
+    let mut line_rows: Vec<Option<usize>> = vec![None; findings.len()];
+    let mut start_present: Vec<bool> = Vec::with_capacity(findings.len());
+    let mut file_headers: Vec<Option<usize>> = vec![None; file_count];
+
+    for (idx, finding) in findings.iter().enumerate() {
+        start_present.push(finding.start_line.is_none());
+        let file_index = path_to_file.get(finding.path.as_str()).copied();
+        finding_file.push(file_index);
+        if let Some(file_index) = file_index {
+            by_file[file_index].push(idx);
+        }
+    }
+
     match viewer.active_layout() {
         ActiveLayout::Split => {
-            for (idx, row) in viewer.split().rows.iter().enumerate() {
+            for (row_idx, row) in viewer.split().rows.iter().enumerate() {
                 match row {
-                    SplitLine::FileHeader { file } if *file == file_index => {
-                        header_row.get_or_insert(idx);
+                    SplitLine::FileHeader { file } => {
+                        if let Some(slot) = file_headers.get_mut(*file) {
+                            slot.get_or_insert(row_idx);
+                        }
                     }
                     SplitLine::Pair(pair) => {
-                        let matched_line = match side {
-                            DiffSide::Right => pair
-                                .right()
-                                .filter(|r| r.file_index() == file_index)
-                                .and_then(RightRow::line_number),
-                            DiffSide::Left => pair
-                                .left()
-                                .filter(|l| l.file_index() == file_index)
-                                .and_then(LeftRow::line_number),
-                        };
-                        if matched_line == Some(target_line) {
-                            line_row.get_or_insert(idx);
+                        if let Some(right) = pair.right()
+                            && let Some(line_num) = right.line_number()
+                        {
+                            let file_index = right.file_index();
+                            if let Some(indices) = by_file.get(file_index) {
+                                for &idx in indices {
+                                    let finding = &findings[idx];
+                                    if finding.side == DiffSide::Right {
+                                        if line_num == finding.line.get() {
+                                            line_rows[idx].get_or_insert(row_idx);
+                                        }
+                                        if finding.start_line.map(NonZeroU32::get) == Some(line_num)
+                                        {
+                                            start_present[idx] = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if start_line.is_some() && matched_line == start_line {
-                            start_present = true;
+                        if let Some(left) = pair.left()
+                            && let Some(line_num) = left.line_number()
+                        {
+                            let file_index = left.file_index();
+                            if let Some(indices) = by_file.get(file_index) {
+                                for &idx in indices {
+                                    let finding = &findings[idx];
+                                    if finding.side == DiffSide::Left {
+                                        if line_num == finding.line.get() {
+                                            line_rows[idx].get_or_insert(row_idx);
+                                        }
+                                        if finding.start_line.map(NonZeroU32::get) == Some(line_num)
+                                        {
+                                            start_present[idx] = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    _ => {}
+                    SplitLine::BinaryNotice { .. } => {}
                 }
             }
         }
         ActiveLayout::Unified => {
-            for (idx, row) in viewer.unified().rows.iter().enumerate() {
+            for (row_idx, row) in viewer.unified().rows.iter().enumerate() {
                 match row {
-                    UnifiedRow::FileHeader { file } if *file == file_index => {
-                        header_row.get_or_insert(idx);
+                    UnifiedRow::FileHeader { file } => {
+                        if let Some(slot) = file_headers.get_mut(*file) {
+                            slot.get_or_insert(row_idx);
+                        }
                     }
-                    UnifiedRow::Added { new_line, at } if at.file() == file_index => {
-                        if side == DiffSide::Right {
-                            if *new_line == target_line {
-                                line_row.get_or_insert(idx);
-                            }
-                            if start_line == Some(*new_line) {
-                                start_present = true;
+                    UnifiedRow::Added { new_line, at } => {
+                        if let Some(indices) = by_file.get(at.file()) {
+                            for &idx in indices {
+                                let finding = &findings[idx];
+                                if finding.side == DiffSide::Right {
+                                    if *new_line == finding.line.get() {
+                                        line_rows[idx].get_or_insert(row_idx);
+                                    }
+                                    if finding.start_line.map(NonZeroU32::get) == Some(*new_line) {
+                                        start_present[idx] = true;
+                                    }
+                                }
                             }
                         }
                     }
-                    UnifiedRow::Deleted { old_line, at } if at.file() == file_index => {
-                        if side == DiffSide::Left {
-                            if *old_line == target_line {
-                                line_row.get_or_insert(idx);
-                            }
-                            if start_line == Some(*old_line) {
-                                start_present = true;
+                    UnifiedRow::Deleted { old_line, at } => {
+                        if let Some(indices) = by_file.get(at.file()) {
+                            for &idx in indices {
+                                let finding = &findings[idx];
+                                if finding.side == DiffSide::Left {
+                                    if *old_line == finding.line.get() {
+                                        line_rows[idx].get_or_insert(row_idx);
+                                    }
+                                    if finding.start_line.map(NonZeroU32::get) == Some(*old_line) {
+                                        start_present[idx] = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1636,29 +1724,63 @@ fn find_line_in_layout(
                         old_line,
                         new_line,
                         at,
-                    } if at.file() == file_index => {
-                        let line_num = match side {
-                            DiffSide::Right => *new_line,
-                            DiffSide::Left => *old_line,
-                        };
-                        if line_num == target_line {
-                            line_row.get_or_insert(idx);
-                        }
-                        if start_line == Some(line_num) {
-                            start_present = true;
+                    } => {
+                        if let Some(indices) = by_file.get(at.file()) {
+                            for &idx in indices {
+                                let finding = &findings[idx];
+                                let line_num = match finding.side {
+                                    DiffSide::Right => *new_line,
+                                    DiffSide::Left => *old_line,
+                                };
+                                if line_num == finding.line.get() {
+                                    line_rows[idx].get_or_insert(row_idx);
+                                }
+                                if finding.start_line.map(NonZeroU32::get) == Some(line_num) {
+                                    start_present[idx] = true;
+                                }
+                            }
                         }
                     }
-                    _ => {}
+                    UnifiedRow::HunkHeader { .. } | UnifiedRow::BinaryNotice { .. } => {}
                 }
             }
         }
     }
-    (line_row, start_present, header_row)
+
+    let mut out = Vec::with_capacity(findings.len());
+    for idx in 0..findings.len() {
+        let anchored = match finding_file[idx] {
+            None => AnchoredFinding {
+                anchor: FindingAnchor::OffDiffUnattached,
+                out_of_diff: true,
+            },
+            Some(file_index) => match line_rows[idx] {
+                Some(diff_row) => AnchoredFinding {
+                    anchor: FindingAnchor::InDiff { diff_row },
+                    out_of_diff: !start_present[idx],
+                },
+                None => match file_headers[file_index] {
+                    Some(diff_row) => AnchoredFinding {
+                        anchor: FindingAnchor::OffDiffInFile { diff_row },
+                        out_of_diff: true,
+                    },
+                    None => AnchoredFinding {
+                        anchor: FindingAnchor::OffDiffUnattached,
+                        out_of_diff: true,
+                    },
+                },
+            },
+        };
+        out.push(anchored);
+    }
+    assert_eq!(out.len(), findings.len());
+    out
 }
 
 fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16) -> DisplayPlan {
     let anchors = anchor_findings(viewer, &loaded.report.findings);
-    let inner_cols = usize::from(diff_width).saturating_sub(6).max(8);
+    assert_eq!(anchors.len(), loaded.report.findings.len());
+    let inner_cols = comment_box_text_cols(diff_width);
     let mut boxes = Vec::new();
     let mut unattached = Vec::new();
     let mut by_diff_row: Vec<Vec<usize>> = vec![Vec::new(); viewer.row_count()];
@@ -1668,6 +1790,7 @@ fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16)
             continue;
         }
         let body_text = finding.body.as_deref().unwrap_or("");
+        assert_ne!(body_text.trim(), "");
         let body_lines = wrap_box_text(body_text, inner_cols);
         let box_index = boxes.len();
         boxes.push(RenderedBox {
@@ -1719,7 +1842,11 @@ fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16)
         }
     }
 
+    assert_eq!(diff_to_display.len(), viewer.row_count());
+    assert_eq!(finding_box_span.len(), loaded.report.findings.len());
+    assert!(rows.len() >= viewer.row_count());
     DisplayPlan {
+        anchors,
         rows,
         boxes,
         diff_to_display,
@@ -1782,9 +1909,12 @@ fn draw_header(
     ));
     match findings {
         FindingsState::Loaded(loaded) => {
-            let (comments, follow_ups, drops) = loaded.counts();
+            let counts = loaded.counts();
             spans.push(Span::styled(
-                format!(" · findings {comments}c/{follow_ups}f/{drops}d"),
+                format!(
+                    " · findings {}c/{}f/{}d",
+                    counts.comments, counts.follow_ups, counts.drops
+                ),
                 Style::new().fg(ACCENT).bg(bg).add_modifier(Modifier::BOLD),
             ));
         }
@@ -2107,6 +2237,53 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
     }
 }
 
+#[derive(Clone, Copy)]
+struct SplitColumns {
+    left_x: u16,
+    left_width: u16,
+    old_number_x: u16,
+    gutter_x: u16,
+    new_number_x: u16,
+    right_x: u16,
+    right_width: u16,
+}
+
+impl SplitColumns {
+    fn of(area: Rect) -> SplitColumns {
+        let center_width = LINE_NUMBER_COLS + 1 + GUTTER_COLS + 1 + LINE_NUMBER_COLS;
+        assert!(
+            area.width >= SPLIT_HARD_MIN_WIDTH,
+            "ActiveLayout::Split requires diff width >= SPLIT_HARD_MIN_WIDTH"
+        );
+        let code_total = area.width - center_width;
+        let left_width = code_total / 2;
+        let right_width = code_total - left_width;
+        let left_x = area.x;
+        let old_number_x = left_x + left_width;
+        let gutter_x = old_number_x + LINE_NUMBER_COLS + 1;
+        let new_number_x = gutter_x + GUTTER_COLS + 1;
+        let right_x = new_number_x + LINE_NUMBER_COLS;
+        assert!(
+            left_width > 0 && right_width > 0,
+            "both split code columns are positive"
+        );
+        assert_eq!(
+            right_x + right_width,
+            area.right(),
+            "split columns tile diff area"
+        );
+        SplitColumns {
+            left_x,
+            left_width,
+            old_number_x,
+            gutter_x,
+            new_number_x,
+            right_x,
+            right_width,
+        }
+    }
+}
+
 fn draw_with_comment_boxes(
     buffer: &mut Buffer,
     area: Rect,
@@ -2123,6 +2300,10 @@ fn draw_with_comment_boxes(
     let visible_rows = usize::from(area.height);
     let selection = viewer.selection_range();
     let search_query = viewer.active_search_query();
+    let split_columns = match viewer.active_layout() {
+        ActiveLayout::Split if area.width >= SPLIT_HARD_MIN_WIDTH => Some(SplitColumns::of(area)),
+        ActiveLayout::Split | ActiveLayout::Unified => None,
+    };
 
     for offset in 0..visible_rows {
         let disp_index = display_scroll.saturating_add(offset);
@@ -2139,16 +2320,29 @@ fn draw_with_comment_boxes(
                     .as_ref()
                     .is_some_and(|range| range.contains(&row_index));
                 match viewer.active_layout() {
-                    ActiveLayout::Split => draw_split_single_row(
-                        buffer,
-                        area,
-                        y,
-                        viewer,
-                        row_index,
-                        is_cursor,
-                        is_selected,
-                        search_query,
-                    ),
+                    ActiveLayout::Split => {
+                        if let Some(columns) = split_columns {
+                            let grid = rasterize_cells(
+                                &viewer.split().ribbons,
+                                row_index,
+                                1,
+                                GUTTER_COLS,
+                                RIBBON_PALETTE,
+                            );
+                            draw_split_single_row(
+                                buffer,
+                                area,
+                                columns,
+                                y,
+                                viewer,
+                                row_index,
+                                is_cursor,
+                                is_selected,
+                                search_query,
+                                grid.first().map(Vec::as_slice),
+                            );
+                        }
+                    }
                     ActiveLayout::Unified => draw_unified_single_row(
                         buffer,
                         area,
@@ -2165,7 +2359,9 @@ fn draw_with_comment_boxes(
                 box_index,
                 line_index,
             } => {
+                assert!(box_index < plan.boxes.len());
                 let rendered = &plan.boxes[box_index];
+                assert!(rendered.finding_index < loaded.report.findings.len());
                 let finding = &loaded.report.findings[rendered.finding_index];
                 let is_selected = selected_finding.is_some_and(|id| *id == finding.id);
                 draw_comment_box_line(
@@ -2184,29 +2380,18 @@ fn draw_with_comment_boxes(
 fn draw_split_single_row(
     buffer: &mut Buffer,
     area: Rect,
+    columns: SplitColumns,
     y: u16,
     viewer: &Viewer,
     row_index: usize,
     is_cursor: bool,
     is_selected: bool,
     search_query: Option<&str>,
+    ribbon_cells: Option<&[RibbonCell]>,
 ) {
     let Some(row) = viewer.split().rows.get(row_index) else {
         return;
     };
-    let center_width = LINE_NUMBER_COLS + 1 + GUTTER_COLS + 1 + LINE_NUMBER_COLS;
-    if area.width < SPLIT_HARD_MIN_WIDTH {
-        return;
-    }
-    let code_total = area.width - center_width;
-    let left_width = code_total / 2;
-    let right_width = code_total - left_width;
-    let left_x = area.x;
-    let old_number_x = left_x + left_width;
-    let gutter_x = old_number_x + LINE_NUMBER_COLS + 1;
-    let new_number_x = gutter_x + GUTTER_COLS + 1;
-    let right_x = new_number_x + LINE_NUMBER_COLS;
-
     match row {
         SplitLine::FileHeader { file } => {
             draw_file_banner(
@@ -2219,17 +2404,17 @@ fn draw_split_single_row(
         }
         SplitLine::BinaryNotice { .. } => {
             buffer.set_stringn(
-                left_x,
+                columns.left_x,
                 y,
                 "Binary file changed",
-                usize::from(left_width),
+                usize::from(columns.left_width),
                 Style::new().fg(moonlight::YELLOW),
             );
             buffer.set_stringn(
-                right_x,
+                columns.right_x,
                 y,
                 "Binary file changed",
-                usize::from(right_width),
+                usize::from(columns.right_width),
                 Style::new().fg(moonlight::YELLOW),
             );
         }
@@ -2237,8 +2422,8 @@ fn draw_split_single_row(
             if let Some(left) = pair.left() {
                 draw_left_row(
                     buffer,
-                    Rect::new(left_x, y, left_width, 1),
-                    old_number_x,
+                    Rect::new(columns.left_x, y, columns.left_width, 1),
+                    columns.old_number_x,
                     left,
                     viewer,
                     is_cursor,
@@ -2249,8 +2434,8 @@ fn draw_split_single_row(
             if let Some(right) = pair.right() {
                 draw_right_row(
                     buffer,
-                    Rect::new(right_x, y, right_width, 1),
-                    new_number_x,
+                    Rect::new(columns.right_x, y, columns.right_width, 1),
+                    columns.new_number_x,
                     right,
                     viewer,
                     is_cursor,
@@ -2258,17 +2443,10 @@ fn draw_split_single_row(
                     search_query,
                 );
             }
-            let grid = rasterize_cells(
-                &viewer.split().ribbons,
-                row_index,
-                1,
-                GUTTER_COLS,
-                RIBBON_PALETTE,
-            );
-            if let Some(cells) = grid.first() {
+            if let Some(cells) = ribbon_cells {
                 for (column, cell) in cells.iter().enumerate() {
                     let col_offset = u16::try_from(column).expect("gutter column offset fits u16");
-                    let x = gutter_x + col_offset;
+                    let x = columns.gutter_x + col_offset;
                     if x < area.right() {
                         let mut style = Style::new();
                         if let Some(fg) = cell.fg {
@@ -2437,6 +2615,8 @@ fn draw_comment_box_line(
     line_index: usize,
     active: bool,
 ) {
+    assert_eq!(finding.tag, FindingTag::Comment);
+    assert!(line_index < rendered.height());
     if row_area.width < 6 {
         return;
     }
@@ -2473,7 +2653,7 @@ fn draw_comment_box_line(
         if finding.side == DiffSide::Left {
             title.push_str(" [LEFT]");
         }
-        let _ = write!(title, " · {}", finding.skill);
+        write!(title, " · {}", finding.skill).expect("writing to String is infallible");
         let mut badges: Vec<(&str, Color)> = Vec::new();
         if rendered.out_of_diff {
             badges.push((" ⚠ line not in diff", moonlight::YELLOW));
@@ -2542,6 +2722,7 @@ fn draw_comment_box_line(
         let body_idx = line_index - 1;
         let text = rendered.body_lines.get(body_idx).map_or("", String::as_str);
         let text_room = inner_width.saturating_sub(2);
+        assert_eq!(text_room, comment_box_text_cols(row_area.width));
         let shown = sidebar::cut(text, text_room);
         let pad = text_room.saturating_sub(shown.width());
         let text_fg = if finding.skipped {
@@ -2571,29 +2752,7 @@ fn draw_split(
     if area.is_empty() {
         return None;
     }
-    let center_width = LINE_NUMBER_COLS + 1 + GUTTER_COLS + 1 + LINE_NUMBER_COLS;
-    assert!(
-        area.width >= SPLIT_HARD_MIN_WIDTH,
-        "ActiveLayout::Split requires diff width >= SPLIT_HARD_MIN_WIDTH"
-    );
-    let code_total = area.width - center_width;
-    let left_width = code_total / 2;
-    let right_width = code_total - left_width;
-    let left_x = area.x;
-    let old_number_x = left_x + left_width;
-    let gutter_x = old_number_x + LINE_NUMBER_COLS + 1;
-    let new_number_x = gutter_x + GUTTER_COLS + 1;
-    let right_x = new_number_x + LINE_NUMBER_COLS;
-    assert!(
-        left_width > 0 && right_width > 0,
-        "both split code columns are positive"
-    );
-    assert_eq!(
-        right_x + right_width,
-        area.right(),
-        "split columns tile diff area"
-    );
-
+    let columns = SplitColumns::of(area);
     let visible_rows = usize::from(area.height);
     let selection = viewer.selection_range();
     let search_query = viewer.active_search_query();
@@ -2611,91 +2770,40 @@ fn draw_split(
 
     for offset in 0..visible_rows {
         let row_index = viewer.scroll() + offset;
-        let Some(row) = viewer.split().rows.get(row_index) else {
+        if row_index >= viewer.split().rows.len() {
             break;
-        };
+        }
         let y_offset = u16::try_from(offset).expect("visible row offset fits u16");
         let y = area.y + y_offset;
         let is_cursor = focused && !viewer.is_tree_focused() && row_index == viewer.cursor();
         let is_selected = selection
             .as_ref()
             .is_some_and(|range| range.contains(&row_index));
-
-        match row {
-            SplitLine::FileHeader { file } => {
-                draw_file_banner(
-                    buffer,
-                    Rect::new(area.x, y, area.width, 1),
-                    viewer,
-                    *file,
-                    is_cursor,
-                );
-            }
-            SplitLine::BinaryNotice { .. } => {
-                buffer.set_stringn(
-                    left_x,
-                    y,
-                    "Binary file changed",
-                    usize::from(left_width),
-                    Style::new().fg(moonlight::YELLOW),
-                );
-                buffer.set_stringn(
-                    right_x,
-                    y,
-                    "Binary file changed",
-                    usize::from(right_width),
-                    Style::new().fg(moonlight::YELLOW),
-                );
-            }
-            SplitLine::Pair(pair) => {
-                if let Some(left) = pair.left() {
-                    draw_left_row(
-                        buffer,
-                        Rect::new(left_x, y, left_width, 1),
-                        old_number_x,
-                        left,
-                        viewer,
-                        is_cursor,
-                        is_selected,
-                        search_query,
-                    );
-                }
-                if let Some(right) = pair.right() {
-                    draw_right_row(
-                        buffer,
-                        Rect::new(right_x, y, right_width, 1),
-                        new_number_x,
-                        right,
-                        viewer,
-                        is_cursor,
-                        is_selected,
-                        search_query,
-                    );
-                }
-                if let Some(grid) = &fallback_cells {
-                    for (column, cell) in grid[offset].iter().enumerate() {
-                        let col_offset =
-                            u16::try_from(column).expect("gutter column offset fits u16");
-                        let x = gutter_x + col_offset;
-                        if x < area.right() {
-                            let mut style = Style::new();
-                            if let Some(fg) = cell.fg {
-                                style = style.fg(Color::Rgb(fg.r, fg.g, fg.b));
-                            }
-                            if let Some(bg) = cell.bg {
-                                style = style.bg(Color::Rgb(bg.r, bg.g, bg.b));
-                            }
-                            let mut utf8 = [0u8; 4];
-                            buffer.set_string(x, y, cell.glyph.encode_utf8(&mut utf8), style);
-                        }
-                    }
-                }
-            }
-        }
+        let ribbon_cells = fallback_cells
+            .as_ref()
+            .and_then(|grid| grid.get(offset))
+            .map(Vec::as_slice);
+        draw_split_single_row(
+            buffer,
+            area,
+            columns,
+            y,
+            viewer,
+            row_index,
+            is_cursor,
+            is_selected,
+            search_query,
+            ribbon_cells,
+        );
     }
 
     let kitty = kitty?;
-    let gutter_rect = RibbonRect::from_rect(Rect::new(gutter_x, area.y, GUTTER_COLS, area.height))?;
+    let gutter_rect = RibbonRect::from_rect(Rect::new(
+        columns.gutter_x,
+        area.y,
+        GUTTER_COLS,
+        area.height,
+    ))?;
     let key = RibbonCacheKey {
         rect: gutter_rect,
         scroll: viewer.scroll(),
@@ -2937,145 +3045,26 @@ fn draw_unified(buffer: &mut Buffer, area: Rect, viewer: &Viewer, focused: bool)
     let visible_rows = usize::from(area.height);
     let selection = viewer.selection_range();
     let search_query = viewer.active_search_query();
-    let prefix_width = LINE_NUMBER_COLS + 1 + LINE_NUMBER_COLS + 3;
 
     for offset in 0..visible_rows {
         let row_index = viewer.scroll() + offset;
-        let Some(row) = viewer.unified().rows.get(row_index) else {
+        if row_index >= viewer.unified().rows.len() {
             break;
-        };
+        }
         let y_offset = u16::try_from(offset).expect("visible row offset fits u16");
         let y = area.y + y_offset;
         let is_cursor = focused && !viewer.is_tree_focused() && row_index == viewer.cursor();
         let is_selected = selection
             .as_ref()
             .is_some_and(|range| range.contains(&row_index));
-
-        let (old_text, new_text, marker, marker_fg, base_bg, emphasis_bg, text, syntax, emphasis) =
-            match row {
-                UnifiedRow::FileHeader { file } => {
-                    draw_file_banner(
-                        buffer,
-                        Rect::new(area.x, y, area.width, 1),
-                        viewer,
-                        *file,
-                        is_cursor,
-                    );
-                    continue;
-                }
-                UnifiedRow::HunkHeader { text, .. } => {
-                    let bg = if is_cursor {
-                        moonlight::LIFTED
-                    } else {
-                        moonlight::SURFACE
-                    };
-                    fill_row(
-                        buffer,
-                        Rect::new(area.x, y, area.width, 1),
-                        Style::new().bg(bg),
-                    );
-                    let shown = sidebar::cut(&format!(" {text}"), usize::from(area.width));
-                    buffer.set_stringn(
-                        area.x,
-                        y,
-                        &shown,
-                        usize::from(area.width),
-                        Style::new().fg(moonlight::CYAN).bg(bg),
-                    );
-                    continue;
-                }
-                UnifiedRow::BinaryNotice { .. } => {
-                    buffer.set_stringn(
-                        area.x,
-                        y,
-                        " Binary file changed",
-                        usize::from(area.width),
-                        Style::new().fg(moonlight::YELLOW),
-                    );
-                    continue;
-                }
-                UnifiedRow::Context {
-                    old_line,
-                    new_line,
-                    at,
-                } => {
-                    let line = at.get(viewer.patch());
-                    (
-                        format_line_number(*old_line),
-                        format_line_number(*new_line),
-                        " ",
-                        moonlight::MUTE,
-                        row_bg(Color::Reset, is_cursor, is_selected),
-                        None,
-                        line.text.as_str(),
-                        line.syntax.as_slice(),
-                        &[][..],
-                    )
-                }
-                UnifiedRow::Deleted { old_line, at } => {
-                    let line = at.get(viewer.patch());
-                    (
-                        format_line_number(*old_line),
-                        blank_line_number(),
-                        "-",
-                        moonlight::RED,
-                        row_bg(DEL_BG, is_cursor, is_selected),
-                        Some(DEL_EMPH_BG),
-                        line.text.as_str(),
-                        line.syntax.as_slice(),
-                        line.emphasis.as_slice(),
-                    )
-                }
-                UnifiedRow::Added { new_line, at } => {
-                    let line = at.get(viewer.patch());
-                    (
-                        blank_line_number(),
-                        format_line_number(*new_line),
-                        "+",
-                        moonlight::GREEN,
-                        row_bg(ADD_BG, is_cursor, is_selected),
-                        Some(ADD_EMPH_BG),
-                        line.text.as_str(),
-                        line.syntax.as_slice(),
-                        line.emphasis.as_slice(),
-                    )
-                }
-            };
-
-        if base_bg != Color::Reset {
-            fill_row(
-                buffer,
-                Rect::new(area.x, y, area.width, 1),
-                Style::new().bg(base_bg),
-            );
-        }
-        let gutter = Line::from(vec![
-            Span::styled(old_text, Style::new().fg(moonlight::MUTE).bg(base_bg)),
-            Span::styled(" ", Style::new().bg(base_bg)),
-            Span::styled(new_text, Style::new().fg(moonlight::MUTE).bg(base_bg)),
-            Span::styled(" ", Style::new().bg(base_bg)),
-            Span::styled(
-                marker,
-                Style::new()
-                    .fg(marker_fg)
-                    .bg(base_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::new().bg(base_bg)),
-        ]);
-        buffer.set_line(area.x, y, &gutter, area.width.min(prefix_width));
-        if area.width <= prefix_width {
-            continue;
-        }
-        let code_rect = Rect::new(area.x + prefix_width, y, area.width - prefix_width, 1);
-        draw_styled_code(
+        draw_unified_single_row(
             buffer,
-            code_rect,
-            text,
-            syntax,
-            emphasis,
-            base_bg,
-            emphasis_bg,
+            area,
+            y,
+            viewer,
+            row_index,
+            is_cursor,
+            is_selected,
             search_query,
         );
     }
@@ -3594,7 +3583,6 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             "header counts findings:\n{screen}"
         );
 
-        // Open findings list (F) -> PR summary from findings.md at top, grouped by tag.
         pane.key(&KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
         assert!(pane.is_capturing_keys());
         let mut list_buf = Buffer::empty(area);
@@ -3608,7 +3596,6 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         assert!(list_screen.contains("follow-up (1)"), "{list_screen}");
         assert!(list_screen.contains("drop (1)"), "{list_screen}");
 
-        // Pick f1 (first item) with Enter -> jumps to it and closes list.
         pane.key(&KeyEvent::from(KeyCode::Enter));
         assert!(!pane.is_capturing_keys());
         assert_eq!(
@@ -3616,7 +3603,6 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             Some("f1")
         );
 
-        // Edit f1 draft in multi-line edit box (i) and save with Ctrl-s.
         pane.key(&KeyEvent::from(KeyCode::Char('i')));
         assert!(pane.is_capturing_keys());
         pane.key(&KeyEvent::from(KeyCode::Enter));
@@ -3625,7 +3611,6 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         assert_eq!(edit_action, ReviewAction::None);
         assert!(!pane.is_capturing_keys());
 
-        // Verify review.json and findings.md were saved immediately with edited=true.
         let saved_json = std::fs::read_to_string(dir.path().join("review.json")).unwrap();
         let saved_report = lune_domain::reviews::ReviewReport::parse(&saved_json).unwrap();
         let f1 = saved_report
@@ -3643,7 +3628,6 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         assert!(saved_md.contains("second line of draft"));
         assert!(saved_md.contains("[edited]"));
 
-        // Toggle skip (x) on f1 without deleting it.
         assert_eq!(
             pane.key(&KeyEvent::from(KeyCode::Char('x'))),
             ReviewAction::None
@@ -3659,22 +3643,19 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             .unwrap();
         assert!(f1_skipped.skipped);
 
-        // Open findings list, jump to drop finding f4 (index 3), re-tag to comment -> requires draft.
         pane.key(&KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
-        pane.key(&KeyEvent::from(KeyCode::Char('j'))); // f2
-        pane.key(&KeyEvent::from(KeyCode::Char('j'))); // f3
-        pane.key(&KeyEvent::from(KeyCode::Char('j'))); // f4 (drop, no body)
+        pane.key(&KeyEvent::from(KeyCode::Char('j')));
+        pane.key(&KeyEvent::from(KeyCode::Char('j')));
+        pane.key(&KeyEvent::from(KeyCode::Char('j')));
         pane.key(&KeyEvent::from(KeyCode::Enter));
         assert_eq!(
             pane.selected_finding.as_ref().map(FindingId::as_str),
             Some("f4")
         );
 
-        // Press t -> c to turn drop into comment: opens draft editor because a draft is needed.
         pane.key(&KeyEvent::from(KeyCode::Char('t')));
         pane.key(&KeyEvent::from(KeyCode::Char('c')));
         assert!(matches!(pane.modal, Some(FindingsModal::Edit(_))));
-        // Empty save is refused and keeps editor open.
         pane.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(matches!(pane.modal, Some(FindingsModal::Edit(_))));
         assert!(pane.paste("actually worth asking about?"));
@@ -3696,9 +3677,8 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         let md_after_retag = std::fs::read_to_string(dir.path().join("findings.md")).unwrap();
         assert!(md_after_retag.contains("actually worth asking about?"));
 
-        // Re-tag f1 from comment -> follow-up via t -> f and verify disk matches.
         pane.key(&KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
-        pane.key(&KeyEvent::from(KeyCode::Char('g'))); // f1
+        pane.key(&KeyEvent::from(KeyCode::Char('g')));
         pane.key(&KeyEvent::from(KeyCode::Enter));
         assert_eq!(
             pane.selected_finding.as_ref().map(FindingId::as_str),
@@ -3740,7 +3720,6 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             screen.contains("review.json error:"),
             "error banner describes parse failure:\n{screen}"
         );
-        // Pressing finding keys with invalid JSON never panics.
         assert_eq!(
             pane.key(&KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT)),
             ReviewAction::None

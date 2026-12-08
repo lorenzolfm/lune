@@ -8575,16 +8575,19 @@ impl App {
 
     #[must_use]
     fn sync_review_findings(&mut self, force: bool) -> bool {
-        let Some(state_dir) = self
-            .state_folder
-            .as_ref()
-            .and_then(|folder| folder.root().ok())
-            .map(Path::to_path_buf)
-        else {
-            return false;
+        let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
+            Some(Ok(root)) => root.to_path_buf(),
+            Some(Err(unset)) => {
+                log::say(&format!("review findings: {unset}"));
+                return false;
+            }
+            None => return false,
         };
         let target = self.viewed().and_then(|right| {
-            if !right.has_review() || *right.machine() != Machine::Local {
+            if !right.has_review() {
+                return None;
+            }
+            if *right.machine() != Machine::Local {
                 return None;
             }
             let worktree_id = right.worktree();
@@ -8593,16 +8596,19 @@ impl App {
             let pr = self
                 .sidebar
                 .pull_request_for(&Machine::Local, &worktree.folder)?;
-            let dir = lune_domain::reviews::review_dir(&state_dir, &pr, &head_oid).ok()?;
-            Some((dir, head_oid))
+            match lune_domain::reviews::review_dir(&state_dir, &pr, &head_oid) {
+                Ok(dir) => Some((dir, head_oid)),
+                Err(why) => {
+                    log::say(&format!("review findings: {why}"));
+                    None
+                }
+            }
         });
         match (self.viewed_mut(), target) {
             (Some(right), Some((dir, head_oid))) => {
                 right.sync_review_findings(&dir, &head_oid, force)
             }
-            (Some(right), None) if right.has_review() && right.review_head_oid().is_some() => {
-                right.clear_review_findings()
-            }
+            (Some(right), None) if right.has_review() => right.clear_review_findings(),
             _ => false,
         }
     }
@@ -21363,7 +21369,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             String::from_utf8_lossy(&bytes).into_owned()
         };
 
-        // Draw and verify the inline comment box loaded automatically for the PR worktree head.
         app.draw_at(&mut terminal, now).unwrap();
         let screen = drawn_text();
         assert!(
@@ -21371,9 +21376,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "review view shows PR comment draft:\n{screen}"
         );
 
-        // Context exposes Space r finding commands.
         assert!(app.context().fits(crate::actions::Action::ReviewFindings));
-        // Jump to finding with ) -> context now exposes edit/tag/skip too.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::new(
                 KeyCode::Char(')'),
@@ -21391,7 +21394,6 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .fits(crate::actions::Action::ReviewSkipFinding)
         );
 
-        // Edit draft via Normal-mode key i + paste + Ctrl-s.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('i')))),
             now,
@@ -21420,7 +21422,6 @@ diff --git a/src/lib.rs b/src/lib.rs
         let saved_md = std::fs::read_to_string(review_dir.join("findings.md")).unwrap();
         assert!(saved_md.contains("extra detail"));
 
-        // Corrupt review.json and reload (r) -> renders error banner instead of crashing.
         std::fs::write(review_dir.join("review.json"), "{ broken").unwrap();
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('r')))),

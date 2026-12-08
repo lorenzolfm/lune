@@ -909,7 +909,7 @@ fn install_fake_review_gh(bin: &Path, state_dir: &Path) {
     let script_body = format!(
         r#"printf '%s\n' "$*" >> '{gh_log}'
 case "$*" in
-  *--method*POST*|*--method*PUT*|*--method*PATCH*|*--method*DELETE*|"pr review"*|"pr comment"*|"pr merge"*|"pr edit"*|"issue create"*)
+  *--method*POST*|*--method*PUT*|*--method*PATCH*|*--method*DELETE*|*"-X POST"*|*"-X PUT"*|*"-X PATCH"*|*"-X DELETE"*|*" -f "*|*" -F "*|*--field*|*--raw-field*|*--input*|"pr review"*|"pr comment"*|"pr merge"*|"pr edit"*|"issue create"*)
     echo "FORBIDDEN WRITE CALL: $*" >&2
     exit 99
     ;;

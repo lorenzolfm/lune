@@ -500,6 +500,9 @@ fn started_review(
     path: &Path,
 ) -> Result<Started, String> {
     let trimmed = link.trim();
+    if trimmed.is_empty() {
+        return Err("give a GitHub pull request link".to_owned());
+    }
     let parsed =
         Link::parse(trimmed).ok_or_else(|| format!("{trimmed} is no GitHub pull request link"))?;
     let TypedLink::Pull(pull) = TypedLink::of(parsed) else {
@@ -513,6 +516,11 @@ fn started_review(
     };
     let cwd = env::current_dir().map_err(|error| format!("no directory to start from: {error}"))?;
     let cwd = worktrees::real(&cwd)?;
+    assert!(
+        cwd.is_absolute(),
+        "resolved cwd must be absolute: {}",
+        cwd.display()
+    );
     linked(
         path,
         &cwd,
@@ -647,7 +655,9 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         here: true,
     });
     let worked = here.chain(others).collect();
-    let pasted = Pasted::new(work.clone(), worked).wanting(resolved.wanted())?;
+    let pasted = Pasted::new(work.clone(), worked)
+        .wanting(resolved.wanted())
+        .expect("only a pull request link requests Wanted::AtHead");
     let ready = Luned::at(path, &Machine::Local, reach::ANSWER)?
         .paste(&pasted, drop)
         .map_err(said)?;

@@ -7731,9 +7731,14 @@ impl SidebarState {
         machine: &Machine,
         dir: &Dir,
     ) -> Option<lune_protocol::github::PullPage> {
-        self.seen(machine)
-            .and_then(|seen| pull_requests(seen.pull_requests).remove(dir.as_str()))
-            .map(|pr| pr.page)
+        self.seen(machine).and_then(|seen| {
+            seen.pull_requests
+                .iter()
+                .take(lune_protocol::github::PULL_REQUESTS_MAX)
+                .filter(|pr| pr.dir == dir.as_str())
+                .find_map(PullRequest::of_api)
+                .map(|pr| pr.page)
+        })
     }
 
     fn ran_in(&self, machine: &Machine, session: &Listed, key: TerminalKey) -> Ran {

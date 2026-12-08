@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    FINDING_BODY_BYTES_MAX, FINDINGS_FILE, FindingId, FindingTag, MARKDOWN_BYTES_MAX,
+    FINDING_BODY_BYTES_MAX, FINDINGS_FILE, FINDINGS_MAX, FindingId, FindingTag, MARKDOWN_BYTES_MAX,
     REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewFinding, ReviewReport, extract_findings_summary,
     render_findings_markdown,
 };
@@ -21,7 +21,18 @@ use crate::menu::{self, Hint};
 use crate::moonlight;
 use crate::sidebar::{self, ACCENT};
 
+const PASTE_SCAN_BYTES_MAX: usize = FINDING_BODY_BYTES_MAX * 2;
+
+const _: () = assert!(PASTE_SCAN_BYTES_MAX >= FINDING_BODY_BYTES_MAX);
+
 static SAVE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindingCounts {
+    pub comments: usize,
+    pub follow_ups: usize,
+    pub drops: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFindings {
@@ -43,18 +54,21 @@ impl LoadedFindings {
     }
 
     #[must_use]
-    pub fn counts(&self) -> (usize, usize, usize) {
-        let mut comments = 0usize;
-        let mut follow_ups = 0usize;
-        let mut drops = 0usize;
+    pub fn counts(&self) -> FindingCounts {
+        assert!(self.report.findings.len() <= FINDINGS_MAX);
+        let mut counts = FindingCounts::default();
         for finding in &self.report.findings {
             match finding.tag {
-                FindingTag::Comment => comments += 1,
-                FindingTag::FollowUp => follow_ups += 1,
-                FindingTag::Drop => drops += 1,
+                FindingTag::Comment => counts.comments += 1,
+                FindingTag::FollowUp => counts.follow_ups += 1,
+                FindingTag::Drop => counts.drops += 1,
             }
         }
-        (comments, follow_ups, drops)
+        assert_eq!(
+            counts.comments + counts.follow_ups + counts.drops,
+            self.report.findings.len()
+        );
+        counts
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -108,11 +122,18 @@ pub fn load_review_dir(dir: &Path, expected_head: &GitOid) -> LoadOutcome {
     }
 
     let findings_path = dir.join(FINDINGS_FILE);
-    let pr_summary = read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX)
-        .ok()
-        .flatten()
-        .and_then(|markdown| extract_findings_summary(&markdown))
-        .or_else(|| report.summary.clone());
+    let pr_summary = match read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX) {
+        Ok(Some(markdown)) => {
+            extract_findings_summary(&markdown).or_else(|| report.summary.clone())
+        }
+        Ok(None) => report.summary.clone(),
+        Err(error) => {
+            return LoadOutcome::Failed {
+                dir: dir.to_owned(),
+                error,
+            };
+        }
+    };
 
     LoadOutcome::Loaded(Box::new(LoadedFindings {
         dir: dir.to_owned(),
@@ -130,32 +151,57 @@ pub fn save_review_dir(
     report.validate()?;
     let encoded =
         serde_json::to_string_pretty(report).map_err(|error| format!("review.json: {error}"))?;
-    write_file_atomic(&dir.join(REVIEW_JSON_FILE), &format!("{encoded}\n"))?;
+    let encoded_with_newline = format!("{encoded}\n");
+    if encoded_with_newline.len() > REVIEW_JSON_BYTES_MAX {
+        return Err(format!(
+            "{REVIEW_JSON_FILE}: encoded size ({} bytes) exceeds {REVIEW_JSON_BYTES_MAX} bytes",
+            encoded_with_newline.len()
+        ));
+    }
     let markdown = render_findings_markdown(report, pr_summary);
+    if markdown.len() > MARKDOWN_BYTES_MAX {
+        return Err(format!(
+            "{FINDINGS_FILE}: rendered size ({} bytes) exceeds {MARKDOWN_BYTES_MAX} bytes",
+            markdown.len()
+        ));
+    }
+    assert!(encoded_with_newline.len() <= REVIEW_JSON_BYTES_MAX);
+    assert!(markdown.len() <= MARKDOWN_BYTES_MAX);
+    write_file_atomic(&dir.join(REVIEW_JSON_FILE), &encoded_with_newline)?;
     write_file_atomic(&dir.join(FINDINGS_FILE), &markdown)?;
     Ok(())
 }
 
 fn read_text_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+    assert!(bytes_max > 0);
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let limit = u64::try_from(bytes_max).expect("usize fits u64");
+    let read_limit = limit
+        .checked_add(1)
+        .expect("bytes_max + 1 fits u64 without overflow");
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    file.take(read_limit)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() > bytes_max {
         return Err(format!("{}: exceeds {bytes_max} bytes", path.display()));
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|error| format!("{}: not valid UTF-8: {error}", path.display()))
+    let text = String::from_utf8(bytes)
+        .map_err(|error| format!("{}: not valid UTF-8: {error}", path.display()))?;
+    assert!(text.len() <= bytes_max);
+    Ok(Some(text))
 }
 
 fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    assert!(
+        path.file_name().is_some(),
+        "atomic write target has a file name: {}",
+        path.display()
+    );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
@@ -170,6 +216,9 @@ fn write_file_atomic(path: &Path, contents: &str) -> Result<(), String> {
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -199,6 +248,50 @@ pub struct DraftEditor {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerticalDirection {
+    Up,
+    Down,
+}
+
+fn is_allowed_draft_char(ch: char) -> bool {
+    !ch.is_control() || ch == '\n' || ch == '\t'
+}
+
+fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len().min(bytes_budget));
+    let mut scanned_bytes = 0usize;
+    let mut truncated = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        scanned_bytes = scanned_bytes.saturating_add(ch.len_utf8());
+        if scanned_bytes > scan_bytes_max {
+            truncated = true;
+            break;
+        }
+        let normalized = if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+                scanned_bytes = scanned_bytes.saturating_add(1);
+            }
+            '\n'
+        } else {
+            ch
+        };
+        if !is_allowed_draft_char(normalized) {
+            continue;
+        }
+        let next_len = out.len().saturating_add(normalized.len_utf8());
+        if next_len > bytes_budget {
+            truncated = true;
+            break;
+        }
+        out.push(normalized);
+    }
+    assert!(out.len() <= bytes_budget);
+    (out, truncated)
+}
+
 impl DraftEditor {
     #[must_use]
     pub fn new(
@@ -206,8 +299,10 @@ impl DraftEditor {
         target_tag: FindingTag,
         return_to_list: bool,
     ) -> DraftEditor {
-        let text = finding.body.clone().unwrap_or_default();
+        let raw = finding.body.as_deref().unwrap_or("");
+        let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
         let cursor = text.len();
+        assert!(text.len() <= FINDING_BODY_BYTES_MAX);
         assert!(text.is_char_boundary(cursor));
         DraftEditor {
             finding_id: finding.id.clone(),
@@ -225,28 +320,22 @@ impl DraftEditor {
 
     pub fn paste(&mut self, pasted: &str) -> bool {
         let before = self.text.len();
-        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
-        let mut insert = String::new();
-        for ch in normalized.chars() {
-            if ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\t') {
-                continue;
-            }
-            let next_len = self
-                .text
-                .len()
-                .saturating_add(insert.len())
-                .saturating_add(ch.len_utf8());
-            if next_len > FINDING_BODY_BYTES_MAX {
-                break;
-            }
-            insert.push(ch);
-        }
+        let remaining_budget = FINDING_BODY_BYTES_MAX.saturating_sub(self.text.len());
+        let (insert, truncated) =
+            sanitize_draft_input(pasted, remaining_budget, PASTE_SCAN_BYTES_MAX);
         if !insert.is_empty() {
             assert!(self.text.is_char_boundary(self.cursor));
             self.text.insert_str(self.cursor, &insert);
             self.cursor += insert.len();
             self.error = None;
         }
+        if truncated {
+            self.error = Some(format!(
+                "paste truncated at {FINDING_BODY_BYTES_MAX} byte limit"
+            ));
+        }
+        assert!(self.text.len() <= FINDING_BODY_BYTES_MAX);
+        assert!(self.text.is_char_boundary(self.cursor));
         self.text.len() != before
     }
 
@@ -294,8 +383,8 @@ impl DraftEditor {
                     self.cursor = self.next_char_boundary(self.cursor);
                 }
             }
-            KeyCode::Up if bare => self.move_vertical(-1),
-            KeyCode::Down if bare => self.move_vertical(1),
+            KeyCode::Up if bare => self.move_vertical(VerticalDirection::Up),
+            KeyCode::Down if bare => self.move_vertical(VerticalDirection::Down),
             KeyCode::Home if bare => self.cursor = self.line_start(self.cursor),
             KeyCode::End if bare => self.cursor = self.line_end(self.cursor),
             KeyCode::Char('a') if ctrl => self.cursor = self.line_start(self.cursor),
@@ -313,6 +402,7 @@ impl DraftEditor {
                 let mut at = self.cursor;
                 while at > start {
                     let prev = self.prev_char_boundary(at);
+                    assert!(prev < at);
                     let ch = self.text[prev..at].chars().next().unwrap_or(' ');
                     if !ch.is_whitespace() {
                         break;
@@ -321,6 +411,7 @@ impl DraftEditor {
                 }
                 while at > start {
                     let prev = self.prev_char_boundary(at);
+                    assert!(prev < at);
                     let ch = self.text[prev..at].chars().next().unwrap_or(' ');
                     if ch.is_whitespace() {
                         break;
@@ -370,6 +461,8 @@ impl DraftEditor {
     }
 
     fn prev_char_boundary(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
         self.text[..at]
             .char_indices()
             .next_back()
@@ -377,6 +470,8 @@ impl DraftEditor {
     }
 
     fn next_char_boundary(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
         self.text[at..]
             .chars()
             .next()
@@ -384,34 +479,42 @@ impl DraftEditor {
     }
 
     fn line_start(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
         self.text[..at].rfind('\n').map_or(0, |nl| nl + 1)
     }
 
     fn line_end(&self, at: usize) -> usize {
+        assert!(at <= self.text.len());
+        assert!(self.text.is_char_boundary(at));
         self.text[at..]
             .find('\n')
             .map_or(self.text.len(), |rel| at + rel)
     }
 
-    fn move_vertical(&mut self, delta: isize) {
+    fn move_vertical(&mut self, direction: VerticalDirection) {
         let cur_start = self.line_start(self.cursor);
         let col = self.text[cur_start..self.cursor].chars().count();
-        if delta < 0 {
-            if cur_start == 0 {
-                return;
+        match direction {
+            VerticalDirection::Up => {
+                if cur_start == 0 {
+                    return;
+                }
+                let prev_end = cur_start - 1;
+                let prev_start = self.line_start(prev_end);
+                self.cursor = byte_at_char_col(&self.text[prev_start..prev_end], col) + prev_start;
             }
-            let prev_end = cur_start - 1;
-            let prev_start = self.line_start(prev_end);
-            self.cursor = byte_at_char_col(&self.text[prev_start..prev_end], col) + prev_start;
-        } else {
-            let cur_end = self.line_end(self.cursor);
-            if cur_end >= self.text.len() {
-                return;
+            VerticalDirection::Down => {
+                let cur_end = self.line_end(self.cursor);
+                if cur_end >= self.text.len() {
+                    return;
+                }
+                let next_start = cur_end + 1;
+                let next_end = self.line_end(next_start);
+                self.cursor = byte_at_char_col(&self.text[next_start..next_end], col) + next_start;
             }
-            let next_start = cur_end + 1;
-            let next_end = self.line_end(next_start);
-            self.cursor = byte_at_char_col(&self.text[next_start..next_end], col) + next_start;
         }
+        assert!(self.text.is_char_boundary(self.cursor));
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
@@ -513,12 +616,8 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
     let mut cursor_row = 0usize;
     let mut line_start = 0usize;
 
-    loop {
-        let rel_end = text[line_start..]
-            .find('\n')
-            .unwrap_or(text.len() - line_start);
-        let line_end = line_start + rel_end;
-        let logical = &text[line_start..line_end];
+    for logical in text.split('\n') {
+        let line_end = line_start + logical.len();
         let cursor_in_line =
             (cursor >= line_start && cursor <= line_end).then(|| cursor - line_start);
 
@@ -526,17 +625,17 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
         let mut chunk_start = 0usize;
         let mut chunk_cols = 0usize;
         for (idx, ch) in logical.char_indices() {
-            let w = if ch == '\t' {
+            let ch_width = if ch == '\t' {
                 4
             } else {
-                ch.width().unwrap_or(1).max(1)
+                ch.width().unwrap_or(0)
             };
-            if chunk_cols > 0 && chunk_cols + w > width {
+            if chunk_cols > 0 && chunk_cols + ch_width > width {
                 chunks.push((chunk_start, idx));
                 chunk_start = idx;
                 chunk_cols = 0;
             }
-            chunk_cols += w;
+            chunk_cols += ch_width;
         }
         chunks.push((chunk_start, logical.len()));
 
@@ -562,6 +661,8 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
                     let next = rel + ch.len_utf8();
                     let glyph = if ch == '\t' {
                         "    ".to_owned()
+                    } else if ch.is_control() {
+                        " ".to_owned()
                     } else {
                         ch.to_string()
                     };
@@ -579,18 +680,11 @@ fn wrap_editable_lines(text: &str, cursor: usize, width: usize) -> (Vec<Line<'st
             out.push(Line::from(spans));
         }
 
-        if line_end >= text.len() {
-            break;
-        }
-        line_start = line_end + 1;
+        line_start = line_end.saturating_add(1);
     }
 
-    if out.is_empty() {
-        out.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(" ", cursor_style),
-        ]));
-    }
+    assert_ne!(out.len(), 0);
+    assert!(cursor_row < out.len());
     (out, cursor_row)
 }
 
@@ -725,6 +819,7 @@ impl FindingsListState {
         loaded: &LoadedFindings,
         out_of_diff: &[bool],
     ) {
+        assert_eq!(out_of_diff.len(), loaded.report.findings.len());
         let Some(box_room) = BoxRoom::of(area) else {
             return;
         };
@@ -733,8 +828,11 @@ impl FindingsListState {
         if inner < 6 || room < 5 {
             return;
         }
-        let (comments, follow_ups, drops) = loaded.counts();
-        let right = format!("{comments}c · {follow_ups}f · {drops}d");
+        let counts = loaded.counts();
+        let right = format!(
+            "{}c · {}f · {}d",
+            counts.comments, counts.follow_ups, counts.drops
+        );
 
         let mut rows: Vec<Line<'static>> = Vec::new();
         let summary_text = loaded
@@ -749,23 +847,26 @@ impl FindingsListState {
         ));
         rows.push(Line::default());
 
-        let grouped = grouped_finding_indices(&loaded.report);
-        if grouped.is_empty() {
+        let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (idx, finding) in loaded.report.findings.iter().enumerate() {
+            let bucket = match finding.tag {
+                FindingTag::Comment => 0,
+                FindingTag::FollowUp => 1,
+                FindingTag::Drop => 2,
+            };
+            buckets[bucket].push(idx);
+        }
+        let total = loaded.report.findings.len();
+        if total == 0 {
             self.cursor = 0;
         } else {
-            self.cursor = self.cursor.min(grouped.len() - 1);
+            self.cursor = self.cursor.min(total - 1);
         }
 
         let mut selected_row = 0usize;
         let mut flat_pos = 0usize;
-        for tag in FindingTag::ALL {
-            let group: Vec<usize> = loaded
-                .report
-                .findings
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, finding)| (finding.tag == tag).then_some(idx))
-                .collect();
+        for (bucket_idx, tag) in FindingTag::ALL.iter().copied().enumerate() {
+            let group = &buckets[bucket_idx];
             let heading_color = tag_color(tag);
             rows.push(Line::from(vec![
                 Span::raw(" "),
@@ -777,19 +878,20 @@ impl FindingsListState {
             if group.is_empty() {
                 rows.push(Line::styled("   (none)", Style::new().fg(moonlight::MUTE)));
             } else {
-                for idx in group {
+                for &idx in group {
                     let finding = &loaded.report.findings[idx];
                     let active = flat_pos == self.cursor;
                     if active {
                         selected_row = rows.len();
                     }
-                    let off_diff = out_of_diff.get(idx).copied().unwrap_or(false);
+                    let off_diff = out_of_diff[idx];
                     rows.push(format_finding_list_row(finding, off_diff, active, inner));
                     flat_pos += 1;
                 }
             }
             rows.push(Line::default());
         }
+        assert_eq!(flat_pos, total);
 
         let footer = [
             Line::default(),
@@ -824,6 +926,7 @@ impl FindingsListState {
 
 #[must_use]
 pub fn grouped_finding_indices(report: &ReviewReport) -> Vec<usize> {
+    assert!(report.findings.len() <= FINDINGS_MAX);
     let mut out = Vec::with_capacity(report.findings.len());
     for tag in FindingTag::ALL {
         for (idx, finding) in report.findings.iter().enumerate() {
@@ -832,6 +935,7 @@ pub fn grouped_finding_indices(report: &ReviewReport) -> Vec<usize> {
             }
         }
     }
+    assert_eq!(out.len(), report.findings.len());
     out
 }
 
@@ -969,7 +1073,10 @@ impl TagPickerState {
                 self.cursor = self.cursor.saturating_sub(1);
                 TagOutcome::Continue
             }
-            KeyCode::Enter if bare => TagOutcome::Pick(FindingTag::ALL[self.cursor]),
+            KeyCode::Enter if bare => {
+                assert!(self.cursor < FindingTag::ALL.len());
+                TagOutcome::Pick(FindingTag::ALL[self.cursor])
+            }
             _ => TagOutcome::Continue,
         }
     }
@@ -991,6 +1098,7 @@ impl TagPickerState {
             ('d', FindingTag::Drop, "noise, duplicate, or wrong"),
         ];
         for (idx, (hotkey, tag, desc)) in choices.iter().enumerate() {
+            assert_eq!(*tag, FindingTag::ALL[idx]);
             let active = idx == self.cursor;
             let current = *tag == self.current_tag;
             let bg = if active {
@@ -1042,8 +1150,8 @@ pub const fn tag_color(tag: FindingTag) -> Color {
 }
 
 #[must_use]
-pub fn wrap_box_text(text: &str, max_cols: usize) -> Vec<String> {
-    if max_cols == 0 {
+pub fn wrap_box_text(text: &str, cols_max: usize) -> Vec<String> {
+    if cols_max == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -1056,25 +1164,38 @@ pub fn wrap_box_text(text: &str, max_cols: usize) -> Vec<String> {
         let mut current = String::new();
         let mut current_cols = 0usize;
         for word in cleaned.split_inclusive(' ') {
+            let trimmed_word = word.trim_end_matches(' ');
+            let trimmed_width = trimmed_word.width();
             let word_width = word.width();
-            if current_cols > 0 && current_cols + word_width > max_cols {
+            if current_cols > 0 && current_cols + trimmed_width > cols_max {
                 out.push(current.trim_end().to_owned());
                 current.clear();
                 current_cols = 0;
             }
-            if word_width <= max_cols {
+            if word_width <= cols_max {
                 current.push_str(word);
                 current_cols += word_width;
+            } else if trimmed_width <= cols_max {
+                current.push_str(trimmed_word);
+                out.push(current.trim_end().to_owned());
+                current.clear();
+                current_cols = 0;
             } else {
                 for ch in word.chars() {
-                    let w = ch.width().unwrap_or(0);
-                    if current_cols > 0 && current_cols + w > max_cols {
+                    if current_cols == 0 && ch == ' ' {
+                        continue;
+                    }
+                    let ch_width = ch.width().unwrap_or(0);
+                    if current_cols > 0 && current_cols + ch_width > cols_max {
                         out.push(current.trim_end().to_owned());
                         current.clear();
                         current_cols = 0;
+                        if ch == ' ' {
+                            continue;
+                        }
                     }
                     current.push(ch);
-                    current_cols += w;
+                    current_cols += ch_width;
                 }
             }
         }
@@ -1086,4 +1207,77 @@ pub fn wrap_box_text(text: &str, max_cols: usize) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use lune_domain::reviews::{DiffSide, FindingSkill, ReviewPath};
+
+    use super::*;
+
+    fn sample_finding(body: Option<&str>) -> ReviewFinding {
+        ReviewFinding {
+            id: FindingId::parse("f1").unwrap(),
+            tag: FindingTag::Comment,
+            skill: FindingSkill::ThermoNuclear,
+            path: ReviewPath::parse("src/lib.rs").unwrap(),
+            line: NonZeroU32::new(10).unwrap(),
+            start_line: None,
+            side: DiffSide::Right,
+            summary: "check bounds".to_owned(),
+            body: body.map(str::to_owned),
+            skipped: false,
+            edited: false,
+            posted_url: None,
+        }
+    }
+
+    #[test]
+    fn wrap_box_text_does_not_emit_blank_line_for_exact_width_words() {
+        assert_eq!(wrap_box_text("hello world", 5), vec!["hello", "world"]);
+        assert_eq!(wrap_box_text("hello world", 6), vec!["hello", "world"]);
+        assert_eq!(wrap_box_text("abcdefg", 3), vec!["abc", "def", "g"]);
+        assert_eq!(wrap_box_text("", 10), vec![""]);
+        assert_eq!(wrap_box_text("abc", 0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn draft_editor_paste_bounds_large_control_input_and_sanitizes_cursor_glyph() {
+        let finding = sample_finding(Some("hi\x1bthere\r\nnext"));
+        let mut editor = DraftEditor::new(&finding, FindingTag::Comment, false);
+        assert_eq!(editor.text, "hithere\nnext");
+
+        let (lines, row) = wrap_editable_lines("a\x1bb", 1, 20);
+        assert_eq!(row, 0);
+        let rendered: String = lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(!rendered.contains('\x1b'));
+
+        let huge_control = "\x07".repeat(PASTE_SCAN_BYTES_MAX + 128);
+        assert!(!editor.paste(&huge_control));
+        assert!(editor.error.is_some());
+    }
+
+    #[test]
+    fn load_review_dir_surfaces_unreadable_findings_markdown_instead_of_swallowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = GitOid::parse(&"1".repeat(40)).unwrap();
+        let report = ReviewReport {
+            head_sha: head.clone(),
+            summary: None,
+            findings: vec![sample_finding(Some("draft"))],
+        };
+        save_review_dir(dir.path(), &report, Some("Original summary.")).unwrap();
+
+        std::fs::write(dir.path().join(FINDINGS_FILE), [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(matches!(
+            load_review_dir(dir.path(), &head),
+            LoadOutcome::Failed { .. }
+        ));
+    }
 }

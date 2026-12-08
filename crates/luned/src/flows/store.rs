@@ -135,21 +135,7 @@ impl FlowStore {
             ));
         }
         assert!(encoded.len() <= FILE_BYTES_MAX);
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp)?;
-            file.write_all(&encoded)?;
-            file.sync_all()?;
-            fs::rename(&tmp, path)?;
-            if let Some(parent) = path.parent() {
-                File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        write_result.map_err(|error| format!("{}: {error}", path.display()))
+        write_file_atomic(path, &encoded)
     }
 
     pub fn set_aside(&self) -> Result<Option<PathBuf>, String> {
@@ -309,15 +295,45 @@ pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
         .map_err(|why| format!("{}: {why}", path.display()))
 }
 
-fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
+    assert!(
+        path.file_name().is_some(),
+        "atomic write target has a file name: {}",
+        path.display()
+    );
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    temp.write_all(contents)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    temp.persist(path)
+        .map_err(|error| format!("{}: {}", path.display(), error.error))?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    Ok(())
+}
+
+pub(crate) fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+    assert!(bytes_max > 0);
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let limit = u64::try_from(bytes_max).expect("usize fits u64");
+    let read_limit = limit
+        .checked_add(1)
+        .expect("bytes_max + 1 fits u64 without overflow");
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    file.take(read_limit)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() > bytes_max {

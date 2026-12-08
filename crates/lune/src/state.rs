@@ -31,7 +31,13 @@ impl Folder {
     }
 
     pub fn root(&self) -> Result<&Path, Unset> {
-        self.0.as_deref().map_err(|unset| *unset)
+        let root = self.0.as_deref().map_err(|unset| *unset)?;
+        assert!(
+            root.is_absolute(),
+            "state folder root must be absolute: {}",
+            root.display()
+        );
+        Ok(root)
     }
 
     pub fn path(&self, name: &str) -> Result<PathBuf, Unset> {

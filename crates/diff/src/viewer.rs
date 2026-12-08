@@ -930,6 +930,8 @@ impl Viewer {
     pub fn jump_to_row(&mut self, row: usize, viewport: usize) {
         if row < self.row_count() {
             self.jump_row(row, viewport);
+            assert_eq!(self.cursor, row);
+            assert!(self.cursor < self.row_count());
         }
     }
 

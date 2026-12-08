@@ -127,10 +127,14 @@ impl FlowRow {
 
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        matches!(
-            self.status,
-            FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed
-        )
+        match self.status {
+            FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => true,
+            FlowStatus::Running
+            | FlowStatus::WaitingInteractive
+            | FlowStatus::ConfirmMerge
+            | FlowStatus::Paused { .. }
+            | FlowStatus::StoppingForTakeOver => false,
+        }
     }
 }
 

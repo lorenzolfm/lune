@@ -23,9 +23,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{
-    self, Action, ChordScope, Command, Domain, Pasted, Placement, REVIEW, Shortcut,
-};
+use crate::actions::{self, Action, ChordScope, Command, Domain, Pasted, Placement, Shortcut};
 use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
@@ -2284,6 +2282,12 @@ impl Context {
 
     #[must_use]
     pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
+        if !matches!(findings, ReviewFindingsContext::None) {
+            assert!(
+                self.worktree_row().is_some(),
+                "review findings require a worktree context"
+            );
+        }
         self.review_findings = findings;
         self
     }
@@ -2598,19 +2602,22 @@ impl Context {
                 ReviewFindingsContext::Findings { has_current: true } => {
                     Offer::ReviewCommand(ReviewCommand::EditDraft)
                 }
-                _ => return None,
+                ReviewFindingsContext::Findings { has_current: false }
+                | ReviewFindingsContext::None => return None,
             },
             Action::ReviewTagFinding => match self.review_findings {
                 ReviewFindingsContext::Findings { has_current: true } => {
                     Offer::ReviewCommand(ReviewCommand::ChangeTag)
                 }
-                _ => return None,
+                ReviewFindingsContext::Findings { has_current: false }
+                | ReviewFindingsContext::None => return None,
             },
             Action::ReviewSkipFinding => match self.review_findings {
                 ReviewFindingsContext::Findings { has_current: true } => {
                     Offer::ReviewCommand(ReviewCommand::ToggleSkip)
                 }
-                _ => return None,
+                ReviewFindingsContext::Findings { has_current: false }
+                | ReviewFindingsContext::None => return None,
             },
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
@@ -5103,11 +5110,22 @@ impl PullingMenu {
             };
         }
         let argv = match (pulls, &readied) {
-            (Pulls::Worktree | Pulls::Review(_) | Pulls::Ship(_), _) => None,
-            (Pulls::Agent(agent), Readied::Link(link)) => Some(match Asks::of_link(link) {
-                Asks::Review => agents::on_skill(agent, REVIEW, Some(&link.url())),
-                Asks::Tackle => Argv::on_words(agent, format!("{TACKLE} {}", link.url()), &[]),
-            }),
+            (Pulls::Worktree, _) => None,
+            (Pulls::Review(_) | Pulls::Ship(_), _) => {
+                unreachable!("flow pulls returned early above")
+            }
+            (Pulls::Agent(agent), Readied::Link(link)) => {
+                assert_eq!(
+                    Asks::of_link(link),
+                    Asks::Tackle,
+                    "PR links use Pulls::Review rather than Pulls::Agent"
+                );
+                Some(Argv::on_words(
+                    agent,
+                    format!("{TACKLE} {}", link.url()),
+                    &[],
+                ))
+            }
             (Pulls::Agent(agent), Readied::Linear(page)) => Some(Argv::on_words(
                 agent,
                 format!("{TACKLE} {}", page.url()),

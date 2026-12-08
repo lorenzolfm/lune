@@ -134,18 +134,32 @@ fn parse_label(field: &str, raw: String) -> Result<Said, String> {
     Said::new(raw).ok_or_else(|| format!("diff {field} label is empty"))
 }
 
+pub const HEAD_OID_HEX_LENGTHS: [usize; 2] = [40, 64];
+
+const _: () = assert!(HEAD_OID_HEX_LENGTHS[0] < HEAD_OID_HEX_LENGTHS[1]);
+const _: () = assert!(HEAD_OID_HEX_LENGTHS[1] <= REF_LABEL_BYTES_MAX);
+
 fn parse_head_oid(raw: Option<String>) -> Result<Option<Said>, String> {
     let Some(raw) = raw else {
         return Ok(None);
     };
+    if raw.len() > REF_LABEL_BYTES_MAX {
+        return Err(format!("diff head_oid exceeds {REF_LABEL_BYTES_MAX} bytes"));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Err("diff head_oid must not be empty".to_owned());
     }
-    if !(40..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !HEAD_OID_HEX_LENGTHS.contains(&trimmed.len()) {
+        return Err(format!(
+            "diff head_oid {trimmed:?} must be 40 or 64 hex digits"
+        ));
+    }
+    if !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!("diff head_oid {trimmed:?} is not a hex commit OID"));
     }
     let lower = trimmed.to_ascii_lowercase();
+    assert!(HEAD_OID_HEX_LENGTHS.contains(&lower.len()));
     Ok(Some(Said::new(lower).expect("validated OID is non-empty")))
 }
 
@@ -224,6 +238,10 @@ impl ReadDiff {
 
     #[must_use]
     pub fn into_api(self) -> v1::ReadDiffResponse {
+        if let Some(oid) = &self.head_oid {
+            assert!(HEAD_OID_HEX_LENGTHS.contains(&oid.as_str().len()));
+            assert!(oid.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
         let untracked = self
             .untracked
             .into_iter()
@@ -366,5 +384,44 @@ mod tests {
             })
             .collect();
         assert!(ReadDiff::of_api(total_overflow).is_err());
+    }
+
+    #[test]
+    fn validates_head_oid_lengths_and_characters() {
+        for valid in [
+            "0123456789abcdef0123456789abcdef01234567",
+            "0123456789ABCDEF0123456789abcdef01234567",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            let mut raw = valid_response();
+            raw.head_oid = Some(valid.to_owned());
+            let parsed = ReadDiff::of_api(raw).unwrap();
+            assert_eq!(
+                parsed.head_oid().map(Said::as_str),
+                Some(valid.to_ascii_lowercase().as_str())
+            );
+        }
+
+        let mut absent = valid_response();
+        absent.head_oid = None;
+        assert!(ReadDiff::of_api(absent).unwrap().head_oid().is_none());
+
+        for invalid in [
+            "",
+            "   ",
+            &"a".repeat(39),
+            &"a".repeat(41),
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"g".repeat(40),
+            &"a".repeat(REF_LABEL_BYTES_MAX + 1),
+        ] {
+            let mut raw = valid_response();
+            raw.head_oid = Some(invalid.to_owned());
+            assert!(
+                ReadDiff::of_api(raw).is_err(),
+                "expected head_oid {invalid:?} to be rejected"
+            );
+        }
     }
 }
