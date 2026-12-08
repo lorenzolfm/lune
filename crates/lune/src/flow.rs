@@ -547,10 +547,14 @@ fn report_step(
     let projects = worktrees::kept(folder)?;
     let worktree = resolve_worktree(&projects, dir)?;
     let folders = Folders::of(&projects);
+    let step_stamp = env::var(flows::STEP_STAMP_ENV)
+        .ok()
+        .filter(|raw| !raw.is_empty());
     let request = ReportFlowStepRequest {
         on: None,
         worktree: worktree.get(),
         reason: reason.as_str().to_owned(),
+        step_stamp,
     };
     let response = tasks
         .block_on(daemon.report_flow_step(luned::ANSWER, request))
@@ -566,10 +570,21 @@ fn report_step(
             flow.worktree
         ));
     }
+    if response.step_name.trim().is_empty() {
+        return Err("luned recorded the step report without naming the step".to_owned());
+    }
+    if response.reason != reason.as_str() {
+        return Err(format!(
+            "luned recorded {:?}, not {:?}",
+            response.reason,
+            reason.as_str()
+        ));
+    }
     println!(
-        "reported on {}: {}",
+        "reported on {} ({}): {}",
         folders.named(worktree),
-        reason.as_str()
+        response.step_name,
+        response.reason
     );
     Ok(())
 }

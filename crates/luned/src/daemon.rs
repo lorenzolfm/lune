@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{FlowEntry, StepLimitsUpdate, StepSaid};
+use lune_domain::flows::{FlowEntry, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
     AskedFolder, CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName,
@@ -2319,36 +2319,42 @@ impl Daemon for Host {
             on,
             worktree,
             reason,
+            step_stamp,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
         let parsed_reason = StepSaid::parse(&reason).map_err(InvalidRequest::new)?;
+        let parsed_stamp = step_stamp
+            .as_deref()
+            .map(StepStamp::parse)
+            .transpose()
+            .map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .report_flow_step(ReportFlowStepRequest {
                     on: None,
                     worktree,
                     reason: parsed_reason.as_str().to_owned(),
+                    step_stamp: parsed_stamp.as_ref().map(|stamp| stamp.as_str().to_owned()),
                 })
                 .await;
         }
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
-        let updated = blocking(move || -> Result<_, DaemonError> {
+        let response = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
             let result = flows::ask(&flows, |answer| flows::Command::ReportStep {
                 worktree: worktree_id,
                 folder,
                 reason: parsed_reason,
+                step_stamp: parsed_stamp,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
-        Ok(Response::new(ReportFlowStepResponse {
-            flow: Some(updated),
-        }))
+        Ok(Response::new(response))
     }
 
     async fn list_flows(

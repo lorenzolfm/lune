@@ -419,9 +419,9 @@ impl Daemon for OverTailnet {
 
     async fn report_flow_step(
         &self,
-        request: Request<ReportFlowStepRequest>,
+        _: Request<ReportFlowStepRequest>,
     ) -> Result<Response<ReportFlowStepResponse>, Status> {
-        Daemon::report_flow_step(&*self.0, request).await
+        Err(unserved("ReportFlowStep").into())
     }
 
     async fn list_flows(
@@ -829,6 +829,13 @@ mod tests {
                     "ReloadResume",
                     device
                         .reload_resume(api::ReloadResumeRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "ReportFlowStep",
+                    device
+                        .report_flow_step(api::ReportFlowStepRequest::default())
                         .await
                         .map(drop),
                 ),

@@ -1322,22 +1322,30 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
         &format!("exec '{}' \"$@\"\n", *LUNE),
     );
     let calls = scratch.join("calls.log");
+    let stamp_file = scratch.join("stage1.stamp");
     let claude_script = format!(
         "printf '%s\\n' \"$*\" | tr '\\n' ' ' >> '{calls}'\n\
          printf '\\n' >> '{calls}'\n\
          printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-report\"}}'\n\
+         test -n \"$LUNE_FLOW_STEP_STAMP\" || exit 97\n\
          case \"$*\" in\n\
            *tigerstyle*)\n\
+             old_stamp=$(cat '{stamp_file}')\n\
+             if LUNE_FLOW_STEP_STAMP=\"$old_stamp\" lune flow report \"stale report from stage 1\"; then\n\
+               exit 98\n\
+             fi\n\
              lune flow report \"missing cargo clippy component\" || exit 99\n\
              ;;\n\
            *)\n\
+             printf '%s' \"$LUNE_FLOW_STEP_STAMP\" > '{stamp_file}'\n\
              printf 'wip\\n' > dirty.txt\n\
              lune flow report \"gh login expired; run gh auth login\" || exit 99\n\
              ;;\n\
          esac\n\
          printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Reported blocker and stopping.\"}}]}} }}'\n\
          printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"blocked\"}}'\n",
-        calls = calls.display()
+        calls = calls.display(),
+        stamp_file = stamp_file.display()
     );
     script(&owned.host.bin().join("claude"), &claude_script);
     let dir = feat.display().to_string();

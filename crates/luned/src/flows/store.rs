@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
     FLOWS_MAX, FlowRegistry, GitOid, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId,
-    StepFailure, StepSaid,
+    StepFailure, StepReport, StepSaid, StepStamp,
 };
 use lune_domain::projects::WorktreeId;
 use lune_domain::reviews;
@@ -200,8 +200,7 @@ impl FlowStore {
         Ok(stale.len())
     }
 
-    pub fn pi_session_file(&self, stamp: &str) -> Result<PathBuf, String> {
-        assert!(!stamp.is_empty(), "a step stamp is non-empty");
+    pub fn pi_session_file(&self, stamp: &StepStamp) -> Result<PathBuf, String> {
         let Some(dirs) = &self.dirs else {
             return Err("pi sessions have no state folder to be kept in".to_owned());
         };
@@ -232,8 +231,8 @@ impl FlowStore {
 }
 
 #[must_use]
-pub fn step_stamp(pid: u32, worktree: WorktreeId, opened: u64) -> String {
-    format!("{pid}-{}-{opened}", worktree.get())
+pub fn step_stamp(pid: u32, worktree: WorktreeId, opened: u64) -> StepStamp {
+    StepStamp::for_step(pid, worktree, opened)
 }
 
 fn pi_session_worktree(path: &Path) -> Option<u64> {
@@ -309,8 +308,17 @@ pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
         .map_err(|why| format!("{}: {why}", path.display()))
 }
 
+pub fn read_step_report(path: &Path) -> Result<Option<StepReport>, String> {
+    let Some(text) = read_bounded(path, STEP_FAILURE_BYTES_MAX)? else {
+        return Ok(None);
+    };
+    StepReport::decode(&text)
+        .map(Some)
+        .map_err(|why| format!("{}: {why}", path.display()))
+}
+
 pub fn write_step_report(path: &Path, reason: &StepSaid) -> Result<(), String> {
-    let encoded = StepFailure::Reported(reason.clone()).encoded();
+    let encoded = StepReport::new(reason.clone()).encoded();
     assert!(!encoded.is_empty(), "a step report is non-empty");
     assert!(
         encoded.len() <= STEP_FAILURE_BYTES_MAX,
@@ -325,16 +333,17 @@ pub fn write_step_report(path: &Path, reason: &StepSaid) -> Result<(), String> {
         let mut file = File::create(&tmp)?;
         file.write_all(encoded.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&tmp, path)?;
+        fs::hard_link(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })();
-    if write_result.is_err() {
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                log::say(&format!("flows cleanup {}: {error}", tmp.display()));
-            }
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            log::say(&format!("flows cleanup {}: {error}", tmp.display()));
         }
     }
     write_result.map_err(|error| format!("{}: {error}", path.display()))
@@ -448,5 +457,31 @@ mod tests {
         assert_eq!(store.remove_pi_sessions_of(one).unwrap(), 1);
         assert!(!paused.exists(), "an ended flow's pi sessions go");
         assert!(other.exists(), "another worktree's pi sessions stay");
+    }
+
+    #[test]
+    fn write_step_report_is_write_once_and_read_step_report_rejects_other_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report-1.json");
+        let first = StepSaid::parse("gh login expired").unwrap();
+        let second = StepSaid::parse("different reason").unwrap();
+        write_step_report(&path, &first).unwrap();
+        assert_eq!(
+            read_step_report(&path).unwrap(),
+            Some(StepReport::new(first.clone()))
+        );
+        assert!(
+            write_step_report(&path, &second).is_err(),
+            "a second write must not clobber an existing report file"
+        );
+        assert_eq!(
+            read_step_report(&path).unwrap(),
+            Some(StepReport::new(first)),
+            "the original report file must stay intact after a refused overwrite"
+        );
+
+        let wrong_variant = dir.path().join("wrong.json");
+        fs::write(&wrong_variant, StepFailure::said("not a report").encoded()).unwrap();
+        assert!(read_step_report(&wrong_variant).is_err());
     }
 }

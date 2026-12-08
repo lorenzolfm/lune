@@ -18,7 +18,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
     STEP_FAILURE_BYTES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN,
     STEP_PROMPT_BYTES_MAX, STEP_SAID_NOTHING, STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX,
-    STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure, StepSaid,
+    STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure, StepReport, StepSaid,
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
@@ -357,6 +357,7 @@ enum Unfinished {
     Auth(String),
     Said(String),
     Reported(StepSaid),
+    UnreadableReport(String),
 }
 
 impl Unfinished {
@@ -370,7 +371,9 @@ impl Unfinished {
                 limit_secs: *limit_secs,
             }),
             Unfinished::Auth(why) => Some(StepFailure::auth(why)),
-            Unfinished::Said(why) => Some(StepFailure::said(why)),
+            Unfinished::Said(why) | Unfinished::UnreadableReport(why) => {
+                Some(StepFailure::said(why))
+            }
             Unfinished::Reported(why) => Some(StepFailure::Reported(why.clone())),
         }
     }
@@ -379,12 +382,15 @@ impl Unfinished {
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unfinished::Auth(why) | Unfinished::Said(why) if why.trim().is_empty() => {
+            Unfinished::Auth(why) | Unfinished::Said(why) | Unfinished::UnreadableReport(why)
+                if why.trim().is_empty() =>
+            {
                 f.write_str(STEP_SAID_NOTHING)
             }
-            Unfinished::StoppedByFlow(why) | Unfinished::Auth(why) | Unfinished::Said(why) => {
-                f.write_str(why)
-            }
+            Unfinished::StoppedByFlow(why)
+            | Unfinished::Auth(why)
+            | Unfinished::Said(why)
+            | Unfinished::UnreadableReport(why) => f.write_str(why),
             Unfinished::Reported(why) => f.write_str(why.as_str()),
             Unfinished::TimedOut(limit_secs) => StepFailure::TimedOut {
                 limit_secs: *limit_secs,
@@ -425,7 +431,9 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(mut unfinished) => {
             match unfinished {
-                Unfinished::StoppedByFlow(_) | Unfinished::Reported(_) => {}
+                Unfinished::StoppedByFlow(_)
+                | Unfinished::Reported(_)
+                | Unfinished::UnreadableReport(_) => {}
                 _ => match read_reported(step.report_file) {
                     Ok(Some(reported)) => unfinished = Unfinished::Reported(reported),
                     Ok(None) => {}
@@ -708,14 +716,9 @@ fn read_reported(path: Option<&Path>) -> Result<Option<StepSaid>, String> {
     else {
         return Ok(None);
     };
-    match StepFailure::decode(&text) {
-        Ok(StepFailure::Reported(said)) => Ok(Some(said)),
-        Ok(other) => Err(format!(
-            "unexpected step report {}: {other}",
-            path.display()
-        )),
-        Err(why) => Err(format!("unreadable step report {}: {why}", path.display())),
-    }
+    StepReport::decode(&text)
+        .map(|report| Some(report.into_said()))
+        .map_err(|why| format!("unreadable step report {}: {why}", path.display()))
 }
 
 struct StepPlan<'a> {
@@ -753,7 +756,7 @@ fn execute(
     match read_reported(step.report_file) {
         Ok(Some(reported)) => return Err(Unfinished::Reported(reported)),
         Ok(None) => {}
-        Err(why) => return Err(Unfinished::Said(why)),
+        Err(why) => return Err(Unfinished::UnreadableReport(why)),
     }
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));

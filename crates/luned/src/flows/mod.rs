@@ -20,13 +20,13 @@ use lune_domain::flows::{
     AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
-    ReviewAuditOutcomes, ReviewContext, ReviewStage, SessionId, StepFailure, StepLimits,
-    StepLimitsUpdate, StepPromptText, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, step_and_skill,
+    ReportStepEffect, ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_STAMP_ENV, SessionId,
+    StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
+    TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
-use lune_protocol::env::MuxEnv;
+use lune_protocol::env::{MuxEnv, MuxEnvVar};
 use lune_protocol::github::PullPage;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -177,7 +177,8 @@ pub enum Command {
         worktree: WorktreeId,
         folder: Rooted,
         reason: StepSaid,
-        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+        step_stamp: Option<StepStamp>,
+        answer: oneshot::Sender<Result<api::ReportFlowStepResponse, String>>,
     },
     List {
         answer: oneshot::Sender<api::ListFlowsResponse>,
@@ -195,6 +196,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StepRunFiles {
+    stamp: StepStamp,
     files: ops::StepFiles,
     prior_text_outs: Vec<PathBuf>,
     output_view: Option<ViewId>,
@@ -572,6 +574,7 @@ struct Opening {
     view_name: String,
     harness: FlowHarness,
     replaces: Option<ViewId>,
+    step_stamp: Option<StepStamp>,
 }
 
 struct UnattendedStep {
@@ -687,7 +690,7 @@ impl OwnedStepRunner {
     fn fresh(
         harness: FlowHarness,
         store: &store::FlowStore,
-        stamp: &str,
+        stamp: &StepStamp,
     ) -> Result<OwnedStepRunner, String> {
         match harness {
             FlowHarness::ClaudeCode => Ok(OwnedStepRunner::ClaudeCode(None)),
@@ -1173,35 +1176,93 @@ impl Actor {
         &mut self,
         worktree: WorktreeId,
         reason: &StepSaid,
-    ) -> Result<api::FlowSummary, String> {
+        step_stamp: Option<&StepStamp>,
+    ) -> Result<api::ReportFlowStepResponse, String> {
         self.read_session_file_for(worktree);
-        let step_name = match self.registry.report_step(worktree, reason.clone()) {
-            Ok(step_name) => step_name,
+        if let Some(supplied) = step_stamp
+            && self
+                .step_files
+                .get(&worktree)
+                .is_none_or(|run| run.stamp != *supplied)
+        {
+            let why =
+                "step report does not match the currently running step on this flow".to_owned();
+            self.say(worktree, &format!("report refused: {why}"));
+            return Err(why);
+        }
+        let reported = match self.registry.report_step(worktree, reason.clone()) {
+            Ok(reported) => reported,
             Err(why) => {
                 self.say(worktree, &format!("report refused: {why}"));
                 return Err(why);
             }
         };
-        self.dirty = true;
-        self.say(
-            worktree,
-            &format!("{step_name} reported: {}", reason.as_str()),
-        );
-        let report_file = &self
-            .step_files
-            .get(&worktree)
-            .expect("a running unattended step has its step files tracked")
-            .files
-            .report_file;
-        if let Err(why) = store::write_step_report(report_file, reason) {
-            self.say(worktree, &format!("step report file not written: {why}"));
+        if reported.effect == ReportStepEffect::Recorded {
+            let was_dirty = self.dirty;
+            let persist_error = if self.persist_blocked {
+                Some(
+                    "flows state cannot be saved until the unreadable flows file is moved"
+                        .to_owned(),
+                )
+            } else {
+                match self.store.save(&self.registry) {
+                    Ok(()) => {
+                        self.dirty = false;
+                        self.persist_failure = None;
+                        None
+                    }
+                    Err(why) => {
+                        if was_dirty {
+                            if self.persist_failure.as_ref() != Some(&why) {
+                                log::say(&format!("flows state not saved, retrying: {why}"));
+                            }
+                            self.persist_failure = Some(why.clone());
+                        }
+                        Some(format!("flows state not saved: {why}"))
+                    }
+                }
+            };
+            if let Some(why) = persist_error {
+                self.registry.revert_report_step(worktree);
+                self.dirty = was_dirty;
+                self.say(worktree, &format!("report not saved: {why}"));
+                return Err(why);
+            }
+            let report_file = self
+                .step_files
+                .get(&worktree)
+                .expect("a running unattended step has its step files tracked")
+                .files
+                .report_file
+                .clone();
+            if let Err(why) = store::write_step_report(&report_file, reason) {
+                self.registry.revert_report_step(worktree);
+                if let Err(revert_why) = self.store.save(&self.registry) {
+                    self.dirty = true;
+                    self.persist_failure = Some(revert_why);
+                }
+                let err = format!("step report file not written: {why}");
+                self.say(worktree, &err);
+                return Err(err);
+            }
+            self.say(
+                worktree,
+                &format!(
+                    "{} reported: {}",
+                    reported.step_name.as_str(),
+                    reason.as_str()
+                ),
+            );
         }
-        self.flush_dirty();
         let summary = self
             .registry
             .summary(worktree)
             .expect("a flow whose running step just reported is active");
-        Ok(summary_to_api(&summary))
+        Ok(api::ReportFlowStepResponse {
+            flow: Some(summary_to_api(&summary)),
+            step_name: reported.step_name.as_str().to_owned(),
+            reason: reason.as_str().to_owned(),
+        })
     }
 
     fn applied_control(
@@ -1428,6 +1489,7 @@ impl Actor {
                 worktree,
                 folder,
                 reason,
+                step_stamp,
                 answer,
             } => {
                 let result = match self.saw(worktree, folder) {
@@ -1436,7 +1498,7 @@ impl Actor {
                         self.say(worktree, &format!("report refused: {why}"));
                         Err(why)
                     }
-                    Seen::Known => self.report_flow_step(worktree, &reason),
+                    Seen::Known => self.report_flow_step(worktree, &reason, step_stamp.as_ref()),
                 };
                 let _caller_dropped = answer.send(result);
             }
@@ -1873,6 +1935,7 @@ impl Actor {
                     view_name,
                     harness,
                     replaces,
+                    step_stamp: None,
                 };
                 self.spawn_open_terminal(
                     worktree, generation, report, None, opening, argv, worker_tx,
@@ -1957,6 +2020,7 @@ impl Actor {
                         view_name,
                         harness,
                         replaces,
+                        step_stamp: None,
                     },
                     work,
                     limits,
@@ -1988,6 +2052,7 @@ impl Actor {
                             view_name,
                             harness,
                             replaces,
+                            step_stamp: None,
                         },
                         work,
                         limits,
@@ -2446,9 +2511,14 @@ impl Actor {
         };
         self.say(worktree, &opening_line);
         let run_files = StepRunFiles {
+            stamp: stamp.clone(),
             files: files.clone(),
             prior_text_outs,
             output_view: None,
+        };
+        let opening = Opening {
+            step_stamp: Some(stamp),
+            ..opening
         };
         assert!(
             files.transient().contains(&files.failure_out),
@@ -2690,8 +2760,9 @@ impl Actor {
                     view_name,
                     harness,
                     replaces,
+                    step_stamp,
                 } = opening;
-                let env = match harness {
+                let mut env = match harness {
                     FlowHarness::Antigravity => match crate::agy_auth::resolve_for_step() {
                         Ok(env) => env,
                         Err(why) => {
@@ -2705,6 +2776,18 @@ impl Actor {
                     },
                     FlowHarness::ClaudeCode | FlowHarness::Pi => MuxEnv::new(),
                 };
+                if let Some(step_stamp) = step_stamp {
+                    let var = MuxEnvVar::parse(STEP_STAMP_ENV, step_stamp.as_str())
+                        .expect("step stamp env var is valid");
+                    if let Err(error) = env.try_push(var) {
+                        if let Some(view) = replaces {
+                            close_flow_view(&layouts, view);
+                        }
+                        return FlowEvent::ViewOpenFailed {
+                            why: format!("could not pass {STEP_STAMP_ENV}: {error}"),
+                        };
+                    }
+                }
                 let argv = match argv() {
                     Ok(argv) => argv,
                     Err(why) => {
@@ -3850,7 +3933,7 @@ mod tests {
 
         h.actor.handle_worker_done(earlier, &h.worker_tx);
         assert!(
-            matches!(h.phase(), FlowPhase::RunningStage(_)),
+            matches!(h.phase(), FlowPhase::OpeningInteractive { .. }),
             "the earlier flow's view is not the new flow's: {:?}",
             h.phase()
         );
@@ -3923,7 +4006,7 @@ mod tests {
             lune_waits::heard("the held view gives way", &h.closed),
             view(501)
         );
-        assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+        assert!(matches!(h.phase(), FlowPhase::OpeningInteractive { .. }));
     }
 
     #[test]
@@ -4987,20 +5070,75 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         let step_view = h.open_the_step();
-        let report_path = h
+        let (report_path, stamp) = h
             .actor
             .step_files
             .get(&wt(1))
-            .map(|run| run.files.report_file.clone())
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
             .unwrap();
         assert!(!report_path.exists());
 
-        h.actor
-            .report_flow_step(wt(1), &StepSaid::parse("gh login expired").unwrap())
+        let stale_stamp = store::step_stamp(std::process::id(), wt(1), 999);
+        assert!(
+            h.actor
+                .report_flow_step(
+                    wt(1),
+                    &StepSaid::parse("stale step report").unwrap(),
+                    Some(&stale_stamp),
+                )
+                .is_err(),
+            "a report from a stale step stamp must be refused"
+        );
+        assert!(!report_path.exists());
+
+        h.actor.persist_blocked = true;
+        assert!(
+            h.actor
+                .report_flow_step(
+                    wt(1),
+                    &StepSaid::parse("blocked while unreadable").unwrap(),
+                    Some(&stamp),
+                )
+                .is_err(),
+            "reporting while persistence is blocked must fail and revert"
+        );
+        assert!(!report_path.exists());
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed persistence must revert the in-memory report"
+        );
+        h.actor.persist_blocked = false;
+
+        let reason = StepSaid::parse("gh login expired").unwrap();
+        let response = h
+            .actor
+            .report_flow_step(wt(1), &reason, Some(&stamp))
             .unwrap();
+        assert_eq!(response.step_name, "tigerstyle");
+        assert_eq!(response.reason, "gh login expired");
         assert_eq!(
-            store::read_step_failure(&report_path).unwrap(),
-            Some(StepFailure::reported("gh login expired"))
+            response.flow.as_ref().and_then(|f| f.detail.as_deref()),
+            Some("tigerstyle reported: gh login expired")
+        );
+        assert_eq!(
+            store::read_step_report(&report_path).unwrap(),
+            Some(lune_domain::flows::StepReport::new(reason.clone()))
+        );
+        assert!(
+            h.actor
+                .report_flow_step(wt(1), &reason, Some(&stamp))
+                .is_ok(),
+            "repeating the exact same report is idempotent"
+        );
+        assert!(
+            h.actor
+                .report_flow_step(
+                    wt(1),
+                    &StepSaid::parse("conflicting second report").unwrap(),
+                    Some(&stamp),
+                )
+                .is_err(),
+            "a conflicting second report on the same step must be refused"
         );
 
         h.actor.handle_command(
@@ -5026,5 +5164,40 @@ mod tests {
             !report_path.exists(),
             "retrying the step removes the prior step's report file"
         );
+    }
+
+    #[test]
+    fn report_flow_step_reverts_when_report_file_cannot_be_written() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let _step_view = h.open_the_step();
+        let (report_path, stamp) = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .map(|run| (run.files.report_file.clone(), run.stamp.clone()))
+            .unwrap();
+        fs::create_dir_all(&report_path).unwrap();
+
+        let err = h
+            .actor
+            .report_flow_step(
+                wt(1),
+                &StepSaid::parse("gh login expired").unwrap(),
+                Some(&stamp),
+            )
+            .unwrap_err();
+        assert!(err.contains("step report file not written"), "{err}");
+        assert!(
+            h.actor.registry.summary(wt(1)).unwrap().detail.is_none(),
+            "failed report file write must revert in-memory report"
+        );
+        let persisted = h.actor.store.load().unwrap();
+        assert!(
+            persisted.summary(wt(1)).unwrap().detail.is_none(),
+            "failed report file write must revert flows.json too"
+        );
+        fs::remove_dir(&report_path).unwrap();
     }
 }

@@ -1777,10 +1777,13 @@ message ReportFlowStepRequest {
   On on = 1;
   fixed64 worktree = 2;
   string reason = 3;
+  optional string step_stamp = 4;
 }
 
 message ReportFlowStepResponse {
   FlowSummary flow = 1;
+  string step_name = 2;
+  string reason = 3;
 }
 
 message FlowStateResponse {

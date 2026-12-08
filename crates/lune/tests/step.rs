@@ -2051,7 +2051,10 @@ fn a_step_with_a_report_stops_after_turn_one_and_records_the_report() {
     let calls_log = dir.path().join("calls.log");
     let report_file = dir.path().join("report.json");
     let failure_out = dir.path().join("failure.json");
-    let encoded_report = StepFailure::reported("gh login expired; run gh auth login").encoded();
+    let encoded_report = lune_domain::flows::StepReport::new(
+        lune_domain::flows::StepSaid::parse("gh login expired; run gh auth login").unwrap(),
+    )
+    .encoded();
     let body = format!(
         "#!/bin/sh\n\
          echo \"$*\" >> \"{}\"\n\
@@ -2088,7 +2091,7 @@ fn a_step_with_a_report_stops_after_turn_one_and_records_the_report() {
     let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
     assert_eq!(
         failure,
-        Some(StepFailure::reported("gh login expired; run gh auth login"))
+        Some(StepFailure::reported("gh login expired; run gh auth login").unwrap())
     );
 }
 
@@ -2102,7 +2105,7 @@ fn a_corrupt_report_file_stops_after_turn_one_instead_of_running_turn_two() {
         "#!/bin/sh\n\
          echo \"$*\" >> \"{}\"\n\
          printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-corrupt\"}}'\n\
-         printf '%s' 'not valid json' > \"{}\"\n\
+         printf '%s' '{{\"said\":\"not a report\"}}' > \"{}\"\n\
          printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n",
         calls_log.display(),
         report_file.display(),
@@ -2118,7 +2121,12 @@ fn a_corrupt_report_file_stops_after_turn_one_instead_of_running_turn_two() {
         .unwrap();
     assert!(
         !output.status.success(),
-        "a corrupt report file fails the step"
+        "a corrupt or wrong-variant report file fails the step"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("unreadable step report"),
+        "step::run must not re-read and log duplicate stderr on an already-unreadable report:\n{stderr}"
     );
 
     let calls = fs::read_to_string(&calls_log).unwrap();

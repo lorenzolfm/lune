@@ -68,6 +68,10 @@ pub const STEP_FAILURE_BYTES_MAX: usize = 8 * STEP_SAID_BYTES_MAX;
 
 pub const STEP_SAID_NOTHING: &str = "it gave no reason";
 
+pub const STEP_STAMP_ENV: &str = "LUNE_FLOW_STEP_STAMP";
+
+pub const STEP_STAMP_BYTES_MAX: usize = 64;
+
 pub const BADGE_BYTES_MAX: usize = NAME_BYTES_MAX + 32;
 
 pub const PAST_STEPS_MAX: usize = 16;
@@ -119,6 +123,8 @@ const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(STEP_SAID_BYTES_MAX > ELLIPSIS.len());
 const _: () = assert!(STEP_SAID_BYTES_MAX >= STEP_SAID_NOTHING.len());
 const _: () = assert!(STEP_FAILURE_BYTES_MAX >= 6 * STEP_SAID_BYTES_MAX + 64);
+const _: () = assert!(STEP_STAMP_ENV.len() <= lune_protocol::MUX_ENV_NAME_BYTES_MAX);
+const _: () = assert!(STEP_STAMP_BYTES_MAX >= 10 + 1 + 20 + 1 + 20);
 const _: () = assert!(BADGE_BYTES_MAX > NAME_BYTES_MAX);
 const _: () = assert!(REASON_BYTES_MAX > ELLIPSIS.len());
 const _: () = assert!(PAST_STEPS_MAX >= STAGES_MAX);
@@ -1215,9 +1221,8 @@ impl StepFailure {
         StepFailure::Said(StepSaid::folded(why.as_ref()))
     }
 
-    #[must_use]
-    pub fn reported(why: impl AsRef<str>) -> StepFailure {
-        StepFailure::Reported(StepSaid::folded(why.as_ref()))
+    pub fn reported(why: impl AsRef<str>) -> Result<StepFailure, String> {
+        StepSaid::parse(why.as_ref()).map(StepFailure::Reported)
     }
 
     #[must_use]
@@ -1346,6 +1351,106 @@ impl TryFrom<String> for StepSaid {
 impl From<StepSaid> for String {
     fn from(said: StepSaid) -> String {
         said.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepReport {
+    reported: StepSaid,
+}
+
+impl StepReport {
+    #[must_use]
+    pub const fn new(reported: StepSaid) -> StepReport {
+        StepReport { reported }
+    }
+
+    #[must_use]
+    pub fn as_said(&self) -> &StepSaid {
+        &self.reported
+    }
+
+    #[must_use]
+    pub fn into_said(self) -> StepSaid {
+        self.reported
+    }
+
+    #[must_use]
+    pub fn encoded(&self) -> String {
+        let encoded = serde_json::to_string(self).expect("a step report encodes as JSON");
+        assert!(
+            encoded.len() <= STEP_FAILURE_BYTES_MAX,
+            "a step report fits the file luned writes"
+        );
+        assert_eq!(
+            StepReport::decode(&encoded).as_ref(),
+            Ok(self),
+            "lune _step reads back the step report luned writes"
+        );
+        encoded
+    }
+
+    pub fn decode(raw: &str) -> Result<StepReport, String> {
+        if raw.len() > STEP_FAILURE_BYTES_MAX {
+            return Err(format!("exceeds {STEP_FAILURE_BYTES_MAX} bytes"));
+        }
+        serde_json::from_str(raw.trim()).map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StepStamp(String);
+
+impl StepStamp {
+    #[must_use]
+    pub fn for_step(pid: u32, worktree: WorktreeId, opened: u64) -> StepStamp {
+        let raw = format!("{pid}-{}-{opened}", worktree.get());
+        assert!(raw.len() <= STEP_STAMP_BYTES_MAX);
+        StepStamp(raw)
+    }
+
+    pub fn parse(raw: &str) -> Result<StepStamp, String> {
+        if raw.is_empty() {
+            return Err("step stamp must not be empty".to_owned());
+        }
+        if raw.len() > STEP_STAMP_BYTES_MAX {
+            return Err(format!("step stamp exceeds {STEP_STAMP_BYTES_MAX} bytes"));
+        }
+        let mut parts = raw.split('-');
+        let (Some(pid), Some(worktree), Some(opened), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!("step stamp {raw:?} is malformed"));
+        };
+        let valid_digits =
+            |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        if !valid_digits(pid) || !valid_digits(worktree) || !valid_digits(opened) {
+            return Err(format!("step stamp {raw:?} is malformed"));
+        }
+        pid.parse::<u32>()
+            .map_err(|_| format!("step stamp {raw:?} has invalid pid"))?;
+        let worktree = worktree
+            .parse::<u64>()
+            .ok()
+            .and_then(WorktreeId::of)
+            .ok_or_else(|| format!("step stamp {raw:?} has invalid worktree"))?;
+        let _ = worktree;
+        opened
+            .parse::<u64>()
+            .map_err(|_| format!("step stamp {raw:?} has invalid counter"))?;
+        Ok(StepStamp(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for StepStamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -1660,68 +1765,213 @@ pub struct ActiveStep {
     pub session_id: Option<SessionId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportStepEffect {
+    Recorded,
+    AlreadyRecorded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedStep {
+    pub step_name: FlowLabel,
+    pub effect: ReportStepEffect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StepProgress {
+    Working,
+    Reported(StepSaid),
+}
+
+impl StepProgress {
+    fn reported(&self) -> Option<&StepSaid> {
+        match self {
+            StepProgress::Working => None,
+            StepProgress::Reported(why) => Some(why),
+        }
+    }
+
+    fn into_reported(self) -> Option<StepSaid> {
+        match self {
+            StepProgress::Working => None,
+            StepProgress::Reported(why) => Some(why),
+        }
+    }
+
+    fn report(&mut self, why: StepSaid) -> Result<ReportStepEffect, &StepSaid> {
+        match self {
+            StepProgress::Working => {
+                *self = StepProgress::Reported(why);
+                Ok(ReportStepEffect::Recorded)
+            }
+            StepProgress::Reported(existing) if *existing == why => {
+                Ok(ReportStepEffect::AlreadyRecorded)
+            }
+            StepProgress::Reported(existing) => Err(existing),
+        }
+    }
+
+    fn revert(&mut self) {
+        assert!(
+            matches!(self, StepProgress::Reported(_)),
+            "only a recorded step report can be reverted"
+        );
+        *self = StepProgress::Working;
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunningStep {
+struct RunningStepOnDisk {
     #[serde(with = "opt_view_id")]
-    pub view: Option<ViewId>,
-    pub view_name: String,
-    pub session_id: Option<SessionId>,
+    view: Option<ViewId>,
+    view_name: FlowLabel,
+    session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported: Option<StepSaid>,
+    reported: Option<StepSaid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RunningStepOnDisk", into = "RunningStepOnDisk")]
+pub struct RunningStep {
+    view: Option<ViewId>,
+    view_name: FlowLabel,
+    session_id: Option<SessionId>,
+    progress: StepProgress,
+}
+
+impl From<RunningStepOnDisk> for RunningStep {
+    fn from(disk: RunningStepOnDisk) -> RunningStep {
+        RunningStep {
+            view: disk.view,
+            view_name: disk.view_name,
+            session_id: disk.session_id,
+            progress: match disk.reported {
+                Some(why) => StepProgress::Reported(why),
+                None => StepProgress::Working,
+            },
+        }
+    }
+}
+
+impl From<RunningStep> for RunningStepOnDisk {
+    fn from(step: RunningStep) -> RunningStepOnDisk {
+        RunningStepOnDisk {
+            view: step.view,
+            view_name: step.view_name,
+            session_id: step.session_id,
+            reported: step.progress.into_reported(),
+        }
+    }
 }
 
 impl RunningStep {
-    fn fresh(view_name: String) -> RunningStep {
-        assert!(
-            !view_name.trim().is_empty(),
-            "a running step names its view"
-        );
+    #[must_use]
+    pub const fn view(&self) -> Option<ViewId> {
+        self.view
+    }
+
+    #[must_use]
+    pub fn view_name(&self) -> &FlowLabel {
+        &self.view_name
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
+    }
+
+    #[must_use]
+    pub fn reported(&self) -> Option<&StepSaid> {
+        self.progress.reported()
+    }
+
+    fn fresh(view_name: FlowLabel) -> RunningStep {
         RunningStep {
             view: None,
             view_name,
             session_id: None,
-            reported: None,
+            progress: StepProgress::Working,
         }
     }
 
-    fn resuming(view_name: String, session_id: SessionId) -> RunningStep {
-        assert!(
-            !view_name.trim().is_empty(),
-            "a running step names its view"
-        );
+    fn resuming(view_name: FlowLabel, session_id: SessionId) -> RunningStep {
         RunningStep {
             view: None,
             view_name,
             session_id: Some(session_id),
-            reported: None,
+            progress: StepProgress::Working,
         }
     }
 
-    fn into_active(self) -> ActiveStep {
-        ActiveStep {
+    fn report(&mut self, why: StepSaid) -> Result<ReportStepEffect, &StepSaid> {
+        self.progress.report(why)
+    }
+
+    fn revert_report(&mut self) {
+        self.progress.revert();
+    }
+
+    fn split(self) -> (ActiveStep, Option<StepSaid>) {
+        let active = ActiveStep {
             view: self.view,
-            view_name: self.view_name,
+            view_name: self.view_name.as_str().to_owned(),
             session_id: self.session_id,
-        }
+        };
+        (active, self.progress.into_reported())
     }
 
-    fn into_continuing(self) -> Option<ContinuingStep> {
-        self.into_active().into_continuing()
+    fn into_continuing_unreported(self) -> Option<ContinuingStep> {
+        let (active, reported) = self.split();
+        assert!(
+            reported.is_none(),
+            "a reported step restarts rather than continuing its timed-out session"
+        );
+        active.into_continuing()
     }
 
-    fn paused_restart(self, reason: PauseReason, detail: String) -> PauseState {
-        self.into_active().paused_restart(reason, detail)
+    fn paused_restart_or_reported(self, reason: PauseReason, detail: String) -> PauseState {
+        let (active, reported) = self.split();
+        let (reason, detail) = match reported {
+            Some(reported) => (
+                PauseReason::StepFailed,
+                StepFailure::Reported(reported).of_step(&active.view_name),
+            ),
+            None => (reason, detail),
+        };
+        active.paused_restart(reason, detail)
     }
 
-    fn paused_resolve_rebase(
+    fn paused_resolve_rebase_or_reported(
         self,
         reason: PauseReason,
         detail: String,
         onto: String,
     ) -> PauseState {
-        self.into_active()
-            .paused_resolve_rebase(reason, detail, onto)
+        let (active, reported) = self.split();
+        let (reason, detail) = match reported {
+            Some(reported) => (
+                PauseReason::StepFailed,
+                StepFailure::Reported(reported).of_step(&active.view_name),
+            ),
+            None => (reason, detail),
+        };
+        active.paused_resolve_rebase(reason, detail, onto)
+    }
+
+    fn paused_restart_discarding_report(self, reason: PauseReason, detail: String) -> PauseState {
+        let (active, _reported) = self.split();
+        active.paused_restart(reason, detail)
+    }
+
+    fn paused_resolve_rebase_discarding_report(
+        self,
+        reason: PauseReason,
+        detail: String,
+        onto: String,
+    ) -> PauseState {
+        let (active, _reported) = self.split();
+        active.paused_resolve_rebase(reason, detail, onto)
     }
 }
 
@@ -2802,10 +3052,12 @@ impl PauseState {
                 step.view_name = if landing {
                     match target {
                         PauseContinuation::Rebase { .. } if rebase_attempts >= 1 => {
-                            rebase_view_name(rebase_attempts)
+                            rebase_view_name(rebase_attempts).as_str().to_owned()
                         }
                         PauseContinuation::FixChecks { .. } if fix_checks_attempts >= 1 => {
                             fix_checks_view_name(fix_checks_attempts)
+                                .as_str()
+                                .to_owned()
                         }
                         PauseContinuation::Stage
                         | PauseContinuation::Rebase { .. }
@@ -2824,6 +3076,8 @@ impl PauseState {
                     step.view_name = if landing {
                         if fix_checks_attempts >= 1 {
                             fix_checks_view_name(fix_checks_attempts)
+                                .as_str()
+                                .to_owned()
                         } else {
                             return unnamed();
                         }
@@ -2857,7 +3111,9 @@ impl PauseState {
                         return Ok(());
                     }
                     if landing && rebase_attempts >= 1 {
-                        step.view_name = rebase_view_name(rebase_attempts);
+                        rebase_view_name(rebase_attempts)
+                            .as_str()
+                            .clone_into(&mut step.view_name);
                         Ok(())
                     } else {
                         unnamed()
@@ -3194,6 +3450,9 @@ pub enum FlowDone {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum FlowPhase {
+    OpeningInteractive {
+        view_name: FlowLabel,
+    },
     RunningStage(RunningStep),
     CheckingStage(ActiveStep),
     StoppingForTakeOver {
@@ -3239,7 +3498,8 @@ impl FlowPhase {
                 | LandState::FixingChecks { .. }
                 | LandState::CheckingFixChecks { .. } => None,
             },
-            FlowPhase::RunningStage(_)
+            FlowPhase::OpeningInteractive { .. }
+            | FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
             | FlowPhase::StoppingForTakeOver { .. }
             | FlowPhase::WaitingInteractive { .. }
@@ -3282,7 +3542,8 @@ impl FlowPhase {
                 | LandState::FixingChecks { place, .. }
                 | LandState::CheckingFixChecks { place, .. } => place.as_ref(),
             },
-            FlowPhase::RunningStage(_)
+            FlowPhase::OpeningInteractive { .. }
+            | FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
             | FlowPhase::StoppingForTakeOver { .. }
             | FlowPhase::WaitingInteractive { .. }
@@ -3766,6 +4027,9 @@ struct ConfirmingMergeOnDisk {
 
 #[derive(Deserialize)]
 enum FlowPhaseOnDisk {
+    OpeningInteractive {
+        view_name: FlowLabel,
+    },
     RunningStage(RunningStep),
     CheckingStage(ActiveStep),
     StoppingForTakeOver {
@@ -3784,7 +4048,11 @@ enum FlowPhaseOnDisk {
 }
 
 impl FlowPhaseOnDisk {
-    fn into_phase(self, last_pr_url: &mut Option<PullPage>) -> Result<(FlowPhase, bool), String> {
+    fn into_phase(
+        self,
+        mode: FlowMode,
+        last_pr_url: &mut Option<PullPage>,
+    ) -> Result<(FlowPhase, bool), String> {
         let legacy_ticket = |last_pr_url: &Option<PullPage>, state: &str| {
             last_pr_url
                 .clone()
@@ -3797,6 +4065,33 @@ impl FlowPhaseOnDisk {
                 None => legacy_ticket(last_pr_url, state).map(|turn| (turn, true)),
             };
         match self {
+            FlowPhaseOnDisk::OpeningInteractive { view_name } => {
+                Ok((FlowPhase::OpeningInteractive { view_name }, false))
+            }
+            FlowPhaseOnDisk::RunningStage(step) if mode == FlowMode::Interactive => {
+                if step.view.is_some() {
+                    return Err(
+                        "an interactive stage with an open view waits in WaitingInteractive"
+                            .to_owned(),
+                    );
+                }
+                if step.reported().is_some() {
+                    return Err(
+                        "an interactive stage cannot carry an unattended step report".to_owned(),
+                    );
+                }
+                if step.session_id.is_some() {
+                    return Err(
+                        "an opening interactive stage cannot carry a captured session".to_owned(),
+                    );
+                }
+                Ok((
+                    FlowPhase::OpeningInteractive {
+                        view_name: step.view_name,
+                    },
+                    false,
+                ))
+            }
             FlowPhaseOnDisk::RunningStage(step) => Ok((FlowPhase::RunningStage(step), false)),
             FlowPhaseOnDisk::CheckingStage(step) => Ok((FlowPhase::CheckingStage(step), false)),
             FlowPhaseOnDisk::StoppingForTakeOver { step, target } => {
@@ -4010,7 +4305,8 @@ impl FlowRunOnDisk {
                 self.stages.len()
             ));
         }
-        let (phase, legacy_unturned_exclusive) = self.phase.into_phase(&mut self.last_pr_url)?;
+        let (phase, legacy_unturned_exclusive) =
+            self.phase.into_phase(self.mode, &mut self.last_pr_url)?;
         let mut run = FlowRun {
             worktree: self.worktree,
             flow_name: self.flow_name,
@@ -4098,7 +4394,14 @@ impl Entering<'_> {
             }
         };
         effects.push(effect);
-        FlowPhase::RunningStage(RunningStep::fresh(stage.label.as_str().to_owned()))
+        match self.mode {
+            FlowMode::Interactive => FlowPhase::OpeningInteractive {
+                view_name: stage.label.clone(),
+            },
+            FlowMode::Unattended => {
+                FlowPhase::RunningStage(RunningStep::fresh(stage.label.clone()))
+            }
+        }
     }
 
     fn land(&self, effects: &mut Vec<FlowEffect>) -> FlowPhase {
@@ -4347,14 +4650,18 @@ impl FlowRun {
             validate_label("step name", step.view_name)?;
         }
         match &self.phase {
-            FlowPhase::RunningStage(_) | FlowPhase::CheckingStage(_) if landing => {
+            FlowPhase::OpeningInteractive { .. }
+            | FlowPhase::RunningStage(_)
+            | FlowPhase::CheckingStage(_)
+                if landing =>
+            {
                 Err("a stage phase is on the land stage".to_owned())
             }
-            FlowPhase::RunningStage(step) if interactive && step.view.is_some() => {
-                Err("an interactive stage with an open view waits in WaitingInteractive".to_owned())
+            FlowPhase::OpeningInteractive { .. } if !interactive => {
+                Err("an interactive opening is in an unattended flow".to_owned())
             }
-            FlowPhase::RunningStage(step) if interactive && step.reported.is_some() => {
-                Err("an interactive stage cannot carry an unattended step report".to_owned())
+            FlowPhase::RunningStage(_) if interactive => {
+                Err("an interactive stage opens in OpeningInteractive, not RunningStage".to_owned())
             }
             FlowPhase::StoppingForTakeOver { target, .. } => match target {
                 TakeOverTarget::Stage if landing => {
@@ -4403,7 +4710,8 @@ impl FlowRun {
                         .to_owned(),
                 )
             }
-            FlowPhase::RunningStage(_)
+            FlowPhase::OpeningInteractive { .. }
+            | FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
             | FlowPhase::WaitingInteractive { .. }
             | FlowPhase::ConfirmingMerge { .. }
@@ -4591,12 +4899,18 @@ impl FlowRun {
 
     fn held_step(&self) -> Option<HeldStep<'_>> {
         match &self.phase {
+            FlowPhase::OpeningInteractive { view_name } => Some(HeldStep {
+                view: None,
+                view_name: view_name.as_str(),
+                session_id: None,
+                owned: true,
+            }),
             FlowPhase::RunningStage(step)
             | FlowPhase::Landing(
                 LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
             ) => Some(HeldStep {
                 view: step.view,
-                view_name: &step.view_name,
+                view_name: step.view_name.as_str(),
                 session_id: step.session_id.as_ref(),
                 owned: true,
             }),
@@ -4675,6 +4989,7 @@ impl FlowRun {
                 FlowControl::Resume,
                 FlowControl::Abort,
             ],
+            FlowPhase::OpeningInteractive { .. } => vec![FlowControl::Pause, FlowControl::Abort],
             FlowPhase::RunningStage(_)
             | FlowPhase::Landing(
                 LandState::ResolvingRebase { .. } | LandState::FixingChecks { .. },
@@ -4771,8 +5086,17 @@ impl FlowRun {
                 FlowStatus::WaitingInteractive,
                 None,
             ),
-            FlowPhase::RunningStage(_) | FlowPhase::CheckingStage(_) => {
+            FlowPhase::OpeningInteractive { .. } | FlowPhase::CheckingStage(_) => {
                 (format!("{step} {stage_label}"), FlowStatus::Running, None)
+            }
+            FlowPhase::RunningStage(running) => {
+                let detail = running.reported().map(|reported| {
+                    clamp_reason(
+                        &StepFailure::Reported(reported.clone())
+                            .of_step(running.view_name().as_str()),
+                    )
+                });
+                (format!("{step} {stage_label}"), FlowStatus::Running, detail)
             }
             FlowPhase::StoppingForTakeOver { .. } => (
                 format!("{step} takeover"),
@@ -4796,7 +5120,19 @@ impl FlowRun {
                     LandState::WaitingPr { turn, .. } if turn.awaits() => "in line",
                     LandState::Pushing { .. } | LandState::WaitingPr { .. } => "CI",
                 };
-                (format!("{step} {tag}"), FlowStatus::Running, None)
+                let detail = match land {
+                    LandState::ResolvingRebase { step: running, .. }
+                    | LandState::FixingChecks { step: running, .. } => {
+                        running.reported().map(|reported| {
+                            clamp_reason(
+                                &StepFailure::Reported(reported.clone())
+                                    .of_step(running.view_name().as_str()),
+                            )
+                        })
+                    }
+                    _ => None,
+                };
+                (format!("{step} {tag}"), FlowStatus::Running, detail)
             }
         };
         assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
@@ -4993,8 +5329,8 @@ impl FlowRun {
 
     fn running_unattended_step(&self) -> Option<&RunningStep> {
         match &self.phase {
-            FlowPhase::RunningStage(step) if self.mode == FlowMode::Unattended => Some(step),
-            FlowPhase::Landing(
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
                 LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
             ) => Some(step),
             _ => None,
@@ -5003,8 +5339,8 @@ impl FlowRun {
 
     fn running_unattended_step_mut(&mut self) -> Option<&mut RunningStep> {
         match &mut self.phase {
-            FlowPhase::RunningStage(step) if self.mode == FlowMode::Unattended => Some(step),
-            FlowPhase::Landing(
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
                 LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
             ) => Some(step),
             _ => None,
@@ -5099,7 +5435,7 @@ impl FlowRun {
         Ok(self.policy.step_limits())
     }
 
-    fn report_step(&mut self, why: StepSaid) -> Result<String, String> {
+    fn report_step(&mut self, why: StepSaid) -> Result<ReportedStep, String> {
         self.assert_invariants();
         let Some(step) = self.running_unattended_step_mut() else {
             return Err(format!(
@@ -5108,9 +5444,24 @@ impl FlowRun {
             ));
         };
         let step_name = step.view_name.clone();
-        step.reported = Some(why);
+        let effect = step.report(why).map_err(|existing| {
+            format!(
+                "step {} already reported: {}",
+                step_name.as_str(),
+                existing.as_str()
+            )
+        })?;
         self.assert_invariants();
-        Ok(step_name)
+        Ok(ReportedStep { step_name, effect })
+    }
+
+    pub fn revert_report_step(&mut self) {
+        self.assert_invariants();
+        let step = self
+            .running_unattended_step_mut()
+            .expect("only a running unattended step can revert its report");
+        step.revert_report();
+        self.assert_invariants();
     }
 
     fn pause_said(&self, paused: &PauseState) -> String {
@@ -5146,17 +5497,14 @@ impl FlowRun {
 
     fn on_view_opened(&mut self, view: ViewId) {
         match &mut self.phase {
-            FlowPhase::RunningStage(step) if step.view.is_none() => {
-                if self.mode == FlowMode::Interactive {
-                    self.phase = FlowPhase::WaitingInteractive {
-                        view,
-                        session_id: step.session_id.clone(),
-                    };
-                } else {
-                    step.view = Some(view);
-                }
+            FlowPhase::OpeningInteractive { .. } => {
+                self.phase = FlowPhase::WaitingInteractive {
+                    view,
+                    session_id: None,
+                };
             }
-            FlowPhase::Landing(
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
                 LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
             ) if step.view.is_none() => {
                 step.view = Some(view);
@@ -5193,14 +5541,17 @@ impl FlowRun {
         let reason = failure.pause_reason();
         assert_ne!(detail, "", "a pause detail is non-empty");
         let paused = match &self.phase {
+            FlowPhase::OpeningInteractive { view_name } => {
+                ActiveStep::fresh(view_name.as_str().to_owned()).paused_restart(reason, detail)
+            }
             FlowPhase::RunningStage(step) if step.view.is_none() => {
                 let step = step.clone();
-                if self.mode == FlowMode::Unattended
-                    && let Some(continuing) = step.clone().into_continuing()
-                {
+                if step.reported().is_some() {
+                    step.paused_restart_or_reported(reason, detail)
+                } else if let Some(continuing) = step.clone().into_continuing_unreported() {
                     PauseState::continuing(reason, detail, continuing, PauseContinuation::Stage)
                 } else {
-                    step.paused_restart(reason, detail)
+                    step.paused_restart_or_reported(reason, detail)
                 }
             }
             FlowPhase::Landing(LandState::FixingChecks {
@@ -5209,7 +5560,9 @@ impl FlowRun {
                 ..
             }) if step.view.is_none() => {
                 let (expected_head, step) = (expected_head.clone(), step.clone());
-                if let Some(continuing) = step.clone().into_continuing() {
+                if step.reported().is_some() {
+                    step.paused_restart_or_reported(reason, detail)
+                } else if let Some(continuing) = step.clone().into_continuing_unreported() {
                     PauseState::continuing(
                         reason,
                         detail,
@@ -5217,14 +5570,16 @@ impl FlowRun {
                         PauseContinuation::FixChecks { expected_head },
                     )
                 } else {
-                    step.paused_restart(reason, detail)
+                    step.paused_restart_or_reported(reason, detail)
                 }
             }
             FlowPhase::Landing(LandState::ResolvingRebase { onto, step, .. })
                 if step.view.is_none() =>
             {
                 let (onto, step) = (onto.clone(), step.clone());
-                if let Some(continuing) = step.clone().into_continuing() {
+                if step.reported().is_some() {
+                    step.paused_resolve_rebase_or_reported(reason, detail, onto)
+                } else if let Some(continuing) = step.clone().into_continuing_unreported() {
                     PauseState::continuing(
                         reason,
                         detail,
@@ -5232,7 +5587,7 @@ impl FlowRun {
                         PauseContinuation::Rebase { onto },
                     )
                 } else {
-                    step.paused_resolve_rebase(reason, detail, onto)
+                    step.paused_resolve_rebase_or_reported(reason, detail, onto)
                 }
             }
             _ => return,
@@ -5249,9 +5604,13 @@ impl FlowRun {
             | FlowPhase::ConfirmingMerge { .. } => {
                 return;
             }
-            FlowPhase::RunningStage(step) => {
-                step.clone().paused_restart(PauseReason::StepFailed, why)
+            FlowPhase::OpeningInteractive { view_name } => {
+                ActiveStep::fresh(view_name.as_str().to_owned())
+                    .paused_restart(PauseReason::StepFailed, why)
             }
+            FlowPhase::RunningStage(step) => step
+                .clone()
+                .paused_restart_or_reported(PauseReason::StepFailed, why),
             FlowPhase::CheckingStage(step) => step
                 .clone()
                 .paused_check_stage(PauseReason::StepFailed, why),
@@ -5284,7 +5643,7 @@ impl FlowRun {
                 }
                 LandState::ResolvingRebase { onto, step, .. } => step
                     .clone()
-                    .paused_resolve_rebase(PauseReason::StepFailed, why, onto.clone()),
+                    .paused_resolve_rebase_or_reported(PauseReason::StepFailed, why, onto.clone()),
                 LandState::CheckingRebase { onto, step, .. } => {
                     step.clone()
                         .paused_resolve_rebase(PauseReason::StepFailed, why, onto.clone())
@@ -5292,9 +5651,9 @@ impl FlowRun {
                 LandState::FetchingChecks { .. } => {
                     PauseState::bare_restart(PauseReason::ChecksFetchFailed, why)
                 }
-                LandState::FixingChecks { step, .. } => {
-                    step.clone().paused_restart(PauseReason::StepFailed, why)
-                }
+                LandState::FixingChecks { step, .. } => step
+                    .clone()
+                    .paused_restart_or_reported(PauseReason::StepFailed, why),
                 LandState::CheckingFixChecks { step, .. } => {
                     step.clone().paused_restart(PauseReason::StepFailed, why)
                 }
@@ -5380,22 +5739,17 @@ impl FlowRun {
         };
         match &self.phase {
             FlowPhase::RunningStage(step) if step.view == Some(view) => {
-                assert_eq!(
-                    self.mode,
-                    FlowMode::Unattended,
-                    "interactive stages wait in WaitingInteractive, not RunningStage"
-                );
                 let step = step.clone();
-                if let Some(reported) = step.reported.clone() {
-                    let detail = StepFailure::Reported(reported).of_step(&step.view_name);
-                    let paused = step.paused_restart(PauseReason::StepFailed, detail);
+                if step.reported().is_some() {
+                    let paused =
+                        step.paused_restart_or_reported(PauseReason::StepFailed, String::new());
                     self.pause(paused, effects, true);
                     return;
                 }
                 if !exit.is_success() {
-                    let detail = failed(&step.view_name);
+                    let detail = failed(step.view_name.as_str());
                     let paused = if failure.is_some_and(StepFailure::is_timeout)
-                        && let Some(continuing) = step.clone().into_continuing()
+                        && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
                         assert_eq!(reason, PauseReason::StepFailed);
                         PauseState::continuing(
@@ -5405,27 +5759,32 @@ impl FlowRun {
                             PauseContinuation::Stage,
                         )
                     } else {
-                        step.paused_restart(reason, detail)
+                        step.paused_restart_or_reported(reason, detail)
                     };
                     self.pause(paused, effects, true);
                     return;
                 }
-                self.check_stage(step.into_active(), effects);
+                let (active, reported) = step.split();
+                assert!(reported.is_none());
+                self.check_stage(active, effects);
             }
             FlowPhase::Landing(LandState::ResolvingRebase { onto, step, turn })
                 if step.view == Some(view) =>
             {
                 let (onto, step, turn) = (onto.clone(), step.clone(), turn.clone());
-                if let Some(reported) = step.reported.clone() {
-                    let detail = StepFailure::Reported(reported).of_step(&step.view_name);
-                    let paused = step.paused_resolve_rebase(PauseReason::StepFailed, detail, onto);
+                if step.reported().is_some() {
+                    let paused = step.paused_resolve_rebase_or_reported(
+                        PauseReason::StepFailed,
+                        String::new(),
+                        onto,
+                    );
                     self.pause(paused, effects, true);
                     return;
                 }
                 if !exit.is_success() {
-                    let detail = failed(&step.view_name);
+                    let detail = failed(step.view_name.as_str());
                     let paused = if failure.is_some_and(StepFailure::is_timeout)
-                        && let Some(continuing) = step.clone().into_continuing()
+                        && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
                         assert_eq!(reason, PauseReason::StepFailed);
                         PauseState::continuing(
@@ -5435,14 +5794,16 @@ impl FlowRun {
                             PauseContinuation::Rebase { onto },
                         )
                     } else {
-                        step.paused_resolve_rebase(reason, detail, onto)
+                        step.paused_resolve_rebase_or_reported(reason, detail, onto)
                     };
                     self.pause(paused, effects, true);
                     return;
                 }
+                let (active, reported) = step.split();
+                assert!(reported.is_none());
                 self.phase = FlowPhase::Landing(LandState::CheckingRebase {
                     onto: onto.clone(),
-                    step: step.into_active(),
+                    step: active,
                     turn,
                 });
                 effects.push(FlowEffect::CheckRebasePostConditions {
@@ -5457,16 +5818,16 @@ impl FlowRun {
             }) if step.view == Some(view) => {
                 let (expected_head, step, place) =
                     (expected_head.clone(), step.clone(), place.clone());
-                if let Some(reported) = step.reported.clone() {
-                    let detail = StepFailure::Reported(reported).of_step(&step.view_name);
-                    let paused = step.paused_restart(PauseReason::StepFailed, detail);
+                if step.reported().is_some() {
+                    let paused =
+                        step.paused_restart_or_reported(PauseReason::StepFailed, String::new());
                     self.pause(paused, effects, true);
                     return;
                 }
                 if !exit.is_success() {
-                    let detail = failed(&step.view_name);
+                    let detail = failed(step.view_name.as_str());
                     let paused = if failure.is_some_and(StepFailure::is_timeout)
-                        && let Some(continuing) = step.clone().into_continuing()
+                        && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
                         assert_eq!(reason, PauseReason::StepFailed);
                         PauseState::continuing(
@@ -5476,14 +5837,16 @@ impl FlowRun {
                             PauseContinuation::FixChecks { expected_head },
                         )
                     } else {
-                        step.paused_restart(reason, detail)
+                        step.paused_restart_or_reported(reason, detail)
                     };
                     self.pause(paused, effects, true);
                     return;
                 }
+                let (active, reported) = step.split();
+                assert!(reported.is_none());
                 self.phase = FlowPhase::Landing(LandState::CheckingFixChecks {
                     expected_head: expected_head.clone(),
-                    step: step.into_active(),
+                    step: active,
                     place,
                 });
                 effects.push(FlowEffect::CheckFixChecksPostConditions {
@@ -6045,7 +6408,7 @@ impl FlowRun {
                 });
                 effects.push(FlowEffect::OpenUnattendedHelper {
                     worktree: self.worktree,
-                    view_name,
+                    view_name: view_name.as_str().to_owned(),
                     harness: self.harness,
                     prompt,
                     limits: self.policy.step_limits(),
@@ -6124,7 +6487,7 @@ impl FlowRun {
                 });
                 effects.push(FlowEffect::OpenUnattendedHelper {
                     worktree: self.worktree,
-                    view_name,
+                    view_name: view_name.as_str().to_owned(),
                     harness: self.harness,
                     prompt: prompt.into(),
                     limits: self.policy.step_limits(),
@@ -6360,10 +6723,13 @@ impl FlowRun {
         let reason = PauseReason::UserPaused;
         let detail = format!("you paused it at {}", self.current_stage().label);
         let paused = match &self.phase {
-            FlowPhase::RunningStage(step)
-            | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
-                step.clone().paused_restart(reason, detail)
+            FlowPhase::OpeningInteractive { view_name } => {
+                ActiveStep::fresh(view_name.as_str().to_owned()).paused_restart(reason, detail)
             }
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => step
+                .clone()
+                .paused_restart_discarding_report(reason, detail),
             FlowPhase::WaitingInteractive { view, session_id } => PauseState::stopped(
                 reason,
                 detail,
@@ -6375,7 +6741,7 @@ impl FlowRun {
             ),
             FlowPhase::Landing(LandState::ResolvingRebase { onto, step, .. }) => step
                 .clone()
-                .paused_resolve_rebase(reason, detail, onto.clone()),
+                .paused_resolve_rebase_discarding_report(reason, detail, onto.clone()),
             FlowPhase::Landing(LandState::WaitingPr { .. }) => {
                 PauseState::bare_restart(reason, detail)
             }
@@ -6401,7 +6767,7 @@ impl FlowRun {
         let stopped_view = self.running_headless_view();
         let opens = match &self.phase {
             FlowPhase::RunningStage(step) => {
-                let step = step.clone().into_active();
+                let (step, _reported) = step.clone().split();
                 self.stop_running_step(effects);
                 self.phase = FlowPhase::StoppingForTakeOver {
                     step,
@@ -6415,7 +6781,8 @@ impl FlowRun {
                 }
             }
             FlowPhase::Landing(LandState::ResolvingRebase { onto, step, .. }) => {
-                let (onto, step) = (onto.clone(), step.clone().into_active());
+                let onto = onto.clone();
+                let (step, _reported) = step.clone().split();
                 self.stop_running_step(effects);
                 self.phase = FlowPhase::StoppingForTakeOver {
                     step,
@@ -6429,7 +6796,7 @@ impl FlowRun {
                 }
             }
             FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
-                let step = step.clone().into_active();
+                let (step, _reported) = step.clone().split();
                 self.stop_running_step(effects);
                 self.phase = FlowPhase::StoppingForTakeOver {
                     step,
@@ -6543,15 +6910,16 @@ impl FlowRun {
                     "a rebase pause counted its attempt"
                 );
                 let session_id = step.session_id;
-                let view_name = step.view_name;
+                let view_label = FlowLabel::parse("step name", &step.view_name)
+                    .expect("a continuing rebase step carries a validated label");
                 self.phase = FlowPhase::Landing(LandState::ResolvingRebase {
                     onto,
-                    step: RunningStep::resuming(view_name.clone(), session_id.clone()),
+                    step: RunningStep::resuming(view_label.clone(), session_id.clone()),
                     turn,
                 });
                 effects.push(FlowEffect::OpenUnattendedHelper {
                     worktree: self.worktree,
-                    view_name,
+                    view_name: view_label.as_str().to_owned(),
                     harness: self.harness,
                     prompt: CONTINUE_REBASE_PROMPT.to_owned(),
                     limits: self.policy.step_limits(),
@@ -6626,15 +6994,15 @@ impl FlowRun {
                             unreachable!("a stage continuation is on an agent stage");
                         }
                     };
-                    let view_name = stage.label.as_str().to_owned();
+                    let view_label = stage.label.clone();
                     let session_id = step.session_id;
                     self.phase = FlowPhase::RunningStage(RunningStep::resuming(
-                        view_name.clone(),
+                        view_label.clone(),
                         session_id.clone(),
                     ));
                     effects.push(FlowEffect::OpenUnattendedStage {
                         worktree: self.worktree,
-                        view_name,
+                        view_name: view_label.as_str().to_owned(),
                         harness: self.harness,
                         stage: unattended,
                         limits: self.policy.step_limits(),
@@ -6652,15 +7020,16 @@ impl FlowRun {
                 }
                 PauseContinuation::FixChecks { expected_head } => {
                     let session_id = step.session_id;
-                    let view_name = step.view_name;
+                    let view_label = FlowLabel::parse("step name", &step.view_name)
+                        .expect("a continuing CI fix step carries a validated label");
                     self.phase = FlowPhase::Landing(LandState::FixingChecks {
                         expected_head,
-                        step: RunningStep::resuming(view_name.clone(), session_id.clone()),
+                        step: RunningStep::resuming(view_label.clone(), session_id.clone()),
                         place: None,
                     });
                     effects.push(FlowEffect::OpenUnattendedHelper {
                         worktree: self.worktree,
-                        view_name,
+                        view_name: view_label.as_str().to_owned(),
                         harness: self.harness,
                         prompt: CONTINUE_FIX_CHECKS_PROMPT.to_owned(),
                         limits: self.policy.step_limits(),
@@ -6737,24 +7106,13 @@ impl FlowRun {
             | FlowPhase::Done(_) => {
                 return;
             }
+            FlowPhase::OpeningInteractive { view_name } => {
+                let detail = format!("luned restarted while {view_name} ran");
+                ActiveStep::fresh(view_name.as_str().to_owned()).paused_restart(reason, detail)
+            }
             FlowPhase::RunningStage(step) => {
-                if self.mode == FlowMode::Interactive {
-                    assert!(
-                        step.reported.is_none(),
-                        "an interactive stage cannot carry an unattended step report"
-                    );
-                }
-                let (reason, detail) = match &step.reported {
-                    Some(reported) => (
-                        PauseReason::StepFailed,
-                        StepFailure::Reported(reported.clone()).of_step(&step.view_name),
-                    ),
-                    None => (
-                        reason,
-                        format!("luned restarted while {} ran", step.view_name),
-                    ),
-                };
-                step.clone().paused_restart(reason, detail)
+                let detail = format!("luned restarted while {} ran", step.view_name);
+                step.clone().paused_restart_or_reported(reason, detail)
             }
             FlowPhase::CheckingStage(step) => {
                 let detail = format!("luned restarted while checking {}", step.view_name);
@@ -6779,17 +7137,9 @@ impl FlowRun {
                 LandState::WaitingTurn { resumes, .. } => {
                     resumes.clone().into_pause(reason, land_detail)
                 }
-                LandState::ResolvingRebase { onto, step, .. } => {
-                    let (reason, detail) = match &step.reported {
-                        Some(reported) => (
-                            PauseReason::StepFailed,
-                            StepFailure::Reported(reported.clone()).of_step(&step.view_name),
-                        ),
-                        None => (reason, land_detail),
-                    };
-                    step.clone()
-                        .paused_resolve_rebase(reason, detail, onto.clone())
-                }
+                LandState::ResolvingRebase { onto, step, .. } => step
+                    .clone()
+                    .paused_resolve_rebase_or_reported(reason, land_detail, onto.clone()),
                 LandState::CheckingRebase { onto, step, .. } => {
                     step.clone()
                         .paused_resolve_rebase(reason, land_detail, onto.clone())
@@ -6805,14 +7155,7 @@ impl FlowRun {
                     },
                 ),
                 LandState::FixingChecks { step, .. } => {
-                    let (reason, detail) = match &step.reported {
-                        Some(reported) => (
-                            PauseReason::StepFailed,
-                            StepFailure::Reported(reported.clone()).of_step(&step.view_name),
-                        ),
-                        None => (reason, land_detail),
-                    };
-                    step.clone().paused_restart(reason, detail)
+                    step.clone().paused_restart_or_reported(reason, land_detail)
                 }
                 LandState::CheckingFixChecks { step, .. } => {
                     step.clone().paused_restart(reason, land_detail)
@@ -7193,11 +7536,23 @@ impl FlowRegistry {
         run.set_step_limits(update)
     }
 
-    pub fn report_step(&mut self, worktree: WorktreeId, why: StepSaid) -> Result<String, String> {
+    pub fn report_step(
+        &mut self,
+        worktree: WorktreeId,
+        why: StepSaid,
+    ) -> Result<ReportedStep, String> {
         let Some(run) = self.flows.get_mut(&worktree) else {
             return Err("worktree has no active flow".to_owned());
         };
         run.report_step(why)
+    }
+
+    pub fn revert_report_step(&mut self, worktree: WorktreeId) {
+        let run = self
+            .flows
+            .get_mut(&worktree)
+            .expect("a flow whose step report is being reverted is active");
+        run.revert_report_step();
     }
 
     pub fn control(
@@ -7286,14 +7641,16 @@ fn validate_onto(onto: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn rebase_view_name(attempt: u32) -> String {
+fn rebase_view_name(attempt: u32) -> FlowLabel {
     assert!(attempt >= 1, "a rebase view counts from its first attempt");
-    format!("rebase {attempt}")
+    FlowLabel::parse("step name", &format!("rebase {attempt}"))
+        .expect("rebase view name is a valid label")
 }
 
-fn fix_checks_view_name(attempt: u32) -> String {
+fn fix_checks_view_name(attempt: u32) -> FlowLabel {
     assert!(attempt >= 1, "a CI fix view counts from its first attempt");
-    format!("fix-checks {attempt}")
+    FlowLabel::parse("step name", &format!("fix-checks {attempt}"))
+        .expect("fix-checks view name is a valid label")
 }
 
 fn clamp_reason(detail: &str) -> String {
@@ -10793,13 +11150,12 @@ mod tests {
 
     #[test]
     fn loading_refuses_a_step_named_as_no_stage_could_be() {
-        let mut run = resolving_rebase();
+        let run = resolving_rebase();
         assert_eq!(run.validate(), Ok(()));
-        let FlowPhase::Landing(LandState::ResolvingRebase { step, .. }) = &mut run.phase else {
-            panic!("the flow resolves a rebase: {:?}", run.phase);
-        };
-        step.view_name = "x".repeat(NAME_BYTES_MAX + 1);
-        assert!(run.validate().is_err());
+        let mut saved = serde_json::to_value(&run).unwrap();
+        saved["phase"]["Landing"]["ResolvingRebase"]["step"]["view_name"] =
+            serde_json::json!("x".repeat(NAME_BYTES_MAX + 1));
+        assert!(serde_json::from_value::<FlowRun>(saved).is_err());
     }
 
     #[test]
@@ -11782,7 +12138,9 @@ mod tests {
         review_run.phase = FlowPhase::Done(FlowDone::ReadyToMerge);
         assert!(review_run.validate().is_err());
 
-        review_run.phase = FlowPhase::RunningStage(RunningStep::fresh("illegal-states".to_owned()));
+        review_run.phase = FlowPhase::RunningStage(RunningStep::fresh(
+            FlowLabel::parse("step name", "illegal-states").unwrap(),
+        ));
         review_run.flow_name = FlowLabel::parse("flow name", "other").unwrap();
         assert!(review_run.validate().is_err());
         review_run.flow_name = FlowLabel::parse("flow name", FLOW_NAME_REVIEW).unwrap();
@@ -11852,7 +12210,8 @@ mod tests {
 
     #[test]
     fn a_reported_step_pauses_with_its_report_over_success_and_timeout_and_survives_restart() {
-        let reported = StepFailure::reported("gh login expired;\n  run gh auth login");
+        let reported = StepFailure::reported("gh login expired;\n  run gh auth login").unwrap();
+        assert!(StepFailure::reported("  \n\t ").is_err());
         assert_eq!(
             StepFailure::decode(&reported.encoded()),
             Ok(reported.clone())
@@ -11877,10 +12236,24 @@ mod tests {
             view: view(10),
             session_id: "sess-r1".to_owned(),
         });
-        let step_name = run
+        let recorded = run
             .report_step(StepSaid::parse("gh auth token expired").unwrap())
             .unwrap();
-        assert_eq!(step_name, "tigerstyle");
+        assert_eq!(recorded.step_name.as_str(), "tigerstyle");
+        assert_eq!(recorded.effect, ReportStepEffect::Recorded);
+        assert_eq!(
+            run.summary().detail.as_deref(),
+            Some("tigerstyle reported: gh auth token expired")
+        );
+        let idempotent = run
+            .report_step(StepSaid::parse("gh auth token expired").unwrap())
+            .unwrap();
+        assert_eq!(idempotent.effect, ReportStepEffect::AlreadyRecorded);
+        assert!(
+            run.report_step(StepSaid::parse("a different reason").unwrap())
+                .is_err(),
+            "a second conflicting report on the same step must be refused"
+        );
         let round_tripped: FlowRun =
             serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
         assert_eq!(round_tripped, run);
@@ -11979,17 +12352,40 @@ mod tests {
             FlowEntry::PullRequest,
         )
         .unwrap();
+        assert!(matches!(
+            interactive.phase,
+            FlowPhase::OpeningInteractive { .. }
+        ));
         assert!(
             interactive
                 .report_step(StepSaid::parse("blocked").unwrap())
                 .is_err(),
             "interactive stages do not accept unattended reports"
         );
-        let mut bogus_interactive = interactive.clone();
-        if let FlowPhase::RunningStage(step) = &mut bogus_interactive.phase {
-            step.reported = Some(StepSaid::parse("bogus").unwrap());
-        }
-        assert!(bogus_interactive.validate().is_err());
+        let mut bogus_interactive_json = serde_json::to_value(&interactive).unwrap();
+        bogus_interactive_json["phase"] = serde_json::json!({
+            "RunningStage": {
+                "view": null,
+                "view_name": "tigerstyle",
+                "session_id": null,
+                "reported": "bogus"
+            }
+        });
+        assert!(
+            serde_json::from_value::<FlowRun>(bogus_interactive_json).is_err(),
+            "legacy interactive RunningStage with reported must fail deserialization"
+        );
+        let mut legacy_interactive_json = serde_json::to_value(&interactive).unwrap();
+        legacy_interactive_json["phase"] = serde_json::json!({
+            "RunningStage": {
+                "view": null,
+                "view_name": "tigerstyle",
+                "session_id": null
+            }
+        });
+        let migrated_interactive: FlowRun =
+            serde_json::from_value(legacy_interactive_json).unwrap();
+        assert_eq!(migrated_interactive, interactive);
 
         let mut rebase_run = land_only(FlowMode::Unattended);
         rebase_run.handle(FlowEvent::PushFinished {
@@ -12017,10 +12413,14 @@ mod tests {
             prompt: "resolve conflicts".to_owned(),
         }));
         rebase_run.handle(FlowEvent::ViewOpened { view: view(40) });
-        let helper_name = rebase_run
+        let helper = rebase_run
             .report_step(StepSaid::parse("binary file conflict needs human decision").unwrap())
             .unwrap();
-        assert_eq!(helper_name, "rebase 1");
+        assert_eq!(helper.step_name.as_str(), "rebase 1");
+        assert_eq!(
+            rebase_run.summary().detail.as_deref(),
+            Some("rebase 1 reported: binary file conflict needs human decision")
+        );
         let effects = rebase_run.handle(FlowEvent::TerminalExited {
             view: view(40),
             exit: TerminalExit::Code(0),
@@ -12037,5 +12437,61 @@ mod tests {
             rebase_run.summary().status.pause_reason(),
             Some(PauseReason::StepFailed)
         );
+
+        let report_payload = StepReport::new(StepSaid::parse("missing tool").unwrap());
+        assert_eq!(
+            StepReport::decode(&report_payload.encoded()),
+            Ok(report_payload)
+        );
+        assert!(StepReport::decode(r#"{"said":"not a report"}"#).is_err());
+        assert!(StepReport::decode(r#"{"reported":"ok","extra":1}"#).is_err());
+
+        let stamp = StepStamp::for_step(42, wt(7), 3);
+        assert_eq!(StepStamp::parse(stamp.as_str()), Ok(stamp));
+        assert!(StepStamp::parse("").is_err());
+        assert!(StepStamp::parse("42-0-3").is_err());
+        assert!(StepStamp::parse("42-7-3-extra").is_err());
+        assert!(StepStamp::parse("bad-7-3").is_err());
+
+        let (mut worker_failed, _) = FlowRun::start(
+            wt(5),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        worker_failed.handle(FlowEvent::ViewOpened { view: view(50) });
+        worker_failed
+            .report_step(StepSaid::parse("db unreachable").unwrap())
+            .unwrap();
+        let effects = worker_failed.handle(FlowEvent::WorkerFailed {
+            why: "worker panic".to_owned(),
+        });
+        let [FlowEffect::Alert { detail, .. }] = effects.as_slice() else {
+            panic!("expected worker-failed pause alert: {effects:?}");
+        };
+        assert!(
+            detail.starts_with("tigerstyle reported: db unreachable; "),
+            "worker failure must preserve an already-recorded report: {detail}"
+        );
+
+        let (mut reverted, _) = FlowRun::start(
+            wt(6),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        reverted.handle(FlowEvent::ViewOpened { view: view(60) });
+        reverted
+            .report_step(StepSaid::parse("transient save failure").unwrap())
+            .unwrap();
+        reverted.revert_report_step();
+        assert!(reverted.summary().detail.is_none());
+        reverted
+            .report_step(StepSaid::parse("fresh report after revert").unwrap())
+            .unwrap();
     }
 }
