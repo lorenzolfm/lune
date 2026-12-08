@@ -113,24 +113,21 @@ const _: () = assert!(ALSO_FAILED_NAMED_MAX > 0);
 const _: () = assert!(DEFAULT_BRANCH_TIMEOUT.as_secs() > 0);
 
 const REVIEW_FOLLOWUP: &str = "Act on the recommended findings from your audit above. Make the \
-    fixes cleanly, run local checks and tests to verify everything passes, commit all changes, \
-    and push to the branch. If there were no actionable findings, make no changes and report that \
-    the review is clean.";
+    fixes cleanly, commit all changes, and push to the branch. If there were no actionable \
+    findings, make no changes and report that the review is clean.";
 
-const IMPLEMENT_SUFFIX: &str = "Implement this end-to-end in this worktree. Run local checks and \
-    tests to verify everything passes, commit your changes cleanly, push the branch, and open a \
-    pull request with `gh pr create`.";
+const IMPLEMENT_SUFFIX: &str = "Implement this end-to-end in this worktree. Commit your changes \
+    cleanly, push the branch, and open a pull request with `gh pr create`.";
 
 const CONTINUE_IMPLEMENT_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue from where you left off in this worktree, finish implementing the task, run \
-    local checks and tests to verify everything passes, commit your changes cleanly, push the \
-    branch, and ensure the pull request is open with `gh pr create`.";
+    limit. Continue from where you left off in this worktree, finish implementing the task, \
+    commit your changes cleanly, push the branch, and ensure the pull request is open with \
+    `gh pr create`.";
 
 const CONTINUE_REVIEW_PROMPT: &str = "Your previous run stopped because it hit a step time limit. \
     Continue from where you left off: finish the review if you have not yet, act on the \
-    recommended findings cleanly, run local checks and tests to verify everything passes, commit \
-    all changes, and push to the branch. If there were no actionable findings, make no changes \
-    and report that the review is clean.";
+    recommended findings cleanly, commit all changes, and push to the branch. If there were no \
+    actionable findings, make no changes and report that the review is clean.";
 
 const CONTINUE_AUDIT_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
     limit. Continue from where you left off: finish auditing the pull request changes and write \
@@ -2903,5 +2900,51 @@ mod tests {
             head_err.contains("not the synced pull request head"),
             "{head_err}"
         );
+    }
+
+    #[test]
+    fn ship_prompts_omit_verify_locally_clause_and_keep_done_conditions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, _head) = init_clean_git_repo(tmp.path());
+        let implement = AgentStage::Implement {
+            prompt: "Fix issue #1".to_owned(),
+        };
+        let review = AgentStage::ReviewSkill {
+            skill: lune_domain::flows::FlowLabel::parse("review skill", "audit").unwrap(),
+        };
+
+        let (impl_prompt, impl_followup) =
+            stage_prompts(&dir, FlowHarness::ClaudeCode, &implement, None);
+        assert!(impl_followup.is_none());
+        let (review_turn1, review_followup) =
+            stage_prompts(&dir, FlowHarness::ClaudeCode, &review, None);
+        let review_followup = review_followup.expect("review stage has a followup prompt");
+        let continue_impl = continue_stage_prompt(&UnattendedStage::Ship(implement), None);
+        let continue_review = continue_stage_prompt(&UnattendedStage::Ship(review), None);
+
+        for prompt in [
+            impl_prompt.as_str(),
+            review_turn1.as_str(),
+            review_followup.as_str(),
+            continue_impl.as_str(),
+            continue_review.as_str(),
+        ] {
+            let lower = prompt.to_ascii_lowercase();
+            assert!(!lower.contains("local checks"), "{prompt}");
+            assert!(!lower.contains("verify everything"), "{prompt}");
+        }
+
+        for prompt in [impl_prompt.as_str(), continue_impl.as_str()] {
+            let lower = prompt.to_ascii_lowercase();
+            assert!(lower.contains("commit your changes"), "{prompt}");
+            assert!(lower.contains("push the branch"), "{prompt}");
+            assert!(prompt.contains("`gh pr create`"), "{prompt}");
+        }
+
+        for prompt in [review_followup.as_str(), continue_review.as_str()] {
+            assert!(prompt.contains("commit all changes"), "{prompt}");
+            assert!(prompt.contains("push to the branch"), "{prompt}");
+            assert!(prompt.contains("review is clean"), "{prompt}");
+        }
     }
 }
