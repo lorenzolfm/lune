@@ -5813,8 +5813,6 @@ diff --git a/src/lib.rs b/src/lib.rs
                 },
             ) as MuxFetch,
         );
-        // Pin epoch 1 on page 0 (rows 0..4), then bump live epoch to 2 so reading rows 9..=10
-        // hits StaleSnapshot on the first attempt and succeeds on the epoch-cleared retry.
         assert!(pages.row(0).unwrap().is_some());
         epoch_state.set(2);
         calls.set(0);
@@ -5841,8 +5839,6 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         assert_eq!(session.cursor.selection(), expected_selection);
 
-        // Cold fetch against a newer scrollback count (11 vs 10) fails in 1 RPC without
-        // wasting a doomed retry or clobbering cursor, pending_scroll, or selection.
         let cold_calls = Rc::new(Cell::new(0usize));
         let cold_calls_for_fetch = Rc::clone(&cold_calls);
         let cold_pages = PagedRows::new(
