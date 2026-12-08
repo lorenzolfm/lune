@@ -17615,9 +17615,9 @@ mod tests {
             names,
             [
                 " Modes",
-                " Visual",
                 " Move",
                 " Sidebar",
+                " Visual",
                 " Commands",
                 " Pasted link",
                 " Anywhere"

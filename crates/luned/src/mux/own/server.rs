@@ -1284,6 +1284,13 @@ impl Terminals {
         TerminalKey::read(made.terminal).map_err(Failure::Unread)
     }
 
+    pub fn rows_reader_at(socket: &Path) -> Result<RowsReader, Failure> {
+        let server = tasks::shared()
+            .block_on(Server::here_at(socket))?
+            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
+        Ok(RowsReader { server })
+    }
+
     pub fn read_rows(
         &self,
         key: TerminalKey,
@@ -1302,10 +1309,7 @@ impl Terminals {
         count: lune_protocol::ReadRowsCount,
         expected_epoch: Option<u64>,
     ) -> Result<RowsOutcome, Failure> {
-        let server = tasks::shared()
-            .block_on(Server::here_at(socket))?
-            .ok_or_else(|| Failure::Own("lune-mux does not run".to_owned()))?;
-        read_rows_with(&server, key, from, count, expected_epoch)
+        Self::rows_reader_at(socket)?.read_rows(key, from, count, expected_epoch)
     }
 
     pub fn closed_at(socket: &Path, key: TerminalKey) -> Result<(), Failure> {
@@ -1391,6 +1395,22 @@ impl Terminals {
                 }
             }
         }
+    }
+}
+
+pub struct RowsReader {
+    server: Server,
+}
+
+impl RowsReader {
+    pub fn read_rows(
+        &self,
+        key: TerminalKey,
+        from: u32,
+        count: lune_protocol::ReadRowsCount,
+        expected_epoch: Option<u64>,
+    ) -> Result<RowsOutcome, Failure> {
+        read_rows_with(&self.server, key, from, count, expected_epoch)
     }
 }
 

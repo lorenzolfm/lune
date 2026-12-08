@@ -5315,9 +5315,9 @@ impl AllKeys {
         });
         [
             ("Modes", modes),
-            ("Visual", visual),
             ("Move", named(&MOVES)),
             ("Sidebar", sidebar.collect()),
+            ("Visual", visual),
             ("Commands", commands),
             ("Pasted link", pasted.collect()),
             ("Anywhere", anywhere.collect()),

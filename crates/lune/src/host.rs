@@ -756,6 +756,12 @@ enum KeyRoute {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisualExit {
+    KeepScroll,
+    SnapToBottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowMove {
     Idle,
     Pending,
@@ -4491,7 +4497,7 @@ impl App {
                     self.clear_window_moves();
                 }
                 self.normalize_pane_side();
-                dirty |= self.sync_visual(false);
+                dirty |= self.sync_visual(VisualExit::KeepScroll);
                 dirty
             }
             Event::Seen {
@@ -4507,7 +4513,7 @@ impl App {
                     } else {
                         false
                     };
-                dirty |= self.sync_visual(false);
+                dirty |= self.sync_visual(VisualExit::KeepScroll);
                 dirty
             }
             Event::Work { number, listed } => {
@@ -5029,21 +5035,7 @@ impl App {
         if dirty {
             self.pacing.mark_dirty();
         }
-        if matches!(
-            self.pane.side(),
-            SplitSide::Sidebar(_)
-                | SplitSide::Session(ViewMode::Insert)
-                | SplitSide::Collapsed(ViewMode::Insert)
-        ) {
-            assert!(
-                !self.viewed().is_some_and(Viewed::visual_selecting),
-                "visual selection only exists in Normal on a terminal view"
-            );
-            assert!(
-                !self.viewed().is_some_and(Viewed::visual_typing),
-                "visual search or flash only exists in Normal on a terminal view"
-            );
-        }
+        self.assert_visual_invariants();
     }
 
     fn right_target(&self) -> RightTarget {
@@ -5395,21 +5387,7 @@ impl App {
         if dirty {
             self.pacing.mark_dirty();
         }
-        if matches!(
-            self.pane.side(),
-            SplitSide::Sidebar(_)
-                | SplitSide::Session(ViewMode::Insert)
-                | SplitSide::Collapsed(ViewMode::Insert)
-        ) {
-            assert!(
-                !self.viewed().is_some_and(Viewed::visual_selecting),
-                "visual selection only exists in Normal on a terminal view"
-            );
-            assert!(
-                !self.viewed().is_some_and(Viewed::visual_typing),
-                "visual search or flash only exists in Normal on a terminal view"
-            );
-        }
+        self.assert_visual_invariants();
     }
 
     #[must_use]
@@ -6084,6 +6062,14 @@ impl App {
 
     #[must_use]
     fn visual_key(&mut self, key: &KeyEvent) -> bool {
+        assert!(
+            matches!(self.key_route(), KeyRoute::Normal),
+            "visual keys only dispatch on the Normal route"
+        );
+        assert!(
+            matches!(self.holder(), Holder::Terminal(_)),
+            "visual keys only dispatch when a terminal view holds keys"
+        );
         let Some(right) = self.viewed_mut() else {
             return false;
         };
@@ -6105,7 +6091,42 @@ impl App {
         }
     }
 
-    fn sync_visual(&mut self, snap_to_bottom: bool) -> bool {
+    fn assert_visual_invariants(&self) {
+        if matches!(
+            self.pane.side(),
+            SplitSide::Sidebar(_)
+                | SplitSide::Session(ViewMode::Insert)
+                | SplitSide::Collapsed(ViewMode::Insert)
+        ) {
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_selecting),
+                "visual selection only exists in Normal on a terminal view"
+            );
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_typing),
+                "visual search or flash only exists in Normal on a terminal view"
+            );
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_pending_go),
+                "visual pending g only exists in Normal on a terminal view"
+            );
+        }
+        let overlay_open = self.over.is_some()
+            || self.overlay() != PanelOverlay::None
+            || self.sidebar.floating().is_some();
+        if overlay_open {
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_typing),
+                "visual search or flash closes when an overlay opens"
+            );
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_pending_go),
+                "visual pending g cancels when an overlay opens"
+            );
+        }
+    }
+
+    fn sync_visual(&mut self, on_exit: VisualExit) -> bool {
         let side = self.pane.side();
         let overlay_open = self.over.is_some()
             || self.overlay() != PanelOverlay::None
@@ -6113,22 +6134,21 @@ impl App {
         let Some(right) = self.viewed_mut() else {
             return false;
         };
-        match side {
-            SplitSide::Sidebar(_) => right.sync_visual(false),
+        let changed = match side {
+            SplitSide::Sidebar(_) => right.set_visual_active(false),
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
-                let had =
-                    right.visual_selecting() || right.visual_typing() || right.visual_pending_go();
-                right.exit_visual_to_bottom(snap_to_bottom);
-                had
+                right.exit_visual_to_bottom(on_exit == VisualExit::SnapToBottom)
             }
             SplitSide::Session(ViewMode::Normal(_)) | SplitSide::Collapsed(ViewMode::Normal(_)) => {
-                let mut changed = right.sync_visual(true);
+                let mut changed = right.set_visual_active(true);
                 if overlay_open {
                     changed |= right.cancel_visual_input();
                 }
                 changed
             }
-        }
+        };
+        self.assert_visual_invariants();
+        changed
     }
 
     #[must_use]
@@ -7898,6 +7918,7 @@ impl App {
             window_move: WindowMove::Idle,
         });
         self.let_go_chrome();
+        let _ = self.sync_visual(VisualExit::KeepScroll);
         let overlay = self.overlay();
         self.sidebar
             .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
@@ -9158,7 +9179,7 @@ impl App {
 
     fn sync_overlay_focus(&mut self, wall: SystemTime) {
         self.clear_window_moves();
-        let _ = self.sync_visual(false);
+        let _ = self.sync_visual(VisualExit::KeepScroll);
         let overlay = self.overlay();
         self.sidebar
             .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
@@ -9229,8 +9250,12 @@ impl App {
         if left_right_pane && let Some(right) = self.viewed_mut() {
             right.forget_step();
         }
-        let snap = self.held != Held::WorktreeSelecting;
-        let _ = self.sync_visual(snap);
+        let on_exit = if self.held == Held::WorktreeSelecting {
+            VisualExit::KeepScroll
+        } else {
+            VisualExit::SnapToBottom
+        };
+        let _ = self.sync_visual(on_exit);
         if collapsed {
             self.sync_areas(wall);
         }

@@ -1743,6 +1743,8 @@ impl TextFlash {
     #[must_use]
     pub(crate) fn matches_screen(&self, screen: &Screen) -> bool {
         let lines = screen.lines();
+        assert!(self.rows.len() <= usize::from(SIDE_MAX));
+        assert!(lines.len() <= usize::from(SIDE_MAX));
         if self.rows.len() != lines.len() {
             return false;
         }
@@ -1755,6 +1757,15 @@ impl TextFlash {
                     .zip(live.glyphs())
                     .all(|(left, right)| left == &right.shows)
         })
+    }
+
+    #[must_use]
+    pub const fn has_matches(&self) -> bool {
+        match &self.stage {
+            FlashStage::Empty => false,
+            FlashStage::Typing { entries, .. } => !entries.is_empty(),
+            FlashStage::Prefix { .. } => true,
+        }
     }
 
     #[must_use]
@@ -2099,6 +2110,18 @@ fn manhattan_distance(a: ScreenPos, b: ScreenPos) -> u32 {
     u32::from(a.row.abs_diff(b.row)) + u32::from(a.column.abs_diff(b.column))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BorderBounds {
+    pub views: Rect,
+    pub outer: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BorderStatus<'a> {
+    pub left_prompt: Option<&'a str>,
+    pub right_scroll: Option<&'a str>,
+}
+
 pub(crate) fn draw_cursor_cell(buffer: &mut Buffer, area: Rect, at: ScreenPos, selecting: bool) {
     assert_eq!(
         buffer.area.intersection(area),
@@ -2115,16 +2138,23 @@ pub(crate) fn draw_cursor_cell(buffer: &mut Buffer, area: Rect, at: ScreenPos, s
     });
     let x = area.x + at.column;
     let y = area.y + at.row;
-    let is_wide = if let Some(cell) = buffer.cell_mut((x, y)) {
-        cell.set_style(style);
-        matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 2)
-    } else {
-        false
-    };
-    if is_wide
-        && at.column + 1 < area.width
-        && let Some(spacer) = buffer.cell_mut((x + 1, y))
-    {
+    let cell = buffer
+        .cell_mut((x, y))
+        .expect("visual cursor cell lies inside buffer");
+    let was_skip = cell.diff_option == CellDiffOption::Skip;
+    let is_wide =
+        matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 2);
+    cell.set_style(style);
+    if was_skip && at.column > 0 {
+        let leading = buffer
+            .cell_mut((x - 1, y))
+            .expect("leading wide-glyph cell lies inside buffer");
+        leading.set_style(style);
+    }
+    if is_wide && at.column + 1 < area.width {
+        let spacer = buffer
+            .cell_mut((x + 1, y))
+            .expect("trailing wide-glyph spacer lies inside buffer");
         spacer.set_style(style);
     }
 }
@@ -2132,45 +2162,50 @@ pub(crate) fn draw_cursor_cell(buffer: &mut Buffer, area: Rect, at: ScreenPos, s
 fn overwrite_narrow_cell(
     buffer: &mut Buffer,
     area: Rect,
-    column: u16,
-    row: u16,
-    ch: char,
+    at: ScreenPos,
+    letter: Letter,
     style: Style,
 ) {
-    assert!(row < area.height);
-    assert!(column < area.width);
-    let x = area.x + column;
-    let y = area.y + row;
-    let was_skip = buffer
-        .cell((x, y))
-        .is_some_and(|cell| cell.diff_option == CellDiffOption::Skip);
-    let was_wide = buffer.cell((x, y)).is_some_and(
-        |cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 2),
+    assert_eq!(
+        buffer.area.intersection(area),
+        area,
+        "narrow cell overwrite lies inside the buffer"
     );
-    if was_skip
-        && column > 0
-        && let Some(left) = buffer.cell_mut((x - 1, y))
-    {
+    assert!(at.row < area.height);
+    assert!(at.column < area.width);
+    let x = area.x + at.column;
+    let y = area.y + at.row;
+    let diff_option = buffer
+        .cell((x, y))
+        .expect("overwritten cell lies inside buffer")
+        .diff_option;
+    let was_skip = diff_option == CellDiffOption::Skip;
+    let was_wide = matches!(diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 2);
+    if was_skip && at.column > 0 {
+        let left = buffer
+            .cell_mut((x - 1, y))
+            .expect("leading wide-glyph cell lies inside buffer");
         let left_style = left.style();
         left.reset();
         left.set_symbol(" ");
         left.set_style(left_style);
     }
-    if was_wide
-        && column + 1 < area.width
-        && let Some(right) = buffer.cell_mut((x + 1, y))
-    {
+    if was_wide && at.column + 1 < area.width {
+        let right = buffer
+            .cell_mut((x + 1, y))
+            .expect("trailing wide-glyph spacer lies inside buffer");
         let right_style = right.style();
         right.reset();
         right.set_symbol(" ");
         right.set_style(right_style);
     }
-    if let Some(cell) = buffer.cell_mut((x, y)) {
-        let mut utf8 = [0u8; 4];
-        cell.reset();
-        cell.set_symbol(ch.encode_utf8(&mut utf8));
-        cell.set_style(style);
-    }
+    let cell = buffer
+        .cell_mut((x, y))
+        .expect("overwritten cell lies inside buffer");
+    let mut utf8 = [0u8; 4];
+    cell.reset();
+    cell.set_symbol(letter.as_char().encode_utf8(&mut utf8));
+    cell.set_style(style);
 }
 
 pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash) {
@@ -2182,11 +2217,17 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
     if area.is_empty() || flash.typed().is_empty() {
         return;
     }
+    let matches = flash.matches();
+    assert!(
+        matches.len() <= TEXT_FLASH_MATCHES_MAX,
+        "text flash matches stay within label bound"
+    );
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
-            if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_style(cell.style().add_modifier(Modifier::DIM));
-            }
+            let cell = buffer
+                .cell_mut((x, y))
+                .expect("dimmed cell lies inside buffer");
+            cell.set_style(cell.style().add_modifier(Modifier::DIM));
         }
     }
     let match_style = Style::new()
@@ -2195,7 +2236,7 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
         .add_modifier(Modifier::BOLD);
     let active_badge = flash::badge_style();
     let done_badge = flash::prefix_done_style();
-    for found in flash.matches() {
+    for found in matches {
         if found.at.row >= area.height || found.at.column >= area.width {
             continue;
         }
@@ -2206,26 +2247,25 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
             .saturating_add(found.columns)
             .min(area.width);
         for column in found.at.column..end {
-            if let Some(cell) = buffer.cell_mut((area.x + column, y)) {
-                cell.set_style(match_style);
-            }
+            let cell = buffer
+                .cell_mut((area.x + column, y))
+                .expect("matched cell lies inside buffer");
+            cell.set_style(match_style);
         }
         let Some(badge) = found.badge else {
             continue;
         };
         match badge {
             Badge::One(first) => {
-                overwrite_narrow_cell(
-                    buffer,
-                    area,
-                    found.at.column,
-                    found.at.row,
-                    first.as_char(),
-                    active_badge,
-                );
+                overwrite_narrow_cell(buffer, area, found.at, first, active_badge);
             }
-            Badge::Two(first, second) => {
-                let start = if area.width >= 2 {
+            Badge::Two(first, second) | Badge::Second { first, second } => {
+                let first_style = match badge {
+                    Badge::Two(..) => active_badge,
+                    Badge::Second { .. } => done_badge,
+                    Badge::One(_) => unreachable!("two-letter badge arm"),
+                };
+                let start_column = if area.width >= 2 {
                     found.at.column.min(area.width - 2)
                 } else {
                     found.at.column
@@ -2233,43 +2273,16 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
                 overwrite_narrow_cell(
                     buffer,
                     area,
-                    start,
-                    found.at.row,
-                    first.as_char(),
-                    active_badge,
+                    ScreenPos::new(found.at.row, start_column),
+                    first,
+                    first_style,
                 );
-                if start + 1 < area.width {
+                if start_column + 1 < area.width {
                     overwrite_narrow_cell(
                         buffer,
                         area,
-                        start + 1,
-                        found.at.row,
-                        second.as_char(),
-                        active_badge,
-                    );
-                }
-            }
-            Badge::Second { first, second } => {
-                let start = if area.width >= 2 {
-                    found.at.column.min(area.width - 2)
-                } else {
-                    found.at.column
-                };
-                overwrite_narrow_cell(
-                    buffer,
-                    area,
-                    start,
-                    found.at.row,
-                    first.as_char(),
-                    done_badge,
-                );
-                if start + 1 < area.width {
-                    overwrite_narrow_cell(
-                        buffer,
-                        area,
-                        start + 1,
-                        found.at.row,
-                        second.as_char(),
+                        ScreenPos::new(found.at.row, start_column + 1),
+                        second,
                         active_badge,
                     );
                 }
@@ -2280,48 +2293,48 @@ pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash
 
 pub(crate) fn draw_border_status(
     buffer: &mut Buffer,
-    views: Rect,
-    outer: Rect,
-    left_prompt: Option<&str>,
-    right_scroll: Option<&str>,
+    bounds: BorderBounds,
+    status: BorderStatus<'_>,
 ) {
     assert_eq!(
-        buffer.area.intersection(views),
-        views,
+        buffer.area.intersection(bounds.views),
+        bounds.views,
         "visual border status lies inside the buffer"
     );
-    if outer.height < 2 || outer.width < 4 {
+    if bounds.outer.height < 2 || bounds.outer.width < 4 {
         return;
     }
-    let bottom = outer.bottom() - 1;
-    let inner_left = outer.left().saturating_add(1);
-    let inner_right = outer
+    let bottom = bounds.outer.bottom() - 1;
+    let inner_left = bounds.outer.left().saturating_add(1);
+    let inner_right = bounds
+        .outer
         .right()
         .saturating_sub(1)
-        .min(views.right())
+        .min(bounds.views.right())
         .min(buffer.area.right());
-    if inner_left >= inner_right || !views.contains(Position::new(inner_left, bottom)) {
+    if inner_left >= inner_right || !bounds.views.contains(Position::new(inner_left, bottom)) {
         return;
     }
+    assert!(inner_left < inner_right);
     let mut left_end = inner_left;
-    if let Some(prompt) = left_prompt {
-        let room = usize::from(inner_right.saturating_sub(inner_left));
-        if room > 0 {
-            let style = Style::new()
-                .fg(moonlight::INK)
-                .bg(moonlight::YELLOW)
-                .add_modifier(Modifier::BOLD);
-            buffer.set_stringn(inner_left, bottom, prompt, room, style);
-            let width = u16::try_from(prompt.width().min(room)).expect("prompt width fits in u16");
-            left_end = inner_left.saturating_add(width);
-        }
+    if let Some(prompt) = status.left_prompt {
+        let room = usize::from(inner_right - inner_left);
+        let style = Style::new()
+            .fg(moonlight::INK)
+            .bg(moonlight::YELLOW)
+            .add_modifier(Modifier::BOLD);
+        buffer.set_stringn(inner_left, bottom, prompt, room, style);
+        let width = u16::try_from(prompt.width().min(room)).expect("prompt width fits in u16");
+        left_end = inner_left + width;
+        assert!(left_end <= inner_right);
     }
-    if let Some(scroll) = right_scroll {
+    if let Some(scroll) = status.right_scroll {
         let scroll_width = u16::try_from(scroll.width()).unwrap_or(u16::MAX);
-        let available = inner_right.saturating_sub(left_end);
-        if scroll_width > 0 && scroll_width < available {
+        let gap = u16::from(status.left_prompt.is_some());
+        let available = inner_right - left_end;
+        if scroll_width > 0 && scroll_width.saturating_add(gap) <= available {
             let x = inner_right - scroll_width;
-            assert!(x >= left_end);
+            assert!(x >= left_end + gap);
             let style = Style::new()
                 .fg(moonlight::ACCENT)
                 .add_modifier(Modifier::BOLD);
@@ -3224,5 +3237,60 @@ mod tests {
             "trailing spacer of overwritten wide glyph is cleared"
         );
         assert_eq!(buffer[(2, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn draw_cursor_cell_highlights_leading_cell_when_on_wide_glyph_trailing_spacer() {
+        let screen = screen_from_lines(6, &["a日b  "], 0, 0);
+        let area = Rect::new(0, 0, 6, 1);
+        let mut buffer = Buffer::empty(area);
+        let _ = crate::attached::draw_screen(&mut buffer, area, &screen, None, None, None);
+        assert_eq!(buffer[(1, 0)].symbol(), "日");
+        assert_eq!(buffer[(2, 0)].diff_option, CellDiffOption::Skip);
+
+        draw_cursor_cell(&mut buffer, area, ScreenPos::new(0, 2), true);
+        assert_eq!(
+            buffer[(1, 0)].style().bg,
+            Some(moonlight::MAUVE),
+            "cursor on trailing wide-glyph spacer highlights the leading glyph cell"
+        );
+        assert_eq!(buffer[(2, 0)].style().bg, Some(moonlight::MAUVE));
+    }
+
+    #[test]
+    fn draw_border_status_renders_exact_fit_scroll_without_prompt_and_keeps_gap_with_prompt() {
+        let bounds = BorderBounds {
+            views: Rect::new(0, 0, 10, 3),
+            outer: Rect::new(0, 0, 10, 3),
+        };
+        let mut buffer = Buffer::empty(bounds.views);
+        draw_border_status(
+            &mut buffer,
+            bounds,
+            BorderStatus {
+                left_prompt: None,
+                right_scroll: Some(" [1/10] "),
+            },
+        );
+        let bottom: String = (1..9).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert_eq!(
+            bottom, " [1/10] ",
+            "exact-fit scroll indicator draws when no left prompt is present"
+        );
+
+        let mut crowded = Buffer::empty(bounds.views);
+        draw_border_status(
+            &mut crowded,
+            bounds,
+            BorderStatus {
+                left_prompt: Some(" g… "),
+                right_scroll: Some("[12]"),
+            },
+        );
+        assert_eq!(
+            crowded[(5, 2)].symbol(),
+            " ",
+            "scroll indicator does not collide with left prompt without a 1-cell gap"
+        );
     }
 }
