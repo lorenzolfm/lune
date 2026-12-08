@@ -53,7 +53,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
 use crate::actions::{
-    Chord, DOWN, GROW, LEADER, LEFT, LOCK, NORMAL, RIGHT, SHRINK, Shortcut, UP, WINDOW, revives,
+    Chord, DOWN, GROW, LEADER, LEFT, LOCK, NORMAL, PressKind, PressedKey, RIGHT, SHRINK, Shortcut,
+    UP, WINDOW, revives,
 };
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Alerts};
@@ -669,12 +670,6 @@ fn stepped(chord: Chord) -> Option<Direction> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PressKind {
-    Press,
-    Repeat,
-}
-
 fn window_direction(code: KeyCode, modifiers: KeyModifiers) -> Option<Direction> {
     let bare_or_ctrl = modifiers.is_empty() || modifiers == KeyModifiers::CONTROL;
     if bare_or_ctrl {
@@ -753,7 +748,7 @@ fn normal_nav_chord(chord: Chord) -> Option<NormalNavChord> {
 enum InsertTarget {
     Terminal(LockedView),
     AwaitingOrUnlaid,
-    Home,
+    Home(home::Key),
 }
 
 enum KeyRoute {
@@ -5244,28 +5239,16 @@ impl App {
     }
 
     fn mode(&self) -> statusbar::Mode {
-        if self.over.is_some()
-            || self.overlay() != PanelOverlay::None
-            || self.sidebar.floating().is_some()
-        {
-            return statusbar::Mode::Normal;
-        }
-        match self.pane.side() {
-            SplitSide::Sidebar(_) => statusbar::Mode::Normal,
-            SplitSide::Session(ViewMode::Normal(_)) | SplitSide::Collapsed(ViewMode::Normal(_)) => {
-                if self.viewed().is_some_and(Viewed::visual_selecting) {
+        match self.key_route() {
+            KeyRoute::Locked(_) => statusbar::Mode::Locked,
+            KeyRoute::Insert(_) => statusbar::Mode::Insert,
+            KeyRoute::Normal => {
+                if matches!(self.holder(), Holder::Terminal(ViewMode::Normal(_)))
+                    && self.viewed().is_some_and(Viewed::visual_selecting)
+                {
                     statusbar::Mode::Visual
                 } else {
                     statusbar::Mode::Normal
-                }
-            }
-            SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
-                match self.right_insert_target() {
-                    Some(InsertTarget::Terminal(view)) if self.locked.contains(&view) => {
-                        statusbar::Mode::Locked
-                    }
-                    Some(_) => statusbar::Mode::Insert,
-                    None => statusbar::Mode::Normal,
                 }
             }
         }
@@ -5331,7 +5314,7 @@ impl App {
                 | viewed::FocusedKind::Review { .. }
                 | viewed::FocusedKind::Sleeping => None,
             },
-            Some(Right::Home(_)) => Some(InsertTarget::Home),
+            Some(Right::Home(shown)) => Some(InsertTarget::Home(shown.clone())),
             Some(Right::Making(_)) | None => None,
         }
     }
@@ -5339,7 +5322,7 @@ impl App {
     fn focused_terminal_view(&self) -> Option<LockedView> {
         match self.right_insert_target() {
             Some(InsertTarget::Terminal(view)) => Some(view),
-            Some(InsertTarget::AwaitingOrUnlaid | InsertTarget::Home) | None => None,
+            Some(InsertTarget::AwaitingOrUnlaid | InsertTarget::Home(_)) | None => None,
         }
     }
 
@@ -5867,12 +5850,11 @@ impl App {
                 }
             };
         }
-        let press_kind = match key.kind {
-            KeyEventKind::Press => PressKind::Press,
-            KeyEventKind::Repeat => PressKind::Repeat,
-            KeyEventKind::Release => return false,
+        let Some(pressed) = PressedKey::parse(*key) else {
+            return false;
         };
-        let chord = (key.code, key.modifiers);
+        let press_kind = pressed.kind();
+        let chord = pressed.chord();
         if self.over.is_some() {
             if chord == dictation::KEY {
                 if press_kind == PressKind::Repeat {
@@ -5890,10 +5872,10 @@ impl App {
             }
             match &mut self.over {
                 Some(Over::Ask(ask)) => {
-                    match ask.key(key) {
+                    match ask.key(&pressed) {
                         Keyed::Nothing => {}
                         Keyed::Send => self.converse(),
-                        Keyed::Close | Keyed::Interrupt => {
+                        Keyed::Dismiss => {
                             self.give(self.pane.side(), None, now.system);
                         }
                     }
@@ -5981,7 +5963,7 @@ impl App {
         }
         match self.key_route() {
             KeyRoute::Locked(view) => {
-                return self.key_locked(&view, key, chord, press_kind, now.system, dirty);
+                return self.key_locked(&view, &pressed, now.system, dirty);
             }
             KeyRoute::Insert(target) => {
                 if chord == dictation::KEY {
@@ -5998,7 +5980,7 @@ impl App {
                     }
                     return self.read_aloud() | dirty;
                 }
-                return self.key_insert(target, key, chord, press_kind, now.system, dirty);
+                return self.key_insert(target, &pressed, now.system, dirty);
             }
             KeyRoute::Normal => {}
         }
@@ -6042,7 +6024,7 @@ impl App {
         let review_searching = matches!(self.holder(), Holder::Terminal(_))
             && self.viewed().is_some_and(Viewed::review_searching);
         if review_searching {
-            return self.key_to_session(key, now.system) | dirty;
+            return self.key_to_session(&pressed, now.system) | dirty;
         }
         let visual_typing = matches!(self.holder(), Holder::Terminal(ViewMode::Normal(_)))
             && self.viewed().is_some_and(Viewed::visual_typing);
@@ -6132,7 +6114,7 @@ impl App {
                     return true;
                 }
                 if self.viewed().is_some_and(Viewed::reviews) {
-                    return self.key_to_session(key, now.system) | dirty;
+                    return self.key_to_session(&pressed, now.system) | dirty;
                 }
                 if self
                     .viewed()
@@ -6143,7 +6125,7 @@ impl App {
                         self.open_flash(now.system);
                         return true;
                     }
-                    return self.key_to_session(key, now.system) | dirty;
+                    return self.key_to_session(&pressed, now.system) | dirty;
                 }
                 if key.modifiers.is_empty() {
                     match key.code {
@@ -6170,14 +6152,13 @@ impl App {
     fn key_locked(
         &mut self,
         view: &LockedView,
-        key: &KeyEvent,
-        chord: Chord,
-        press_kind: PressKind,
+        key: &PressedKey,
         now: SystemTime,
         dirty: bool,
     ) -> bool {
+        let chord = key.chord();
         if chord == LOCK {
-            if press_kind == PressKind::Repeat {
+            if key.kind() == PressKind::Repeat {
                 return dirty;
             }
             let unlocked = self.locked.unlock(view);
@@ -6185,7 +6166,7 @@ impl App {
             return true;
         }
         if let Some(action) = super_chord(chord) {
-            return self.run_super_chord(action, press_kind, now) | dirty;
+            return self.run_super_chord(action, key.kind(), now) | dirty;
         }
         self.key_to_session(key, now) | dirty
     }
@@ -6194,52 +6175,26 @@ impl App {
     fn key_insert(
         &mut self,
         target: InsertTarget,
-        key: &KeyEvent,
-        chord: Chord,
-        press_kind: PressKind,
+        key: &PressedKey,
         now: SystemTime,
         dirty: bool,
     ) -> bool {
-        assert_eq!(
-            chord,
-            (key.code, key.modifiers),
-            "chord matches the dispatched key event"
-        );
-        assert_eq!(
-            self.mode(),
-            statusbar::Mode::Insert,
-            "key_insert only dispatches in Insert mode"
-        );
+        let chord = key.chord();
         if chord == NORMAL {
-            if press_kind == PressKind::Repeat {
+            if key.kind() == PressKind::Repeat {
                 return dirty;
             }
-            if target == InsertTarget::Home {
-                let home = self
-                    .home()
-                    .expect("InsertTarget::Home requires a shown home");
-                if home.turning() {
-                    let changed = self.key_to_session(key, now);
-                    assert!(
-                        !self
-                            .home()
-                            .expect("stopping a home turn keeps the home shown")
-                            .turning(),
-                        "Esc cancels the active home turn"
-                    );
-                    assert_eq!(
-                        self.mode(),
-                        statusbar::Mode::Insert,
-                        "cancelling a home turn keeps Insert mode"
-                    );
-                    return changed | dirty;
-                }
+            if let InsertTarget::Home(home_key) = target
+                && let Some(turn) = self.homes.shown_mut(&home_key).stop_turn(&mut self.asks)
+            {
+                self.effects.cancel_ask(turn);
+                return true;
             }
             self.enter_normal(now);
             return true;
         }
         if chord == LOCK {
-            if press_kind == PressKind::Repeat {
+            if key.kind() == PressKind::Repeat {
                 return dirty;
             }
             if let InsertTarget::Terminal(view) = target {
@@ -6248,10 +6203,10 @@ impl App {
             }
         }
         if let Some(action) = super_chord(chord) {
-            return self.run_super_chord(action, press_kind, now) | dirty;
+            return self.run_super_chord(action, key.kind(), now) | dirty;
         }
         if chord == images::KEY {
-            match self.key_for_image(key) {
+            match self.key_for_image(key.event()) {
                 ImageKey::Handled => return dirty,
                 ImageKey::Refused => return true,
                 ImageKey::Unhandled => {}
@@ -6491,10 +6446,9 @@ impl App {
     }
 
     #[must_use]
-    fn key_to_session(&mut self, key: &KeyEvent, now: SystemTime) -> bool {
-        if key.code == KeyCode::Enter
-            && key.modifiers.is_empty()
-            && key.kind != KeyEventKind::Release
+    fn key_to_session(&mut self, key: &PressedKey, now: SystemTime) -> bool {
+        if key.code() == KeyCode::Enter
+            && key.modifiers().is_empty()
             && let Some(Right::Worktree(right)) = self.pane.right()
             && let Some(view) = right.focused_sleeping()
         {
@@ -6504,7 +6458,7 @@ impl App {
         }
         let (heeded, action, home_dirty) = match self.pane.right_mut() {
             Some(Right::Worktree(right)) => {
-                let (heeded, action) = right.key(key, self.inputs);
+                let (heeded, action) = right.key(key.event(), self.inputs);
                 (heeded, action, false)
             }
             Some(Right::Home(shown)) => {
@@ -6515,16 +6469,26 @@ impl App {
                     &mut self.ask_turns,
                     picked,
                 );
-                match keyed {
-                    home::Keyed::Nothing => {}
-                    home::Keyed::Send(pending) => self.queue_effect(Effect::Ask(pending)),
-                    home::Keyed::Cancel(turn) => self.effects.cancel_ask(turn),
-                }
-                (Heeded::Quiet, ReviewAction::None, true)
+                let home_dirty = match keyed {
+                    home::Keyed::Ignored => false,
+                    home::Keyed::Changed => true,
+                    home::Keyed::Send(pending) => {
+                        self.queue_effect(Effect::Ask(pending));
+                        true
+                    }
+                    home::Keyed::Cancel(turn) => {
+                        self.effects.cancel_ask(turn);
+                        true
+                    }
+                };
+                (Heeded::Quiet, ReviewAction::None, home_dirty)
             }
             Some(Right::Making(shown)) => {
                 let failed = matches!(self.sidebar.making(shown.menu), Some(Shown::Unmade(_)));
-                let leaves = matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'));
+                let leaves = matches!(
+                    key.code(),
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
+                );
                 if failed && leaves {
                     self.leave_view(now);
                     return true;
@@ -6895,8 +6859,11 @@ impl App {
         match went {
             Went::NoImage { key, on } => {
                 let on_terminal = self.mode() == statusbar::Mode::Insert;
-                if on_terminal && self.sidebar.far_agent() == Some(&on) {
-                    dirty |= self.key_to_session(&key, now);
+                if on_terminal
+                    && self.sidebar.far_agent() == Some(&on)
+                    && let Some(pressed) = PressedKey::parse(key)
+                {
+                    dirty |= self.key_to_session(&pressed, now);
                 }
             }
             Went::Kept { on, path } => {
@@ -8859,8 +8826,10 @@ impl App {
                     let _ = self.paste(&paste);
                 }
                 if sends {
-                    let _ = self
-                        .key_to_session(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
+                    let _ = self.key_to_session(
+                        &PressedKey::press(KeyCode::Enter, KeyModifiers::NONE),
+                        now,
+                    );
                 }
             }
             Where::Ask(ask) => {
@@ -9886,12 +9855,17 @@ impl App {
         };
         let hover = self.pointer.filter(uncovered).map(spot);
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
+        let home_focus = if self.mode() == statusbar::Mode::Insert {
+            home::Focus::Insert
+        } else {
+            home::Focus::Normal
+        };
         let (cursor, overlays) = match self.pane.right_mut() {
             Some(Right::Worktree(shown)) => shown.draw(views_clean, hover, kitty_cell_px),
             Some(Right::Home(shown)) => {
                 let (buffer, views) = views_clean.into_buffer();
                 let home = self.homes.shown_mut(shown);
-                cadence.merge(home.draw(buffer, views, now.system));
+                cadence.merge(home.draw(buffer, views, home_focus, now.system));
                 (None, Vec::new())
             }
             Some(Right::Making(shown)) => {
@@ -11107,10 +11081,18 @@ mod tests {
     fn home_prompt_text(app: &mut App, system: SystemTime) -> String {
         let area = Rect::new(0, 0, 50, 14);
         let mut buffer = Buffer::empty(area);
+        let focus = if app.mode() == statusbar::Mode::Insert {
+            home::Focus::Insert
+        } else {
+            home::Focus::Normal
+        };
         let Some(Right::Home(shown)) = app.pane.right() else {
             panic!("home is shown");
         };
-        let _ = app.homes.shown_mut(shown).draw(&mut buffer, area, system);
+        let _ = app
+            .homes
+            .shown_mut(shown)
+            .draw(&mut buffer, area, focus, system);
         (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -17128,20 +17110,19 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.home().unwrap().turning());
         assert_eq!(app.mode(), statusbar::Mode::Insert);
 
-        app.handle_at(
-            Event::Input(Input::Key(KeyEvent::new_with_kind(
-                NORMAL.0,
-                NORMAL.1,
-                KeyEventKind::Repeat,
-            ))),
-            now,
-        );
-        assert!(
-            app.take_effects().is_empty(),
-            "repeating Esc does not cancel a home turn"
-        );
-        assert!(app.home().unwrap().turning());
-        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        for event in [
+            KeyEvent::new_with_kind(NORMAL.0, NORMAL.1, KeyEventKind::Repeat),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+            KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::SHIFT, KeyEventKind::Repeat),
+        ] {
+            app.handle_at(Event::Input(Input::Key(event)), now);
+            assert!(
+                app.take_effects().is_empty(),
+                "{event:?} does not cancel a home turn"
+            );
+            assert!(app.home().unwrap().turning());
+            assert_eq!(app.mode(), statusbar::Mode::Insert);
+        }
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert!(
@@ -17154,25 +17135,32 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(!app.home().unwrap().turning());
         assert_eq!(app.mode(), statusbar::Mode::Insert);
 
-        app.handle_at(
-            Event::Input(Input::Key(KeyEvent::new_with_kind(
-                NORMAL.0,
-                NORMAL.1,
-                KeyEventKind::Repeat,
-            ))),
-            now,
-        );
-        assert_eq!(
-            app.mode(),
-            statusbar::Mode::Insert,
-            "repeating Esc after stopping a home turn stays in Insert"
-        );
+        for event in [
+            KeyEvent::new_with_kind(NORMAL.0, NORMAL.1, KeyEventKind::Repeat),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+        ] {
+            app.handle_at(Event::Input(Input::Key(event)), now);
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Insert,
+                "{event:?} after stopping a home turn stays in Insert"
+            );
+        }
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(
             app.mode(),
             statusbar::Mode::Normal,
             "Esc on an idle home enters Normal"
+        );
+        let prompt = home_prompt_text(&mut app, now.system);
+        assert!(
+            prompt.contains("<i> - Insert, <SPACE> - Menu"),
+            "Normal mode on Home advertises Normal hints: {prompt}"
+        );
+        assert!(
+            !prompt.contains("› _"),
+            "Normal mode on Home hides the active prompt cursor: {prompt}"
         );
     }
 

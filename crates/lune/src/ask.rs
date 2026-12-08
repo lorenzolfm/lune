@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use lune_diff::{ExcerptBody, SelectionExcerpt};
 use lune_domain::projects::Dir;
 use luned::Destination;
@@ -16,6 +16,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
+use crate::actions::PressedKey;
 use crate::brief::{self, Asking, BoxRoom};
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
@@ -49,8 +50,21 @@ pub enum Mouse {
 pub enum Keyed {
     Nothing,
     Send,
-    Close,
+    Dismiss,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DockedKeyed {
+    Ignored,
+    Changed,
+    Send,
     Interrupt,
+}
+
+enum Edited {
+    Ignored,
+    Changed,
+    Send,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -643,23 +657,64 @@ impl Ask {
         self.number
     }
 
-    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
-        self.clear_selection();
-        let bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        let control = key.modifiers == KeyModifiers::CONTROL;
-        match key.code {
-            KeyCode::Esc if bare => return Keyed::Close,
-            KeyCode::Char('c') if control => return Keyed::Interrupt,
-            _ if self.turning() => return Keyed::Nothing,
-            KeyCode::Enter if bare && !self.typed.trim().is_empty() => return Keyed::Send,
-            KeyCode::Backspace if bare => {
-                self.typed.pop();
-            }
-            KeyCode::Char('u') if control => self.typed.clear(),
-            KeyCode::Char(c) if bare => self.typed.push(c),
-            _ => {}
+    fn edit_key(&mut self, key: &PressedKey) -> Edited {
+        if self.turning() {
+            return Edited::Ignored;
         }
-        Keyed::Nothing
+        let bare = key.modifiers().difference(KeyModifiers::SHIFT).is_empty();
+        let control = key.modifiers() == KeyModifiers::CONTROL;
+        match key.code() {
+            KeyCode::Enter if bare && key.is_press() && !self.typed.trim().is_empty() => {
+                self.clear_selection();
+                Edited::Send
+            }
+            KeyCode::Backspace if bare => {
+                self.clear_selection();
+                self.typed.pop();
+                Edited::Changed
+            }
+            KeyCode::Char('u') if control => {
+                self.clear_selection();
+                self.typed.clear();
+                Edited::Changed
+            }
+            KeyCode::Char(c) if bare => {
+                self.clear_selection();
+                self.typed.push(c);
+                Edited::Changed
+            }
+            _ => Edited::Ignored,
+        }
+    }
+
+    pub fn key(&mut self, key: &PressedKey) -> Keyed {
+        let bare = key.modifiers().is_empty();
+        let control = key.modifiers() == KeyModifiers::CONTROL;
+        if key.is_press()
+            && ((key.code() == KeyCode::Esc && bare)
+                || (key.code() == KeyCode::Char('c') && control))
+        {
+            self.clear_selection();
+            return Keyed::Dismiss;
+        }
+        match self.edit_key(key) {
+            Edited::Send => Keyed::Send,
+            Edited::Changed | Edited::Ignored => Keyed::Nothing,
+        }
+    }
+
+    pub fn key_docked(&mut self, key: &PressedKey) -> DockedKeyed {
+        if key.is_press()
+            && key.code() == KeyCode::Char('c')
+            && key.modifiers() == KeyModifiers::CONTROL
+        {
+            return DockedKeyed::Interrupt;
+        }
+        match self.edit_key(key) {
+            Edited::Ignored => DockedKeyed::Ignored,
+            Edited::Changed => DockedKeyed::Changed,
+            Edited::Send => DockedKeyed::Send,
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -998,7 +1053,7 @@ impl Ask {
         };
         let footer = [Line::default(), menu::keys_line(inner, keys)];
         let body_rows_max = room.saturating_sub(footer.len());
-        let mut body = self.body(inner, body_rows_max, sidebar::frame(wall));
+        let mut body = self.body(inner, body_rows_max, true, sidebar::frame(wall));
         let kept_spinner = inner > 0 && body.truncate(body_rows_max);
         if room >= 2 {
             assert!(
@@ -1030,6 +1085,7 @@ impl Ask {
         most: u16,
         right: &str,
         hints: &[(Hint, &str)],
+        cursor: bool,
         wall: SystemTime,
     ) -> (u16, Cadence) {
         assert!(
@@ -1047,7 +1103,7 @@ impl Ask {
             return (0, cadence);
         };
         let body_rows_max = usize::from(most.saturating_sub(3));
-        let mut body = self.body(inner, body_rows_max, sidebar::frame(wall));
+        let mut body = self.body(inner, body_rows_max, cursor, sidebar::frame(wall));
         let kept_spinner = body.truncate(body_rows_max);
         let footer = [menu::keys_line(inner, hints)];
         let total_lines = body.rows.len() + footer.len();
@@ -1105,7 +1161,7 @@ impl Ask {
         };
     }
 
-    fn body(&self, inner: usize, rows_max: usize, frame: SpinnerFrame) -> Body {
+    fn body(&self, inner: usize, rows_max: usize, cursor: bool, frame: SpinnerFrame) -> Body {
         if rows_max == 0 {
             return Body { rows: Vec::new() };
         }
@@ -1124,7 +1180,7 @@ impl Ask {
                 })
                 .collect()
         } else {
-            prompt_rows(&self.typed, !self.talk.is_empty(), inner, yours)
+            prompt_rows(&self.typed, !self.talk.is_empty(), cursor, inner, yours)
         };
         let mut total_rows = tail.len();
         let mut chunks = vec![tail];
@@ -1145,7 +1201,13 @@ impl Ask {
     }
 }
 
-fn prompt_rows(typed: &str, after_talk: bool, inner: usize, style: Style) -> Vec<BodyRow> {
+fn prompt_rows(
+    typed: &str,
+    after_talk: bool,
+    cursor: bool,
+    inner: usize,
+    style: Style,
+) -> Vec<BodyRow> {
     let mut rows = Vec::new();
     if after_talk {
         rows.push(BodyRow {
@@ -1155,7 +1217,12 @@ fn prompt_rows(typed: &str, after_talk: bool, inner: usize, style: Style) -> Vec
             spinner: false,
         });
     }
-    for (line, join) in menu::wrap_joined(&format!("› {typed}_"), inner, style) {
+    let prompt = if cursor {
+        format!("› {typed}_")
+    } else {
+        format!("› {typed}")
+    };
+    for (line, join) in menu::wrap_joined(&prompt, inner, style) {
         rows.push(BodyRow {
             line,
             join,
@@ -1163,30 +1230,32 @@ fn prompt_rows(typed: &str, after_talk: bool, inner: usize, style: Style) -> Vec
             spinner: false,
         });
     }
-    let last_row = rows
-        .last_mut()
-        .expect("wrapped prompt has at least one line");
-    let last_grapheme = last_row
-        .line
-        .styled_graphemes(Style::new())
-        .last()
-        .expect("wrapped prompt line has at least one grapheme");
-    let without_cursor = last_grapheme
-        .symbol
-        .strip_suffix('_')
-        .expect("wrapped prompt ends with the input cursor");
-    let width = sweep::line_cells(&last_row.line)
-        .checked_sub(1)
-        .expect("wrapped prompt line includes its one-cell margin");
-    let cursor_cells = sweep::cells(last_grapheme.symbol);
-    assert!(
-        width >= cursor_cells,
-        "prompt line width covers its cursor glyph"
-    );
-    last_row.cut = Some(RowCut {
-        column: width - cursor_cells,
-        took: without_cursor.to_owned(),
-    });
+    if cursor {
+        let last_row = rows
+            .last_mut()
+            .expect("wrapped prompt has at least one line");
+        let last_grapheme = last_row
+            .line
+            .styled_graphemes(Style::new())
+            .last()
+            .expect("wrapped prompt line has at least one grapheme");
+        let without_cursor = last_grapheme
+            .symbol
+            .strip_suffix('_')
+            .expect("wrapped prompt ends with the input cursor");
+        let width = sweep::line_cells(&last_row.line)
+            .checked_sub(1)
+            .expect("wrapped prompt line includes its one-cell margin");
+        let cursor_cells = sweep::cells(last_grapheme.symbol);
+        assert!(
+            width >= cursor_cells,
+            "prompt line width covers its cursor glyph"
+        );
+        last_row.cut = Some(RowCut {
+            column: width - cursor_cells,
+            took: without_cursor.to_owned(),
+        });
+    }
     rows
 }
 
@@ -1407,8 +1476,19 @@ mod tests {
         view_row_on(Machine::Local)
     }
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::from(code)
+    fn key(code: KeyCode) -> PressedKey {
+        PressedKey::parse(crossterm::event::KeyEvent::from(code)).expect("test key is a press")
+    }
+
+    fn key_event(
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        kind: crossterm::event::KeyEventKind,
+    ) -> PressedKey {
+        PressedKey::parse(crossterm::event::KeyEvent::new_with_kind(
+            code, modifiers, kind,
+        ))
+        .expect("test key is not a release")
     }
 
     fn typed(ask: &mut Ask, text: &str) {
@@ -1508,7 +1588,11 @@ mod tests {
         assert_eq!(ask.key(&key(KeyCode::Backspace)), Keyed::Nothing);
         ask.paste("and\n elo\x1b[31m");
         assert_eq!(ask.typed, "close bipa and elo [31m");
-        let line_back = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let line_back = key_event(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+        );
         assert_eq!(ask.key(&line_back), Keyed::Nothing);
         typed(&mut ask, "close bipa and elo");
         assert_eq!(
@@ -1614,9 +1698,35 @@ mod tests {
             None,
             "a failed turn clears the previous turn key"
         );
-        assert_eq!(ask.key(&key(KeyCode::Esc)), Keyed::Close);
-        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(ask.key(&interrupt), Keyed::Interrupt);
+        assert_eq!(ask.key(&key(KeyCode::Esc)), Keyed::Dismiss);
+        let interrupt = key_event(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Press,
+        );
+        assert_eq!(ask.key(&interrupt), Keyed::Dismiss);
+        let shift_esc = key_event(
+            KeyCode::Esc,
+            KeyModifiers::SHIFT,
+            crossterm::event::KeyEventKind::Press,
+        );
+        let repeat_esc = key_event(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        let repeat_interrupt = key_event(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        assert_eq!(ask.key(&shift_esc), Keyed::Nothing);
+        assert_eq!(ask.key(&repeat_esc), Keyed::Nothing);
+        assert_eq!(ask.key(&repeat_interrupt), Keyed::Nothing);
+        assert_eq!(ask.key_docked(&key(KeyCode::Esc)), DockedKeyed::Ignored);
+        assert_eq!(ask.key_docked(&shift_esc), DockedKeyed::Ignored);
+        assert_eq!(ask.key_docked(&repeat_interrupt), DockedKeyed::Ignored);
+        assert_eq!(ask.key_docked(&interrupt), DockedKeyed::Interrupt);
     }
 
     #[test]
