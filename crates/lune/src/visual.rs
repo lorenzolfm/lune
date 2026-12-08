@@ -306,6 +306,17 @@ impl VisualRow {
     }
 
     #[must_use]
+    pub(crate) fn matches_attached_row(&self, live: &Row) -> bool {
+        self.columns == live.columns().get()
+            && self.glyphs.len() == live.glyphs().len()
+            && self
+                .glyphs
+                .iter()
+                .zip(live.glyphs())
+                .all(|(left, right)| left == &right.shows)
+    }
+
+    #[must_use]
     pub fn glyphs(&self) -> &[Shows] {
         &self.glyphs
     }
@@ -506,7 +517,7 @@ impl PageCache {
         }
     }
 
-    fn get(&self, page_index: u32, offset: usize) -> Option<VisualRow> {
+    fn get_ref(&self, page_index: u32, offset: usize) -> Option<&VisualRow> {
         let Self::Pinned { entries, .. } = self else {
             return None;
         };
@@ -514,7 +525,10 @@ impl PageCache {
             .iter()
             .find(|(index, _)| *index == page_index)
             .and_then(|(_, rows)| rows.get(offset))
-            .cloned()
+    }
+
+    fn get(&self, page_index: u32, offset: usize) -> Option<VisualRow> {
+        self.get_ref(page_index, offset).cloned()
     }
 
     fn insert(&mut self, epoch: u64, page_index: u32, rows: Vec<VisualRow>) {
@@ -595,6 +609,30 @@ where
 
     pub fn clear_cache(&self) {
         self.cache.borrow_mut().clear();
+    }
+
+    #[must_use]
+    pub(crate) fn matches_screen(&self, screen: &Screen) -> bool {
+        let viewport = Viewport::of_screen(screen);
+        if viewport.size() != self.viewport.size()
+            || viewport.scrollback() != self.viewport.scrollback()
+        {
+            return false;
+        }
+        let cache = self.cache.borrow();
+        let page_size = self.page_size.get();
+        let top = viewport.viewport_top();
+        for (offset_row, live) in screen.lines().iter().enumerate() {
+            let row = top + u32::try_from(offset_row).expect("screen row index fits in u32");
+            let page_index = row / page_size;
+            let offset = usize::try_from(row % page_size).expect("u32 fits in usize");
+            if let Some(cached) = cache.get_ref(page_index, offset)
+                && !cached.matches_attached_row(live)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -1964,15 +2002,10 @@ impl TextFlash {
         if self.rows.len() != lines.len() {
             return false;
         }
-        self.rows.iter().zip(lines).all(|(saved, live)| {
-            saved.columns() == live.columns().get()
-                && saved.glyphs().len() == live.glyphs().len()
-                && saved
-                    .glyphs()
-                    .iter()
-                    .zip(live.glyphs())
-                    .all(|(left, right)| left == &right.shows)
-        })
+        self.rows
+            .iter()
+            .zip(lines)
+            .all(|(saved, live)| saved.matches_attached_row(live))
     }
 
     #[must_use]

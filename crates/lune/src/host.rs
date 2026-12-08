@@ -870,6 +870,13 @@ impl SplitSide {
         matches!(self, SplitSide::Sidebar(_))
     }
 
+    fn is_insert(self) -> bool {
+        matches!(
+            self,
+            SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert)
+        )
+    }
+
     fn session(self, mode: ViewMode) -> SplitSide {
         match self {
             SplitSide::Collapsed(_) => SplitSide::Collapsed(mode),
@@ -9235,6 +9242,7 @@ impl App {
 
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
         self.clear_window_moves();
+        let previous_side = self.pane.side();
         let side = self.normalize_side_for_right(side.without_pending_window_move());
         self.pane.set_side(side);
         let previous = mem::replace(&mut self.over, over);
@@ -9247,11 +9255,7 @@ impl App {
         if left_right_pane && let Some(right) = self.viewed_mut() {
             right.forget_step();
         }
-        let on_exit = if self.held == Held::WorktreeSelecting {
-            VisualExit::KeepScroll
-        } else {
-            VisualExit::SnapToBottom
-        };
+        let on_exit = give_visual_exit(previous_side, side, self.over.is_some(), self.held);
         let _ = self.sync_visual(on_exit);
         if collapsed {
             self.sync_areas(wall);
@@ -9756,6 +9760,20 @@ impl App {
             status_bar: bar_snapshot,
         };
         (painted, cursor_position, aloud_buttons)
+    }
+}
+
+fn give_visual_exit(
+    previous_side: SplitSide,
+    next_side: SplitSide,
+    has_overlay: bool,
+    held: Held,
+) -> VisualExit {
+    let entering_insert = !previous_side.is_insert() && next_side.is_insert() && !has_overlay;
+    if entering_insert && held != Held::WorktreeSelecting {
+        VisualExit::SnapToBottom
+    } else {
+        VisualExit::KeepScroll
     }
 }
 
@@ -18214,5 +18232,69 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_ne!(app.sidebar.holding(), Holding::Flash);
+    }
+
+    #[test]
+    fn give_visual_exit_snaps_only_when_entering_insert_without_overlay_or_drag() {
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::NORMAL),
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::SnapToBottom,
+            "returning from Normal to Insert snaps scrollback to bottom"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::SIDEBAR,
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::SnapToBottom,
+            "entering Insert from Sidebar snaps scrollback to bottom"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::NORMAL),
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::WorktreeSelecting,
+            ),
+            VisualExit::KeepScroll,
+            "mouse-drag selection keeps scrollback position"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::Insert),
+                SplitSide::Session(ViewMode::Insert),
+                true,
+                Held::Nothing,
+            ),
+            VisualExit::KeepScroll,
+            "opening an overlay over Insert (picker, dictation, brief, ask) keeps scrollback"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::Insert),
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::KeepScroll,
+            "closing an overlay back into Insert keeps scrollback"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::Insert),
+                SplitSide::Collapsed(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::KeepScroll,
+            "toggling sidebar collapse while in Insert keeps scrollback"
+        );
     }
 }

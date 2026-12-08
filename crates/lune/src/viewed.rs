@@ -321,7 +321,13 @@ impl VisualSession {
         let cursor_viewport = self.cursor.viewport();
         let content_mutated_in_place =
             applied == Applied::Kept && previous_back == Some(screen_viewport.scrolled_back());
-        if screen_viewport.scrollback() != cursor_viewport.scrollback() || content_mutated_in_place
+        let pages_diverged = self
+            .pages
+            .as_ref()
+            .is_some_and(|pages| !pages.matches_screen(screen));
+        if screen_viewport.scrollback() != cursor_viewport.scrollback()
+            || content_mutated_in_place
+            || pages_diverged
         {
             self.pages = None;
         }
@@ -3168,10 +3174,12 @@ fn ensure_mux_pages<'a>(
     terminal: TerminalKey,
     socket: &Path,
     viewport: Viewport,
+    screen: &Screen,
 ) -> &'a MuxPages {
     let reuse = slot.as_ref().is_some_and(|cached| {
         cached.viewport().size() == viewport.size()
             && cached.viewport().scrollback() == viewport.scrollback()
+            && cached.matches_screen(screen)
     });
     if !reuse {
         *slot = None;
@@ -3218,39 +3226,48 @@ fn run_visual_read<T>(
         ReadPlan::PagedThenScreen { socket } => (socket, true),
     };
     let initial_viewport = visual.cursor.viewport();
-    let (first_outcome, remaining_budget) = {
-        let pages = ensure_mux_pages(&mut visual.pages, visual.terminal, socket, initial_viewport);
+    let (outcome, should_drop_pages) = {
+        let pages = ensure_mux_pages(
+            &mut visual.pages,
+            visual.terminal,
+            socket,
+            initial_viewport,
+            screen,
+        );
+        let had_epoch_before = pages.epoch().is_some();
         let budgeted = pages.with_budget(VISUAL_READ_PAGES_PER_KEY_MAX);
-        let outcome = operation(&mut visual.cursor, &budgeted);
-        (outcome, budgeted.remaining())
-    };
-    match first_outcome {
-        Ok(value) => Ok(value),
-        Err(RowError::StaleSnapshot) => {
-            visual.pages = None;
-            visual.pending_scroll = None;
-            let screen_viewport = Viewport::of_screen(screen);
-            visual.cursor.sync_viewport(screen_viewport);
-            let fresh_viewport = visual.cursor.viewport();
-            assert_eq!(fresh_viewport, screen_viewport);
-            let pages =
-                ensure_mux_pages(&mut visual.pages, visual.terminal, socket, fresh_viewport);
-            let budgeted = pages.with_budget(remaining_budget);
-            match operation(&mut visual.cursor, &budgeted) {
-                Ok(value) => Ok(value),
-                Err(RowError::StaleSnapshot) if fallback_to_screen => {
-                    let rows = ScreenRows::new(screen);
-                    operation(&mut visual.cursor, &rows).map_err(|error| error.to_string())
+        let first = operation(&mut visual.cursor, &budgeted);
+        let remaining_budget = budgeted.remaining();
+        match first {
+            Ok(value) => (Ok(value), false),
+            Err(RowError::StaleSnapshot) => {
+                pages.clear_cache();
+                let fetched_multiple =
+                    remaining_budget < VISUAL_READ_PAGES_PER_KEY_MAX.saturating_sub(1);
+                if had_epoch_before || fetched_multiple {
+                    let retry_budgeted = pages.with_budget(remaining_budget);
+                    match operation(&mut visual.cursor, &retry_budgeted) {
+                        Ok(value) => (Ok(value), false),
+                        Err(error) => (Err(error), true),
+                    }
+                } else {
+                    (Err(RowError::StaleSnapshot), true)
                 }
-                Err(RowError::StaleSnapshot) => {
-                    Err("scrollback changed while reading; try again".to_owned())
-                }
-                Err(RowError::BudgetExceeded) => Err(format!(
-                    "could not read scrollback: {}",
-                    RowError::BudgetExceeded
-                )),
-                Err(RowError::Read(why)) => Err(format!("could not read scrollback: {why}")),
             }
+            Err(error) => (Err(error), false),
+        }
+    };
+    if should_drop_pages {
+        visual.pages = None;
+    }
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(RowError::StaleSnapshot) if fallback_to_screen => {
+            let rows = ScreenRows::new(screen);
+            operation(&mut visual.cursor, &rows).map_err(|error| error.to_string())
+        }
+        Err(RowError::StaleSnapshot) => {
+            Err("scrollback changed while reading; try again".to_owned())
         }
         Err(RowError::BudgetExceeded) => Err(format!(
             "could not read scrollback: {}",
@@ -5625,5 +5642,241 @@ diff --git a/src/lib.rs b/src/lib.rs
         layout.await_focus(WaitingFor::Focus(ask), Instant::now());
         assert!(layout.visual.is_none());
         assert!(!layout.visual_selecting());
+    }
+
+    #[test]
+    fn visual_pages_invalidate_when_scroll_frame_reveals_in_place_mutation() {
+        use luned::mux::own::frames::Scrollback;
+
+        use crate::visual::{PageChunk, VisualRow};
+
+        let mut layout = Layout::new(worktree(1), None);
+        assert_eq!(
+            layout.laid_out(laid_on(1, view(11, (0, 0, 20, 4), Some(1)))),
+            LaidOut::Shown
+        );
+        let frame_at = |rows: &[&str], scrollback: Scrollback| {
+            whole(1, rows, None).with_scrollback(scrollback)
+        };
+        assert_eq!(
+            layout.framed(frame_at(
+                &["running1", "running2", "running3"],
+                Scrollback::new(10, 0).unwrap()
+            )),
+            Ok(true)
+        );
+        assert!(layout.set_visual_active(true));
+
+        let initial_vp = layout.visual.as_ref().unwrap().cursor.viewport();
+        let cached_rows: Vec<VisualRow> = lines(&[
+            "hist 000", "hist 001", "hist 002", "hist 003", "hist 004", "hist 005", "hist 006",
+            "hist 007", "older 01", "older 02", "running1", "running2", "running3",
+        ])
+        .iter()
+        .map(VisualRow::from_line)
+        .collect();
+        let pages = PagedRows::new(
+            initial_vp,
+            ReadRowsCount::MAX,
+            Box::new(
+                move |from: u32, count: ReadRowsCount, _epoch: Option<u64>| {
+                    let start = usize::try_from(from).unwrap();
+                    let end = start
+                        .saturating_add(count.as_usize())
+                        .min(cached_rows.len());
+                    Ok(PageFetch::Rows(
+                        PageChunk::new(
+                            initial_vp.size(),
+                            initial_vp.scrollback(),
+                            1,
+                            cached_rows[start..end].to_vec(),
+                        )
+                        .unwrap(),
+                    ))
+                },
+            ) as MuxFetch,
+        );
+        assert!(pages.row(0).unwrap().is_some(), "populate page 0 cache");
+        layout.visual.as_mut().unwrap().pages = Some(pages);
+
+        assert_eq!(
+            layout.framed(frame_at(
+                &["older 01", "older 02", "running1"],
+                Scrollback::new(10, 2).unwrap()
+            )),
+            Ok(true)
+        );
+        assert!(
+            layout.visual.as_ref().unwrap().pages.is_some(),
+            "matching scroll frame keeps cached pages warm"
+        );
+
+        assert_eq!(
+            layout.framed(frame_at(
+                &["done!   ", "running2", "running3"],
+                Scrollback::new(10, 0).unwrap()
+            )),
+            Ok(true)
+        );
+        assert!(
+            layout.visual.as_ref().unwrap().pages.is_none(),
+            "scrolling back to mutated rows invalidates diverged cached pages"
+        );
+    }
+
+    #[test]
+    fn run_visual_read_stale_snapshot_preserves_pending_scroll_selection_and_skips_doomed_retry() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use luned::mux::own::frames::Scrollback;
+
+        use crate::visual::{PageChunk, VisualRow};
+
+        let mut layout = Layout::new(worktree(1), None);
+        assert_eq!(
+            layout.laid_out(laid_on(1, view(11, (0, 0, 20, 4), Some(1)))),
+            LaidOut::Shown
+        );
+        let frame_at = |rows: &[&str], scrollback: Scrollback| {
+            whole(
+                1,
+                rows,
+                Some(Cursor {
+                    row: 0,
+                    column: 0,
+                    shape: CursorShape::Block,
+                    blinking: false,
+                }),
+            )
+            .with_scrollback(scrollback)
+        };
+        assert_eq!(
+            layout.framed(frame_at(
+                &["line 010", "line 011", "line 012"],
+                Scrollback::new(10, 0).unwrap()
+            )),
+            Ok(true)
+        );
+        assert!(layout.set_visual_active(true));
+
+        let session = layout.visual.as_mut().unwrap();
+        let screen = &layout.screens[&key(1)];
+        let row_labels: Vec<String> = (0..13u32).map(|row| format!("line {row:03}")).collect();
+        let row_refs: Vec<&str> = row_labels.iter().map(String::as_str).collect();
+        let all_rows: Vec<VisualRow> = lines(&row_refs).iter().map(VisualRow::from_line).collect();
+
+        session.cursor.start_selection(SelectionKind::Line);
+        let outcome = session
+            .cursor
+            .motion(Motion::HalfPageUp, &ScreenRows::new(screen))
+            .unwrap();
+        assert!(session.note_scroll(outcome).is_some());
+        let expected_pending = session.pending_scroll;
+        let expected_pos = session.cursor.pos();
+        let expected_selection = session.cursor.selection();
+        assert!(
+            expected_pos.row < Viewport::of_screen(screen).viewport_top(),
+            "cursor moved above the still-unscrolled screen"
+        );
+
+        let page_size = ReadRowsCount::new(4).unwrap();
+        let calls = Rc::new(Cell::new(0usize));
+        let epoch_state = Rc::new(Cell::new(1u64));
+        let calls_for_fetch = Rc::clone(&calls);
+        let epoch_for_fetch = Rc::clone(&epoch_state);
+        let rows_for_fetch = all_rows.clone();
+        let cursor_vp = session.cursor.viewport();
+        let pages = PagedRows::new(
+            cursor_vp,
+            page_size,
+            Box::new(
+                move |from: u32, count: ReadRowsCount, expected_epoch: Option<u64>| {
+                    calls_for_fetch.set(calls_for_fetch.get() + 1);
+                    let live_epoch = epoch_for_fetch.get();
+                    if expected_epoch.is_some_and(|want| want != live_epoch) {
+                        return Ok(PageFetch::Changed);
+                    }
+                    let start = usize::try_from(from).unwrap();
+                    let end = start
+                        .saturating_add(count.as_usize())
+                        .min(rows_for_fetch.len());
+                    Ok(PageFetch::Rows(
+                        PageChunk::new(
+                            cursor_vp.size(),
+                            cursor_vp.scrollback(),
+                            live_epoch,
+                            rows_for_fetch[start..end].to_vec(),
+                        )
+                        .unwrap(),
+                    ))
+                },
+            ) as MuxFetch,
+        );
+        // Pin epoch 1 on page 0 (rows 0..4), then bump live epoch to 2 so reading rows 9..=10
+        // hits StaleSnapshot on the first attempt and succeeds on the epoch-cleared retry.
+        assert!(pages.row(0).unwrap().is_some());
+        epoch_state.set(2);
+        calls.set(0);
+        session.pages = Some(pages);
+
+        let copied = run_visual_read(
+            session,
+            screen,
+            ReadPlan::PagedOnly {
+                socket: Path::new("/unused"),
+            },
+            |cursor, source| cursor.selected_text(source),
+        )
+        .expect("epoch-bump retry succeeds without truncating selection");
+        assert_eq!(copied.as_deref(), Some("line 009\nline 010"));
+        assert_eq!(
+            session.pending_scroll, expected_pending,
+            "epoch-bump retry preserves pending_scroll"
+        );
+        assert_eq!(
+            session.cursor.pos(),
+            expected_pos,
+            "epoch-bump retry does not snap cursor back to stale pre-scroll screen"
+        );
+        assert_eq!(session.cursor.selection(), expected_selection);
+
+        // Cold fetch against a newer scrollback count (11 vs 10) fails in 1 RPC without
+        // wasting a doomed retry or clobbering cursor, pending_scroll, or selection.
+        let cold_calls = Rc::new(Cell::new(0usize));
+        let cold_calls_for_fetch = Rc::clone(&cold_calls);
+        let cold_pages = PagedRows::new(
+            cursor_vp,
+            page_size,
+            Box::new(
+                move |_from: u32, _count: ReadRowsCount, _expected_epoch: Option<u64>| {
+                    cold_calls_for_fetch.set(cold_calls_for_fetch.get() + 1);
+                    Ok(PageFetch::Rows(
+                        PageChunk::new(cursor_vp.size(), cursor_vp.scrollback() + 1, 3, Vec::new())
+                            .unwrap(),
+                    ))
+                },
+            ) as MuxFetch,
+        );
+        session.pages = Some(cold_pages);
+
+        let err = run_visual_read(
+            session,
+            screen,
+            ReadPlan::PagedOnly {
+                socket: Path::new("/unused"),
+            },
+            |cursor, source| cursor.selected_text(source),
+        )
+        .unwrap_err();
+        assert_eq!(err, "scrollback changed while reading; try again");
+        assert_eq!(
+            cold_calls.get(),
+            1,
+            "cold scrollback mismatch does not issue a doomed retry against stale screen"
+        );
+        assert_eq!(session.pending_scroll, expected_pending);
+        assert_eq!(session.cursor.pos(), expected_pos);
+        assert_eq!(session.cursor.selection(), expected_selection);
     }
 }
