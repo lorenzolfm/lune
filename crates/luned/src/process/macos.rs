@@ -111,19 +111,26 @@ pub fn open_files(pid: u32, limit: usize) -> Result<Vec<PathBuf>, Unread> {
 
 #[expect(
     unsafe_code,
-    reason = "proc_pidinfo writes at most the bytes it is told into `fds`, whose length says so"
+    reason = "errno is cleared before proc_pidinfo, which writes at most the bytes it is told into \
+              `fds`, whose length says so"
 )]
 fn open_fds(native: libc::c_int, most: usize) -> io::Result<Vec<libc::proc_fdinfo>> {
     assert!(most <= OPEN_FDS_MAX);
     let each = size_of::<libc::proc_fdinfo>();
     let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(most);
     let size = libc::c_int::try_from(most * each).expect("the list fits a c_int");
-    let read = unsafe {
+    let (read, error) = unsafe {
+        *libc::__error() = 0;
         let into = fds.as_mut_ptr().cast();
-        libc::proc_pidinfo(native, libc::PROC_PIDLISTFDS, 0, into, size)
+        let read = libc::proc_pidinfo(native, libc::PROC_PIDLISTFDS, 0, into, size);
+        let error = (read <= 0).then(io::Error::last_os_error);
+        (read, error)
     };
-    if read <= 0 {
-        return Err(io::Error::last_os_error());
+    if let Some(error) = error {
+        if read == 0 && error.raw_os_error() == Some(0) {
+            return Ok(Vec::new());
+        }
+        return Err(error);
     }
     let read = usize::try_from(read).expect("a positive c_int fits a usize");
     assert_eq!(read % each, 0, "proc_pidinfo lists whole entries");
@@ -817,24 +824,135 @@ pub fn ends(pid: Pid) -> io::Result<()> {
 
 pub const PROCESS_CHILDREN_MAX: usize = 256;
 
-const LSOF_PIDS_BATCH_MAX: usize = 256;
-
-const LSOF_LINES_MAX: usize = 16_384;
-
-const LSOF_STDOUT_BYTES_MAX: usize = 2 * 1024 * 1024;
-
-const LSOF_TIMEOUT: Duration = Duration::from_secs(5);
-
 const SOCKETS_PER_PID_MAX: usize = 128;
+
+const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+const SOCKINFO_TCP: libc::c_int = 2;
+const TSI_S_LISTEN: libc::c_int = 1;
+const INI_IPV4: u8 = 0x1;
+const INI_IPV6: u8 = 0x2;
+const SOCKET_PROTO_BYTES: usize = 528;
+
+#[repr(C)]
+struct SockbufInfo {
+    cc: u32,
+    hiwat: u32,
+    mbcnt: u32,
+    mbmax: u32,
+    lowat: u32,
+    flags: i16,
+    timeo: i16,
+}
+
+#[repr(C, align(4))]
+#[derive(Clone, Copy)]
+struct InAddrUnion([u8; 16]);
+
+impl InAddrUnion {
+    fn ipv4(self) -> Ipv4Addr {
+        Ipv4Addr::from([self.0[12], self.0[13], self.0[14], self.0[15]])
+    }
+
+    fn ipv6(self) -> Ipv6Addr {
+        Ipv6Addr::from(self.0)
+    }
+}
+
+#[repr(C)]
+struct InV4Info {
+    in4_tos: u8,
+}
+
+#[repr(C)]
+struct InV6Info {
+    hlim: u8,
+    cksum: libc::c_int,
+    ifindex: u16,
+    hops: i16,
+}
+
+#[repr(C)]
+struct InSockInfo {
+    insi_fport: libc::c_int,
+    insi_lport: libc::c_int,
+    insi_gencnt: u64,
+    insi_flags: u32,
+    insi_flow: u32,
+    insi_vflag: u8,
+    insi_ip_ttl: u8,
+    rfu_1: u32,
+    insi_faddr: InAddrUnion,
+    insi_laddr: InAddrUnion,
+    insi_v4: InV4Info,
+    insi_v6: InV6Info,
+}
+
+#[repr(C)]
+struct TcpSockInfo {
+    tcpsi_ini: InSockInfo,
+    tcpsi_state: libc::c_int,
+    tcpsi_timer: [libc::c_int; 4],
+    tcpsi_mss: libc::c_int,
+    tcpsi_flags: u32,
+    rfu_1: u32,
+    tcpsi_tp: u64,
+}
+
+#[repr(C)]
+struct SocketProto {
+    tcp: TcpSockInfo,
+    pad: [u8; SOCKET_PROTO_BYTES - size_of::<TcpSockInfo>()],
+}
+
+#[repr(C)]
+struct SocketInfo {
+    soi_stat: libc::vinfo_stat,
+    soi_so: u64,
+    soi_pcb: u64,
+    soi_type: libc::c_int,
+    soi_protocol: libc::c_int,
+    soi_family: libc::c_int,
+    soi_options: i16,
+    soi_linger: i16,
+    soi_state: i16,
+    soi_qlen: i16,
+    soi_incqlen: i16,
+    soi_qlimit: i16,
+    soi_timeo: i16,
+    soi_error: u16,
+    soi_oobmark: u32,
+    soi_rcv: SockbufInfo,
+    soi_snd: SockbufInfo,
+    soi_kind: libc::c_int,
+    rfu_1: u32,
+    soi_proto: SocketProto,
+}
+
+#[repr(C)]
+struct SocketFdInfo {
+    pfi: FileInfo,
+    psi: SocketInfo,
+}
 
 const _: () = {
     assert!(PROCESS_CHILDREN_MAX > 0);
     assert!(PROCESS_CHILDREN_MAX * size_of::<libc::pid_t>() <= libc::c_int::MAX as usize);
-    assert!(LSOF_PIDS_BATCH_MAX > 0);
-    assert!(LSOF_LINES_MAX > 0);
-    assert!(LSOF_STDOUT_BYTES_MAX > 0);
-    assert!(!LSOF_TIMEOUT.is_zero());
     assert!(SOCKETS_PER_PID_MAX > 0);
+    assert!(size_of::<SockbufInfo>() == 24);
+    assert!(size_of::<InAddrUnion>() == 16);
+    assert!(align_of::<InAddrUnion>() == 4);
+    assert!(size_of::<InSockInfo>() == 80);
+    assert!(size_of::<TcpSockInfo>() == 120);
+    assert!(size_of::<SocketProto>() == SOCKET_PROTO_BYTES);
+    assert!(size_of::<SocketInfo>() == 768);
+    assert!(size_of::<SocketFdInfo>() == 792);
+    assert!(std::mem::offset_of!(SocketInfo, soi_family) == 160);
+    assert!(std::mem::offset_of!(SocketInfo, soi_kind) == 232);
+    assert!(std::mem::offset_of!(SocketInfo, soi_proto) == 240);
+    assert!(std::mem::offset_of!(InSockInfo, insi_lport) == 4);
+    assert!(std::mem::offset_of!(InSockInfo, insi_vflag) == 24);
+    assert!(std::mem::offset_of!(InSockInfo, insi_laddr) == 48);
+    assert!(std::mem::offset_of!(TcpSockInfo, tcpsi_state) == 80);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -887,100 +1005,82 @@ pub fn process_comm(pid: AgentPid) -> Option<String> {
 #[must_use]
 pub fn listening_tcp_by_pid(pids: &[AgentPid]) -> HashMap<AgentPid, Vec<ListeningSocket>> {
     assert!(pids.len() <= crate::ports::SCAN_PIDS_MAX);
-    let limit = u64::try_from(LSOF_STDOUT_BYTES_MAX).expect("2 MiB fits u64");
     let mut detected = HashMap::new();
-    for chunk in pids.chunks(LSOF_PIDS_BATCH_MAX) {
-        if chunk.is_empty() {
+    for &pid in pids {
+        let Ok(native) = libc::c_int::try_from(pid.get()) else {
             continue;
-        }
-        let joined = chunk
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut command = std::process::Command::new("lsof");
-        command
-            .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-F", "tpn", "-p"])
-            .arg(&joined);
-        let (status, stdout) = match crate::program::run_prefix(&mut command, LSOF_TIMEOUT, limit) {
-            Ok((crate::program::Ran::Ended { status, stdout, .. }, _)) => (status, stdout),
-            Ok((crate::program::Ran::Stuck, _)) => {
-                crate::log::say(&format!(
-                    "ports: lsof timed out after {}s",
-                    LSOF_TIMEOUT.as_secs()
-                ));
-                continue;
-            }
+        };
+        let fds = match open_fds(native, OPEN_FILES_MAX) {
+            Ok(fds) => fds,
             Err(error) => {
-                crate::log::say(&format!("ports: lsof failed: {error}"));
+                if !matches!(
+                    Errno::from_io_error(&error),
+                    Some(Errno::SRCH | Errno::PERM | Errno::ACCESS | Errno::INVAL)
+                ) {
+                    crate::log::say(&format!(
+                        "ports: proc_pidinfo failed for pid {pid}: {error}"
+                    ));
+                }
                 continue;
             }
         };
-        if !should_parse_lsof_output(status, stdout.len()) {
-            continue;
+        let mut sockets = Vec::new();
+        for fd in fds.iter().take(OPEN_FILES_MAX) {
+            if sockets.len() >= SOCKETS_PER_PID_MAX {
+                break;
+            }
+            if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET.cast_unsigned() {
+                continue;
+            }
+            if let Some(socket) = fd_listening_socket(native, fd)
+                && !sockets.contains(&socket)
+            {
+                sockets.push(socket);
+            }
         }
-        assert!(stdout.len() <= LSOF_STDOUT_BYTES_MAX);
-        let text = String::from_utf8_lossy(&stdout);
-        parse_lsof_listening(&text, &mut detected);
+        assert!(sockets.len() <= SOCKETS_PER_PID_MAX);
+        if !sockets.is_empty() {
+            detected.insert(pid, sockets);
+        }
     }
     detected
 }
 
-fn should_parse_lsof_output(status: std::process::ExitStatus, bytes_read: usize) -> bool {
-    if bytes_read == 0 {
-        return false;
+#[expect(
+    unsafe_code,
+    reason = "proc_pidfdinfo writes at most `size` bytes into `held`, which is that long"
+)]
+fn fd_listening_socket(native: libc::c_int, fd: &libc::proc_fdinfo) -> Option<ListeningSocket> {
+    let size = libc::c_int::try_from(size_of::<SocketFdInfo>()).expect("it fits a c_int");
+    let (read, held) = unsafe {
+        let mut held: SocketFdInfo = std::mem::zeroed();
+        let into = (&raw mut held).cast();
+        let read = libc::proc_pidfdinfo(native, fd.proc_fd, PROC_PIDFDSOCKETINFO, into, size);
+        (read, held)
+    };
+    if read != size {
+        return None;
     }
-    status.success() || status.code() == Some(1) || bytes_read >= LSOF_STDOUT_BYTES_MAX
+    listening_socket_from_info(&held.psi)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IpFamily {
-    V4,
-    V6,
-}
-
-fn parse_lsof_listening(text: &str, detected: &mut HashMap<AgentPid, Vec<ListeningSocket>>) {
-    let mut current_pid: Option<AgentPid> = None;
-    let mut current_family: Option<IpFamily> = None;
-    for line in text.lines().take(LSOF_LINES_MAX) {
-        if let Some(rest) = line.strip_prefix('p') {
-            current_pid = rest.trim().parse::<u32>().ok().and_then(AgentPid::new);
-            current_family = None;
-        } else if line.starts_with('f') {
-            current_family = None;
-        } else if let Some(rest) = line.strip_prefix('t') {
-            current_family = match rest.trim() {
-                "IPv6" => Some(IpFamily::V6),
-                "IPv4" => Some(IpFamily::V4),
-                _ => None,
-            };
-        } else if let Some(rest) = line.strip_prefix('n')
-            && let Some(pid) = current_pid
-            && let Some(socket) = parse_lsof_addr(rest.trim(), current_family)
-        {
-            let entry = detected.entry(pid).or_default();
-            if entry.len() < SOCKETS_PER_PID_MAX && !entry.contains(&socket) {
-                entry.push(socket);
-            }
-            assert!(entry.len() <= SOCKETS_PER_PID_MAX);
-        }
+fn listening_socket_from_info(psi: &SocketInfo) -> Option<ListeningSocket> {
+    if psi.soi_kind != SOCKINFO_TCP {
+        return None;
     }
-}
-
-fn parse_lsof_addr(raw: &str, family: Option<IpFamily>) -> Option<ListeningSocket> {
-    let (host, port_text) = raw.rsplit_once(':')?;
-    let port: Port = port_text.parse().ok()?;
-    let addr = if host == "*" {
-        match family? {
-            IpFamily::V6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            IpFamily::V4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    let tcp = &psi.soi_proto.tcp;
+    if tcp.tcpsi_state != TSI_S_LISTEN {
+        return None;
+    }
+    let raw_port = u16::try_from(tcp.tcpsi_ini.insi_lport).ok()?;
+    let port = Port::new(u16::from_be(raw_port))?;
+    let vflag = tcp.tcpsi_ini.insi_vflag;
+    let addr = match psi.soi_family {
+        libc::AF_INET6 if (vflag & INI_IPV6) != 0 => IpAddr::V6(tcp.tcpsi_ini.insi_laddr.ipv6()),
+        libc::AF_INET | libc::AF_INET6 if (vflag & INI_IPV4) != 0 => {
+            IpAddr::V4(tcp.tcpsi_ini.insi_laddr.ipv4())
         }
-    } else {
-        let stripped = host
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(host);
-        stripped.parse::<IpAddr>().ok()?
+        _ => return None,
     };
     Some(ListeningSocket { addr, port })
 }
@@ -1048,55 +1148,69 @@ fn civil(days: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
 
+    #[expect(
+        unsafe_code,
+        reason = "SocketInfo is a C ABI struct of plain integers and byte arrays valid when zeroed"
+    )]
+    fn blank_socket_info() -> SocketInfo {
+        unsafe { std::mem::zeroed() }
+    }
+
     #[test]
-    fn parse_lsof_listening_distinguishes_ipv4_and_ipv6_wildcards() {
-        let sample = "\
-p1
-f9
-tIPv4
-n*:9999
-p1234
-f10
-tIPv6
-n*:3000
-f11
-tIPv4
-n*:8080
-f12
-tIPv6
-n[::1]:5173
-f13
-tIPv4
-n127.0.0.2:9000
-f14
-n*:7777
-";
-        let mut detected = HashMap::new();
-        parse_lsof_listening(sample, &mut detected);
-        assert_eq!(detected.len(), 1);
-        let sockets = detected
-            .get(&AgentPid::new(1234).unwrap())
-            .expect("parsed sockets for pid 1234");
+    fn listening_socket_from_info_parses_ipv4_ipv6_and_filters_non_listening() {
+        let mut ipv4 = blank_socket_info();
+        ipv4.soi_kind = SOCKINFO_TCP;
+        ipv4.soi_family = libc::AF_INET;
+        ipv4.soi_proto.tcp.tcpsi_state = TSI_S_LISTEN;
+        ipv4.soi_proto.tcp.tcpsi_ini.insi_lport = libc::c_int::from(8080_u16.to_be());
+        ipv4.soi_proto.tcp.tcpsi_ini.insi_vflag = INI_IPV4;
+        ipv4.soi_proto.tcp.tcpsi_ini.insi_laddr.0[12..16].copy_from_slice(&[127, 0, 0, 1]);
         assert_eq!(
-            sockets,
-            &[
-                ListeningSocket {
-                    addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    port: Port::new(3000).unwrap(),
-                },
-                ListeningSocket {
-                    addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    port: Port::new(8080).unwrap(),
-                },
-                ListeningSocket {
-                    addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
-                    port: Port::new(5173).unwrap(),
-                },
-                ListeningSocket {
-                    addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
-                    port: Port::new(9000).unwrap(),
-                },
-            ]
+            listening_socket_from_info(&ipv4),
+            Some(ListeningSocket {
+                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: Port::new(8080).unwrap(),
+            })
         );
+
+        let mut dual_stack = blank_socket_info();
+        dual_stack.soi_kind = SOCKINFO_TCP;
+        dual_stack.soi_family = libc::AF_INET6;
+        dual_stack.soi_proto.tcp.tcpsi_state = TSI_S_LISTEN;
+        dual_stack.soi_proto.tcp.tcpsi_ini.insi_lport = libc::c_int::from(3000_u16.to_be());
+        dual_stack.soi_proto.tcp.tcpsi_ini.insi_vflag = INI_IPV4 | INI_IPV6;
+        assert_eq!(
+            listening_socket_from_info(&dual_stack),
+            Some(ListeningSocket {
+                addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                port: Port::new(3000).unwrap(),
+            })
+        );
+
+        let mut ipv6_loopback = blank_socket_info();
+        ipv6_loopback.soi_kind = SOCKINFO_TCP;
+        ipv6_loopback.soi_family = libc::AF_INET6;
+        ipv6_loopback.soi_proto.tcp.tcpsi_state = TSI_S_LISTEN;
+        ipv6_loopback.soi_proto.tcp.tcpsi_ini.insi_lport = libc::c_int::from(5173_u16.to_be());
+        ipv6_loopback.soi_proto.tcp.tcpsi_ini.insi_vflag = INI_IPV6;
+        ipv6_loopback.soi_proto.tcp.tcpsi_ini.insi_laddr.0 = Ipv6Addr::LOCALHOST.octets();
+        assert_eq!(
+            listening_socket_from_info(&ipv6_loopback),
+            Some(ListeningSocket {
+                addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                port: Port::new(5173).unwrap(),
+            })
+        );
+
+        ipv4.soi_proto.tcp.tcpsi_state = 4;
+        assert_eq!(listening_socket_from_info(&ipv4), None);
+
+        ipv4.soi_proto.tcp.tcpsi_state = TSI_S_LISTEN;
+        ipv4.soi_kind = 1;
+        assert_eq!(listening_socket_from_info(&ipv4), None);
+
+        ipv4.soi_kind = SOCKINFO_TCP;
+        ipv4.soi_proto.tcp.tcpsi_ini.insi_lport = 0;
+        assert_eq!(listening_socket_from_info(&ipv4), None);
     }
 }

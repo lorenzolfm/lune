@@ -4045,7 +4045,16 @@ mod tests {
         let _bridge = crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
         let forwards = Arc::new(Forwards::new(bridges, core_tx, active));
 
-        let alt_bind = BindAddress::parse("127.0.0.2").unwrap();
+        let mut alt_bind = None;
+        for raw in ["::1", "127.0.0.2", "0.0.0.0"] {
+            let candidate = BindAddress::parse(raw).unwrap();
+            if TcpListener::bind((candidate.ip(), 0)).await.is_ok() {
+                alt_bind = Some(candidate);
+                break;
+            }
+        }
+        let alt_bind = alt_bind.expect("host binds at least one address besides 127.0.0.1");
+        assert_ne!(alt_bind, BindAddress::localhost());
         let first = forwards
             .open(OpenSpec {
                 destination: destination.clone(),
