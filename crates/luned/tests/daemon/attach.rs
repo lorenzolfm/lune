@@ -257,7 +257,7 @@ fn views_open_as_tabs_ctrl_h_and_ctrl_l_step_through_them_and_the_menu_shows_pan
     eventually("the tab opened has the keys", || {
         window.shows(PRINTED).then_some(())
     });
-    window.send(&format!("{NORMAL}{LEFT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}"));
     eventually("Ctrl h shows the tab before", || {
         (!window.shows(PRINTED)).then_some(())
     });
@@ -287,7 +287,7 @@ fn keys_typed_right_after_opening_a_tab_reach_the_tab_opened() {
     eventually("the tab opened has the keys", || {
         window.shows(PRINTED).then_some(())
     });
-    window.send(&format!("{NORMAL}{LEFT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}"));
     eventually("the first tab got none of them", || {
         (!window.shows(PRINTED)).then_some(())
     });
@@ -308,11 +308,11 @@ fn keys_typed_right_after_stepping_to_a_tab_reach_the_tab_stepped_to() {
             .filter(|it| matches!(it.found, Some(Found::Key(_))));
         (found.count() == 2 && frames(&window) == Some(1)).then_some(())
     });
-    window.send(&format!("{NORMAL}{LEFT}i{TYPED}"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}i{TYPED}"));
     eventually("the tab stepped to has the keys", || {
         window.shows(PRINTED).then_some(())
     });
-    window.send(&format!("{NORMAL}{RIGHT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}"));
     eventually("the tab stepped away from got none of them", || {
         (!window.shows(PRINTED)).then_some(())
     });
@@ -325,7 +325,7 @@ fn keys_typed_right_after_stepping_into_a_staying_right_edge_reach_the_terminal(
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    window.send(&format!("{NORMAL}{RIGHT}i{TYPED}"));
+    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}i{TYPED}"));
     eventually("the terminal that kept focus gets the keys", || {
         window.shows(PRINTED).then_some(())
     });
@@ -368,7 +368,7 @@ fn the_menu_and_its_note_over_the_view_give_the_keys_back_as_they_close() {
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
     assert!(!window.shows(MENU_SHOWS), "no menu is open yet");
-    window.send(MENU);
+    window.send(&format!("{NORMAL}{RIGHT} "));
     window.spot_of(MENU_SHOWS);
     window.send(ESC);
     eventually("Esc closes the menu", || {
@@ -579,7 +579,7 @@ fn ctrl_h_and_ctrl_l_move_between_views_and_alt_equals_and_minus_resize_the_focu
     window.send(SPLIT);
     let split = eventually("two frames are drawn beside each other", || seam(&window));
     for (key, to) in [(LEFT, Side::Left), (RIGHT, Side::Right), (LEFT, Side::Left)] {
-        window.send(&format!("{NORMAL}{key}i"));
+        window.send(&format!("{NORMAL}{RIGHT}{key}i"));
         eventually(&format!("the cursor is in the {to:?} view"), || {
             (side(&window, split) == Some(to)).then_some(())
         });
@@ -619,7 +619,7 @@ fn ctrl_h_and_ctrl_l_at_the_edge_go_to_the_worktree_beside_or_ctrl_h_to_the_side
         window.cursor().is_some().then_some(())
     });
     let used = |id: u64| used(&owned, id);
-    window.send(&format!("{NORMAL}{LEFT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}"));
     eventually(
         "Ctrl h past the first worktree gives the sidebar the keys",
         || window.cursor().is_none().then_some(()),
@@ -644,7 +644,7 @@ fn ctrl_h_and_ctrl_l_at_the_edge_go_to_the_worktree_beside_or_ctrl_h_to_the_side
         used(second).is_none(),
         "Ctrl l from the sidebar stays on the worktree shown"
     );
-    window.send(&format!("{NORMAL}{RIGHT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}"));
     eventually("Ctrl l goes to docs", || {
         (used(second) > used(first)).then_some(())
     });
@@ -668,7 +668,7 @@ fn an_edge_answered_after_the_keys_went_and_came_back_leaves_them_with_the_view(
     let click_sidebar = [mouse(0, empty_sidebar, 'M'), mouse(0, empty_sidebar, 'm')].concat();
     let view_spot = (5, 50);
     let click_view = [mouse(0, view_spot, 'M'), mouse(0, view_spot, 'm')].concat();
-    window.send(&format!("{NORMAL}{LEFT}{click_sidebar}"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}{click_sidebar}"));
     eventually("clicking the sidebar gives it the keys", || {
         window.cursor().is_none().then_some(())
     });
@@ -697,13 +697,13 @@ fn an_edge_answered_after_a_click_on_another_view_leaves_the_keys_with_the_view(
     as_panes(&owned, &mut window, &dir.path);
     window.send(SPLIT);
     let split = eventually("two frames are drawn beside each other", || seam(&window));
-    window.send(&format!("{NORMAL}{LEFT}i"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}i"));
     eventually("the cursor is in the left view", || {
         (side(&window, split) == Some(Side::Left)).then_some(())
     });
     let right = (5, split + 5);
     let click = [mouse(0, right, 'M'), mouse(0, right, 'm')].concat();
-    window.send(&format!("{NORMAL}{LEFT}{click}{TYPED}"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}{click}{TYPED}"));
     eventually("the shell has the keys", || {
         window.shows(PRINTED).then_some(())
     });
@@ -724,7 +724,7 @@ fn ctrl_h_on_a_project_s_home_gives_the_sidebar_the_keys() {
     eventually("a click on work's row shows its home", || {
         window.shows(UNHOSTED).then_some(())
     });
-    window.send(&format!("{NORMAL}{LEFT}?"));
+    window.send(&format!("{NORMAL}{RIGHT}{LEFT}?"));
     eventually("? in the sidebar shows its legend", || {
         window.shows(LEGEND).then_some(())
     });
@@ -755,7 +755,7 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
         window.shows("docs").then_some(())
     });
     let used = |id: u64| used(&owned, id);
-    window.send(&format!("{NORMAL}{RIGHT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}"));
     eventually("Ctrl l goes to docs", || {
         (used(second) > used(first)).then_some(())
     });
@@ -812,7 +812,7 @@ fn a_click_on_a_project_s_row_goes_to_its_home_and_one_on_a_worktree_s_back() {
         window.cursor().is_some().then_some(())
     });
     let used = |id: u64| used(&owned, id);
-    window.send(&format!("{NORMAL}{RIGHT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}"));
     eventually("Ctrl l goes to docs", || {
         (used(docs) > used(main)).then_some(())
     });
@@ -1024,7 +1024,7 @@ fn a_worktree_s_last_view_closed_takes_lune_to_the_one_used_before_with_no_note(
     eventually("the tab bar lists docs", || {
         window.shows("docs").then_some(())
     });
-    window.send(&format!("{NORMAL}{RIGHT}"));
+    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}"));
     eventually("Ctrl l goes to docs", || {
         used(&owned, gone).is_some().then_some(())
     });
@@ -1434,9 +1434,28 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     });
 
     window.send(NORMAL);
-    eventually("Esc enters NORMAL", || {
-        window.shows("☾ NORMAL").then_some(())
+    eventually("Esc enters NORMAL in the sidebar", || {
+        (window.shows("☾ NORMAL") && window.shows("? keys") && window.cursor().is_none())
+            .then_some(())
     });
+    window.send("\r");
+    eventually(
+        "Enter in the sidebar returns to the left pane in INSERT",
+        || (side(&window, split) == Some(Side::Left) && window.shows("☾ INSERT")).then_some(()),
+    );
+    window.send(NORMAL);
+    eventually("Esc returns to the sidebar in NORMAL", || {
+        (window.shows("☾ NORMAL") && window.shows("? keys") && window.cursor().is_none())
+            .then_some(())
+    });
+    window.send(&format!("{CTRL_W}l"));
+    eventually(
+        "Ctrl w l returns from the sidebar to the left pane in NORMAL",
+        || {
+            (window.shows("☾ NORMAL") && !window.shows("? keys") && window.cursor().is_none())
+                .then_some(())
+        },
+    );
     window.send(&format!("{CTRL_W}l"));
     eventually(
         "Ctrl w l moves to the locked right pane staying in NORMAL",

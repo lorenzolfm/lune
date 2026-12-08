@@ -46,7 +46,7 @@ pub const SPLIT: &str = from_normal!(" to");
 
 const NO_BUS: &str = "no notifications:";
 
-const DISMISS_NOTICE: &str = from_normal!(" nxi");
+const DISMISS_NOTICE: &str = from_normal!("x\x1b[108;5ui");
 
 const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
 

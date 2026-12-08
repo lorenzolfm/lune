@@ -17882,7 +17882,7 @@ mod tests {
             ]
         );
         for line in [
-            " Esc             Insert to Normal",
+            " Esc             Normal in sidebar",
             " Ctrl g          Insert / Locked (per view)",
             " Ctrl w h/j/k/l  Move views or sidebar (Normal)",
             " Space           Commands menu (views, diff, log)",
@@ -17938,7 +17938,7 @@ mod tests {
         sidebar.key(&char('j'), now);
         assert_eq!(
             screen(&mut sidebar, true, 40, 20)[4],
-            " Esc             Insert to Normal"
+            " Esc             Normal in sidebar"
         );
         for _ in 0..2 * total {
             sidebar.key(&char('j'), now);

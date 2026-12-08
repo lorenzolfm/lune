@@ -6200,7 +6200,7 @@ impl App {
                 self.effects.cancel_ask(turn);
                 return true;
             }
-            self.enter_normal(now);
+            self.step_to_sidebar(now);
             return true;
         }
         if chord == LOCK {
@@ -8925,16 +8925,22 @@ impl App {
 
     fn step_to_sidebar(&mut self, now: SystemTime) {
         self.give(SplitSide::SIDEBAR, None, now);
+        assert!(
+            !self.pane.collapsed(),
+            "stepping to the sidebar opens it when collapsed"
+        );
+        assert_eq!(
+            self.mode(),
+            statusbar::Mode::Normal,
+            "stepping to the sidebar leaves App in Normal mode"
+        );
         let held = matches!(
             self.holder(),
             Holder::Sidebar(_)
                 | Holder::Log(Beneath::Sidebar)
                 | Holder::DiffPanel(Beneath::Sidebar)
         );
-        assert!(
-            held,
-            "the sidebar holds the keys past the project's left edge"
-        );
+        assert!(held, "the sidebar holds the keys");
     }
 
     #[must_use]
@@ -13451,6 +13457,9 @@ mod tests {
         );
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, at(8));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, at(9));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
         press_key(&mut app, &mut terminal, LEADER.0, LEADER.1, at(10));
         assert!(
             matches!(app.sidebar.floating(), Some(Floating::Menu(_))),
@@ -14956,6 +14965,11 @@ mod tests {
 
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::new(NORMAL.0, NORMAL.1))),
+            now,
+        );
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(RIGHT.0, RIGHT.1))),
             now,
         );
         app.handle_at(
@@ -16979,12 +16993,15 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
             painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"),
             "Esc shows NORMAL"
         );
 
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
         press_key(
             &mut app,
             &mut terminal,
@@ -17155,6 +17172,19 @@ diff --git a/src/two.rs b/src/two.rs\n\
             statusbar::Mode::Normal,
             "Esc on an idle home enters Normal"
         );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::SIDEBAR,
+            "Esc on an idle home moves focus to the sidebar"
+        );
+        let sidebar_prompt = home_prompt_text(&mut app, now.system);
+        assert!(
+            !sidebar_prompt.contains("<i> - Insert") && !sidebar_prompt.contains("› _"),
+            "sidebar focus hides Home's cursor and Normal-on-Home hints: {sidebar_prompt}"
+        );
+
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
         let prompt = home_prompt_text(&mut app, now.system);
         assert!(
             prompt.contains("<i> - Insert, <SPACE> - Menu"),
@@ -17163,13 +17193,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             !prompt.contains("› _"),
             "Normal mode on Home hides the active prompt cursor: {prompt}"
-        );
-
-        app.give(SplitSide::SIDEBAR, None, now.system);
-        let sidebar_prompt = home_prompt_text(&mut app, now.system);
-        assert!(
-            !sidebar_prompt.contains("<i> - Insert") && !sidebar_prompt.contains("› _"),
-            "sidebar focus hides Home's cursor and Normal-on-Home hints: {sidebar_prompt}"
         );
     }
 
@@ -17272,6 +17295,17 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
 
         press_key(
@@ -17606,6 +17640,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.handle_at(Event::Input(Input::Resize(120, 24)), now);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
         assert_eq!(app.window_move(), WindowMove::Pending);
         press_key(&mut app, &mut terminal, aloud::KEY.0, aloud::KEY.1, now);
@@ -18099,7 +18136,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
         assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
 
         press_key(
             &mut app,
@@ -18189,6 +18229,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         press_key(
             &mut app,
             &mut terminal,
@@ -18285,7 +18326,254 @@ diff --git a/src/two.rs b/src/two.rs\n\
             );
             press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
             assert_eq!(app.mode(), statusbar::Mode::Normal);
+            assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+            press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+            assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::NORMAL));
         }
+    }
+
+    #[test]
+    fn ctrl_space_moves_focus_to_sidebar_on_left_view_opens_collapsed_and_keeps_other_normal_paths()
+    {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 1), (2, 2)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        let left_view_context = app.sidebar.row_context();
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('k'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_ne!(
+            app.sidebar.row_context(),
+            left_view_context,
+            "sidebar starts on a different row before returning to Insert"
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        assert!(!app.pane.collapsed());
+        assert_eq!(
+            app.sidebar.row_context(),
+            left_view_context,
+            "Ctrl Space lands in the sidebar on the row of the view you left"
+        );
+        assert_eq!(
+            app.viewed().and_then(Viewed::focused),
+            Some(ViewId::of(2).unwrap()),
+            "the view you left stays shown on the right"
+        );
+
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::NORMAL),
+            "Ctrl l returns straight back to the view in Normal"
+        );
+        assert_eq!(
+            app.viewed().and_then(Viewed::focused),
+            Some(ViewId::of(2).unwrap())
+        );
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::NORMAL),
+            "Ctrl w l returns straight back to the view in Normal"
+        );
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        assert_eq!(app.sidebar.row_context(), left_view_context);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::Insert),
+            "Enter on the lit row returns straight back in Insert"
+        );
+        assert_eq!(
+            app.viewed().and_then(Viewed::focused),
+            Some(ViewId::of(2).unwrap())
+        );
+
+        app.give(SplitSide::Collapsed(ViewMode::Insert), None, now.system);
+        assert!(app.pane.collapsed());
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.pane.side(), SplitSide::SIDEBAR);
+        assert!(
+            !app.pane.collapsed(),
+            "Ctrl Space opens the sidebar when collapsed"
+        );
+        assert!(matches!(app.sidebar.view(), SidebarView::Expanded(_)));
+        assert_eq!(
+            app.sidebar.row_context(),
+            left_view_context,
+            "opening from collapsed still lands on the row of the view you left"
+        );
+        assert_eq!(
+            app.viewed().and_then(Viewed::focused),
+            Some(ViewId::of(2).unwrap())
+        );
+
+        press_key(&mut app, &mut terminal, GROW.0, GROW.1, now);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::NORMAL),
+            "resizing a view from the sidebar still focuses that view in Normal"
+        );
+        press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::NORMAL),
+            "moving between views with Ctrl h keeps focus on the right view in Normal"
+        );
+    }
+
+    #[test]
+    fn ctrl_space_in_review_diff_panel_and_log_stays_in_place_for_space_leader() {
+        use luned::api::{show_request, show_response};
+
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        let review_laid = luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 40,
+                rows: 22,
+            }),
+            views: vec![show_response::View {
+                id: 1,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 40,
+                    rows: 22,
+                }),
+                found: Some(show_response::view::Found::Review(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(1)),
+            version: None,
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: review_laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::NORMAL), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::NORMAL),
+            "Ctrl Space in a review view leaves focus on the review view"
+        );
+        press_key(&mut app, &mut terminal, LEADER.0, LEADER.1, now);
+        assert!(
+            matches!(app.sidebar.floating(), Some(Floating::Menu(_))),
+            "Space opens the floating which-key menu in the review view"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Terminal)));
+        press_key(&mut app, &mut terminal, LEADER.0, LEADER.1, now);
+        assert!(matches!(app.sidebar.floating(), Some(Floating::Menu(_))));
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            matches!(app.holder(), Holder::Log(Beneath::Terminal)),
+            "Esc closes the floating menu and leaves focus in the log window"
+        );
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert!(
+            matches!(app.holder(), Holder::Terminal(ViewMode::NORMAL)),
+            "Esc in the log window closes it back to the view, not the sidebar"
+        );
+
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Terminal)));
+        press_key(&mut app, &mut terminal, LEADER.0, LEADER.1, now);
+        assert!(matches!(app.sidebar.floating(), Some(Floating::Menu(_))));
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            matches!(app.holder(), Holder::DiffPanel(Beneath::Terminal)),
+            "Esc closes the floating menu and leaves focus in the diff panel"
+        );
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert!(
+            matches!(app.holder(), Holder::Terminal(ViewMode::NORMAL)),
+            "Esc in the diff panel closes it back to the view, not the sidebar"
+        );
     }
 
     #[test]
