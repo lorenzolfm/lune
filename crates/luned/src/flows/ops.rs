@@ -156,7 +156,7 @@ pub fn refuse_default_branch(dir: &Dir) -> Result<NonDefaultBranch, String> {
         return Err(format!("{dir} is on no branch, and a flow lands a branch"));
     };
     let branch =
-        ShortBranch::parse(&raw).map_err(|why| format!("git symbolic-ref HEAD in {dir}: {why}"))?;
+        ShortBranch::parse(&raw).map_err(|why| format!("checked out branch in {dir}: {why}"))?;
     let default = git::default_branch(dir, DEFAULT_BRANCH_TIMEOUT)
         .map_err(|why| format!("no telling whether {branch} is the default branch: {why}"))?;
     if default.branch() == branch.as_str() {

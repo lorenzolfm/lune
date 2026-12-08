@@ -1628,21 +1628,54 @@ fn push_tracking(dir: &Dir, target: &PushTarget) -> Result<PushTracking, String>
     Ok(PushTracking { upstream, target })
 }
 
+fn reflog_prior_tip(dir: &Dir, local: &str, count: usize) -> Result<Option<GitOid>, String> {
+    assert!(count > 0, "prior reflog tip requires at least one entry");
+    let spec = format!("{local}@{{{count}}}");
+    let mut git = Git::at(dir, "rev-parse");
+    git.args(["--verify"]);
+    let ran = git
+        .named([spec.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git rev-parse {spec} in {dir} could not be run: {error}"))?;
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => match one_line(stdout) {
+            Some(raw) => {
+                let oid = GitOid::parse(&raw)
+                    .map_err(|why| format!("git rev-parse {spec} in {dir}: {why}"))?;
+                commit_oid(dir, oid.as_str())
+            }
+            None => Err(format!("git rev-parse {spec} in {dir} said no oid")),
+        },
+        Ran::Ended { status, .. } if status.code() == Some(1) => Ok(None),
+        Ran::Ended { status, stderr, .. }
+            if status.code() == Some(128)
+                && String::from_utf8_lossy(&stderr).contains("only has ") =>
+        {
+            Ok(None)
+        }
+        other => match other.answer() {
+            Ok(_) => unreachable!("git rev-parse --verify succeeded with an exit code not 0"),
+            Err(why) => Err(format!("git rev-parse {spec} in {dir}: {why}")),
+        },
+    }
+}
+
 fn remote_head_seen_by_branch(
     dir: &Dir,
     branch: &ShortBranch,
+    head: &GitOid,
     remote_head: &GitOid,
 ) -> Result<bool, String> {
     let local = format!("refs/heads/{branch}");
-    let mut log_git = Git::at(dir, "log");
-    log_git.args(["-g", "--format=%H", REFLOG_TIPS_MAX_ARG]);
-    let ran = log_git
+    let mut walk = Git::at(dir, "rev-list");
+    walk.args(["-g", REFLOG_TIPS_MAX_ARG]);
+    let ran = walk
         .named([local.as_str()])
         .run(LIMIT)
-        .map_err(|error| format!("git log -g {local} in {dir} could not be run: {error}"))?;
+        .map_err(|error| format!("git rev-list -g {local} in {dir} could not be run: {error}"))?;
     let said = ran
         .answer()
-        .map_err(|why| format!("git log -g {local} in {dir}: {why}"))?;
+        .map_err(|why| format!("git rev-list -g {local} in {dir}: {why}"))?;
     let text = String::from_utf8_lossy(&said);
     let tips: Vec<&str> = text
         .lines()
@@ -1653,17 +1686,28 @@ fn remote_head_seen_by_branch(
         tips.len() <= REFLOG_TIPS_MAX,
         "bounded reflog walk never exceeds REFLOG_TIPS_MAX"
     );
-    if tips.is_empty() {
-        return Ok(false);
-    }
-    let mut input = String::with_capacity((tips.len() + 1) * 42);
+    let prior = if tips.is_empty() {
+        None
+    } else {
+        reflog_prior_tip(dir, &local, tips.len())?
+    };
+    let mut input = String::with_capacity((tips.len() + 3) * 42);
     input.push_str(remote_head.as_str());
     input.push('\n');
+    input.push('^');
+    input.push_str(head.as_str());
+    input.push('\n');
     for tip in &tips {
-        let oid = GitOid::parse(tip)
-            .map_err(|why| format!("git log -g {local} in {dir} returned invalid oid: {why}"))?;
+        let oid = GitOid::parse(tip).map_err(|why| {
+            format!("git rev-list -g {local} in {dir} returned invalid oid: {why}")
+        })?;
         input.push('^');
         input.push_str(oid.as_str());
+        input.push('\n');
+    }
+    if let Some(prior) = &prior {
+        input.push('^');
+        input.push_str(prior.as_str());
         input.push('\n');
     }
     let stdin = program::saying(&input).map_err(|error| {
@@ -1684,12 +1728,13 @@ fn remote_head_seen_by_branch(
 fn classify_remote_tip<'a>(
     dir: &Dir,
     branch: &ShortBranch,
+    head: &GitOid,
     remote_head: Option<&'a GitOid>,
 ) -> Result<RemoteTip<'a>, String> {
     let Some(remote_head) = remote_head else {
         return Ok(RemoteTip::Absent);
     };
-    if remote_head_seen_by_branch(dir, branch, remote_head)? {
+    if remote_head_seen_by_branch(dir, branch, head, remote_head)? {
         Ok(RemoteTip::SeenOnBranch(remote_head))
     } else {
         Ok(RemoteTip::UnseenByBranch(remote_head))
@@ -1754,7 +1799,8 @@ fn push_branch(
 ) -> Result<(), String> {
     let refspec = pushed_refspec(head, &target.branch);
     let mut git = Git::at(dir, "push");
-    git.saying_in_english();
+    git.configured(&[("color.ui", "false"), ("color.push", "false")])
+        .saying_in_english();
     let label = match mode {
         PushMode::FastForward => "git push",
         PushMode::ForceWithLease(lease) => {
@@ -1819,6 +1865,9 @@ pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, String> 
             ..
         } => {
             if head == *remote_head {
+                if tracking.upstream == UpstreamConfig::None {
+                    track(dir, &target, &tracking.target)?;
+                }
                 return Ok(head);
             }
             if is_ancestor(dir, head.as_str(), remote_head.as_str())? {
@@ -1827,7 +1876,7 @@ pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, String> 
             if is_ancestor(dir, remote_head.as_str(), head.as_str())? {
                 PushMode::FastForward
             } else {
-                match classify_remote_tip(dir, &target.branch, Some(remote_head))? {
+                match classify_remote_tip(dir, &target.branch, &head, Some(remote_head))? {
                     RemoteTip::SeenOnBranch(expected) => {
                         PushMode::ForceWithLease(Lease::At(expected))
                     }
@@ -1884,7 +1933,7 @@ pub fn push_force_with_lease(
             ));
         }
         TargetTracking::Mapped { remote_head, .. } => {
-            match classify_remote_tip(dir, &target.branch, remote_head.as_ref())? {
+            match classify_remote_tip(dir, &target.branch, &head, remote_head.as_ref())? {
                 RemoteTip::Absent => Lease::Absent,
                 RemoteTip::SeenOnBranch(expected) => Lease::At(expected),
                 RemoteTip::UnseenByBranch(unseen) => {
@@ -7888,8 +7937,6 @@ mod tests {
         scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
         scratch(&root, &["clone", "-q", origin_str, other.to_str().unwrap()]).unwrap();
 
-        // Branch tracking origin/main: advancing origin/main before first push
-        // must not lease refs/heads/feat against origin/main.
         scratch(
             &work,
             &["switch", "-q", "-c", "feat", "--track", "origin/main"],
@@ -7913,7 +7960,6 @@ mod tests {
         };
         assert_eq!(remote_ref(origin_str, "refs/heads/feat"), feat_one.as_str());
 
-        // Rebasing feat onto origin/main now leases against refs/remotes/origin/feat.
         scratch(&work, &["rebase", "-q", "origin/main"]).unwrap();
         let feat_rebased = head_oid(work_dir).unwrap();
         assert_ne!(feat_rebased, feat_one);
@@ -7923,7 +7969,6 @@ mod tests {
             feat_rebased.as_str()
         );
 
-        // Triangle workflow: branch tracks origin/tri, pushes to fork.
         scratch(&work, &["remote", "add", "fork", fork_str]).unwrap();
         scratch(&work, &["switch", "-q", "-c", "tri", "origin/main"]).unwrap();
         fs::write(work.join("tri.txt"), "one\n").unwrap();
@@ -7933,8 +7978,6 @@ mod tests {
         scratch(&work, &["push", "-q", "-u", "origin", "tri"]).unwrap();
         scratch(&work, &["config", "branch.tri.pushRemote", "fork"]).unwrap();
 
-        // First push to fork has no refs/remotes/fork/tri yet and must succeed
-        // even after local diverges from origin/tri.
         fs::write(work.join("tri.txt"), "amended\n").unwrap();
         scratch(&work, &["add", "tri.txt"]).unwrap();
         scratch(&work, &["commit", "-q", "--amend", "-m", "tri amended"]).unwrap();
@@ -7944,7 +7987,6 @@ mod tests {
         assert_eq!(remote_ref(fork_str, "refs/heads/tri"), tri_amended.as_str());
         assert_eq!(remote_ref(origin_str, "refs/heads/tri"), tri_one.as_str());
 
-        // Second rewrite leases against refs/remotes/fork/tri and succeeds.
         fs::write(work.join("tri.txt"), "amended two\n").unwrap();
         scratch(&work, &["add", "tri.txt"]).unwrap();
         scratch(&work, &["commit", "-q", "--amend", "-m", "tri amended two"]).unwrap();
@@ -7978,7 +8020,6 @@ mod tests {
         scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
         push_if_ahead(work_dir).unwrap();
 
-        // Peer pushes a new commit and a background fetch updates work's remote-tracking ref.
         scratch(&other, &["fetch", "-q", "origin", "feat"]).unwrap();
         scratch(&other, &["switch", "-q", "-c", "feat", "FETCH_HEAD"]).unwrap();
         fs::write(other.join("peer.txt"), "peer\n").unwrap();
@@ -7996,7 +8037,6 @@ mod tests {
         let peer_oid = remote_feat();
         scratch(&work, &["fetch", "-q", "origin", "feat"]).unwrap();
 
-        // Local rewrites without integrating the peer commit.
         fs::write(work.join("feat.txt"), "amended locally\n").unwrap();
         scratch(&work, &["add", "feat.txt"]).unwrap();
         scratch(&work, &["commit", "-q", "--amend", "-m", "amended"]).unwrap();
@@ -8010,7 +8050,6 @@ mod tests {
         assert!(lease_err.contains("never integrated"), "{lease_err}");
         assert_eq!(remote_feat(), peer_oid);
 
-        // Once the peer commit is integrated into the branch history, rewriting succeeds.
         scratch(&work, &["reset", "-q", "--hard", "origin/feat"]).unwrap();
         fs::write(work.join("peer.txt"), "peer + local\n").unwrap();
         scratch(&work, &["add", "peer.txt"]).unwrap();
@@ -8039,7 +8078,6 @@ mod tests {
         scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
         scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
 
-        // Tracking local main sets branch.feat.remote = "."; push must go to origin.
         scratch(&work, &["switch", "-q", "-c", "feat", "--track", "main"]).unwrap();
         fs::write(work.join("feat.txt"), "one\n").unwrap();
         scratch(&work, &["add", "feat.txt"]).unwrap();
@@ -8057,12 +8095,10 @@ mod tests {
         .unwrap();
         assert_eq!(remote_feat.trim(), feat_oid.as_str());
 
-        // Explicitly configuring branch.feat.pushRemote = "." must fail.
         scratch(&work, &["config", "branch.feat.pushRemote", "."]).unwrap();
         let dot_err = push_if_ahead(work_dir).unwrap_err();
         assert!(dot_err.contains("no remote name"), "{dot_err}");
 
-        // Repository with no remotes must fail rather than inventing "origin".
         scratch(&lone, &["init", "-q", "-b", "main"]).unwrap();
         fs::write(lone.join("a"), "1\n").unwrap();
         scratch(&lone, &["add", "a"]).unwrap();
@@ -8091,7 +8127,6 @@ mod tests {
         scratch(&custom, &["commit", "-q", "-m", "initial"]).unwrap();
         scratch(&custom, &["push", "-q", "-u", "origin", "main"]).unwrap();
 
-        // Custom tracking namespace: remote.origin.fetch maps into refs/remotes/custom/*.
         scratch(
             &custom,
             &[
@@ -8123,7 +8158,6 @@ mod tests {
         .unwrap();
         assert_eq!(remote_feat.trim(), v2.as_str());
 
-        // Single-branch clone: unmapped branch keeps configured upstream and refuses unsafe lease.
         scratch(
             &root,
             &[
@@ -8185,7 +8219,6 @@ mod tests {
         let feat_oid = head_oid(work_dir).unwrap();
         let feat_branch = ShortBranch::parse("feat").unwrap();
 
-        // Simulate HEAD switching to main after the caller verified feat.
         scratch(&work, &["switch", "-q", "main"]).unwrap();
         let err = push_branch_if_ahead(work_dir, &feat_branch).unwrap_err();
         assert!(err.contains("HEAD moved from feat to main"), "{err}");
@@ -8225,6 +8258,206 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn leased_push_handles_bare_worktree_rebase_and_expired_reflog() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let origin = root.join("origin.git");
+        let seed = root.join("seed");
+        let other = root.join("other");
+        let hub = root.join("hub");
+        let bare = hub.join(".bare");
+        let wt_feat = hub.join("feat");
+        fs::create_dir(&origin).unwrap();
+        scratch(&origin, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let origin_str = origin.to_str().unwrap();
+        scratch(&root, &["clone", "-q", origin_str, seed.to_str().unwrap()]).unwrap();
+
+        fs::write(seed.join("README"), "v1\n").unwrap();
+        scratch(&seed, &["add", "README"]).unwrap();
+        scratch(&seed, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&seed, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&seed, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(seed.join("feat.txt"), "one\n").unwrap();
+        scratch(&seed, &["add", "feat.txt"]).unwrap();
+        scratch(&seed, &["commit", "-q", "-m", "feat one"]).unwrap();
+        scratch(&seed, &["push", "-q", "-u", "origin", "feat"]).unwrap();
+
+        scratch(&seed, &["switch", "-q", "main"]).unwrap();
+        fs::write(seed.join("README"), "v2\n").unwrap();
+        scratch(&seed, &["add", "README"]).unwrap();
+        scratch(&seed, &["commit", "-q", "-m", "main v2"]).unwrap();
+        scratch(&seed, &["push", "-q", "origin", "main"]).unwrap();
+
+        fs::create_dir(&hub).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&hub, &["clone", "--bare", "-q", origin_str, bare_str]).unwrap();
+        scratch(
+            &hub,
+            &[
+                "--git-dir",
+                bare_str,
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        )
+        .unwrap();
+        scratch(&hub, &["--git-dir", bare_str, "fetch", "-q", "origin"]).unwrap();
+        scratch(
+            &hub,
+            &[
+                "--git-dir",
+                bare_str,
+                "worktree",
+                "add",
+                "-q",
+                wt_feat.to_str().unwrap(),
+                "feat",
+            ],
+        )
+        .unwrap();
+        assert!(!bare.join("logs/refs/heads/feat").exists());
+
+        let wt_dir = &Dir::parse(wt_feat.to_str().unwrap()).unwrap();
+        let remote_feat = || {
+            let out = scratch(
+                &root,
+                &["--git-dir", origin_str, "rev-parse", "refs/heads/feat"],
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+
+        scratch(&wt_feat, &["rebase", "-q", "origin/main"]).unwrap();
+        let rebased = head_oid(wt_dir).unwrap();
+        push_force_with_lease(wt_dir, &rebased).unwrap();
+        assert_eq!(remote_feat(), rebased.as_str());
+
+        scratch(
+            &wt_feat,
+            &[
+                "reflog",
+                "expire",
+                "--expire=now",
+                "--expire-unreachable=now",
+                "--all",
+            ],
+        )
+        .unwrap();
+        fs::write(wt_feat.join("feat.txt"), "amended after expire\n").unwrap();
+        scratch(&wt_feat, &["add", "feat.txt"]).unwrap();
+        scratch(&wt_feat, &["commit", "-q", "--amend", "-m", "amended"]).unwrap();
+        let amended = head_oid(wt_dir).unwrap();
+        assert_eq!(push_if_ahead(wt_dir).unwrap(), amended);
+        assert_eq!(remote_feat(), amended.as_str());
+
+        scratch(&root, &["clone", "-q", origin_str, other.to_str().unwrap()]).unwrap();
+        scratch(&other, &["fetch", "-q", "origin", "feat"]).unwrap();
+        scratch(&other, &["switch", "-q", "-c", "feat", "FETCH_HEAD"]).unwrap();
+        fs::write(other.join("peer.txt"), "peer\n").unwrap();
+        scratch(&other, &["add", "peer.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "peer"]).unwrap();
+        scratch(&other, &["push", "-q", "origin", "feat"]).unwrap();
+        let peer_oid = remote_feat();
+        scratch(&wt_feat, &["fetch", "-q", "origin", "feat"]).unwrap();
+
+        fs::write(wt_feat.join("feat.txt"), "local rewrite\n").unwrap();
+        scratch(&wt_feat, &["add", "feat.txt"]).unwrap();
+        scratch(
+            &wt_feat,
+            &["commit", "-q", "--amend", "-m", "local rewrite"],
+        )
+        .unwrap();
+        let local_rewrite = head_oid(wt_dir).unwrap();
+        let err = push_if_ahead(wt_dir).unwrap_err();
+        assert!(err.contains("never integrated"), "{err}");
+        let lease_err = push_force_with_lease(wt_dir, &local_rewrite).unwrap_err();
+        assert!(lease_err.contains("never integrated"), "{lease_err}");
+        assert_eq!(remote_feat(), peer_oid);
+
+        scratch(&wt_feat, &["config", "core.logAllRefUpdates", "false"]).unwrap();
+        scratch(&wt_feat, &["reset", "-q", "--hard", "origin/feat"]).unwrap();
+        let _ = fs::remove_file(bare.join("logs/refs/heads/feat"));
+        let synced = head_oid(wt_dir).unwrap();
+        push_force_with_lease(wt_dir, &synced).unwrap();
+    }
+
+    #[test]
+    fn leased_push_ignores_log_show_signature_tracks_synced_branch_and_strips_color() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        fs::create_dir(&bare).unwrap();
+        scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        scratch(&root, &["clone", "-q", bare_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        scratch(&work, &["add", "README"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "one\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
+        scratch(&work, &["push", "-q", "origin", "feat"]).unwrap();
+        let pushed_oid = head_oid(work_dir).unwrap();
+        assert_eq!(upstream_oid(work_dir, "feat").unwrap(), None);
+        assert_eq!(push_if_ahead(work_dir).unwrap(), pushed_oid);
+        assert_eq!(upstream_oid(work_dir, "feat").unwrap(), Some(pushed_oid));
+
+        let tree = String::from_utf8(scratch(&work, &["rev-parse", "HEAD^{tree}"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_owned();
+        let signed_commit_obj = format!(
+            "tree {tree}\nauthor t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\n\
+             gpgsig -----BEGIN SSH SIGNATURE-----\n dummy\n -----END SSH SIGNATURE-----\n\n\
+             signed rewrite\n"
+        );
+        let stdin = crate::program::saying(&signed_commit_obj).unwrap();
+        let mut hash_obj = Git::at(work_dir, "hash-object");
+        hash_obj.args(["-t", "commit", "-w", "--stdin"]);
+        let signed_oid = String::from_utf8(
+            hash_obj
+                .named(std::iter::empty::<&str>())
+                .run_reading(LIMIT, stdin)
+                .unwrap()
+                .answer()
+                .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        scratch(&work, &["reset", "-q", "--hard", &signed_oid]).unwrap();
+        scratch(&work, &["config", "log.showSignature", "true"]).unwrap();
+        let signed_head = head_oid(work_dir).unwrap();
+        assert_eq!(push_if_ahead(work_dir).unwrap(), signed_head);
+
+        scratch(&work, &["config", "color.ui", "always"]).unwrap();
+        scratch(&work, &["config", "color.push", "always"]).unwrap();
+        scratch(
+            &work,
+            &["config", "branch.feat.pushRemote", "missing-remote"],
+        )
+        .unwrap();
+        let color_err = push_force_with_lease(work_dir, &signed_head).unwrap_err();
+        assert!(color_err.contains("no fetch refspec"), "{color_err}");
+        scratch(&work, &["config", "--unset", "branch.feat.pushRemote"]).unwrap();
+        scratch(
+            &work,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        )
+        .unwrap();
+        let push_err = push_force_with_lease(work_dir, &signed_head).unwrap_err();
+        assert!(push_err.contains("fatal:"), "{push_err}");
+        assert!(!push_err.contains('\x1b'), "{push_err}");
     }
 
     #[test]
