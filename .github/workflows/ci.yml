@@ -309,6 +309,7 @@ jobs:
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
           HIT_LINT: ${{ steps.cache-lint-linux.outputs.cache-hit }}
+          TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
           for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}" "${HIT_LINT:-}"; do
@@ -320,14 +321,25 @@ jobs:
                 ;;
             esac
           done
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group toolchain
+            nix run .#dev.commands.ci-cache-export -- --group toolchain "${export_args[@]}"
           fi
           if [[ ${HIT_CHECKS:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group checks
+            nix run .#dev.commands.ci-cache-export -- --group checks "${export_args[@]}"
           fi
           if [[ ${HIT_LINT:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group lint-linux
+            nix run .#dev.commands.ci-cache-export -- --group lint-linux "${export_args[@]}"
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
@@ -395,9 +407,22 @@ jobs:
       - name: Export missing cross lint cache
         id: export-caches
         if: ${{ !cancelled() && success() && steps.cache-lint-cross.outputs.cache-hit != 'true' }}
+        env:
+          TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
-          nix run .#dev.commands.ci-cache-export -- --group lint-cross
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
+          nix run .#dev.commands.ci-cache-export -- --group lint-cross "${export_args[@]}"
 
       - name: actions/cache/save v6.1.0, Nix cross lint deps cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_lint_cross == 'true' }}
@@ -483,6 +508,7 @@ jobs:
             download-attempts = 3
             fallback = true
             access-tokens = github.com=${{ github.token }}
+            extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=
 
       - *tailscale
 
@@ -596,6 +622,7 @@ jobs:
         env:
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
+          TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
           for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}"; do
@@ -607,11 +634,22 @@ jobs:
                 ;;
             esac
           done
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group toolchain
+            nix run .#dev.commands.ci-cache-export -- --group toolchain "${export_args[@]}"
           fi
           if [[ ${HIT_CHECKS:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group checks
+            nix run .#dev.commands.ci-cache-export -- --group checks "${export_args[@]}"
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
@@ -707,6 +745,7 @@ jobs:
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_RELEASE: ${{ steps.cache-release.outputs.cache-hit }}
           WARM_CHECKS: ${{ github.ref == 'refs/heads/main' && steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true' }}
+          TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
           for flag in "${HIT_TOOLCHAIN:-}" "${HIT_RELEASE:-}" "${WARM_CHECKS:-}"; do
@@ -718,16 +757,25 @@ jobs:
                 ;;
             esac
           done
+          case "${TAILSCALE:-}" in
+            "" | success | failure | cancelled | skipped) ;;
+            *)
+              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
+              exit 1
+              ;;
+          esac
+          export_args=()
+          if [[ ${TAILSCALE:-} == success ]]; then
+            export_args=(--substitute)
+          fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group toolchain
+            nix run .#dev.commands.ci-cache-export -- --group toolchain "${export_args[@]}"
           fi
           if [[ ${HIT_RELEASE:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group release
+            nix run .#dev.commands.ci-cache-export -- --group release "${export_args[@]}"
           fi
           if [[ ${WARM_CHECKS:-} == true ]]; then
-            nix run .#dev.commands.ci-cache-export -- \
-              --group checks \
-              --from-substituter https://attic.tail174781.ts.net/main
+            nix run .#dev.commands.ci-cache-export -- --group checks --substitute
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache

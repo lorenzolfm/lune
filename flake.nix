@@ -724,10 +724,11 @@
           '';
 
           ciCacheHelper = import ./nix/ci-cache.nix {
-            inherit pkgs system;
+            inherit pkgs system cachedArtifactPaths;
             root = ./.;
             groupsBySystem = ciCacheGroupsBySystem;
             allSystemsCiCache = allCiCache;
+            atticExemptGroups = [ "ios" ];
             rawGroups = {
               toolchain = [
                 toolchain
@@ -908,16 +909,25 @@
             clippyReleaseDeps
             clippyCrossReleaseDeps
             libghosttyVt
+            toolchain
+            cross.toolchain
+            tla.everystate
           ];
+
+          cachedArtifactPaths = nixpkgs.lib.concatMap (
+            artifact: map (output: artifact.${output}.outPath) artifact.outputs
+          ) cachedArtifacts;
 
           cachedChecks = lintChecks // {
             luned = tested;
           };
 
           cachedDerivations = cachedArtifacts ++ builtins.attrValues cachedChecks;
-          rawCachedPaths = nixpkgs.lib.concatMap (
-            artifact: map (output: artifact.${output}.outPath) artifact.outputs
-          ) cachedDerivations;
+          rawCachedPaths =
+            cachedArtifactPaths
+            ++ nixpkgs.lib.concatMap (artifact: map (output: artifact.${output}.outPath) artifact.outputs) (
+              builtins.attrValues cachedChecks
+            );
           cachedChecksList = [
             {
               ok = builtins.all nixpkgs.lib.isDerivation cachedDerivations;

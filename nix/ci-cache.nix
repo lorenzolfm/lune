@@ -3,8 +3,10 @@
   root,
   system,
   rawGroups,
+  cachedArtifactPaths,
   groupsBySystem,
   allSystemsCiCache,
+  atticExemptGroups ? [ ],
 }:
 let
   inherit (pkgs) lib;
@@ -16,6 +18,8 @@ let
     groupName: drvs:
     let
       paths = map (drv: drv.outPath) drvs;
+      atticRequired = !(builtins.elem groupName atticExemptGroups);
+      missingFromAttic = builtins.filter (path: !(builtins.elem path cachedArtifactPaths)) paths;
       checks = [
         {
           ok = builtins.match groupNamePattern groupName != null;
@@ -40,6 +44,10 @@ let
         {
           ok = builtins.all (path: lib.hasPrefix "/nix/store/" path && !(lib.hasSuffix ".drv" path)) paths;
           message = "ciCache.${system}.${groupName}: contains a non-output store path";
+        }
+        {
+          ok = !atticRequired || missingFromAttic == [ ];
+          message = "ciCache.${system}.${groupName}: paths missing from cachedArtifacts (not pushed to Attic): ${lib.concatStringsSep ", " missingFromAttic}";
         }
       ];
     in
@@ -68,17 +76,16 @@ let
       text = ''
         group=""
         mode="local"
-        from_substituter=""
 
-        if (( $# > 4 )); then
-          echo "${name}: too many arguments ($#), expected at most 4" >&2
+        if (( $# > 3 )); then
+          echo "${name}: too many arguments ($#), expected at most 3" >&2
           exit 2
         fi
 
         args_steps=0
         while (( $# > 0 )); do
           args_steps=$((args_steps + 1))
-          if (( args_steps > 4 )); then
+          if (( args_steps > 2 )); then
             echo "${name}: argument parsing exceeded bound" >&2
             exit 2
           fi
@@ -99,22 +106,13 @@ let
               group="$2"
               shift 2
               ;;
-            --from-substituter)
-              if (( $# < 2 )); then
-                echo "${name}: --from-substituter requires a value" >&2
-                exit 2
-              fi
+            --substitute)
               if [[ $mode != local ]]; then
-                echo "${name}: duplicate --from-substituter flag" >&2
+                echo "${name}: duplicate --substitute flag" >&2
                 exit 2
               fi
-              if [[ ! $2 =~ ^https://[^[:space:]]+$ ]]; then
-                echo "${name}: --from-substituter must be an https:// URL without whitespace: $2" >&2
-                exit 2
-              fi
-              mode="substituter"
-              from_substituter="$2"
-              shift 2
+              mode="substitute"
+              shift
               ;;
             *)
               echo "${name}: unexpected argument $1" >&2
@@ -124,7 +122,7 @@ let
         done
 
         if [[ -z $group ]]; then
-          echo "usage: ${name} --group <group> [--from-substituter <https-url>]" >&2
+          echo "usage: ${name} --group <group> [--substitute]" >&2
           exit 2
         fi
         if [[ -z ''${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
@@ -165,35 +163,38 @@ let
         target_dir="$runner_temp/nix-cache-$group"
         output_key="save_''${group//-/_}"
 
+        missing=()
+        for path in "''${paths[@]}"; do
+          if [[ ! -e $path ]]; then
+            missing+=("$path")
+          fi
+        done
+
         case "$mode" in
           local)
-            missing=()
-            for path in "''${paths[@]}"; do
-              if [[ ! -e $path ]]; then
-                missing+=("$path")
-              fi
-            done
             if (( ''${#missing[@]} > 0 )); then
               printf '%s: skipping %s (%d of %d store paths not realized on this runner: %s)\n' \
                 "${name}" "$group" "''${#missing[@]}" "''${#paths[@]}" "''${missing[*]}"
               exit 0
             fi
             ;;
-          substituter)
-            if ! ${nixBin} copy --from "$from_substituter" "''${paths[@]}"; then
-              echo "::warning::${name}: could not fetch $group from $from_substituter"
-              exit 0
-            fi
-            missing=()
-            for path in "''${paths[@]}"; do
-              if [[ ! -e $path ]]; then
-                missing+=("$path")
-              fi
-            done
+          substitute)
             if (( ''${#missing[@]} > 0 )); then
-              printf '%s: %s paths still missing after fetching from %s: %s\n' \
-                "${name}" "$group" "$from_substituter" "''${missing[*]}" >&2
-              exit 1
+              if ! ${nixBin} build --no-link --max-jobs 0 "''${missing[@]}"; then
+                echo "::warning::${name}: could not substitute missing paths for $group"
+                exit 0
+              fi
+              still_missing=()
+              for path in "''${paths[@]}"; do
+                if [[ ! -e $path ]]; then
+                  still_missing+=("$path")
+                fi
+              done
+              if (( ''${#still_missing[@]} > 0 )); then
+                printf '%s: %s paths still missing after substituting: %s\n' \
+                  "${name}" "$group" "''${still_missing[*]}" >&2
+                exit 1
+              fi
             fi
             ;;
           *)
@@ -241,6 +242,11 @@ let
     name = "ci-cache-export-test";
     exportGroups = {
       sample = [ pkgs.coreutils.outPath ];
+      missing = [ "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing" ];
+      partial = [
+        pkgs.coreutils.outPath
+        "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing"
+      ];
     };
   };
 
@@ -282,7 +288,6 @@ let
             action: (if ($uses | test("^actions/cache/restore@")) then "restore" else "save" end),
             key: ($step.with.key // ""),
             path: ($step.with.path // ""),
-            lookup_only: (($step.with["lookup-only"] // false) == true),
             if_expr: ($step.if // ""),
             matrix_systems: job_systems($job)
           }
@@ -408,8 +413,8 @@ let
             $export_calls[]
             | . as $c
             | (
-                if ($c.cmd | test("--target-dir|--output-key")) then
-                  ["${ciPath}: job \($c.job): ci-cache-export must derive target-dir and output-key from --group"]
+                if ($c.cmd | test("--target-dir|--output-key|--from-substituter")) then
+                  ["${ciPath}: job \($c.job): ci-cache-export must derive target-dir and output-key from --group and use --substitute"]
                 else
                   []
                 end
@@ -545,54 +550,60 @@ let
           if ${lib.getExe export} --group checks --group checks 2>/dev/null; then
             exit 1
           fi
-          if ${lib.getExe export} --group checks --from-substituter "" 2>/dev/null; then
+          if ${lib.getExe export} --group checks --from-substituter https://attic.example/main 2>/dev/null; then
             exit 1
           fi
-          if ${lib.getExe export} --group checks --from-substituter http://attic.example/main 2>/dev/null; then
-            exit 1
-          fi
-          if ${lib.getExe export} --group checks --from-substituter https://a.example/main --from-substituter https://b.example/main 2>/dev/null; then
+          if ${lib.getExe export} --group checks --substitute --substitute 2>/dev/null; then
             exit 1
           fi
 
-          skip_out="$(${lib.getExe export} --group checks)"
-          [[ $skip_out == *"skipping checks"* ]]
+          skip_out="$(${lib.getExe sampleExport} --group missing)"
+          [[ $skip_out == *"skipping missing"* ]]
           [[ ! -s $GITHUB_OUTPUT ]]
-          [[ ! -e $RUNNER_TEMP/nix-cache-checks ]]
+          [[ ! -e $RUNNER_TEMP/nix-cache-missing ]]
 
           cat > "$fake_bin/nix" <<'NIX'
           #!${lib.getExe pkgs.bash}
           set -euo pipefail
-          if [[ ''${1:-} != copy ]]; then
-            exit 1
-          fi
-          shift
-          if [[ ''${1:-} == --from ]]; then
-            if [[ ''${FAKE_NIX_FROM_FAIL:-0} == 1 ]]; then
+          case "''${1:-}" in
+            build)
+              shift
+              if [[ ''${1:-} != --no-link || ''${2:-} != --max-jobs || ''${3:-} != 0 ]]; then
+                exit 1
+              fi
+              shift 3
+              if [[ ''${FAKE_NIX_SUB_FAIL:-0} == 1 ]]; then
+                exit 1
+              fi
+              printf '%s\n' "$*" > "$FAKE_NIX_LOG"
+              exit 0
+              ;;
+            copy)
+              shift
+              if [[ ''${1:-} == --no-check-sigs && ''${2:-} == --to ]]; then
+                url="$3"
+                shift 3
+                target_path="''${url#file://}"
+                target_path="''${target_path%%\?*}"
+                mkdir -p "$target_path"
+                if [[ ''${FAKE_NIX_OMIT_INFO:-0} != 1 ]]; then
+                  printf 'StoreDir: /nix/store\n' > "$target_path/nix-cache-info"
+                fi
+                if [[ ''${FAKE_NIX_OMIT_NARINFO:-0} != 1 ]]; then
+                  for store_path in "$@"; do
+                    base="''${store_path#/nix/store/}"
+                    hash="''${base%%-*}"
+                    printf 'StorePath: %s\n' "$store_path" > "$target_path/$hash.narinfo"
+                  done
+                fi
+                exit 0
+              fi
               exit 1
-            fi
-            printf '%s\n' "$*" > "$FAKE_NIX_LOG"
-            exit 0
-          fi
-          if [[ ''${1:-} == --no-check-sigs && ''${2:-} == --to ]]; then
-            url="$3"
-            shift 3
-            target_path="''${url#file://}"
-            target_path="''${target_path%%\?*}"
-            mkdir -p "$target_path"
-            if [[ ''${FAKE_NIX_OMIT_INFO:-0} != 1 ]]; then
-              printf 'StoreDir: /nix/store\n' > "$target_path/nix-cache-info"
-            fi
-            if [[ ''${FAKE_NIX_OMIT_NARINFO:-0} != 1 ]]; then
-              for store_path in "$@"; do
-                base="''${store_path#/nix/store/}"
-                hash="''${base%%-*}"
-                printf 'StorePath: %s\n' "$store_path" > "$target_path/$hash.narinfo"
-              done
-            fi
-            exit 0
-          fi
-          exit 1
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
           NIX
           chmod 0700 "$fake_bin/nix"
 
@@ -611,13 +622,23 @@ let
           (( ''${#leftovers[@]} == 0 ))
 
           : > "$GITHUB_OUTPUT"
-          ${lib.getExe sampleExport} --group sample --from-substituter https://attic.example/main
-          [[ "$(cat "$FAKE_NIX_LOG")" == "--from https://attic.example/main ${pkgs.coreutils.outPath}" ]]
+          rm -f -- "$FAKE_NIX_LOG"
+          ${lib.getExe sampleExport} --group sample --substitute
+          [[ ! -e $FAKE_NIX_LOG ]]
           [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
 
           : > "$GITHUB_OUTPUT"
-          warn_out="$(FAKE_NIX_FROM_FAIL=1 ${lib.getExe sampleExport} --group sample --from-substituter https://attic.example/main)"
+          rm -f -- "$FAKE_NIX_LOG"
+          warn_out="$(FAKE_NIX_SUB_FAIL=1 ${lib.getExe sampleExport} --group partial --substitute)"
           [[ $warn_out == ::warning::* ]]
+          [[ ! -s $GITHUB_OUTPUT ]]
+
+          : > "$GITHUB_OUTPUT"
+          rm -f -- "$FAKE_NIX_LOG"
+          if ${lib.getExe sampleExport} --group partial --substitute 2>/dev/null; then
+            exit 1
+          fi
+          [[ "$(cat "$FAKE_NIX_LOG")" == "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing" ]]
           [[ ! -s $GITHUB_OUTPUT ]]
 
           rm -rf -- "$RUNNER_TEMP/nix-cache-sample"
