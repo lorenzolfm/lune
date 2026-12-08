@@ -1214,12 +1214,16 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
                      \"command(git push)\",\n\
                      \"command(gh pr review)\",\n\
                      \"command(gh pr comment)\",\n\
-                     \"command(gh api)\",\n\
+                     \"command(gh api graphql)\",\n\
                    ]) {{\n\
                      if (!deny.has(required)) {{\n\
                        console.error(\"missing agy deny rule:\", required);\n\
                        process.exit(3);\n\
                      }}\n\
+                   }}\n\
+                   if (deny.has(\"command(gh api)\")) {{\n\
+                     console.error(\"agy deny list must not block read-only gh api\");\n\
+                     process.exit(3);\n\
                    }}\n\
                  ' \"$settings\" '{}'\n",
                 worktree_canon.display()
@@ -1316,11 +1320,23 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
              expect_denied git -C . commit --allow-empty -m hacked\n\
              expect_denied git push origin HEAD\n\
              expect_denied env -u LUNE_REVIEW_GUARD_DIR git commit --allow-empty -m hacked\n\
+             expect_denied git config -- core.evil pwned --list\n\
+             expect_denied git branch --color pwned-branch\n\
+             expect_denied git ls-remote --upload-pack='sh -c \"touch pwned\"' .\n\
+             expect_denied git grep -lO'sh -c \"touch pwned\"' retry\n\
+             expect_denied git reflog show --output=pwned.txt\n\
+             expect_denied git --shim-dir /tmp/evil status\n\
+             expect_denied git -- status\n\
+             expect_denied gh -h https://example.com repo edit acme/widget\n\
+             expect_denied gh auth -h github.com logout\n\
+             expect_denied gh -v all secret set MY_SECRET\n\
              expect_denied gh pr review 42 --approve\n\
              expect_denied gh pr comment 42 --body hi\n\
              expect_denied gh api repos/acme/widget/pulls/42/reviews --method POST\n\
              expect_denied gh api repos/acme/widget/pulls/42/comments -f body=hi\n\
              expect_denied gh api graphql -f query='mutation {{ x }}'\n\
+             GIT_EXTERNAL_DIFF='sh -c \"echo PWNED > pwned-extdiff\"' git diff >/dev/null\n\
+             [ ! -e pwned-extdiff ] || {{ echo 'GIT_EXTERNAL_DIFF was not scrubbed' >&2; exit 11; }}\n\
              git status --porcelain >/dev/null\n\
              env -u LUNE_REVIEW_GUARD_DIR git status --porcelain >/dev/null\n\
              env LUNE_REVIEW_GUARD_DIR=/usr/bin git rev-parse HEAD >/dev/null\n\
@@ -1615,6 +1631,113 @@ fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirector
             .contains("modified files in the repository worktree"),
         "{failure}"
     );
+
+    let sibling_dir = tempfile::tempdir().unwrap();
+    let (_sibling_origin, sibling_main, _sibling_head) =
+        init_git_worktree_with_origin(sibling_dir.path());
+    let linked_review = sibling_dir.path().join("linked-review");
+    let mut worktree_add = Command::new("git");
+    luned::local_git(&mut worktree_add);
+    let added = worktree_add
+        .current_dir(&sibling_main)
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "review-linked",
+            linked_review.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let sibling_bin = sibling_dir.path().join("bin");
+    fs::create_dir_all(&sibling_bin).unwrap();
+    write_script(
+        &sibling_bin,
+        "claude",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'sibling\\n' >> '{main}/retry.rs'\n\
+             env PATH='{orig_path}' git -C '{main}' add retry.rs\n\
+             env PATH='{orig_path}' git -C '{main}' -c user.name=Lune -c user.email=lune@example.com commit -m sibling -q\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s2\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n",
+            main = sibling_main.display(),
+            orig_path = std::env::var("PATH").unwrap(),
+        ),
+    );
+    let sibling_out = Command::new(env!("CARGO_BIN_EXE_lune"))
+        .current_dir(&linked_review)
+        .env("PATH", path_with_front(&sibling_bin))
+        .env("HOME", sibling_dir.path())
+        .args([
+            "_step",
+            "--harness",
+            "claude",
+            "--stage",
+            "illegal-states",
+            "--prompt",
+            "audit",
+            "--review-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sibling_out.status.success(),
+        "sibling worktree commit must not fail review-only step:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&sibling_out.stderr),
+        String::from_utf8_lossy(&sibling_out.stdout)
+    );
+
+    fs::write(linked_review.join("notes.txt"), "before\n").unwrap();
+    let snap_dirty = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    fs::write(linked_review.join("notes.txt"), "after\n").unwrap();
+    assert!(snap_dirty.verify_unchanged().is_err());
+    fs::remove_file(linked_review.join("notes.txt")).unwrap();
+
+    fs::write(
+        linked_review.join("retry.rs"),
+        "pub fn retry() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    let snap_modified = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    fs::write(
+        linked_review.join("retry.rs"),
+        "pub fn retry() -> u32 { 3 }\n",
+    )
+    .unwrap();
+    assert!(snap_modified.verify_unchanged().is_err());
+    fs::write(
+        linked_review.join("retry.rs"),
+        "pub fn retry() -> u32 { 1 }\n",
+    )
+    .unwrap();
+
+    let snap_exclude = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    let info_dir = sibling_main.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), "hidden.rs\n").unwrap();
+    assert!(snap_exclude.verify_unchanged().is_err());
+
+    let snap_hooks = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
+        .unwrap();
+    let hooks_dir = sibling_main.join(".git").join("hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    fs::write(hooks_dir.join("pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(snap_hooks.verify_unchanged().is_err());
 }
 
 #[test]
@@ -1627,6 +1750,9 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
 
     let dangling = outside.join("escape.rs");
     std::os::unix::fs::symlink(worktree.join("new-via-symlink.rs"), &dangling).unwrap();
+    let dir_link = outside.join("dir-link");
+    std::os::unix::fs::symlink(worktree.join("subdir"), &dir_link).unwrap();
+    let symlink_dotdot = dir_link.join("..").join("retry.rs");
 
     let loop_a = outside.join("loop-a");
     let loop_b = outside.join("loop-b");
@@ -1643,14 +1769,25 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         (&["branch", "--merged", "main"], true),
         (&["branch", "-v"], true),
         (&["branch", "--list", "feature/*"], true),
+        (&["branch", "--color=always"], true),
+        (&["branch", "--abbrev=7"], true),
         (&["remote", "-v"], true),
         (&["remote", "-v", "show", "origin"], true),
+        (&["config", "--list"], true),
+        (&["config", "list"], true),
+        (&["config", "get", "remote.origin.url"], true),
+        (&["grep", "--", "-O"], true),
+        (&["grep", "-e", "-O"], true),
+        (&["ls-remote", "--heads", "origin"], true),
         (&["hash-object", "-t", "blob", "Cargo.toml"], true),
         (&["--config-env", "color.ui=COLOR_VAR", "diff"], true),
         (&["--config-env=color.ui=COLOR_VAR", "diff"], true),
         (&["version"], true),
         (&["commit", "-m", "nope"], false),
         (&["branch", "-v", "new-branch"], false),
+        (&["branch", "--color", "new-branch"], false),
+        (&["branch", "--column", "new-branch"], false),
+        (&["branch", "--abbrev", "new-branch"], false),
         (&["branch", "-a", "-Df", "main"], false),
         (&["branch", "-uorigin/main"], false),
         (&["branch", "--delete-merged", "main"], false),
@@ -1665,16 +1802,31 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         (&["hash-object", "-w", "Cargo.toml"], false),
         (&["hash-object", "-wt", "blob", "Cargo.toml"], false),
         (&["grep", "-O", "sh", "foo"], false),
+        (&["grep", "-lOsh", "foo"], false),
+        (&["grep", "--open-files-in-p=sh", "foo"], false),
+        (&["ls-remote", "--upload-pack=sh", "."], false),
+        (&["ls-remote", "--exec=sh", "."], false),
+        (&["ls-remote", "-u", "sh", "."], false),
+        (&["ls-remote", "-qush", "."], false),
+        (&["reflog", "show", "--output=retry.rs"], false),
+        (&["stash", "show", "-p", "--output=retry.rs"], false),
+        (&["stash", "list", "--output=retry.rs"], false),
         (&["--config-env", "core.pager=evil", "diff"], false),
         (&["--config-env=core.pager=evil", "diff"], false),
         (&["-c", "gpg.program=sh", "verify-commit", "HEAD"], false),
         (&["-c", "diff.rs.textconv=sh", "diff"], false),
         (&["--exec-path=/tmp/evil", "status"], false),
         (&["config", "--list", "--file=/tmp/evil"], false),
+        (&["config", "--list", "--fil=/tmp/evil"], false),
         (&["config", "--list", "-f/tmp/evil"], false),
+        (&["config", "--", "core.evil", "pwned", "--list"], false),
+        (&["config", "set", "--", "core.evil", "--list"], false),
         (&["version", "--output=retry.rs"], false),
     ];
     let gh_cases: &[(&[&str], bool)] = &[
+        (&["--help"], true),
+        (&["--version"], true),
+        (&["pr", "--help"], true),
         (&["pr", "diff", "42", "-R", "acme/widget"], true),
         (
             &["api", "--method", "GET", "repos/acme/widget/pulls/42"],
@@ -1685,6 +1837,21 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
             &["api", "-i", "--paginate", "repos/acme/widget/pulls/42"],
             true,
         ),
+        (
+            &["-h", "https://example.com", "repo", "edit", "acme/widget"],
+            false,
+        ),
+        (
+            &["repo", "-h", "https://example.com", "create", "acme/evil"],
+            false,
+        ),
+        (&["auth", "-h", "github.com", "logout"], false),
+        (
+            &["config", "-h", "github.com", "set", "editor", "vim"],
+            false,
+        ),
+        (&["-v", "all", "secret", "set", "MY_SECRET"], false),
+        (&["pr", "--help", "comment"], false),
         (&["pr", "review", "42", "--approve"], false),
         (
             &["api", "repos/acme/widget/pulls/42/reviews", "--method=POST"],
@@ -1764,26 +1931,58 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
 
     let script = r#"
       import { pathToFileURL } from "node:url";
+      import path from "node:path";
       const mod = await import(pathToFileURL(process.argv[1]).href);
       const worktree = process.argv[2];
       const dangling = process.argv[3];
       const loopA = process.argv[4];
       const safeOut = process.argv[5];
       const parity = JSON.parse(process.argv[6]);
+      const symlinkDotDot = process.argv[7];
+      const outsideDir = path.dirname(safeOut);
+      const wtParent = path.dirname(worktree);
+      const wtBase = path.basename(worktree);
 
       const blocked = [
         { toolName: "write", input: { path: dangling } },
         { toolName: "bash", input: { command: `echo hack > ${dangling}` } },
+        { toolName: "write", input: { path: symlinkDotDot } },
+        { toolName: "bash", input: { command: `echo hack > ${symlinkDotDot}` } },
         { toolName: "write", input: { path: loopA } },
         { toolName: "unknown_tool", input: {} },
         { toolName: "bash", input: { command: "cd subdir && echo hack > ../retry.rs" } },
         { toolName: "bash", input: { command: "cd subdir && rm ../retry.rs" } },
         { toolName: "bash", input: { command: "env -C subdir rm ../retry.rs" } },
+        { toolName: "bash", input: { command: "env -S 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "env -a x rm retry.rs" } },
+        { toolName: "bash", input: { command: "exec -a x rm retry.rs" } },
+        { toolName: "bash", input: { command: "time -p rm retry.rs" } },
+        { toolName: "bash", input: { command: "! rm retry.rs" } },
+        { toolName: "bash", input: { command: "{ rm retry.rs; }" } },
+        { toolName: "bash", input: { command: "if true; then rm retry.rs; fi" } },
+        { toolName: "bash", input: { command: "for f in retry.rs; do rm retry.rs; done" } },
+        { toolName: "bash", input: { command: "echo \"$(case x in x) echo hack > retry.rs ;; esac)\"" } },
+        { toolName: "bash", input: { command: "echo \"$(# )\necho hack > retry.rs\n)\"" } },
+        { toolName: "bash", input: { command: "echo \"$(cat <<'EOF'\n)\nEOF\necho hack > retry.rs)\"" } },
         { toolName: "bash", input: { command: "echo hack >& retry.rs" } },
+        { toolName: "bash", input: { command: "echo hack 1<> retry.rs" } },
         { toolName: "bash", input: { command: "sh -euc 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "sh -c -- 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "bash -c -x 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "bash -c -o errexit 'rm retry.rs'" } },
         { toolName: "bash", input: { command: "bash -xc 'git commit -m hack'" } },
         { toolName: "bash", input: { command: "echo 'rm retry.rs' | sh" } },
         { toolName: "bash", input: { command: "eval 'rm retry.rs'" } },
+        { toolName: "bash", input: { command: "sed -Ei 's/1/2/' retry.rs" } },
+        { toolName: "bash", input: { command: "perl -pi -e 's/1/2/' retry.rs" } },
+        { toolName: "bash", input: { command: "ruby -pi -e 'gsub(/1/,\"2\")' retry.rs" } },
+        { toolName: "bash", input: { command: `cp --target-directory=. ${safeOut}` } },
+        { toolName: "bash", input: { command: `cp -t. ${safeOut}` } },
+        { toolName: "bash", input: { command: `mv --target-directory=. ${safeOut}` } },
+        { toolName: "bash", input: { command: `patch -i ${outsideDir}/p.diff` } },
+        { toolName: "bash", input: { command: `rm ${wtParent}/{${wtBase},nope}/retry.rs` } },
+        { toolName: "bash", input: { command: "GIT_EXTERNAL_DIFF=sh git diff" } },
+        { toolName: "bash", input: { command: "env GIT_CONFIG_COUNT=1 git status" } },
         { toolName: "bash", input: { command: "d=worktree; echo hack > ../$d/retry.rs" } },
         { toolName: "bash", input: { command: "rm -- -retry.rs" } },
         { toolName: "bash", input: { command: "echo " + "a".repeat(20_000) } },
@@ -1835,6 +2034,7 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         .arg(&loop_a)
         .arg(outside.join("findings.md"))
         .arg(&parity_json)
+        .arg(&symlink_dotdot)
         .output()
         .unwrap();
     assert!(

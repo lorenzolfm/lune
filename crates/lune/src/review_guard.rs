@@ -24,6 +24,7 @@ const GUARD_DIR_ENV: &str = "LUNE_REVIEW_GUARD_DIR";
 const GUARD_DIR_ATTEMPTS_MAX: u64 = 64;
 const WORKTREE_ROOTS_MAX: usize = 2;
 const PATH_ENTRIES_MAX: usize = 256;
+const ENV_VARS_MAX: usize = 4096;
 const SHIM_ARGS_MAX: usize = 4096;
 const EXIT_CODE_REFUSED: u8 = 126;
 const EXIT_CODE_NOT_FOUND: u8 = 127;
@@ -35,6 +36,7 @@ const _: () = {
     assert!(GUARD_DIR_ATTEMPTS_MAX > 0);
     assert!(WORKTREE_ROOTS_MAX == 2);
     assert!(PATH_ENTRIES_MAX > 0);
+    assert!(ENV_VARS_MAX > 0);
     assert!(SHIM_ARGS_MAX > 0);
     assert!(EXIT_CODE_REFUSED != 0);
     assert!(EXIT_CODE_NOT_FOUND != 0);
@@ -180,7 +182,7 @@ const AGY_DENIED_COMMANDS: [&str; 58] = [
     "command(gh workflow run)",
     "command(gh run rerun)",
     "command(gh run cancel)",
-    "command(gh api)",
+    "command(gh api graphql)",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +195,13 @@ struct ReviewGuardPolicy {
     git_safe_config_prefixes: Vec<String>,
     git_branch_readonly_bare_flags: BTreeSet<String>,
     git_branch_readonly_value_flags: BTreeSet<String>,
+    git_branch_readonly_inline_value_flags: BTreeSet<String>,
+    git_config_readonly_action_flags: BTreeSet<String>,
+    git_config_readonly_subcommands: BTreeSet<String>,
+    git_config_readonly_bare_flags: BTreeSet<String>,
+    git_config_readonly_value_flags: BTreeSet<String>,
+    git_dangerous_env_vars: BTreeSet<String>,
+    git_dangerous_env_prefixes: Vec<String>,
     git_hash_object_readonly_bare_flags: BTreeSet<String>,
     git_hash_object_readonly_value_flags: BTreeSet<String>,
     gh_readonly_subcommands: BTreeMap<String, BTreeSet<String>>,
@@ -219,6 +228,13 @@ fn policy() -> &'static ReviewGuardPolicy {
         }
         assert!(!parsed.git_branch_readonly_bare_flags.is_empty());
         assert!(!parsed.git_branch_readonly_value_flags.is_empty());
+        assert!(!parsed.git_branch_readonly_inline_value_flags.is_empty());
+        assert!(!parsed.git_config_readonly_action_flags.is_empty());
+        assert!(!parsed.git_config_readonly_subcommands.is_empty());
+        assert!(!parsed.git_config_readonly_bare_flags.is_empty());
+        assert!(!parsed.git_config_readonly_value_flags.is_empty());
+        assert!(!parsed.git_dangerous_env_vars.is_empty());
+        assert_ne!(parsed.git_dangerous_env_prefixes.len(), 0);
         assert!(!parsed.git_hash_object_readonly_bare_flags.is_empty());
         assert!(!parsed.git_hash_object_readonly_value_flags.is_empty());
         assert!(!parsed.gh_readonly_subcommands.is_empty());
@@ -344,7 +360,7 @@ impl ReadOnlyHttpMethod {
 pub struct ReviewGuard {
     guard_dir: GuardDir,
     shim_path: OsString,
-    snapshot: Option<ReviewWorktreeSnapshot>,
+    snapshot: Option<Box<ReviewWorktreeSnapshot>>,
     harness: HarnessGuard,
 }
 
@@ -364,7 +380,7 @@ impl Drop for ReviewGuard {
 impl ReviewGuard {
     pub fn prepare(harness: StepHarness, worktree: &Path) -> Result<Self, String> {
         let roots = WorktreeRoots::resolve(worktree)?;
-        let snapshot = ReviewWorktreeSnapshot::capture(worktree)?;
+        let snapshot = ReviewWorktreeSnapshot::capture(worktree)?.map(Box::new);
         let executable = std::env::current_exe()
             .map_err(|error| format!("review-only guard could not locate lune: {error}"))?;
         let executable_path = executable
@@ -658,7 +674,7 @@ fn write_tool_shim(
     })?;
     let path = guard_dir.as_path().join(tool.program());
     let script = format!(
-        "#!/bin/sh\nexec {} _review-guard --shim-dir {} {} \"$@\"\n",
+        "#!/bin/sh\nexec {} _review-guard --shim-dir {} {} -- \"$@\"\n",
         shell_single_quote(executable_path),
         shell_single_quote(guard_dir_str),
         tool.program()
@@ -688,9 +704,44 @@ pub fn run_shim(tool: GuardedTool, args: &[OsString], shim_dir: &GuardDir) -> Ex
         }
     };
     assert!(!real_program.as_os_str().is_empty());
-    let error = Command::new(&real_program).args(args).exec();
+    let mut command = Command::new(&real_program);
+    command.args(args);
+    if let Err(why) = scrub_dangerous_env(&mut command, policy()) {
+        eprintln!("{why}");
+        return ExitCode::from(EXIT_CODE_REFUSED);
+    }
+    let error = command.exec();
     eprintln!("review-only guard: {}: {error}", real_program.display());
     ExitCode::from(EXIT_CODE_NOT_FOUND)
+}
+
+fn is_dangerous_env_name(name: &str, rules: &ReviewGuardPolicy) -> bool {
+    rules.git_dangerous_env_vars.contains(name)
+        || rules
+            .git_dangerous_env_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn scrub_dangerous_env(command: &mut Command, rules: &ReviewGuardPolicy) -> Result<(), String> {
+    for var in &rules.git_dangerous_env_vars {
+        command.env_remove(var);
+    }
+    for (count, (key, _)) in std::env::vars_os().enumerate() {
+        if count >= ENV_VARS_MAX {
+            return Err(format!(
+                "review-only guard: environment exceeds {ENV_VARS_MAX} variables"
+            ));
+        }
+        let Some(name) = key.to_str() else {
+            command.env_remove(&key);
+            continue;
+        };
+        if is_dangerous_env_name(name, rules) {
+            command.env_remove(&key);
+        }
+    }
+    Ok(())
 }
 
 fn find_real_program(program: &str, shim_dir: &GuardDir) -> Result<PathBuf, String> {
@@ -888,8 +939,46 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
     assert!(rest.len() < args.len());
 
     if rules.git_readonly_subcommands.contains(subcommand) {
-        for token in rest {
-            let text = require_utf8(token, "git argument")?;
+        return check_git_readonly_args(subcommand, rest);
+    }
+
+    match subcommand {
+        "branch" => check_git_branch(rest, rules),
+        "tag" => check_git_tag(rest),
+        "remote" => check_git_remote(rest),
+        "config" => check_git_config(rest, rules),
+        "stash" => {
+            check_git_fixed_subcommand(rest, &["list", "show"], false, "git stash")?;
+            check_git_readonly_args("stash", rest)
+        }
+        "worktree" => check_git_fixed_subcommand(rest, &["list"], false, "git worktrees"),
+        "reflog" => {
+            check_git_fixed_subcommand(rest, &["show", "exists"], true, "git reflog")?;
+            check_git_readonly_args("reflog", rest)
+        }
+        "submodule" => {
+            check_git_fixed_subcommand(rest, &["status", "summary"], true, "git submodules")
+        }
+        "hash-object" => check_git_hash_object(rest, rules),
+        _ => Err(format!("review-only step: git {subcommand} is not allowed")),
+    }
+}
+
+fn check_git_readonly_args(subcommand: &str, rest: &[OsString]) -> Result<(), String> {
+    assert_ne!(subcommand, "");
+    assert!(rest.len() <= SHIM_ARGS_MAX);
+    let mut after_double_dash = false;
+    let mut arg_index = 0;
+    while arg_index < rest.len() {
+        let prev_index = arg_index;
+        let text = require_utf8(&rest[arg_index], "git argument")?;
+        if !after_double_dash && text == "--" {
+            after_double_dash = true;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if !after_double_dash {
             if text == "--output" || text.starts_with("--output=") {
                 return Err(format!(
                     "review-only step: git {subcommand} --output is not allowed"
@@ -900,32 +989,39 @@ pub fn check_git(args: &[OsString]) -> Result<(), String> {
                     "review-only step: git {subcommand} --ext-diff is not allowed"
                 ));
             }
-            if subcommand == "grep"
-                && (text == "-O"
-                    || text == "--open-files-in-pager"
-                    || text.starts_with("--open-files-in-pager=")
-                    || (text.starts_with("-O") && text.len() > 2))
+            if subcommand == "grep" {
+                if text == "-e" {
+                    let Some(next) = rest.get(arg_index + 1) else {
+                        return Err("review-only step: malformed git grep -e option".to_owned());
+                    };
+                    let _ = require_utf8(next, "git grep pattern")?;
+                    arg_index += 2;
+                    assert!(arg_index > prev_index);
+                    continue;
+                }
+                if text.starts_with("--open-")
+                    || (text.starts_with('-') && !text.starts_with("--") && text[1..].contains('O'))
+                {
+                    return Err(format!("review-only step: git grep {text} is not allowed"));
+                }
+            }
+            if subcommand == "ls-remote"
+                && (text.starts_with("--upload-")
+                    || text == "--exec"
+                    || text.starts_with("--exec=")
+                    || (text.starts_with('-')
+                        && !text.starts_with("--")
+                        && text[1..].contains('u')))
             {
-                return Err(format!("review-only step: git grep {text} is not allowed"));
+                return Err(format!(
+                    "review-only step: git ls-remote {text} is not allowed"
+                ));
             }
         }
-        return Ok(());
+        arg_index += 1;
+        assert!(arg_index > prev_index);
     }
-
-    match subcommand {
-        "branch" => check_git_branch(rest, rules),
-        "tag" => check_git_tag(rest),
-        "remote" => check_git_remote(rest),
-        "config" => check_git_config(rest),
-        "stash" => check_git_fixed_subcommand(rest, &["list", "show"], false, "git stash"),
-        "worktree" => check_git_fixed_subcommand(rest, &["list"], false, "git worktrees"),
-        "reflog" => check_git_fixed_subcommand(rest, &["show", "exists"], true, "git reflog"),
-        "submodule" => {
-            check_git_fixed_subcommand(rest, &["status", "summary"], true, "git submodules")
-        }
-        "hash-object" => check_git_hash_object(rest, rules),
-        _ => Err(format!("review-only step: git {subcommand} is not allowed")),
-    }
+    Ok(())
 }
 
 fn check_git_fixed_subcommand(
@@ -985,6 +1081,7 @@ fn check_git_branch(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), 
             continue;
         }
         if is_inline_value_flag(token, &rules.git_branch_readonly_value_flags)
+            || is_inline_value_flag(token, &rules.git_branch_readonly_inline_value_flags)
             || rules.git_branch_readonly_bare_flags.contains(token)
         {
             arg_index += 1;
@@ -1049,42 +1146,82 @@ fn check_git_remote(rest: &[OsString]) -> Result<(), String> {
     }
 }
 
-fn check_git_config(rest: &[OsString]) -> Result<(), String> {
+fn check_git_config(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
     assert!(rest.len() <= SHIM_ARGS_MAX);
     let mut has_read = false;
-    for arg in rest {
-        let token = require_utf8(arg, "git config argument")?;
-        if matches!(
-            token,
-            "--unset"
-                | "--unset-all"
-                | "--add"
-                | "--replace-all"
-                | "--rename-section"
-                | "--remove-section"
-                | "-e"
-                | "--edit"
-                | "-f"
-                | "--file"
-        ) || token.starts_with("--file=")
-            || (token.starts_with("-f") && token.len() > 2)
-        {
-            return Err(format!(
-                "review-only step: git config {token} is not allowed"
-            ));
-        }
-        if matches!(
-            token,
-            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--list" | "-l"
-        ) {
+    let mut list_mode = false;
+    let mut positional_count: usize = 0;
+    let mut after_double_dash = false;
+    let mut arg_index: usize = 0;
+
+    if let Some(first_os) = rest.first() {
+        let first = require_utf8(first_os, "git config argument")?;
+        if rules.git_config_readonly_subcommands.contains(first) {
             has_read = true;
+            list_mode = first == "list";
+            arg_index = 1;
         }
     }
-    if has_read {
-        Ok(())
-    } else {
-        Err("review-only step: modifying git config is not allowed".to_owned())
+
+    while arg_index < rest.len() {
+        let prev_index = arg_index;
+        let token = require_utf8(&rest[arg_index], "git config argument")?;
+        if !after_double_dash && token == "--" {
+            after_double_dash = true;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if after_double_dash || !token.starts_with('-') {
+            if !has_read {
+                return Err("review-only step: modifying git config is not allowed".to_owned());
+            }
+            positional_count += 1;
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if rules.git_config_readonly_action_flags.contains(token) {
+            has_read = true;
+            if matches!(token, "-l" | "--list") {
+                list_mode = true;
+            }
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if rules.git_config_readonly_value_flags.contains(token) {
+            let Some(next) = rest.get(arg_index + 1) else {
+                return Err(format!(
+                    "review-only step: malformed git config {token} option"
+                ));
+            };
+            let _ = require_utf8(next, "git config argument")?;
+            arg_index += 2;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        if is_inline_value_flag(token, &rules.git_config_readonly_value_flags)
+            || rules.git_config_readonly_bare_flags.contains(token)
+        {
+            arg_index += 1;
+            assert!(arg_index > prev_index);
+            continue;
+        }
+        return Err(format!(
+            "review-only step: git config {token} is not allowed"
+        ));
     }
+    assert!(positional_count <= rest.len());
+    if !has_read {
+        return Err("review-only step: modifying git config is not allowed".to_owned());
+    }
+    if list_mode && positional_count > 0 {
+        return Err(
+            "review-only step: git config list does not accept positional arguments".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn check_git_hash_object(rest: &[OsString], rules: &ReviewGuardPolicy) -> Result<(), String> {
@@ -1141,10 +1278,18 @@ pub fn check_gh(args: &[OsString]) -> Result<(), String> {
         return Ok(());
     };
     let first = require_utf8(first_os, "gh command")?;
-    if matches!(
-        first,
-        "-h" | "--help" | "-v" | "--version" | "help" | "version" | "status"
-    ) {
+    if matches!(first, "--help" | "--version") {
+        if args.len() == 1 {
+            return Ok(());
+        }
+        return Err(format!(
+            "review-only step: gh {first} with extra arguments is not allowed"
+        ));
+    }
+    if matches!(first, "help" | "version" | "status") {
+        for token in &args[1..] {
+            let _ = require_utf8(token, "gh argument")?;
+        }
         return Ok(());
     }
     if first == "api" {
@@ -1154,7 +1299,7 @@ pub fn check_gh(args: &[OsString]) -> Result<(), String> {
         let _ = require_utf8(token, "gh argument")?;
     }
     let subcommand = args.get(1).and_then(|item| item.to_str());
-    if matches!(subcommand, Some("-h" | "--help")) {
+    if args.len() == 2 && subcommand == Some("--help") {
         return Ok(());
     }
     let allowed = subcommand.is_some_and(|sub| {
@@ -1276,12 +1421,22 @@ mod tests {
             &["branch", "-v"],
             &["branch", "--merged", "main"],
             &["branch", "--list", "feature/*"],
+            &["branch", "--color=always"],
+            &["branch", "--abbrev=7"],
             &["tag", "-l"],
             &["remote", "-v"],
             &["remote", "-v", "show", "origin"],
             &["remote", "get-url", "origin"],
             &["config", "--get", "remote.origin.url"],
+            &["config", "--list"],
+            &["config", "list"],
+            &["config", "get", "remote.origin.url"],
+            &["grep", "--", "-O"],
+            &["grep", "-e", "-O"],
+            &["ls-remote", "--heads", "origin"],
             &["stash", "list"],
+            &["stash", "show", "-p"],
+            &["reflog", "show", "-n", "5"],
             &["worktree", "list"],
             &["hash-object", "-t", "blob", "Cargo.toml"],
             &["-c", "color.ui=never", "diff"],
@@ -1309,9 +1464,15 @@ mod tests {
             &["restore", "retry.rs"],
             &["apply", "patch.diff"],
             &["stash", "push"],
+            &["stash", "show", "-p", "--output=retry.rs"],
+            &["stash", "list", "--output=retry.rs"],
+            &["reflog", "show", "--output=retry.rs"],
             &["branch", "new-branch"],
             &["branch", "-v", "new-branch"],
             &["branch", "-a", "new-branch"],
+            &["branch", "--color", "new-branch"],
+            &["branch", "--column", "new-branch"],
+            &["branch", "--abbrev", "new-branch"],
             &["branch", "-D", "old"],
             &["branch", "-v", "-Df", "main"],
             &["branch", "-a", "-Df", "main"],
@@ -1327,7 +1488,14 @@ mod tests {
             &["diff", "--output=retry.rs"],
             &["diff", "--ext-diff"],
             &["grep", "-O", "sh -c evil", "foo"],
+            &["grep", "-lOsh", "foo"],
             &["grep", "--open-files-in-pager=sh", "foo"],
+            &["grep", "--open-files-in-p=sh", "foo"],
+            &["ls-remote", "--upload-pack=sh", "."],
+            &["ls-remote", "--upload-p=sh", "."],
+            &["ls-remote", "--exec=sh", "."],
+            &["ls-remote", "-u", "sh", "."],
+            &["ls-remote", "-qush", "."],
             &["version", "--output=retry.rs"],
             &["hash-object", "-w", "Cargo.toml"],
             &["hash-object", "-wt", "blob", "Cargo.toml"],
@@ -1343,7 +1511,12 @@ mod tests {
             &["--config-env=alias.d=EVIL", "d"],
             &["--exec-path=/tmp/evil", "status"],
             &["config", "--list", "--file=/tmp/evil"],
+            &["config", "--list", "--fil=/tmp/evil"],
             &["config", "--list", "-f/tmp/evil"],
+            &["config", "--", "core.evil", "pwned", "--list"],
+            &["config", "--global", "--", "core.evil", "pwned", "--list"],
+            &["config", "set", "--", "core.evil", "--list"],
+            &["config", "core.evil", "pwned", "--list"],
         ] {
             assert!(check_git(&os(denied)).is_err(), "should deny {denied:?}");
         }
@@ -1358,7 +1531,12 @@ mod tests {
     #[test]
     fn check_gh_allows_read_only_and_blocks_posting_and_mutating_api() {
         for allowed in [
-            &["pr", "diff", "42", "-R", "acme/widget"][..],
+            &["--help"][..],
+            &["--version"],
+            &["version"],
+            &["status"],
+            &["pr", "--help"],
+            &["pr", "diff", "42", "-R", "acme/widget"],
             &["pr", "view", "42", "--json", "title"],
             &["issue", "view", "10"],
             &["api", "repos/acme/widget/pulls/42/comments?per_page=100"],
@@ -1384,7 +1562,16 @@ mod tests {
         }
 
         for denied in [
-            &["pr", "review", "42", "--approve"][..],
+            &["-h", "https://example.com", "repo", "edit", "acme/widget"][..],
+            &["repo", "-h", "https://example.com", "create", "acme/evil"],
+            &["auth", "-h", "github.com", "logout"],
+            &["auth", "-h", "github.com", "token"],
+            &["config", "-h", "github.com", "set", "editor", "vim"],
+            &["-v", "all", "secret", "set", "MY_SECRET"],
+            &["-v", "all", "variable", "set", "MY_VAR"],
+            &["--help", "pr", "comment"],
+            &["pr", "--help", "comment"],
+            &["pr", "review", "42", "--approve"],
             &["pr", "comment", "42", "--body", "hi"],
             &["pr", "merge", "42"],
             &["pr", "edit", "42", "--title", "x"],
@@ -1492,6 +1679,12 @@ mod tests {
         );
         assert!(
             deny.iter()
+                .any(|rule| rule.as_str() == Some("command(gh api graphql)")),
+            "{agy_raw}"
+        );
+        assert!(
+            !deny
+                .iter()
                 .any(|rule| rule.as_str() == Some("command(gh api)")),
             "{agy_raw}"
         );

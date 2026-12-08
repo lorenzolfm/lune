@@ -1,10 +1,12 @@
 use std::borrow::Borrow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::hash::Hasher as _;
+use std::io::{self, ErrorKind, Read as _};
 use std::mem;
 use std::num::NonZeroU32;
 use std::ops::Bound;
@@ -1444,12 +1446,210 @@ pub fn head_oid(dir: &Dir) -> Result<GitOid, String> {
     GitOid::parse(&said).map_err(|why| format!("git rev-parse HEAD in {dir}: {why}"))
 }
 
+const REVIEW_SNAPSHOT_UNTRACKED_MAX: usize = 4096;
+const REVIEW_SNAPSHOT_HOOKS_MAX: usize = 256;
+const REVIEW_SNAPSHOT_READ_CHUNK_BYTES: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileFingerprint {
+    File { len: u64, hash: u64 },
+    Symlink(Vec<u8>),
+    Dir,
+    Other,
+}
+
+fn hash_bytes(bytes: &[u8]) -> (u64, u64) {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    (bytes.len() as u64, hasher.finish())
+}
+
+fn fingerprint_path(path: &Path) -> Result<FileFingerprint, String> {
+    let meta = fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "review-only step could not inspect {}: {error}",
+            path.display()
+        )
+    })?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target = fs::read_link(path).map_err(|error| {
+            format!(
+                "review-only step could not read symlink {}: {error}",
+                path.display()
+            )
+        })?;
+        return Ok(FileFingerprint::Symlink(
+            target.as_os_str().as_bytes().to_vec(),
+        ));
+    }
+    if file_type.is_dir() {
+        return Ok(FileFingerprint::Dir);
+    }
+    if !file_type.is_file() {
+        return Ok(FileFingerprint::Other);
+    }
+    let mut file = File::open(path).map_err(|error| {
+        format!(
+            "review-only step could not read {}: {error}",
+            path.display()
+        )
+    })?;
+    let mut hasher = DefaultHasher::new();
+    let mut buffer = [0u8; REVIEW_SNAPSHOT_READ_CHUNK_BYTES];
+    let mut len: u64 = 0;
+    loop {
+        let count = file.read(&mut buffer).map_err(|error| {
+            format!(
+                "review-only step could not read {}: {error}",
+                path.display()
+            )
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.write(&buffer[..count]);
+        len = len.saturating_add(count as u64);
+    }
+    Ok(FileFingerprint::File {
+        len,
+        hash: hasher.finish(),
+    })
+}
+
+fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "review-only step could not read {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn capture_hooks(hooks_dir: &Path) -> Result<Vec<(OsString, FileFingerprint)>, String> {
+    let entries = match fs::read_dir(hooks_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "review-only step could not inspect {}: {error}",
+                hooks_dir.display()
+            ));
+        }
+    };
+    let mut result = Vec::new();
+    for entry in entries {
+        if result.len() >= REVIEW_SNAPSHOT_HOOKS_MAX {
+            return Err(format!(
+                "review-only step refused: {} exceeds {REVIEW_SNAPSHOT_HOOKS_MAX} entries",
+                hooks_dir.display()
+            ));
+        }
+        let entry = entry.map_err(|error| {
+            format!(
+                "review-only step could not read {}: {error}",
+                hooks_dir.display()
+            )
+        })?;
+        let fingerprint = fingerprint_path(&entry.path())?;
+        result.push((entry.file_name(), fingerprint));
+    }
+    result.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(result)
+}
+
+fn capture_untracked_fingerprints(
+    top: &Path,
+    status_z: &[u8],
+) -> Result<Vec<(Vec<u8>, FileFingerprint)>, String> {
+    let mut fingerprints = Vec::new();
+    let mut parts = status_z.split(|byte| *byte == 0);
+    while let Some(record) = parts.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if record.len() < 4 {
+            continue;
+        }
+        let x = record[0];
+        let y = record[1];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _ = parts.next();
+            continue;
+        }
+        if x == b'?' && y == b'?' && record[2] == b' ' {
+            if fingerprints.len() >= REVIEW_SNAPSHOT_UNTRACKED_MAX {
+                return Err(format!(
+                    "review-only step refused: untracked files in {} exceed {REVIEW_SNAPSHOT_UNTRACKED_MAX}",
+                    top.display()
+                ));
+            }
+            let rel_bytes = &record[3..];
+            let rel_path = Path::new(OsStr::from_bytes(rel_bytes));
+            let fingerprint = fingerprint_path(&top.join(rel_path))?;
+            fingerprints.push((rel_bytes.to_vec(), fingerprint));
+        }
+    }
+    Ok(fingerprints)
+}
+
+fn capture_optional_head_oid(top: &AbsPath) -> Result<Option<Vec<u8>>, String> {
+    let mut head_git = Git::at(top, "rev-parse");
+    head_git.args(["--verify", "--quiet", "HEAD"]);
+    let ran = head_git.run(LIMIT).map_err(|error| {
+        format!(
+            "git rev-parse HEAD in {} could not be run: {error}",
+            top.display()
+        )
+    })?;
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.code() == Some(0) => Ok(Some(stdout)),
+        Ran::Ended { status, .. } if status.code() == Some(1) => Ok(None),
+        other => match other.answer() {
+            Ok(stdout) => Ok(Some(stdout)),
+            Err(why) => Err(format!("git rev-parse HEAD in {}: {why}", top.display())),
+        },
+    }
+}
+
+fn capture_diff_index_hash(
+    top: &AbsPath,
+    tree_ref: &'static str,
+    cached: bool,
+) -> Result<(u64, u64), String> {
+    let mut diff_git = Git::at(top, "diff-index");
+    diff_git.fetching_nothing_lazily();
+    if cached {
+        diff_git.arg("--cached");
+    }
+    diff_git.args(["-p", tree_ref]);
+    let patch = diff_git
+        .run(LIMIT)
+        .map_err(|error| {
+            format!(
+                "git diff-index in {} could not be run: {error}",
+                top.display()
+            )
+        })?
+        .answer()
+        .map_err(|why| format!("git diff-index in {}: {why}", top.display()))?;
+    Ok(hash_bytes(&patch))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewWorktreeSnapshot {
     top: PathBuf,
     head_file: Vec<u8>,
-    refs: Vec<u8>,
+    head_oid: Option<Vec<u8>>,
     status: Vec<u8>,
+    worktree_diff: (u64, u64),
+    cached_diff: (u64, u64),
+    untracked: Vec<(Vec<u8>, FileFingerprint)>,
+    worktree_config: Option<Vec<u8>>,
+    info_exclude: Option<Vec<u8>>,
+    hooks: Vec<(OsString, FileFingerprint)>,
 }
 
 impl ReviewWorktreeSnapshot {
@@ -1486,13 +1686,20 @@ impl ReviewWorktreeSnapshot {
                 self.top.display()
             ));
         };
-        if after.head_file != self.head_file {
+        if after.head_file != self.head_file || after.head_oid != self.head_oid {
             return Err("review-only step modified git HEAD".to_owned());
         }
-        if after.refs != self.refs {
-            return Err("review-only step modified git refs".to_owned());
+        if after.worktree_config != self.worktree_config
+            || after.info_exclude != self.info_exclude
+            || after.hooks != self.hooks
+        {
+            return Err("review-only step modified git metadata".to_owned());
         }
-        if after.status != self.status {
+        if after.status != self.status
+            || after.worktree_diff != self.worktree_diff
+            || after.cached_diff != self.cached_diff
+            || after.untracked != self.untracked
+        {
             return Err("review-only step modified files in the repository worktree".to_owned());
         }
         Ok(())
@@ -1506,24 +1713,14 @@ impl ReviewWorktreeSnapshot {
                 head_path.display()
             )
         })?;
-        let mut refs_git = Git::at(&found.top, "for-each-ref");
-        refs_git.arg("--format=%(refname) %(objectname)");
-        let refs = refs_git
-            .run(LIMIT)
-            .map_err(|error| {
-                format!(
-                    "git for-each-ref in {} could not be run: {error}",
-                    found.top.display()
-                )
-            })?
-            .answer()
-            .map_err(|why| format!("git for-each-ref in {}: {why}", found.top.display()))?;
+        let head_oid = capture_optional_head_oid(&found.top)?;
+        let tree_ref = if head_oid.is_some() {
+            "HEAD"
+        } else {
+            EMPTY_TREE
+        };
         let mut status_git = Git::at(&found.top, "status");
-        status_git.args([
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules",
-        ]);
+        status_git.args(["--porcelain", "-z", "--untracked-files=all"]);
         let status = status_git
             .run(LIMIT)
             .map_err(|error| {
@@ -1534,11 +1731,23 @@ impl ReviewWorktreeSnapshot {
             })?
             .answer()
             .map_err(|why| format!("git status in {}: {why}", found.top.display()))?;
+        let worktree_diff = capture_diff_index_hash(&found.top, tree_ref, false)?;
+        let cached_diff = capture_diff_index_hash(&found.top, tree_ref, true)?;
+        let untracked = capture_untracked_fingerprints(found.top.as_path(), &status)?;
+        let worktree_config = read_optional_file(found.own.join("config.worktree").as_path())?;
+        let info_exclude = read_optional_file(found.common.join("info").join("exclude").as_path())?;
+        let hooks = capture_hooks(found.common.join("hooks").as_path())?;
         Ok(Self {
             top: found.top.as_path().to_path_buf(),
             head_file,
-            refs,
+            head_oid,
             status,
+            worktree_diff,
+            cached_diff,
+            untracked,
+            worktree_config,
+            info_exclude,
+            hooks,
         })
     }
 }

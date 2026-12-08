@@ -109,10 +109,86 @@
     "--no-merged",
     "--points-at",
     "--format",
-    "--sort",
+    "--sort"
+  ],
+  "gitBranchReadonlyInlineValueFlags": [
     "--color",
     "--column",
     "--abbrev"
+  ],
+  "gitConfigReadonlyActionFlags": [
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--get-urlmatch",
+    "--list",
+    "-l"
+  ],
+  "gitConfigReadonlySubcommands": [
+    "get",
+    "list"
+  ],
+  "gitConfigReadonlyBareFlags": [
+    "--local",
+    "--global",
+    "--system",
+    "--worktree",
+    "--includes",
+    "--no-includes",
+    "-z",
+    "--null",
+    "--name-only",
+    "--no-name-only",
+    "--show-origin",
+    "--no-show-origin",
+    "--show-scope",
+    "--no-show-scope",
+    "--show-names",
+    "--no-show-names",
+    "--bool",
+    "--int",
+    "--bool-or-int",
+    "--bool-or-str",
+    "--path",
+    "--expiry-date",
+    "--fixed-value",
+    "--no-fixed-value",
+    "--all",
+    "--regexp"
+  ],
+  "gitConfigReadonlyValueFlags": [
+    "-t",
+    "--type",
+    "--default",
+    "--value",
+    "--url",
+    "--blob"
+  ],
+  "gitDangerousEnvVars": [
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PROXY_COMMAND",
+    "GIT_UPLOAD_PACK",
+    "SSH_ASKPASS",
+    "GH_BROWSER",
+    "BROWSER",
+    "PAGER"
+  ],
+  "gitDangerousEnvPrefixes": [
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_"
   ],
   "gitHashObjectReadonlyBareFlags": [
     "--stdin",
@@ -137,7 +213,6 @@
     "workflow": ["list", "view"]
   },
   "ghApiReadonlyBoolFlags": [
-    "-h",
     "--help",
     "-i",
     "--include",
