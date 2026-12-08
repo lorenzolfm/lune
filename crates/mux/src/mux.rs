@@ -1669,13 +1669,13 @@ pub(crate) mod tests {
         let reserved = reserve_untracked(mux);
         let key = reserved.key();
         let pid = ProcessId::new(key.id.said()).expect("terminal id is a valid test pid");
-        let (control, placing, stand_in) = wake.terminal(size());
+        let (control, placing, stand_in, placement) = wake.terminal(size());
         let terminal = Terminal::running(key.made, tag(), size(), cwd("/"), pid, ends, control);
         let placed = reserved
             .place(Ok((terminal, placing)))
             .expect("stand-in terminal places into live mux");
         assert_eq!(placed, key);
-        assert_eq!(stand_in.take_placed(), PlacedState::Signalled);
+        assert_eq!(placement.take(), PlacedState::Signalled);
         assert!(!stand_in.is_closed());
         (key, stand_in)
     }

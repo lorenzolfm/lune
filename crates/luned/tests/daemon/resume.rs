@@ -4,6 +4,9 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use lune_domain::projects::Opens;
+use lune_protocol::program_resume::{
+    ResumeCwd, ResumeCwdSource, ResumePersistence as ParsedPersistence,
+};
 use lune_waits::{Patience, eventually};
 use luned::api::change_projects_request::{AddProject, Change, CloseView, ReviveView};
 use luned::api::show_request::{self, Event, Hello, Size, open};
@@ -782,15 +785,15 @@ command = ["nvim", "-S", { under = "~/sessions" }]
     }
 }
 
-fn explicit_cwd(record: &api::ResumeRecordInfo) -> Option<&str> {
-    match &record.cwd {
-        Some(api::resume_record_info::Cwd::ExplicitCwd(dir)) => {
-            assert_ne!(dir, "");
-            assert!(Path::new(dir).is_absolute());
-            Some(dir.as_str())
-        }
-        Some(api::resume_record_info::Cwd::InferredCwd(_)) | None => None,
+fn explicit_cwd(record: &api::ResumeRecordInfo) -> Option<ResumeCwd> {
+    match ResumeCwdSource::of_daemon(record.cwd.as_ref()).expect("daemon sends valid resume cwd") {
+        Some(ResumeCwdSource::Explicit(dir)) => Some(dir),
+        Some(ResumeCwdSource::Inferred(_)) | None => None,
     }
+}
+
+fn parsed_persistence(record: &api::ResumeRecordInfo) -> ParsedPersistence {
+    ParsedPersistence::of_daemon(record.persistence).expect("daemon sends valid resume persistence")
 }
 
 #[test]
@@ -825,8 +828,8 @@ fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
                 .records
                 .first()
                 .filter(|r| {
-                    r.persistence() == ResumePersistence::Saved
-                        && explicit_cwd(r) == Some(expected_cwd)
+                    parsed_persistence(r) == ParsedPersistence::Saved
+                        && explicit_cwd(r).as_ref().map(ResumeCwd::as_str) == Some(expected_cwd)
                 })
                 .map(|_| ())
         });
@@ -872,8 +875,8 @@ fn missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure() {
                 .records
                 .first()
                 .filter(|r| {
-                    r.persistence() == ResumePersistence::Saved
-                        && explicit_cwd(r) == Some(expected_cwd)
+                    parsed_persistence(r) == ParsedPersistence::Saved
+                        && explicit_cwd(r).as_ref().map(ResumeCwd::as_str) == Some(expected_cwd)
                 })
                 .map(|_| ())
         });

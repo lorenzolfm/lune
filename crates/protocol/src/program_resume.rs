@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mux::v1 as mux;
 use crate::program_status::is_invisible_formatting;
+use crate::v1;
 
 pub const OSC_PREFIX: &[u8] = b"7577;";
 
@@ -407,6 +408,89 @@ impl ProcessPlacement {
             }
         }
     }
+
+    #[must_use]
+    pub const fn to_daemon(self) -> v1::ResumePlacement {
+        match self {
+            ProcessPlacement::Root => v1::ResumePlacement::Root,
+            ProcessPlacement::ShellHosted => v1::ResumePlacement::ShellHosted,
+            ProcessPlacement::Wrapped => v1::ResumePlacement::Wrapped,
+        }
+    }
+
+    pub fn of_daemon(raw: i32) -> Result<Self, String> {
+        match v1::ResumePlacement::try_from(raw) {
+            Ok(v1::ResumePlacement::Root) => Ok(ProcessPlacement::Root),
+            Ok(v1::ResumePlacement::ShellHosted) => Ok(ProcessPlacement::ShellHosted),
+            Ok(v1::ResumePlacement::Wrapped) => Ok(ProcessPlacement::Wrapped),
+            Ok(v1::ResumePlacement::Unspecified) | Err(_) => {
+                Err("resume record has unspecified placement".to_owned())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeSource {
+    Osc7577,
+    Synthesized,
+}
+
+impl ResumeSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ResumeSource::Osc7577 => "osc7577",
+            ResumeSource::Synthesized => "synthesized",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_daemon(self) -> v1::ResumeRecordSource {
+        match self {
+            ResumeSource::Osc7577 => v1::ResumeRecordSource::Osc7577,
+            ResumeSource::Synthesized => v1::ResumeRecordSource::Synthesized,
+        }
+    }
+
+    pub fn of_daemon(raw: i32) -> Result<Self, String> {
+        match v1::ResumeRecordSource::try_from(raw) {
+            Ok(v1::ResumeRecordSource::Osc7577) => Ok(ResumeSource::Osc7577),
+            Ok(v1::ResumeRecordSource::Synthesized) => Ok(ResumeSource::Synthesized),
+            Ok(v1::ResumeRecordSource::Unspecified) | Err(_) => {
+                Err("resume record has unspecified source".to_owned())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumePersistence {
+    Unsaved,
+    Saved,
+    Tried,
+}
+
+impl ResumePersistence {
+    #[must_use]
+    pub const fn to_daemon(self) -> v1::ResumePersistence {
+        match self {
+            ResumePersistence::Unsaved => v1::ResumePersistence::Unsaved,
+            ResumePersistence::Saved => v1::ResumePersistence::Saved,
+            ResumePersistence::Tried => v1::ResumePersistence::Tried,
+        }
+    }
+
+    pub fn of_daemon(raw: i32) -> Result<Self, String> {
+        match v1::ResumePersistence::try_from(raw) {
+            Ok(v1::ResumePersistence::Unsaved) => Ok(ResumePersistence::Unsaved),
+            Ok(v1::ResumePersistence::Saved) => Ok(ResumePersistence::Saved),
+            Ok(v1::ResumePersistence::Tried) => Ok(ResumePersistence::Tried),
+            Ok(v1::ResumePersistence::Unspecified) | Err(_) => {
+                Err("resume record has unspecified persistence".to_owned())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -591,6 +675,30 @@ impl ResumeCwdSource {
     #[must_use]
     pub const fn is_explicit(&self) -> bool {
         matches!(self, ResumeCwdSource::Explicit(_))
+    }
+
+    #[must_use]
+    pub fn to_daemon(&self) -> v1::resume_record_info::Cwd {
+        match self {
+            ResumeCwdSource::Explicit(dir) => {
+                v1::resume_record_info::Cwd::ExplicitCwd(dir.as_str().to_owned())
+            }
+            ResumeCwdSource::Inferred(dir) => {
+                v1::resume_record_info::Cwd::InferredCwd(dir.as_str().to_owned())
+            }
+        }
+    }
+
+    pub fn of_daemon(raw: Option<&v1::resume_record_info::Cwd>) -> Result<Option<Self>, String> {
+        match raw {
+            Some(v1::resume_record_info::Cwd::ExplicitCwd(dir)) => {
+                Ok(Some(ResumeCwdSource::Explicit(ResumeCwd::parse(dir)?)))
+            }
+            Some(v1::resume_record_info::Cwd::InferredCwd(dir)) => {
+                Ok(Some(ResumeCwdSource::Inferred(ResumeCwd::parse(dir)?)))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -2000,6 +2108,66 @@ mod tests {
                 is_shell_ancestor(name, Some(exe), Some(&own(words)), is_root),
                 "{words:?} (root={is_root}) should be treated as shell"
             );
+        }
+    }
+
+    #[test]
+    fn daemon_resume_enums_and_cwd_round_trip_and_reject_invalid_values() {
+        for placement in [
+            ProcessPlacement::Root,
+            ProcessPlacement::ShellHosted,
+            ProcessPlacement::Wrapped,
+        ] {
+            assert_eq!(
+                ProcessPlacement::of_daemon(placement.to_daemon().into()),
+                Ok(placement)
+            );
+        }
+        assert!(ProcessPlacement::of_daemon(v1::ResumePlacement::Unspecified.into()).is_err());
+        assert!(ProcessPlacement::of_daemon(99).is_err());
+
+        for source in [ResumeSource::Osc7577, ResumeSource::Synthesized] {
+            assert_eq!(
+                ResumeSource::of_daemon(source.to_daemon().into()),
+                Ok(source)
+            );
+        }
+        assert!(ResumeSource::of_daemon(v1::ResumeRecordSource::Unspecified.into()).is_err());
+        assert!(ResumeSource::of_daemon(99).is_err());
+
+        for persistence in [
+            ResumePersistence::Unsaved,
+            ResumePersistence::Saved,
+            ResumePersistence::Tried,
+        ] {
+            assert_eq!(
+                ResumePersistence::of_daemon(persistence.to_daemon().into()),
+                Ok(persistence)
+            );
+        }
+        assert!(ResumePersistence::of_daemon(v1::ResumePersistence::Unspecified.into()).is_err());
+        assert!(ResumePersistence::of_daemon(99).is_err());
+
+        let explicit = ResumeCwdSource::Explicit(ResumeCwd::parse("/tmp/work").unwrap());
+        let wire_explicit = explicit.to_daemon();
+        assert_eq!(
+            ResumeCwdSource::of_daemon(Some(&wire_explicit)),
+            Ok(Some(explicit))
+        );
+        let inferred = ResumeCwdSource::Inferred(ResumeCwd::parse("/tmp/inferred").unwrap());
+        let wire_inferred = inferred.to_daemon();
+        assert_eq!(
+            ResumeCwdSource::of_daemon(Some(&wire_inferred)),
+            Ok(Some(inferred))
+        );
+        assert_eq!(ResumeCwdSource::of_daemon(None), Ok(None));
+
+        for bad in [
+            v1::resume_record_info::Cwd::ExplicitCwd(String::new()),
+            v1::resume_record_info::Cwd::ExplicitCwd("relative/dir".to_owned()),
+            v1::resume_record_info::Cwd::InferredCwd("/tmp/bad\nline".to_owned()),
+        ] {
+            assert!(ResumeCwdSource::of_daemon(Some(&bad)).is_err());
         }
     }
 }

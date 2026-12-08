@@ -2263,7 +2263,10 @@ impl StandInWake {
         Self(Wake(Arc::new(wake)))
     }
 
-    pub(crate) fn terminal(&self, size: Size) -> (TerminalControl, Placing, StandIn) {
+    pub(crate) fn terminal(
+        &self,
+        size: Size,
+    ) -> (TerminalControl, Placing, StandIn, StandInPlacement) {
         let (to, _inbox) = mpsc::channel(MESSAGES_MAX);
         let (placing, placed) = std_mpsc::sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
@@ -2279,15 +2282,29 @@ impl StandInWake {
             closed: Arc::clone(&closed),
             wanted,
         };
-        let stand_in = StandIn {
-            to,
-            closed,
-            wants,
-            placed,
-        };
+        let stand_in = StandIn { to, closed, wants };
         assert!(!stand_in.is_closed());
         assert!(stand_in.matches_sender(&control.sender()));
-        (control, Placing(placing), stand_in)
+        (
+            control,
+            Placing(placing),
+            stand_in,
+            StandInPlacement(placed),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StandInPlacement(std_mpsc::Receiver<()>);
+
+#[cfg(test)]
+impl StandInPlacement {
+    pub(crate) fn take(self) -> PlacedState {
+        match self.0.try_recv() {
+            Ok(()) => PlacedState::Signalled,
+            Err(std_mpsc::TryRecvError::Disconnected) => PlacedState::Dropped,
+            Err(std_mpsc::TryRecvError::Empty) => PlacedState::Waiting,
+        }
     }
 }
 
@@ -2296,7 +2313,6 @@ pub(crate) struct StandIn {
     to: mpsc::Sender<ToTerminal>,
     closed: Arc<AtomicBool>,
     wants: watch::Receiver<Wanted>,
-    placed: std_mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
@@ -2311,13 +2327,5 @@ impl StandIn {
 
     pub(crate) fn matches_sender(&self, sender: &TerminalSender) -> bool {
         self.to.same_channel(&sender.to)
-    }
-
-    pub(crate) fn take_placed(&self) -> PlacedState {
-        match self.placed.try_recv() {
-            Ok(()) => PlacedState::Signalled,
-            Err(std_mpsc::TryRecvError::Disconnected) => PlacedState::Dropped,
-            Err(std_mpsc::TryRecvError::Empty) => PlacedState::Waiting,
-        }
     }
 }
