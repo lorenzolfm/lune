@@ -6,6 +6,7 @@ pub mod agent_status;
 pub mod clipboard;
 pub mod diff;
 pub mod env;
+pub mod forwards;
 pub mod git;
 pub mod github;
 pub mod grapheme;

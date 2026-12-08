@@ -292,6 +292,54 @@ pub enum Command {
     },
     Flows(BTreeMap<WorktreeId, api::FlowSummary>),
     AttachFlows(SyncSender<crate::flows::Command>),
+    Forwards(ForwardsSnapshot),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ForwardsRevision(std::num::NonZeroU64);
+
+impl ForwardsRevision {
+    #[must_use]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match std::num::NonZeroU64::new(raw) {
+            Some(revision) => Some(Self(revision)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub fn next(previous: Option<Self>) -> Self {
+        let next = previous
+            .map_or(0, |revision| revision.0.get())
+            .checked_add(1)
+            .expect("forwards revision never overflows u64");
+        Self(std::num::NonZeroU64::new(next).expect("incremented revision is non-zero"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardsSnapshot {
+    revision: ForwardsRevision,
+    forwards: Vec<crate::forwards::ForwardEntry>,
+}
+
+impl ForwardsSnapshot {
+    #[must_use]
+    pub fn new(revision: ForwardsRevision, forwards: Vec<crate::forwards::ForwardEntry>) -> Self {
+        assert!(forwards.len() <= lune_protocol::forwards::FORWARDS_MAX);
+        Self { revision, forwards }
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> ForwardsRevision {
+        self.revision
+    }
+
+    #[must_use]
+    pub fn into_forwards(self) -> Vec<crate::forwards::ForwardEntry> {
+        assert!(self.forwards.len() <= lune_protocol::forwards::FORWARDS_MAX);
+        self.forwards
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +369,7 @@ impl Local {
         remotes: Vec<api::Remote>,
         unread_hosts: Option<u32>,
         machine: Option<MachineId>,
+        forwards: Vec<api::ActiveForward>,
     ) -> api::Host {
         api::Host {
             id: MachineId::told(machine),
@@ -337,6 +386,7 @@ impl Local {
             projects: Some(api::Projects {
                 held: Some(self.projects.clone()),
             }),
+            forwards,
         }
     }
 
@@ -363,6 +413,7 @@ pub struct AllSnapshot {
     version: HostVersion,
     local: Arc<Local>,
     remotes: Remotes,
+    forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
 }
 
 impl AllSnapshot {
@@ -374,8 +425,18 @@ impl AllSnapshot {
     #[must_use]
     pub fn to_api(&self, machine: Option<MachineId>) -> api::Host {
         let (remotes, unread_hosts) = self.remotes.to_api();
-        self.local
-            .to_api(self.version.to_api(), remotes, Some(unread_hosts), machine)
+        let forwards = self
+            .forwards
+            .iter()
+            .map(crate::forwards::ForwardEntry::to_api)
+            .collect();
+        self.local.to_api(
+            self.version.to_api(),
+            remotes,
+            Some(unread_hosts),
+            machine,
+            forwards,
+        )
     }
 }
 
@@ -403,8 +464,13 @@ impl LocalSnapshot {
 
     #[must_use]
     pub fn to_legacy_api(&self, machine: Option<MachineId>) -> api::Host {
-        self.local
-            .to_api(self.version.to_legacy_api(), Vec::new(), None, machine)
+        self.local.to_api(
+            self.version.to_legacy_api(),
+            Vec::new(),
+            None,
+            machine,
+            Vec::new(),
+        )
     }
 }
 
@@ -757,6 +823,8 @@ struct Known {
     sayings: Sayings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
+    forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
+    forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
 }
@@ -808,6 +876,8 @@ impl Known {
             sayings: Sayings::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
+            forwards: Arc::new(Vec::new()),
+            forwards_revision: None,
             told_revision: None,
             told_sessions: BTreeMap::new(),
         };
@@ -1056,6 +1126,20 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.told_revision = None;
                 known.told_sessions.clear();
                 known.notify_flows();
+                continue;
+            }
+            Command::Forwards(now) => {
+                if known
+                    .forwards_revision
+                    .is_none_or(|seen| now.revision() > seen)
+                {
+                    known.forwards_revision = Some(now.revision());
+                    let forwards = now.into_forwards();
+                    if *known.forwards != forwards {
+                        known.forwards = Arc::new(forwards);
+                        known.publish_remotes();
+                    }
+                }
                 continue;
             }
         }
@@ -1718,6 +1802,7 @@ impl Known {
             version: self.versions.all(),
             local: Arc::clone(&self.local),
             remotes: self.remotes.snapshot(),
+            forwards: Arc::clone(&self.forwards),
         }
     }
 
@@ -3674,5 +3759,50 @@ mod tests {
         let (_, _, cached) = resolve_osc_process(&mut cache, &mut troubles, key(1), &terminal, pid)
             .expect("cached OSC agent running at / must stay visible");
         assert_eq!(cached, Cwd::Root);
+    }
+
+    #[test]
+    fn forwards_snapshot_ignores_out_of_order_stale_revisions() {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let entry = crate::forwards::ForwardEntry {
+            id: lune_protocol::forwards::ForwardId::new(1).unwrap(),
+            destination: "vps".parse().unwrap(),
+            bind_address: lune_protocol::forwards::BindAddress::localhost(),
+            local_port: lune_protocol::forwards::Port::new(3000).unwrap(),
+            remote_host: lune_protocol::forwards::RemoteHost::localhost(),
+            remote_port: lune_protocol::forwards::Port::new(3000).unwrap(),
+            process_name: None,
+            terminal: None,
+        };
+        core.send(Command::Forwards(ForwardsSnapshot::new(
+            ForwardsRevision::new(2).unwrap(),
+            Vec::new(),
+        )))
+        .unwrap();
+        core.send(Command::Forwards(ForwardsSnapshot::new(
+            ForwardsRevision::new(1).unwrap(),
+            vec![entry.clone()],
+        )))
+        .unwrap();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
+        assert_eq!(
+            host.forwards.len(),
+            0,
+            "stale revision 1 must not overwrite revision 2"
+        );
+
+        core.send(Command::Forwards(ForwardsSnapshot::new(
+            ForwardsRevision::new(3).unwrap(),
+            vec![entry],
+        )))
+        .unwrap();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
+        assert_eq!(host.forwards.len(), 1);
     }
 }

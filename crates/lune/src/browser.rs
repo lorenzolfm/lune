@@ -6,6 +6,7 @@ use std::process::Child;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use lune_protocol::forwards::ForwardUrl;
 use lune_protocol::said::Said;
 
 use crate::desktop;
@@ -34,6 +35,19 @@ impl Browser {
             return Err(why.to_owned());
         }
         self.open_with(Command::new(OPENER), &link.url(), events, now)
+    }
+
+    pub fn open_forward(
+        &mut self,
+        url: &ForwardUrl,
+        events: &Events,
+        now: Instant,
+    ) -> Result<(), String> {
+        if desktop::elsewhere() {
+            let why = "lune runs over ssh, far from your browser: Ctrl+y copies the URL";
+            return Err(why.to_owned());
+        }
+        self.open_with(Command::new(OPENER), url.as_str(), events, now)
     }
 
     fn open_with(

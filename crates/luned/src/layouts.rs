@@ -25,6 +25,7 @@ use lune_domain::projects::{
 use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, ViewId};
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
 use lune_protocol::env::MuxEnv;
+use lune_protocol::forwards::SafeLabel;
 use lune_protocol::program_resume::{
     ReportedAt, ResumeArgv, ResumeCwdSource, ResumeRecord, ShellKind, TerminalResumes,
     escape_for_display,
@@ -219,6 +220,18 @@ pub enum Command {
         view: ViewId,
         answer: oneshot::Sender<bool>,
     },
+    RunningTerminals {
+        answer: oneshot::Sender<Vec<RunningTerminal>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningTerminal {
+    pub key: TerminalKey,
+    pub root_pid: crate::process::AgentPid,
+    pub project_name: Option<SafeLabel>,
+    pub worktree_name: Option<SafeLabel>,
+    pub terminal_name: Option<SafeLabel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1562,6 +1575,9 @@ impl Layouts {
             }
             Command::StepRunning { view, answer } => {
                 let _ = answer.send(self.step_running(view));
+            }
+            Command::RunningTerminals { answer } => {
+                let _ = answer.send(self.running_terminals());
             }
             Command::Rooted { root, listed } => {
                 let rooted = Change::Rooted {
@@ -3008,6 +3024,83 @@ impl Layouts {
             env,
         };
         self.spawned_runs(terminal, &cwd, runs, inner)
+    }
+
+    fn running_terminals(&self) -> Vec<RunningTerminal> {
+        #[derive(Default)]
+        struct Labels {
+            project: Option<SafeLabel>,
+            worktree: Option<SafeLabel>,
+            terminal: Option<SafeLabel>,
+        }
+        let mut selected: Vec<(TerminalKey, crate::process::AgentPid)> =
+            Vec::with_capacity(self.listed.len().min(crate::ports::TERMINALS_SCAN_MAX));
+        for (&key, listed) in self.listed.iter().take(VIEWS_MAX) {
+            if selected.len() >= crate::ports::TERMINALS_SCAN_MAX {
+                break;
+            }
+            let Is::Running { root, .. } = &listed.is else {
+                continue;
+            };
+            selected.push((key, *root));
+        }
+        assert!(selected.len() <= crate::ports::TERMINALS_SCAN_MAX);
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let mut by_key: BTreeMap<TerminalKey, Labels> = BTreeMap::new();
+        if let Some(projects) = self.store.projects() {
+            for (terminal_view, known) in self.known.iter().take(VIEWS_MAX) {
+                if !selected.iter().any(|(key, _)| *key == known.key) {
+                    continue;
+                }
+                let Some((worktree, held)) = projects.holding_terminal(terminal_view.view()) else {
+                    continue;
+                };
+                let (project_name, worktree_name) = match projects.find(worktree.id()) {
+                    Some((project, found)) => {
+                        let worktree_label = found
+                            .renamed()
+                            .and_then(|name| SafeLabel::clean(name.as_str()))
+                            .or_else(|| {
+                                project
+                                    .folder(found.id())
+                                    .and_then(|dir| SafeLabel::clean(dir.last()))
+                            });
+                        (SafeLabel::clean(project.name().as_str()), worktree_label)
+                    }
+                    None => (
+                        None,
+                        worktree
+                            .renamed()
+                            .and_then(|name| SafeLabel::clean(name.as_str())),
+                    ),
+                };
+                let terminal_name = held.name().and_then(|name| SafeLabel::clean(name.as_str()));
+                by_key.insert(
+                    known.key,
+                    Labels {
+                        project: project_name,
+                        worktree: worktree_name,
+                        terminal: terminal_name,
+                    },
+                );
+            }
+        }
+        assert!(by_key.len() <= selected.len());
+        let mut out = Vec::with_capacity(selected.len());
+        for (key, root_pid) in selected {
+            let labels = by_key.remove(&key).unwrap_or_default();
+            out.push(RunningTerminal {
+                key,
+                root_pid,
+                project_name: labels.project,
+                worktree_name: labels.worktree,
+                terminal_name: labels.terminal,
+            });
+        }
+        assert!(out.len() <= crate::ports::TERMINALS_SCAN_MAX);
+        out
     }
 
     fn step_running(&self, view: ViewId) -> bool {

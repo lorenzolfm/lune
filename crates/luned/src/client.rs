@@ -816,6 +816,50 @@ impl Shared {
         .await
     }
 
+    pub async fn list_listening_ports(
+        &self,
+        answer: Answer,
+        request: api::ListListeningPortsRequest,
+    ) -> Result<api::ListListeningPortsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_listening_ports(request).await
+        })
+        .await
+    }
+
+    pub async fn open_forward(
+        &self,
+        answer: Answer,
+        request: api::OpenForwardRequest,
+    ) -> Result<api::OpenForwardResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.open_forward(request).await
+        })
+        .await
+    }
+
+    pub async fn close_forward(
+        &self,
+        answer: Answer,
+        request: api::CloseForwardRequest,
+    ) -> Result<api::CloseForwardResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.close_forward(request).await
+        })
+        .await
+    }
+
+    pub async fn list_forwards(
+        &self,
+        answer: Answer,
+        request: api::ListForwardsRequest,
+    ) -> Result<api::ListForwardsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_forwards(request).await
+        })
+        .await
+    }
+
     pub async fn list_skills(
         &self,
         answer: Answer,
@@ -2011,6 +2055,8 @@ mod tests {
         type ReadDiffStream = Pin<Box<dyn Stream<Item = Result<ReadDiffResponse, Status>> + Send>>;
         type RebaseStream = Pin<Box<dyn Stream<Item = Result<RebaseResponse, Status>> + Send>>;
         type ShowStream = Pin<Box<dyn Stream<Item = Result<ShowResponse, Status>> + Send>>;
+        type TunnelStream =
+            Pin<Box<dyn Stream<Item = Result<api::TunnelFromServer, Status>> + Send>>;
 
         async fn info(&self, _: GrpcRequest<()>) -> Result<GrpcResponse<InfoResponse>, Status> {
             self.infos.fetch_add(1, Ordering::Relaxed);
@@ -2361,6 +2407,41 @@ mod tests {
             &self,
             _: GrpcRequest<api::HardwareRequest>,
         ) -> Result<GrpcResponse<api::HardwareResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_listening_ports(
+            &self,
+            _: GrpcRequest<api::ListListeningPortsRequest>,
+        ) -> Result<GrpcResponse<api::ListListeningPortsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn open_forward(
+            &self,
+            _: GrpcRequest<api::OpenForwardRequest>,
+        ) -> Result<GrpcResponse<api::OpenForwardResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn close_forward(
+            &self,
+            _: GrpcRequest<api::CloseForwardRequest>,
+        ) -> Result<GrpcResponse<api::CloseForwardResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_forwards(
+            &self,
+            _: GrpcRequest<api::ListForwardsRequest>,
+        ) -> Result<GrpcResponse<api::ListForwardsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn tunnel(
+            &self,
+            _: GrpcRequest<Streaming<api::TunnelFromClient>>,
+        ) -> Result<GrpcResponse<Self::TunnelStream>, Status> {
             Err(unserved())
         }
     }

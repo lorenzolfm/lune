@@ -1068,6 +1068,43 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in reads no hardware"))
     }
 
+    async fn list_listening_ports(
+        &self,
+        _: Request<api::ListListeningPortsRequest>,
+    ) -> Result<Response<api::ListListeningPortsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no ports"))
+    }
+
+    async fn open_forward(
+        &self,
+        _: Request<api::OpenForwardRequest>,
+    ) -> Result<Response<api::OpenForwardResponse>, Status> {
+        Err(Status::unimplemented("a stand-in opens no forward"))
+    }
+
+    async fn close_forward(
+        &self,
+        _: Request<api::CloseForwardRequest>,
+    ) -> Result<Response<api::CloseForwardResponse>, Status> {
+        Err(Status::unimplemented("a stand-in closes no forward"))
+    }
+
+    async fn list_forwards(
+        &self,
+        _: Request<api::ListForwardsRequest>,
+    ) -> Result<Response<api::ListForwardsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no forwards"))
+    }
+
+    type TunnelStream = tokio_stream::Empty<Result<api::TunnelFromServer, Status>>;
+
+    async fn tunnel(
+        &self,
+        _: Request<Streaming<api::TunnelFromClient>>,
+    ) -> Result<Response<Self::TunnelStream>, Status> {
+        Err(Status::unimplemented("a stand-in tunnels nothing"))
+    }
+
     type PrunesStream = tokio_stream::Empty<Result<PrunesResponse, Status>>;
 
     async fn prunes(

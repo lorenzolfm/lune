@@ -47,6 +47,11 @@ service Daemon {
   rpc SetFlowLimits(SetFlowLimitsRequest) returns (SetFlowLimitsResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
+  rpc ListListeningPorts(ListListeningPortsRequest) returns (ListListeningPortsResponse);
+  rpc OpenForward(OpenForwardRequest) returns (OpenForwardResponse);
+  rpc CloseForward(CloseForwardRequest) returns (CloseForwardResponse);
+  rpc ListForwards(ListForwardsRequest) returns (ListForwardsResponse);
+  rpc Tunnel(stream TunnelFromClient) returns (stream TunnelFromServer);
 }
 
 message On {
@@ -369,6 +374,7 @@ message Host {
   Projects projects = 10;
   fixed64 id = 11;
   repeated Issue issues = 12;
+  repeated ActiveForward forwards = 13;
 }
 
 message Say {
@@ -1748,4 +1754,145 @@ message HardwareRequest {
 message HardwareResponse {
   uint32 cpu_permille = 1;
   uint32 memory_permille = 2;
+}
+
+message ListListeningPortsRequest {
+  On on = 1;
+}
+
+message ListListeningPortsResponse {
+  repeated ListeningPort ports = 1;
+}
+
+message ListeningPort {
+  uint32 port = 1;
+  string bind_address = 2;
+  uint32 pid = 3;
+  optional string process_name = 4;
+  optional TerminalKey terminal = 5;
+  optional string project_name = 6;
+  optional string worktree_name = 7;
+  optional string terminal_name = 8;
+}
+
+message ActiveForward {
+  fixed64 id = 1;
+  string destination = 2;
+  string bind_address = 3;
+  uint32 local_port = 4;
+  string remote_host = 5;
+  uint32 remote_port = 6;
+  optional string process_name = 7;
+  optional TerminalKey terminal = 8;
+}
+
+message OpenForwardRequest {
+  string destination = 1;
+  uint32 remote_port = 2;
+  optional string remote_host = 3;
+  optional uint32 local_port = 4;
+  optional string bind_address = 5;
+  optional string process_name = 6;
+  optional TerminalKey terminal = 7;
+}
+
+message OpenForwardResponse {
+  ActiveForward forward = 1;
+  bool already_open = 2;
+}
+
+message CloseForwardRequest {
+  oneof target {
+    fixed64 id = 1;
+    ByPort by_port = 2;
+    All all = 3;
+  }
+
+  message ByPort {
+    optional string destination = 1;
+    uint32 port = 2;
+  }
+
+  message All {
+    optional string destination = 1;
+  }
+}
+
+message CloseForwardResponse {
+  uint32 closed = 1;
+}
+
+message ListForwardsRequest {
+  optional string destination = 1;
+}
+
+message ListForwardsResponse {
+  repeated ActiveForward forwards = 1;
+}
+
+message TunnelFromClient {
+  oneof frame {
+    Open open = 1;
+    Data data = 2;
+    HalfClose half_close = 3;
+    Close close = 4;
+    WindowUpdate window_update = 5;
+  }
+
+  message Open {
+    fixed64 conn_id = 1;
+    string host = 2;
+    uint32 port = 3;
+  }
+
+  message Data {
+    fixed64 conn_id = 1;
+    bytes payload = 2;
+  }
+
+  message HalfClose {
+    fixed64 conn_id = 1;
+  }
+
+  message Close {
+    fixed64 conn_id = 1;
+  }
+
+  message WindowUpdate {
+    fixed64 conn_id = 1;
+    uint32 frames = 2;
+  }
+}
+
+message TunnelFromServer {
+  oneof frame {
+    Opened opened = 1;
+    Data data = 2;
+    HalfClose half_close = 3;
+    Close close = 4;
+    WindowUpdate window_update = 5;
+  }
+
+  message Opened {
+    fixed64 conn_id = 1;
+  }
+
+  message Data {
+    fixed64 conn_id = 1;
+    bytes payload = 2;
+  }
+
+  message HalfClose {
+    fixed64 conn_id = 1;
+  }
+
+  message Close {
+    fixed64 conn_id = 1;
+    optional string error = 2;
+  }
+
+  message WindowUpdate {
+    fixed64 conn_id = 1;
+    uint32 frames = 2;
+  }
 }

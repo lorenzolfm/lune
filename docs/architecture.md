@@ -183,6 +183,12 @@ while no lune shows it.
 ssh to the luned on the other side. luned watches the other luned's `Host`
 through the bridge, and core folds it into its own, so the sidebar shows every
 machine. A verb on another machine's project goes over the same bridge.
+Port forwarding (`OpenForward`, `CloseForward`, `ListForwards`,
+`ListListeningPorts`, `Tunnel`) runs over the same bridge: local luned owns the
+bound TCP listeners (and stays alive while any forward is open), multiplexing
+accepted connections over a single bidirectional `Tunnel` stream per remote
+machine. Listening ports inside remote terminals are scanned on demand when the
+picker or `lune forward ports` asks.
 
 ### The phone
 
