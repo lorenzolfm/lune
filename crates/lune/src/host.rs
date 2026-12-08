@@ -3510,9 +3510,8 @@ impl Runner {
                             | worktrees::Pulled::Opened { worktree, .. }
                             | worktrees::Pulled::Unopened { worktree, .. } => *worktree,
                         };
-                        let request = start.to_request(worktree, harness, None);
                         let started = Luned::at(&luned, &on, reach::ANSWER)
-                            .and_then(|mut client| client.start_flow(request));
+                            .and_then(|mut client| start.send(&mut client, worktree, harness));
                         if let Err(why) = started {
                             let notice = Said::new(format!(
                                 "flow: {name} was made, but no flow started: {why}"
@@ -3553,10 +3552,11 @@ impl Runner {
             }
         };
         let events = self.events.to_loop();
-        let request = start.to_request(worktree, harness, None);
+        let start = start.clone();
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.start_flow(request)
+                let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
+                start.send(&mut client, worktree, harness)
             });
             if let Err(why) = result {
                 let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
@@ -11555,6 +11555,7 @@ mod tests {
             folder: Dir::parse("/w/lune/feat").unwrap(),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: pull::Readied::Link(link),
         };
         let found = Ok(pull::Found {
@@ -11782,6 +11783,7 @@ mod tests {
             folder: Dir::parse("/w/lune").unwrap(),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
         };
         let found = Ok(pull::Found {
@@ -11822,6 +11824,7 @@ mod tests {
             folder: Dir::parse("/w/lune").unwrap(),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
         };
         let found = Ok(pull::Found {
@@ -11883,6 +11886,7 @@ mod tests {
             folder: Dir::parse("/w/lune/issue-7").unwrap(),
             branch: lune_protocol::said::Said::new("dev-docs".to_owned()),
             moved_off: true,
+            head_sha: None,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
         };
         let found = Ok(pull::Found {

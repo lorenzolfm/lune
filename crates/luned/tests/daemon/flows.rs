@@ -1115,10 +1115,10 @@ esac
     );
     let json_raw = fs::read_to_string(review_dir_1.join("review.json")).unwrap();
     let report = lune_domain::reviews::ReviewReport::parse(&json_raw).unwrap();
-    assert_eq!(report.head_sha.as_str(), head1);
-    assert_eq!(report.findings.len(), 3);
+    assert_eq!(report.head_sha().as_str(), head1);
+    assert_eq!(report.findings().len(), 3);
     assert_eq!(
-        report.findings[0].tag,
+        report.findings()[0].tag(),
         lune_domain::reviews::FindingTag::Comment
     );
 
@@ -1195,7 +1195,7 @@ esac
         &fs::read_to_string(review_dir_2.join("review.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(report2.head_sha.as_str(), head2);
+    assert_eq!(report2.head_sha().as_str(), head2);
     assert!(
         review_dir_1.join("review.json").is_file(),
         "first head's review folder stays intact"
@@ -1273,6 +1273,15 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             .then_some(status)
     });
     assert!(paused.contains("status: step failed"), "{paused}");
+    assert!(
+        !paused.contains("skip"),
+        "triage must not offer skip control: {paused}"
+    );
+    let skip_refused = lune(&owned.host, &worktree, &["flow", "skip"]);
+    assert!(
+        !skip_refused.status.success(),
+        "skipping triage must be refused"
+    );
 
     let review_json = lune_state_dir
         .join("reviews/acme/widget/42")

@@ -1193,12 +1193,16 @@ impl KeptOutput {
     }
 }
 
+struct KeptText {
+    output: KeptOutput,
+    mid_line: bool,
+}
+
 struct Renderer<W: Write> {
     out: W,
     kept: Option<KeptOutput>,
-    kept_text: Option<KeptOutput>,
+    kept_text: Option<KeptText>,
     mid_line: bool,
-    text_mid_line: bool,
     streamed_delta: bool,
     failed: Option<io::Error>,
 }
@@ -1210,7 +1214,6 @@ impl<W: Write> Renderer<W> {
             kept: None,
             kept_text: None,
             mid_line: false,
-            text_mid_line: false,
             streamed_delta: false,
             failed: None,
         }
@@ -1233,12 +1236,34 @@ impl<W: Write> Renderer<W> {
             "a step keeps its text output in one file"
         );
         match KeptOutput::create(path) {
-            Ok(kept) => self.kept_text = Some(kept),
+            Ok(output) => {
+                self.kept_text = Some(KeptText {
+                    output,
+                    mid_line: false,
+                });
+            }
             Err(error) => self.note(&format!(
                 "lune _step: the text output is not kept in {}: {error}",
                 path.display()
             )),
         }
+    }
+
+    fn discard_kept_text(&mut self, why: &str) {
+        let Some(kept) = self.kept_text.take() else {
+            return;
+        };
+        let path = kept.output.path;
+        let remove_note = match fs::remove_file(&path) {
+            Ok(()) => String::new(),
+            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(remove_error) => format!(" (cleanup failed: {remove_error})"),
+        };
+        let start = if self.mid_line { "\n" } else { "" };
+        self.show(&format!(
+            "{start}lune _step: {} {why}{remove_note}\n",
+            path.display()
+        ));
     }
 
     fn keep_text(&mut self, text: &str) {
@@ -1254,56 +1279,30 @@ impl<W: Write> Renderer<W> {
             .kept_text
             .as_mut()
             .expect("kept_text checked present")
+            .output
             .keep(&shown);
         match outcome {
             Ok(Room::Left) => {
-                if let Some(last) = shown.chars().next_back() {
-                    self.text_mid_line = last != '\n';
+                if let Some(last) = shown.chars().next_back()
+                    && let Some(kept) = self.kept_text.as_mut()
+                {
+                    kept.mid_line = last != '\n';
                 }
             }
             Ok(Room::Full) => {
-                let path = self
-                    .kept_text
-                    .take()
-                    .expect("kept_text checked present")
-                    .path;
-                self.text_mid_line = false;
-                assert!(self.kept_text.is_none());
-                let start = if self.mid_line { "\n" } else { "" };
-                self.show(&format!(
-                    "{start}lune _step: {} reached the output limit; keeping no more text\n",
-                    path.display()
-                ));
+                self.discard_kept_text("reached the output limit; discarding truncated text");
             }
             Err(error) => {
-                let path = self
-                    .kept_text
-                    .take()
-                    .expect("kept_text checked present")
-                    .path;
-                self.text_mid_line = false;
-                assert!(self.kept_text.is_none());
-                let remove_note = match fs::remove_file(&path) {
-                    Ok(()) => String::new(),
-                    Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {
-                        String::new()
-                    }
-                    Err(remove_error) => format!(" (cleanup failed: {remove_error})"),
-                };
-                let start = if self.mid_line { "\n" } else { "" };
-                self.show(&format!(
-                    "{start}lune _step: {} keeps no more text output: {error}{remove_note}\n",
-                    path.display()
-                ));
+                self.discard_kept_text(&format!("keeps no more text output: {error}"));
             }
         }
     }
 
     fn end_kept_text_line(&mut self) {
-        if self.text_mid_line {
+        if self.kept_text.as_ref().is_some_and(|kept| kept.mid_line) {
             self.keep_text("\n");
         }
-        assert!(!self.text_mid_line);
+        assert!(self.kept_text.as_ref().is_none_or(|kept| !kept.mid_line));
     }
 
     fn keep(&mut self, shown: &str) -> Option<String> {
@@ -2740,6 +2739,24 @@ mod tests {
         assert_eq!(
             kept_text,
             "## Findings\n\n- `src/lib.rs:12`: missing invariant\nAll checked.\n"
+        );
+    }
+
+    #[test]
+    fn text_out_is_discarded_when_output_exceeds_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let text_path = dir.path().join("text.md");
+        let mut terminal = Vec::new();
+        {
+            let mut renderer = Renderer::new(&mut terminal);
+            renderer.keep_text_in(&text_path);
+            let big = "a".repeat(OUTPUT_BYTES_MAX + 16);
+            renderer.block(&big);
+            renderer.finish();
+        }
+        assert!(
+            !text_path.exists(),
+            "truncated text_out must be discarded so it is not promoted as a complete report"
         );
     }
 }

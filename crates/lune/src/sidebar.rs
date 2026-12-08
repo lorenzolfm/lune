@@ -18737,6 +18737,7 @@ mod tests {
             folder,
             branch: None,
             moved_off: false,
+            head_sha: None,
             work,
         };
         let asked = Asked::Make {
@@ -18787,6 +18788,7 @@ mod tests {
             folder: directory("/w/lune/feat"),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: Readied::Link(link()),
         };
         let found = |at| Found {
@@ -19610,6 +19612,7 @@ mod tests {
                 folder: directory(folder),
                 branch,
                 moved_off,
+                head_sha: None,
                 work,
             };
             let asked = sidebar.pulled(
@@ -19664,6 +19667,7 @@ mod tests {
                 folder: directory(folder),
                 branch,
                 moved_off: true,
+                head_sha: None,
                 work,
             };
             let asked = sidebar.pulled(
@@ -19854,6 +19858,7 @@ mod tests {
                 folder,
                 branch: None,
                 moved_off: false,
+                head_sha: None,
                 work,
             };
             let asked = sidebar.pulled(
@@ -19896,6 +19901,7 @@ mod tests {
             folder: directory(folder),
             branch,
             moved_off: true,
+            head_sha: None,
             work,
         };
         let asked = sidebar.pulled(
@@ -22438,6 +22444,7 @@ mod tests {
             folder,
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: of_link,
         };
         let asked = sidebar.pulled(
@@ -22519,6 +22526,7 @@ mod tests {
             folder,
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: of_link,
         };
         let asked = sidebar.pulled(

@@ -2,6 +2,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use serde::Deserialize;
 
@@ -38,7 +39,7 @@ struct Viewed {
     head_ref_oid: String,
 }
 
-pub(super) fn to_head(dir: &Dir, link: &Link, remote: Option<&str>) -> Result<(), String> {
+pub(super) fn to_head(dir: &Dir, link: &Link, remote: Option<&str>) -> Result<GitOid, String> {
     let remote = match remote {
         Some(remote) => Some(remote.to_owned()),
         None => remote_of(dir, link)?,
@@ -47,24 +48,26 @@ pub(super) fn to_head(dir: &Dir, link: &Link, remote: Option<&str>) -> Result<()
         base_ref_name: base,
         head_ref_oid: head,
     } = viewed(link)?;
+    let head_oid = GitOid::parse(head.trim())
+        .map_err(|why| format!("gh pr view returned invalid headRefOid: {why}"))?;
     if let Some(remote) = remote {
         fetch(dir, &remote, &base, MAKING)?;
     }
-    if here(dir)? == head {
-        return Ok(());
+    if here(dir)? == head_oid.as_str() {
+        return Ok(head_oid);
     }
     let top = top(dir)?;
     follow(&top)?;
     let here = here(&top)?;
-    if here != head {
+    if here != head_oid.as_str() {
         return Err(format!(
-            "it followed its upstream branch to {here}, and the head of {link} is {head}"
+            "it followed its upstream branch to {here}, and the head of {link} is {head_oid}"
         ));
     }
     if !dir.as_path().is_dir() {
         return Err("the worktree moved, and where it went has no such directory".to_owned());
     }
-    Ok(())
+    Ok(head_oid)
 }
 
 fn remote_of(dir: &Dir, link: &Link) -> Result<Option<String>, String> {

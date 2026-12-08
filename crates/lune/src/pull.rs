@@ -239,6 +239,7 @@ mod tests {
             folder,
             branch: None,
             moved_off: false,
+            head_sha: None,
             work,
         }
     }

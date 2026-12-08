@@ -5,13 +5,13 @@ use std::process::ExitCode;
 
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows;
+use lune_domain::flows::{self, GitOid};
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::{FlowRow, Project};
-use lune_protocol::github::PullPage;
+use lune_protocol::github::GitHubPullPage;
 use luned::api::{
     ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
-    SetFlowLimitsRequest, StartFlowRequest,
+    SetFlowLimitsRequest,
 };
 
 use crate::agents;
@@ -234,23 +234,32 @@ pub enum FlowStart {
         prompt: Option<String>,
     },
     Review {
-        pr: PullPage,
+        pr: Box<GitHubPullPage>,
+        expected_head: Option<GitOid>,
     },
 }
 
 impl FlowStart {
-    #[must_use]
-    pub fn to_request(
+    pub fn send(
         &self,
+        client: &mut Luned,
         worktree: WorktreeId,
         harness: FlowHarness,
-        flow_name: Option<String>,
-    ) -> StartFlowRequest {
+    ) -> Result<Option<FlowSummary>, String> {
         match self {
             FlowStart::Ship { mode, prompt } => {
-                flows::start_request(worktree, *mode, harness, flow_name, prompt.clone())
+                let request = flows::start_request(worktree, *mode, harness, None, prompt.clone());
+                client.start_flow(request)
             }
-            FlowStart::Review { pr } => flows::start_review_request(worktree, harness, pr),
+            FlowStart::Review { pr, expected_head } => {
+                let request = flows::start_review_request(
+                    worktree,
+                    harness,
+                    pr.as_ref(),
+                    expected_head.as_ref(),
+                );
+                client.start_review_flow(request)
+            }
         }
     }
 }
@@ -271,10 +280,11 @@ pub fn start_review_on(
     folder: &Path,
     worktree: WorktreeId,
     harness: FlowHarness,
-    pr: &PullPage,
+    pr: &GitHubPullPage,
+    expected_head: Option<&GitOid>,
 ) -> Result<Option<FlowSummary>, String> {
-    let request = flows::start_review_request(worktree, harness, pr);
-    Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
+    let request = flows::start_review_request(worktree, harness, pr, expected_head);
+    Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_review_flow(request)
 }
 
 pub fn picked() -> Result<FlowHarness, String> {

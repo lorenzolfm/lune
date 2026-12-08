@@ -201,10 +201,10 @@ mod typed_link {
             Work::Link(self.0.clone())
         }
 
-        pub(super) fn pull_page(&self) -> lune_protocol::github::PullPage {
+        pub(super) fn pull_page(&self) -> lune_protocol::github::GitHubPullPage {
             self.0
                 .pull_page()
-                .expect("a PullLink always has a PullPage")
+                .expect("a PullLink always has a GitHubPullPage")
         }
     }
 }
@@ -689,7 +689,8 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
                 ))
             } else {
                 let pr = link.pull_page();
-                match flow::start_review_on(path, worktree, *harness, &pr) {
+                match flow::start_review_on(path, worktree, *harness, &pr, ready.head_sha.as_ref())
+                {
                     Ok(_) => Left::Done,
                     Err(why) => Left::Unfinished(format!("no review started on {tab}: {why}")),
                 }

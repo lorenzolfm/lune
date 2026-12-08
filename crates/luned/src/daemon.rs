@@ -67,8 +67,9 @@ use crate::api::{
     PostPullAckRequest, PostPullAckResponse, PruneRequest, PruneResponse, PrunesRequest,
     PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
     ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, WaitingRequest, WaitingResponse,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -2105,10 +2106,6 @@ impl Daemon for Host {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
-        enum ParsedStartEntry {
-            Ship(FlowEntry),
-            Review(lune_protocol::github::PullPage),
-        }
         let StartFlowRequest {
             on,
             worktree,
@@ -2130,44 +2127,13 @@ impl Daemon for Host {
             Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
         };
         let parsed_entry = match &entry {
-            Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => {
-                ParsedStartEntry::Ship(FlowEntry::Implement {
-                    prompt: prompt.clone(),
-                })
-            }
-            Some(api::start_flow_request::Entry::PullRequest(())) => {
-                ParsedStartEntry::Ship(FlowEntry::PullRequest)
-            }
-            Some(api::start_flow_request::Entry::ReviewPullRequest(raw_url)) => {
-                let pr = lune_protocol::github::PullPage::parse(raw_url)
-                    .map_err(|why| InvalidRequest::new(format!("review_pull_request: {why}")))?;
-                if !pr.is_on_github() {
-                    return Err(InvalidRequest::new(format!(
-                        "review_pull_request: only github.com pull requests are supported, not {}",
-                        pr.url()
-                    ))
-                    .into());
-                }
-                if parsed_mode != lune_domain::flows::FlowMode::Unattended {
-                    return Err(InvalidRequest::new(
-                        "mode: a pull request review flow runs unattended",
-                    )
-                    .into());
-                }
-                if let Some(name) = flow_name.as_deref()
-                    && name != lune_domain::flows::FLOW_NAME_REVIEW
-                {
-                    return Err(InvalidRequest::new(format!(
-                        "flow_name: a pull request review flow uses {:?}, not {name:?}",
-                        lune_domain::flows::FLOW_NAME_REVIEW
-                    ))
-                    .into());
-                }
-                ParsedStartEntry::Review(pr)
-            }
+            Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
+                prompt: prompt.clone(),
+            },
+            Some(api::start_flow_request::Entry::PullRequest(())) => FlowEntry::PullRequest,
             None => {
                 return Err(InvalidRequest::new(
-                    "entry: say whether the flow implements a prompt, starts from the pull request, or reviews a pull request",
+                    "entry: say whether the flow implements a prompt or starts from the pull request",
                 )
                 .into());
             }
@@ -2189,25 +2155,75 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            let flow_entry = match parsed_entry {
-                ParsedStartEntry::Ship(entry) => {
-                    flows::ops::check_start(&folder.dir, &entry)
-                        .map_err(PreconditionFailed::new)?;
-                    entry
-                }
-                ParsedStartEntry::Review(pr) => {
-                    let review = flows::ops::prepare_review_start(&folder.dir, pr)
-                        .map_err(PreconditionFailed::new)?;
-                    FlowEntry::ReviewPullRequest(review)
-                }
-            };
+            flows::ops::check_start(&folder.dir, &parsed_entry).map_err(PreconditionFailed::new)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
                 flow_name,
                 mode: parsed_mode,
                 harness: flow_harness,
-                entry: flow_entry,
+                entry: parsed_entry,
+                answer,
+            })?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(FlowStateResponse {
+            flow: Some(started),
+        }))
+    }
+
+    async fn start_review_flow(
+        &self,
+        request: Request<StartReviewFlowRequest>,
+    ) -> Result<Response<FlowStateResponse>, Status> {
+        let StartReviewFlowRequest {
+            on,
+            worktree,
+            harness,
+            pr_url,
+            expected_head_sha,
+        } = request.into_inner();
+        let worktree_id = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let parsed_harness = match api::Harness::try_from(harness) {
+            Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
+            Ok(api::Harness::Pi) => Harness::Pi,
+            Ok(api::Harness::Antigravity) => Harness::Antigravity,
+            Ok(api::Harness::Codex) => Harness::Codex,
+            Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
+        };
+        let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
+            .map_err(|why| InvalidRequest::new(format!("pr_url: {why}")))?;
+        let expected_head = expected_head_sha
+            .as_deref()
+            .map(lune_domain::flows::GitOid::parse)
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("expected_head_sha: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .start_review_flow(StartReviewFlowRequest {
+                    on: None,
+                    worktree,
+                    harness,
+                    pr_url,
+                    expected_head_sha,
+                })
+                .await;
+        }
+        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let started = blocking(move || -> Result<_, DaemonError> {
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            let review = flows::ops::prepare_review_start(&folder.dir, pr, expected_head.as_ref())
+                .map_err(PreconditionFailed::new)?;
+            let result = flows::ask(&flows, |answer| flows::Command::StartReview {
+                worktree: worktree_id,
+                folder,
+                harness: flow_harness,
+                review,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())

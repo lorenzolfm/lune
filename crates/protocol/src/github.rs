@@ -423,6 +423,18 @@ impl PullPage {
     }
 
     #[must_use]
+    pub fn on_github(repository: NameWithOwner, number: PullNumber) -> PullPage {
+        let url = format!("{HTTPS}{GITHUB}/{repository}{PULL}{}", number.get());
+        assert!(url.len() <= PULL_PAGE_BYTES_MAX);
+        PullPage {
+            url,
+            host: GITHUB.to_owned(),
+            repository,
+            number,
+        }
+    }
+
+    #[must_use]
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -455,6 +467,84 @@ impl PullPage {
     #[must_use]
     pub fn repository_key(&self) -> String {
         format!("{}/{}", unprefixed(&self.host), self.repository).to_ascii_lowercase()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubPullPage(PullPage);
+
+impl GitHubPullPage {
+    pub fn parse(url: &str) -> Result<GitHubPullPage, String> {
+        let page = PullPage::parse(url)?;
+        GitHubPullPage::from_pull_page(page)
+    }
+
+    pub fn from_pull_page(page: PullPage) -> Result<GitHubPullPage, String> {
+        if !page.is_on_github() {
+            return Err(format!(
+                "only pull requests on github.com are supported, not {}",
+                page.url()
+            ));
+        }
+        assert!(page.is_on_github());
+        Ok(GitHubPullPage(page))
+    }
+
+    #[must_use]
+    pub fn on_github(repository: NameWithOwner, number: PullNumber) -> GitHubPullPage {
+        let page = PullPage::on_github(repository, number);
+        assert!(page.is_on_github());
+        GitHubPullPage(page)
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    #[must_use]
+    pub const fn number(&self) -> PullNumber {
+        self.0.number()
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &NameWithOwner {
+        self.0.repository()
+    }
+
+    #[must_use]
+    pub fn repository_key(&self) -> String {
+        self.0.repository_key()
+    }
+
+    #[must_use]
+    pub fn as_pull_page(&self) -> &PullPage {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_pull_page(self) -> PullPage {
+        self.0
+    }
+}
+
+impl TryFrom<PullPage> for GitHubPullPage {
+    type Error = String;
+
+    fn try_from(page: PullPage) -> Result<GitHubPullPage, String> {
+        GitHubPullPage::from_pull_page(page)
+    }
+}
+
+impl From<GitHubPullPage> for PullPage {
+    fn from(page: GitHubPullPage) -> PullPage {
+        page.0
+    }
+}
+
+impl fmt::Display for GitHubPullPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.url())
     }
 }
 
@@ -1054,10 +1144,10 @@ impl<'a, T: ByDir> Parsed<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, GitHubIssuePage, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssueNumber, IssuePage,
-        IssueState, Mergeability, NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX,
-        ParsedIssues, ParsedPullRequests, PullNumber, PullPage, PullRequest, State, Verdict,
-        WorkNumber, v1,
+        Checks, GitHubIssuePage, GitHubPullPage, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue,
+        IssueNumber, IssuePage, IssueState, Mergeability, NameWithOwner, Others,
+        PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues, ParsedPullRequests, PullNumber,
+        PullPage, PullRequest, State, Verdict, WorkNumber, v1,
     };
     use crate::linear::LinearIssuePage;
 
@@ -1721,5 +1811,22 @@ mod tests {
         assert_ne!(pull.number().to_string(), issue.number().to_string());
         assert_eq!(PullNumber::of(0), None);
         assert_eq!(IssueNumber::of(0), None);
+    }
+
+    #[test]
+    fn github_pull_page_accepts_github_and_refuses_other_hosts() {
+        let parsed = GitHubPullPage::parse("https://github.com/Acme/Widget/pull/42").unwrap();
+        assert_eq!(parsed.url(), "https://github.com/Acme/Widget/pull/42");
+        assert_eq!(parsed.number(), PullNumber::of(42).unwrap());
+        assert_eq!(parsed.repository().to_string(), "Acme/Widget");
+
+        let constructed =
+            GitHubPullPage::on_github(parsed.repository().clone(), PullNumber::of(42).unwrap());
+        assert_eq!(constructed, parsed);
+
+        let ghe = PullPage::parse("https://ghe.example/acme/widget/pull/42").unwrap();
+        assert!(GitHubPullPage::from_pull_page(ghe).is_err());
+        assert!(GitHubPullPage::parse("https://ghe.example/acme/widget/pull/42").is_err());
+        assert!(GitHubPullPage::parse("https://github.com/acme/widget/issues/42").is_err());
     }
 }

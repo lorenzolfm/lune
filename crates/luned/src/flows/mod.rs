@@ -17,13 +17,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry,
-    FlowEvent, FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSpec, FlowSummary, LateView,
-    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, ReviewContext,
-    ReviewStageCheck, SessionId, StepFailure, StepLimits, StepLimitsUpdate, StepSaid,
-    TakeOverConfirmed, TakeOverOpens, TerminalExit, step_and_skill,
+    AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl,
+    FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
+    FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
+    ReviewAuditOutcomes, ReviewContext, ReviewStage, SessionId, StepFailure, StepLimits,
+    StepLimitsUpdate, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
+    step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
+use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::MuxEnv;
 use lune_protocol::github::PullPage;
 use tokio::runtime::Handle;
@@ -152,6 +154,13 @@ pub enum Command {
         entry: FlowEntry,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
+    StartReview {
+        worktree: WorktreeId,
+        folder: Rooted,
+        harness: FlowHarness,
+        review: ReviewContext,
+        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
     Control {
         worktree: WorktreeId,
         folder: Option<Rooted>,
@@ -181,7 +190,18 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StepRunFiles {
     files: ops::StepFiles,
+    prior_text_outs: Vec<PathBuf>,
     output_view: Option<ViewId>,
+}
+
+impl StepRunFiles {
+    fn all_text_outs(&self) -> Vec<PathBuf> {
+        let mut paths = self.prior_text_outs.clone();
+        if let Some(current) = &self.files.text_out {
+            paths.push(current.clone());
+        }
+        paths
+    }
 }
 
 struct WorkerDone {
@@ -503,7 +523,6 @@ fn entry_said(entry: &FlowEntry) -> &'static str {
     match entry {
         FlowEntry::Implement { .. } => "from a prompt",
         FlowEntry::PullRequest => "on its pull request",
-        FlowEntry::ReviewPullRequest(_) => "to review its pull request",
     }
 }
 
@@ -556,25 +575,36 @@ struct UnattendedStep {
 }
 
 enum StepWork {
-    FreshStage {
+    FreshShipStage {
         dir: Dir,
         stage: AgentStage,
         pr_url: Option<PullPage>,
-        review: Option<Box<(ReviewContext, PathBuf)>>,
+    },
+    FreshReviewStage {
+        dir: Dir,
+        review: Box<(ReviewContext, PathBuf)>,
+        stage: ReviewStage,
+        inputs: ReviewAuditOutcomes,
     },
     FreshHelper(String),
     Continue {
         prompt: String,
         session: SessionId,
+        wants_text_out: bool,
     },
 }
 
 enum StepPrompt {
-    Stage {
+    ShipStage {
         dir: Dir,
         stage: AgentStage,
         pr_url: Option<PullPage>,
-        review: Option<Box<(ReviewContext, PathBuf)>>,
+    },
+    ReviewStage {
+        dir: Dir,
+        review: Box<(ReviewContext, PathBuf)>,
+        stage: ReviewStage,
+        inputs: ReviewAuditOutcomes,
     },
     Text(String),
 }
@@ -582,24 +612,29 @@ enum StepPrompt {
 impl StepPrompt {
     fn texts(self, harness: FlowHarness) -> Result<(String, Option<String>), String> {
         match self {
-            StepPrompt::Stage {
+            StepPrompt::ShipStage { dir, stage, pr_url } => {
+                Ok(ops::stage_prompts(&dir, harness, &stage, pr_url.as_ref()))
+            }
+            StepPrompt::ReviewStage {
                 dir,
-                stage,
-                pr_url,
                 review,
+                stage,
+                inputs,
             } => {
-                if let Some((_, review_dir)) = review.as_deref() {
-                    fs::create_dir_all(review_dir)
-                        .map_err(|error| format!("{}: {error}", review_dir.display()))?;
+                let (context, review_dir) = *review;
+                fs::create_dir_all(&review_dir)
+                    .map_err(|error| format!("{}: {error}", review_dir.display()))?;
+                ops::clear_review_stage_outputs(&review_dir, stage)?;
+                if stage == ReviewStage::Triage {
+                    for artifact in [ReviewArtifact::IllegalStates, ReviewArtifact::ThermoNuclear] {
+                        if inputs.get(artifact) == AuditOutcome::Skipped {
+                            ops::clear_review_artifact(&review_dir, artifact)?;
+                        }
+                    }
                 }
-                Ok(ops::stage_prompts(
-                    &dir,
-                    harness,
-                    &stage,
-                    pr_url.as_ref(),
-                    review
-                        .as_deref()
-                        .map(|(context, review_dir)| (context, review_dir.as_path())),
+                Ok((
+                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs),
+                    None,
                 ))
             }
             StepPrompt::Text(prompt) => Ok((prompt, None)),
@@ -815,8 +850,23 @@ impl Actor {
         self.failure_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
+            store::remove_run_files(&files.prior_text_outs);
             store::remove_run_files(&files.files.transient());
         }
+    }
+
+    fn cleanup_step_files_keeping_text(&mut self, worktree: WorktreeId) -> Vec<PathBuf> {
+        self.session_files.remove(&worktree);
+        self.failure_files.remove(&worktree);
+        self.delivered_sessions.remove(&worktree);
+        let Some(files) = self.step_files.remove(&worktree) else {
+            return Vec::new();
+        };
+        let kept = files.all_text_outs();
+        let mut transient = files.files.transient();
+        transient.retain(|path| !kept.contains(path));
+        store::remove_run_files(&transient);
+        kept
     }
 
     fn forget_flow_files(&mut self, worktree: WorktreeId) {
@@ -909,34 +959,15 @@ impl Actor {
         if self.opens_a_step(worktree) {
             return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
         }
-        let (name, spec, stage_labels): (&str, FlowSpec, Vec<String>) =
-            if let FlowEntry::ReviewPullRequest(review) = &entry {
-                self.store.review_dir_path(&review.pr, &review.head_sha)?;
-                let default_policy = self
-                    .config
-                    .get(FLOW_NAME_DEFAULT)
-                    .map_or_else(lune_domain::flows::FlowPolicy::default_policy, |s| {
-                        s.policy.clone()
-                    });
-                let mut spec = FlowSpec::default_spec();
-                spec.policy = default_policy;
-                let labels = lune_domain::flows::review_stages()
-                    .into_iter()
-                    .map(|stage| stage.label.as_str().to_owned())
-                    .collect();
-                (FLOW_NAME_REVIEW, spec, labels)
-            } else {
-                let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
-                let Some(spec) = self.config.get(name).cloned() else {
-                    return Err(format!("unknown flow {name:?}"));
-                };
-                let labels = spec
-                    .stages
-                    .iter()
-                    .map(|stage| stage.label.clone())
-                    .collect();
-                (name, spec, labels)
-            };
+        let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
+        let Some(spec) = self.config.get(name).cloned() else {
+            return Err(format!("unknown flow {name:?}"));
+        };
+        let stage_labels: Vec<&str> = spec
+            .stages
+            .iter()
+            .map(|stage| stage.label.as_str())
+            .collect();
         let started = format!(
             "{name} starts {} {}, on {}, through {}; a step without you stops when it prints \
              nothing for {}s, or after {}s",
@@ -948,7 +979,59 @@ impl Actor {
             spec.policy.step_timeout.secs(),
         );
         let effects = self.registry.start(worktree, spec, mode, harness, entry)?;
-        self.say(worktree, &started);
+        self.finish_started(worktree, &started, effects, worker_tx)
+    }
+
+    fn start_review_flow(
+        &mut self,
+        worktree: WorktreeId,
+        folder: Rooted,
+        harness: FlowHarness,
+        review: ReviewContext,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<api::FlowSummary, String> {
+        if self.saw(worktree, folder) == Seen::Gone {
+            return Err(unknown_worktree(worktree));
+        }
+        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
+            return Err("worktree already has an active flow".to_owned());
+        }
+        if self.opens_a_step(worktree) {
+            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
+        }
+        self.store.review_dir_path(review.pr(), review.head_sha())?;
+        let policy = self
+            .config
+            .get(FLOW_NAME_DEFAULT)
+            .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
+        let stage_labels: Vec<String> = lune_domain::flows::review_stages()
+            .into_iter()
+            .map(|stage| stage.label.as_str().to_owned())
+            .collect();
+        let started = format!(
+            "{FLOW_NAME_REVIEW} starts {} to review {}, on {}, through {}; a step without you \
+             stops when it prints nothing for {}s, or after {}s",
+            mode_word(FlowMode::Unattended),
+            review.pr().url(),
+            harness.program(),
+            stage_labels.join(", "),
+            policy.step_idle.secs(),
+            policy.step_timeout.secs(),
+        );
+        let effects = self
+            .registry
+            .start_review(worktree, policy, harness, review)?;
+        self.finish_started(worktree, &started, effects, worker_tx)
+    }
+
+    fn finish_started(
+        &mut self,
+        worktree: WorktreeId,
+        started: &str,
+        effects: Vec<FlowEffect>,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<api::FlowSummary, String> {
+        self.say(worktree, started);
         self.stages_said.remove(&worktree);
         self.bump_generation(worktree);
         self.forget_flow_files(worktree);
@@ -1200,6 +1283,21 @@ impl Actor {
                     entry,
                     worker_tx,
                 );
+                if let Err(why) = &result {
+                    self.say(worktree, &format!("does not start: {why}"));
+                }
+                let _ = answer.send(result);
+            }
+            Command::StartReview {
+                worktree,
+                folder,
+                harness,
+                review,
+                answer,
+            } => {
+                self.config = config::load();
+                log_config_warnings(&self.config.warnings);
+                let result = self.start_review_flow(worktree, folder, harness, review, worker_tx);
                 if let Err(why) = &result {
                     self.say(worktree, &format!("does not start: {why}"));
                 }
@@ -1686,34 +1784,25 @@ impl Actor {
                 replaces,
             } => {
                 let work = if let Some(session) = resume_session {
+                    let (review_dir, wants_text_out) = match &stage {
+                        UnattendedStage::Review {
+                            review,
+                            stage: review_stage,
+                            ..
+                        } => (
+                            self.store
+                                .review_dir_path(review.pr(), review.head_sha())
+                                .ok(),
+                            matches!(review_stage, ReviewStage::Audit(_)),
+                        ),
+                        UnattendedStage::Ship(_) => (None, false),
+                    };
                     StepWork::Continue {
-                        prompt: ops::continue_stage_prompt(&stage),
+                        prompt: ops::continue_stage_prompt(&stage, review_dir.as_deref()),
                         session,
+                        wants_text_out,
                     }
                 } else {
-                    let pr_url = self
-                        .registry
-                        .get(worktree)
-                        .and_then(|run| run.last_pr_url().cloned());
-                    let review_context = self
-                        .registry
-                        .get(worktree)
-                        .and_then(|run| run.review().cloned());
-                    let review = match review_context {
-                        Some(context) => {
-                            match self.store.review_dir_path(&context.pr, &context.head_sha) {
-                                Ok(review_dir) => Some(Box::new((context, review_dir))),
-                                Err(why) => {
-                                    self.close_step_view(replaces);
-                                    self.dirty = true;
-                                    return self
-                                        .registry
-                                        .handle(worktree, FlowEvent::ViewOpenFailed { why });
-                                }
-                            }
-                        }
-                        None => None,
-                    };
                     let dir = match self.worktree_dir(worktree) {
                         Ok(dir) => dir,
                         Err(why) => {
@@ -1724,11 +1813,37 @@ impl Actor {
                                 .handle(worktree, FlowEvent::ViewOpenFailed { why });
                         }
                     };
-                    StepWork::FreshStage {
-                        dir,
-                        stage,
-                        pr_url,
-                        review,
+                    match stage {
+                        UnattendedStage::Ship(ship_stage) => {
+                            let pr_url = self
+                                .registry
+                                .get(worktree)
+                                .and_then(|run| run.last_pr_url().cloned());
+                            StepWork::FreshShipStage {
+                                dir,
+                                stage: ship_stage,
+                                pr_url,
+                            }
+                        }
+                        UnattendedStage::Review {
+                            review,
+                            stage: review_stage,
+                            inputs,
+                        } => match self.store.review_dir_path(review.pr(), review.head_sha()) {
+                            Ok(review_dir) => StepWork::FreshReviewStage {
+                                dir,
+                                review: Box::new((review, review_dir)),
+                                stage: review_stage,
+                                inputs,
+                            },
+                            Err(why) => {
+                                self.close_step_view(replaces);
+                                self.dirty = true;
+                                return self
+                                    .registry
+                                    .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                            }
+                        },
                     }
                 };
                 let step = UnattendedStep {
@@ -1752,7 +1867,11 @@ impl Actor {
                 replaces,
             } => {
                 let work = match resume_session {
-                    Some(session) => StepWork::Continue { prompt, session },
+                    Some(session) => StepWork::Continue {
+                        prompt,
+                        session,
+                        wants_text_out: false,
+                    },
                     None => StepWork::FreshHelper(prompt),
                 };
                 self.open_unattended_step(
@@ -1850,14 +1969,14 @@ impl Actor {
             FlowEffect::CheckReviewStage {
                 worktree,
                 review,
-                check,
+                stage,
             } => {
                 let generation = self.current_generation(worktree);
-                let review_dir = self.store.review_dir_path(&review.pr, &review.head_sha);
-                let text_out = self
+                let review_dir = self.store.review_dir_path(review.pr(), review.head_sha());
+                let text_outs = self
                     .step_files
                     .get(&worktree)
-                    .and_then(|run| run.files.text_out.clone());
+                    .map_or_else(Vec::new, StepRunFiles::all_text_outs);
                 self.spawn_worker(
                     worktree,
                     generation,
@@ -1865,14 +1984,12 @@ impl Actor {
                     worker_tx,
                     move || {
                         let result = match review_dir {
-                            Ok(review_dir) => match check {
-                                ReviewStageCheck::Audit(artifact) => ops::check_review_audit(
-                                    &review_dir,
-                                    artifact,
-                                    text_out.as_deref(),
-                                ),
-                                ReviewStageCheck::Triage => {
-                                    ops::check_review_triage(&review_dir, &review.head_sha)
+                            Ok(review_dir) => match stage {
+                                ReviewStage::Audit(artifact) => {
+                                    ops::check_review_audit(&review_dir, artifact, &text_outs)
+                                }
+                                ReviewStage::Triage => {
+                                    ops::check_review_triage(&review_dir, review.head_sha())
                                 }
                             },
                             Err(why) => Err(lune_domain::flows::StageGateFailure::Failed(why)),
@@ -1880,6 +1997,21 @@ impl Actor {
                         FlowEvent::StagePostConditionsChecked(result)
                     },
                 )
+            }
+            FlowEffect::ClearReviewArtifact {
+                worktree,
+                review,
+                artifact,
+            } => {
+                if let Ok(review_dir) = self.store.review_dir_path(review.pr(), review.head_sha())
+                    && let Err(why) = ops::clear_review_artifact(&review_dir, artifact)
+                {
+                    self.say(
+                        worktree,
+                        &format!("could not clear skipped {}: {why}", artifact.file_name()),
+                    );
+                }
+                Vec::new()
             }
             FlowEffect::PushIfAhead { worktree } => {
                 let generation = self.current_generation(worktree);
@@ -2099,39 +2231,52 @@ impl Actor {
             limits,
         } = plan;
         let harness = opening.harness;
-        self.cleanup_step_files(worktree);
-        self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
-        let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
         let wants_text_out = matches!(
             &work,
-            StepWork::FreshStage {
-                stage: AgentStage::AuditPullRequest { .. },
+            StepWork::FreshReviewStage {
+                stage: ReviewStage::Audit(_),
+                ..
+            } | StepWork::Continue {
+                wants_text_out: true,
                 ..
             }
-        ) || (matches!(&work, StepWork::Continue { .. })
-            && self.registry.get(worktree).is_some_and(|run| {
-                matches!(
-                    run.current_stage().kind,
-                    lune_domain::flows::RunStageKind::Agent(AgentStage::AuditPullRequest { .. })
-                )
-            }));
+        );
+        let prior_text_outs = if matches!(
+            &work,
+            StepWork::Continue {
+                wants_text_out: true,
+                ..
+            }
+        ) {
+            self.cleanup_step_files_keeping_text(worktree)
+        } else {
+            self.cleanup_step_files(worktree);
+            Vec::new()
+        };
+        self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
+        let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
         let (prompt, resume_session) = match work {
-            StepWork::FreshStage {
+            StepWork::FreshShipStage { dir, stage, pr_url } => {
+                (StepPrompt::ShipStage { dir, stage, pr_url }, None)
+            }
+            StepWork::FreshReviewStage {
                 dir,
-                stage,
-                pr_url,
                 review,
+                stage,
+                inputs,
             } => (
-                StepPrompt::Stage {
+                StepPrompt::ReviewStage {
                     dir,
-                    stage,
-                    pr_url,
                     review,
+                    stage,
+                    inputs,
                 },
                 None,
             ),
             StepWork::FreshHelper(prompt) => (StepPrompt::Text(prompt), None),
-            StepWork::Continue { prompt, session } => (StepPrompt::Text(prompt), Some(session)),
+            StepWork::Continue {
+                prompt, session, ..
+            } => (StepPrompt::Text(prompt), Some(session)),
         };
         let runner = match (harness, resume_session) {
             (FlowHarness::ClaudeCode, resume) => Ok(OwnedStepRunner::ClaudeCode(resume)),
@@ -2185,6 +2330,7 @@ impl Actor {
         self.say(worktree, &opening_line);
         let run_files = StepRunFiles {
             files: files.clone(),
+            prior_text_outs,
             output_view: None,
         };
         assert!(

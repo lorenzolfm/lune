@@ -4932,6 +4932,7 @@ impl PullingMenu {
                     folder,
                     branch,
                     moved_off,
+                    head_sha,
                     work: readied,
                 },
         } = match found {
@@ -4988,7 +4989,13 @@ impl PullingMenu {
                         "menu: {work}: not a GitHub pull request link"
                     )));
                 };
-                Some((harness, FlowStart::Review { pr }))
+                Some((
+                    harness,
+                    FlowStart::Review {
+                        pr: Box::new(pr),
+                        expected_head: head_sha,
+                    },
+                ))
             }
             Pulls::Worktree | Pulls::Agent(_) => None,
         };
@@ -8824,6 +8831,7 @@ mod tests {
                 folder,
                 branch,
                 moved_off: false,
+                head_sha: None,
                 work,
             }))
         };
@@ -8858,7 +8866,8 @@ mod tests {
                 name,
                 harness: FlowHarness::ClaudeCode,
                 start: FlowStart::Review {
-                    pr: pr_page.clone(),
+                    pr: Box::new(pr_page.clone()),
+                    expected_head: None,
                 },
             }
         );
@@ -8878,7 +8887,10 @@ mod tests {
                 on: Machine::Local,
                 worktree: WorktreeId::of(1).unwrap(),
                 harness: FlowHarness::ClaudeCode,
-                start: FlowStart::Review { pr: pr_page },
+                start: FlowStart::Review {
+                    pr: Box::new(pr_page),
+                    expected_head: None,
+                },
                 go: Some(place),
             }
         );
@@ -8910,6 +8922,7 @@ mod tests {
             folder: directory(&folder),
             branch,
             moved_off: false,
+            head_sha: None,
             work,
         };
         let (_, wants) = pulled_opens(
@@ -8926,7 +8939,8 @@ mod tests {
                 name,
                 harness: FlowHarness::Pi,
                 start: FlowStart::Review {
-                    pr: pull_request().pull_page().unwrap(),
+                    pr: Box::new(pull_request().pull_page().unwrap()),
+                    expected_head: None,
                 },
             }
         );
@@ -8958,6 +8972,7 @@ mod tests {
             folder: directory(&folder),
             branch: Said::new("issue-2736".to_owned()),
             moved_off: false,
+            head_sha: None,
             work: Readied::Link(link),
         };
         let (_, wants) = pulled_opens(
@@ -8987,6 +9002,7 @@ mod tests {
             folder: directory("/w/cdk/issue-2736"),
             branch: Said::new("dev-docs".to_owned()),
             moved_off: true,
+            head_sha: None,
             work: Readied::Link(link),
         };
         let menu = pulled_asks(
@@ -9030,6 +9046,7 @@ mod tests {
             folder: directory("/w/cdk/feat"),
             branch: Said::new("stacked".to_owned()),
             moved_off: true,
+            head_sha: None,
             work: Readied::Link(pull_request()),
         };
         let menu = pulled_asks(pulling('r').pulled(Ok(here(ready.clone())), Watched::Shown));
@@ -9075,6 +9092,7 @@ mod tests {
             folder: directory("/w/cdk/feat"),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work: Readied::Link(pull_request()),
         };
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
@@ -9171,6 +9189,7 @@ mod tests {
             folder: directory(folder),
             branch: Said::new("md-sync-rework".to_owned()),
             moved_off: false,
+            head_sha: None,
             work: Readied::File {
                 real: real.to_owned(),
             },
@@ -9238,6 +9257,7 @@ mod tests {
                 folder,
                 branch: None,
                 moved_off: false,
+                head_sha: None,
                 work,
             };
             Ok(Found { on: vps(), ready })
@@ -9272,6 +9292,7 @@ mod tests {
                 folder,
                 branch: None,
                 moved_off: false,
+                head_sha: None,
                 work,
             };
             Ok(Found { on: vps(), ready })
@@ -9789,6 +9810,7 @@ mod tests {
                     folder: Dir::parse("/w/lune/eng-123").unwrap(),
                     branch: Said::new("eng-123".to_owned()),
                     moved_off: false,
+                    head_sha: None,
                     work: Readied::Linear(page.clone()),
                 },
             })

@@ -19,7 +19,7 @@ use luned::api::{
     IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
     ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On,
-    StartFlowRequest, TranscriptEndsResponse,
+    StartFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -490,6 +490,17 @@ impl Luned {
         request.on = self.asked_on();
         let reply =
             self.ask(|daemon, patience| async move { daemon.start_flow(patience, request).await })?;
+        Ok(reply.flow)
+    }
+
+    pub fn start_review_flow(
+        &mut self,
+        mut request: StartReviewFlowRequest,
+    ) -> Result<Option<FlowSummary>, String> {
+        request.on = self.asked_on();
+        let reply = self.ask(|daemon, patience| async move {
+            daemon.start_review_flow(patience, request).await
+        })?;
         Ok(reply.flow)
     }
 

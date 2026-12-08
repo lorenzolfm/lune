@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, Subfolder, held_by_folder};
 use lune_protocol::github::{
-    GitHubIssuePage, GitHubOwner, ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX,
-    PullNumber, PullPage, WorkNumber,
+    GitHubIssuePage, GitHubOwner, GitHubPullPage, ISSUE_PREFIX, IssueNumber, IssuePage,
+    NameWithOwner, PULL_PREFIX, PullNumber, PullPage, WorkNumber,
 };
 use lune_protocol::linear::{LinearIssuePage, LinearKey, on_linear};
 use lune_protocol::said::Said;
@@ -138,10 +138,10 @@ impl Link {
     }
 
     #[must_use]
-    pub fn pull_page(&self) -> Option<PullPage> {
+    pub fn pull_page(&self) -> Option<GitHubPullPage> {
         match self.number {
-            WorkNumber::Pull(_) => {
-                Some(PullPage::parse(&self.url()).expect("a pull link formats as a valid PullPage"))
+            WorkNumber::Pull(number) => {
+                Some(GitHubPullPage::on_github(self.repository.clone(), number))
             }
             WorkNumber::Issue(_) => None,
         }
@@ -892,6 +892,7 @@ pub struct Ready<P> {
     pub folder: Dir,
     pub branch: Option<Said>,
     pub moved_off: bool,
+    pub head_sha: Option<GitOid>,
     pub work: Readied,
 }
 
@@ -909,6 +910,7 @@ impl Ready<usize> {
             folder,
             branch,
             moved_off,
+            head_sha,
             work,
         } = self;
         let view = |at: usize| among.get(at).cloned().ok_or(at);
@@ -921,6 +923,7 @@ impl Ready<usize> {
             folder,
             branch,
             moved_off,
+            head_sha,
             work,
         })
     }
@@ -932,6 +935,7 @@ impl Ready<usize> {
             folder,
             branch,
             moved_off,
+            head_sha,
             work,
         } = self;
         let place = |at: usize| u32::try_from(at).expect("Pasted::of caps worked at 1024");
@@ -952,6 +956,7 @@ impl Ready<usize> {
             at_head: false,
             moved_off,
             doing: None,
+            head_sha: head_sha.map(|sha| sha.as_str().to_owned()),
         }
     }
 }
@@ -1228,12 +1233,16 @@ impl Pasted {
             at_head,
             moved_off,
             doing: _,
+            head_sha,
         } = answer;
         if self.wanted == Wanted::AtHead && !at_head {
             return Err(
                 "started no review: its luned is too old to sync with the pull request".to_owned(),
             );
         }
+        let head_sha = head_sha
+            .map(|raw| GitOid::parse(&raw).map_err(|why| format!("head_sha: {why}")))
+            .transpose()?;
         let folder = Dir::parse(&folder).map_err(|why| format!("folder: {why}"))?;
         let unnamed = || "branch: it names no branch".to_owned();
         let branch = branch
@@ -1271,6 +1280,7 @@ impl Pasted {
             folder,
             branch,
             moved_off,
+            head_sha,
             work,
         })
     }
@@ -1400,7 +1410,7 @@ fn ready(
             looking.finished();
             kind_holds(link, doings)?;
             let dir = &worked[at].dir;
-            synced(dir, link, wanted, None, doings)?;
+            let head_sha = synced(dir, link, wanted, None, doings)?;
             let (folder, branch) = (dir.clone(), branch_of(dir)?);
             let work = Readied::Link(link.clone());
             return Ok(Ready {
@@ -1408,6 +1418,7 @@ fn ready(
                 folder,
                 branch,
                 moved_off: false,
+                head_sha,
                 work,
             });
         }
@@ -1466,9 +1477,9 @@ fn ready(
             return Ok(MovedOff { folder, on }.ready(worked, work));
         }
     };
-    let ready = opened_worktree(folder, worked, work)?;
+    let mut ready = opened_worktree(folder, worked, work)?;
     remember(&ready, link);
-    synced(&ready.folder, link, wanted, remote, doings)?;
+    ready.head_sha = synced(&ready.folder, link, wanted, remote, doings)?;
     Ok(ready)
 }
 
@@ -1499,13 +1510,14 @@ fn synced(
     wanted: Wanted,
     remote: Option<&str>,
     doings: &Doings,
-) -> Result<(), Unready> {
+) -> Result<Option<GitOid>, Unready> {
     match wanted {
-        Wanted::AsItIs => Ok(()),
+        Wanted::AsItIs => Ok(None),
         Wanted::AtHead => {
             let syncing = doings.doing(format!("syncing with {}'s head", link.tab()));
             syncing
                 .ended(sync::to_head(dir, link, remote))
+                .map(Some)
                 .map_err(|why| Unready::InDoubt(format!("started no review in {dir}: {why}")))
         }
     }
@@ -1634,6 +1646,7 @@ impl MovedOff {
             folder,
             branch,
             moved_off: true,
+            head_sha: None,
             work,
         }
     }
@@ -1689,6 +1702,7 @@ fn opened_worktree(folder: Dir, worked: &[Worked], work: Readied) -> Result<Read
         at,
         branch,
         moved_off: false,
+        head_sha: None,
         folder,
         work,
     })
@@ -3958,6 +3972,7 @@ mod tests {
                 folder,
                 branch,
                 moved_off: false,
+                head_sha: None,
                 work: of_link(),
             };
             assert_eq!(
@@ -3975,6 +3990,7 @@ mod tests {
             folder: directory("/w/x"),
             branch: None,
             moved_off: false,
+            head_sha: None,
             work,
         };
         let answer = || there(of_link()).answer();
@@ -4022,6 +4038,7 @@ mod tests {
             folder,
             branch,
             moved_off: false,
+            head_sha: None,
             work,
         };
         let synced = PasteResponse {
@@ -4029,6 +4046,23 @@ mod tests {
             ..ready.clone().answer()
         };
         assert_eq!(asked.answered(synced), Ok(ready.clone()));
+        let sha = GitOid::parse("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let ready_with_sha = Ready {
+            head_sha: Some(sha),
+            ..ready.clone()
+        };
+        let synced_with_sha = PasteResponse {
+            at_head: true,
+            ..ready_with_sha.clone().answer()
+        };
+        assert_eq!(asked.answered(synced_with_sha), Ok(ready_with_sha));
+        let bad_sha = PasteResponse {
+            at_head: true,
+            head_sha: Some("not-a-sha".to_owned()),
+            ..ready.clone().answer()
+        };
+        let bad_err = asked.answered(bad_sha).unwrap_err();
+        assert!(bad_err.contains("head_sha:"), "{bad_err}");
         let why = asked.answered(ready.clone().answer()).unwrap_err();
         assert!(why.contains("too old to sync"), "{why}");
         let unasked = Pasted::new(Work::Link(link()), Vec::new());
@@ -4155,6 +4189,7 @@ mod tests {
                 folder: directory("/w"),
                 branch: None,
                 moved_off: false,
+                head_sha: None,
                 work,
             }
         }
@@ -4296,6 +4331,7 @@ mod tests {
             folder: directory("/w/repo/eng-123"),
             branch: Said::new("eng-123".to_owned()),
             moved_off: false,
+            head_sha: None,
             work: Readied::Linear(linear.page().clone()),
         };
         assert_eq!(pasted.answered(ready.clone().answer()), Ok(ready.clone()));
