@@ -156,46 +156,19 @@ const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
 
 const ELLIPSIS: &str = "…";
 
-const GIT_OID_HEX_LENGTHS: [usize; 2] = [40, 64];
+pub use lune_protocol::git::GitOid;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct GitOid(String);
+pub mod git_oid {
+    use lune_protocol::git::GitOid;
+    use serde::{Deserialize, Deserializer, Serializer};
 
-impl GitOid {
-    pub fn parse(raw: &str) -> Result<GitOid, String> {
-        let hex = raw
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if !GIT_OID_HEX_LENGTHS.contains(&raw.len()) || !hex {
-            return Err(format!("{raw:?} is no git object id"));
-        }
-        Ok(GitOid(raw.to_owned()))
+    pub fn serialize<S: Serializer>(oid: &GitOid, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(oid.as_str())
     }
 
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for GitOid {
-    type Error = String;
-
-    fn try_from(raw: String) -> Result<GitOid, String> {
-        GitOid::parse(&raw)
-    }
-}
-
-impl From<GitOid> for String {
-    fn from(oid: GitOid) -> String {
-        oid.0
-    }
-}
-
-impl fmt::Display for GitOid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GitOid, D::Error> {
+        let raw = String::deserialize(d)?;
+        GitOid::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -868,6 +841,7 @@ pub struct ReviewContext {
 #[serde(deny_unknown_fields)]
 struct ReviewContextOnDisk {
     pr: String,
+    #[serde(with = "git_oid")]
     head_sha: GitOid,
 }
 
@@ -1726,9 +1700,18 @@ impl PushTurn {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RebaseResume {
     Rebase,
-    ResolveRebase { onto: String, step: ActiveStep },
-    ContinueRebase { onto: String, step: ContinuingStep },
-    PushRebase { expected_head: GitOid },
+    ResolveRebase {
+        onto: String,
+        step: ActiveStep,
+    },
+    ContinueRebase {
+        onto: String,
+        step: ContinuingStep,
+    },
+    PushRebase {
+        #[serde(with = "git_oid")]
+        expected_head: GitOid,
+    },
 }
 
 impl RebaseResume {
@@ -1754,6 +1737,7 @@ pub enum LandState {
         turn: PushTurn,
     },
     WaitingPr {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
@@ -1778,24 +1762,29 @@ pub enum LandState {
         turn: TurnTicket,
     },
     PushingRebase {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         turn: TurnTicket,
     },
     FetchingChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         place: Option<TurnTicket>,
     },
     FixingChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
         place: Option<TurnTicket>,
     },
     CheckingFixChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
         place: Option<TurnTicket>,
     },
     Merging {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         turn: TurnTicket,
     },
@@ -2104,10 +2093,20 @@ enum ResumesOnDisk {
     CheckStage,
     WaitInteractive,
     Rebase,
-    ResolveRebase { onto: String },
-    ContinueRebase { onto: String },
-    PushRebase { expected_head: GitOid },
-    ContinueFixChecks { expected_head: GitOid },
+    ResolveRebase {
+        onto: String,
+    },
+    ContinueRebase {
+        onto: String,
+    },
+    PushRebase {
+        #[serde(with = "git_oid")]
+        expected_head: GitOid,
+    },
+    ContinueFixChecks {
+        #[serde(with = "git_oid")]
+        expected_head: GitOid,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3066,6 +3065,7 @@ pub enum FlowPhase {
     Landing(LandState),
     ConfirmingMerge {
         turn: TurnTicket,
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
     },
     Paused(PauseState),
@@ -3549,6 +3549,7 @@ enum StructuredLandStateOnDisk {
         turn: PushTurn,
     },
     WaitingPr {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
@@ -3577,28 +3578,33 @@ enum StructuredLandStateOnDisk {
         turn: Option<TurnTicket>,
     },
     PushingRebase {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         #[serde(default)]
         turn: Option<TurnTicket>,
     },
     FetchingChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         #[serde(default)]
         place: Option<TurnTicket>,
     },
     FixingChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
         #[serde(default)]
         place: Option<TurnTicket>,
     },
     CheckingFixChecks {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
         #[serde(default)]
         place: Option<TurnTicket>,
     },
     Merging {
+        #[serde(with = "git_oid")]
         expected_head: GitOid,
         #[serde(default)]
         turn: Option<TurnTicket>,
@@ -3619,6 +3625,7 @@ struct ConfirmingMergeOnDisk {
     turn: Option<TurnTicket>,
     #[serde(default, with = "opt_pull_page")]
     pr_url: Option<PullPage>,
+    #[serde(with = "git_oid")]
     expected_head: GitOid,
 }
 
