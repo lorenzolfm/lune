@@ -1754,6 +1754,7 @@ message HardwareRequest {
 message HardwareResponse {
   uint32 cpu_permille = 1;
   uint32 memory_permille = 2;
+  optional uint32 disk_permille = 3;
 }
 
 message ListListeningPortsRequest {

@@ -2119,6 +2119,7 @@ fn another_machine_s_hardware_in_use_is_read_there() {
             let read = daemon.hardware(HardwareRequest { on }).await.unwrap();
             let used = Use::parse_api(&read.into_inner()).unwrap();
             assert_ne!(used.memory, UsedPermille::ZERO);
+            assert!(used.disk.is_some());
         }
         let nowhere = HardwareRequest { on: on("nowhere") };
         let nowhere = daemon.hardware(nowhere).await.unwrap_err();

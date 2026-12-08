@@ -1057,12 +1057,23 @@ fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
 }
 
 fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
+    const SPANS_PER_GAUGE: usize = 3;
     if !policy.tier().show_hardware() {
         return None;
     }
-    let Use { cpu, memory } = snapshot.hardware?;
-    let mut spans = Vec::new();
-    for (index, (label, used)) in [("cpu", cpu), ("mem", memory)].into_iter().enumerate() {
+    let Use { cpu, memory, disk } = snapshot.hardware?;
+    let with_disk;
+    let without_disk;
+    let gauges: &[(&str, UsedPermille)] = if let Some(disk) = disk {
+        with_disk = [("cpu", cpu), ("mem", memory), ("disk", disk)];
+        &with_disk
+    } else {
+        without_disk = [("cpu", cpu), ("mem", memory)];
+        &without_disk
+    };
+    let span_count = gauges.len() * SPANS_PER_GAUGE + (gauges.len() - 1);
+    let mut spans = Vec::with_capacity(span_count);
+    for (index, &(label, used)) in gauges.iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
         }
@@ -1073,6 +1084,7 @@ fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
             pressure_style(used),
         ));
     }
+    assert_eq!(spans.len(), span_count);
     Some(spans)
 }
 
@@ -1540,10 +1552,11 @@ mod tests {
         assert!(cut_label_widths > 0);
     }
 
-    fn in_use(cpu: u16, memory: u16) -> Use {
+    fn in_use(cpu: u16, memory: u16, disk: Option<u16>) -> Use {
         Use {
             cpu: UsedPermille::try_new(cpu).unwrap(),
             memory: UsedPermille::try_new(memory).unwrap(),
+            disk: disk.map(|value| UsedPermille::try_new(value).unwrap()),
         }
     }
 
@@ -1552,14 +1565,14 @@ mod tests {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let mut snapshot = full_snapshot(wall);
         snapshot.machine = Some("vps".to_owned());
-        snapshot.hardware = Some(in_use(123, 870));
+        snapshot.hardware = Some(in_use(123, 870, Some(554)));
         let area = Rect::new(0, 0, 200, 1);
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
         assert!(row.contains(" › vps:lune › "), "{row}");
         assert!(
-            row.contains("─ cpu 12% · mem 87% › 1.9%/1M › 5h 35% 2h10m"),
+            row.contains("─ cpu 12% · mem 87% · disk 55% › 1.9%/1M › 5h 35% 2h10m"),
             "{row}"
         );
         let style_at = |text: &str| {
@@ -1569,13 +1582,26 @@ mod tests {
         };
         assert_eq!(style_at("12%").fg, Some(moonlight::GREEN));
         assert_eq!(style_at("87%").fg, Some(moonlight::RED));
+        assert_eq!(style_at("55%").fg, Some(moonlight::YELLOW));
         assert_eq!(style_at("cpu").fg, Some(moonlight::MUTE));
+        assert_eq!(style_at("disk").fg, Some(moonlight::MUTE));
+
+        snapshot.hardware = Some(in_use(123, 870, None));
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        assert!(
+            row.contains("─ cpu 12% · mem 87% › 1.9%/1M › 5h 35% 2h10m"),
+            "{row}"
+        );
+        assert!(!row.contains("disk"), "{row}");
 
         snapshot.hardware = None;
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
         assert!(!row.contains("cpu"), "{row}");
+        assert!(!row.contains("disk"), "{row}");
         assert!(row.contains("─ 1.9%/1M"), "{row}");
     }
 
@@ -1583,7 +1609,7 @@ mod tests {
     fn the_hardware_in_use_goes_before_the_branch_and_before_a_label_is_cut() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let mut snapshot = full_snapshot(wall);
-        snapshot.hardware = Some(in_use(500, 250));
+        snapshot.hardware = Some(in_use(500, 250, Some(750)));
         snapshot.worktree.as_mut().unwrap().branch = Some("a-branch".to_owned());
         let label = "Debug and fix the status line telemetry for Claude Code and Codex";
         snapshot.view.as_mut().unwrap().label = label.to_owned();
@@ -1594,8 +1620,9 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
             let row = row_text(&buffer, area);
-            let shown = row.contains("cpu 50% · mem 25%");
+            let shown = row.contains("cpu 50% · mem 25% · disk 75%");
             assert_eq!(shown, row.contains("cpu"), "width={width}: {row}");
+            assert_eq!(shown, row.contains("disk"), "width={width}: {row}");
             if !shown {
                 branch_alone += usize::from(row.contains("(a-branch)"));
                 continue;
