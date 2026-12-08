@@ -546,7 +546,7 @@ impl Ack {
                 if draft.note.is_empty() {
                     body.extend(menu::wrap("› _  (optional note)", inner, dim));
                 } else {
-                    body.extend(menu::wrap(
+                    body.extend(brief::paragraphs(
                         &format!("› {}_", draft.note.as_str()),
                         inner,
                         Style::new().fg(ACCENT),
@@ -795,8 +795,20 @@ mod tests {
         ack.paste("\r\nline\x07 2\rline 3");
 
         let screen = render(&ack);
-        assert!(screen.contains("ok"), "{screen}");
+        assert!(screen.contains("› ok"), "{screen}");
+        assert!(!screen.contains("› okline 2"), "{screen}");
         assert!(screen.contains("line 2"), "{screen}");
+        assert!(screen.contains("line 3_"), "{screen}");
+        assert_eq!(
+            ack.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Keyed::Nothing
+        );
+        let after_newline = render(&ack);
+        assert!(!after_newline.contains("line 3_"), "{after_newline}");
+        assert!(
+            after_newline.lines().any(|line| line.contains("│ _")),
+            "Shift+Enter moves cursor onto a new line:\n{after_newline}"
+        );
         let submitting = ack.start_post().expect("note remains valid for AckNote");
         assert_eq!(
             submitting.submission.body(),

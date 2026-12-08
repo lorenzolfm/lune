@@ -212,7 +212,11 @@ fn ask_note(
     let Some(answer) = read_line(input)? else {
         return Ok(None);
     };
-    AckNote::parse(&answer).map_err(CliError::Message)
+    let line = answer
+        .strip_suffix("\r\n")
+        .or_else(|| answer.strip_suffix('\n'))
+        .unwrap_or(&answer);
+    AckNote::parse(line).map_err(CliError::Message)
 }
 
 #[cfg(test)]
@@ -334,8 +338,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_stdin_line_without_unbounded_read() {
+    fn accepts_max_size_note_with_crlf_and_rejects_oversized_stdin_line() {
         let inspected = InspectedAck::unchecked(GitOid::parse(SHA_A).unwrap());
+        let max_note = "x".repeat(NOTE_BYTES_MAX);
+        let mut exact_input = Cursor::new(format!("a\n{max_note}\r\ny\n"));
+        let mut prompt = Vec::new();
+        let mut out = Vec::new();
+        let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-101";
+        let posted = RefCell::new(None);
+        let code = run_ack_inspected(
+            &page(),
+            &inspected,
+            &mut exact_input,
+            &mut prompt,
+            &mut out,
+            |sub| {
+                *posted.borrow_mut() = Some(sub.body());
+                Ok(ReviewLink::parse_for_pull(review_url, sub.page()).unwrap())
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            posted.into_inner().as_deref(),
+            Some(format!("{max_note}\n\nACK {SHA_A}").as_str())
+        );
+
         let huge = format!("a\n{}", "x".repeat(INPUT_LINE_BYTES_MAX + 64));
         let mut input = Cursor::new(huge);
         let mut prompt = Vec::new();

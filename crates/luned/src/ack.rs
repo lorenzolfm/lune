@@ -299,6 +299,32 @@ enum PullUrlError {
     Invalid,
 }
 
+fn unprefixed_host(host: &str) -> &str {
+    match host.get(..4) {
+        Some(prefix)
+            if prefix.eq_ignore_ascii_case("www.")
+                && host.len() > 4
+                && !host[4..].starts_with('-') =>
+        {
+            &host[4..]
+        }
+        _ => host,
+    }
+}
+
+fn gh_host(page: &PullPage) -> String {
+    unprefixed_host(page.host()).to_ascii_lowercase()
+}
+
+fn gh_pull_url(page: &PullPage) -> String {
+    format!(
+        "https://{}/{}/pull/{}",
+        gh_host(page),
+        page.repository(),
+        page.number().get()
+    )
+}
+
 pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -313,14 +339,20 @@ pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
         };
     }
     let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let with_scheme = if clean.starts_with("https://") {
-        clean.to_owned()
-    } else if let Some(rest) = clean.strip_prefix("http://") {
-        format!("https://{rest}")
+    let after_scheme = if clean
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &clean[8..]
+    } else if clean
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &clean[7..]
     } else {
-        format!("https://{clean}")
+        clean
     };
-    let canonical = match canonical_pull_url(&with_scheme) {
+    let canonical = match canonical_pull_url(after_scheme) {
         Ok(canonical) => canonical,
         Err(PullUrlError::Issue) => {
             return Err(format!("{trimmed:?} is an issue link, not a pull request"));
@@ -332,13 +364,13 @@ pub fn parse_pull_link(raw: &str) -> Result<PullPage, String> {
     PullPage::parse(&canonical).map_err(|_| format!("{trimmed:?} is no GitHub pull request link"))
 }
 
-fn canonical_pull_url(url: &str) -> Result<String, PullUrlError> {
-    let after_scheme = url.strip_prefix("https://").ok_or(PullUrlError::Invalid)?;
+fn canonical_pull_url(after_scheme: &str) -> Result<String, PullUrlError> {
     let mut parts = after_scheme.split('/');
     let host = parts
         .next()
         .filter(|part| !part.is_empty())
         .ok_or(PullUrlError::Invalid)?;
+    let host = unprefixed_host(host).to_ascii_lowercase();
     let owner = parts
         .next()
         .filter(|part| !part.is_empty())
@@ -708,8 +740,9 @@ fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
             return Err(format!("git did not say the remotes of {dir}: {why}"));
         }
     };
+    let host = gh_host(page);
     let target = (
-        page.host(),
+        host.as_str(),
         page.repository().owner(),
         page.repository().name(),
     );
@@ -756,9 +789,9 @@ struct ViewedPull {
 }
 
 fn read_pull_head_while(page: &PullPage, wanted: &Wanted) -> Option<Result<GitOid, String>> {
-    let url = page.url();
+    let url = gh_pull_url(page);
     let mut gh = Command::new("gh");
-    git::local(gh.args(["pr", "view", url, "--json", "state,headRefOid"]));
+    git::local(gh.args(["pr", "view", &url, "--json", "state,headRefOid"]));
     let ran = match program::run_while(&mut gh, GH, wanted) {
         Ok(Some(ran)) => ran,
         Ok(None) => return None,
@@ -837,11 +870,12 @@ fn post_review(
         page.repository(),
         page.number().get()
     );
+    let host = gh_host(page);
     let mut gh = Command::new("gh");
     gh.args([
         "api",
         "--hostname",
-        page.host(),
+        &host,
         &endpoint,
         "--method",
         "POST",
@@ -867,7 +901,8 @@ fn post_review(
         Ran::Ended { status, stdout, .. } if status.success() => stdout,
         Ran::Ended { status, stderr, .. } => {
             let why = first_error_line(&stderr, status);
-            let said = format!("gh: {why}");
+            let body = why.strip_prefix("gh: ").unwrap_or(&why);
+            let said = format!("gh: {body}");
             return Err(if posted_none(&why, status) {
                 Unposted::Refused(said)
             } else {
@@ -987,11 +1022,18 @@ mod tests {
             "https://github.com/owner/repo/pull/42/files",
             "https://github.com/owner/repo/pull/42#issuecomment-99",
             "https://ghe.example/owner/repo/pull/42/commits",
+            "https://www.GitHub.com/owner/repo/pull/42",
+            "HTTPS://WWW.GITHUB.COM/owner/repo/pull/42",
+            "https://WWW.ghe.example/owner/repo/pull/42",
         ] {
             let page = parse_pull_link(raw).unwrap();
             assert_eq!(page.number().get().get(), 42);
             assert_eq!(page.repository().to_string(), "owner/repo");
+            assert!(!page.host().starts_with("www."), "{raw} -> {}", page.host());
+            assert_eq!(page.host(), page.host().to_ascii_lowercase());
         }
+        let dash_after_www = PullPage::parse("https://www.-flag/owner/repo/pull/42").unwrap();
+        assert!(!gh_host(&dash_after_www).starts_with('-'));
         let ghe_owner_pull =
             parse_pull_link("https://ghe.example/pull/repo/pull/42/files").unwrap();
         assert_eq!(ghe_owner_pull.repository().to_string(), "pull/repo");
@@ -1156,6 +1198,8 @@ mod tests {
         .unwrap();
         let work_dir = Dir::parse(&work.display().to_string()).unwrap();
         assert!(cwd_matches_repo(&work_dir, &ghe_page).unwrap());
+        let www_ghe_page = PullPage::parse("https://WWW.ghe.example/owner/repo/pull/42").unwrap();
+        assert!(cwd_matches_repo(&work_dir, &www_ghe_page).unwrap());
 
         let other_page = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
         assert!(!cwd_matches_repo(&work_dir, &other_page).unwrap());
@@ -1244,10 +1288,10 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(stale_err, Unposted::Refused(_)), "{stale_err:?}");
 
-            let posted2 =
-                Submission::new(page.clone(), inspected2.head().clone(), AckKind::Ack, None)
-                    .post()
-                    .unwrap();
+            let www_page = PullPage::parse("https://www.github.com/owner/repo/pull/42").unwrap();
+            let posted2 = Submission::new(www_page, inspected2.head().clone(), AckKind::Ack, None)
+                .post()
+                .unwrap();
             assert_eq!(posted2.url(), REVIEW_URL);
 
             let logged = fs::read_to_string(&posts_file).unwrap();
@@ -1289,7 +1333,10 @@ mod tests {
             let err = Submission::new(page, new_sha, AckKind::Ack, None)
                 .post()
                 .unwrap_err();
-            assert!(matches!(err, Unposted::Refused(_)), "{err:?}");
+            assert!(
+                matches!(err, Unposted::Refused(ref why) if why.starts_with("gh: Resource") && !why.starts_with("gh: gh:")),
+                "{err:?}"
+            );
             return;
         }
 
