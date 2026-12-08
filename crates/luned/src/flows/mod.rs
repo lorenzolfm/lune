@@ -21,8 +21,8 @@ use lune_domain::flows::{
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
     ReviewAuditOutcomes, ReviewContext, ReviewStage, SessionId, StepFailure, StepLimits,
-    StepLimitsUpdate, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
-    step_and_skill,
+    StepLimitsUpdate, StepPromptText, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit,
+    UnattendedStage, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -611,10 +611,10 @@ enum StepPrompt {
 }
 
 impl StepPrompt {
-    fn texts(self, harness: FlowHarness) -> Result<(String, Option<String>), String> {
+    fn text(self, harness: FlowHarness) -> Result<StepPromptText, String> {
         match self {
             StepPrompt::ShipStage { dir, stage, pr_url } => {
-                Ok(ops::stage_prompts(&dir, harness, &stage, pr_url.as_ref()))
+                ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref())
             }
             StepPrompt::ReviewStage {
                 dir,
@@ -633,12 +633,11 @@ impl StepPrompt {
                         }
                     }
                 }
-                Ok((
-                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?,
-                    None,
-                ))
+                let raw =
+                    ops::review_stage_prompt(&dir, harness, &context, &review_dir, stage, inputs)?;
+                StepPromptText::parse(raw)
             }
-            StepPrompt::Text(prompt) => Ok((prompt, None)),
+            StepPrompt::Text(prompt) => StepPromptText::parse(prompt),
         }
     }
 }
@@ -2315,7 +2314,6 @@ impl Actor {
         };
         let files = ops::StepFiles {
             prompt: run_dir.join(format!("prompt-{stamp}.txt")),
-            followup: Some(run_dir.join(format!("followup-{stamp}.txt"))),
             session_out: run_dir.join(format!("session-{stamp}.id")),
             failure_out: run_dir.join(format!("failure-{stamp}.json")),
             stop: run_dir.join(format!("stop-{stamp}")),
@@ -2364,22 +2362,8 @@ impl Actor {
         let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let (prompt, followup) = prompt.texts(harness)?;
-            let written = |path: &PathBuf, text: &str| {
-                fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
-            };
-            written(&files.prompt, &prompt)?;
-            let followup_file = match (&files.followup, followup) {
-                (Some(path), Some(text)) => {
-                    written(path, &text)?;
-                    Some(path.clone())
-                }
-                _ => None,
-            };
-            let files = ops::StepFiles {
-                followup: followup_file,
-                ..files
-            };
+            let prompt = prompt.text(harness)?;
+            ops::write_step_prompt(&files.prompt, &prompt)?;
             ops::unattended_step_argv(
                 &lune_bin,
                 runner.as_runner(),
@@ -4102,7 +4086,22 @@ mod tests {
         h.start(&spec, FlowMode::Unattended);
         let step_view = h.open_the_step();
         let first_argv = lune_waits::heard("the first step opens", &h.opened_argv);
-        assert!(!first_argv.words().contains(&"--resume".to_owned()));
+        let first_words = first_argv.words();
+        assert!(!first_words.contains(&"--resume".to_owned()));
+        assert!(!first_words.contains(&"--followup-file".to_owned()));
+        let first_prompt_path = first_words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
+            .expect("step argv has --prompt-file");
+        let first_prompt = fs::read_to_string(first_prompt_path).unwrap();
+        assert!(
+            first_prompt.contains("Fix the findings you agree with cleanly"),
+            "{first_prompt}"
+        );
+        assert!(
+            !first_prompt.contains("stop without changing code yet"),
+            "{first_prompt}"
+        );
 
         let update = StepLimitsUpdate::of(Some(7200), Some(1800)).unwrap();
         assert!(h.actor.set_flow_limits(wt(1), update).is_err());
@@ -4166,6 +4165,20 @@ mod tests {
             "{words:?}"
         );
         assert!(!words.contains(&"--followup-file".to_owned()), "{words:?}");
+        let resumed_prompt_path = words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--prompt-file").then_some(pair[1].as_str()))
+            .expect("resumed step argv has --prompt-file");
+        let resumed_prompt = fs::read_to_string(resumed_prompt_path).unwrap();
+        assert!(
+            resumed_prompt.contains("fix the findings you agree with cleanly"),
+            "{resumed_prompt}"
+        );
+        assert!(
+            resumed_prompt
+                .contains("Report what you fixed and what findings you left unaddressed and why."),
+            "{resumed_prompt}"
+        );
     }
 
     #[test]
@@ -4531,5 +4544,23 @@ mod tests {
         assert!(detail.contains("--force-with-lease"), "{detail}");
         assert!(detail.contains("stale info"), "{detail}");
         assert_eq!(remote_feat(), peer_head);
+    }
+
+    #[test]
+    fn step_prompt_text_returns_err_instead_of_panicking_on_invalid_prompts() {
+        let empty = StepPrompt::Text("   \n\t ".to_owned())
+            .text(FlowHarness::ClaudeCode)
+            .unwrap_err();
+        assert!(empty.contains("empty"), "{empty}");
+
+        let huge = StepPrompt::Text("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX + 1))
+            .text(FlowHarness::ClaudeCode)
+            .unwrap_err();
+        assert!(huge.contains("exceeds"), "{huge}");
+
+        let nul = StepPrompt::Text("hi\0there".to_owned())
+            .text(FlowHarness::ClaudeCode)
+            .unwrap_err();
+        assert!(nul.contains("NUL"), "{nul}");
     }
 }

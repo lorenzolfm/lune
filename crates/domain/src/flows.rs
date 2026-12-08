@@ -279,6 +279,71 @@ impl fmt::Display for FlowLabel {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ImplementPrompt(String);
+
+impl ImplementPrompt {
+    pub fn parse(raw: String) -> Result<ImplementPrompt, String> {
+        validate_prompt(&raw)?;
+        Ok(ImplementPrompt(raw))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ImplementPrompt {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<ImplementPrompt, String> {
+        ImplementPrompt::parse(raw)
+    }
+}
+
+impl From<ImplementPrompt> for String {
+    fn from(prompt: ImplementPrompt) -> String {
+        prompt.0
+    }
+}
+
+impl fmt::Display for ImplementPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepPromptText(String);
+
+impl StepPromptText {
+    pub fn parse(raw: String) -> Result<StepPromptText, String> {
+        if raw.trim().is_empty() {
+            return Err("prompt must not be empty".to_owned());
+        }
+        if raw.len() > STEP_PROMPT_BYTES_MAX {
+            return Err(format!("prompt exceeds {STEP_PROMPT_BYTES_MAX} bytes"));
+        }
+        if raw.as_bytes().contains(&0) {
+            return Err("prompt must not contain NUL bytes".to_owned());
+        }
+        Ok(StepPromptText(raw))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<ImplementPrompt> for StepPromptText {
+    fn from(prompt: ImplementPrompt) -> StepPromptText {
+        StepPromptText(prompt.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MergeMethod {
     Squash,
@@ -586,7 +651,7 @@ impl FlowSpec {
         };
         let mut stages = Vec::with_capacity(STAGES_MAX);
         if let FlowEntry::Implement { prompt } = entry {
-            validate_prompt(&prompt)?;
+            let prompt = ImplementPrompt::parse(prompt)?;
             if implement.is_none() && self.stages.len() >= STAGES_MAX {
                 return Err(format!(
                     "flow {}: cannot prepend implement stage past limit of {STAGES_MAX}",
@@ -705,7 +770,6 @@ fn validate_run_stages(
             RunStageKind::Agent(AgentStage::Implement { .. }) if index != 0 => {
                 return Err(format!("flow {flow_name}: implement stage must come first"));
             }
-            RunStageKind::Agent(AgentStage::Implement { prompt }) => validate_prompt(prompt)?,
             RunStageKind::Land if !last => {
                 return Err(format!(
                     "flow {flow_name}: land stage may appear at most once and must be last"
@@ -732,7 +796,7 @@ fn validate_run_stages(
                 }
                 *seen = true;
             }
-            RunStageKind::Agent(AgentStage::ReviewSkill { .. }) | RunStageKind::Land => {}
+            RunStageKind::Agent(_) | RunStageKind::Land => {}
         }
     }
     if is_review && !saw_triage {
@@ -816,7 +880,7 @@ pub enum RunStageKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentStage {
-    Implement { prompt: String },
+    Implement { prompt: ImplementPrompt },
     ReviewSkill { skill: FlowLabel },
 }
 
@@ -8806,7 +8870,7 @@ mod tests {
         assert_eq!(
             stages[0].kind,
             RunStageKind::Agent(AgentStage::Implement {
-                prompt: "Tackle #872".to_owned()
+                prompt: ImplementPrompt::parse("Tackle #872".to_owned()).unwrap()
             })
         );
         let from_pr = FlowSpec::default_spec()
@@ -8822,7 +8886,7 @@ mod tests {
             RunStage {
                 label: FlowLabel::parse("stage label", "implement").unwrap(),
                 kind: RunStageKind::Agent(AgentStage::Implement {
-                    prompt: "late".to_owned(),
+                    prompt: ImplementPrompt::parse("late".to_owned()).unwrap(),
                 }),
             },
         );
@@ -11592,5 +11656,23 @@ mod tests {
                 .is_err(),
             "two worktrees cannot concurrently review the same PR head"
         );
+    }
+
+    #[test]
+    fn step_prompt_text_and_implement_prompt_reject_invalid_values() {
+        assert!(StepPromptText::parse("   \n ".to_owned()).is_err());
+        assert!(StepPromptText::parse("a".repeat(STEP_PROMPT_BYTES_MAX + 1)).is_err());
+        assert!(StepPromptText::parse("ok\0bad".to_owned()).is_err());
+        assert_eq!(
+            StepPromptText::parse("review this".to_owned())
+                .unwrap()
+                .as_str(),
+            "review this"
+        );
+
+        assert!(serde_json::from_str::<ImplementPrompt>("\"   \"").is_err());
+        assert!(serde_json::from_str::<ImplementPrompt>("\"a\\u0000b\"").is_err());
+        let valid: ImplementPrompt = serde_json::from_str("\"ship it\"").unwrap();
+        assert_eq!(valid.as_str(), "ship it");
     }
 }
