@@ -4623,6 +4623,13 @@ mod tests {
                 .map(|pair| pair[1].clone())
         }
 
+        fn limits_notice(prompt: &str) -> &str {
+            let (_, notice) = prompt
+                .rsplit_once("\n\nTime limits ")
+                .unwrap_or_else(|| panic!("missing step limits notice: {prompt}"));
+            notice
+        }
+
         let mut spec = FlowSpec::default_spec();
         spec.policy.step_timeout = lune_domain::flows::StepTimeout::of(45 * 60).unwrap();
         spec.policy.step_idle = lune_domain::flows::StepIdle::of(7 * 60).unwrap();
@@ -4650,18 +4657,19 @@ mod tests {
             implement_prompt.contains("Implement the widget"),
             "{implement_prompt}"
         );
+        let implement_notice = limits_notice(&implement_prompt);
         assert!(
-            implement_prompt.contains("wall cap of 45m"),
-            "{implement_prompt}"
+            implement_notice.contains("wall cap of 45m"),
+            "{implement_notice}"
         );
         assert!(
-            implement_prompt.contains("no output for 7m"),
-            "{implement_prompt}"
+            implement_notice.contains("no output for 7m"),
+            "{implement_notice}"
         );
-        assert!(implement_prompt.contains("deadline "), "{implement_prompt}");
-        assert!(implement_prompt.contains(" UTC)"), "{implement_prompt}");
-        assert!(!implement_prompt.contains("3h"), "{implement_prompt}");
-        assert!(!implement_prompt.contains("20m"), "{implement_prompt}");
+        assert!(implement_notice.contains("deadline "), "{implement_notice}");
+        assert!(implement_notice.contains(" UTC)"), "{implement_notice}");
+        assert!(!implement_notice.contains("3h"), "{implement_notice}");
+        assert!(!implement_notice.contains("20m"), "{implement_notice}");
 
         h.actor.handle_command(
             Command::TerminalExited {
@@ -4678,12 +4686,16 @@ mod tests {
         let review_prompt =
             fs::read_to_string(flag_value(&review_argv, "--prompt-file").unwrap()).unwrap();
         assert!(flag_value(&review_argv, "--followup-file").is_none());
-        assert!(review_prompt.contains("45m"), "{review_prompt}");
-        assert!(review_prompt.contains("no output for 7m"), "{review_prompt}");
-        assert!(review_prompt.contains("deadline "), "{review_prompt}");
-        assert!(review_prompt.contains(" UTC)"), "{review_prompt}");
-        assert!(!review_prompt.contains("3h"), "{review_prompt}");
-        assert!(!review_prompt.contains("20m"), "{review_prompt}");
+        let review_notice = limits_notice(&review_prompt);
+        assert!(review_notice.contains("45m"), "{review_notice}");
+        assert!(
+            review_notice.contains("no output for 7m"),
+            "{review_notice}"
+        );
+        assert!(review_notice.contains("deadline "), "{review_notice}");
+        assert!(review_notice.contains(" UTC)"), "{review_notice}");
+        assert!(!review_notice.contains("3h"), "{review_notice}");
+        assert!(!review_notice.contains("20m"), "{review_notice}");
 
         h.capture_a_session(review_view);
         let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
@@ -4712,19 +4724,20 @@ mod tests {
         let continued_argv = lune_waits::heard("continued step opens", &h.opened_argv);
         let continued_prompt =
             fs::read_to_string(flag_value(&continued_argv, "--prompt-file").unwrap()).unwrap();
+        let continued_notice = limits_notice(&continued_prompt);
         assert!(
-            continued_prompt.contains("2h left on the wall cap"),
-            "{continued_prompt}"
+            continued_notice.contains("2h left on the wall cap"),
+            "{continued_notice}"
         );
         assert!(
-            continued_prompt.contains("no output for 13m"),
-            "{continued_prompt}"
+            continued_notice.contains("no output for 13m"),
+            "{continued_notice}"
         );
-        assert!(continued_prompt.contains("deadline "), "{continued_prompt}");
-        assert!(!continued_prompt.contains("45m"), "{continued_prompt}");
-        assert!(!continued_prompt.contains("7m"), "{continued_prompt}");
-        assert!(!continued_prompt.contains("3h"), "{continued_prompt}");
-        assert!(!continued_prompt.contains("20m"), "{continued_prompt}");
+        assert!(continued_notice.contains("deadline "), "{continued_notice}");
+        assert!(!continued_notice.contains("45m"), "{continued_notice}");
+        assert!(!continued_notice.contains("7m"), "{continued_notice}");
+        assert!(!continued_notice.contains("3h"), "{continued_notice}");
+        assert!(!continued_notice.contains("20m"), "{continued_notice}");
 
         let non_default = StepLimits::of(
             lune_domain::flows::StepTimeout::of(75 * 60).unwrap(),
@@ -4773,16 +4786,15 @@ mod tests {
             fix_checks_prompt.as_str(),
             continue_helper_prompt.as_str(),
         ] {
-            assert!(prompt.contains("1h15m"), "{prompt}");
-            assert!(prompt.contains("no output for 9m"), "{prompt}");
-            assert!(prompt.contains("2026-10-29 15:18:12 UTC"), "{prompt}");
-            assert!(!prompt.contains("3h"), "{prompt}");
-            assert!(!prompt.contains("20m"), "{prompt}");
+            let notice = limits_notice(prompt);
+            assert!(notice.contains("1h15m"), "{notice}");
+            assert!(notice.contains("no output for 9m"), "{notice}");
+            assert!(notice.contains("2026-10-29 15:18:12 UTC"), "{notice}");
+            assert!(!notice.contains("3h"), "{notice}");
+            assert!(!notice.contains("20m"), "{notice}");
         }
         assert!(
-            continue_helper_prompt
-                .as_str()
-                .contains("1h15m left on the wall cap"),
+            limits_notice(continue_helper_prompt.as_str()).contains("1h15m left on the wall cap"),
             "{}",
             continue_helper_prompt.as_str()
         );
