@@ -769,9 +769,18 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
     };
     click(&mut window, main);
     eventually(
-        "a click on main's row goes back to the view it left",
-        || back_on(&window, Side::Right),
+        "a click on main's row shows main while keeping focus in the sidebar",
+        || {
+            (used(first) > used(second)
+                && seam(&window) == Some(split)
+                && window.cursor().is_none())
+            .then_some(())
+        },
     );
+    window.send("i");
+    eventually("i on main's row enters Insert on the view it left", || {
+        back_on(&window, Side::Right)
+    });
     let left = main + 1;
     let screen = window.screen();
     let below = in_sidebar(&screen[left]);
@@ -780,7 +789,11 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
         "main's first view sits below its row: {screen:?}"
     );
     click(&mut window, left);
-    eventually("a click on a view's row focuses it", || {
+    eventually("a click on a view's row keeps focus in the sidebar", || {
+        window.cursor().is_none().then_some(())
+    });
+    window.send("i");
+    eventually("i on a view's row enters Insert on it", || {
         (side(&window, split) == Some(Side::Left)).then_some(())
     });
     let docs = sidebar_row(&window, "▾ docs");
@@ -789,7 +802,17 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
         (used(second) > used(first)).then_some(())
     });
     click(&mut window, main);
-    eventually("main's row goes to the view focused last", || {
+    eventually(
+        "main's row shows main while keeping focus in the sidebar",
+        || {
+            (used(first) > used(second)
+                && seam(&window) == Some(split)
+                && window.cursor().is_none())
+            .then_some(())
+        },
+    );
+    window.send("i");
+    eventually("i goes to the view focused last", || {
         back_on(&window, Side::Left)
     });
 }
@@ -940,7 +963,7 @@ esac
     eventually("a click on work's row shows its home", || {
         window.shows(UNHOSTED).then_some(())
     });
-    window.send("tackle these\r");
+    window.send("itackle these\r");
     eventually("the agent's turn began", || {
         home.join("turns").exists().then_some(())
     });
@@ -957,7 +980,7 @@ esac
     eventually("the home comes back with its talk and the answer", || {
         (window.shows("tackle these") && window.shows("Started all three.")).then_some(())
     });
-    window.send("more\r");
+    window.send("imore\r");
     eventually("the second turn began", || {
         (fs::read_to_string(home.join("turns")).ok()?.trim() == "2").then_some(())
     });

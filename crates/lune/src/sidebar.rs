@@ -2329,6 +2329,10 @@ pub enum Asked {
         dir: Dir,
         branch: Said,
     },
+    Show {
+        on: Machine,
+        place: Place,
+    },
     Go {
         on: Machine,
         place: Place,
@@ -3531,6 +3535,7 @@ pub struct SidebarState {
     keys: Keys,
     here_row: Option<Spot>,
     lit: Option<Lit>,
+    awaiting_worktree_focus: Option<(Machine, WorktreeId)>,
     modes: ModeStore,
     viewport: Viewport,
     revealed: Option<Spot>,
@@ -4198,6 +4203,10 @@ impl Sidebar {
         });
     }
 
+    pub fn light_place(&mut self, on: &Machine, place: &Place) {
+        self.edit(|state| state.light_place(on, place));
+    }
+
     pub fn holding(&self) -> Holding {
         self.state().holding()
     }
@@ -4376,6 +4385,11 @@ impl Sidebar {
     #[cfg(test)]
     pub fn turning(&self) -> bool {
         self.state().turning()
+    }
+
+    #[cfg(test)]
+    pub fn lit_place(&self) -> Option<&Place> {
+        self.state().lit_spot().and_then(Spot::place)
     }
 
     #[cfg(test)]
@@ -4671,6 +4685,7 @@ impl SidebarState {
             keys: Keys::default(),
             here_row: None,
             lit: None,
+            awaiting_worktree_focus: None,
             modes: ModeStore::new(),
             viewport: Viewport::Collapsed {
                 area: Rect::default(),
@@ -4928,6 +4943,7 @@ impl SidebarState {
     }
 
     fn focus(&mut self, keys: Keys, wall: SystemTime) {
+        self.awaiting_worktree_focus = None;
         if self.modes.is_afloat() {
             self.end_mode();
         }
@@ -5076,10 +5092,21 @@ impl SidebarState {
             self.unfold_home(project, view);
         }
         self.rebuild(now);
+        if let Some((awaiting_on, awaiting_worktree)) = self.awaiting_worktree_focus.as_ref() {
+            if self.on() != awaiting_on || worktree != Some(*awaiting_worktree) {
+                self.awaiting_worktree_focus = None;
+            } else if view.is_some() {
+                self.awaiting_worktree_focus = None;
+                if let Some(here) = self.here_row.clone() {
+                    self.light(here);
+                }
+            }
+        }
         true
     }
 
     fn unseat(&mut self, now: SystemTime) -> bool {
+        self.awaiting_worktree_focus = None;
         let had = self.seat.take().is_some();
         if had {
             self.rebuild(now);
@@ -6509,6 +6536,37 @@ impl SidebarState {
         Some((machine, worktree))
     }
 
+    fn light_place(&mut self, on: &Machine, place: &Place) {
+        self.awaiting_worktree_focus = None;
+        let spot = Spot::on(on, place.clone());
+        let Some(at) = self.row_of(&spot) else {
+            return;
+        };
+        if self.stops(at) {
+            self.light(spot);
+            return;
+        }
+        if let Place::Worktree(worktree) = place {
+            if let Some(here) = self.here_row.clone()
+                && here.worktree().is_some_and(|parent| parent.same(&spot))
+                && self.row_of(&here).is_some_and(|index| self.stops(index))
+            {
+                self.light(here);
+                return;
+            }
+            if self.seat.as_ref().is_some_and(|seat| {
+                seat.on == *on
+                    && seat.worktree() == Some(worktree.worktree)
+                    && seat.view().is_none()
+            }) {
+                self.awaiting_worktree_focus = Some((on.clone(), worktree.worktree));
+            }
+        }
+        if let Some(stop) = (at..self.rows.len()).find(|index| self.stops(*index)) {
+            self.light(self.rows[stop].spot());
+        }
+    }
+
     fn light(&mut self, spot: Spot) {
         match &mut self.lit {
             Some(Lit::Closing { spot: closing, .. }) if closing.same(&spot) => {
@@ -6685,6 +6743,7 @@ impl SidebarState {
     }
 
     fn key_from(&mut self, key: &KeyEvent, now: Moment, came: Came) -> Asked {
+        self.awaiting_worktree_focus = None;
         self.notices.clock(now);
         if self.pressed() {
             if key.code == KeyCode::Esc {
@@ -6872,7 +6931,7 @@ impl SidebarState {
                 Some(Top::Last) => self.end(true),
                 Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
                 Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
-                Some(Top::Chord(SidebarChord::Close)) if key.is_repeat() => {}
+                Some(Top::Chord(SidebarChord::Close) | Top::Insert) if key.is_repeat() => {}
                 Some(Top::Chord(SidebarChord::Close)) => {
                     if let Some((lit, _)) = self.lit_closable() {
                         self.pend(Pending::Chord(Lead::Close(lit), wait));
@@ -6881,6 +6940,7 @@ impl SidebarState {
                 Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
                 Some(Top::Flash) => return Asked::Flash,
                 Some(Top::Fold(folded)) => self.fold(folded, wall),
+                Some(Top::Insert) => return self.enter(wall),
                 Some(Top::Menu) => return self.open_menu(),
                 Some(Top::Command(Command::Search)) => self.open_search(wall),
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(wall),
@@ -9161,7 +9221,19 @@ impl SidebarState {
             self.toggle(now);
             return Asked::Nothing;
         };
+        self.show(on, place, now)
+    }
+
+    fn enter(&mut self, now: SystemTime) -> Asked {
+        let Some((on, place)) = self.lit_spot().cloned().and_then(Spot::placed) else {
+            return Asked::Nothing;
+        };
         self.go_to(on, place, now)
+    }
+
+    fn show(&mut self, on: Machine, place: Place, now: SystemTime) -> Asked {
+        self.close_search(now);
+        Asked::Show { on, place }
     }
 
     fn go_to(&mut self, on: Machine, place: Place, now: SystemTime) -> Asked {
@@ -9182,6 +9254,9 @@ impl SidebarState {
             MouseEventKind::Down(_) | MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
         ) {
             self.unpend();
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.awaiting_worktree_focus = None;
         }
         match mouse.kind {
             MouseEventKind::ScrollDown => {
@@ -9360,7 +9435,7 @@ impl SidebarState {
         if stops {
             self.light(spot);
         }
-        self.go_to(on, place, wall)
+        self.show(on, place, wall)
     }
 
     fn line_of(&self, y: u16, area: Rect) -> Option<usize> {
@@ -12406,6 +12481,13 @@ mod tests {
         }
     }
 
+    fn show_here(place: Place) -> Asked {
+        Asked::Show {
+            on: Machine::Local,
+            place,
+        }
+    }
+
     fn go_here(place: Place) -> Asked {
         Asked::Go {
             on: Machine::Local,
@@ -12917,7 +12999,7 @@ mod tests {
         let empty = Place::Session(listed("empty", 7));
         assert_eq!(lit_place(&sidebar), Some(empty.clone()));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(empty));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(empty));
         type_in(&mut sidebar, "jj");
         let worktree = WorktreeId::of(31).unwrap();
         let solo = project_row("solo", 8);
@@ -12925,7 +13007,7 @@ mod tests {
             project: solo,
             worktree,
         });
-        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(place));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(place));
     }
 
     #[test]
@@ -12986,7 +13068,7 @@ mod tests {
         let project = project_row("lune", 7);
         let worktree = |id| {
             let worktree = WorktreeId::of(id).unwrap();
-            go_here(Place::Worktree(WorktreePlace {
+            show_here(Place::Worktree(WorktreePlace {
                 project: project.clone(),
                 worktree,
             }))
@@ -13026,7 +13108,7 @@ mod tests {
         sidebar.let_go();
         assert_eq!(
             click(&mut sidebar, 10, 10, area),
-            go_here(Place::Session(listed("newer", 20)))
+            show_here(Place::Session(listed("newer", 20)))
         );
     }
 
@@ -13232,7 +13314,10 @@ mod tests {
         sidebar.light(newer);
         let pressed = moment(160_000);
 
-        assert_eq!(sidebar.key(&char('a'), pressed), Asked::Nothing);
+        assert_eq!(
+            sidebar.key(&char('a'), pressed),
+            go_here(Place::Session(listed("newer", 20)))
+        );
         assert!(!folded(&sidebar, "newer"), "bare a does not fold");
 
         assert_eq!(sidebar.key(&char('z'), pressed), Asked::Nothing);
@@ -13258,7 +13343,10 @@ mod tests {
         assert!(folded(&sidebar, "newer"), "Esc drops z without toggling");
 
         assert_eq!(sidebar.key(&char('g'), pressed), Asked::Nothing);
-        assert_eq!(sidebar.key(&char('a'), pressed), Asked::Nothing);
+        assert_eq!(
+            sidebar.key(&char('a'), pressed),
+            go_here(Place::Session(listed("newer", 20)))
+        );
         assert!(folded(&sidebar, "newer"), "g a does not toggle fold");
 
         assert_eq!(sidebar.key(&char('z'), pressed), Asked::Nothing);
@@ -13807,7 +13895,7 @@ mod tests {
         let fish = own_view_of("older", 2, 1);
         assert_eq!(
             click(&mut sidebar, 10, 3, Rect::new(0, 0, 32, 14)),
-            go_here(fish)
+            show_here(fish)
         );
         let (_, lit) = seen(&mut sidebar, false, 32, 14);
         assert_eq!(lit, [4, 5, 6]);
@@ -13931,7 +14019,7 @@ mod tests {
         }
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let z = Place::Session(listed("z", 40));
-        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(z));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(z));
     }
 
     #[test]
@@ -13942,7 +14030,7 @@ mod tests {
         type_in(&mut sidebar, "hh");
         let older = Place::Session(listed("older", 10));
         assert_eq!(lit_place(&sidebar), Some(older.clone()));
-        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(older));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(older));
         let lines = screen(&mut sidebar, false, 32, 7);
         assert!(lines[4].starts_with(" ▸ older"), "{lines:?}");
         assert_eq!(lines[5..7], ["", " ● newer"], "{lines:?}");
@@ -14150,13 +14238,13 @@ mod tests {
         let area = Rect::new(0, 0, 32, 11);
         screen(&mut sidebar, false, area.width, area.height);
         let view = tab_view_of("older", 10, 1, 2);
-        assert_eq!(click(&mut sidebar, 10, 8, area), go_here(view));
+        assert_eq!(click(&mut sidebar, 10, 8, area), show_here(view));
         let older = Place::Session(listed("older", 10));
-        assert_eq!(click(&mut sidebar, 10, 4, area), go_here(older.clone()));
+        assert_eq!(click(&mut sidebar, 10, 4, area), show_here(older.clone()));
         assert!(!folded(&sidebar, "older"));
         assert_eq!(click(&mut sidebar, 1, 4, area), Asked::Take);
         assert!(folded(&sidebar, "older"));
-        assert_eq!(click(&mut sidebar, 10, 4, area), go_here(older));
+        assert_eq!(click(&mut sidebar, 10, 4, area), show_here(older));
     }
 
     #[test]
@@ -14175,7 +14263,7 @@ mod tests {
         assert!(sidebar.search().is_some());
         type_in(&mut sidebar, "older");
         screen(&mut sidebar, true, area.width, area.height);
-        let older = go_here(Place::Session(listed("older", 10)));
+        let older = show_here(Place::Session(listed("older", 10)));
         assert_eq!(
             click(&mut sidebar, 1, 4, area),
             older,
@@ -14191,9 +14279,9 @@ mod tests {
         let area = Rect::new(0, 0, 32, 6);
         screen(&mut sidebar, false, area.width, area.height);
         let x = Place::Session(listed("x", 10));
-        assert_eq!(click(&mut sidebar, 10, 4, area), go_here(x.clone()));
+        assert_eq!(click(&mut sidebar, 10, 4, area), show_here(x.clone()));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(x));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(x));
     }
 
     #[test]
@@ -14209,7 +14297,7 @@ mod tests {
         assert_eq!(lines[usize::from(at("a word"))], " a word", "{lines:?}");
         assert_eq!(click(&mut sidebar, 10, at("a word"), area), Asked::Take);
         let older = Place::Session(listed("older", 10));
-        assert_eq!(click(&mut sidebar, 10, at("older"), area), go_here(older));
+        assert_eq!(click(&mut sidebar, 10, at("older"), area), show_here(older));
     }
 
     #[test]
@@ -16464,11 +16552,11 @@ mod tests {
                 project: project.clone(),
                 worktree,
             };
-            go_here(Place::View(ViewPlace::new(worktree, ViewKey::terminal(id))))
+            show_here(Place::View(ViewPlace::new(worktree, ViewKey::terminal(id))))
         };
         let worktree = |id| {
             let worktree = WorktreeId::of(id).unwrap();
-            go_here(Place::Worktree(WorktreePlace {
+            show_here(Place::Worktree(WorktreePlace {
                 project: project.clone(),
                 worktree,
             }))
@@ -16704,7 +16792,7 @@ mod tests {
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(
                 sidebar.key(&enter, moment(160_000)),
-                go_here(best),
+                show_here(best),
                 "{typed}"
             );
         }
@@ -16791,7 +16879,7 @@ mod tests {
             };
             let pix = tab_view_of("bipa", 10, 2, 3);
             let went = if close == Some(KeyCode::Enter) {
-                go_here(pix)
+                show_here(pix)
             } else {
                 Asked::Nothing
             };
@@ -16814,7 +16902,7 @@ mod tests {
         type_in(&mut sidebar, "/pix");
         let pix = tab_view_of("bipa", 1, 2, 3);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(pix.clone()));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(pix.clone()));
         sit(&mut sidebar, &pix);
         let rows = rows_shown(&mut sidebar);
         assert_eq!(
@@ -17460,7 +17548,7 @@ mod tests {
         let now = moment(160_000);
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
-        for key in ['m', 'o', 'y', 'n', 'f', 'c', 'a', 'b', 'r', 't', 'w', 'p'] {
+        for key in ['m', 'o', 'y', 'n', 'f', 'c', 'b', 'r', 't', 'w', 'p'] {
             assert_eq!(
                 sidebar.key(&char(key), now),
                 Asked::Nothing,
@@ -20761,7 +20849,7 @@ mod tests {
         );
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let zed = Place::Session(listed("zed", 30));
-        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(zed));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(zed));
         assert!(matches!(sidebar.modes.mode(), Mode::Idle));
     }
 
@@ -21065,7 +21153,7 @@ mod tests {
         let mut sidebar = searched();
         let area = Rect::new(0, 0, 32, 26);
         framed(&mut sidebar, area);
-        let api = || go_here(view_of("bipa", 10, 1));
+        let api = || show_here(view_of("bipa", 10, 1));
         assert_eq!(swept(&mut sidebar, area, (10, 6), (11, 6)), api());
         assert_eq!(swept(&mut sidebar, area, (10, 6), (9, 6)), api());
         assert_eq!(swept(&mut sidebar, area, (10, 6), (12, 6)), copied("-i-"));
@@ -21979,7 +22067,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "Gkk");
         let fix = view_of("main", 20, 1);
-        let there = Asked::Go {
+        let there = Asked::Show {
             on: Machine::Remote(nixos()),
             place: fix,
         };
@@ -24131,7 +24219,7 @@ mod tests {
         let asked = sidebar.mouse(mouse(MouseEventKind::Up(left), 10, lit_y), wall);
         assert_eq!(
             asked,
-            Asked::Go {
+            Asked::Show {
                 on: Machine::Local,
                 place: lit_place(&sidebar).unwrap(),
             }
@@ -24376,7 +24464,7 @@ mod tests {
         assert_ne!(shifted_at, Some(newer_spot));
         assert_eq!(
             sidebar.mouse(mouse(MouseEventKind::Up(left), 10, newer_y), wall),
-            go_here(Place::Session(listed("newer", 20))),
+            show_here(Place::Session(listed("newer", 20))),
             "releasing activates the pressed row rather than the row that shifted under the pointer"
         );
     }
@@ -25335,5 +25423,51 @@ mod tests {
             ),
             "right-pane tile visible far down a tall sidebar still gets single-letter priority"
         );
+    }
+
+    #[test]
+    fn enter_shows_while_i_and_a_go_into_placed_rows_and_preserve_za_and_machine_fold() {
+        let mut sidebar = two_worktrees();
+        let now = moment(160_000);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let press = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let repeat =
+            |c| KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::NONE, KeyEventKind::Repeat);
+
+        let fix_worktree = Place::Worktree(lune_worktree(31));
+        let fix_view = Place::View(ViewPlace::new(lune_worktree(31), ViewKey::terminal(1)));
+
+        sidebar.light(Spot::Local(fix_worktree.clone()));
+        assert_eq!(sidebar.key(&enter, now), show_here(fix_worktree.clone()));
+        assert_eq!(sidebar.key(&press('i'), now), go_here(fix_worktree.clone()));
+        assert_eq!(sidebar.key(&press('a'), now), go_here(fix_worktree.clone()));
+        assert_eq!(sidebar.key(&repeat('i'), now), Asked::Nothing);
+        assert_eq!(sidebar.key(&repeat('a'), now), Asked::Nothing);
+
+        let worktree_fold = Fold::Worktree(&Machine::Local, WorktreeId::of(31).unwrap());
+        assert!(!sidebar.folds.contains(worktree_fold));
+        assert_eq!(sidebar.key(&press('z'), now), Asked::Nothing);
+        assert_eq!(sidebar.key(&press('a'), now), Asked::Nothing);
+        assert!(sidebar.folds.contains(worktree_fold));
+        assert_eq!(sidebar.key(&press('z'), now), Asked::Nothing);
+        assert_eq!(sidebar.key(&press('a'), now), Asked::Nothing);
+        assert!(!sidebar.folds.contains(worktree_fold));
+
+        sidebar.light(Spot::Local(fix_view.clone()));
+        assert_eq!(sidebar.key(&enter, now), show_here(fix_view.clone()));
+        assert_eq!(sidebar.key(&press('i'), now), go_here(fix_view.clone()));
+        assert_eq!(sidebar.key(&press('a'), now), go_here(fix_view));
+
+        let mut remote_sidebar = fresh();
+        remote_sidebar.hear(machines());
+        remote_sidebar.focus(Keys::Sidebar, test_wall());
+        remote_sidebar.light(Spot::Machine(Machine::Local));
+        let machine_fold = Fold::Machine(&Machine::Local);
+        assert!(!remote_sidebar.folds.contains(machine_fold));
+        assert_eq!(remote_sidebar.key(&press('i'), now), Asked::Nothing);
+        assert_eq!(remote_sidebar.key(&press('a'), now), Asked::Nothing);
+        assert!(!remote_sidebar.folds.contains(machine_fold));
+        assert_eq!(remote_sidebar.key(&enter, now), Asked::Nothing);
+        assert!(remote_sidebar.folds.contains(machine_fold));
     }
 }

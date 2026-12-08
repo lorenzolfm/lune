@@ -77,7 +77,9 @@ a terminal view, a cursor moves through the screen and scrollback with
 `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen); `v`/`V` enter Visual by character or line, `y` copies the
 selection over OSC52 and returns to Normal, and `Esc` leaves Visual. In the
-sidebar, `za` (or `h`/`l`) folds and unfolds rows, and `?` lists every key.
+sidebar, `Enter` (or a click) shows the row on the right and keeps the focus in
+the sidebar in Normal, `i` or `a` shows the row and enters Insert (or Locked),
+`za` (or `h`/`l`) folds and unfolds rows, and `?` lists every key.
 `Super k` opens the two-step command palette — both share the same domain-first
 commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
 `Agent`, `Brief`, `Machine`, `Forward`, `Git`, `Voice`, `Layout`, `Log`,
