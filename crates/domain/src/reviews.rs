@@ -655,6 +655,11 @@ impl FindingDisposition {
     pub const fn is_user_curated(&self) -> bool {
         self.is_edited() || self.is_skipped() || self.is_posted()
     }
+
+    #[must_use]
+    pub fn is_postable(&self) -> bool {
+        self.tag() == FindingTag::Comment && !self.is_skipped() && self.posted_url().is_none()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -914,6 +919,11 @@ impl ReviewFinding {
     #[must_use]
     pub const fn is_user_curated(&self) -> bool {
         self.disposition.is_user_curated()
+    }
+
+    #[must_use]
+    pub fn is_postable(&self) -> bool {
+        self.disposition.is_postable()
     }
 
     #[must_use]
@@ -1291,6 +1301,27 @@ impl ReviewReport {
         }
         Ok(())
     }
+
+    pub fn postable_comments(&self) -> impl Iterator<Item = &ReviewFinding> {
+        self.findings.iter().filter(|finding| finding.is_postable())
+    }
+
+    #[must_use]
+    pub fn comment_counts(&self) -> (u32, u32) {
+        let mut already_posted = 0u32;
+        let mut skipped = 0u32;
+        for finding in &self.findings {
+            if finding.tag() != FindingTag::Comment {
+                continue;
+            }
+            if finding.posted_url().is_some() {
+                already_posted = already_posted.saturating_add(1);
+            } else if finding.is_skipped() {
+                skipped = skipped.saturating_add(1);
+            }
+        }
+        (already_posted, skipped)
+    }
 }
 
 fn validate_report_parts(
@@ -1321,39 +1352,49 @@ fn validate_report_parts(
     Ok(())
 }
 
+fn validate_path_component(field: &str, component: &str) -> Result<(), String> {
+    let mut parts = Path::new(component).components();
+    let single_normal = matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+        && !component.contains('/')
+        && !component.contains('\\');
+    if !single_normal {
+        return Err(format!(
+            "review folder {field} {component:?} is not a safe path component"
+        ));
+    }
+    Ok(())
+}
+
+pub fn pr_reviews_dir(state_dir: &Path, pr: &GitHubPullPage) -> Result<PathBuf, String> {
+    let owner = pr.repository().owner().to_ascii_lowercase();
+    let repo = pr.repository().name().to_ascii_lowercase();
+    let number = pr.number().get().to_string();
+    for (field, component) in [
+        ("owner", owner.as_str()),
+        ("repo", repo.as_str()),
+        ("number", number.as_str()),
+    ] {
+        validate_path_component(field, component)?;
+    }
+    let root = state_dir.join(REVIEWS_DIR);
+    let dir = root.join(owner).join(repo).join(number);
+    assert!(dir.starts_with(state_dir));
+    assert!(dir.starts_with(&root));
+    Ok(dir)
+}
+
 pub fn review_dir(
     state_dir: &Path,
     pr: &GitHubPullPage,
     head_sha: &GitOid,
 ) -> Result<PathBuf, String> {
-    let owner = pr.repository().owner().to_ascii_lowercase();
-    let repo = pr.repository().name().to_ascii_lowercase();
-    let number = pr.number().get().to_string();
+    let pr_dir = pr_reviews_dir(state_dir, pr)?;
     let sha = head_sha.as_str();
-    for (field, component) in [
-        ("owner", owner.as_str()),
-        ("repo", repo.as_str()),
-        ("number", number.as_str()),
-        ("head_sha", sha),
-    ] {
-        let mut parts = Path::new(component).components();
-        let single_normal = matches!(parts.next(), Some(Component::Normal(_)))
-            && parts.next().is_none()
-            && !component.contains('/')
-            && !component.contains('\\');
-        if !single_normal {
-            return Err(format!(
-                "review folder {field} {component:?} is not a safe path component"
-            ));
-        }
-    }
-    let dir = state_dir
-        .join(REVIEWS_DIR)
-        .join(&owner)
-        .join(&repo)
-        .join(number)
-        .join(sha);
-    assert!(dir.starts_with(state_dir.join(REVIEWS_DIR)));
+    validate_path_component("head_sha", sha)?;
+    let dir = pr_dir.join(sha);
+    assert!(dir.starts_with(state_dir));
+    assert!(dir.starts_with(&pr_dir));
     Ok(dir)
 }
 

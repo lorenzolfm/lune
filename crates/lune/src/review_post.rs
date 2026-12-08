@@ -1,0 +1,750 @@
+use std::num::NonZeroU64;
+use std::path::Path;
+use std::time::SystemTime;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use lune_domain::flows::GitOid;
+use lune_domain::projects::Dir;
+use lune_protocol::github::PullPage;
+use luned::review_post::{
+    InspectedReviewPost, Inspection, PostOutcome, PostedReview, Submission, Unposted, short_sha,
+};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+
+use crate::brief::{self, Asking};
+use crate::cadence::Cadence;
+use crate::host::{Event, Events};
+use crate::jobs::{self, Job};
+use crate::machines::Machine;
+use crate::menu::{self, Hint};
+use crate::moonlight;
+use crate::reach::{self, Luned};
+use crate::sidebar::{self, ACCENT, ERROR};
+
+const TITLE: &str = "Post review comments";
+
+const CHECKING: &str = "Reading review.json and pull request head from GitHub…";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ReviewPostId(NonZeroU64);
+
+impl ReviewPostId {
+    #[must_use]
+    pub fn next(previous: Option<ReviewPostId>) -> ReviewPostId {
+        let id = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev.0.checked_add(1).expect("review post ids do not wrap"),
+        };
+        ReviewPostId(id)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn of(number: u64) -> ReviewPostId {
+        ReviewPostId(NonZeroU64::new(number).expect("test review post id is non-zero"))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Keyed {
+    Nothing,
+    Post,
+    Yank(String),
+    Close,
+}
+
+#[derive(Debug)]
+pub struct Inspecting {
+    number: ReviewPostId,
+    on: Machine,
+    inspection: Inspection,
+}
+
+impl Inspecting {
+    #[must_use]
+    pub fn number(&self) -> ReviewPostId {
+        self.number
+    }
+
+    #[must_use]
+    pub fn into_failed(self, why: String) -> Event {
+        Event::ReviewPostInspected {
+            number: self.number,
+            inspected: Err(why),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Submitting {
+    number: ReviewPostId,
+    on: Machine,
+    submission: Submission,
+}
+
+impl Submitting {
+    #[cfg(test)]
+    #[must_use]
+    pub fn reviewed_head(&self) -> &GitOid {
+        self.submission.reviewed_head()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn allow_outdated(&self) -> bool {
+        self.submission.allow_outdated()
+    }
+
+    #[must_use]
+    pub fn into_refused(self, why: String) -> Event {
+        Event::ReviewPostSubmitted {
+            number: self.number,
+            page: self.submission.page().clone(),
+            outcome: Err(Unposted::Refused(why)),
+        }
+    }
+}
+
+pub fn inspect(
+    inspecting: Inspecting,
+    luned: &Path,
+    events: &Events,
+) -> Result<Asking, (Inspecting, jobs::Busy)> {
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => return Err((inspecting, busy)),
+    };
+    let Inspecting {
+        number,
+        on,
+        inspection,
+    } = inspecting;
+    let luned = luned.to_path_buf();
+    Ok(Asking::on_slot_due(
+        slot,
+        events,
+        move |inspected: Result<Result<InspectedReviewPost, String>, String>| {
+            Event::ReviewPostInspected {
+                number,
+                inspected: inspected.and_then(|inspected| inspected),
+            }
+        },
+        move |wanted, due| {
+            let inspected = match Luned::at(&luned, &on, reach::ANSWER) {
+                Ok(mut daemon) => {
+                    let Some(inspected) = daemon.inspect_review_post(&inspection, wanted) else {
+                        due.forgone();
+                        return;
+                    };
+                    inspected
+                }
+                Err(why) => Err(why),
+            };
+            due.pay(Ok(inspected));
+        },
+    ))
+}
+
+pub fn start(
+    submitting: Submitting,
+    luned: &Path,
+    events: &Events,
+) -> Result<Job, (Submitting, jobs::Busy)> {
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => return Err((submitting, busy)),
+    };
+    let Submitting {
+        number,
+        on,
+        submission,
+    } = submitting;
+    let page = submission.page().clone();
+    let luned = luned.to_path_buf();
+    Ok(slot.run_due(
+        events,
+        move |outcome: Result<Result<PostOutcome, Unposted>, String>| {
+            let outcome = outcome.unwrap_or_else(|why| Err(Unposted::InDoubt(why)));
+            Event::ReviewPostSubmitted {
+                number,
+                page,
+                outcome,
+            }
+        },
+        move |due| {
+            let outcome = match Luned::at(&luned, &on, reach::ANSWER) {
+                Ok(mut daemon) => daemon.post_review_comments(&submission),
+                Err(why) => Err(Unposted::Refused(why)),
+            };
+            due.pay(Ok(outcome));
+        },
+    ))
+}
+
+#[derive(Debug)]
+enum Stage {
+    Checking,
+    Failed(String),
+    NothingToPost {
+        reviewed_head: GitOid,
+        already_posted: u32,
+        skipped: u32,
+    },
+    Confirm {
+        inspected: InspectedReviewPost,
+        scroll: usize,
+    },
+    Posting {
+        inspected: InspectedReviewPost,
+    },
+    Posted {
+        posted: PostedReview,
+        yanked: bool,
+    },
+}
+
+#[derive(Debug)]
+pub struct ReviewPost {
+    number: ReviewPostId,
+    on: Machine,
+    page: PullPage,
+    dir: Dir,
+    stage: Stage,
+}
+
+impl ReviewPost {
+    #[must_use]
+    pub fn new(
+        number: ReviewPostId,
+        on: Machine,
+        page: PullPage,
+        dir: Dir,
+    ) -> (ReviewPost, Inspecting) {
+        let inspecting = Inspecting {
+            number,
+            on: on.clone(),
+            inspection: Inspection::new(page.clone(), Some(dir.clone())),
+        };
+        let modal = ReviewPost {
+            number,
+            on,
+            page,
+            dir,
+            stage: Stage::Checking,
+        };
+        (modal, inspecting)
+    }
+
+    #[must_use]
+    pub fn number(&self) -> ReviewPostId {
+        self.number
+    }
+
+    #[must_use]
+    pub fn checking(&self) -> bool {
+        matches!(self.stage, Stage::Checking)
+    }
+
+    pub fn inspected(&mut self, inspected: Result<InspectedReviewPost, String>) -> bool {
+        let Stage::Checking = self.stage else {
+            return false;
+        };
+        self.stage = match inspected {
+            Ok(inspected) => {
+                assert_eq!(inspected.page, self.page);
+                if inspected.candidates.is_empty() {
+                    Stage::NothingToPost {
+                        reviewed_head: inspected.reviewed_head,
+                        already_posted: inspected.already_posted,
+                        skipped: inspected.skipped,
+                    }
+                } else {
+                    Stage::Confirm {
+                        inspected,
+                        scroll: 0,
+                    }
+                }
+            }
+            Err(why) => Stage::Failed(why),
+        };
+        true
+    }
+
+    pub fn start_post(&mut self) -> Option<Submitting> {
+        let Stage::Confirm { inspected, .. } = &self.stage else {
+            return None;
+        };
+        let inspected = inspected.clone();
+        let submission = Submission::new(
+            self.page.clone(),
+            Some(self.dir.clone()),
+            inspected.reviewed_head.clone(),
+            inspected.head_moved(),
+        );
+        self.stage = Stage::Posting { inspected };
+        Some(Submitting {
+            number: self.number,
+            on: self.on.clone(),
+            submission,
+        })
+    }
+
+    pub fn posted(&mut self, outcome: Result<PostOutcome, Unposted>) {
+        let Stage::Posting { inspected } = &self.stage else {
+            return;
+        };
+        let mut inspected = inspected.clone();
+        self.stage = match outcome {
+            Ok(PostOutcome::Posted(posted)) => {
+                assert_eq!(posted.page, self.page);
+                Stage::Posted {
+                    posted,
+                    yanked: false,
+                }
+            }
+            Ok(PostOutcome::HeadMoved {
+                reviewed_head,
+                live_head,
+            }) => {
+                inspected.reviewed_head = reviewed_head;
+                inspected.live_head = live_head;
+                Stage::Confirm {
+                    inspected,
+                    scroll: 0,
+                }
+            }
+            Err(Unposted::Refused(why)) => {
+                Stage::Failed(format!("{why}\n\nEvery finding remains unposted."))
+            }
+            Err(Unposted::InDoubt(why)) => {
+                Stage::Failed(format!("Review may have been posted: {why}"))
+            }
+        };
+    }
+
+    pub fn scroll(&mut self, by: isize) {
+        let Stage::Confirm {
+            inspected, scroll, ..
+        } = &mut self.stage
+        else {
+            return;
+        };
+        let max_scroll = inspected.candidates.len().saturating_sub(1);
+        let next = scroll.saturating_add_signed(by).min(max_scroll);
+        *scroll = next;
+    }
+
+    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
+        let bare = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+        let control = key.modifiers == KeyModifiers::CONTROL;
+        if key.code == KeyCode::Char('c') && control {
+            return Keyed::Close;
+        }
+        match &mut self.stage {
+            Stage::Checking | Stage::Posting { .. } => {
+                if key.code == KeyCode::Esc && bare {
+                    Keyed::Close
+                } else {
+                    Keyed::Nothing
+                }
+            }
+            Stage::Failed(_) | Stage::NothingToPost { .. } => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) && bare {
+                    Keyed::Close
+                } else {
+                    Keyed::Nothing
+                }
+            }
+            Stage::Confirm {
+                inspected, scroll, ..
+            } => match key.code {
+                KeyCode::Char('y' | 'Y') if bare => Keyed::Post,
+                KeyCode::Char('n' | 'N') | KeyCode::Esc if bare => Keyed::Close,
+                KeyCode::Char('j') | KeyCode::Down if bare => {
+                    let max_scroll = inspected.candidates.len().saturating_sub(1);
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                    Keyed::Nothing
+                }
+                KeyCode::Char('k') | KeyCode::Up if bare => {
+                    *scroll = scroll.saturating_sub(1);
+                    Keyed::Nothing
+                }
+                _ => Keyed::Nothing,
+            },
+            Stage::Posted { posted, yanked } => match key.code {
+                KeyCode::Char('y' | 'Y') if bare => {
+                    *yanked = true;
+                    Keyed::Yank(posted.review_url.url().to_owned())
+                }
+                KeyCode::Enter | KeyCode::Esc if bare => Keyed::Close,
+                _ => Keyed::Nothing,
+            },
+        }
+    }
+
+    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+        let mut cadence = Cadence::default();
+        let Some((inner, room)) = brief::room(over) else {
+            return cadence;
+        };
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        let accent_bold = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let warn_style = Style::new().fg(moonlight::YELLOW);
+        let ok_style = Style::new().fg(moonlight::GREEN);
+        let footer_lines = 2;
+        let content_room = room.saturating_sub(footer_lines);
+        let target = format!("{}{}", self.page.repository(), self.page.number());
+        let right = match &self.on {
+            Machine::Local => target.clone(),
+            Machine::Remote(machine) => format!("{target} on {machine}"),
+        };
+        let mut lines = Vec::new();
+
+        let (keys, spinner_visible): (Vec<(Hint, &'static str)>, bool) = match &self.stage {
+            Stage::Checking => {
+                let header = menu::wrap(&right, inner, accent_bold);
+                let body = menu::waiting(CHECKING, inner, dim, sidebar::frame(wall));
+                let visible = is_spinner_visible(inner, &body, content_room, header.len());
+                append_fitted(&mut lines, header, body, content_room);
+                (vec![(Hint::Esc, "Cancel")], visible)
+            }
+            Stage::Failed(why) => {
+                let header = menu::wrap(&right, inner, accent_bold);
+                let body = brief::paragraphs(why, inner, Style::new().fg(ERROR));
+                append_fitted(&mut lines, header, body, content_room);
+                (vec![(Hint::Esc, "Close")], false)
+            }
+            Stage::NothingToPost {
+                reviewed_head,
+                already_posted,
+                skipped,
+            } => {
+                let header = menu::wrap(
+                    &format!("{right}  ({})", short_sha(reviewed_head)),
+                    inner,
+                    accent_bold,
+                );
+                let message = if *already_posted > 0 {
+                    format!(
+                        "All {already_posted} comment finding(s) on {target} are already posted."
+                    )
+                } else if *skipped > 0 {
+                    format!(
+                        "No unposted comment findings to post for {target} ({skipped} skipped)."
+                    )
+                } else {
+                    format!("No unposted comment findings to post for {target}.")
+                };
+                let mut body = Vec::new();
+                body.push(Line::default());
+                body.extend(brief::paragraphs(&message, inner, Style::new()));
+                append_fitted(&mut lines, header, body, content_room);
+                (vec![(Hint::Esc, "Close")], false)
+            }
+            Stage::Confirm { inspected, scroll } => {
+                let count = inspected.candidates.len();
+                let noun = if count == 1 { "comment" } else { "comments" };
+                let mut header = menu::wrap(
+                    &format!(
+                        "Post {count} {noun} on {right}  ({})",
+                        short_sha(&inspected.reviewed_head)
+                    ),
+                    inner,
+                    accent_bold,
+                );
+                if inspected.head_moved() {
+                    header.extend(brief::paragraphs(
+                        &format!(
+                            "Warning: PR head moved since review (reviewed {}, now {}). \
+                             Posting on {} will show comments as outdated on GitHub.",
+                            short_sha(&inspected.reviewed_head),
+                            short_sha(&inspected.live_head),
+                            short_sha(&inspected.reviewed_head),
+                        ),
+                        inner,
+                        warn_style.add_modifier(Modifier::BOLD),
+                    ));
+                }
+                let mut body = Vec::new();
+                if inspected.already_posted > 0 || inspected.skipped > 0 {
+                    let mut parts = Vec::new();
+                    if inspected.already_posted > 0 {
+                        parts.push(format!("{} already posted", inspected.already_posted));
+                    }
+                    if inspected.skipped > 0 {
+                        parts.push(format!("{} skipped", inspected.skipped));
+                    }
+                    body.extend(menu::wrap(&parts.join(" · "), inner, dim));
+                }
+                body.push(Line::default());
+                for (index, candidate) in inspected.candidates.iter().enumerate().skip(*scroll) {
+                    let location = match candidate.start_line {
+                        Some(start) => format!("{}:{start}-{}", candidate.path, candidate.line),
+                        None => format!("{}:{}", candidate.path, candidate.line),
+                    };
+                    body.extend(menu::wrap(
+                        &format!(
+                            "{}. {location} [{}] — {}",
+                            index + 1,
+                            candidate.side,
+                            candidate.summary
+                        ),
+                        inner,
+                        Style::new(),
+                    ));
+                }
+                append_fitted(&mut lines, header, body, content_room);
+                let confirm_label = if inspected.head_moved() {
+                    "Post outdated"
+                } else {
+                    "Post"
+                };
+                (
+                    vec![(Hint::Char('y'), confirm_label), (Hint::Esc, "Cancel")],
+                    false,
+                )
+            }
+            Stage::Posting { inspected } => {
+                let count = inspected.candidates.len();
+                let noun = if count == 1 { "comment" } else { "comments" };
+                let header = menu::wrap(
+                    &format!("{right}  ({})", short_sha(&inspected.reviewed_head)),
+                    inner,
+                    accent_bold,
+                );
+                let message = format!("Posting {count} {noun} on {target}…");
+                let body = menu::waiting(&message, inner, dim, sidebar::frame(wall));
+                let visible = is_spinner_visible(inner, &body, content_room, header.len());
+                append_fitted(&mut lines, header, body, content_room);
+                (vec![(Hint::Esc, "Close")], visible)
+            }
+            Stage::Posted { posted, yanked } => {
+                let noun = if posted.posted_count == 1 {
+                    "comment"
+                } else {
+                    "comments"
+                };
+                let header = menu::wrap(
+                    &format!("Posted {} {noun} on {target}", posted.posted_count),
+                    inner,
+                    ok_style.add_modifier(Modifier::BOLD),
+                );
+                let mut body = Vec::new();
+                body.push(Line::default());
+                body.extend(menu::wrap(
+                    posted.review_url.url(),
+                    inner,
+                    Style::new().fg(ACCENT).add_modifier(Modifier::UNDERLINED),
+                ));
+                if let Some(warning) = &posted.save_warning {
+                    body.push(Line::default());
+                    body.extend(brief::paragraphs(warning, inner, warn_style));
+                }
+                if *yanked {
+                    body.push(Line::default());
+                    body.extend(menu::wrap("Link yanked to clipboard.", inner, ok_style));
+                }
+                append_fitted(&mut lines, header, body, content_room);
+                (
+                    vec![(Hint::Char('y'), "Yank link"), (Hint::Esc, "Close")],
+                    false,
+                )
+            }
+        };
+
+        lines.push(Line::default());
+        lines.push(menu::keys_line(inner, &keys));
+        brief::boxed(buffer, over, TITLE, &right, &lines);
+        if spinner_visible {
+            cadence.spin();
+        }
+        cadence
+    }
+}
+
+fn is_spinner_visible(
+    inner: usize,
+    body: &[Line<'static>],
+    content_room: usize,
+    header_len: usize,
+) -> bool {
+    inner > 0 && !body.is_empty() && content_room > header_len
+}
+
+fn append_fitted(
+    lines: &mut Vec<Line<'static>>,
+    header: Vec<Line<'static>>,
+    body: Vec<Line<'static>>,
+    room: usize,
+) {
+    let header_len = header.len().min(room);
+    lines.extend(header.into_iter().take(header_len));
+    let remaining = room.saturating_sub(header_len);
+    lines.extend(body.into_iter().take(remaining));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use lune_domain::reviews::{DiffSide, FindingId, ReviewPath};
+    use luned::review_post::{PostCandidate, ReviewLink};
+
+    use super::*;
+
+    const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+    fn page() -> PullPage {
+        PullPage::parse("https://github.com/acme/widget/pull/42").unwrap()
+    }
+
+    fn dir() -> Dir {
+        Dir::parse("/w/widget/pr-42").unwrap()
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn rendered(modal: &ReviewPost) -> String {
+        let area = Rect::new(0, 0, 100, 24);
+        let mut buffer = Buffer::empty(area);
+        let _ = modal.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        let mut text = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    fn inspected(reviewed: &str, live: &str, count: usize) -> InspectedReviewPost {
+        let candidates = (0..count)
+            .map(|i| PostCandidate {
+                id: FindingId::parse(&format!("f{}", i + 1)).unwrap(),
+                path: ReviewPath::parse("src/lib.rs").unwrap(),
+                line: NonZeroU32::new((i + 10) as u32).unwrap(),
+                start_line: None,
+                side: DiffSide::Right,
+                summary: format!("finding {}", i + 1),
+                body: format!("body {}", i + 1),
+            })
+            .collect();
+        InspectedReviewPost {
+            page: page(),
+            reviewed_head: GitOid::parse(reviewed).unwrap(),
+            live_head: GitOid::parse(live).unwrap(),
+            candidates,
+            already_posted: 0,
+            skipped: 0,
+        }
+    }
+
+    #[test]
+    fn confirms_posts_and_yanks_review_link() {
+        let (mut modal, _) = ReviewPost::new(ReviewPostId::of(1), Machine::Local, page(), dir());
+        assert!(modal.checking());
+        assert!(modal.inspected(Ok(inspected(SHA_A, SHA_A, 2))));
+        let screen = rendered(&modal);
+        assert!(
+            screen.contains("Post 2 comments on acme/widget!42"),
+            "{screen}"
+        );
+        assert!(screen.contains("src/lib.rs:10"), "{screen}");
+
+        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
+        let submitting = modal.start_post().unwrap();
+        assert_eq!(submitting.reviewed_head().as_str(), SHA_A);
+        assert!(!submitting.allow_outdated());
+
+        let url = "https://github.com/acme/widget/pull/42#pullrequestreview-99";
+        modal.posted(Ok(PostOutcome::Posted(PostedReview {
+            page: page(),
+            reviewed_head: GitOid::parse(SHA_A).unwrap(),
+            review_url: ReviewLink::parse(url, &page()).unwrap(),
+            posted_count: 2,
+            save_warning: None,
+        })));
+        let posted_screen = rendered(&modal);
+        assert!(
+            posted_screen.contains("Posted 2 comments"),
+            "{posted_screen}"
+        );
+        assert!(posted_screen.contains(url), "{posted_screen}");
+
+        assert_eq!(
+            modal.key(&key(KeyCode::Char('y'))),
+            Keyed::Yank(url.to_owned())
+        );
+        let yanked_screen = rendered(&modal);
+        assert!(yanked_screen.contains("Link yanked"), "{yanked_screen}");
+        assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+    }
+
+    #[test]
+    fn head_moved_warns_and_allows_outdated_only_after_confirm() {
+        let (mut modal, _) = ReviewPost::new(ReviewPostId::of(2), Machine::Local, page(), dir());
+        assert!(modal.inspected(Ok(inspected(SHA_A, SHA_B, 1))));
+        let screen = rendered(&modal);
+        assert!(screen.contains("PR head moved"), "{screen}");
+        assert!(screen.contains("outdated"), "{screen}");
+
+        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
+        let submitting = modal.start_post().unwrap();
+        assert_eq!(submitting.reviewed_head().as_str(), SHA_A);
+        assert!(submitting.allow_outdated());
+    }
+
+    #[test]
+    fn head_moved_race_returns_to_confirm_and_refused_reports_unposted() {
+        let (mut modal, _) = ReviewPost::new(ReviewPostId::of(3), Machine::Local, page(), dir());
+        assert!(modal.inspected(Ok(inspected(SHA_A, SHA_A, 1))));
+        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
+        let first = modal.start_post().unwrap();
+        assert!(!first.allow_outdated());
+
+        modal.posted(Ok(PostOutcome::HeadMoved {
+            reviewed_head: GitOid::parse(SHA_A).unwrap(),
+            live_head: GitOid::parse(SHA_B).unwrap(),
+        }));
+        let moved_screen = rendered(&modal);
+        assert!(moved_screen.contains("PR head moved"), "{moved_screen}");
+
+        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Post);
+        let second = modal.start_post().unwrap();
+        assert!(second.allow_outdated());
+
+        modal.posted(Err(Unposted::Refused(
+            "gh api: Line could not be resolved".to_owned(),
+        )));
+        let refused_screen = rendered(&modal);
+        assert!(
+            refused_screen.contains("Line could not be resolved"),
+            "{refused_screen}"
+        );
+        assert!(
+            refused_screen.contains("Every finding remains unposted"),
+            "{refused_screen}"
+        );
+        assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+    }
+
+    #[test]
+    fn nothing_to_post_does_not_submit() {
+        let (mut modal, _) = ReviewPost::new(ReviewPostId::of(4), Machine::Local, page(), dir());
+        let mut empty = inspected(SHA_A, SHA_A, 0);
+        empty.already_posted = 3;
+        assert!(modal.inspected(Ok(empty)));
+        let screen = rendered(&modal);
+        assert!(screen.contains("already posted"), "{screen}");
+        assert_eq!(modal.key(&key(KeyCode::Char('y'))), Keyed::Nothing);
+        assert!(modal.start_post().is_none());
+        assert_eq!(modal.key(&key(KeyCode::Esc)), Keyed::Close);
+    }
+}

@@ -46,6 +46,9 @@ use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
+use luned::review_post::{
+    InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
+};
 use luned::tasks::AbortOnDrop;
 use luned::work;
 use luned::{Destination, Direction, Growth};
@@ -103,6 +106,7 @@ use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
+use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sidebar::{
     self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place,
     Reorder, RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
@@ -353,6 +357,15 @@ pub enum Event {
         page: PullPage,
         kind: AckKind,
         posted: Result<ReviewLink, Unposted>,
+    },
+    ReviewPostInspected {
+        number: ReviewPostId,
+        inspected: Result<InspectedReviewPost, String>,
+    },
+    ReviewPostSubmitted {
+        number: ReviewPostId,
+        page: PullPage,
+        outcome: Result<ReviewPostOutcome, ReviewUnposted>,
     },
     Picker {
         number: u64,
@@ -1105,6 +1118,7 @@ mod pane {
                         | Over::Ask(_)
                         | Over::Issue(_)
                         | Over::Ack(_)
+                        | Over::ReviewPost(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Dictation(..),
@@ -1122,6 +1136,7 @@ mod pane {
                         | Over::Ask(_)
                         | Over::Issue(_)
                         | Over::Ack(_)
+                        | Over::ReviewPost(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Dictation(..),
@@ -1142,6 +1157,7 @@ enum Over {
     Ask(Ask),
     Issue(Issue),
     Ack(Ack),
+    ReviewPost(ReviewPost),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
     Dictation(Dictation, Where),
@@ -1818,6 +1834,9 @@ enum Effect {
     InspectAck(ack::Inspecting),
     CancelInspectAck(AckId),
     PostAck(ack::Submitting),
+    InspectReviewPost(review_post::Inspecting),
+    CancelInspectReviewPost(ReviewPostId),
+    PostReviewComments(review_post::Submitting),
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -1908,6 +1927,7 @@ struct Effects {
     cancel_asks: Vec<ask::TurnId>,
     cancel_issue_drafts: Vec<(IssueId, issue::DraftId)>,
     cancel_ack_inspects: Vec<AckId>,
+    cancel_review_post_inspects: Vec<ReviewPostId>,
     retire_remotes: Option<HashSet<Destination>>,
     keep_width: bool,
     panel_watch: Option<PanelWatch>,
@@ -1931,6 +1951,10 @@ impl Effects {
             }
             Effect::CancelInspectAck(number) => {
                 self.cancel_ack_inspect(number);
+                Ok(())
+            }
+            Effect::CancelInspectReviewPost(number) => {
+                self.cancel_review_post_inspect(number);
                 Ok(())
             }
             Effect::RetireRemotes(configured) => {
@@ -2030,6 +2054,30 @@ impl Effects {
         }
     }
 
+    fn cancel_review_post_inspect(&mut self, number: ReviewPostId) {
+        if let Some(at) = self.queued.iter().position(|effect| {
+            matches!(
+                effect,
+                Effect::InspectReviewPost(inspecting) if inspecting.number() == number
+            )
+        }) {
+            let removed = self.queued.remove(at);
+            assert!(
+                removed.is_some(),
+                "matched queued InspectReviewPost index must be removable"
+            );
+            return;
+        }
+        if !self.cancel_review_post_inspects.contains(&number) {
+            if self.cancel_review_post_inspects.len() == EFFECTS_MAX {
+                let _dropped = self.cancel_review_post_inspects.remove(0);
+            }
+            assert!(self.cancel_review_post_inspects.len() < EFFECTS_MAX);
+            self.cancel_review_post_inspects.push(number);
+            assert!(self.cancel_review_post_inspects.len() <= EFFECTS_MAX);
+        }
+    }
+
     fn has_room(&self) -> bool {
         self.queued.len() < EFFECTS_MAX
     }
@@ -2040,6 +2088,7 @@ impl Effects {
                 + self.cancel_asks.len()
                 + self.cancel_issue_drafts.len()
                 + self.cancel_ack_inspects.len()
+                + self.cancel_review_post_inspects.len()
                 + usize::from(self.retire_remotes.is_some())
                 + usize::from(self.keep_width)
                 + usize::from(self.panel_watch.is_some())
@@ -2056,6 +2105,11 @@ impl Effects {
             self.cancel_ack_inspects
                 .drain(..)
                 .map(Effect::CancelInspectAck),
+        );
+        taken.extend(
+            self.cancel_review_post_inspects
+                .drain(..)
+                .map(Effect::CancelInspectReviewPost),
         );
         if mem::take(&mut self.keep_width) {
             taken.push(Effect::KeepWidth);
@@ -2076,6 +2130,7 @@ impl Effects {
             && self.cancel_asks.is_empty()
             && self.cancel_issue_drafts.is_empty()
             && self.cancel_ack_inspects.is_empty()
+            && self.cancel_review_post_inspects.is_empty()
             && self.retire_remotes.is_none()
             && !self.keep_width
             && self.panel_watch.is_none()
@@ -2126,6 +2181,7 @@ pub struct App {
     issues: Option<IssueId>,
     acks: Option<AckId>,
     posting_acks: HashMap<AckId, (Machine, PullPage)>,
+    review_posts: Option<ReviewPostId>,
     unfiled: issue::Kept,
     pickers: u64,
     inputs: u64,
@@ -2412,6 +2468,7 @@ struct Runner {
     asks: HashMap<ask::TurnId, Asking>,
     issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
     ack_inspect: Option<(AckId, Asking)>,
+    review_post_inspect: Option<(ReviewPostId, Asking)>,
     #[cfg_attr(
         not(test),
         expect(
@@ -2442,6 +2499,7 @@ impl Runner {
             asks: HashMap::new(),
             issue_draft: None,
             ack_inspect: None,
+            review_post_inspect: None,
             watch,
             _watching: watching,
             diff_panel_watch: None,
@@ -2487,6 +2545,14 @@ impl Runner {
                     .is_some_and(|(held_number, _)| held_number == number) =>
             {
                 self.ack_inspect = None;
+            }
+            Event::ReviewPostInspected { number, .. }
+                if self
+                    .review_post_inspect
+                    .as_ref()
+                    .is_some_and(|(held_number, _)| held_number == number) =>
+            {
+                self.review_post_inspect = None;
             }
             _ => {}
         }
@@ -2975,6 +3041,46 @@ impl Runner {
                     }
                 };
                 match ack::post(submitting, luned, &self.events) {
+                    Ok(posting) => self.keep_change(posting),
+                    Err((submitting, busy)) => {
+                        app.apply_at(submitting.into_refused(busy.to_string()), now);
+                    }
+                }
+            }
+            Effect::InspectReviewPost(inspecting) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(inspecting.into_failed(why), now);
+                        return Ok(());
+                    }
+                };
+                let number = inspecting.number();
+                match review_post::inspect(inspecting, luned, &self.events) {
+                    Ok(asking) => self.review_post_inspect = Some((number, asking)),
+                    Err((inspecting, busy)) => {
+                        app.apply_at(inspecting.into_failed(busy.to_string()), now);
+                    }
+                }
+            }
+            Effect::CancelInspectReviewPost(number) => {
+                if self
+                    .review_post_inspect
+                    .as_ref()
+                    .is_some_and(|(held_number, _)| *held_number == number)
+                {
+                    self.review_post_inspect = None;
+                }
+            }
+            Effect::PostReviewComments(submitting) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(submitting.into_refused(why), now);
+                        return Ok(());
+                    }
+                };
+                match review_post::start(submitting, luned, &self.events) {
                     Ok(posting) => self.keep_change(posting),
                     Err((submitting, busy)) => {
                         app.apply_at(submitting.into_refused(busy.to_string()), now);
@@ -3854,6 +3960,7 @@ impl App {
             issues: None,
             acks: None,
             posting_acks: HashMap::new(),
+            review_posts: None,
             unfiled: issue::Kept::default(),
             pickers: 0,
             inputs: 0,
@@ -4021,6 +4128,12 @@ impl App {
     fn next_ack(&mut self) -> AckId {
         let id = AckId::next(self.acks);
         self.acks = Some(id);
+        id
+    }
+
+    fn next_review_post(&mut self) -> ReviewPostId {
+        let id = ReviewPostId::next(self.review_posts);
+        self.review_posts = Some(id);
         id
     }
 
@@ -4199,6 +4312,12 @@ impl App {
             Effect::FileIssue(prepared) => self.apply_at(prepared.into_refused(why), now),
             Effect::InspectAck(inspecting) => self.apply_at(inspecting.into_failed(why), now),
             Effect::PostAck(submitting) => self.apply_at(submitting.into_refused(why), now),
+            Effect::InspectReviewPost(inspecting) => {
+                self.apply_at(inspecting.into_failed(why), now);
+            }
+            Effect::PostReviewComments(submitting) => {
+                self.apply_at(submitting.into_refused(why), now);
+            }
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
                 self.apply_at(Event::Picker { number, heard }, now);
@@ -4267,6 +4386,9 @@ impl App {
             }
             Effect::CancelInspectAck(number) => {
                 self.effects.cancel_ack_inspect(number);
+            }
+            Effect::CancelInspectReviewPost(number) => {
+                self.effects.cancel_review_post_inspect(number);
             }
             Effect::RetireRemotes(configured) => {
                 self.effects.retire_remotes = Some(configured);
@@ -5407,6 +5529,58 @@ impl App {
                 }
                 true
             }
+            Event::ReviewPostInspected { number, inspected } => {
+                if let Some(Over::ReviewPost(post)) = &mut self.over
+                    && post.number() == number
+                {
+                    post.inspected(inspected)
+                } else {
+                    false
+                }
+            }
+            Event::ReviewPostSubmitted {
+                number,
+                page,
+                outcome,
+            } => {
+                let target = format!("{}{}", page.repository(), page.number());
+                match &outcome {
+                    Ok(ReviewPostOutcome::Posted(posted)) => {
+                        let noun = if posted.posted_count == 1 {
+                            "comment"
+                        } else {
+                            "comments"
+                        };
+                        self.sidebar.notify(
+                            Level::Info,
+                            format!(
+                                "Posted {} {noun} on {target}: {}",
+                                posted.posted_count,
+                                posted.review_url.url()
+                            ),
+                        );
+                    }
+                    Ok(ReviewPostOutcome::HeadMoved { .. }) => {}
+                    Err(ReviewUnposted::Refused(why)) => {
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!("Post comments on {target} refused: {why}"),
+                        );
+                    }
+                    Err(ReviewUnposted::InDoubt(why)) => {
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!("Post comments on {target} may have succeeded: {why}"),
+                        );
+                    }
+                }
+                if let Some(Over::ReviewPost(post)) = &mut self.over
+                    && post.number() == number
+                {
+                    post.posted(outcome);
+                }
+                true
+            }
             Event::Picker { number, heard } => {
                 if let Some(Over::Picker(picker)) = &mut self.over
                     && picker.number() == number
@@ -5595,6 +5769,7 @@ impl App {
                 | Over::Ask(_)
                 | Over::Issue(_)
                 | Over::Ack(_)
+                | Over::ReviewPost(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Dictation(..),
@@ -6059,7 +6234,9 @@ impl App {
                     picker.paste(&text);
                     true
                 }
-                Some(Over::Brief(_) | Over::Forwards(_) | Over::Dictation(..)) => false,
+                Some(
+                    Over::Brief(_) | Over::ReviewPost(_) | Over::Forwards(_) | Over::Dictation(..),
+                ) => false,
                 None => {
                     let left = self.sidebar.leave_floating_waiting().left();
                     assert!(
@@ -6186,6 +6363,15 @@ impl App {
                         ack::Keyed::Post => self.post_ack(),
                         ack::Keyed::Yank(url) => self.yank(Some(url)),
                         ack::Keyed::Close => self.give(self.pane.side(), None, now.system),
+                    }
+                    return true;
+                }
+                Some(Over::ReviewPost(post)) => {
+                    match post.key(key) {
+                        review_post::Keyed::Nothing => {}
+                        review_post::Keyed::Post => self.submit_review_post(),
+                        review_post::Keyed::Yank(url) => self.yank(Some(url)),
+                        review_post::Keyed::Close => self.give(self.pane.side(), None, now.system),
                     }
                     return true;
                 }
@@ -7506,6 +7692,12 @@ impl App {
                 }
                 return;
             }
+            Some(Over::ReviewPost(post)) => {
+                if let Some(by) = wheel {
+                    post.scroll(by);
+                }
+                return;
+            }
             Some(Over::Ack(_) | Over::Picker(_) | Over::Forwards(_) | Over::Dictation(..)) => {
                 return;
             }
@@ -8148,6 +8340,9 @@ impl App {
             Asked::Forward => self.open_forwards(wall),
             Asked::FileIssue { on } => self.open_file_issue(on, wall),
             Asked::AckPull { on, page, dir } => self.open_ack(on, page, dir, wall),
+            Asked::PostReviewComments { on, page, dir } => {
+                self.open_review_post(on, page, dir, wall);
+            }
             Asked::Ssh(destination) => self.queue_effect(Effect::Ssh(destination)),
             Asked::Forget(destination) => self.queue_effect(Effect::Forget(destination)),
             Asked::Move { on, order, ticket } => {
@@ -8983,6 +9178,24 @@ impl App {
                 (submitting.on().clone(), submitting.page().clone()),
             );
             self.queue_effect(Effect::PostAck(submitting));
+        }
+    }
+
+    fn open_review_post(&mut self, on: Machine, page: PullPage, dir: Dir, now: SystemTime) {
+        let number = self.next_review_post();
+        let (modal, inspecting) = ReviewPost::new(number, on, page, dir);
+        self.give(self.pane.side(), Some(Over::ReviewPost(modal)), now);
+        self.queue_effect(Effect::InspectReviewPost(inspecting));
+    }
+
+    fn submit_review_post(&mut self) {
+        let submitting = if let Some(Over::ReviewPost(post)) = &mut self.over {
+            post.start_post()
+        } else {
+            None
+        };
+        if let Some(submitting) = submitting {
+            self.queue_effect(Effect::PostReviewComments(submitting));
         }
     }
 
@@ -9960,6 +10173,11 @@ impl App {
                     self.effects.cancel_ack_inspect(ack.number());
                 }
             }
+            Some(Over::ReviewPost(post)) => {
+                if post.checking() {
+                    self.effects.cancel_review_post_inspect(post.number());
+                }
+            }
             Some(Over::Dictation(_, Where::Issue(issue))) => {
                 issue.close(&mut self.unfiled);
             }
@@ -10423,6 +10641,10 @@ impl App {
             }
             Some(Over::Ack(ack)) => {
                 cadence.merge(ack.draw(buffer, right, now.system));
+                Drawn::Nothing
+            }
+            Some(Over::ReviewPost(post)) => {
+                cadence.merge(post.draw(buffer, right, now.system));
                 Drawn::Nothing
             }
             Some(Over::Picker(picker)) => {

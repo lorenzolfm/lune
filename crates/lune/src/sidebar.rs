@@ -2505,6 +2505,11 @@ pub enum Asked {
         page: checks::PullPage,
         dir: Dir,
     },
+    PostReviewComments {
+        on: Machine,
+        page: checks::PullPage,
+        dir: Dir,
+    },
     Ssh(Destination),
     Forget(Destination),
     Move {
@@ -8471,6 +8476,9 @@ impl SidebarState {
             Done::Forward => Asked::Forward,
             Done::FileIssue(on) => Asked::FileIssue { on },
             Done::AckPull { on, page, dir } => Asked::AckPull { on, page, dir },
+            Done::PostReviewComments { on, page, dir } => {
+                Asked::PostReviewComments { on, page, dir }
+            }
             Done::Ssh(destination) => Asked::Ssh(destination),
             Done::Forget(destination) => Asked::Forget(destination),
             Done::Quit => Asked::Quit,
