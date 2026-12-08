@@ -107,7 +107,9 @@ use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
 use crate::toasts;
-use crate::viewed::{self, Across, CursorStyle, DrawnTiles, Heeded, Viewed};
+use crate::viewed::{
+    self, Across, CursorStyle, DrawnTiles, Heeded, Viewed, VisualExit, VisualKeyed, VisualSync,
+};
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
@@ -866,6 +868,13 @@ impl SplitSide {
 
     fn is_sidebar(self) -> bool {
         matches!(self, SplitSide::Sidebar(_))
+    }
+
+    fn is_insert(self) -> bool {
+        matches!(
+            self,
+            SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert)
+        )
     }
 
     fn session(self, mode: ViewMode) -> SplitSide {
@@ -4491,6 +4500,7 @@ impl App {
                     self.clear_window_moves();
                 }
                 self.normalize_pane_side();
+                dirty |= self.sync_visual(VisualExit::KeepScroll);
                 dirty
             }
             Event::Seen {
@@ -4498,13 +4508,16 @@ impl App {
                 watcher,
                 seen,
             } => {
-                if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
-                    let heeded = right.seen(watcher, seen);
-                    let heeded = self.heed_seen_copy(heeded);
-                    self.heeded(heeded, now.system)
-                } else {
-                    false
-                }
+                let mut dirty =
+                    if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
+                        let heeded = right.seen(watcher, seen);
+                        let heeded = self.heed_seen_copy(heeded);
+                        self.heeded(heeded, now.system)
+                    } else {
+                        false
+                    };
+                dirty |= self.sync_visual(VisualExit::KeepScroll);
+                dirty
             }
             Event::Work { number, listed } => {
                 let shown = self.home().is_some_and(|home| home.number() == number);
@@ -5025,6 +5038,7 @@ impl App {
         if dirty {
             self.pacing.mark_dirty();
         }
+        self.assert_visual_invariants();
     }
 
     fn right_target(&self) -> RightTarget {
@@ -5057,9 +5071,14 @@ impl App {
             return statusbar::Mode::Normal;
         }
         match self.pane.side() {
-            SplitSide::Sidebar(_)
-            | SplitSide::Session(ViewMode::Normal(_))
-            | SplitSide::Collapsed(ViewMode::Normal(_)) => statusbar::Mode::Normal,
+            SplitSide::Sidebar(_) => statusbar::Mode::Normal,
+            SplitSide::Session(ViewMode::Normal(_)) | SplitSide::Collapsed(ViewMode::Normal(_)) => {
+                if self.viewed().is_some_and(Viewed::visual_selecting) {
+                    statusbar::Mode::Visual
+                } else {
+                    statusbar::Mode::Normal
+                }
+            }
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
                 match self.right_insert_target() {
                     Some(InsertTarget::Terminal(view)) if self.locked.contains(&view) => {
@@ -5100,7 +5119,7 @@ impl App {
             Holder::Box(Over::Dictation(_, Where::Session(_))) => Reported::Focused,
             Holder::Terminal(_) => match self.mode() {
                 statusbar::Mode::Insert | statusbar::Mode::Locked => Reported::Focused,
-                statusbar::Mode::Normal => Reported::Unfocused,
+                statusbar::Mode::Normal | statusbar::Mode::Visual => Reported::Unfocused,
             },
             Holder::Sidebar(_)
             | Holder::Log(_)
@@ -5371,6 +5390,7 @@ impl App {
         if dirty {
             self.pacing.mark_dirty();
         }
+        self.assert_visual_invariants();
     }
 
     #[must_use]
@@ -5630,6 +5650,12 @@ impl App {
                         {
                             self.paste(&text) | left
                         }
+                        Holder::Terminal(ViewMode::Normal(_)) => {
+                            let pasted = self
+                                .viewed_mut()
+                                .is_some_and(|right| right.visual_paste(&text));
+                            pasted | left
+                        }
                         Holder::Terminal(_) | Holder::Log(_) | Holder::DiffPanel(_) => left,
                         Holder::Box(_) => unreachable!("a box takes the paste"),
                     }
@@ -5835,6 +5861,11 @@ impl App {
         if review_searching {
             return self.key_to_session(key, now.system) | dirty;
         }
+        let visual_typing = matches!(self.holder(), Holder::Terminal(ViewMode::Normal(_)))
+            && self.viewed().is_some_and(Viewed::visual_typing);
+        if visual_typing {
+            return self.visual_key(key) | dirty;
+        }
         let sidebar_typing = matches!(
             self.holder(),
             Holder::Sidebar(Holding::Search | Holding::Flash | Holding::Menu | Holding::Press)
@@ -5845,16 +5876,25 @@ impl App {
                     if press_kind == PressKind::Repeat {
                         return dirty;
                     }
+                    if let Some(right) = self.viewed_mut() {
+                        let _ = right.cancel_visual_input();
+                    }
                     if let Some(window_move) = self.window_move_mut() {
                         *window_move = WindowMove::Pending;
                     }
                     return true;
                 }
                 Some(NormalNavChord::Step(direction)) => {
+                    if let Some(right) = self.viewed_mut() {
+                        let _ = right.cancel_visual_input();
+                    }
                     self.step(direction, now.system);
                     return true;
                 }
                 Some(NormalNavChord::Resize(change)) => {
+                    if let Some(right) = self.viewed_mut() {
+                        let _ = right.cancel_visual_input();
+                    }
                     self.resize_view(change, now.system);
                     return true;
                 }
@@ -5901,6 +5941,9 @@ impl App {
                 true
             }
             Holder::Terminal(_) => {
+                if self.viewed().is_some_and(Viewed::visual_pending_go) {
+                    return self.visual_key(key) | dirty;
+                }
                 if chord == LEADER {
                     self.open_floating_menu();
                     return true;
@@ -5921,18 +5964,20 @@ impl App {
                 }
                 if key.modifiers.is_empty() {
                     match key.code {
-                        KeyCode::Char('i' | 'a') | KeyCode::Enter => {
+                        KeyCode::Char('i' | 'a') | KeyCode::Enter
+                            if press_kind == PressKind::Press =>
+                        {
                             self.enter_insert(now.system);
                             return true;
                         }
-                        KeyCode::Char(flash::KEY) => {
+                        KeyCode::Char(flash::KEY) if press_kind == PressKind::Press => {
                             self.open_flash(now.system);
                             return true;
                         }
                         _ => {}
                     }
                 }
-                dirty
+                self.visual_key(key) | dirty
             }
             Holder::Box(_) => unreachable!("a box takes the key"),
         }
@@ -6007,12 +6052,107 @@ impl App {
             "no box is open when floating menu opens"
         );
         self.clear_window_moves();
+        if let Some(right) = self.viewed_mut() {
+            let _ = right.cancel_visual_input();
+        }
         self.let_go_chrome();
         self.sidebar.float_menu(self.context());
         assert!(
             matches!(self.sidebar.floating(), Some(Floating::Menu(_))),
             "open_floating_menu opens a floating menu"
         );
+    }
+
+    #[must_use]
+    fn visual_key(&mut self, key: &KeyEvent) -> bool {
+        assert!(
+            matches!(self.key_route(), KeyRoute::Normal),
+            "visual keys only dispatch on the Normal route"
+        );
+        assert!(
+            matches!(self.holder(), Holder::Terminal(_)),
+            "visual keys only dispatch when a terminal view holds keys"
+        );
+        let Some(right) = self.viewed_mut() else {
+            return false;
+        };
+        match right.visual_key(key) {
+            VisualKeyed::Ignored => false,
+            VisualKeyed::Changed => true,
+            VisualKeyed::Copied(excerpt) => {
+                self.copy_excerpt(excerpt);
+                true
+            }
+            VisualKeyed::NothingToCopy => {
+                self.sidebar.notify(Level::Info, NOTHING_TO_YANK.to_owned());
+                true
+            }
+            VisualKeyed::Note(note) => {
+                self.sidebar.notify(Level::Warn, note);
+                true
+            }
+        }
+    }
+
+    fn assert_visual_invariants(&self) {
+        if matches!(
+            self.pane.side(),
+            SplitSide::Sidebar(_)
+                | SplitSide::Session(ViewMode::Insert)
+                | SplitSide::Collapsed(ViewMode::Insert)
+        ) {
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_selecting),
+                "visual selection only exists in Normal on a terminal view"
+            );
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_typing),
+                "visual search or flash only exists in Normal on a terminal view"
+            );
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_pending_go),
+                "visual pending g only exists in Normal on a terminal view"
+            );
+        }
+        let overlay_open = self.over.is_some()
+            || self.overlay() != PanelOverlay::None
+            || self.sidebar.floating().is_some();
+        if overlay_open {
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_typing),
+                "visual search or flash closes when an overlay opens"
+            );
+            assert!(
+                !self.viewed().is_some_and(Viewed::visual_pending_go),
+                "visual pending g cancels when an overlay opens"
+            );
+        }
+    }
+
+    fn sync_visual(&mut self, on_exit: VisualExit) -> bool {
+        let side = self.pane.side();
+        let overlay_open = self.over.is_some()
+            || self.overlay() != PanelOverlay::None
+            || self.sidebar.floating().is_some();
+        let Some(right) = self.viewed_mut() else {
+            return false;
+        };
+        let sync = match side {
+            SplitSide::Sidebar(_) => VisualSync::Inactive(VisualExit::KeepScroll),
+            SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
+                VisualSync::Inactive(on_exit)
+            }
+            SplitSide::Session(ViewMode::Normal(_)) | SplitSide::Collapsed(ViewMode::Normal(_)) => {
+                if overlay_open {
+                    VisualSync::ActiveUnderOverlay
+                } else {
+                    VisualSync::Active
+                }
+            }
+        };
+        let changed = right.sync_visual(sync);
+        self.assert_visual_invariants();
+        changed
     }
 
     #[must_use]
@@ -7782,6 +7922,7 @@ impl App {
             window_move: WindowMove::Idle,
         });
         self.let_go_chrome();
+        let _ = self.sync_visual(VisualExit::KeepScroll);
         let overlay = self.overlay();
         self.sidebar
             .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
@@ -9042,6 +9183,7 @@ impl App {
 
     fn sync_overlay_focus(&mut self, wall: SystemTime) {
         self.clear_window_moves();
+        let _ = self.sync_visual(VisualExit::KeepScroll);
         let overlay = self.overlay();
         self.sidebar
             .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
@@ -9100,6 +9242,7 @@ impl App {
 
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
         self.clear_window_moves();
+        let previous_side = self.pane.side();
         let side = self.normalize_side_for_right(side.without_pending_window_move());
         self.pane.set_side(side);
         let previous = mem::replace(&mut self.over, over);
@@ -9112,6 +9255,8 @@ impl App {
         if left_right_pane && let Some(right) = self.viewed_mut() {
             right.forget_step();
         }
+        let on_exit = give_visual_exit(previous_side, side, self.over.is_some(), self.held);
+        let _ = self.sync_visual(on_exit);
         if collapsed {
             self.sync_areas(wall);
         }
@@ -9615,6 +9760,20 @@ impl App {
             status_bar: bar_snapshot,
         };
         (painted, cursor_position, aloud_buttons)
+    }
+}
+
+fn give_visual_exit(
+    previous_side: SplitSide,
+    next_side: SplitSide,
+    has_overlay: bool,
+    held: Held,
+) -> VisualExit {
+    let entering_insert = !previous_side.is_insert() && next_side.is_insert() && !has_overlay;
+    if entering_insert && held != Held::WorktreeSelecting {
+        VisualExit::SnapToBottom
+    } else {
+        VisualExit::KeepScroll
     }
 }
 
@@ -17410,6 +17569,732 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             app.pacing.clean().is_none(),
             "closing forwards modal marks frame dirty"
+        );
+    }
+
+    fn visual_test_frame(
+        terminal_id: u32,
+        rows: &[&str],
+        cursor: Option<(u16, u16)>,
+        scrollback: luned::mux::own::frames::Scrollback,
+    ) -> luned::mux::own::frames::Frame {
+        use luned::mux::own::frames::{
+            Cursor, CursorShape, Ending, Frame, Glyph, Grapheme, Line, Rows, Shows, Side, Size,
+            Style,
+        };
+        let columns = rows
+            .iter()
+            .map(|row| {
+                row.chars()
+                    .map(|ch| if ch.is_ascii() { 1u16 } else { 2u16 })
+                    .sum::<u16>()
+            })
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let width_side = Side::new(columns).unwrap();
+        let height_side = Side::new(u16::try_from(rows.len()).unwrap()).unwrap();
+        let frame_lines: Vec<Line> = rows
+            .iter()
+            .map(|text| {
+                let mut glyphs = Vec::new();
+                let mut col = 0u16;
+                for ch in text.chars() {
+                    let wide = !ch.is_ascii();
+                    let w = if wide { 2 } else { 1 };
+                    let shows = if ch == ' ' {
+                        Shows::Blank
+                    } else {
+                        let grapheme = Grapheme::new(ch.to_string()).unwrap();
+                        if wide {
+                            Shows::Wide(grapheme)
+                        } else {
+                            Shows::Narrow(grapheme)
+                        }
+                    };
+                    glyphs.push(Glyph {
+                        shows,
+                        style: Style::PLAIN,
+                    });
+                    col += w;
+                }
+                while col < columns {
+                    glyphs.push(Glyph {
+                        shows: Shows::Blank,
+                        style: Style::PLAIN,
+                    });
+                    col += 1;
+                }
+                Line::new(glyphs, Ending::Here, width_side).unwrap()
+            })
+            .collect();
+        let cursor = cursor.map(|(row, column)| Cursor {
+            row,
+            column,
+            shape: CursorShape::Block,
+            blinking: false,
+        });
+        let terminal = TerminalKey {
+            id: NonZeroU32::new(terminal_id).unwrap(),
+            made: lune_domain::mux::OwnMade::from_nanos(1),
+        };
+        Frame::new(
+            terminal,
+            Size {
+                columns: width_side,
+                rows: height_side,
+            },
+            Rows::Whole(frame_lines),
+            cursor,
+            false,
+        )
+        .unwrap()
+        .with_scrollback(scrollback)
+    }
+
+    fn take_copied_excerpt(app: &mut App) -> Option<String> {
+        match app.clip_pending.take() {
+            Some(Clip::Excerpt(excerpt)) => Some(excerpt.to_string()),
+            other => {
+                assert!(other.is_none(), "expected Clip::Excerpt, got {other:?}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn visual_keys_move_select_yank_match_mouse_drag_and_show_visual_in_status_bar() {
+        use luned::mux::own::frames::Scrollback;
+
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let screen_rows = [
+            "alpha beta  gamma",
+            "delta 日eps zeta ",
+            "theta iota  kappa",
+            "lambda mu   nu   ",
+        ];
+        app.viewed_mut()
+            .unwrap()
+            .apply_test_frame(visual_test_frame(
+                11,
+                &screen_rows,
+                Some((0, 0)),
+                Scrollback::ZERO,
+            ))
+            .unwrap();
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('w'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Visual);
+        assert!(
+            painted_bar_row(&mut app, 120, 24, now).contains("☾ VISUAL"),
+            "status bar shows VISUAL while selecting"
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "y returns from Visual to Normal"
+        );
+        assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
+
+        let visual_copied = take_copied_excerpt(&mut app).expect("y copied selection");
+        assert_eq!(visual_copied, "beta  gamma\ndelta 日ep");
+
+        let views = app.layout().views;
+        let inner_x = views.x + 1;
+        let inner_y = views.y + 2;
+        let mouse_event = |kind, col, row| {
+            Event::Input(Input::Mouse(MouseEvent {
+                kind,
+                column: inner_x + col,
+                row: inner_y + row,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        app.handle_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 6, 0),
+            now,
+        );
+        app.handle_at(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 9, 1),
+            now,
+        );
+        app.handle_at(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 9, 1),
+            now,
+        );
+        let mouse_copied = take_copied_excerpt(&mut app).expect("mouse drag copied selection");
+        assert_eq!(
+            visual_copied, mouse_copied,
+            "Visual y copies the exact same text as a mouse drag over the same cells"
+        );
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('V'),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Visual);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(
+            take_copied_excerpt(&mut app).as_deref(),
+            Some("alpha beta  gamma\ndelta 日eps zeta")
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Visual);
+        press_key(&mut app, &mut terminal, LEADER.0, LEADER.1, now);
+        assert!(matches!(app.sidebar.floating(), Some(Floating::Menu(_))));
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.sidebar.floating().is_none());
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Visual,
+            "closing floating menu restores Visual selection"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "Esc leaves Visual back to Normal"
+        );
+
+        for leave_key in [KeyCode::Char('i'), KeyCode::Char('a'), KeyCode::Enter] {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char('v'),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(app.mode(), statusbar::Mode::Visual);
+            press_key(&mut app, &mut terminal, leave_key, KeyModifiers::NONE, now);
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Insert,
+                "{leave_key:?} leaves Visual to Insert"
+            );
+            press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+            assert_eq!(app.mode(), statusbar::Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn visual_search_and_text_flash_move_cursor_and_preserve_view_flash_on_lowercase_s() {
+        use luned::mux::own::frames::Scrollback;
+
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let screen_rows = [
+            "one needle first ",
+            "two middle space ",
+            "three needle last",
+            "four tail word   ",
+        ];
+        app.viewed_mut()
+            .unwrap()
+            .apply_test_frame(visual_test_frame(
+                11,
+                &screen_rows,
+                Some((0, 0)),
+                Scrollback::ZERO,
+            ))
+            .unwrap();
+        app.give(SplitSide::Session(ViewMode::NORMAL), None, now.system);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.viewed().unwrap().visual_typing());
+        for ch in "isx".chars() {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "typing i and s into / search does not leave Normal or open view flash"
+        );
+        assert_ne!(app.sidebar.holding(), Holding::Flash);
+        for _ in 0..3 {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        for ch in "needle".chars() {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(!app.viewed().unwrap().visual_typing());
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            take_copied_excerpt(&mut app).as_deref(),
+            Some("needle first\ntwo middle space\nthree n")
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('N'),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(take_copied_excerpt(&mut app).as_deref(), Some("ne"));
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.viewed().unwrap().visual_pending_go());
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('i'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(!app.viewed().unwrap().visual_pending_go());
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "non-g after pending g cancels pending g instead of entering Insert"
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(crate::visual::TEXT_FLASH_KEY),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert!(app.viewed().unwrap().visual_typing());
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('t'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let buffer = painted_buffer(&mut app, 120, 24, now);
+        let views = app.layout().views;
+        let target_cell = &buffer[(views.x + 1 + 5, views.y + 2 + 3)];
+        assert_eq!(
+            target_cell.style().bg,
+            Some(crate::moonlight::YELLOW),
+            "S text flash paints label badge on matched screen cell"
+        );
+        let label_char = target_cell.symbol().chars().next().expect("label char");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(label_char),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(!app.viewed().unwrap().visual_typing());
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            take_copied_excerpt(&mut app).as_deref(),
+            Some("tail"),
+            "S jumped cursor directly to the labelled match"
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Visual);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(crate::visual::TEXT_FLASH_KEY),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Visual,
+            "S from Visual keeps VISUAL status bar"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('p'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let buffer = painted_buffer(&mut app, 120, 24, now);
+        let space_cell = &buffer[(views.x + 1 + 11, views.y + 2 + 1)];
+        assert_eq!(space_cell.style().bg, Some(crate::moonlight::YELLOW));
+        let space_label = space_cell.symbol().chars().next().expect("label char");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(space_label),
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(
+            take_copied_excerpt(&mut app).as_deref(),
+            Some("one needle first\ntwo middle s"),
+            "S inside Visual extends selection to the picked match"
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.sidebar.holding(),
+            Holding::Flash,
+            "lowercase s still opens view flash from Normal on a terminal view"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_ne!(app.sidebar.holding(), Holding::Flash);
+    }
+
+    #[test]
+    fn give_visual_exit_snaps_only_when_entering_insert_without_overlay_or_drag() {
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::NORMAL),
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::SnapToBottom,
+            "returning from Normal to Insert snaps scrollback to bottom"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::SIDEBAR,
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::SnapToBottom,
+            "entering Insert from Sidebar snaps scrollback to bottom"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::NORMAL),
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::WorktreeSelecting,
+            ),
+            VisualExit::KeepScroll,
+            "mouse-drag selection keeps scrollback position"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::Insert),
+                SplitSide::Session(ViewMode::Insert),
+                true,
+                Held::Nothing,
+            ),
+            VisualExit::KeepScroll,
+            "opening an overlay over Insert (picker, dictation, brief, ask) keeps scrollback"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::Insert),
+                SplitSide::Session(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::KeepScroll,
+            "closing an overlay back into Insert keeps scrollback"
+        );
+        assert_eq!(
+            give_visual_exit(
+                SplitSide::Session(ViewMode::Insert),
+                SplitSide::Collapsed(ViewMode::Insert),
+                false,
+                Held::Nothing,
+            ),
+            VisualExit::KeepScroll,
+            "toggling sidebar collapse while in Insert keeps scrollback"
         );
     }
 }

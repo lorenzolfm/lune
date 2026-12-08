@@ -121,8 +121,12 @@ The user does those in lune, whose which-key menu (`Space` in the sidebar, or
 in Normal on a view, review, diff panel or log after `Ctrl Space`) and two-step
 command palette (`Super k`) share the same domain-first commands. `Ctrl g`
 locks or unlocks a terminal view so only `Ctrl g` and Super chords reach lune,
-and `Space l c` collapses the sidebar. When they ask you for one, tell them
-which:
+and `Space l c` collapses the sidebar. In Normal on a terminal view, `h/j/k/l`,
+`w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`) and `S` (text flash) move
+through scrollback, `v`/`V` enter Visual to select by character or line, `y`
+copies the selection over OSC52 back to Normal, `Esc` leaves Visual, and
+`i`/`a`/`Enter` return to Insert at the bottom. When they ask you for one, tell
+them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
   first, then the clones `wt clone` made that are no project yet, and takes a

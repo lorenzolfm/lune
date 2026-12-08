@@ -206,6 +206,33 @@ pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
     (Label::code(KeyCode::Esc), "close"),
 ];
 
+pub(crate) const VISUAL_KEYS: [(Label, &str); 15] = [
+    (Label::two('h', 'l'), "Cursor left, right (Normal, Visual)"),
+    (Label::two('j', 'k'), "Cursor down, up (Normal, Visual)"),
+    (Label::two('w', 'b'), "Next, previous word"),
+    (
+        Label::Key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        "Half-page up",
+    ),
+    (
+        Label::Key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        "Half-page down",
+    ),
+    (SidebarChord::Go.label(), "Top of scrollback"),
+    (Label::char('G'), "Bottom of scrollback"),
+    (Label::char('/'), "Search scrollback"),
+    (Label::char('n'), "Next search match"),
+    (Label::char('N'), "Previous search match"),
+    (Label::char('v'), "Visual select by character"),
+    (Label::char('V'), "Visual select by line"),
+    (Label::char('y'), "Copy selection (OSC52) to Normal"),
+    (
+        Label::char(crate::visual::TEXT_FLASH_KEY),
+        "Text flash on screen (Normal, Visual)",
+    ),
+    (Label::code(KeyCode::Esc), "Leave Visual / cancel"),
+];
+
 pub const TITLE: &str = "lune";
 const SEARCH_TITLE: &str = "Skills";
 const SSH_TITLE: &str = "ssh";
@@ -5219,7 +5246,7 @@ const _: () = {
 };
 
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 6] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 7] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -5237,7 +5264,7 @@ impl AllKeys {
             chord_row(actions::LOCK, "Insert / Locked (per view)"),
             KeysRow {
                 keys: "i / a / Enter".to_owned(),
-                does: "Normal on view to Insert (or Locked)".to_owned(),
+                does: "Normal on view to Insert (snaps to bottom)".to_owned(),
             },
             KeysRow {
                 keys: format!("{window_prefix} h/j/k/l"),
@@ -5255,6 +5282,7 @@ impl AllKeys {
             chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
         ];
+        let visual = named(&VISUAL_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: command.key().to_string(),
             does: command.name().to_owned(),
@@ -5289,6 +5317,7 @@ impl AllKeys {
             ("Modes", modes),
             ("Move", named(&MOVES)),
             ("Sidebar", sidebar.collect()),
+            ("Visual", visual),
             ("Commands", commands),
             ("Pasted link", pasted.collect()),
             ("Anywhere", anywhere.collect()),

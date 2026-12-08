@@ -59,23 +59,28 @@ lune --help          # every command
 ```
 
 `lune` starts luned if none runs, and luned starts `lune-mux` when it needs a
-terminal. Lune has three modes, shown on the status bar: **Normal** (lune has
+terminal. Lune has four modes, shown on the status bar: **Normal** (lune has
 the keys, in the sidebar and on views), **Insert** (the focused terminal has the
-keys) and **Locked** (per view: the program gets every key except `Ctrl g` and
-`Super` chords). `Ctrl Space` moves from Insert to Normal, `Ctrl g` switches
-between Insert and Locked, and `i`, `a` or `Enter` on a view returns to Insert
-(or Locked). In Insert, lune takes only `Ctrl Space`, `Ctrl g`, `Ctrl v` (image
-paste), `Alt r` (dictation), `Alt u` (read aloud) and `Super` chords; `Esc`
-always goes to the program. In Normal, `Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move
-between views and the sidebar, `s` jumps with flash labels, and `Space` opens
-the which-key command menu from the sidebar, a view, the review view, the diff
-panel or the log window. In the sidebar, `za` (or `h`/`l`) folds and unfolds
-rows, and `?` lists every key. `Super k` opens the two-step command palette —
-both share the same domain-first commands (`Terminal`, `Worktree`, `Project`,
-`Ship`, `Review`, `Ask`, `Issue`, `Agent`, `Brief`, `Machine`, `Forward`, `Git`,
-`Voice`, `Layout`, `Log`, `Quit`). `Super j` and `Super o` jump directly to
-worktrees and projects, `Space c s` switches agents and `Space l c` collapses
-the sidebar.
+keys), **Locked** (per view: the program gets every key except `Ctrl g` and
+`Super` chords) and **Visual** (selecting text in a terminal's scrollback).
+`Ctrl Space` moves from Insert to Normal, `Ctrl g` switches between Insert and
+Locked, and `i`, `a` or `Enter` on a view returns to Insert (or Locked) and
+snaps the scrollback to the bottom. In Insert, lune takes only `Ctrl Space`,
+`Ctrl g`, `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read aloud) and
+`Super` chords; `Esc` always goes to the program. In Normal, `Ctrl w h/j/k/l`
+and `Ctrl h/j/k/l` move between views and the sidebar, `s` jumps between views
+with flash labels, and `Space` opens the which-key command menu from the
+sidebar, a view, the review view, the diff panel or the log window. In Normal on
+a terminal view, a cursor moves through the screen and scrollback with
+`h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
+flash on screen); `v`/`V` enter Visual by character or line, `y` copies the
+selection over OSC52 and returns to Normal, and `Esc` leaves Visual. In the
+sidebar, `za` (or `h`/`l`) folds and unfolds rows, and `?` lists every key.
+`Super k` opens the two-step command palette — both share the same domain-first
+commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
+`Agent`, `Brief`, `Machine`, `Forward`, `Git`, `Voice`, `Layout`, `Log`,
+`Quit`). `Super j` and `Super o` jump directly to worktrees and projects,
+`Space c s` switches agents and `Space l c` collapses the sidebar.
 
 Notices pop up as toasts in the top-right corner of the views. Info fades after
 3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or

@@ -8,7 +8,7 @@ use std::thread;
 
 use lune::visual::{
     Badge, ColumnSpan, FlashOutcome, Motion, PageFetch, PagedRows, Pos, RowError, RowSource as _,
-    SelectionKind, TextFlash, Viewport, VisualCursor, VisualRow, slice_row_text,
+    SearchQuery, SelectionKind, TextFlash, Viewport, VisualCursor, VisualRow, slice_row_text,
 };
 use lune_domain::projects::{Dir, Size};
 use lune_protocol::ReadRowsCount;
@@ -281,49 +281,54 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     };
 
     let top = cursor.motion(Motion::Top, &paged).unwrap();
-    assert_eq!(top.pos, Pos::new(0, 0));
-    sync_scroll(top.scroll_event(), top.scrolled_back, &mut live);
+    assert_eq!(top.pos(), Pos::new(0, 0));
+    sync_scroll(top.scroll_event(), top.scrolled_back(), &mut live);
     assert_eq!(live.scrollback.back(), live.scrollback.kept());
     assert_eq!(live.row_text(0), "row01 word01 tail");
 
     let down = cursor.motion(Motion::Down, &paged).unwrap();
-    assert_eq!(down.pos, Pos::new(1, 0));
-    assert_eq!(down.scroll_delta, 0);
+    assert_eq!(down.pos(), Pos::new(1, 0));
+    assert_eq!(down.scroll_delta(), 0);
     let right = cursor.motion(Motion::Right, &paged).unwrap();
-    assert_eq!(right.pos, Pos::new(1, 1));
+    assert_eq!(right.pos(), Pos::new(1, 1));
     let left = cursor.motion(Motion::Left, &paged).unwrap();
-    assert_eq!(left.pos, Pos::new(1, 0));
+    assert_eq!(left.pos(), Pos::new(1, 0));
     let up = cursor.motion(Motion::Up, &paged).unwrap();
-    assert_eq!(up.pos, Pos::new(0, 0));
+    assert_eq!(up.pos(), Pos::new(0, 0));
 
     let word_next = cursor.motion(Motion::WordNext, &paged).unwrap();
-    assert_eq!(word_next.pos, Pos::new(0, 6));
+    assert_eq!(word_next.pos(), Pos::new(0, 6));
     let word_prev = cursor.motion(Motion::WordPrev, &paged).unwrap();
-    assert_eq!(word_prev.pos, Pos::new(0, 0));
+    assert_eq!(word_prev.pos(), Pos::new(0, 0));
 
     let half_down = cursor.motion(Motion::HalfPageDown, &paged).unwrap();
-    assert_eq!(half_down.pos, Pos::new(2, 0));
-    sync_scroll(half_down.scroll_event(), half_down.scrolled_back, &mut live);
+    assert_eq!(half_down.pos(), Pos::new(2, 0));
+    sync_scroll(
+        half_down.scroll_event(),
+        half_down.scrolled_back(),
+        &mut live,
+    );
 
     let half_up = cursor.motion(Motion::HalfPageUp, &paged).unwrap();
-    assert_eq!(half_up.pos, Pos::new(0, 0));
-    sync_scroll(half_up.scroll_event(), half_up.scrolled_back, &mut live);
+    assert_eq!(half_up.pos(), Pos::new(0, 0));
+    sync_scroll(half_up.scroll_event(), half_up.scrolled_back(), &mut live);
 
-    let found1 = cursor.search_forward("needle", &paged).unwrap().unwrap();
-    assert_eq!(found1.pos, Pos::new(4, 6));
-    sync_scroll(found1.scroll_event(), found1.scrolled_back, &mut live);
+    let needle = SearchQuery::parse("needle").unwrap();
+    let found1 = cursor.search_forward(&needle, &paged).unwrap().unwrap();
+    assert_eq!(found1.pos(), Pos::new(4, 6));
+    sync_scroll(found1.scroll_event(), found1.scrolled_back(), &mut live);
     assert_eq!(live.row_text(cursor.screen_pos().row), "row05 needle alpha");
 
     let found2 = cursor.search_next(&paged).unwrap().unwrap();
-    assert_eq!(found2.pos, Pos::new(24, 6));
-    sync_scroll(found2.scroll_event(), found2.scrolled_back, &mut live);
+    assert_eq!(found2.pos(), Pos::new(24, 6));
+    sync_scroll(found2.scroll_event(), found2.scrolled_back(), &mut live);
     assert_eq!(live.row_text(cursor.screen_pos().row), "row25 needle end");
 
     let found_prev = cursor.search_prev(&paged).unwrap().unwrap();
-    assert_eq!(found_prev.pos, Pos::new(4, 6));
+    assert_eq!(found_prev.pos(), Pos::new(4, 6));
     sync_scroll(
         found_prev.scroll_event(),
-        found_prev.scrolled_back,
+        found_prev.scrolled_back(),
         &mut live,
     );
     assert_eq!(live.row_text(cursor.screen_pos().row), "row05 needle alpha");
@@ -332,7 +337,7 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     let jumped_next = cursor.search_next(&paged).unwrap().unwrap();
     sync_scroll(
         jumped_next.scroll_event(),
-        jumped_next.scrolled_back,
+        jumped_next.scrolled_back(),
         &mut live,
     );
     let selected_char = cursor.selected_text(&paged).unwrap().unwrap();
@@ -354,14 +359,18 @@ fn visual_cursor_motions_selection_and_text_flash_work_against_live_lune_mux_scr
     assert_eq!(selected_lines, expected_lines.join("\n"));
 
     let bottom = cursor.motion(Motion::Bottom, &paged).unwrap();
-    sync_scroll(bottom.scroll_event(), bottom.scrolled_back, &mut live);
+    sync_scroll(bottom.scroll_event(), bottom.scrolled_back(), &mut live);
     assert_eq!(live.scrollback.back(), 0);
 
     let top_again = cursor.motion(Motion::Top, &paged).unwrap();
-    sync_scroll(top_again.scroll_event(), top_again.scrolled_back, &mut live);
+    sync_scroll(
+        top_again.scroll_event(),
+        top_again.scrolled_back(),
+        &mut live,
+    );
     assert!(live.scrollback.back() > 0);
     let reset = cursor.to_bottom();
-    sync_scroll(reset.scroll_event(), reset.scrolled_back, &mut live);
+    sync_scroll(reset.scroll_event(), reset.scrolled_back(), &mut live);
     assert_eq!(live.scrollback.back(), 0);
     assert_eq!(cursor.selection(), None);
 
