@@ -6189,6 +6189,15 @@ impl App {
         now: SystemTime,
         dirty: bool,
     ) -> bool {
+        assert_eq!(
+            self.mode(),
+            statusbar::Mode::Insert,
+            "key_insert handles only Insert mode"
+        );
+        assert!(
+            matches!(self.holder(), Holder::Terminal(ViewMode::Insert)),
+            "key_insert runs only when a terminal or home holds Insert keys"
+        );
         let chord = key.chord();
         if chord == NORMAL {
             if key.kind() == PressKind::Repeat {
@@ -6201,6 +6210,10 @@ impl App {
                 return true;
             }
             self.step_to_sidebar(now);
+            assert!(
+                matches!(self.holder(), Holder::Sidebar(_)),
+                "Esc from Insert gives keys directly to the sidebar"
+            );
             return true;
         }
         if chord == LOCK {
@@ -8924,10 +8937,15 @@ impl App {
     }
 
     fn step_to_sidebar(&mut self, now: SystemTime) {
-        self.give(SplitSide::SIDEBAR, None, now);
         assert!(
-            !self.pane.collapsed(),
-            "stepping to the sidebar opens it when collapsed"
+            self.over.is_none(),
+            "no box is open when stepping to the sidebar"
+        );
+        self.give(SplitSide::SIDEBAR, None, now);
+        assert_eq!(
+            self.pane.side(),
+            SplitSide::SIDEBAR,
+            "stepping to the sidebar focuses the expanded sidebar"
         );
         assert_eq!(
             self.mode(),
@@ -18356,6 +18374,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         let left_view_context = app.sidebar.row_context();
+        assert_eq!(
+            left_view_context
+                .view_row()
+                .map(|row| row.view().key().id.get()),
+            Some(2),
+            "Ctrl Space lands on the row of view 2"
+        );
         press_key(
             &mut app,
             &mut terminal,
@@ -18370,6 +18395,21 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new_with_kind(
+                NORMAL.0,
+                NORMAL.1,
+                KeyEventKind::Repeat,
+            ))),
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Insert,
+            "repeated Ctrl Space in Insert stays in Insert"
+        );
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
@@ -18395,6 +18435,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.viewed().and_then(Viewed::focused),
             Some(ViewId::of(2).unwrap())
+        );
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session(ViewMode::NORMAL),
+            "Ctrl Space in Normal on a terminal view leaves focus on the view"
         );
 
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
@@ -18435,6 +18482,19 @@ diff --git a/src/two.rs b/src/two.rs\n\
             Some(ViewId::of(2).unwrap())
         );
 
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('k'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_ne!(
+            app.sidebar.row_context(),
+            left_view_context,
+            "sidebar moves off the view row before collapsing"
+        );
         app.give(SplitSide::Collapsed(ViewMode::Insert), None, now.system);
         assert!(app.pane.collapsed());
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);

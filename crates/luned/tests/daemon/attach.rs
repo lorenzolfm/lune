@@ -1426,12 +1426,31 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         window.shows("☾ LOCKED").then_some(())
     });
 
+    let seated_view_row = |window: &Window| {
+        window.screen().iter().position(|line| {
+            let sidebar = in_sidebar(line);
+            sidebar
+                .strip_prefix('▌')
+                .is_some_and(|rest| !rest.starts_with(" ▾ ") && !rest.starts_with(" ▸ "))
+        })
+    };
+    let right_row = eventually("the locked right pane is seated in the sidebar", || {
+        seated_view_row(&window)
+    });
+
     let left_pane = (5, split.saturating_sub(5));
     let click_left = [mouse(0, left_pane, 'M'), mouse(0, left_pane, 'm')].concat();
     window.send(&click_left);
-    eventually("clicking the unlocked left pane lands in INSERT", || {
-        (side(&window, split) == Some(Side::Left) && window.shows("☾ INSERT")).then_some(())
+    let left_row = eventually("clicking the unlocked left pane lands in INSERT", || {
+        (side(&window, split) == Some(Side::Left) && window.shows("☾ INSERT"))
+            .then(|| seated_view_row(&window))
+            .flatten()
+            .filter(|&row| row != right_row)
     });
+    assert_ne!(
+        left_row, right_row,
+        "left and right panes occupy distinct sidebar rows"
+    );
 
     window.send(NORMAL);
     eventually("Esc enters NORMAL in the sidebar", || {
@@ -1452,14 +1471,23 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     eventually(
         "Ctrl w l returns from the sidebar to the left pane in NORMAL",
         || {
-            (window.shows("☾ NORMAL") && !window.shows("? keys") && window.cursor().is_none())
-                .then_some(())
+            (seated_view_row(&window) == Some(left_row)
+                && window.shows("☾ NORMAL")
+                && !window.shows("? keys")
+                && window.cursor().is_none())
+            .then_some(())
         },
     );
     window.send(&format!("{CTRL_W}l"));
     eventually(
         "Ctrl w l moves to the locked right pane staying in NORMAL",
-        || (window.shows("☾ NORMAL") && window.cursor().is_none()).then_some(()),
+        || {
+            (seated_view_row(&window) == Some(right_row)
+                && window.shows("☾ NORMAL")
+                && !window.shows("? keys")
+                && window.cursor().is_none())
+            .then_some(())
+        },
     );
     window.send("i");
     eventually("i on the locked right pane lands back in LOCKED", || {
