@@ -658,9 +658,14 @@ impl StepPrompt {
                 ops::StepLimitsRun::Continued,
             ),
         };
-        let started_at = now();
-        let rendered = ops::with_step_limits(raw.as_str(), limits, started_at, run);
-        StepPromptText::parse(rendered)
+        let window = ops::StepClockWindow::of(now(), limits.timeout);
+        if window.is_none() {
+            log::say(
+                "flows step prompt: system wall clock is pre-epoch or overflows deadline; \
+                 omitting UTC timestamps from step limits notice",
+            );
+        }
+        ops::with_step_limits(raw.as_str(), limits, window, run)
     }
 }
 
@@ -672,6 +677,25 @@ enum OwnedStepRunner {
 }
 
 impl OwnedStepRunner {
+    fn fresh(
+        harness: FlowHarness,
+        store: &store::FlowStore,
+        stamp: &str,
+    ) -> Result<OwnedStepRunner, String> {
+        match harness {
+            FlowHarness::ClaudeCode => Ok(OwnedStepRunner::ClaudeCode(None)),
+            FlowHarness::Antigravity => Ok(OwnedStepRunner::Antigravity(None)),
+            FlowHarness::Pi => store.pi_session_file(stamp).map(OwnedStepRunner::PiFresh),
+        }
+    }
+
+    fn resume(harness: FlowHarness, session: SessionId) -> OwnedStepRunner {
+        match harness {
+            FlowHarness::ClaudeCode => OwnedStepRunner::ClaudeCode(Some(session)),
+            FlowHarness::Antigravity => OwnedStepRunner::Antigravity(Some(session)),
+            FlowHarness::Pi => OwnedStepRunner::PiResume(session),
+        }
+    }
     fn as_runner(&self) -> ops::StepRunner<'_> {
         match self {
             OwnedStepRunner::ClaudeCode(session) => ops::StepRunner::ClaudeCode(session.as_ref()),
@@ -2292,10 +2316,11 @@ impl Actor {
         };
         self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
         let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
-        let (prompt, resume_session) = match work {
-            StepWork::FreshShipStage { dir, stage, pr_url } => {
-                (StepPrompt::ShipStage { dir, stage, pr_url }, None)
-            }
+        let (prompt, runner) = match work {
+            StepWork::FreshShipStage { dir, stage, pr_url } => (
+                StepPrompt::ShipStage { dir, stage, pr_url },
+                OwnedStepRunner::fresh(harness, &self.store, &stamp),
+            ),
             StepWork::FreshReviewStage {
                 dir,
                 review,
@@ -2308,21 +2333,18 @@ impl Actor {
                     stage,
                     inputs,
                 },
-                None,
+                OwnedStepRunner::fresh(harness, &self.store, &stamp),
             ),
-            StepWork::FreshHelper(prompt) => (StepPrompt::Helper(prompt), None),
+            StepWork::FreshHelper(prompt) => (
+                StepPrompt::Helper(prompt),
+                OwnedStepRunner::fresh(harness, &self.store, &stamp),
+            ),
             StepWork::Continue {
                 prompt, session, ..
-            } => (StepPrompt::Continue(prompt), Some(session)),
-        };
-        let runner = match (harness, resume_session) {
-            (FlowHarness::ClaudeCode, resume) => Ok(OwnedStepRunner::ClaudeCode(resume)),
-            (FlowHarness::Antigravity, resume) => Ok(OwnedStepRunner::Antigravity(resume)),
-            (FlowHarness::Pi, Some(session)) => Ok(OwnedStepRunner::PiResume(session)),
-            (FlowHarness::Pi, None) => self
-                .store
-                .pi_session_file(&stamp)
-                .map(OwnedStepRunner::PiFresh),
+            } => (
+                StepPrompt::Continue(prompt),
+                Ok(OwnedStepRunner::resume(harness, session)),
+            ),
         };
         let (run_dir, runner) = match self.store.run_dir().and_then(|dir| Ok((dir, runner?))) {
             Ok(found) => found,
@@ -4765,12 +4787,8 @@ mod tests {
             continue_helper_prompt.as_str()
         );
 
-        let oversized =
-            StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX)).text(
-            FlowHarness::ClaudeCode,
-            non_default,
-            || started,
-        );
+        let oversized = StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX))
+            .text(FlowHarness::ClaudeCode, non_default, || started);
         let err = oversized.unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
     }

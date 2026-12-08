@@ -216,15 +216,12 @@ struct UtcParts {
     milli: u32,
 }
 
-fn utc_parts(at: SystemTime) -> UtcParts {
-    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let seconds = since.as_secs();
+fn utc_parts_unix(seconds: u64, milli: u32) -> UtcParts {
     let (year, month, day) = date(seconds / SECONDS_PER_DAY);
     let of_day = seconds % SECONDS_PER_DAY;
     let hour = of_day / SECONDS_PER_HOUR;
     let minute = of_day / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE;
     let second = of_day % SECONDS_PER_MINUTE;
-    let milli = since.subsec_millis();
     assert!(year >= 1970);
     assert!((1..=12).contains(&month));
     assert!((1..=31).contains(&day));
@@ -245,7 +242,8 @@ fn utc_parts(at: SystemTime) -> UtcParts {
 
 #[must_use]
 pub fn utc(at: SystemTime) -> String {
-    let parts = utc_parts(at);
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let parts = utc_parts_unix(since.as_secs(), since.subsec_millis());
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.milli
@@ -253,8 +251,8 @@ pub fn utc(at: SystemTime) -> String {
 }
 
 #[must_use]
-pub fn utc_clock(at: SystemTime) -> String {
-    let parts = utc_parts(at);
+pub fn utc_clock_secs(unix_secs: u64) -> String {
+    let parts = utc_parts_unix(unix_secs, 0);
     let rendered = format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
         parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second
@@ -284,7 +282,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::{Log, MAX, NAME, Process, SAID_MAX, utc, utc_clock};
+    use super::{Log, MAX, NAME, Process, SAID_MAX, utc, utc_clock_secs};
 
     fn at(seconds: u64, millis: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(millis)
@@ -325,11 +323,8 @@ mod tests {
             utc(UNIX_EPOCH - Duration::from_secs(1)),
             "1970-01-01T00:00:00.000Z"
         );
-        assert_eq!(utc_clock(at(1_793_282_592, 481)), "2026-10-29 14:03:12 UTC");
-        assert_eq!(
-            utc_clock(UNIX_EPOCH - Duration::from_secs(1)),
-            "1970-01-01 00:00:00 UTC"
-        );
+        assert_eq!(utc_clock_secs(1_793_282_592), "2026-10-29 14:03:12 UTC");
+        assert_eq!(utc_clock_secs(0), "1970-01-01 00:00:00 UTC");
     }
 
     #[test]
