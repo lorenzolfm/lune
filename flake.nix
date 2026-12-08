@@ -108,6 +108,14 @@
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
       cachedPathsMax = 32;
+      allCiCacheGroups = [
+        "toolchain"
+        "checks"
+        "release"
+        "lint-linux"
+        "lint-cross"
+        "ios"
+      ];
 
       build =
         system:
@@ -298,13 +306,20 @@
             pkgs.stdenv.cc.bintools.bintools
           ];
 
+          hostTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+
           linuxLinkerEnv =
-            if system == "x86_64-linux" then
-              { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold"; }
-            else if system == "aarch64-linux" then
-              { CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold"; }
-            else
-              { };
+            let
+              envVar = "CARGO_TARGET_${
+                pkgs.lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] hostTarget)
+              }_RUSTFLAGS";
+              env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+                ${envVar} = "-C link-arg=-fuse-ld=mold";
+              };
+            in
+            pkgs.lib.throwIfNot (
+              !pkgs.stdenv.hostPlatform.isLinux || env != { }
+            ) "flake.nix: linuxLinkerEnv must configure mold for Linux system ${system}" env;
 
           linuxLinkerExport = pkgs.lib.concatStringsSep "\n" (
             pkgs.lib.mapAttrsToList (
@@ -486,7 +501,8 @@
                 testSrc
                 pkgs.protobuf
                 pkgs.cmake
-              ];
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.mold ];
 
               LUNE_BUILT = "1";
               NEXTEST_SHOW_PROGRESS = "counter";
@@ -517,7 +533,7 @@
                   --test-threads "$test_threads"
                 cargoWithProfile test --doc --locked ${devPackages}
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
-                  --lib --no-default-features -E 'package(lune)' --test-threads "$test_threads"
+                  --lib --no-default-features --filter-expr 'package(lune)' --test-threads "$test_threads"
               '';
             }
           );
@@ -547,8 +563,6 @@
               allowedReferences = [ ];
             }
           );
-
-          hostTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
 
           skipNative = triple: ''
             [target.${triple}.transcribe]
@@ -713,8 +727,50 @@
               touch "$out"
             '';
 
-          lintChecks = {
+          rustfmtWrapper = pkgs.writeShellScript "rustfmt" ''
+            ${toolchain.availableComponents.rustfmt}/bin/rustfmt "$@" || exit
+          '';
+
+          ciCacheHelper = import ./nix/ci-cache.nix {
+            inherit pkgs system;
+            root = ./.;
+            allGroupNames = allCiCacheGroups;
+            rawGroups = {
+              toolchain = [
+                toolchain
+                libghosttyVt.dev
+              ];
+              checks = [ checksDeps ];
+              release = [ releaseDeps ];
+              lint-linux = [
+                clippyReleaseDeps
+                tla.everystate
+              ];
+              lint-cross = [
+                cross.toolchain
+                clippyCrossDeps
+                clippyCrossReleaseDeps
+              ];
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+              ios = [
+                pkgs.xcodegen
+                (toolchain.override { targets = [ "aarch64-apple-ios-sim" ]; })
+              ];
+            };
+          };
+
+          ciCache = ciCacheHelper.groups;
+          ciCacheExport = ciCacheHelper.export;
+
+          crossLintChecks = {
+            clippy-cross = clippyCross;
+            clippy-cross-release = clippyCrossRelease;
+          };
+
+          linuxLintChecks = {
             inherit clippy deny;
+            ci-cache = ciCacheHelper.check;
             fmt =
               let
                 fmtSrc = pkgs.lib.fileset.toSource {
@@ -726,9 +782,6 @@
                     ./proto
                   ];
                 };
-                rustfmtWrapper = pkgs.writeShellScript "rustfmt" ''
-                  ${toolchain.availableComponents.rustfmt}/bin/rustfmt "$@" || exit
-                '';
               in
               markerCheck "lune-fmt"
                 {
@@ -744,13 +797,15 @@
                   export HOME="$TMPDIR"
                   cd ${fmtSrc}
                   RUSTFMT=${rustfmtWrapper} cargo fmt --all --check
+                  if [[ -z "$(find . -name '*.nix' -print -quit)" ]]; then
+                    echo "lune-fmt: no .nix files found in fmtSrc" >&2
+                    exit 1
+                  fi
                   find . -name '*.nix' -print0 | xargs -0 nixfmt --check
                   buf format --diff --exit-code proto
                   touch "$out"
                 '';
             clippy-release = clippyRelease;
-            clippy-cross = clippyCross;
-            clippy-cross-release = clippyCrossRelease;
             statix = nixLint pkgs.statix "check .";
             swift =
               let
@@ -842,6 +897,15 @@
                 '';
           };
 
+          crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (
+            builtins.attrNames crossLintChecks
+          );
+
+          lintChecks =
+            pkgs.lib.throwIfNot (crossLintOverlap == [ ])
+              "flake.nix: crossLintChecks overlaps linuxLintChecks: ${pkgs.lib.concatStringsSep ", " crossLintOverlap}"
+              (linuxLintChecks // crossLintChecks);
+
           cachedArtifacts = [
             cargoVendorDir
             checksDeps
@@ -890,17 +954,10 @@
           ) rawCachedPaths cachedChecksList;
 
           cachedCheck = markerCheck "lune-cached" { } (
-            builtins.seq (builtins.deepSeq cachedPaths null) ''
+            builtins.seq (builtins.deepSeq cachedPaths (builtins.deepSeq ciCache null)) ''
               touch "$out"
             ''
           );
-
-          crossLintChecks = {
-            clippy-cross = clippyCross;
-            clippy-cross-release = clippyCrossRelease;
-          };
-
-          linuxLintChecks = builtins.removeAttrs lintChecks (builtins.attrNames crossLintChecks);
 
           lints-linux = pkgs.linkFarm "lune-lints-linux" (
             pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) (
@@ -922,37 +979,6 @@
             cached = cachedCheck;
             inherit lints lints-linux lints-cross;
           };
-
-          ciCache =
-            let
-              outPaths = map (drv: drv.outPath);
-            in
-            {
-              toolchain = outPaths (
-                [
-                  localToolchain
-                  libghosttyVt.dev
-                ]
-                ++ pkgs.lib.optionals (localToolchain != toolchain) [ toolchain ]
-              );
-              checks = outPaths [ checksDeps ];
-              release = outPaths [ releaseDeps ];
-              lint-linux = outPaths [
-                clippyReleaseDeps
-                tla.everystate
-              ];
-              lint-cross = outPaths [
-                cross.toolchain
-                clippyCrossDeps
-                clippyCrossReleaseDeps
-              ];
-            }
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-              ios = outPaths [
-                pkgs.xcodegen
-                (toolchain.override { targets = [ "aarch64-apple-ios-sim" ]; })
-              ];
-            };
 
           atticPush = pkgs.writeShellApplication {
             name = "attic-push";
@@ -993,6 +1019,8 @@
               nextest
               testTools
               atticPush
+              ciCacheExport
+              rustfmtWrapper
               ;
             compileEnv = ''
               export TRANSCRIBE_CMAKE_ARGS="${ggmlCpu}"

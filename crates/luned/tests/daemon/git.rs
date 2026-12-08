@@ -110,6 +110,8 @@ fn git_says(dir: &Path, args: &[&str]) -> String {
 }
 
 fn git_at(dir: &Path, args: &[&str]) -> Command {
+    assert!(!dir.as_os_str().is_empty(), "git_at requires a directory");
+    assert!(!args.is_empty(), "git_at requires at least one argument");
     let mut git = Command::new("git");
     for repository in [
         "GIT_DIR",

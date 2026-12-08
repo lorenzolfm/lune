@@ -190,15 +190,48 @@ jobs:
         env:
           IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [[ -z ${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
+            echo "collect-nix-caches: RUNNER_TEMP must name an existing directory" >&2
+            exit 1
+          fi
+          if [[ $RUNNER_TEMP == *[[:space:]]* ]]; then
+            echo "collect-nix-caches: RUNNER_TEMP must not contain whitespace: $RUNNER_TEMP" >&2
+            exit 1
+          fi
+          if [[ -z ${GITHUB_OUTPUT:-} ]]; then
+            echo "collect-nix-caches: GITHUB_OUTPUT must be set" >&2
+            exit 1
+          fi
+          case "${IS_FORK:-}" in
+            "" | true | false) ;;
+            *)
+              echo "collect-nix-caches: unexpected IS_FORK value: $IS_FORK" >&2
+              exit 1
+              ;;
+          esac
+          cache_dirs=("$RUNNER_TEMP"/nix-cache-*)
+          caches_max=8
+          if (( ${#cache_dirs[@]} > caches_max )); then
+            echo "collect-nix-caches: found ${#cache_dirs[@]} cache directories, exceeding $caches_max" >&2
+            exit 1
+          fi
           urls=()
           priority=1
-          for dir in "$RUNNER_TEMP"/nix-cache-*; do
+          for dir in "${cache_dirs[@]}"; do
+            if [[ ! -d $dir ]]; then
+              echo "collect-nix-caches: expected directory at $dir" >&2
+              exit 1
+            fi
             if [[ -f $dir/nix-cache-info ]]; then
               urls+=("file://$dir?trusted=1&priority=$priority")
               priority=$((priority + 1))
+            else
+              echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
             fi
           done
-          if [[ $IS_FORK != true ]]; then
+          if [[ ${IS_FORK:-} != true ]]; then
             urls+=("https://attic.tail174781.ts.net/main")
           fi
           if (( ${#urls[@]} > 0 )); then
@@ -268,31 +301,33 @@ jobs:
           HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
           HIT_LINT: ${{ steps.cache-lint-linux.outputs.cache-hit }}
         run: |
-          export_group() {
-            local group="$1" dest="$2" out="$3"
-            local paths=() existing=() path
-            while IFS= read -r path; do
-              [[ -n $path ]] && paths+=("$path")
-            done < <(nix eval --json ".#ciCache.x86_64-linux.$group" | jq -er '.[]')
-            for path in "${paths[@]}"; do
-              if [[ -e $path ]]; then
-                existing+=("$path")
-              fi
-            done
-            if (( ${#existing[@]} == ${#paths[@]} && ${#existing[@]} > 0 )); then
-              rm -rf "$dest"
-              nix copy --no-check-sigs --to "file://$dest?compression=none" "${existing[@]}"
-              printf '%s=true\n' "$out" >> "$GITHUB_OUTPUT"
-            fi
-          }
-          if [[ $HIT_TOOLCHAIN != true ]]; then
-            export_group toolchain "$RUNNER_TEMP/nix-cache-toolchain" save_toolchain
+          set -euo pipefail
+          for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}" "${HIT_LINT:-}"; do
+            case "$hit" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected cache-hit value: $hit" >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group toolchain \
+              --target-dir "$RUNNER_TEMP/nix-cache-toolchain" \
+              --output-key save_toolchain
           fi
-          if [[ $HIT_CHECKS != true ]]; then
-            export_group checks "$RUNNER_TEMP/nix-cache-checks" save_checks
+          if [[ ${HIT_CHECKS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group checks \
+              --target-dir "$RUNNER_TEMP/nix-cache-checks" \
+              --output-key save_checks
           fi
-          if [[ $HIT_LINT != true ]]; then
-            export_group lint-linux "$RUNNER_TEMP/nix-cache-lint-linux" save_lint
+          if [[ ${HIT_LINT:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group lint-linux \
+              --target-dir "$RUNNER_TEMP/nix-cache-lint-linux" \
+              --output-key save_lint
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
@@ -361,21 +396,11 @@ jobs:
         id: export-caches
         if: ${{ !cancelled() && success() && steps.cache-lint-cross.outputs.cache-hit != 'true' }}
         run: |
-          paths=()
-          existing=()
-          while IFS= read -r path; do
-            [[ -n $path ]] && paths+=("$path")
-          done < <(nix eval --json .#ciCache.x86_64-linux.lint-cross | jq -er '.[]')
-          for path in "${paths[@]}"; do
-            if [[ -e $path ]]; then
-              existing+=("$path")
-            fi
-          done
-          if (( ${#existing[@]} == ${#paths[@]} && ${#existing[@]} > 0 )); then
-            rm -rf "$RUNNER_TEMP/nix-cache-lint-cross"
-            nix copy --no-check-sigs --to "file://$RUNNER_TEMP/nix-cache-lint-cross?compression=none" "${existing[@]}"
-            printf 'save_cross=true\n' >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          nix run .#dev.commands.ci-cache-export -- \
+            --group lint-cross \
+            --target-dir "$RUNNER_TEMP/nix-cache-lint-cross" \
+            --output-key save_cross
 
       - name: actions/cache/save v6.1.0, Nix cross lint deps cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_cross == 'true' }}
@@ -400,9 +425,11 @@ jobs:
           LINUX: ${{ needs.lint-linux.result }}
           CROSS: ${{ needs.lint-cross.result }}
         run: |
+          set -euo pipefail
           echo "lint-linux: $LINUX"
           echo "lint-cross: $CROSS"
-          [[ $LINUX == success && $CROSS == success ]]
+          [[ $LINUX == success ]]
+          [[ $CROSS == success ]]
 
   breaking:
     needs: code
@@ -570,32 +597,30 @@ jobs:
           && (steps.cache-toolchain.outputs.cache-hit != 'true'
           || steps.cache-checks.outputs.cache-hit != 'true') }}
         env:
-          SYSTEM: ${{ matrix.system }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
         run: |
-          export_group() {
-            local group="$1" dest="$2" out="$3"
-            local paths=() existing=() path
-            while IFS= read -r path; do
-              [[ -n $path ]] && paths+=("$path")
-            done < <(nix eval --json ".#ciCache.$SYSTEM.$group" | jq -er '.[]')
-            for path in "${paths[@]}"; do
-              if [[ -e $path ]]; then
-                existing+=("$path")
-              fi
-            done
-            if (( ${#existing[@]} == ${#paths[@]} && ${#existing[@]} > 0 )); then
-              rm -rf "$dest"
-              nix copy --no-check-sigs --to "file://$dest?compression=none" "${existing[@]}"
-              printf '%s=true\n' "$out" >> "$GITHUB_OUTPUT"
-            fi
-          }
-          if [[ $HIT_TOOLCHAIN != true ]]; then
-            export_group toolchain "$RUNNER_TEMP/nix-cache-toolchain" save_toolchain
+          set -euo pipefail
+          for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}"; do
+            case "$hit" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected cache-hit value: $hit" >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group toolchain \
+              --target-dir "$RUNNER_TEMP/nix-cache-toolchain" \
+              --output-key save_toolchain
           fi
-          if [[ $HIT_CHECKS != true ]]; then
-            export_group checks "$RUNNER_TEMP/nix-cache-checks" save_checks
+          if [[ ${HIT_CHECKS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group checks \
+              --target-dir "$RUNNER_TEMP/nix-cache-checks" \
+              --output-key save_checks
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
@@ -688,44 +713,38 @@ jobs:
           || steps.cache-release.outputs.cache-hit != 'true'
           || (github.ref == 'refs/heads/main' && steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true')) }}
         env:
-          SYSTEM: ${{ matrix.system }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_RELEASE: ${{ steps.cache-release.outputs.cache-hit }}
           WARM_CHECKS: ${{ github.ref == 'refs/heads/main' && steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true' }}
         run: |
-          export_group() {
-            local group="$1" dest="$2" out="$3"
-            local paths=() existing=() path
-            while IFS= read -r path; do
-              [[ -n $path ]] && paths+=("$path")
-            done < <(nix eval --json ".#ciCache.$SYSTEM.$group" | jq -er '.[]')
-            for path in "${paths[@]}"; do
-              if [[ -e $path ]]; then
-                existing+=("$path")
-              fi
-            done
-            if (( ${#existing[@]} == ${#paths[@]} && ${#existing[@]} > 0 )); then
-              rm -rf "$dest"
-              nix copy --no-check-sigs --to "file://$dest?compression=none" "${existing[@]}"
-              printf '%s=true\n' "$out" >> "$GITHUB_OUTPUT"
-            fi
-          }
-          if [[ $HIT_TOOLCHAIN != true ]]; then
-            export_group toolchain "$RUNNER_TEMP/nix-cache-toolchain" save_toolchain
+          set -euo pipefail
+          for flag in "${HIT_TOOLCHAIN:-}" "${HIT_RELEASE:-}" "${WARM_CHECKS:-}"; do
+            case "$flag" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected boolean flag value: $flag" >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group toolchain \
+              --target-dir "$RUNNER_TEMP/nix-cache-toolchain" \
+              --output-key save_toolchain
           fi
-          if [[ $HIT_RELEASE != true ]]; then
-            export_group release "$RUNNER_TEMP/nix-cache-release" save_release
+          if [[ ${HIT_RELEASE:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group release \
+              --target-dir "$RUNNER_TEMP/nix-cache-release" \
+              --output-key save_release
           fi
-          if [[ $WARM_CHECKS == true ]]; then
-            checks=()
-            while IFS= read -r path; do
-              [[ -n $path ]] && checks+=("$path")
-            done < <(nix eval --json ".#ciCache.$SYSTEM.checks" | jq -er '.[]')
-            if (( ${#checks[@]} > 0 )); then
-              if nix copy --no-check-sigs --from https://attic.tail174781.ts.net/main "${checks[@]}"; then
-                export_group checks "$RUNNER_TEMP/nix-cache-checks" save_checks
-              fi
-            fi
+          if [[ ${WARM_CHECKS:-} == true ]]; then
+            nix run .#dev.commands.ci-cache-export -- \
+              --group checks \
+              --target-dir "$RUNNER_TEMP/nix-cache-checks" \
+              --output-key save_checks \
+              --from-substituter https://attic.tail174781.ts.net/main
           fi
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
@@ -776,9 +795,26 @@ jobs:
       - name: Collect restored iOS Nix cache
         id: ios-nix-cache
         run: |
-          if [[ -f $RUNNER_TEMP/nix-cache-ios/nix-cache-info ]]; then
-            printf 'extra-substituters=file://%s/nix-cache-ios?trusted=1&priority=1\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ -z ${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
+            echo "ios-nix-cache: RUNNER_TEMP must name an existing directory" >&2
+            exit 1
+          fi
+          if [[ $RUNNER_TEMP == *[[:space:]]* ]]; then
+            echo "ios-nix-cache: RUNNER_TEMP must not contain whitespace: $RUNNER_TEMP" >&2
+            exit 1
+          fi
+          if [[ -z ${GITHUB_OUTPUT:-} ]]; then
+            echo "ios-nix-cache: GITHUB_OUTPUT must be set" >&2
+            exit 1
+          fi
+          cache_dir="$RUNNER_TEMP/nix-cache-ios"
+          if [[ -f $cache_dir/nix-cache-info ]]; then
+            printf 'extra-substituters=file://%s?trusted=1&priority=1\n' "$cache_dir" >> "$GITHUB_OUTPUT"
           else
+            if [[ -d $cache_dir ]]; then
+              echo "::warning::ios-nix-cache: skipping $cache_dir without nix-cache-info"
+            fi
             printf 'extra-substituters=\n' >> "$GITHUB_OUTPUT"
           fi
 
@@ -827,21 +863,11 @@ jobs:
         id: export-caches
         if: ${{ !cancelled() && success() && steps.cache-ios-nix.outputs.cache-hit != 'true' }}
         run: |
-          paths=()
-          existing=()
-          while IFS= read -r path; do
-            [[ -n $path ]] && paths+=("$path")
-          done < <(nix eval --json .#ciCache.aarch64-darwin.ios | jq -er '.[]')
-          for path in "${paths[@]}"; do
-            if [[ -e $path ]]; then
-              existing+=("$path")
-            fi
-          done
-          if (( ${#existing[@]} == ${#paths[@]} && ${#existing[@]} > 0 )); then
-            rm -rf "$RUNNER_TEMP/nix-cache-ios"
-            nix copy --no-check-sigs --to "file://$RUNNER_TEMP/nix-cache-ios?compression=none" "${existing[@]}"
-            printf 'save_ios=true\n' >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          nix run .#dev.commands.ci-cache-export -- \
+            --group ios \
+            --target-dir "$RUNNER_TEMP/nix-cache-ios" \
+            --output-key save_ios
 
       - name: actions/cache/save v6.1.0, Nix iOS tools cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_ios == 'true' }}

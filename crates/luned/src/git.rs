@@ -334,6 +334,12 @@ impl Named {
 
 #[cfg(test)]
 pub(crate) fn scratch(dir: impl AsRef<OsStr>, args: &[&str]) -> Result<Vec<u8>, String> {
+    let dir = dir.as_ref();
+    assert!(!dir.is_empty(), "git scratch requires a working directory");
+    assert!(
+        !args.is_empty(),
+        "git scratch requires at least one argument"
+    );
     let mut git = hardened();
     read_by_luned(&mut git)
         .arg("-C")

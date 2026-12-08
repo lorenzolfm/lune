@@ -55,6 +55,9 @@ impl<'a> Vars<'a> {
     }
 
     pub fn command(self, program: &str) -> Command {
+        const GIT_CONFIG_OVERRIDES: [(&str, &str); 2] =
+            [("maintenance.auto", "false"), ("core.fsync", "none")];
+        assert!(!program.is_empty(), "Vars::command requires a program");
         let mut command = Command::new(program);
         let names = [
             "XDG_RUNTIME_DIR",
@@ -100,12 +103,17 @@ impl<'a> Vars<'a> {
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
-        command
-            .env("GIT_CONFIG_COUNT", "2")
-            .env("GIT_CONFIG_KEY_0", "maintenance.auto")
-            .env("GIT_CONFIG_VALUE_0", "false")
-            .env("GIT_CONFIG_KEY_1", "core.fsync")
-            .env("GIT_CONFIG_VALUE_1", "none");
+        for (index, (key, value)) in GIT_CONFIG_OVERRIDES.iter().enumerate() {
+            assert!(!key.is_empty(), "git config override key must not be empty");
+            assert!(
+                !value.is_empty(),
+                "git config override value must not be empty"
+            );
+            command
+                .env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
+        command.env("GIT_CONFIG_COUNT", GIT_CONFIG_OVERRIDES.len().to_string());
         command
     }
 }
