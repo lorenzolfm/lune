@@ -68,9 +68,10 @@ Locked, and `i`, `a` or `Enter` on a view returns to Insert (or Locked) and
 snaps the scrollback to the bottom. In Insert, lune takes only `Ctrl Space`,
 `Ctrl g`, `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read aloud) and
 `Super` chords; `Esc` always goes to the program. In Normal, `Ctrl w h/j/k/l`
-and `Ctrl h/j/k/l` move between views and the sidebar, `s` jumps between views
-with flash labels, and `Space` opens the which-key command menu from the
-sidebar, a view, the review view, the diff panel or the log window. In Normal on
+and `Ctrl h/j/k/l` move between views and the sidebar, `s` jumps with flash
+labels to a view, a worktree or a folded project (which it unfolds), and `Space`
+opens the which-key command menu from the sidebar, a view, the review view, the
+diff panel or the log window. In Normal on
 a terminal view, a cursor moves through the screen and scrollback with
 `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen); `v`/`V` enter Visual by character or line, `y` copies the
