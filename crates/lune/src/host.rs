@@ -104,8 +104,8 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
-    self, Asked, FlashReturn, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place,
-    Reorder, RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
+    self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
+    RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
     SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
@@ -827,30 +827,24 @@ enum PanelOverlay {
 impl OpenHolder {
     fn of(side: SplitSide, overlay: PanelOverlay, holding: Holding) -> OpenHolder {
         match (holding, side, overlay) {
-            (
-                Holding::Nothing | Holding::Press,
-                SplitSide::Sidebar | SplitSide::SidebarPeek,
-                PanelOverlay::Log,
-            ) => OpenHolder::Log(Beneath::Sidebar),
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar(_), PanelOverlay::Log) => {
+                OpenHolder::Log(Beneath::Sidebar)
+            }
             (
                 Holding::Nothing | Holding::Press,
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 PanelOverlay::Log,
             ) => OpenHolder::Log(Beneath::Terminal),
-            (
-                Holding::Nothing | Holding::Press,
-                SplitSide::Sidebar | SplitSide::SidebarPeek,
-                PanelOverlay::DiffPanel,
-            ) => OpenHolder::DiffPanel(Beneath::Sidebar),
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar(_), PanelOverlay::DiffPanel) => {
+                OpenHolder::DiffPanel(Beneath::Sidebar)
+            }
             (
                 Holding::Nothing | Holding::Press,
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 PanelOverlay::DiffPanel,
             ) => OpenHolder::DiffPanel(Beneath::Terminal),
             (holding @ (Holding::Afloat | Holding::Press), _, _)
-            | (holding, SplitSide::Sidebar | SplitSide::SidebarPeek, _) => {
-                OpenHolder::Sidebar(holding)
-            }
+            | (holding, SplitSide::Sidebar(_), _) => OpenHolder::Sidebar(holding),
             (
                 Holding::Nothing,
                 SplitSide::Session(mode) | SplitSide::Collapsed(mode),
@@ -903,16 +897,35 @@ enum Reported {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Peek {
+    Flash,
+    Browsing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarSide {
+    Pinned,
+    Peek(Peek),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitSide {
     Session(ViewMode),
-    Sidebar,
-    SidebarPeek,
+    Sidebar(SidebarSide),
     Collapsed(ViewMode),
 }
 
 impl SplitSide {
     fn is_sidebar(self) -> bool {
-        matches!(self, SplitSide::Sidebar | SplitSide::SidebarPeek)
+        matches!(self, SplitSide::Sidebar(_))
+    }
+
+    fn is_peeking(self) -> bool {
+        matches!(self, SplitSide::Sidebar(SidebarSide::Peek(_)))
+    }
+
+    fn is_flash_peek(self) -> bool {
+        matches!(self, SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash)))
     }
 
     fn is_insert(self) -> bool {
@@ -924,15 +937,21 @@ impl SplitSide {
 
     fn session(self, mode: ViewMode) -> SplitSide {
         match self {
-            SplitSide::Collapsed(_) | SplitSide::SidebarPeek => SplitSide::Collapsed(mode),
-            SplitSide::Session(_) | SplitSide::Sidebar => SplitSide::Session(mode),
+            SplitSide::Collapsed(_) | SplitSide::Sidebar(SidebarSide::Peek(_)) => {
+                SplitSide::Collapsed(mode)
+            }
+            SplitSide::Session(_) | SplitSide::Sidebar(SidebarSide::Pinned) => {
+                SplitSide::Session(mode)
+            }
         }
     }
 
-    fn sidebar(self) -> SplitSide {
+    fn sidebar_browsing(self) -> SidebarSide {
         match self {
-            SplitSide::Collapsed(_) | SplitSide::SidebarPeek => SplitSide::SidebarPeek,
-            SplitSide::Session(_) | SplitSide::Sidebar => SplitSide::Sidebar,
+            SplitSide::Collapsed(_) | SplitSide::Sidebar(SidebarSide::Peek(_)) => {
+                SidebarSide::Peek(Peek::Browsing)
+            }
+            SplitSide::Session(_) | SplitSide::Sidebar(SidebarSide::Pinned) => SidebarSide::Pinned,
         }
     }
 
@@ -954,7 +973,7 @@ impl SplitSide {
 }
 
 mod pane {
-    use super::{InsertTarget, Keys, Over, PanelOverlay, Right, SplitSide, ViewMode};
+    use super::{InsertTarget, Keys, Over, PanelOverlay, Right, SidebarSide, SplitSide, ViewMode};
     use crate::viewed::Viewed;
 
     pub(super) enum PaneFocus {
@@ -985,7 +1004,7 @@ mod pane {
 
         pub(super) fn side(&self) -> SplitSide {
             match &self.0 {
-                Inner::SidebarOnly => SplitSide::Sidebar,
+                Inner::SidebarOnly => SplitSide::Sidebar(SidebarSide::Pinned),
                 Inner::Split { side, .. } => *side,
             }
         }
@@ -1019,7 +1038,7 @@ mod pane {
             match &self.0 {
                 Inner::SidebarOnly
                 | Inner::Split {
-                    side: SplitSide::Sidebar | SplitSide::SidebarPeek,
+                    side: SplitSide::Sidebar(_),
                     ..
                 } => PaneFocus::Sidebar,
                 Inner::Split {
@@ -1041,7 +1060,7 @@ mod pane {
 
         pub(super) fn set_side(&mut self, next: SplitSide) -> SplitSide {
             match &mut self.0 {
-                Inner::SidebarOnly => SplitSide::Sidebar,
+                Inner::SidebarOnly => SplitSide::Sidebar(SidebarSide::Pinned),
                 Inner::Split { right, side } => {
                     *side = next.normalize_for_insert(right.insert_target().is_some());
                     *side
@@ -1112,9 +1131,7 @@ mod pane {
 
         pub(super) fn keys(&self, over: Option<&Over>, overlay: PanelOverlay) -> Keys {
             match (over, overlay, self.side()) {
-                (None, PanelOverlay::None, SplitSide::Sidebar | SplitSide::SidebarPeek) => {
-                    Keys::Sidebar
-                }
+                (None, PanelOverlay::None, SplitSide::Sidebar(_)) => Keys::Sidebar,
                 (
                     Some(
                         Over::Brief(_)
@@ -1126,13 +1143,11 @@ mod pane {
                         | Over::Dictation(..),
                     ),
                     _,
-                    SplitSide::Sidebar | SplitSide::SidebarPeek,
+                    SplitSide::Sidebar(_),
                 )
-                | (
-                    None,
-                    PanelOverlay::Log | PanelOverlay::DiffPanel,
-                    SplitSide::Sidebar | SplitSide::SidebarPeek,
-                ) => Keys::Lent,
+                | (None, PanelOverlay::Log | PanelOverlay::DiffPanel, SplitSide::Sidebar(_)) => {
+                    Keys::Lent
+                }
                 (
                     None
                     | Some(
@@ -6081,6 +6096,7 @@ impl App {
                         OpenHolder::Sidebar(_) => {
                             let asked = self.sidebar.paste(&text, now.system);
                             self.follow(asked, now);
+                            self.assert_flash_peek_invariant();
                             true
                         }
                         OpenHolder::Terminal(_)
@@ -6556,8 +6572,7 @@ impl App {
     fn assert_visual_invariants(&self) {
         if matches!(
             self.pane.side(),
-            SplitSide::Sidebar
-                | SplitSide::SidebarPeek
+            SplitSide::Sidebar(_)
                 | SplitSide::Session(ViewMode::Insert)
                 | SplitSide::Collapsed(ViewMode::Insert)
         ) {
@@ -6595,9 +6610,7 @@ impl App {
             || self.overlay() != PanelOverlay::None
             || self.sidebar.floating().is_some();
         let sync = match side {
-            SplitSide::Sidebar | SplitSide::SidebarPeek => {
-                VisualSync::Inactive(VisualExit::KeepScroll)
-            }
+            SplitSide::Sidebar(_) => VisualSync::Inactive(VisualExit::KeepScroll),
             SplitSide::Session(ViewMode::Insert) | SplitSide::Collapsed(ViewMode::Insert) => {
                 VisualSync::Inactive(on_exit)
             }
@@ -6640,25 +6653,13 @@ impl App {
     fn open_picker(&mut self, list: List, now: SystemTime) {
         self.pickers += 1;
         let aim = match (list, self.pane.side()) {
-            (List::Projects | List::Actions, SplitSide::Sidebar | SplitSide::SidebarPeek) => {
-                self.sidebar.on_header()
-            }
+            (List::Projects | List::Actions, SplitSide::Sidebar(_)) => self.sidebar.on_header(),
             _ => None,
         };
         let aim = aim.unwrap_or_default();
         let (listing, palette) = (self.sidebar.listing(), self.palette());
         let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
-        let side = if self.sidebar.flash_return() == Some(FlashReturn::Collapse) {
-            assert_eq!(
-                self.pane.side(),
-                SplitSide::SidebarPeek,
-                "collapsed flash keeps pane in SidebarPeek"
-            );
-            self.pane.side().session(ViewMode::Normal)
-        } else {
-            self.pane.side()
-        };
-        self.give(side, Some(Over::Picker(picker)), now);
+        self.give(self.pane.side(), Some(Over::Picker(picker)), now);
     }
 
     fn swap_focus(&mut self, now: SystemTime) {
@@ -6670,7 +6671,7 @@ impl App {
         );
         self.give(
             if on_terminal {
-                SplitSide::Sidebar
+                SplitSide::Sidebar(SidebarSide::Pinned)
             } else {
                 self.pane.side().session(ViewMode::Insert)
             },
@@ -6686,7 +6687,7 @@ impl App {
         let next = match self.pane.side() {
             SplitSide::Collapsed(mode) => SplitSide::Session(mode),
             SplitSide::Session(mode) => SplitSide::Collapsed(mode),
-            SplitSide::Sidebar | SplitSide::SidebarPeek => SplitSide::Collapsed(ViewMode::Normal),
+            SplitSide::Sidebar(_) => SplitSide::Collapsed(ViewMode::Normal),
         };
         self.give(next, None, now);
     }
@@ -6719,7 +6720,7 @@ impl App {
 
     fn context(&self) -> menu::Context {
         match self.pane.side() {
-            SplitSide::Sidebar | SplitSide::SidebarPeek => self.sidebar.row_context(),
+            SplitSide::Sidebar(_) => self.sidebar.row_context(),
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
@@ -6842,7 +6843,7 @@ impl App {
         if pull::Work::parse(text, None).is_none() && !is_linear {
             return false;
         }
-        self.give(SplitSide::Sidebar, None, now.system);
+        self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         let asked = self.sidebar.paste(text, now.system);
         self.follow(asked, now);
         true
@@ -6994,12 +6995,11 @@ impl App {
         self.seat(wall);
         match focus {
             MakingFocus::KeepSidebar => {
-                let keep = self.pane.side().sidebar();
-                assert!(keep.is_sidebar(), "sidebar() returns a sidebar side");
-                self.give(keep, None, wall);
+                let keep = self.pane.side().sidebar_browsing();
+                self.give(SplitSide::Sidebar(keep), None, wall);
                 assert_eq!(
                     self.pane.side(),
-                    keep,
+                    SplitSide::Sidebar(keep),
                     "sidebar ShowMaking preserves sidebar side"
                 );
                 assert_eq!(
@@ -7330,7 +7330,7 @@ impl App {
     fn revive_machine(&self) -> Machine {
         match (self.pane.right(), self.pane.side()) {
             (None, _) => self.sidebar.lit_machine().unwrap_or(Machine::Local),
-            (Some(right), SplitSide::Sidebar | SplitSide::SidebarPeek) => self
+            (Some(right), SplitSide::Sidebar(_)) => self
                 .sidebar
                 .lit_machine()
                 .unwrap_or_else(|| right.machine().clone()),
@@ -7606,7 +7606,7 @@ impl App {
         }
         if self.pane.collapsed() {
             if down {
-                self.give(SplitSide::Sidebar, None, now.system);
+                self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
                 self.burst = Some(Burst::new(at, now.steady));
             }
             return;
@@ -7619,6 +7619,7 @@ impl App {
         }
         let asked = self.sidebar.mouse(mouse, now.system);
         self.follow(asked, now);
+        self.assert_flash_peek_invariant();
     }
 
     fn hit(&mut self, hit: Hit, now: Moment) {
@@ -7819,8 +7820,8 @@ impl App {
                 self.queue_effect(Effect::WakeView { on, view });
             }
             Asked::Take => {
-                let keep = self.pane.side().sidebar();
-                self.give(keep, None, wall);
+                let keep = self.pane.side().sidebar_browsing();
+                self.give(SplitSide::Sidebar(keep), None, wall);
             }
             Asked::Log(command) => self.log_command(command, wall),
             Asked::Copy(link) => {
@@ -7832,10 +7833,13 @@ impl App {
             Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
             Asked::Show { on, place } => {
                 let navigated = self.go(&on, &place, wall);
-                let keep = self.pane.side().sidebar();
-                assert!(keep.is_sidebar(), "sidebar() returns a sidebar side");
-                self.give(keep, None, wall);
-                assert_eq!(self.pane.side(), keep, "Asked::Show preserves sidebar side");
+                let keep = self.pane.side().sidebar_browsing();
+                self.give(SplitSide::Sidebar(keep), None, wall);
+                assert_eq!(
+                    self.pane.side(),
+                    SplitSide::Sidebar(keep),
+                    "Asked::Show preserves sidebar side"
+                );
                 assert_eq!(
                     self.mode(),
                     statusbar::Mode::Normal,
@@ -7845,36 +7849,27 @@ impl App {
                     self.sidebar.light_place(&on, &place, wall);
                 }
             }
-            Asked::Go { on, place } => {
-                if let Navigated::Shown = self.go(&on, &place, wall) {
-                    self.enter_insert(wall);
+            Asked::Go { on, place } => match self.go(&on, &place, wall) {
+                Navigated::Shown => self.enter_insert(wall),
+                Navigated::Refused => {
+                    if self.pane.side().is_flash_peek() {
+                        let next = self.pane.side().session(ViewMode::Normal);
+                        self.give(next, None, wall);
+                        assert!(
+                            self.pane.collapsed(),
+                            "refused collapsed flash collapses the sidebar"
+                        );
+                    }
                 }
-            }
-            Asked::Flash => self.open_flash(wall),
-            Asked::FlashGo { on, place, restore } => match (self.go(&on, &place, wall), restore) {
-                (Navigated::Shown, _) => self.enter_insert(wall),
-                (Navigated::Refused, FlashReturn::Collapse) => {
-                    assert_eq!(
-                        self.pane.side(),
-                        SplitSide::SidebarPeek,
-                        "refused collapsed flash collapses from SidebarPeek"
-                    );
-                    let next = self.pane.side().session(ViewMode::Normal);
-                    self.give(next, None, wall);
-                    assert!(
-                        self.pane.collapsed(),
-                        "refused collapsed flash collapses the sidebar"
-                    );
-                }
-                (Navigated::Refused, FlashReturn::Keep) => {}
             },
+            Asked::Flash => self.open_flash(wall),
             Asked::FocusTile {
                 on,
                 worktree,
                 view,
                 mode,
             } => {
-                let was_peeking = self.pane.side() == SplitSide::SidebarPeek;
+                let was_peeking = self.pane.side().is_peeking();
                 self.go_worktree(&on, worktree, Some(view), wall);
                 match mode {
                     flash::LandMode::Normal => self.enter_normal(wall),
@@ -7891,18 +7886,13 @@ impl App {
                     );
                 }
             }
-            Asked::FlashEnded(restore) => {
-                if restore == FlashReturn::Collapse {
-                    assert_eq!(
-                        self.pane.side(),
-                        SplitSide::SidebarPeek,
-                        "ending collapsed flash collapses from SidebarPeek"
-                    );
+            Asked::FlashCancelled => {
+                if self.pane.side().is_flash_peek() {
                     let next = self.pane.side().session(ViewMode::Normal);
                     self.give(next, None, wall);
                     assert!(
                         self.pane.collapsed(),
-                        "ending collapsed flash collapses the sidebar"
+                        "cancelling collapsed flash collapses the sidebar"
                     );
                 }
             }
@@ -9294,8 +9284,8 @@ impl App {
 
     fn step(&mut self, direction: Direction, no_box: NoBox, now: SystemTime) {
         match (self.pane.side(), direction) {
-            (SplitSide::Sidebar | SplitSide::SidebarPeek, Direction::Left) => {}
-            (SplitSide::Sidebar | SplitSide::SidebarPeek, Direction::Right) => {
+            (SplitSide::Sidebar(_), Direction::Left) => {}
+            (SplitSide::Sidebar(_), Direction::Right) => {
                 self.enter_normal(now);
             }
             (SplitSide::Session(_) | SplitSide::Collapsed(_), Direction::Left) => {
@@ -9305,7 +9295,7 @@ impl App {
                     self.step_asked(direction, now);
                 }
             }
-            (SplitSide::Sidebar | SplitSide::SidebarPeek, Direction::Up | Direction::Down)
+            (SplitSide::Sidebar(_), Direction::Up | Direction::Down)
             | (
                 SplitSide::Session(_) | SplitSide::Collapsed(_),
                 Direction::Right | Direction::Up | Direction::Down,
@@ -9322,10 +9312,10 @@ impl App {
     }
 
     fn step_to_sidebar(&mut self, no_box: NoBox, now: SystemTime) {
-        self.give(SplitSide::Sidebar, None, now);
+        self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now);
         assert_eq!(
             self.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "stepping to the sidebar focuses the expanded sidebar"
         );
         let held = matches!(
@@ -9338,7 +9328,7 @@ impl App {
     }
 
     fn leave_insert_to_sidebar(&mut self, _route: InsertRoute, now: SystemTime) {
-        self.give(SplitSide::Sidebar, None, now);
+        self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now);
         assert!(
             matches!(self.open_holder(NoBox(())), OpenHolder::Sidebar(_)),
             "Esc from Insert gives keys directly to the sidebar"
@@ -9524,7 +9514,7 @@ impl App {
     fn unview(&mut self, now: SystemTime) {
         self.drop_shown();
         self.sidebar.unseat(now);
-        self.give(SplitSide::Sidebar, None, now);
+        self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now);
     }
 
     fn seat(&mut self, now: SystemTime) {
@@ -9938,9 +9928,24 @@ impl App {
         }
     }
 
+    fn assert_flash_peek_invariant(&self) {
+        if self.pane.side().is_flash_peek() {
+            assert_eq!(
+                self.sidebar.holding(),
+                Holding::Flash,
+                "Peek::Flash only exists while flash holds the sidebar"
+            );
+        }
+    }
+
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
         self.clear_window_moves();
         let previous_side = self.pane.side();
+        let side = if over.is_some() && side.is_flash_peek() {
+            side.session(ViewMode::Normal)
+        } else {
+            side
+        };
         let side = self.pane.set_side(side);
         let previous = mem::replace(&mut self.over, over);
         self.cancel_over(previous);
@@ -9959,6 +9964,7 @@ impl App {
             self.sidebar.floating().is_none(),
             "a focus change closes what floats"
         );
+        self.assert_flash_peek_invariant();
         self.hold_aloud();
         self.tell();
     }
@@ -9968,33 +9974,26 @@ impl App {
             return;
         }
         let previous_side = self.pane.side();
-        let return_on_end = if previous_side.collapsed() {
-            FlashReturn::Collapse
-        } else {
-            FlashReturn::Keep
-        };
         if !previous_side.is_sidebar() || self.over.is_some() {
-            self.give(previous_side.sidebar(), None, wall);
+            let target = SplitSide::Sidebar(previous_side.sidebar_browsing());
+            self.give(target, None, wall);
         }
         let views = self.layout().views;
         let tiles = self.right_flash_tiles(views);
-        if self.sidebar.open_flash(&tiles, return_on_end) {
-            assert_eq!(self.sidebar.holding(), Holding::Flash);
-            assert_eq!(self.sidebar.flash_return(), Some(return_on_end));
-            assert!(self.pane.is_sidebar(), "open_flash focuses the sidebar");
-            if return_on_end == FlashReturn::Collapse {
+        if self.sidebar.open_flash(&tiles) {
+            if previous_side.collapsed() {
+                let side = self
+                    .pane
+                    .set_side(SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash)));
                 assert_eq!(
-                    self.pane.side(),
-                    SplitSide::SidebarPeek,
-                    "collapsed flash remembers to collapse when leaving the sidebar"
-                );
-            } else if previous_side != SplitSide::SidebarPeek {
-                assert_eq!(
-                    self.pane.side(),
-                    SplitSide::Sidebar,
-                    "expanded flash stays on the pinned sidebar"
+                    side,
+                    SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash)),
+                    "collapsed flash remembers to collapse when cancelled"
                 );
             }
+            assert_eq!(self.sidebar.holding(), Holding::Flash);
+            assert!(self.pane.is_sidebar(), "open_flash focuses the sidebar");
+            self.assert_flash_peek_invariant();
             self.tell();
         } else if !previous_side.is_sidebar() {
             self.give(previous_side, None, wall);
@@ -10055,7 +10054,7 @@ impl App {
             | Holder::DiffPanel(Beneath::Terminal) => false,
         };
         if enters {
-            let was_peeking = self.pane.side() == SplitSide::SidebarPeek;
+            let was_peeking = self.pane.side().is_peeking();
             let next = self.pane.side().session(ViewMode::Insert);
             self.give(next, None, wall);
             if !self.pane.is_sidebar_only() {
@@ -11201,7 +11200,11 @@ mod tests {
         };
         let (mut tall, tall_written) = test_terminal(80, 20);
         let shown_at = Duration::from_secs(10);
-        app.give(SplitSide::Sidebar, None, at(shown_at).system);
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            None,
+            at(shown_at).system,
+        );
         app.pacing.mark_dirty();
         assert!(drew(&mut app, &mut tall, &tall_written, at(shown_at)));
         assert!(title_row(&tall_written).contains("⠋1"));
@@ -11718,7 +11721,7 @@ mod tests {
 
         let now = next();
         press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(
             making_shown(&app),
             Some(menu),
@@ -12196,7 +12199,7 @@ mod tests {
         );
         assert!(app.sidebar.floating().is_none());
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         float_sweep(&mut app, &swept);
         app.sidebar.notify(Level::Error, "keep me".to_owned());
         assert!(
@@ -12869,7 +12872,11 @@ mod tests {
             ask::Heard::Step(luned::asks::Step::Said("copy this answer".to_owned())),
         );
         ask.heard(turn, ask::Heard::Ended(Ok(())));
-        app.give(SplitSide::Sidebar, Some(Over::Ask(ask)), system);
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Ask(ask)),
+            system,
+        );
         app.draw_due(&mut terminal, at(0)).unwrap();
         let initial = painted_buffer(&mut app, 100, 24, at(0));
         written.borrow_mut().clear();
@@ -12924,7 +12931,7 @@ mod tests {
         app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(0));
         let project = ProjectId::of(1).unwrap();
         app.go_home(&Machine::Local, project, system);
-        app.give(SplitSide::Sidebar, None, system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, system);
         let (number, turn) = home_ask_in_a_turn(&mut app);
         app.handle_at(
             Event::Heard {
@@ -13035,7 +13042,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(160));
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "sidebar click after cancelled home drag is not swallowed"
         );
 
@@ -13061,7 +13068,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(320));
         assert!(app.ask_pressed());
         app.give(
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             Some(Over::Ask(Ask::new(
                 AskId::of(99),
                 &menu::Context::of_machine(Machine::Local, Origin::Views),
@@ -13160,7 +13167,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(240));
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "sidebar click after a missed home release focuses the sidebar instead of being swallowed"
         );
         assert_eq!(app.held, Held::Nothing);
@@ -13176,7 +13183,11 @@ mod tests {
             ask::Heard::Step(luned::asks::Step::Said("overlay burst text".to_owned())),
         );
         ask.heard(turn, ask::Heard::Ended(Ok(())));
-        app.give(SplitSide::Sidebar, Some(Over::Ask(ask)), system);
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Ask(ask)),
+            system,
+        );
         let overlay = painted_buffer(&mut app, 100, 24, at(260));
         let (ox, oy) = find_text(&overlay, "overlay burst text");
         written.borrow_mut().clear();
@@ -13224,7 +13235,7 @@ mod tests {
         );
         assert_eq!(app.held, Held::Session);
         app.give(
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             Some(Over::Ask(Ask::new(
                 AskId::of(1),
                 &menu::Context::of_machine(Machine::Local, Origin::Views),
@@ -13318,7 +13329,7 @@ mod tests {
         app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(200));
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "the sidebar click focuses the sidebar instead of routing to the session"
         );
     }
@@ -13567,11 +13578,11 @@ mod tests {
         let worktree = WorktreeId::of(100).unwrap();
         let view = ViewId::of(200).unwrap();
         assert!(app.pane.right().is_none());
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "an empty pane keeps focus on the sidebar"
         );
         assert_eq!(app.revive_machine(), Machine::Local);
@@ -13944,7 +13955,7 @@ mod tests {
         );
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, at(8));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, at(9));
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
         press_key(&mut app, &mut terminal, LEADER.0, LEADER.1, at(10));
@@ -14036,7 +14047,7 @@ mod tests {
             at(60),
         );
 
-        app.give(SplitSide::Sidebar, None, system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, system);
         press_key(
             &mut app,
             &mut terminal,
@@ -14826,7 +14837,7 @@ mod tests {
             Heeded::Copy(ref kept) if &**kept == "from pane"
         ));
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         assert!(matches!(
             app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
             Heeded::Quiet
@@ -15451,7 +15462,7 @@ mod tests {
             Event::Input(Input::Key(KeyEvent::new(NORMAL.0, NORMAL.1))),
             now,
         );
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::new(RIGHT.0, RIGHT.1))),
             now,
@@ -15533,7 +15544,7 @@ mod tests {
         app.handle_at(Event::Input(Input::Paste("after close".to_owned())), now);
         assert!(home_prompt_text(&mut app, now.system).contains("after close"));
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         assert_eq!(
             app.pane.keys(app.over.as_ref(), app.overlay()),
             Keys::Sidebar
@@ -16339,7 +16350,7 @@ mod tests {
             !cadence.spinning(),
             "projects picker stops spinning when luned is absent"
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
 
         let rev = app.diff.next_revision();
         let worktree = WorktreeId::of(100).unwrap();
@@ -16482,7 +16493,7 @@ mod tests {
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         assert!(matches!(app.holder(), Holder::Sidebar(_)));
 
         press_key(
@@ -16670,7 +16681,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -16823,7 +16834,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -16964,7 +16975,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         let sidebar_focused = app.sidebar.view();
 
         app.follow(Asked::Log(LogCommand::Open), now);
@@ -17031,7 +17042,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -17067,7 +17078,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.sidebar.holding(), Holding::Nothing);
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "plain label on a visible sidebar view row keeps focus in the sidebar"
         );
         assert_eq!(app.mode(), statusbar::Mode::Normal);
@@ -17213,7 +17224,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
             !app.pane.collapsed(),
             "plain label keeps the sidebar open while focus stays in it"
         );
-        assert_eq!(app.pane.side(), SplitSide::SidebarPeek);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Browsing))
+        );
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         press_key(
@@ -17256,7 +17270,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             if start_collapsed {
                 app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
             } else {
-                app.give(SplitSide::Sidebar, None, now.system);
+                app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
             }
             let _ = app.take_effects();
 
@@ -17382,7 +17396,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -17445,7 +17459,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(app.mode(), statusbar::Mode::Insert);
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -17475,7 +17489,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "plain label on folded project from open sidebar unfolds and stops in sidebar"
         );
         press_key(
@@ -17507,8 +17521,41 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::SidebarPeek,
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Browsing)),
             "plain label on folded project from collapsed sidebar unfolds and stays in sidebar"
+        );
+        assert!(!app.pane.collapsed());
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('h'),
+            KeyModifiers::NONE,
+            now,
+        );
+        app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let Some(flash::Badge::One(project_key)) =
+            app.sidebar.flash().unwrap().label_of(&project_target)
+        else {
+            panic!("folded project gets a single-letter label from collapsed sidebar for Shift");
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(project_key.as_char().to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+            now,
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Browsing)),
+            "Shift label on folded project from collapsed sidebar unfolds and stays in sidebar"
         );
         assert!(!app.pane.collapsed());
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
@@ -17516,6 +17563,129 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.pane.side(),
             SplitSide::Collapsed(ViewMode::Normal),
             "leaving sidebar after folded project plain flash collapses it again"
+        );
+    }
+
+    #[test]
+    fn unview_during_collapsed_flash_handles_esc_and_picker_without_panicking() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+
+        app.open_flash(now.system);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash))
+        );
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+
+        app.unview(now.system);
+        assert!(app.pane.is_sidebar_only());
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+        app.open_flash(now.system);
+        app.unview(now.system);
+        app.open_picker(List::Worktrees, now.system);
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+    }
+
+    #[test]
+    fn pasting_in_flight_pull_during_collapsed_flash_closes_flash_and_focuses_making() {
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let url = "https://github.com/owner/repo/pull/42";
+        let menu = start_test_pull(&mut app, url, menu::Pull::Review, Origin::Sidebar, now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+
+        app.open_flash(now.system);
+        assert_eq!(app.sidebar.holding(), Holding::Flash);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash))
+        );
+
+        app.handle_at(Event::Input(Input::Paste(url.to_owned())), now);
+        assert_eq!(
+            app.sidebar.holding(),
+            Holding::Nothing,
+            "pasting an already-making link exits flash"
+        );
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "pasting an already-making link shows its making view"
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Collapsed(ViewMode::Normal),
+            "TakeRight leaves the peeking sidebar and collapses it"
+        );
+    }
+
+    #[test]
+    fn left_click_in_sidebar_during_collapsed_flash_promotes_peek_to_browsing() {
+        let (mut terminal, _written) = test_terminal(100, 20);
+        let (mut app, _inbox, _state) = test_app(100, 20);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.give(SplitSide::Collapsed(ViewMode::Normal), None, now.system);
+        app.open_flash(now.system);
+        terminal.draw(|frame| app.paint(frame)).unwrap();
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash))
+        );
+
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 18,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_at(Event::Input(Input::Mouse(down)), now);
+        assert_eq!(app.sidebar.holding(), Holding::Press);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Browsing))
         );
     }
 
@@ -17536,7 +17706,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         app.open_flash(now.system);
         assert_eq!(app.sidebar.holding(), Holding::Flash);
-        assert_eq!(app.sidebar.flash_return(), Some(FlashReturn::Collapse));
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Flash))
+        );
 
         app.handle_at(
             Event::Input(Input::Paste(
@@ -17545,7 +17718,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_ne!(app.sidebar.holding(), Holding::Flash);
-        assert_eq!(app.sidebar.flash_return(), None);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Peek(Peek::Browsing))
+        );
         terminal.draw(|frame| app.paint(frame)).unwrap();
     }
 
@@ -17565,8 +17741,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         app.open_flash(now.system);
         assert_eq!(app.sidebar.holding(), Holding::Flash);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
-        assert_eq!(app.sidebar.flash_return(), Some(FlashReturn::Keep));
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         press_key(
             &mut app,
             &mut terminal,
@@ -17575,6 +17750,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.sidebar.holding(), Holding::Nothing);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
     }
 
     #[test]
@@ -17639,7 +17815,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.go_worktree(&Machine::Local, worktree, None, now.system);
         let shown_number = app.viewed().unwrap().number();
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         app.open_flash(now.system);
         assert_eq!(app.sidebar.holding(), Holding::Flash);
 
@@ -17820,7 +17996,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
             painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"),
@@ -18001,7 +18177,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "Esc on an idle home moves focus to the sidebar"
         );
         let sidebar_prompt = home_prompt_text(&mut app, now.system);
@@ -18072,7 +18248,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             );
         }
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.go_worktree(&Machine::Local, worktree, None, now.system);
@@ -18122,7 +18298,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
@@ -18192,7 +18368,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             KeyModifiers::NONE,
             now,
         );
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         press_key(
@@ -18204,7 +18380,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "Esc in idle sidebar stays in Normal"
         );
 
@@ -18223,7 +18399,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
 
         press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         assert_eq!(
             app.pane.side(),
@@ -18467,7 +18643,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.handle_at(Event::Input(Input::Resize(120, 24)), now);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
@@ -18963,7 +19139,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
@@ -19153,7 +19329,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             );
             press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
             assert_eq!(app.mode(), statusbar::Mode::Normal);
-            assert_eq!(app.pane.side(), SplitSide::Sidebar);
+            assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
             press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
             assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
         }
@@ -19222,7 +19398,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert!(!app.pane.collapsed());
         assert_eq!(
             app.sidebar.row_context(),
@@ -19255,7 +19431,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
         press_key(
             &mut app,
@@ -19272,7 +19448,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.sidebar.row_context(), left_view_context);
         press_key(
             &mut app,
@@ -19308,7 +19484,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.pane.collapsed());
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert!(
             !app.pane.collapsed(),
             "Ctrl Space opens the sidebar when collapsed"
@@ -19481,7 +19657,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(
             app.sidebar.row_context().project().map(|row| row.id()),
             Some(project),
@@ -19508,7 +19684,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(
             app.sidebar.row_context().project().map(|row| row.id()),
             Some(project),
@@ -19534,7 +19710,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         std::fs::write(&folded_project, b"").unwrap();
         app.handle_at(Event::Folds, now);
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(
             app.sidebar.row_context().project().map(|row| row.id()),
             Some(project),
@@ -19553,7 +19729,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.toggle_collapse(now.system);
         assert!(app.pane.is_sidebar_only());
         assert!(!app.pane.collapsed());
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert!(matches!(app.sidebar.view(), SidebarView::Expanded(_)));
 
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
@@ -19969,7 +20145,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             give_visual_exit(
-                SplitSide::Sidebar,
+                SplitSide::Sidebar(SidebarSide::Pinned),
                 SplitSide::Session(ViewMode::Insert),
                 false,
                 Held::Nothing,
@@ -20516,9 +20692,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
         issue.listed(Ok(test_listed_remotes("origin", "lorenzolfm/lune")));
         issue.dictated("edited");
         let attempt = issue.start_draft().unwrap().attempt();
-        app.give(SplitSide::Sidebar, Some(Over::Issue(issue)), now.system);
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Issue(issue)),
+            now.system,
+        );
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
 
         let effects = app.take_effects();
         assert!(
@@ -20629,8 +20809,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
-        app.give(SplitSide::Sidebar, None, now.system);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         press_key(
@@ -20660,7 +20840,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "plain flash label on view row keeps focus in the sidebar"
         );
         assert_eq!(app.mode(), statusbar::Mode::Normal);
@@ -20684,7 +20864,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert_eq!(app.sidebar.lit_place().cloned(), lit_after_first_view_flash);
 
@@ -20713,7 +20893,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             Some(empty_worktree),
             "plain flash label on empty worktree row shows empty on the right"
         );
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert!(
             matches!(
@@ -20767,7 +20947,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(
             app.pane.side(),
-            SplitSide::Sidebar,
+            SplitSide::Sidebar(SidebarSide::Pinned),
             "clicking a sidebar view row from Insert moves focus to sidebar in Normal"
         );
         assert_eq!(app.mode(), statusbar::Mode::Normal);
@@ -20801,7 +20981,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.viewed().map(Viewed::worktree), Some(empty_worktree));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert!(
             matches!(
@@ -20836,7 +21016,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 now,
             );
             app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
-            app.give(SplitSide::Sidebar, None, now.system);
+            app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
             press_key(
                 &mut app,
                 &mut terminal,
@@ -20858,7 +21038,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             assert_eq!(app.mode(), statusbar::Mode::Insert);
         }
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -20902,7 +21082,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.mode(), statusbar::Mode::Locked);
 
         for enter_key in [KeyCode::Enter, KeyCode::Char('i'), KeyCode::Char('a')] {
-            app.give(SplitSide::Sidebar, None, now.system);
+            app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
             assert_eq!(app.mode(), statusbar::Mode::Normal);
             press_key(&mut app, &mut terminal, enter_key, KeyModifiers::NONE, now);
             assert_eq!(
@@ -20917,7 +21097,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             );
         }
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -20949,7 +21129,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "Shift flash label on locked view row enters Locked"
         );
 
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         let right = app.layout().views;
         app.handle_at(
             Event::Input(Input::Mouse(MouseEvent {
@@ -21010,7 +21190,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         let feat_shown = app.viewed().unwrap().number();
@@ -21024,7 +21204,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert!(
             matches!(
                 app.sidebar.lit_place(),
@@ -21092,7 +21272,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
 
         assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert!(
             matches!(
@@ -21123,7 +21303,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
 
         assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert!(
             matches!(
@@ -21154,7 +21334,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -21169,7 +21349,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
             assert_eq!(
                 app.pane.side(),
-                SplitSide::Sidebar,
+                SplitSide::Sidebar(SidebarSide::Pinned),
                 "failed {key:?} keeps focus in sidebar"
             );
             assert_eq!(
@@ -21199,7 +21379,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
 
         let menu = start_test_pull(
             &mut app,
@@ -21211,7 +21391,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
 
         app.go_worktree(&Machine::Local, main_worktree, None, now.system);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
 
         let making_y = sidebar_row_y(&mut app, now, "!5");
         let click_x = app.layout().sidebar.x + 8;
@@ -21234,11 +21414,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.pane.right().and_then(Right::making), Some(menu));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
 
         app.go_worktree(&Machine::Local, main_worktree, None, now.system);
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -21254,7 +21434,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.viewed().map(Viewed::worktree), Some(main_worktree));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
 
         press_key(
             &mut app,
@@ -21361,7 +21541,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -21412,7 +21592,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             ),
             now,
         );
-        app.give(SplitSide::Sidebar, None, now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         press_key(
             &mut app,
             &mut terminal,
@@ -21472,7 +21652,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         assert_eq!(app.viewed().map(Viewed::worktree), Some(feat_worktree));
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert!(
             matches!(
