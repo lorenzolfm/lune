@@ -715,11 +715,15 @@ pub(crate) fn draw_screen(
     screen: &Screen,
     selection: Option<Selection>,
     pointed: Option<Selection>,
+    visual_selection: Option<(crate::visual::Viewport, crate::visual::Selection)>,
 ) -> Option<Position> {
     draw_rows(buffer, area, &screen.lines, |at| {
         let holds = |span: Option<Selection>| span.is_some_and(|span| span.holds(at));
+        let holds_visual = visual_selection.is_some_and(|(viewport, selection)| {
+            selection.holds_screen_cell(viewport, crate::visual::ScreenPos::new(at.row, at.column))
+        });
         let mut lit = Modifier::empty();
-        if holds(selection) {
+        if holds(selection) || holds_visual {
             lit |= Modifier::REVERSED;
         }
         if holds(pointed) {
@@ -1565,13 +1569,20 @@ mod tests {
             scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
-        draw_screen(&mut buffer, Rect::new(1, 0, 5, 1), &screen, None, None);
+        draw_screen(
+            &mut buffer,
+            Rect::new(1, 0, 5, 1),
+            &screen,
+            None,
+            None,
+            None,
+        );
         assert_eq!(buffer[(2, 0)].symbol(), "👍🏽");
         assert_eq!(buffer[(2, 0)].diff_option, CellDiffOption::ForcedWidth(TWO));
         assert_eq!(buffer[(3, 0)].diff_option, CellDiffOption::Skip);
         assert_eq!(buffer[(4, 0)].symbol(), "b");
         let mut cut = Buffer::empty(Rect::new(0, 0, 2, 1));
-        draw_screen(&mut cut, Rect::new(0, 0, 2, 1), &screen, None, None);
+        draw_screen(&mut cut, Rect::new(0, 0, 2, 1), &screen, None, None, None);
         assert_eq!((cut[(0, 0)].symbol(), cut[(1, 0)].symbol()), ("a", " "));
     }
 
@@ -1635,7 +1646,14 @@ mod tests {
             from: spot(0, 2),
             to: spot(0, 2),
         });
-        draw_screen(&mut buffer, Rect::new(0, 0, 6, 1), &screen, selected, None);
+        draw_screen(
+            &mut buffer,
+            Rect::new(0, 0, 6, 1),
+            &screen,
+            selected,
+            None,
+            None,
+        );
         assert_eq!(
             buffer[(0, 0)].symbol(),
             "!",
@@ -1725,7 +1743,14 @@ mod tests {
             scrollback: Scrollback::ZERO,
         };
         let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 1));
-        draw_screen(&mut buffer, Rect::new(0, 0, 4, 1), &screen, None, None);
+        draw_screen(
+            &mut buffer,
+            Rect::new(0, 0, 4, 1),
+            &screen,
+            None,
+            None,
+            None,
+        );
         assert_eq!(buffer[(0, 0)].symbol(), "日");
         assert_eq!(buffer[(0, 0)].fg, Color::Rgb(4, 5, 6));
         assert_eq!(buffer[(0, 0)].modifier, Modifier::ITALIC);

@@ -201,6 +201,7 @@ pub enum Mode {
     Normal,
     Insert,
     Locked,
+    Visual,
 }
 
 impl Mode {
@@ -210,6 +211,7 @@ impl Mode {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
             Mode::Locked => "LOCKED",
+            Mode::Visual => "VISUAL",
         }
     }
 
@@ -219,6 +221,7 @@ impl Mode {
             Mode::Normal => ACCENT,
             Mode::Insert => moonlight::GREEN,
             Mode::Locked => moonlight::PEACH,
+            Mode::Visual => moonlight::MAUVE,
         };
         Style::new().fg(fg).add_modifier(Modifier::BOLD)
     }
@@ -2106,13 +2109,14 @@ mod tests {
     }
 
     #[test]
-    fn mode_marker_renders_normal_insert_and_locked_with_distinct_colors() {
+    fn mode_marker_renders_normal_insert_locked_and_visual_with_distinct_colors() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let area = Rect::new(0, 0, 40, 1);
         for (mode, label, colour) in [
             (Mode::Normal, "NORMAL", ACCENT),
             (Mode::Insert, "INSERT", moonlight::GREEN),
             (Mode::Locked, "LOCKED", moonlight::PEACH),
+            (Mode::Visual, "VISUAL", moonlight::MAUVE),
         ] {
             let snapshot = Snapshot {
                 focus: BarFocus::View {

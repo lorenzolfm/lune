@@ -9,10 +9,17 @@ use lune_protocol::{MUX_SCROLLBACK_ROWS_MAX, ReadRowsCount};
 use luned::mux::own::api;
 use luned::mux::own::frames::{self, SIDE_MAX, Scrollback, Shows, Side, Size};
 use luned::mux::own::server::RowsOutcome;
+use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::attached::{Row, Screen};
+use crate::flash::{self, TARGETS_MAX, assign_labels};
 pub use crate::flash::{Badge, Label, Letter};
-use crate::flash::{TARGETS_MAX, assign_labels};
+use crate::moonlight;
+
+pub const TEXT_FLASH_KEY: char = 'S';
 
 pub const SEARCH_QUERY_BYTES_MAX: usize = 256;
 pub const TEXT_FLASH_CHARS_MAX: usize = 2;
@@ -94,13 +101,6 @@ impl Viewport {
         Self { size, scrollback }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called from key handling in #1059; tested in unit tests"
-        )
-    )]
     #[must_use]
     pub(crate) fn of_screen(screen: &Screen) -> Self {
         Self::from_parts(screen.size(), screen.scrollback_state())
@@ -627,26 +627,12 @@ where
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called from key handling in #1059; tested in unit tests"
-    )
-)]
 pub(crate) struct ScreenRows<'a> {
     screen: &'a Screen,
     viewport: Viewport,
 }
 
 impl<'a> ScreenRows<'a> {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called from key handling in #1059; tested in unit tests"
-        )
-    )]
     #[must_use]
     pub(crate) fn new(screen: &'a Screen) -> Self {
         Self {
@@ -1744,13 +1730,6 @@ impl TextFlash {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called from key handling in #1059; tested in unit tests"
-        )
-    )]
     #[must_use]
     pub(crate) fn from_screen(screen: &Screen, origin: ScreenPos) -> Self {
         let rows: Vec<VisualRow> = screen
@@ -1759,6 +1738,23 @@ impl TextFlash {
             .map(VisualRow::from_attached_row)
             .collect();
         Self::open(rows, origin).expect("a screen's rows are at most SIDE_MAX")
+    }
+
+    #[must_use]
+    pub(crate) fn matches_screen(&self, screen: &Screen) -> bool {
+        let lines = screen.lines();
+        if self.rows.len() != lines.len() {
+            return false;
+        }
+        self.rows.iter().zip(lines).all(|(saved, live)| {
+            saved.columns() == live.columns().get()
+                && saved.glyphs().len() == live.glyphs().len()
+                && saved
+                    .glyphs()
+                    .iter()
+                    .zip(live.glyphs())
+                    .all(|(left, right)| left == &right.shows)
+        })
     }
 
     #[must_use]
@@ -2101,6 +2097,237 @@ fn collect_row_flash_matches(
 
 fn manhattan_distance(a: ScreenPos, b: ScreenPos) -> u32 {
     u32::from(a.row.abs_diff(b.row)) + u32::from(a.column.abs_diff(b.column))
+}
+
+pub(crate) fn draw_cursor_cell(buffer: &mut Buffer, area: Rect, at: ScreenPos, selecting: bool) {
+    assert_eq!(
+        buffer.area.intersection(area),
+        area,
+        "visual cursor is painted inside the buffer"
+    );
+    if at.row >= area.height || at.column >= area.width {
+        return;
+    }
+    let style = Style::new().fg(moonlight::INK).bg(if selecting {
+        moonlight::MAUVE
+    } else {
+        moonlight::ACCENT
+    });
+    let x = area.x + at.column;
+    let y = area.y + at.row;
+    let is_wide = if let Some(cell) = buffer.cell_mut((x, y)) {
+        cell.set_style(style);
+        matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 2)
+    } else {
+        false
+    };
+    if is_wide
+        && at.column + 1 < area.width
+        && let Some(spacer) = buffer.cell_mut((x + 1, y))
+    {
+        spacer.set_style(style);
+    }
+}
+
+fn overwrite_narrow_cell(
+    buffer: &mut Buffer,
+    area: Rect,
+    column: u16,
+    row: u16,
+    ch: char,
+    style: Style,
+) {
+    assert!(row < area.height);
+    assert!(column < area.width);
+    let x = area.x + column;
+    let y = area.y + row;
+    let was_skip = buffer
+        .cell((x, y))
+        .is_some_and(|cell| cell.diff_option == CellDiffOption::Skip);
+    let was_wide = buffer.cell((x, y)).is_some_and(
+        |cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 2),
+    );
+    if was_skip
+        && column > 0
+        && let Some(left) = buffer.cell_mut((x - 1, y))
+    {
+        let left_style = left.style();
+        left.reset();
+        left.set_symbol(" ");
+        left.set_style(left_style);
+    }
+    if was_wide
+        && column + 1 < area.width
+        && let Some(right) = buffer.cell_mut((x + 1, y))
+    {
+        let right_style = right.style();
+        right.reset();
+        right.set_symbol(" ");
+        right.set_style(right_style);
+    }
+    if let Some(cell) = buffer.cell_mut((x, y)) {
+        let mut utf8 = [0u8; 4];
+        cell.reset();
+        cell.set_symbol(ch.encode_utf8(&mut utf8));
+        cell.set_style(style);
+    }
+}
+
+pub(crate) fn draw_text_flash(buffer: &mut Buffer, area: Rect, flash: &TextFlash) {
+    assert_eq!(
+        buffer.area.intersection(area),
+        area,
+        "text flash is painted inside the buffer"
+    );
+    if area.is_empty() || flash.typed().is_empty() {
+        return;
+    }
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.set_style(cell.style().add_modifier(Modifier::DIM));
+            }
+        }
+    }
+    let match_style = Style::new()
+        .fg(moonlight::YELLOW)
+        .bg(moonlight::RAISED)
+        .add_modifier(Modifier::BOLD);
+    let active_badge = flash::badge_style();
+    let done_badge = flash::prefix_done_style();
+    for found in flash.matches() {
+        if found.at.row >= area.height || found.at.column >= area.width {
+            continue;
+        }
+        let y = area.y + found.at.row;
+        let end = found
+            .at
+            .column
+            .saturating_add(found.columns)
+            .min(area.width);
+        for column in found.at.column..end {
+            if let Some(cell) = buffer.cell_mut((area.x + column, y)) {
+                cell.set_style(match_style);
+            }
+        }
+        let Some(badge) = found.badge else {
+            continue;
+        };
+        match badge {
+            Badge::One(first) => {
+                overwrite_narrow_cell(
+                    buffer,
+                    area,
+                    found.at.column,
+                    found.at.row,
+                    first.as_char(),
+                    active_badge,
+                );
+            }
+            Badge::Two(first, second) => {
+                let start = if area.width >= 2 {
+                    found.at.column.min(area.width - 2)
+                } else {
+                    found.at.column
+                };
+                overwrite_narrow_cell(
+                    buffer,
+                    area,
+                    start,
+                    found.at.row,
+                    first.as_char(),
+                    active_badge,
+                );
+                if start + 1 < area.width {
+                    overwrite_narrow_cell(
+                        buffer,
+                        area,
+                        start + 1,
+                        found.at.row,
+                        second.as_char(),
+                        active_badge,
+                    );
+                }
+            }
+            Badge::Second { first, second } => {
+                let start = if area.width >= 2 {
+                    found.at.column.min(area.width - 2)
+                } else {
+                    found.at.column
+                };
+                overwrite_narrow_cell(
+                    buffer,
+                    area,
+                    start,
+                    found.at.row,
+                    first.as_char(),
+                    done_badge,
+                );
+                if start + 1 < area.width {
+                    overwrite_narrow_cell(
+                        buffer,
+                        area,
+                        start + 1,
+                        found.at.row,
+                        second.as_char(),
+                        active_badge,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_border_status(
+    buffer: &mut Buffer,
+    views: Rect,
+    outer: Rect,
+    left_prompt: Option<&str>,
+    right_scroll: Option<&str>,
+) {
+    assert_eq!(
+        buffer.area.intersection(views),
+        views,
+        "visual border status lies inside the buffer"
+    );
+    if outer.height < 2 || outer.width < 4 {
+        return;
+    }
+    let bottom = outer.bottom() - 1;
+    let inner_left = outer.left().saturating_add(1);
+    let inner_right = outer
+        .right()
+        .saturating_sub(1)
+        .min(views.right())
+        .min(buffer.area.right());
+    if inner_left >= inner_right || !views.contains(Position::new(inner_left, bottom)) {
+        return;
+    }
+    let mut left_end = inner_left;
+    if let Some(prompt) = left_prompt {
+        let room = usize::from(inner_right.saturating_sub(inner_left));
+        if room > 0 {
+            let style = Style::new()
+                .fg(moonlight::INK)
+                .bg(moonlight::YELLOW)
+                .add_modifier(Modifier::BOLD);
+            buffer.set_stringn(inner_left, bottom, prompt, room, style);
+            let width = u16::try_from(prompt.width().min(room)).expect("prompt width fits in u16");
+            left_end = inner_left.saturating_add(width);
+        }
+    }
+    if let Some(scroll) = right_scroll {
+        let scroll_width = u16::try_from(scroll.width()).unwrap_or(u16::MAX);
+        let available = inner_right.saturating_sub(left_end);
+        if scroll_width > 0 && scroll_width < available {
+            let x = inner_right - scroll_width;
+            assert!(x >= left_end);
+            let style = Style::new()
+                .fg(moonlight::ACCENT)
+                .add_modifier(Modifier::BOLD);
+            buffer.set_stringn(x, bottom, scroll, usize::from(scroll_width), style);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2976,5 +3203,26 @@ mod tests {
             flash.push_char('a'),
             FlashOutcome::Jump(ScreenPos::new(0, 0))
         );
+    }
+
+    #[test]
+    fn draw_text_flash_clears_wide_glyph_spacer_when_overwriting_with_badge() {
+        let screen = screen_from_lines(6, &["a日b  "], 0, 0);
+        let area = Rect::new(0, 0, 6, 1);
+        let mut buffer = Buffer::empty(area);
+        let _ = crate::attached::draw_screen(&mut buffer, area, &screen, None, None, None);
+        assert_eq!(buffer[(1, 0)].symbol(), "日");
+        assert_eq!(buffer[(2, 0)].diff_option, CellDiffOption::Skip);
+
+        let mut flash = TextFlash::from_screen(&screen, ScreenPos::new(0, 0));
+        assert_eq!(flash.push_char('日'), FlashOutcome::Stay);
+        draw_text_flash(&mut buffer, area, &flash);
+        assert_eq!(buffer[(1, 0)].style().bg, Some(moonlight::YELLOW));
+        assert_ne!(
+            buffer[(2, 0)].diff_option,
+            CellDiffOption::Skip,
+            "trailing spacer of overwritten wide glyph is cleared"
+        );
+        assert_eq!(buffer[(2, 0)].symbol(), " ");
     }
 }

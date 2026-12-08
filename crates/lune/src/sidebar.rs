@@ -17600,7 +17600,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 160);
+        let every = screen(&mut sidebar, true, 56, 180);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -17615,6 +17615,7 @@ mod tests {
             names,
             [
                 " Modes",
+                " Visual",
                 " Move",
                 " Sidebar",
                 " Commands",
@@ -17629,6 +17630,12 @@ mod tests {
             " Space           Commands menu (views, diff, log)",
             " Alt u           Voice: Read aloud (Normal, Insert)",
             " Alt r           Hold to dictate (Normal, Insert)",
+            " Ctrl u  Half-page up",
+            " Ctrl d  Half-page down",
+            " v       Visual select by character",
+            " V       Visual select by line",
+            " y       Copy selection (OSC52) to Normal",
+            " S       Text flash on screen (Normal, Visual)",
             " g g    First row",
             " z a    Fold or unfold",
             " Space  Commands",
