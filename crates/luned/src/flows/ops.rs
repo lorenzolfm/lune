@@ -19,6 +19,7 @@ use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_PATH_BYTES_MAX, FINDINGS_FILE, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX,
     REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewReport, THERMO_NUCLEAR_FILE,
+    extract_findings_summary, preserve_edited_findings, render_findings_markdown,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, State};
 use lune_protocol::said::Said;
@@ -54,6 +55,7 @@ const REVIEW_COMMENT_PAGES_MAX: usize = 8;
 const REVIEW_COMMENT_BODY_BYTES_MAX: usize = 1536;
 const REVIEW_DIFF_INLINE_BYTES_MAX: usize = 64 * 1024;
 const REVIEW_CONTEXT_OVERHEAD_BYTES_MAX: usize = 32 * 1024;
+const EDITED_SNAPSHOT_FILE: &str = ".edited-before-triage.json";
 
 const REVIEW_CONTEXT_WORST_CASE_BYTES: usize = REVIEW_CONTEXT_OVERHEAD_BYTES_MAX
     + REVIEW_TITLE_BYTES_MAX
@@ -1023,11 +1025,45 @@ fn render_triage_prompt(
          - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
          - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
          - `body` is required and non-empty for every `comment` finding; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
-         - Omit `skipped`, `edited`, and `posted_url` when writing initial triage findings.\n\
+         - Optional boolean fields `edited` and `skipped` and optional `posted_url` may be present on previously hand-edited findings; preserve them.\n\
          - If there are zero findings, write `\"findings\": []`.",
         review.head_sha(),
         review.head_sha()
     );
+
+    if let Ok(Some(existing_raw)) = read_text_bounded(&json_path, REVIEW_JSON_BYTES_MAX)
+        && let Ok(existing) = ReviewReport::parse(&existing_raw)
+    {
+        let kept: Vec<_> = existing
+            .findings
+            .iter()
+            .filter(|f| f.edited || f.skipped || f.posted_url.is_some())
+            .collect();
+        if !kept.is_empty() {
+            let snapshot_path = review_dir.join(EDITED_SNAPSHOT_FILE);
+            let _ = write_file_atomic(&snapshot_path, &existing_raw);
+            prompt.push_str(
+                "\n## Hand-edited findings to preserve\n\
+                 The user already edited or marked the findings below by hand. \
+                 Do NOT overwrite their `tag`, `body`, `skipped`, `posted_url`, or `edited: true` flag:\n",
+            );
+            for finding in kept {
+                let body_preview = finding.body.as_deref().map_or("", |text| {
+                    clamp_utf8(text.trim(), REVIEW_COMMENT_BODY_BYTES_MAX).0
+                });
+                let _ = writeln!(
+                    prompt,
+                    "- id={} location={} [{}] tag={} edited={} skipped={} body={body_preview:?}",
+                    finding.id,
+                    finding.location_label(),
+                    finding.side,
+                    finding.tag,
+                    finding.edited,
+                    finding.skipped,
+                );
+            }
+        }
+    }
 
     assert!(
         prompt.len() <= TRIAGE_PROMPT_ARGV_BYTES_MAX,
@@ -1192,9 +1228,10 @@ pub fn check_review_triage(
     assert!(!review_dir.as_os_str().is_empty());
     check_review_worktree_unmodified(dir, expected_head)?;
     let findings_path = review_dir.join(FINDINGS_FILE);
-    match read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX) {
+    let findings_text = match read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX) {
         Ok(Some(text)) if !text.trim().is_empty() => {
             assert!(text.len() <= MARKDOWN_BYTES_MAX);
+            text
         }
         Ok(Some(_) | None) => {
             return Err(StageGateFailure::Failed(format!(
@@ -1202,7 +1239,7 @@ pub fn check_review_triage(
             )));
         }
         Err(why) => return Err(StageGateFailure::Failed(why)),
-    }
+    };
 
     let json_path = review_dir.join(REVIEW_JSON_FILE);
     let raw = match read_text_bounded(&json_path, REVIEW_JSON_BYTES_MAX) {
@@ -1214,11 +1251,30 @@ pub fn check_review_triage(
         }
         Err(why) => return Err(StageGateFailure::Failed(why)),
     };
-    let report = ReviewReport::parse(&raw).map_err(StageGateFailure::Failed)?;
+    let mut report = ReviewReport::parse(&raw).map_err(StageGateFailure::Failed)?;
     report
         .validate_for_head(expected_head)
         .map_err(StageGateFailure::Failed)?;
     assert_eq!(report.head_sha(), expected_head);
+
+    let snapshot_path = review_dir.join(EDITED_SNAPSHOT_FILE);
+    if let Ok(Some(prev_raw)) = read_text_bounded(&snapshot_path, REVIEW_JSON_BYTES_MAX) {
+        if let Ok(previous) = ReviewReport::parse(&prev_raw)
+            && preserve_edited_findings(&previous, &mut report)
+        {
+            report
+                .validate_for_head(expected_head)
+                .map_err(StageGateFailure::Failed)?;
+            let encoded = serde_json::to_string_pretty(&report)
+                .map_err(|error| StageGateFailure::Failed(format!("review.json: {error}")))?;
+            write_file_atomic(&json_path, &format!("{encoded}\n"))
+                .map_err(StageGateFailure::Failed)?;
+            let summary = extract_findings_summary(&findings_text);
+            let rendered = render_findings_markdown(&report, summary.as_deref());
+            write_file_atomic(&findings_path, &rendered).map_err(StageGateFailure::Failed)?;
+        }
+        let _ = fs::remove_file(&snapshot_path);
+    }
     Ok(())
 }
 
@@ -2903,5 +2959,74 @@ mod tests {
             head_err.contains("not the synced pull request head"),
             "{head_err}"
         );
+    }
+
+    #[test]
+    fn check_review_triage_preserves_hand_edited_findings_across_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = GitOid::parse(&"c".repeat(40)).unwrap();
+
+        // Snapshot of previous hand-edited review before a re-triage run.
+        let edited_prev = format!(
+            r#"{{
+  "head_sha": "{head}",
+  "summary": "Adds widget",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 7,
+      "side": "RIGHT",
+      "summary": "overflow",
+      "body": "hand-edited draft that must survive",
+      "edited": true
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(dir.path().join(EDITED_SNAPSHOT_FILE), edited_prev).unwrap();
+
+        // Simulated triage agent overwriting f1's body.
+        let overwritten = format!(
+            r#"{{
+  "head_sha": "{head}",
+  "summary": "Adds widget",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 7,
+      "side": "RIGHT",
+      "summary": "overflow",
+      "body": "triage agent overwrote this"
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(
+            dir.path().join(FINDINGS_FILE),
+            "# Review Findings\n\nAdds widget.\n\n## Comments\n- f1\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(REVIEW_JSON_FILE), overwritten).unwrap();
+
+        assert_eq!(check_review_triage(dir.path(), &head), Ok(()));
+        assert!(!dir.path().join(EDITED_SNAPSHOT_FILE).exists());
+
+        let persisted = ReviewReport::parse(
+            &std::fs::read_to_string(dir.path().join(REVIEW_JSON_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            persisted.findings[0].body.as_deref(),
+            Some("hand-edited draft that must survive")
+        );
+        assert!(persisted.findings[0].edited);
+        let md = std::fs::read_to_string(dir.path().join(FINDINGS_FILE)).unwrap();
+        assert!(md.contains("hand-edited draft that must survive"));
     }
 }

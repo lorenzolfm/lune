@@ -1259,6 +1259,7 @@ message ReadDiffResponse {
   bytes patch = 3;
   bool truncated = 4;
   repeated Untracked untracked = 5;
+  optional string head_oid = 6;
 
   message Untracked {
     string path = 1;

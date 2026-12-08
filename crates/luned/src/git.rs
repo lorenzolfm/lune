@@ -942,7 +942,8 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
     }
     let (untracked, untracked_truncated) = read_untracked(dir, &git)?;
     truncated |= untracked_truncated;
-    ReadDiff::new(base, head, raw, truncated, untracked)
+    let oid = head_oid(dir).ok().map(|oid| oid.as_str().to_owned());
+    ReadDiff::new(base, head, raw, truncated, untracked)?.with_head_oid(oid)
 }
 
 fn patch_base(

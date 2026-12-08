@@ -116,6 +116,7 @@ impl UntrackedFile {
 pub struct ReadDiff {
     base: Said,
     head: Said,
+    head_oid: Option<Said>,
     patch: Vec<u8>,
     truncated: bool,
     untracked: Vec<UntrackedFile>,
@@ -131,6 +132,21 @@ fn parse_label(field: &str, raw: String) -> Result<Said, String> {
         return Err(format!("diff {field} label contains a control character"));
     }
     Said::new(raw).ok_or_else(|| format!("diff {field} label is empty"))
+}
+
+fn parse_head_oid(raw: Option<String>) -> Result<Option<Said>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !(40..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("diff head_oid {trimmed:?} is not a hex commit OID"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    Ok(Some(Said::new(lower).expect("validated OID is non-empty")))
 }
 
 impl ReadDiff {
@@ -161,15 +177,22 @@ impl ReadDiff {
         Ok(ReadDiff {
             base,
             head,
+            head_oid: None,
             patch,
             truncated,
             untracked,
         })
     }
 
+    pub fn with_head_oid(mut self, head_oid: Option<String>) -> Result<Self, String> {
+        self.head_oid = parse_head_oid(head_oid)?;
+        Ok(self)
+    }
+
     pub fn of_api(raw: v1::ReadDiffResponse) -> Result<Self, String> {
         let base = parse_label("base", raw.base)?;
         let head = parse_label("head", raw.head)?;
+        let head_oid = parse_head_oid(raw.head_oid)?;
         if raw.patch.len() > PATCH_BYTES_MAX {
             return Err(format!("diff patch exceeds {PATCH_BYTES_MAX} bytes"));
         }
@@ -192,6 +215,7 @@ impl ReadDiff {
         Ok(ReadDiff {
             base,
             head,
+            head_oid,
             patch: raw.patch,
             truncated: raw.truncated,
             untracked,
@@ -211,6 +235,7 @@ impl ReadDiff {
         v1::ReadDiffResponse {
             base: String::from(self.base),
             head: String::from(self.head),
+            head_oid: self.head_oid.map(String::from),
             patch: self.patch,
             truncated: self.truncated,
             untracked,
@@ -225,6 +250,11 @@ impl ReadDiff {
     #[must_use]
     pub fn head(&self) -> &Said {
         &self.head
+    }
+
+    #[must_use]
+    pub fn head_oid(&self) -> Option<&Said> {
+        self.head_oid.as_ref()
     }
 
     #[must_use]
@@ -251,6 +281,7 @@ mod tests {
         v1::ReadDiffResponse {
             base: "main".to_owned(),
             head: "feat".to_owned(),
+            head_oid: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
             patch: b"diff --git a/a.rs b/a.rs\n".to_vec(),
             truncated: false,
             untracked: vec![v1::read_diff_response::Untracked {

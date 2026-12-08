@@ -43,7 +43,10 @@ use crate::host::{Event, Events, NO_LUNED, RuntimeFolder};
 use crate::machines::Machine;
 use crate::menu;
 use crate::moonlight;
-use crate::review::{self, KittyTarget, LoadedDiff, ReviewAction, ReviewPane, RibbonOverlay};
+use crate::review::{
+    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewFindingsContext, ReviewPane,
+    RibbonOverlay,
+};
 use crate::sidebar::colour_of;
 use crate::visual::{
     self, BorderBounds, BorderStatus, CACHED_PAGES_MAX, FlashOutcome, Motion, MoveOutcome,
@@ -758,7 +761,7 @@ impl Layout {
                 searching: self
                     .reviews
                     .get(&view.id)
-                    .is_some_and(ReviewPane::is_searching),
+                    .is_some_and(ReviewPane::is_capturing_keys),
             },
         }
     }
@@ -2210,6 +2213,55 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn review_head_oid(&self) -> Option<&lune_domain::flows::GitOid> {
+        self.layout.reviews.values().find_map(ReviewPane::head_oid)
+    }
+
+    #[must_use]
+    pub fn sync_review_findings(
+        &mut self,
+        dir: &Path,
+        expected_head: &lune_domain::flows::GitOid,
+        force: bool,
+    ) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.reviews.values_mut() {
+            dirty |= pane.sync_findings(dir, expected_head, force);
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn clear_review_findings(&mut self) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.reviews.values_mut() {
+            dirty |= pane.clear_findings();
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn review_findings_context(&self) -> ReviewFindingsContext {
+        let Some(view) = self.layout.focused() else {
+            return ReviewFindingsContext::None;
+        };
+        self.layout
+            .reviews
+            .get(&view)
+            .map_or(ReviewFindingsContext::None, ReviewPane::findings_context)
+    }
+
+    pub fn review_command(&mut self, command: ReviewCommand) -> ReviewAction {
+        let Some(view) = self.layout.focused() else {
+            return ReviewAction::None;
+        };
+        self.layout
+            .reviews
+            .get_mut(&view)
+            .map_or(ReviewAction::None, |pane| pane.run_command(command))
+    }
+
+    #[must_use]
     pub fn focused_sleeping(&self) -> Option<ViewId> {
         let view = self.layout.laid()?.focused()?;
         matches!(view.found, Found::Sleeping { .. }).then_some(view.id)
@@ -2709,7 +2761,7 @@ impl Viewed {
                 .layout
                 .reviews
                 .get(&view)
-                .is_some_and(ReviewPane::is_searching);
+                .is_some_and(ReviewPane::is_capturing_keys);
             if searching {
                 self.layout.disarm_close();
             } else if let Some(closed) = self.layout.closes(key, input) {
@@ -2739,6 +2791,14 @@ impl Viewed {
         let unselected = self.unselect();
         if self.layout.phone_controlled().is_some() {
             return unselected;
+        }
+        if self.layout.reviews() {
+            let pasted = self
+                .layout
+                .focused()
+                .and_then(|view| self.layout.reviews.get_mut(&view))
+                .is_some_and(|pane| pane.paste(text));
+            return pasted | unselected;
         }
         self.type_focused(typed::Event::Paste(api::Paste {
             text: text.to_owned(),
@@ -4300,6 +4360,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             LoadedDiff::of_wire(luned::api::ReadDiffResponse {
                 base: "main".to_owned(),
                 head: "feat".to_owned(),
+                head_oid: None,
                 patch: patch.as_bytes().to_vec(),
                 truncated: false,
                 untracked: Vec::new(),

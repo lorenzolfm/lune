@@ -927,6 +927,12 @@ impl Viewer {
         }
     }
 
+    pub fn jump_to_row(&mut self, row: usize, viewport: usize) {
+        if row < self.row_count() {
+            self.jump_row(row, viewport);
+        }
+    }
+
     fn jump_row(&mut self, row: usize, viewport: usize) {
         self.cursor = row;
         self.scroll = row;

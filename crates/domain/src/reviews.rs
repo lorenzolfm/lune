@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
@@ -90,12 +90,23 @@ pub enum FindingTag {
 }
 
 impl FindingTag {
+    pub const ALL: [FindingTag; 3] = [FindingTag::Comment, FindingTag::FollowUp, FindingTag::Drop];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             FindingTag::Comment => "comment",
             FindingTag::FollowUp => "follow-up",
             FindingTag::Drop => "drop",
+        }
+    }
+
+    #[must_use]
+    pub const fn section_heading(self) -> &'static str {
+        match self {
+            FindingTag::Comment => "Comments",
+            FindingTag::FollowUp => "Follow-ups",
+            FindingTag::Drop => "Dropped",
         }
     }
 }
@@ -605,6 +616,71 @@ impl FindingAction {
             FindingAction::Drop { .. } => None,
         }
     }
+
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        match self.start_line {
+            Some(start) => format!("{}:{start}-{}", self.path, self.line),
+            None => format!("{}:{}", self.path, self.line),
+        }
+    }
+
+    pub fn set_draft(&mut self, draft: String) -> Result<(), String> {
+        validate_body_text(&self.id, self.tag, Some(draft.as_str()))?;
+        self.body = if draft.trim().is_empty() {
+            None
+        } else {
+            Some(draft)
+        };
+        self.edited = true;
+        Ok(())
+    }
+
+    pub fn set_tag(&mut self, tag: FindingTag, draft: Option<String>) -> Result<(), String> {
+        let next_body = if let Some(text) = draft {
+            validate_body_text(&self.id, tag, Some(text.as_str()))?;
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        } else {
+            validate_body_text(&self.id, tag, self.body.as_deref())?;
+            self.body.clone()
+        };
+        self.tag = tag;
+        self.body = next_body;
+        self.edited = true;
+        Ok(())
+    }
+
+    pub fn toggle_skipped(&mut self) -> bool {
+        self.skipped = !self.skipped;
+        self.skipped
+    }
+}
+
+fn validate_body_text(id: &FindingId, tag: FindingTag, body: Option<&str>) -> Result<(), String> {
+    match (tag, body) {
+        (FindingTag::Comment, None) => Err(format!(
+            "finding {id}: comment finding must include a non-empty draft body"
+        )),
+        (FindingTag::Comment, Some(text)) if text.trim().is_empty() => Err(format!(
+            "finding {id}: comment finding must include a non-empty draft body"
+        )),
+        (_, Some(text)) => {
+            if text.len() > FINDING_BODY_BYTES_MAX {
+                return Err(format!(
+                    "finding {id}: body exceeds {FINDING_BODY_BYTES_MAX} bytes"
+                ));
+            }
+            if text.as_bytes().contains(&0) {
+                return Err(format!("finding {id}: body must not contain NUL bytes"));
+            }
+            Ok(())
+        }
+        (FindingTag::FollowUp | FindingTag::Drop, None) => Ok(()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1009,6 +1085,262 @@ pub fn review_dir(
     Ok(dir)
 }
 
+#[must_use]
+pub fn extract_findings_summary(markdown: &str) -> Option<String> {
+    let mut lines = markdown.lines().peekable();
+    while let Some(line) = lines.peek() {
+        if line.trim().is_empty() {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(first) = lines.peek() {
+        let trimmed = first.trim();
+        if trimmed.starts_with("# ") || is_summary_heading(trimmed) {
+            lines.next();
+        }
+    }
+    while let Some(line) = lines.peek() {
+        if line.trim().is_empty() {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(first) = lines.peek()
+        && is_summary_heading(first.trim())
+    {
+        lines.next();
+    }
+
+    let mut out = Vec::new();
+    let mut saw_text = false;
+    let mut saw_blank_after_text = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            break;
+        }
+        if is_horizontal_rule(trimmed) {
+            break;
+        }
+        if is_list_item(trimmed) && (!saw_text || saw_blank_after_text) {
+            break;
+        }
+        if trimmed.is_empty() {
+            if saw_text {
+                saw_blank_after_text = true;
+                out.push("");
+            }
+            continue;
+        }
+        saw_text = true;
+        saw_blank_after_text = false;
+        out.push(line.trim_end());
+    }
+    while out.last().is_some_and(|line| line.is_empty()) {
+        out.pop();
+    }
+    let joined = out.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8(trimmed, PR_SUMMARY_BYTES_MAX);
+    Some(bounded.to_owned())
+}
+
+fn is_summary_heading(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("## ") else {
+        return false;
+    };
+    let lower = rest.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "summary" | "pr summary" | "pull request summary" | "overview" | "what this pr does"
+    )
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    trimmed.len() >= 3
+        && (trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.contains("---")
+            || trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***"))
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    trimmed.starts_with("- ") || trimmed.starts_with("* ") || {
+        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && trimmed[digits..].starts_with(". ")
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[must_use]
+pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>) -> String {
+    let mut out = String::new();
+    out.push_str("# Review Findings\n\n");
+    let summary = pr_summary
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            report
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        });
+    if let Some(summary) = summary {
+        out.push_str(summary);
+        out.push_str("\n\n");
+    }
+
+    for tag in FindingTag::ALL {
+        let _ = writeln!(out, "## {}\n", tag.section_heading());
+        let matching: Vec<&ReviewFinding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.tag == tag)
+            .collect();
+        if matching.is_empty() {
+            out.push_str("_None._\n\n");
+            continue;
+        }
+        for finding in matching {
+            let mut flags = String::new();
+            if finding.edited {
+                flags.push_str(" [edited]");
+            }
+            if finding.skipped {
+                flags.push_str(" [skipped]");
+            }
+            if finding.posted_url.is_some() {
+                flags.push_str(" [posted]");
+            }
+            let _ = writeln!(
+                out,
+                "- **`{}`** (`{}`, {}, `{}`){} — {}",
+                finding.id,
+                finding.location_label(),
+                finding.side,
+                finding.skill,
+                flags,
+                finding.summary.trim(),
+            );
+            if let Some(body) = finding.body.as_deref()
+                && !body.trim().is_empty()
+            {
+                for line in body.lines() {
+                    if line.is_empty() {
+                        out.push_str("  >\n");
+                    } else {
+                        let _ = writeln!(out, "  > {line}");
+                    }
+                }
+            }
+            if let Some(url) = finding.posted_url.as_deref() {
+                let _ = writeln!(out, "  - Posted: {url}");
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn preserve_edited_findings(previous: &ReviewReport, incoming: &mut ReviewReport) -> bool {
+    let mut changed = false;
+    let mut matched_incoming = BTreeSet::new();
+    let mut append = Vec::new();
+
+    for prev in &previous.findings {
+        if !prev.edited && !prev.skipped && prev.posted_url.is_none() {
+            continue;
+        }
+        let target_index = incoming
+            .findings
+            .iter()
+            .position(|candidate| candidate.id == prev.id)
+            .or_else(|| {
+                incoming
+                    .findings
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, cand)| {
+                        (!matched_incoming.contains(&idx)
+                            && cand.path == prev.path
+                            && cand.line == prev.line
+                            && cand.side == prev.side)
+                            .then_some(idx)
+                    })
+            });
+
+        if let Some(idx) = target_index {
+            matched_incoming.insert(idx);
+            let target = &mut incoming.findings[idx];
+            if prev.edited {
+                if target.tag != prev.tag
+                    || target.body != prev.body
+                    || !target.edited
+                    || target.skipped != prev.skipped
+                {
+                    target.tag = prev.tag;
+                    target.body.clone_from(&prev.body);
+                    target.edited = true;
+                    target.skipped = prev.skipped;
+                    changed = true;
+                }
+            } else if prev.skipped && !target.skipped {
+                target.skipped = true;
+                changed = true;
+            }
+            if target.posted_url.is_none() && prev.posted_url.is_some() {
+                target.posted_url.clone_from(&prev.posted_url);
+                changed = true;
+            }
+        } else if prev.edited {
+            append.push(prev.clone());
+        }
+    }
+
+    for mut kept in append {
+        if incoming.findings.len() >= FINDINGS_MAX {
+            break;
+        }
+        if incoming.findings.iter().any(|f| f.id == kept.id) {
+            let mut suffix = 2u32;
+            loop {
+                let candidate = format!("{}-{suffix}", kept.id);
+                if let Ok(id) = FindingId::parse(&candidate)
+                    && !incoming.findings.iter().any(|f| f.id == id)
+                {
+                    kept.id = id;
+                    break;
+                }
+                suffix = suffix.saturating_add(1);
+                if suffix > 1000 {
+                    break;
+                }
+            }
+        }
+        if !incoming.findings.iter().any(|f| f.id == kept.id) {
+            incoming.findings.push(kept);
+            changed = true;
+        }
+    }
+    assert!(incoming.findings.len() <= FINDINGS_MAX);
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1492,105 @@ mod tests {
             dir,
             "mixed-case GitHub owner/repo must map to the same lowercase review directory"
         );
+    }
+
+    #[test]
+    fn editing_and_retagging_mark_finding_edited_and_enforce_comment_draft() {
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        assert!(!report.findings[0].edited);
+        assert!(report.findings[0].set_draft("   \n ".to_owned()).is_err());
+        report.findings[0]
+            .set_draft("line 1\nline 2".to_owned())
+            .unwrap();
+        assert!(report.findings[0].edited);
+        assert_eq!(report.findings[0].body.as_deref(), Some("line 1\nline 2"));
+
+        // Turning a drop finding without a body into comment requires a draft.
+        assert_eq!(report.findings[2].tag, FindingTag::Drop);
+        assert!(report.findings[2].body.is_none());
+        assert!(
+            report.findings[2]
+                .set_tag(FindingTag::Comment, None)
+                .is_err()
+        );
+        report.findings[2]
+            .set_tag(
+                FindingTag::Comment,
+                Some("actually worth mentioning?".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(report.findings[2].tag, FindingTag::Comment);
+        assert!(report.findings[2].edited);
+        assert_eq!(
+            report.findings[2].body.as_deref(),
+            Some("actually worth mentioning?")
+        );
+
+        // Turning a comment into follow-up succeeds and preserves text.
+        report.findings[0]
+            .set_tag(FindingTag::FollowUp, None)
+            .unwrap();
+        assert_eq!(report.findings[0].tag, FindingTag::FollowUp);
+        assert!(report.findings[0].toggle_skipped());
+        assert!(report.findings[0].skipped);
+        assert!(report.validate().is_ok());
+    }
+
+    #[test]
+    fn renders_findings_markdown_and_round_trips_pr_summary() {
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        report.findings[0]
+            .set_draft("first line\nsecond line".to_owned())
+            .unwrap();
+        report.findings[0].toggle_skipped();
+
+        let summary = "Adds retry backoff to the client.\nKeeps jitter bounded.";
+        let md = render_findings_markdown(&report, Some(summary));
+        assert!(md.contains("## Comments"));
+        assert!(md.contains("## Follow-ups"));
+        assert!(md.contains("## Dropped"));
+        assert!(md.contains("[edited] [skipped]"));
+        assert!(md.contains("  > first line\n  > second line"));
+        assert_eq!(extract_findings_summary(&md).as_deref(), Some(summary));
+
+        let custom =
+            "# PR #42 Findings\n\n## Summary\nFixes a race in shutdown.\n\n## Comments\n- item\n";
+        assert_eq!(
+            extract_findings_summary(custom).as_deref(),
+            Some("Fixes a race in shutdown.")
+        );
+    }
+
+    #[test]
+    fn preserves_hand_edited_findings_across_later_triage_run() {
+        let mut previous = ReviewReport::parse(&valid_json()).unwrap();
+        previous.findings[0]
+            .set_draft("my hand-written draft".to_owned())
+            .unwrap();
+        previous.findings[1]
+            .set_tag(FindingTag::Comment, Some("promoted to comment".to_owned()))
+            .unwrap();
+        previous.findings[2].toggle_skipped();
+
+        let mut incoming = ReviewReport::parse(&valid_json()).unwrap();
+        incoming.findings[0].body = Some("agent rewrote this".to_owned());
+        incoming.findings.remove(1); // agent dropped f2
+
+        assert!(preserve_edited_findings(&previous, &mut incoming));
+        assert_eq!(
+            incoming.findings[0].body.as_deref(),
+            Some("my hand-written draft")
+        );
+        assert!(incoming.findings[0].edited);
+        assert!(incoming.findings[1].skipped); // f3
+        let kept_f2 = incoming
+            .findings
+            .iter()
+            .find(|f| f.id.as_str() == "f2")
+            .expect("hand-edited finding omitted by triage is kept");
+        assert_eq!(kept_f2.tag, FindingTag::Comment);
+        assert_eq!(kept_f2.body.as_deref(), Some("promoted to comment"));
+        assert!(kept_f2.edited);
+        assert!(incoming.validate().is_ok());
     }
 }

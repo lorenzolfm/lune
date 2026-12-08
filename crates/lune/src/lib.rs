@@ -59,6 +59,7 @@ mod rebase;
 mod resume;
 mod review;
 mod review_cli;
+mod review_findings;
 mod screen;
 mod sidebar;
 mod skills;

@@ -30,6 +30,10 @@ impl Folder {
         Folder(Ok(folder))
     }
 
+    pub fn root(&self) -> Result<&Path, Unset> {
+        self.0.as_deref().map_err(|unset| *unset)
+    }
+
     pub fn path(&self, name: &str) -> Result<PathBuf, Unset> {
         let file = Path::new(name).file_name();
         assert_eq!(
