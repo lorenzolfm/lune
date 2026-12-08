@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, Subfolder, held_by_folder};
 use lune_protocol::github::{
-    GitHubIssuePage, ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX, PullNumber,
-    PullPage, WorkNumber,
+    GitHubIssuePage, GitHubOwner, ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX,
+    PullNumber, PullPage, WorkNumber,
 };
 use lune_protocol::linear::{LinearIssuePage, LinearKey, on_linear};
 use lune_protocol::said::Said;
@@ -227,6 +227,31 @@ impl Link {
 
 pub(crate) fn remote_is_of(url: &str, repository: (&str, &str, &str)) -> bool {
     url_is_of(url, repository, ssh_host)
+}
+
+pub(crate) fn remote_owner_of(url: &str) -> Option<GitHubOwner> {
+    let Spelled { owner, name, .. } = spelled(url)?;
+    let repository = NameWithOwner::parse(owner, name).ok()?;
+    Some(repository.github_owner().clone())
+}
+
+pub(crate) fn single_remote_url(listed: &str) -> Option<&str> {
+    let mut only: Option<&str> = None;
+    for line in listed.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        if key
+            .rsplit_once('.')
+            .is_none_or(|(_, suffix)| suffix != "url")
+        {
+            continue;
+        }
+        if only.replace(value).is_some() {
+            return None;
+        }
+    }
+    only
 }
 
 pub(crate) fn github_repository_of(

@@ -382,7 +382,11 @@ fn numbered_page(url: &str, kind: PageKind) -> Result<Numbered, String> {
         .strip_prefix(HTTPS)
         .ok_or_else(|| format!("{url} is no https page"))?;
     let parts: Vec<&str> = path.split('/').collect();
-    let hosted = |host: &str| !host.is_empty() && !host.contains(['?', '#']);
+    let hosted = |host: &str| {
+        !host.is_empty()
+            && !host.contains(['?', '#'])
+            && !host.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let unpaged = || format!("{url} is no page of {of}");
     let [host, owner, name, page, number] = parts.as_slice() else {

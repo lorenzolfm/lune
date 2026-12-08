@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::mem;
+use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
@@ -22,6 +23,7 @@ use lune_domain::projects::{Dir, PATH_BYTES_MAX};
 pub use lune_protocol::PATCH_BYTES_MAX;
 use lune_protocol::diff::{ReadDiff, RelativePath, UntrackedFile};
 use lune_protocol::git::{self, Changed, GitStatus, Head};
+use lune_protocol::github::PullNumber;
 use lune_protocol::said::Said;
 use lune_protocol::watch::LocalVersion;
 use lune_protocol::{UNTRACKED_BYTES_MAX, UNTRACKED_FILES_MAX, UNTRACKED_TOTAL_BYTES_MAX};
@@ -474,8 +476,6 @@ pub(crate) fn branch_or_rebasing(dir: &Dir) -> Result<Option<WorktreeBranch>, St
     if let Some(branch) = rebasing(dir)? {
         return Ok(Some(WorktreeBranch::Rebasing(branch)));
     }
-    // A rebase may have finished between `branch(dir)` and `rebasing(dir)`,
-    // removing `.git/rebase-*/head-name` and re-attaching HEAD to the branch.
     Ok(branch(dir)?.map(WorktreeBranch::CheckedOut))
 }
 
@@ -1296,6 +1296,97 @@ pub fn named_head(dir: &Dir, branch: &str) -> Result<Option<NamedHead>, String> 
         return Ok(Some(NamedHead::PullRef { remote_url }));
     }
     Ok((push != remote || merge == head).then_some(NamedHead::OnRemote))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BranchPush {
+    PullRef {
+        number: PullNumber,
+        remote_url: String,
+    },
+    Branch {
+        remote_branch: Said,
+        remote_url: Option<String>,
+    },
+}
+
+fn pull_ref_number(merge: &str) -> Option<PullNumber> {
+    let digits = merge.strip_prefix("refs/pull/")?.strip_suffix("/head")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse::<NonZeroU32>().ok()?;
+    Some(PullNumber::new(number))
+}
+
+fn remote_url_for(dir: &Dir, remote: &str) -> Result<String, String> {
+    let configured = says(
+        dir,
+        "config",
+        &["--default", "", "--get"],
+        &[format!("remote.{remote}.url")],
+    )?;
+    if !configured.is_empty() {
+        return Ok(configured);
+    }
+    Ok(remote.to_owned())
+}
+
+pub(crate) fn branch_push(dir: &Dir, branch: &Said) -> Result<BranchPush, String> {
+    let config = |name: &str| says(dir, "config", &["--default", "", "--get"], &[name]);
+    let merge = config(&format!("branch.{branch}.merge"))?;
+    let branch_remote = config(&format!("branch.{branch}.remote"))?;
+    if let Some(number) = pull_ref_number(&merge)
+        && !branch_remote.is_empty()
+    {
+        let remote_url = remote_url_for(dir, &branch_remote)?;
+        return Ok(BranchPush::PullRef { number, remote_url });
+    }
+    let head = format!("refs/heads/{branch}");
+    let push = says(
+        dir,
+        "for-each-ref",
+        &["--format=%(push:remotename)\t%(push:lstrip=3)"],
+        &[&head],
+    )?;
+    let (push_remote, push_branch) = push.split_once('\t').unwrap_or((push.as_str(), ""));
+    let remote_branch = if push_branch.is_empty() {
+        let push_default = config("push.default")?;
+        if matches!(push_default.as_str(), "upstream" | "tracking")
+            && let Some(upstream_branch) = merge.strip_prefix("refs/heads/")
+            && let Some(said) = Said::new(upstream_branch.to_owned())
+        {
+            said
+        } else {
+            branch.clone()
+        }
+    } else {
+        Said::new(push_branch.to_owned()).unwrap_or_else(|| branch.clone())
+    };
+    let remote = if push_remote.is_empty() {
+        let branch_push_remote = config(&format!("branch.{branch}.pushRemote"))?;
+        if branch_push_remote.is_empty() {
+            let push_default_remote = config("remote.pushDefault")?;
+            if push_default_remote.is_empty() {
+                branch_remote
+            } else {
+                push_default_remote
+            }
+        } else {
+            branch_push_remote
+        }
+    } else {
+        push_remote.to_owned()
+    };
+    let remote_url = if remote.is_empty() {
+        None
+    } else {
+        Some(remote_url_for(dir, &remote)?)
+    };
+    Ok(BranchPush::Branch {
+        remote_branch,
+        remote_url,
+    })
 }
 
 pub(crate) fn says<S: AsRef<OsStr>>(

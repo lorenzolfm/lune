@@ -1944,8 +1944,9 @@ impl Actor {
                     }),
                     Ok(ops::PrPoll::NoPullRequest) => Some(FlowEvent::PrMissing),
                     Ok(ops::PrPoll::Detached) => {
-                        flow_said(dir.as_str(), "PR poll skipped: worktree is on no branch");
-                        None
+                        let why = "the worktree is on no branch".to_owned();
+                        flow_said(dir.as_str(), &format!("PR poll stopped: {why}"));
+                        Some(FlowEvent::WorkerFailed { why })
                     }
                     Ok(ops::PrPoll::Moved) => {
                         flow_said(
@@ -1955,14 +1956,12 @@ impl Actor {
                         None
                     }
                     Ok(ops::PrPoll::UnreadableSelector { branch }) => {
-                        flow_said(
-                            dir.as_str(),
-                            &format!(
-                                "PR poll skipped: gh pr view cannot read rebasing branch \
-                                 {branch:?} as a branch"
-                            ),
+                        let why = format!(
+                            "gh pr view cannot read rebasing branch {:?} as a branch",
+                            branch.as_str()
                         );
-                        None
+                        flow_said(dir.as_str(), &format!("PR poll stopped: {why}"));
+                        Some(FlowEvent::WorkerFailed { why })
                     }
                     Err(why) => {
                         flow_said(dir.as_str(), &format!("PR poll failed: {why}"));
