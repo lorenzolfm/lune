@@ -19,6 +19,8 @@ pub const CONTEXT_FILE: &str = "context.md";
 
 pub const REVIEW_JSON_FILE: &str = "review.json";
 
+pub const PRIOR_POSTED_FILE: &str = ".prior-posted.json";
+
 pub const FINDINGS_INCOMING_FILE: &str = "findings.incoming.md";
 
 pub const REVIEW_INCOMING_JSON_FILE: &str = "review.incoming.json";
@@ -575,26 +577,27 @@ impl ReviewLink {
                 "review URL {trimmed:?} contains invalid characters"
             ));
         }
-        let before_hash = trimmed.split('#').next().unwrap_or("");
-        let after_https = before_hash
-            .strip_prefix("https://")
-            .ok_or_else(|| format!("review URL {trimmed:?} is not a valid GitHub pull URL"))?;
-        let mut parts = after_https.split('/');
-        let (Some(host), Some(owner), Some(repo), Some(pull), Some(number)) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
+        let (before_hash, fragment) = match trimmed.split_once('#') {
+            Some((base, frag)) => (base, Some(frag)),
+            None => (trimmed, None),
+        };
+        if let Some(frag) = fragment
+            && frag.is_empty()
+        {
             return Err(format!(
                 "review URL {trimmed:?} is not a valid GitHub pull URL"
             ));
-        };
-        let base = format!("https://{host}/{owner}/{repo}/{pull}/{number}");
-        GitHubPullPage::parse(&base)
+        }
+        let page = GitHubPullPage::parse(before_hash)
             .map_err(|_| format!("review URL {trimmed:?} is not a valid GitHub pull URL"))?;
-        Ok(ReviewLink(trimmed.to_owned()))
+        let canonical = match fragment {
+            Some(frag) => format!("{}#{frag}", page.url()),
+            None => page.url().to_owned(),
+        };
+        if canonical.len() > POSTED_URL_BYTES_MAX {
+            return Err(format!("review URL exceeds {POSTED_URL_BYTES_MAX} bytes"));
+        }
+        Ok(ReviewLink(canonical))
     }
 
     pub fn parse_for_pull(raw: &str, page: &GitHubPullPage) -> Result<ReviewLink, String> {
@@ -611,12 +614,8 @@ impl ReviewLink {
 
     #[must_use]
     pub fn belongs_to(&self, page: &GitHubPullPage) -> bool {
-        let expected_prefix = page.url();
-        self.0 == expected_prefix
-            || self
-                .0
-                .strip_prefix(expected_prefix)
-                .is_some_and(|rest| rest.starts_with('#') || rest.starts_with('/'))
+        let before_hash = self.0.split('#').next().unwrap_or("");
+        GitHubPullPage::parse(before_hash).is_ok_and(|link_page| link_page == *page)
     }
 
     #[must_use]
@@ -1320,10 +1319,24 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PendingPostOnDisk {
+    finding_ids: Vec<FindingId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PendingPostOnDisk")]
 pub struct PendingPost {
     finding_ids: Vec<FindingId>,
+}
+
+impl TryFrom<PendingPostOnDisk> for PendingPost {
+    type Error = String;
+
+    fn try_from(raw: PendingPostOnDisk) -> Result<PendingPost, String> {
+        PendingPost::new(raw.finding_ids)
+    }
 }
 
 impl PendingPost {
@@ -1517,9 +1530,12 @@ impl ReviewReport {
     }
 
     fn is_in_pending_post(&self, id: &FindingId) -> bool {
-        self.pending_post
-            .as_ref()
-            .is_some_and(|pending| pending.finding_ids().iter().any(|pending_id| pending_id == id))
+        self.pending_post.as_ref().is_some_and(|pending| {
+            pending
+                .finding_ids()
+                .iter()
+                .any(|pending_id| pending_id == id)
+        })
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1765,7 +1781,17 @@ impl ReviewReport {
         &mut self,
         posted_urls: &BTreeMap<FindingId, ReviewLink>,
     ) -> Result<usize, String> {
-        assert!(!posted_urls.is_empty());
+        if posted_urls.is_empty() {
+            return Err("posted_urls must not be empty".to_owned());
+        }
+        for finding in &self.findings {
+            if posted_urls.contains_key(finding.id()) && !finding.is_postable() {
+                return Err(format!(
+                    "finding {} cannot be marked posted in its current state",
+                    finding.id()
+                ));
+            }
+        }
         self.pending_post = None;
         let mut updated = 0usize;
         for finding in &mut self.findings {
@@ -1777,31 +1803,76 @@ impl ReviewReport {
         Ok(updated)
     }
 
-    #[must_use]
-    pub fn preserve_posted_from(&mut self, previous: &ReviewReport) -> usize {
-        if self.head_sha != previous.head_sha {
-            return 0;
+    pub fn preserve_posted_from(&mut self, previous: &ReviewReport) -> Result<usize, String> {
+        if self.pending_post.is_some() {
+            return Err(
+                "cannot preserve posted URLs while a review post is pending verification"
+                    .to_owned(),
+            );
         }
+        if self.head_sha != previous.head_sha {
+            return Ok(0);
+        }
+        let prev_posted: Vec<(&ReviewFinding, &ReviewLink)> = previous
+            .findings
+            .iter()
+            .filter_map(|prev| prev.posted_url().map(|link| (prev, link)))
+            .collect();
+        let mut used = vec![false; prev_posted.len()];
         let mut preserved = 0usize;
+
         for finding in &mut self.findings {
             if !finding.is_postable() {
                 continue;
             }
-            let Some(prev_link) = previous.findings.iter().find_map(|prev| {
-                let link = prev.posted_url()?;
-                let same_id = prev.id() == finding.id();
-                let same_anchor = prev.path() == finding.path()
-                    && prev.span() == finding.span()
-                    && prev.side() == finding.side();
-                (same_id || same_anchor).then(|| link.clone())
-            }) else {
-                continue;
-            };
-            if finding.mark_posted(prev_link).is_ok() {
-                preserved += 1;
+            if let Some((idx, link)) =
+                prev_posted
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, (prev, link))| {
+                        if used[idx] {
+                            return None;
+                        }
+                        let same_anchor = prev.path() == finding.path()
+                            && prev.span() == finding.span()
+                            && prev.side() == finding.side();
+                        let same_body = prev.comment_body() == finding.comment_body();
+                        (same_anchor && same_body).then(|| (idx, (*link).clone()))
+                    })
+            {
+                used[idx] = true;
+                if finding.mark_posted(link).is_ok() {
+                    preserved += 1;
+                }
             }
         }
-        preserved
+
+        for finding in &mut self.findings {
+            if !finding.is_postable() {
+                continue;
+            }
+            if let Some((idx, link)) =
+                prev_posted
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, (prev, link))| {
+                        if used[idx] {
+                            return None;
+                        }
+                        let same_anchor = prev.path() == finding.path()
+                            && prev.span() == finding.span()
+                            && prev.side() == finding.side();
+                        same_anchor.then(|| (idx, (*link).clone()))
+                    })
+            {
+                used[idx] = true;
+                if finding.mark_posted(link).is_ok() {
+                    preserved += 1;
+                }
+            }
+        }
+
+        Ok(preserved)
     }
 }
 
@@ -2849,7 +2920,9 @@ mod tests {
         assert!(ReviewLink::parse("https:///path").is_err());
         assert!(ReviewLink::parse("https://?foo").is_err());
         assert!(ReviewLink::parse("https://@evil.com").is_err());
-        assert!(ReviewLink::parse("https://evil.example/acme/widget/pull/42#discussion_r1").is_err());
+        assert!(
+            ReviewLink::parse("https://evil.example/acme/widget/pull/42#discussion_r1").is_err()
+        );
         assert!(ReviewLink::parse("https://github.com/o/r/pull/1(x)").is_err());
         assert!(ReviewLink::parse("https://github.com/o/r/pull/1#r1").is_ok());
         assert!(
@@ -2925,5 +2998,79 @@ mod tests {
         let edited = valid_json().replace("saturating_mul", "checked_mul");
         let b = ReviewReport::parse(&edited).unwrap();
         assert_ne!(a.postable_digest(), b.postable_digest());
+    }
+
+    #[test]
+    fn review_link_handles_case_and_www_drift_and_rejects_path_traversal() {
+        let lower = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let www = GitHubPullPage::parse("https://www.github.com/Acme/Widget/pull/42").unwrap();
+        assert_eq!(lower, www);
+        assert_eq!(www.url(), "https://github.com/Acme/Widget/pull/42");
+
+        let canonical_link = ReviewLink::parse_for_pull(
+            "https://github.com/Acme/Widget/pull/42#pullrequestreview-99",
+            &lower,
+        )
+        .unwrap();
+        assert!(canonical_link.belongs_to(&lower));
+        assert!(canonical_link.belongs_to(&www));
+
+        let bad_links = [
+            "https://github.com/acme/widget/pull/42/../../../../settings/tokens",
+            "https://github.com/acme/widget/pull/42/files",
+            "https://github.com/acme/widget/pull/42#",
+            "https://github.com/acme/widget/pull/0042#discussion_r1",
+        ];
+        for raw in bad_links {
+            assert!(
+                ReviewLink::parse(raw).is_err(),
+                "expected invalid review link to be rejected: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_control_chars_and_preserves_posted_by_anchor_only() {
+        assert!(FindingSummary::parse("bad\x1b[31mred").is_err());
+        assert!(FindingSummary::parse("two\nlines").is_err());
+        assert!(FindingBody::parse("bad\x1b[31mred").is_err());
+        assert!(FindingBody::parse("two\nlines\tok").is_ok());
+
+        assert!(serde_json::from_str::<PendingPost>(r#"{"finding_ids":[]}"#).is_err());
+        assert!(serde_json::from_str::<PendingPost>(r#"{"finding_ids":["f1","f1"]}"#).is_err());
+
+        let prev_json = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/old.rs","line":10,"side":"RIGHT","summary":"old","body":"old body","posted_url":"https://github.com/acme/widget/pull/42#discussion_r1"}}]}}"#
+        );
+        let prev = ReviewReport::parse(&prev_json).unwrap();
+
+        let next_json = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[
+                {{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/brand_new.rs","line":99,"side":"RIGHT","summary":"new bug","body":"new body"}},
+                {{"id":"f2","tag":"comment","skill":"thermo-nuclear","path":"src/old.rs","line":10,"side":"RIGHT","summary":"old renumbered","body":"old body"}}
+            ]}}"#
+        );
+        let mut next = ReviewReport::parse(&next_json).unwrap();
+        assert_eq!(next.preserve_posted_from(&prev), Ok(1));
+        assert!(
+            next.findings()[0].posted_url().is_none(),
+            "new finding reusing sequential id f1 at another location must not be marked posted"
+        );
+        assert_eq!(
+            next.findings()[1].posted_url().map(ReviewLink::url),
+            Some("https://github.com/acme/widget/pull/42#discussion_r1")
+        );
+
+        let f1 = FindingId::parse("f1").unwrap();
+        next.begin_post(vec![f1.clone()]).unwrap();
+        assert!(
+            next.set_comment_skipped(&f1, true).is_err(),
+            "cannot skip finding while in pending_post"
+        );
+        assert!(
+            next.preserve_posted_from(&prev).is_err(),
+            "cannot preserve posted URLs while pending_post is set"
+        );
+        assert!(next.mark_posted(&BTreeMap::new()).is_err());
     }
 }

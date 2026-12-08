@@ -10,6 +10,7 @@ use lune_domain::reviews::{
     REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReviewArtifact, ReviewFinding,
     ReviewReport, extract_findings_summary, preserve_edited_findings, render_findings_markdown,
 };
+use lune_protocol::github::GitHubPullPage;
 
 use super::store;
 
@@ -193,6 +194,14 @@ pub fn update_review_dir(
 }
 
 pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), String> {
+    commit_triage_staging_for_pull(dir, None, expected_head)
+}
+
+pub fn commit_triage_staging_for_pull(
+    dir: &Path,
+    page: Option<&GitHubPullPage>,
+    expected_head: &GitOid,
+) -> Result<(), String> {
     let _lock = ReviewLock::acquire_exclusive(dir)?;
     let staged_findings_path = dir.join(FINDINGS_INCOMING_FILE);
     let staged_findings = match store::read_bounded(&staged_findings_path, MARKDOWN_BYTES_MAX)? {
@@ -216,7 +225,14 @@ pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), S
     let staged_raw = store::read_bounded(&staged_json_path, REVIEW_JSON_BYTES_MAX)?
         .ok_or_else(|| format!("{REVIEW_INCOMING_JSON_FILE} was not written"))?;
     let mut incoming = ReviewReport::parse(&staged_raw)?;
-    incoming.validate_for_head(expected_head)?;
+    if let Some(pr) = page {
+        incoming.validate_for_pull(pr, expected_head)?;
+    } else {
+        incoming.validate_for_head(expected_head)?;
+    }
+    if incoming.pending_post().is_some() {
+        return Err("triage review.json must not set pending_post".to_owned());
+    }
     assert_eq!(incoming.head_sha(), expected_head);
 
     let live_json_path = dir.join(REVIEW_JSON_FILE);
@@ -228,7 +244,18 @@ pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), S
                     live_json_path.display()
                 )
             })?;
-            parsed.validate_for_head(expected_head)?;
+            if let Some(pr) = page {
+                parsed.validate_for_pull(pr, expected_head)?;
+            } else {
+                parsed.validate_for_head(expected_head)?;
+            }
+            if parsed.pending_post().is_some() {
+                return Err(match page {
+                    Some(pr) => crate::review_post::pending_post_message(pr, expected_head),
+                    None => "existing review.json has a pending review post awaiting verification"
+                        .to_owned(),
+                });
+            }
             Some(parsed)
         } else {
             None

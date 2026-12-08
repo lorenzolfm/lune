@@ -1284,12 +1284,17 @@ impl Inbox {
 
     fn drain_until_kept(&mut self, incoming: Incoming) {
         match incoming {
-            filed @ Incoming::Event(Event::Filed { .. }) if self.aside.len() < EVENTS_MAX => {
-                self.aside.push_back(filed);
+            kept @ Incoming::Event(Event::Filed { .. } | Event::ReviewPostSubmitted { .. })
+                if self.aside.len() < EVENTS_MAX =>
+            {
+                self.aside.push_back(kept);
                 assert!(self.aside.len() <= EVENTS_MAX);
             }
             Incoming::Event(Event::Filed { .. }) => {
                 log::say("an issue lune filed went unsaid at its end");
+            }
+            Incoming::Event(Event::ReviewPostSubmitted { .. }) => {
+                log::say("a review lune posted went unsaid at its end");
             }
             _ => {}
         }
@@ -2313,11 +2318,16 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
         });
     });
     for event in iter::from_fn(|| inbox.try_next()) {
-        if let Event::Filed {
-            to, words, filed, ..
-        } = event
-        {
-            let _ = writeln!(said, "{}", issue::on_quit(&to, &words, &filed));
+        match event {
+            Event::Filed {
+                to, words, filed, ..
+            } => {
+                let _ = writeln!(said, "{}", issue::on_quit(&to, &words, &filed));
+            }
+            Event::ReviewPostSubmitted { page, outcome, .. } => {
+                let _ = writeln!(said, "{}", review_post::on_quit(&page, &outcome));
+            }
+            _ => {}
         }
     }
     match hidden.and(ran).and_then(|failed| put.map(|()| failed)) {
@@ -21767,5 +21777,36 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|text| text.contains("review.json could not be updated")),
             "expected save_warning notification: {warnings:?}"
         );
+
+        let (events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        let page2 = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let url2 = luned::review_post::ReviewLink::parse_for_pull(
+            "https://github.com/acme/widget/pull/42#pullrequestreview-15",
+            &page2,
+        )
+        .unwrap();
+        let submitted = Event::ReviewPostSubmitted {
+            number: ReviewPostId::of(3),
+            page: page2.clone(),
+            outcome: Ok(ReviewPostOutcome::Posted(
+                luned::review_post::PostedReview::new(
+                    page2.clone(),
+                    lune_domain::flows::GitOid::parse("0123456789abcdef0123456789abcdef01234567")
+                        .unwrap(),
+                    url2,
+                    luned::review_post::PostedCount::of(1).unwrap(),
+                    None,
+                ),
+            )),
+        };
+        events.0.send(Incoming::Event(submitted)).unwrap();
+        inbox.drained_while(|| {});
+        let kept = inbox.try_next();
+        let Some(Event::ReviewPostSubmitted { page, outcome, .. }) = kept else {
+            panic!("expected ReviewPostSubmitted to survive quit drain");
+        };
+        let said = review_post::on_quit(&page, &outcome);
+        assert!(said.contains("pullrequestreview-15"), "{said}");
     }
 }

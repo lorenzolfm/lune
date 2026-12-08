@@ -67,7 +67,7 @@ pub fn run_with(
     let inspected = match review_post::inspect_at(state_dir, &page, cwd) {
         Ok(inspected) => inspected,
         Err(why) => {
-            let _ = writeln!(prompt, "lune: {why}");
+            let _ = writeln!(prompt, "lune: {}", sanitize_terminal(&why));
             return ExitCode::FAILURE;
         }
     };
@@ -186,7 +186,12 @@ fn run_inspected(
             assert_eq!(posted.page(), ready.page());
             let mut failed = false;
             if let Some(warning) = posted.save_warning()
-                && writeln!(prompt, "lune: warning: {warning}").is_err()
+                && writeln!(
+                    prompt,
+                    "lune: warning: {}",
+                    sanitize_terminal(warning.as_str())
+                )
+                .is_err()
             {
                 failed = true;
             }
@@ -215,14 +220,28 @@ fn run_inspected(
             ExitCode::FAILURE
         }
         Err(Unposted::Refused(why)) => {
-            let _ = writeln!(prompt, "lune: {why} (every finding remains unposted)");
+            let _ = writeln!(
+                prompt,
+                "lune: {} (every finding remains unposted)",
+                sanitize_terminal(&why)
+            );
             ExitCode::FAILURE
         }
         Err(Unposted::InDoubt(why)) => {
-            let _ = writeln!(prompt, "lune: review may have been posted: {why}");
+            let _ = writeln!(
+                prompt,
+                "lune: review may have been posted: {}",
+                sanitize_terminal(&why)
+            );
             ExitCode::FAILURE
         }
     }
+}
+
+fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn comment_noun(count: usize) -> &'static str {
@@ -295,7 +314,7 @@ fn write_summary(prompt: &mut impl Write, ready: &ReadyToPost, target: &str) -> 
             "  {}. {location} [{}] — {}",
             index + 1,
             candidate.side(),
-            candidate.summary()
+            sanitize_terminal(candidate.summary().as_str())
         )
         .map_err(|error| format!("output does not write: {error}"))?;
     }
@@ -576,5 +595,10 @@ mod tests {
 
         let mut ok_input = Cursor::new(b"y\n".as_slice());
         assert!(ask_yes_no(&mut FailingWriter, &mut ok_input, "Post? ").is_err());
+
+        let sanitized = sanitize_terminal("err\x1b[31mred\r\nnext");
+        assert!(!sanitized.contains('\x1b'), "{sanitized:?}");
+        assert!(!sanitized.contains('\r'), "{sanitized:?}");
+        assert!(!sanitized.contains('\n'), "{sanitized:?}");
     }
 }

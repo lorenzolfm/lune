@@ -499,7 +499,7 @@ impl ReviewPost {
                         Some(start) => format!("{}:{start}-{}", candidate.path(), candidate.line()),
                         None => format!("{}:{}", candidate.path(), candidate.line()),
                     };
-                    body.extend(menu::wrap(
+                    body.extend(brief::paragraphs(
                         &format!(
                             "{}. {location} [{}] — {}",
                             index + 1,
@@ -591,6 +591,47 @@ fn append_fitted(
     lines.extend(header.into_iter().take(header_len));
     let remaining = room.saturating_sub(header_len);
     lines.extend(body.into_iter().take(remaining));
+}
+
+fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+#[must_use]
+pub fn on_quit(page: &GitHubPullPage, outcome: &Result<PostOutcome, Unposted>) -> String {
+    let target = format!("{}{}", page.repository(), page.number());
+    match outcome {
+        Ok(PostOutcome::Posted(posted)) => {
+            let count = posted.posted_count().get();
+            let noun = if count == 1 { "comment" } else { "comments" };
+            let url = posted.review_url().url();
+            match posted.save_warning() {
+                Some(warning) => format!(
+                    "lune: posted {count} {noun} on {target}: {url}\nlune: warning: {}",
+                    plain(warning.as_str())
+                ),
+                None => format!("lune: posted {count} {noun} on {target}: {url}"),
+            }
+        }
+        Ok(PostOutcome::HeadMoved(moved)) => format!(
+            "lune: post comments on {target} stopped: PR head moved ({} -> {}); nothing posted",
+            short_sha(moved.reviewed()),
+            short_sha(moved.live()),
+        ),
+        Ok(PostOutcome::Changed) => format!(
+            "lune: post comments on {target} stopped: review.json changed since inspection; nothing posted"
+        ),
+        Err(Unposted::Refused(why)) => format!(
+            "lune: post comments on {target} refused: {} (every finding remains unposted)",
+            plain(why)
+        ),
+        Err(Unposted::InDoubt(why)) => format!(
+            "lune: post comments on {target} may have succeeded: {}",
+            plain(why)
+        ),
+    }
 }
 
 #[cfg(test)]

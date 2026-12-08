@@ -278,7 +278,8 @@ pub struct NameWithOwner {
 impl NameWithOwner {
     pub fn parse(owner: &str, name: &str) -> Result<NameWithOwner, String> {
         let parsed_owner = GitHubOwner::parse(owner);
-        let name_fits = name.len() <= REPOSITORY_BYTES_MAX && is_name_part(name);
+        let name_fits =
+            name.len() <= REPOSITORY_BYTES_MAX && !name.starts_with('-') && is_name_part(name);
         let Ok(parsed_owner) = parsed_owner else {
             return Err(format!("{owner}/{name} names no repository"));
         };
@@ -390,7 +391,9 @@ fn numbered_page(url: &str, kind: PageKind) -> Result<Numbered, String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'))
     };
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let digits = |part: &str| {
+        !part.is_empty() && !part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit())
+    };
     let unpaged = || format!("{url} is no page of {of}");
     let [host, owner, name, page, number] = parts.as_slice() else {
         return Err(unpaged());
@@ -470,7 +473,7 @@ impl PullPage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct GitHubPullPage(PullPage);
 
 impl GitHubPullPage {
@@ -491,7 +494,7 @@ impl GitHubPullPage {
             ));
         }
         assert!(page.is_on_github());
-        Ok(GitHubPullPage(page))
+        Ok(GitHubPullPage::on_github(page.repository, page.number))
     }
 
     #[must_use]
@@ -531,6 +534,14 @@ impl GitHubPullPage {
         self.0
     }
 }
+
+impl PartialEq for GitHubPullPage {
+    fn eq(&self, other: &GitHubPullPage) -> bool {
+        self.0.number == other.0.number && self.0.repository == other.0.repository
+    }
+}
+
+impl Eq for GitHubPullPage {}
 
 impl TryFrom<PullPage> for GitHubPullPage {
     type Error = String;

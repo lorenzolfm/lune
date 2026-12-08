@@ -1,9 +1,6 @@
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-
-use rustix::fs::{Mode, OFlags};
-use rustix::io::Errno;
 
 use lune_domain::flows::{
     FLOWS_MAX, FlowRegistry, GitOid, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId,
@@ -12,6 +9,8 @@ use lune_domain::flows::{
 use lune_domain::projects::WorktreeId;
 use lune_domain::reviews;
 use lune_protocol::github::GitHubPullPage;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 use tempfile::Builder as TempFileBuilder;
 
 use crate::log;
@@ -381,11 +380,8 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
-pub(crate) fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+fn read_bounded_file(file: File, path: &Path, bytes_max: usize) -> Result<String, String> {
     assert!(bytes_max > 0);
-    let Some(file) = open_regular_nofollow(path, false, false)? else {
-        return Ok(None);
-    };
     let limit = u64::try_from(bytes_max).expect("usize fits u64");
     let read_limit = limit
         .checked_add(1)
@@ -399,7 +395,134 @@ pub(crate) fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<Strin
     }
     let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     assert!(text.len() <= bytes_max);
-    Ok(Some(text))
+    Ok(text)
+}
+
+pub(crate) fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+    assert!(bytes_max > 0);
+    let Some(file) = open_regular_nofollow(path, false, false)? else {
+        return Ok(None);
+    };
+    read_bounded_file(file, path, bytes_max).map(Some)
+}
+
+pub(crate) fn read_bounded_nofollow(
+    path: &Path,
+    bytes_max: usize,
+) -> Result<Option<String>, String> {
+    assert!(bytes_max > 0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", path.display()))?;
+    let dir_fd = match rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(format!("{}: symlinks are not allowed", parent.display()));
+        }
+        Err(error) => return Err(format!("{}: {error}", parent.display())),
+    };
+    let fd = match rustix::fs::openat(
+        &dir_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(format!("{}: symlinks are not allowed", path.display()));
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let file = File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    read_bounded_file(file, path, bytes_max).map(Some)
+}
+
+pub(crate) enum ReviewLockError {
+    MissingDir(String),
+    Busy,
+    Io(String),
+}
+
+pub(crate) fn lock_review_dir(review_folder: &Path) -> Result<File, ReviewLockError> {
+    let dir_fd = match rustix::fs::open(
+        review_folder,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            return Err(ReviewLockError::MissingDir(format!(
+                "{}: review folder not found",
+                review_folder.display()
+            )));
+        }
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(ReviewLockError::Io(format!(
+                "{}: symlinks are not allowed",
+                review_folder.display()
+            )));
+        }
+        Err(error) => {
+            return Err(ReviewLockError::Io(format!(
+                "{}: {error}",
+                review_folder.display()
+            )));
+        }
+    };
+    let lock_path = review_folder.join(reviews::REVIEW_LOCK_FILE);
+    let lock_fd = match rustix::fs::openat(
+        &dir_fd,
+        reviews::REVIEW_LOCK_FILE,
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(ReviewLockError::Io(format!(
+                "{}: symlinks are not allowed",
+                lock_path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(ReviewLockError::Io(format!(
+                "{}: {error}",
+                lock_path.display()
+            )));
+        }
+    };
+    let file = File::from(lock_fd);
+    let metadata = file
+        .metadata()
+        .map_err(|error| ReviewLockError::Io(format!("{}: {error}", lock_path.display())))?;
+    if !metadata.is_file() {
+        return Err(ReviewLockError::Io(format!(
+            "{}: not a regular file",
+            lock_path.display()
+        )));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(ReviewLockError::Busy),
+        Err(TryLockError::Error(error)) => Err(ReviewLockError::Io(format!(
+            "{}: {error}",
+            lock_path.display()
+        ))),
+    }
 }
 
 pub(crate) fn write_atomic(

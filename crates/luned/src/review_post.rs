@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,8 @@ use lune_domain::projects::Dir;
 pub use lune_domain::reviews::ReviewLink;
 use lune_domain::reviews::{
     CommentCounts, DiffSide, FINDINGS_MAX, FindingBody, FindingId, FindingSummary, LineSpan,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReportDigest, ReviewFinding,
-    ReviewPath, ReviewReport, pr_reviews_dir, review_dir,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReportDigest, ReviewFinding, ReviewPath, ReviewReport,
+    pr_reviews_dir, review_dir,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, WorkNumber};
 use lune_protocol::status::RefusalScope;
@@ -1147,33 +1147,17 @@ pub fn post_at(
 }
 
 fn acquire_review_lock(review_folder: &Path) -> Result<File, Unposted> {
-    if !review_folder.is_dir() {
-        return Err(Unposted::Refused(format!(
-            "{}: review folder not found",
-            review_folder.display()
-        )));
-    }
-    let lock_path = review_folder.join(REVIEW_LOCK_FILE);
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|error| Unposted::Refused(format!("{}: {error}", lock_path.display())))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(Unposted::Refused(
-            "another review post is already running for this commit".to_owned(),
-        )),
-        Err(TryLockError::Error(error)) => Err(Unposted::Refused(format!(
-            "{}: {error}",
-            lock_path.display()
-        ))),
-    }
+    store::lock_review_dir(review_folder).map_err(|error| match error {
+        store::ReviewLockError::MissingDir(why) | store::ReviewLockError::Io(why) => {
+            Unposted::Refused(why)
+        }
+        store::ReviewLockError::Busy => {
+            Unposted::Refused("another review post is already running for this commit".to_owned())
+        }
+    })
 }
 
-fn pending_post_message(page: &GitHubPullPage, reviewed_head: &GitOid) -> String {
+pub(crate) fn pending_post_message(page: &GitHubPullPage, reviewed_head: &GitOid) -> String {
     format!(
         "a previous review post for {}{} ({}) ended in doubt; verify on {} and clear `pending_post` in review.json before posting again",
         page.repository(),
@@ -1613,15 +1597,26 @@ fn locate_review_report(
         let Ok(sha) = GitOid::parse(&name) else {
             continue;
         };
-        let candidate_path = entry.path().join(REVIEW_JSON_FILE);
-        let metadata = match fs::metadata(&candidate_path) {
+        let entry_path = entry.path();
+        let entry_meta = match fs::symlink_metadata(&entry_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("{}: {error}", entry_path.display()));
+            }
+        };
+        if !entry_meta.file_type().is_dir() {
+            continue;
+        }
+        let candidate_path = entry_path.join(REVIEW_JSON_FILE);
+        let metadata = match fs::symlink_metadata(&candidate_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(format!("{}: {error}", candidate_path.display()));
             }
         };
-        if !metadata.is_file() {
+        if !metadata.file_type().is_file() {
             continue;
         }
         let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
@@ -1657,7 +1652,7 @@ fn read_review_report_if_present(
     page: &GitHubPullPage,
     expected_head: &GitOid,
 ) -> Result<Option<ReviewReport>, String> {
-    let Some(raw) = store::read_bounded(path, REVIEW_JSON_BYTES_MAX)? else {
+    let Some(raw) = store::read_bounded_nofollow(path, REVIEW_JSON_BYTES_MAX)? else {
         return Ok(None);
     };
     assert!(raw.len() <= REVIEW_JSON_BYTES_MAX);
@@ -2254,5 +2249,40 @@ mod tests {
             &digest,
         );
         assert!(matches!(blocked, Err(Unposted::Refused(why)) if why.contains("in doubt")));
+    }
+
+    #[test]
+    fn review_lock_and_report_reads_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let folder = review_dir(dir.path(), &page, &sha).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+
+        let outside = dir.path().join("outside-lock");
+        std::os::unix::fs::symlink(
+            &outside,
+            folder.join(lune_domain::reviews::REVIEW_LOCK_FILE),
+        )
+        .unwrap();
+        let lock_err = acquire_review_lock(&folder).unwrap_err();
+        assert!(
+            matches!(lock_err, Unposted::Refused(ref why) if why.contains("symlink")),
+            "expected symlink refusal on review.lock, got {lock_err:?}"
+        );
+        assert!(
+            !outside.exists(),
+            "dangling symlink at review.lock must not create target file"
+        );
+
+        let outside_json = dir.path().join("outside.json");
+        fs::write(
+            &outside_json,
+            format!(r#"{{"head_sha":"{SHA_A}","findings":[]}}"#),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_json, folder.join(REVIEW_JSON_FILE)).unwrap();
+        let read_err = read_review_report(&folder.join(REVIEW_JSON_FILE), &page, &sha).unwrap_err();
+        assert!(read_err.contains("symlink"), "{read_err}");
     }
 }
