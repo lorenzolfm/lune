@@ -5277,6 +5277,16 @@ impl App {
         }
     }
 
+    fn home_focus(&self) -> home::Focus {
+        match self.holder() {
+            Holder::Terminal(ViewMode::Insert) => home::Focus::Insert,
+            Holder::Terminal(ViewMode::Normal(_)) => home::Focus::Normal,
+            Holder::Sidebar(_) | Holder::Log(_) | Holder::DiffPanel(_) | Holder::Box(_) => {
+                home::Focus::Unfocused
+            }
+        }
+    }
+
     fn reported_focus(&self) -> Reported {
         match self.holder() {
             Holder::Box(Over::Dictation(_, Where::Session(_))) => Reported::Focused,
@@ -9855,11 +9865,7 @@ impl App {
         };
         let hover = self.pointer.filter(uncovered).map(spot);
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
-        let home_focus = if self.mode() == statusbar::Mode::Insert {
-            home::Focus::Insert
-        } else {
-            home::Focus::Normal
-        };
+        let home_focus = self.home_focus();
         let (cursor, overlays) = match self.pane.right_mut() {
             Some(Right::Worktree(shown)) => shown.draw(views_clean, hover, kitty_cell_px),
             Some(Right::Home(shown)) => {
@@ -11081,11 +11087,7 @@ mod tests {
     fn home_prompt_text(app: &mut App, system: SystemTime) -> String {
         let area = Rect::new(0, 0, 50, 14);
         let mut buffer = Buffer::empty(area);
-        let focus = if app.mode() == statusbar::Mode::Insert {
-            home::Focus::Insert
-        } else {
-            home::Focus::Normal
-        };
+        let focus = app.home_focus();
         let Some(Right::Home(shown)) = app.pane.right() else {
             panic!("home is shown");
         };
@@ -17161,6 +17163,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             !prompt.contains("› _"),
             "Normal mode on Home hides the active prompt cursor: {prompt}"
+        );
+
+        app.give(SplitSide::SIDEBAR, None, now.system);
+        let sidebar_prompt = home_prompt_text(&mut app, now.system);
+        assert!(
+            !sidebar_prompt.contains("<i> - Insert") && !sidebar_prompt.contains("› _"),
+            "sidebar focus hides Home's cursor and Normal-on-Home hints: {sidebar_prompt}"
         );
     }
 

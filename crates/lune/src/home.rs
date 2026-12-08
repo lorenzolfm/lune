@@ -121,6 +121,7 @@ pub struct Key {
 pub enum Focus {
     Insert,
     Normal,
+    Unfocused,
 }
 
 #[derive(Debug)]
@@ -488,21 +489,20 @@ impl Home {
     }
 
     fn hints(&self, focus: Focus) -> Vec<(Hint, &'static str)> {
-        if focus == Focus::Normal {
-            return vec![(Hint::Char('i'), "Insert"), (Hint::Space, "Menu")];
-        }
-        if self.turning() {
-            return vec![
+        match focus {
+            Focus::Unfocused => Vec::new(),
+            Focus::Normal => vec![(Hint::Char('i'), "Insert"), (Hint::Space, "Menu")],
+            Focus::Insert if self.turning() => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Tab, "Mark"),
                 (Hint::Esc, "Stop"),
-            ];
+            ],
+            Focus::Insert => vec![
+                (Hint::Moves, "Move"),
+                (Hint::Tab, "Mark"),
+                (Hint::Enter, "Send"),
+            ],
         }
-        vec![
-            (Hint::Moves, "Move"),
-            (Hint::Tab, "Mark"),
-            (Hint::Enter, "Send"),
-        ]
     }
 
     fn draw_lists(&self, buffer: &mut Buffer, area: Rect) {
@@ -1330,6 +1330,15 @@ mod tests {
                 "┌─ Ask ─────────────────────────────────────────── w/lune ─┐",
                 "│ › x                                                      │",
                 "│ <i> - Insert, <SPACE> - Menu                             │",
+                "└──────────────────────────────────────────────────────────┘",
+            ]
+        );
+        assert_eq!(
+            shown_with(&mut home, 60, 14, Focus::Unfocused)[10..],
+            [
+                "┌─ Ask ─────────────────────────────────────────── w/lune ─┐",
+                "│ › x                                                      │",
+                "│                                                          │",
                 "└──────────────────────────────────────────────────────────┘",
             ]
         );

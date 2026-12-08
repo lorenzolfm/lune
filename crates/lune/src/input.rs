@@ -2,6 +2,8 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, IsTerminal as _, Read as _};
 use std::os::fd::AsFd as _;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd as _;
 use std::str;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -12,7 +14,11 @@ use crossterm::event::{
     Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton,
     MouseEvent, MouseEventKind,
 };
-use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::event::Timespec;
+#[cfg(target_os = "macos")]
+use rustix::event::{FdSetElement, fd_set_insert, fd_set_num_elements};
+#[cfg(not(target_os = "macos"))]
+use rustix::event::{PollFd, PollFlags};
 use signal_hook::consts::{SIGHUP, SIGTERM, SIGWINCH};
 use signal_hook::flag;
 use signal_hook::iterator::Signals;
@@ -43,6 +49,32 @@ pub fn read(events: ToLoop, ends: Ends) {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn poll_readable(terminal: &File, wait: &Timespec) -> rustix::io::Result<bool> {
+    let fd = terminal.as_raw_fd();
+    let nfds = fd.checked_add(1).ok_or(rustix::io::Errno::INVAL)?;
+    let mut read_fds = vec![FdSetElement::default(); fd_set_num_elements(1, nfds)];
+    fd_set_insert(&mut read_fds, fd);
+    #[expect(
+        unsafe_code,
+        reason = "macOS poll(2) rejects /dev/tty with POLLNVAL; select(2) supports /dev/tty \
+                  and `terminal` remains open for the duration of the call"
+    )]
+    let ready =
+        unsafe { rustix::event::select(nfds, Some(&mut read_fds), None, None, Some(wait)) }?;
+    Ok(ready > 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn poll_readable(terminal: &File, wait: &Timespec) -> rustix::io::Result<bool> {
+    let mut fds = [PollFd::new(terminal, PollFlags::IN)];
+    let ready = rustix::event::poll(&mut fds, Some(wait))?;
+    Ok(ready > 0
+        && fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR))
+}
+
 fn wait_for_more(terminal: &File, timeout: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -51,10 +83,8 @@ fn wait_for_more(terminal: &File, timeout: Duration) -> io::Result<bool> {
             tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
             tv_nsec: remaining.subsec_nanos().into(),
         };
-        let mut fds = [PollFd::new(terminal, PollFlags::IN)];
-        match rustix::event::poll(&mut fds, Some(&wait)) {
-            Ok(0) => return Ok(false),
-            Ok(_) => return Ok(true),
+        match poll_readable(terminal, &wait) {
+            Ok(ready) => return Ok(ready),
             Err(rustix::io::Errno::INTR) if Instant::now() < deadline => {}
             Err(rustix::io::Errno::INTR) => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -964,6 +994,25 @@ mod tests {
         kitty_esc.advance(b"\x1b[27u", true, &mut |sent| kitty_events.push(sent));
         assert!(!kitty_esc.can_flush());
         assert_eq!(kitty_events, [pressed(KeyCode::Esc, none)]);
+    }
+
+    #[test]
+    fn wait_for_more_reports_readiness_without_blocking_when_empty() {
+        use std::io::Write as _;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (reader, mut writer) = UnixStream::pair().expect("socket pair opens");
+        let reader = File::from(OwnedFd::from(reader));
+        assert!(
+            !wait_for_more(&reader, Duration::ZERO).expect("empty reader times out cleanly"),
+            "empty fd reports no pending bytes"
+        );
+        writer.write_all(b"[").expect("writer sends byte");
+        assert!(
+            wait_for_more(&reader, Duration::ZERO).expect("readable fd reports readiness"),
+            "fd with queued byte reports readable"
+        );
     }
 
     #[test]
