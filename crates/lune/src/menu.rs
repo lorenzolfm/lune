@@ -5736,6 +5736,10 @@ impl AllKeys {
         let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
         let modes = vec![
             chord_row(actions::NORMAL, "Normal in sidebar"),
+            KeysRow {
+                keys: "Esc Esc".to_owned(),
+                does: "Send Esc to the program (Insert)".to_owned(),
+            },
             chord_row(actions::LOCK, "Insert / Locked (per view)"),
             KeysRow {
                 keys: "i / a / Enter".to_owned(),
