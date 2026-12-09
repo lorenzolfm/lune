@@ -1970,17 +1970,19 @@ impl<'a> FlashRow<'a> {
                 on: (*on).clone(),
                 project: project.id(),
             },
-            FlashRow::Worktree { on, place, .. } => flash::LandTarget::Worktree {
-                on: (*on).clone(),
-                place: (*place).clone(),
-            },
+            FlashRow::Worktree { on, place, .. } => {
+                flash::LandTarget::Focus(flash::FocusTarget::Worktree {
+                    on: (*on).clone(),
+                    place: (*place).clone(),
+                })
+            }
             FlashRow::View {
                 on, place, view, ..
-            } => flash::LandTarget::SidebarView {
+            } => flash::LandTarget::Focus(flash::FocusTarget::SidebarView {
                 on: (*on).clone(),
                 place: (*place).clone(),
                 view: *view,
-            },
+            }),
         }
     }
 }
@@ -2303,13 +2305,6 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
 
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlashReturn {
-    Keep,
-    Collapse,
-}
-
-#[must_use]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MakingFocus {
     KeepSidebar,
     TakeRight,
@@ -2348,18 +2343,13 @@ pub enum Asked {
         place: Place,
     },
     Flash,
-    FlashGo {
-        on: Machine,
-        place: Place,
-        restore: FlashReturn,
-    },
     FocusTile {
         on: Machine,
         worktree: WorktreeId,
         view: ViewId,
-        restore: FlashReturn,
+        mode: flash::LandMode,
     },
-    FlashEnded(FlashReturn),
+    FlashCancelled,
     Take,
     Copy(PageLink),
     CopyText(Excerpt),
@@ -2610,8 +2600,8 @@ mod menu_mode {
     use std::time::Instant;
 
     use super::{
-        AllKeys, ChordWait, FlashReturn, InteractiveMenu, Lead, Menu, MenuId, Movable, Pending,
-        Placed, Search, Taken, WaitingMenu,
+        AllKeys, ChordWait, InteractiveMenu, Lead, Menu, MenuId, Movable, Pending, Placed, Search,
+        Taken, WaitingMenu,
     };
 
     #[must_use]
@@ -2653,20 +2643,11 @@ mod menu_mode {
     pub(super) struct ActiveFlash {
         pub(super) session: crate::flash::Session,
         pub(super) tiles: crate::flash::RightTiles,
-        pub(super) return_on_end: FlashReturn,
     }
 
     impl ActiveFlash {
-        pub(super) fn new(
-            session: crate::flash::Session,
-            tiles: crate::flash::RightTiles,
-            return_on_end: FlashReturn,
-        ) -> Self {
-            ActiveFlash {
-                session,
-                tiles,
-                return_on_end,
-            }
+        pub(super) fn new(session: crate::flash::Session, tiles: crate::flash::RightTiles) -> Self {
+            ActiveFlash { session, tiles }
         }
     }
 
@@ -2944,14 +2925,12 @@ mod menu_mode {
             }
         }
 
-        pub(super) fn close_flash(&mut self) -> Option<FlashReturn> {
+        pub(super) fn close_flash(&mut self) -> bool {
             if matches!(self.mode, Mode::Flash(_)) {
-                let Mode::Flash(active) = std::mem::replace(&mut self.mode, Mode::Idle) else {
-                    unreachable!("matched an active flash mode");
-                };
-                Some(active.return_on_end)
+                self.mode = Mode::Idle;
+                true
             } else {
-                None
+                false
             }
         }
 
@@ -4456,8 +4435,8 @@ impl Sidebar {
         self.edit(|state| state.float_menu(context));
     }
 
-    pub fn open_flash(&mut self, tiles: &flash::RightTiles, return_on_end: FlashReturn) -> bool {
-        self.edit(|state| state.open_flash(tiles, return_on_end))
+    pub fn open_flash(&mut self, tiles: &flash::RightTiles) -> bool {
+        self.edit(|state| state.open_flash(tiles))
     }
 
     pub fn sync_flash(&mut self, tiles: &flash::RightTiles) {
@@ -4467,11 +4446,6 @@ impl Sidebar {
     #[must_use]
     pub fn flash(&self) -> Option<&flash::Session> {
         self.state().flash()
-    }
-
-    #[must_use]
-    pub fn flash_return(&self) -> Option<FlashReturn> {
-        self.state().flash_return()
     }
 
     #[must_use]
@@ -7127,7 +7101,7 @@ impl SidebarState {
             KeyCode::End => self.end(true),
             KeyCode::Left => self.fold(true, wall),
             KeyCode::Right => self.fold(false, wall),
-            KeyCode::Enter => return self.show_lit(wall),
+            KeyCode::Enter => return self.enter_lit(wall),
             KeyCode::Esc => return Asked::Nothing,
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
@@ -7799,7 +7773,9 @@ impl SidebarState {
             return Asked::Nothing;
         };
         let menu_afloat = self.modes.is_afloat();
+        let was_flash = self.modes.flash().is_some();
         if let Some(notice) = self.on_its_way(&work) {
+            self.end_mode();
             self.notify(Level::Info, notice);
             return self.shown_making_of(&work);
         }
@@ -7808,13 +7784,6 @@ impl SidebarState {
             Work::Linear(_) | Work::File(_) => None,
         };
         if let Some((on, place)) = checked_out {
-            if let Some(restore) = self.modes.close_flash() {
-                return Asked::FlashGo {
-                    on,
-                    place: Place::Worktree(place),
-                    restore,
-                };
-            }
             self.end_mode();
             return self.go_to(on, Place::Worktree(place), wall);
         }
@@ -7827,7 +7796,11 @@ impl SidebarState {
         let _ = self.modes.open_fresh(placed, |number| {
             InteractiveMenu::pull(number, context, work, harness)
         });
-        Asked::Nothing
+        if was_flash {
+            Asked::Take
+        } else {
+            Asked::Nothing
+        }
     }
 
     fn checked_out_worktree(
@@ -9085,7 +9058,7 @@ impl SidebarState {
             KeyCode::Up => self.step(-1),
             KeyCode::Home => self.end(false),
             KeyCode::End => self.end(true),
-            KeyCode::Enter => return self.show_lit(wall),
+            KeyCode::Enter => return self.enter_lit(wall),
             KeyCode::Esc => self.close_search(wall),
             KeyCode::Backspace => match self.modes.search_mut().map(Search::pop) {
                 Some(SearchPop::WasEmpty) => self.close_search(wall),
@@ -9115,10 +9088,6 @@ impl SidebarState {
 
     fn flash(&self) -> Option<&flash::Session> {
         self.modes.flash().map(|active| &active.session)
-    }
-
-    fn flash_return(&self) -> Option<FlashReturn> {
-        self.modes.flash().map(|active| active.return_on_end)
     }
 
     fn flash_bar_lines(&self, room: usize) -> usize {
@@ -9155,7 +9124,7 @@ impl SidebarState {
         Some(top..top + geometry.room)
     }
 
-    fn open_flash(&mut self, tiles: &flash::RightTiles, return_on_end: FlashReturn) -> bool {
+    fn open_flash(&mut self, tiles: &flash::RightTiles) -> bool {
         if !self.has_keys() || self.pressed() {
             return false;
         }
@@ -9171,9 +9140,8 @@ impl SidebarState {
         self.modes.enter(NonMenu::Flash(Box::new(ActiveFlash::new(
             session,
             tiles.clone(),
-            return_on_end,
         ))));
-        assert_eq!(self.flash_return(), Some(return_on_end));
+        assert!(self.flash().is_some(), "open_flash activates flash mode");
         true
     }
 
@@ -9189,7 +9157,7 @@ impl SidebarState {
         active.session.sync(targets);
     }
 
-    fn close_flash(&mut self) -> Option<FlashReturn> {
+    fn close_flash(&mut self) -> bool {
         self.modes.close_flash()
     }
 
@@ -9266,11 +9234,11 @@ impl SidebarState {
                 name: tile.title.clone(),
                 distance: 0,
                 tie: flash::TieOrder::Tile(tile_index),
-                land: flash::LandTarget::Tile {
+                land: flash::LandTarget::Focus(flash::FocusTarget::Tile {
                     on: tile.machine.clone(),
                     worktree: tile.worktree,
                     view: tile.view,
-                },
+                }),
             });
         }
         targets
@@ -9280,44 +9248,75 @@ impl SidebarState {
         let Some(active) = self.modes.flash_mut() else {
             return Asked::Nothing;
         };
-        let restore = active.return_on_end;
         match active.session.key(key) {
             flash::Outcome::Stay => Asked::Nothing,
             flash::Outcome::Cancel => {
                 self.end_mode();
-                Asked::FlashEnded(restore)
+                assert_eq!(
+                    self.holding(),
+                    Holding::Nothing,
+                    "cancelling flash clears sidebar holding"
+                );
+                assert!(
+                    self.flash().is_none(),
+                    "cancelling flash closes the flash session"
+                );
+                Asked::FlashCancelled
             }
-            flash::Outcome::Land { target, mode } => {
+            flash::Outcome::Land(land) => {
                 self.end_mode();
-                self.light_flash_target(&target);
-                match (mode, target) {
-                    (flash::LandMode::Open, flash::LandTarget::Project { on, project }) => {
+                assert_eq!(
+                    self.holding(),
+                    Holding::Nothing,
+                    "landing flash clears sidebar holding"
+                );
+                assert!(
+                    self.flash().is_none(),
+                    "landing flash closes the flash session"
+                );
+                match land {
+                    flash::Land::UnfoldProject { on, project } => {
+                        self.light_project_row(&on, project);
                         self.unfold(Fold::Project(&on, project), now);
-                        Asked::FlashEnded(restore)
+                        Asked::Take
                     }
-                    (flash::LandMode::Open, flash::LandTarget::Worktree { on, place }) => {
-                        Asked::FlashGo {
-                            on,
-                            place: Place::Worktree(place),
-                            restore,
-                        }
-                    }
-                    (flash::LandMode::Open, flash::LandTarget::SidebarView { on, place, .. }) => {
-                        Asked::FlashGo {
-                            on,
-                            place: Place::View(place),
-                            restore,
-                        }
-                    }
-                    (flash::LandMode::Open, flash::LandTarget::Tile { on, worktree, view }) => {
-                        Asked::FocusTile {
-                            on,
-                            worktree,
-                            view,
-                            restore,
-                        }
-                    }
-                    (flash::LandMode::Select, _) => Asked::FlashEnded(restore),
+                    flash::Land::Focus {
+                        target: flash::FocusTarget::Worktree { on, place },
+                        mode: flash::LandMode::Normal,
+                    } => Asked::Show {
+                        on,
+                        place: Place::Worktree(place),
+                    },
+                    flash::Land::Focus {
+                        target: flash::FocusTarget::SidebarView { on, place, .. },
+                        mode: flash::LandMode::Normal,
+                    } => Asked::Show {
+                        on,
+                        place: Place::View(place),
+                    },
+                    flash::Land::Focus {
+                        target: flash::FocusTarget::Worktree { on, place },
+                        mode: flash::LandMode::Insert,
+                    } => Asked::Go {
+                        on,
+                        place: Place::Worktree(place),
+                    },
+                    flash::Land::Focus {
+                        target: flash::FocusTarget::SidebarView { on, place, .. },
+                        mode: flash::LandMode::Insert,
+                    } => Asked::Go {
+                        on,
+                        place: Place::View(place),
+                    },
+                    flash::Land::Focus {
+                        target: flash::FocusTarget::Tile { on, worktree, view },
+                        mode,
+                    } => Asked::FocusTile {
+                        on,
+                        worktree,
+                        view,
+                        mode,
+                    },
                 }
             }
         }
@@ -9333,75 +9332,10 @@ impl SidebarState {
         })
     }
 
-    fn light_flash_target(&mut self, target: &flash::LandTarget) {
-        match target {
-            flash::LandTarget::Project { on, project } => {
-                if let Some(at) = self.project_row_of(on, *project) {
-                    assert!(self.stops(at), "a project row is a stop once flash ends");
-                    self.light(self.rows[at].spot());
-                }
-            }
-            flash::LandTarget::Worktree { on, place } => {
-                let spot = Spot::on(on, Place::Worktree(place.clone()));
-                if let Some(at) = self.row_of(&spot) {
-                    if self.stops(at) {
-                        self.light(spot);
-                    } else if let Some(stop) =
-                        (at..self.rows.len()).find(|index| self.stops(*index))
-                    {
-                        self.light(self.rows[stop].spot());
-                    }
-                }
-            }
-            flash::LandTarget::SidebarView { on, place, .. } => {
-                let spot = Spot::on(on, Place::View(place.clone()));
-                if let Some(at) = self.row_of(&spot) {
-                    if self.stops(at) {
-                        self.light(spot);
-                    } else if let Some(stop) =
-                        (at..self.rows.len()).find(|index| self.stops(*index))
-                    {
-                        self.light(self.rows[stop].spot());
-                    }
-                }
-            }
-            flash::LandTarget::Tile { on, worktree, view } => {
-                let view_row = self.rows.iter().position(|row| {
-                    matches!(
-                        row,
-                        Row::View {
-                            machine,
-                            view_id,
-                            ..
-                        } if machine == on && *view_id == *view
-                    )
-                });
-                if let Some(at) = view_row
-                    && self.stops(at)
-                {
-                    self.light(self.rows[at].spot());
-                    return;
-                }
-                let worktree_row = self.rows.iter().position(|row| {
-                    matches!(
-                        row,
-                        Row::Worktree {
-                            machine,
-                            place,
-                            ..
-                        } if machine == on && place.worktree == *worktree
-                    )
-                });
-                if let Some(at) = worktree_row {
-                    if self.stops(at) {
-                        self.light(self.rows[at].spot());
-                    } else if let Some(stop) =
-                        (at..self.rows.len()).find(|index| self.stops(*index))
-                    {
-                        self.light(self.rows[stop].spot());
-                    }
-                }
-            }
+    fn light_project_row(&mut self, on: &Machine, project: ProjectId) {
+        if let Some(at) = self.project_row_of(on, project) {
+            assert!(self.stops(at), "a project row is a stop once flash ends");
+            self.light(self.rows[at].spot());
         }
     }
 
@@ -9420,22 +9354,31 @@ impl SidebarState {
         }
     }
 
-    fn show_lit(&mut self, now: SystemTime) -> Asked {
+    fn enter_lit(&mut self, now: SystemTime) -> Asked {
         let Some(spot) = self.lit_spot().cloned() else {
             return Asked::Nothing;
         };
         if let Spot::Making(_, menu) = spot {
             self.close_search(now);
+            assert!(
+                !matches!(self.modes.mode(), Mode::Search(_)),
+                "Enter closes search before showing making"
+            );
             return Asked::ShowMaking {
                 menu,
-                focus: MakingFocus::KeepSidebar,
+                focus: MakingFocus::TakeRight,
             };
         }
         let Some((on, place)) = spot.placed() else {
             self.toggle(now);
             return Asked::Nothing;
         };
-        self.show(on, place, now)
+        let asked = self.go_to(on, place, now);
+        assert!(
+            !matches!(self.modes.mode(), Mode::Search(_)),
+            "Enter closes search before leaving sidebar"
+        );
+        asked
     }
 
     fn go_lit(&mut self, now: SystemTime) -> Asked {
@@ -9504,13 +9447,20 @@ impl SidebarState {
                     },
                 };
                 let _ = self.close_menu();
-                let _ = self.close_flash();
+                let closed_flash = self.close_flash();
                 self.unselect();
                 let at = Position::new(mouse.column, mouse.row);
                 self.set_moving(Moving::Down { at, on });
-                Asked::Nothing
+                if closed_flash {
+                    Asked::Take
+                } else {
+                    Asked::Nothing
+                }
             }
-            MouseEventKind::Down(_) => Asked::Take,
+            MouseEventKind::Down(_) => {
+                let _ = self.close_flash();
+                Asked::Take
+            }
             MouseEventKind::Drag(MouseButton::Left) => self.drag(mouse, area),
             MouseEventKind::Up(MouseButton::Left) => self.release(mouse, area, wall),
             MouseEventKind::Moved => {
@@ -10461,7 +10411,7 @@ impl SidebarState {
         if room < 3 || !self.has_keys() {
             return (lines, Spots::default());
         }
-        let (keys, spots) = menu::keyed(width, &[(Hint::Enter, "Show"), (Hint::Esc, "Close")]);
+        let (keys, spots) = menu::keyed(width, &[(Hint::Enter, "Go"), (Hint::Esc, "Close")]);
         let at = lines.len();
         lines.push(keys);
         (lines, spots.down(at))
@@ -10757,11 +10707,11 @@ fn flash_hint_line(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let esc_event = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let candidates: [&[(&str, &str, bool)]; 4] = [
         &[
-            ("a-z", " Go", false),
-            ("A-Z", " Select", false),
+            ("a-z", " Show", false),
+            ("A-Z", " Insert", false),
             ("Esc", " Close", true),
         ],
-        &[("a-z", " Go", false), ("Esc", " Close", true)],
+        &[("a-z", " Show", false), ("Esc", " Close", true)],
         &[("Esc", " Close", true)],
         &[("Esc", "", true)],
     ];
@@ -13218,7 +13168,7 @@ mod tests {
         let empty = Place::Session(listed("empty", 7));
         assert_eq!(lit_place(&sidebar), Some(empty.clone()));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(empty));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(empty));
         type_in(&mut sidebar, "jj");
         let worktree = WorktreeId::of(31).unwrap();
         let solo = project_row("solo", 8);
@@ -13226,7 +13176,7 @@ mod tests {
             project: solo,
             worktree,
         });
-        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(place));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(place));
     }
 
     #[test]
@@ -14238,7 +14188,7 @@ mod tests {
         }
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let z = Place::Session(listed("z", 40));
-        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(z));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(z));
     }
 
     #[test]
@@ -14249,7 +14199,7 @@ mod tests {
         type_in(&mut sidebar, "hh");
         let older = Place::Session(listed("older", 10));
         assert_eq!(lit_place(&sidebar), Some(older.clone()));
-        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(older));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(older));
         let lines = screen(&mut sidebar, false, 32, 7);
         assert!(lines[4].starts_with(" ▸ older"), "{lines:?}");
         assert_eq!(lines[5..7], ["", " ● newer"], "{lines:?}");
@@ -14500,7 +14450,7 @@ mod tests {
         let x = Place::Session(listed("x", 10));
         assert_eq!(click(&mut sidebar, 10, 4, area), show_here(x.clone()));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(x));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(x));
     }
 
     #[test]
@@ -17011,7 +16961,7 @@ mod tests {
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(
                 sidebar.key(&enter, moment(160_000)),
-                show_here(best),
+                go_here(best),
                 "{typed}"
             );
         }
@@ -17098,7 +17048,7 @@ mod tests {
             };
             let pix = tab_view_of("bipa", 10, 2, 3);
             let went = if close == Some(KeyCode::Enter) {
-                show_here(pix)
+                go_here(pix)
             } else {
                 Asked::Nothing
             };
@@ -17121,7 +17071,7 @@ mod tests {
         type_in(&mut sidebar, "/pix");
         let pix = tab_view_of("bipa", 1, 2, 3);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(pix.clone()));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(pix.clone()));
         sit(&mut sidebar, &pix);
         let rows = rows_shown(&mut sidebar);
         assert_eq!(
@@ -17140,7 +17090,7 @@ mod tests {
     fn what_is_typed_shows_where_the_keys_were() {
         let mut sidebar = searched();
         let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
-        let keys = " <ENTER> - Show, <ESC> - Close";
+        let keys = " <ENTER> - Go, <ESC> - Close";
         type_in(&mut sidebar, "/");
         let rule = format!("─ Search {}", "─".repeat(22));
         assert_eq!(search_shown(&mut sidebar), [rule.as_str(), " _", keys]);
@@ -21106,7 +21056,7 @@ mod tests {
         );
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let zed = Place::Session(listed("zed", 30));
-        assert_eq!(sidebar.key(&enter, moment(160_000)), show_here(zed));
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(zed));
         assert!(matches!(sidebar.modes.mode(), Mode::Idle));
     }
 
@@ -22028,7 +21978,7 @@ mod tests {
             state.rebuild(now.system);
         });
 
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         let session = sidebar.flash().expect("flash session is active");
         let here_id = flash::TargetId::Project(Machine::Local, here_main);
         let far_id = flash::TargetId::Project(far.clone(), far_main);
@@ -22039,10 +21989,7 @@ mod tests {
         let Some(flash::Badge::One(far_key)) = session.label_of(&far_id) else {
             panic!("the far folded main gets its own single-letter label");
         };
-        assert_eq!(
-            sidebar.key(&char(far_key.as_char()), now),
-            Asked::FlashEnded(FlashReturn::Keep)
-        );
+        assert_eq!(sidebar.key(&char(far_key.as_char()), now), Asked::Take);
 
         assert!(
             !sidebar.folds.contains(Fold::Project(&far, far_main)),
@@ -22324,12 +22271,16 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "Gkk");
         let fix = view_of("main", 20, 1);
-        let there = Asked::Show {
+        let go_there = Asked::Go {
+            on: Machine::Remote(nixos()),
+            place: fix.clone(),
+        };
+        let show_there = Asked::Show {
             on: Machine::Remote(nixos()),
             place: fix,
         };
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(sidebar.key(&enter, moment(160_000)), there);
+        assert_eq!(sidebar.key(&enter, moment(160_000)), go_there);
         type_in(&mut sidebar, " t");
         let on = Machine::Remote(nixos());
         let dir = directory("/w/b");
@@ -22366,7 +22317,7 @@ mod tests {
 
         let lines = screen(&mut sidebar, true, area.width, area.height);
         assert_eq!(lines[12], "  •✓ \u{ec82} fix                  1m");
-        assert_eq!(click(&mut sidebar, 10, 12, area), there);
+        assert_eq!(click(&mut sidebar, 10, 12, area), show_there);
 
         type_in(&mut sidebar, "u");
         let lines = screen(&mut sidebar, true, area.width, area.height);
@@ -24348,7 +24299,7 @@ mod tests {
             sidebar.key(&enter, moment(160_000)),
             Asked::ShowMaking {
                 menu,
-                focus: MakingFocus::KeepSidebar,
+                focus: MakingFocus::TakeRight,
             }
         );
 
@@ -25448,7 +25399,7 @@ mod tests {
         });
 
         assert_eq!(sidebar.key(&char('s'), now), Asked::Flash);
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         assert_eq!(sidebar.holding(), Holding::Flash);
 
         let claude_id = flash::TargetId::View(Machine::Local, view_id_in(1, 1));
@@ -25485,17 +25436,19 @@ mod tests {
             KeyCode::Char(fish_key.as_char().to_ascii_uppercase()),
             KeyModifiers::SHIFT,
         );
-        assert_eq!(
-            sidebar.key(&upper, now),
-            Asked::FlashEnded(FlashReturn::Keep)
+        assert!(
+            matches!(
+                sidebar.key(&upper, now),
+                Asked::Go {
+                    on: Machine::Local,
+                    place: Place::View(place),
+                } if place.view() == ViewKey::of(terminal_key(1, 2))
+            ),
+            "uppercase label goes straight into Insert"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
-        assert!(
-            matches!(sidebar.lit_spot(), Some(Spot::Local(Place::View(place))) if place.view() == ViewKey::of(terminal_key(1, 2))),
-            "uppercase label moves sidebar selection without opening"
-        );
 
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         let session = sidebar.flash().expect("flash reopened");
         let Some(flash::Badge::One(claude_key)) = session.label_of(&claude_id) else {
             panic!("claude row gets a single-letter label");
@@ -25503,19 +25456,63 @@ mod tests {
         assert!(
             matches!(
                 sidebar.key(&char(claude_key.as_char()), now),
-                Asked::FlashGo {
+                Asked::Show {
                     on: Machine::Local,
                     place: Place::View(place),
-                    restore: FlashReturn::Keep,
                 } if place.view() == ViewKey::of(terminal_key(1, 1))
             ),
-            "lowercase label opens the view like Enter"
+            "lowercase label shows the view and keeps focus in the sidebar"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
+
+        let hidden_tiles = flash::RightTiles::try_from_vec(vec![flash::RightTile {
+            machine: Machine::Local,
+            worktree: docs_worktree,
+            view: docs_view,
+            title: "docs-shell".to_owned(),
+        }])
+        .unwrap();
+        assert!(sidebar.open_flash(&hidden_tiles));
+        let Some(flash::Badge::One(tile_key)) = sidebar.flash().unwrap().label_of(&docs_view_id)
+        else {
+            panic!("folded view shown as a right tile gets a single-letter label");
+        };
+        assert_eq!(
+            sidebar.key(&char(tile_key.as_char()), now),
+            Asked::FocusTile {
+                on: Machine::Local,
+                worktree: docs_worktree,
+                view: docs_view,
+                mode: flash::LandMode::Normal,
+            },
+            "plain label on a right tile focuses it in Normal"
+        );
+
+        assert!(sidebar.open_flash(&hidden_tiles));
+        let Some(flash::Badge::One(tile_key)) = sidebar.flash().unwrap().label_of(&docs_view_id)
+        else {
+            panic!("folded view shown as a right tile keeps a single-letter label");
+        };
+        assert_eq!(
+            sidebar.key(
+                &KeyEvent::new(
+                    KeyCode::Char(tile_key.as_char().to_ascii_uppercase()),
+                    KeyModifiers::SHIFT,
+                ),
+                now,
+            ),
+            Asked::FocusTile {
+                on: Machine::Local,
+                worktree: docs_worktree,
+                view: docs_view,
+                mode: flash::LandMode::Insert,
+            },
+            "shifted label on a right tile focuses it in Insert"
+        );
     }
 
     #[test]
-    fn flash_labels_a_folded_project_that_selects_shifted_and_unfolds_plain() {
+    fn flash_labels_a_folded_project_and_unfolds_it_plain_or_shifted() {
         let now = moment(160_000);
         let main = session("lune", 1, vec![view(1, 0, "/w/lune", "claude")]);
         let other = session("docs", 2, vec![view(2, 0, "/w/docs", "shell")]);
@@ -25536,7 +25533,7 @@ mod tests {
             )
         };
 
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         let session = sidebar.flash().expect("flash session is active");
         let Some(flash::Badge::One(docs_key)) = session.label_of(&docs_id) else {
             panic!("a folded project row gets a single-letter label");
@@ -25564,10 +25561,10 @@ mod tests {
         );
         assert_eq!(
             sidebar.key(&KeyEvent::from(KeyCode::Esc), now),
-            Asked::FlashEnded(FlashReturn::Keep)
+            Asked::FlashCancelled
         );
 
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         let Some(flash::Badge::One(docs_key)) = sidebar.flash().unwrap().label_of(&docs_id) else {
             panic!("the folded project keeps a single-letter label");
         };
@@ -25575,31 +25572,31 @@ mod tests {
             KeyCode::Char(docs_key.as_char().to_ascii_uppercase()),
             KeyModifiers::SHIFT,
         );
-        assert_eq!(
-            sidebar.key(&upper, now),
-            Asked::FlashEnded(FlashReturn::Keep)
-        );
+        assert_eq!(sidebar.key(&upper, now), Asked::Take);
         assert!(
             on_docs(&sidebar),
             "a shifted label moves to the project row"
         );
-        assert!(folded(&sidebar, "docs"), "a shifted label leaves it folded");
+        assert!(
+            !folded(&sidebar, "docs"),
+            "a shifted label also unfolds the folded project"
+        );
 
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        fold(&mut sidebar, "docs");
+        sidebar.edit(|state| state.rebuild(now.system));
+
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         let Some(flash::Badge::One(docs_key)) = sidebar.flash().unwrap().label_of(&docs_id) else {
             panic!("the folded project keeps a single-letter label");
         };
-        assert_eq!(
-            sidebar.key(&char(docs_key.as_char()), now),
-            Asked::FlashEnded(FlashReturn::Keep)
-        );
+        assert_eq!(sidebar.key(&char(docs_key.as_char()), now), Asked::Take);
         assert!(
             !folded(&sidebar, "docs"),
             "a plain label unfolds the project"
         );
         assert!(on_docs(&sidebar), "a plain label moves to the project row");
 
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         let session = sidebar.flash().unwrap();
         assert!(
             session.label_of(&docs_id).is_none(),
@@ -25632,7 +25629,7 @@ mod tests {
             })
             .expect("claude row drawn before flash");
 
-        assert!(sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep));
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
         let after = drawn(&mut sidebar, true, 34, 14);
         let label_column_after = (0..14)
             .find_map(|y| {
@@ -25657,7 +25654,7 @@ mod tests {
         sidebar.place(Rect::new(0, 0, 34, 14));
         sidebar.focus(Keys::Terminal, now.system);
         assert!(
-            !sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Keep),
+            !sidebar.open_flash(&flash::RightTiles::empty()),
             "flash does not open when sidebar does not hold keys"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
@@ -25665,7 +25662,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, now.system);
         sidebar.collapse(Rect::new(0, 0, COLLAPSED, 14));
         assert!(
-            !sidebar.open_flash(&flash::RightTiles::empty(), FlashReturn::Collapse),
+            !sidebar.open_flash(&flash::RightTiles::empty()),
             "flash does not open while viewport is collapsed"
         );
         assert_eq!(sidebar.holding(), Holding::Nothing);
@@ -25691,7 +25688,7 @@ mod tests {
             title: "0row-30".to_owned(),
         }])
         .unwrap();
-        assert!(sidebar.open_flash(&tiles, FlashReturn::Keep));
+        assert!(sidebar.open_flash(&tiles));
 
         let far_id = flash::TargetId::View(Machine::Local, far_view);
         assert!(
@@ -25704,7 +25701,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_shows_while_i_and_a_go_into_placed_rows_and_preserve_za_and_machine_fold() {
+    fn enter_i_and_a_go_into_placed_rows_and_preserve_za_and_machine_fold() {
         let mut sidebar = two_worktrees();
         let now = moment(160_000);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -25716,7 +25713,7 @@ mod tests {
         let fix_view = Place::View(ViewPlace::new(lune_worktree(31), ViewKey::terminal(1)));
 
         sidebar.light(Spot::Local(fix_worktree.clone()));
-        assert_eq!(sidebar.key(&enter, now), show_here(fix_worktree.clone()));
+        assert_eq!(sidebar.key(&enter, now), go_here(fix_worktree.clone()));
         assert_eq!(sidebar.key(&press('i'), now), go_here(fix_worktree.clone()));
         assert_eq!(sidebar.key(&press('a'), now), go_here(fix_worktree.clone()));
         assert_eq!(sidebar.key(&repeat('i'), now), Asked::Nothing);
@@ -25732,7 +25729,7 @@ mod tests {
         assert!(!sidebar.folds.contains(worktree_fold));
 
         sidebar.light(Spot::Local(fix_view.clone()));
-        assert_eq!(sidebar.key(&enter, now), show_here(fix_view.clone()));
+        assert_eq!(sidebar.key(&enter, now), go_here(fix_view.clone()));
         assert_eq!(sidebar.key(&press('i'), now), go_here(fix_view.clone()));
         assert_eq!(sidebar.key(&press('a'), now), go_here(fix_view));
 

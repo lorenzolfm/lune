@@ -118,11 +118,7 @@ pub enum TargetId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LandTarget {
-    Project {
-        on: Machine,
-        project: ProjectId,
-    },
+pub enum FocusTarget {
     Worktree {
         on: Machine,
         place: WorktreePlace,
@@ -139,15 +135,36 @@ pub enum LandTarget {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LandTarget {
+    Project { on: Machine, project: ProjectId },
+    Focus(FocusTarget),
+}
+
 impl LandTarget {
     #[must_use]
     pub fn id(&self) -> TargetId {
         match self {
             LandTarget::Project { on, project } => TargetId::Project(on.clone(), *project),
-            LandTarget::Worktree { on, place } => TargetId::Worktree(on.clone(), place.worktree),
-            LandTarget::SidebarView { on, view, .. } | LandTarget::Tile { on, view, .. } => {
-                TargetId::View(on.clone(), *view)
+            LandTarget::Focus(FocusTarget::Worktree { on, place }) => {
+                TargetId::Worktree(on.clone(), place.worktree)
             }
+            LandTarget::Focus(
+                FocusTarget::SidebarView { on, view, .. } | FocusTarget::Tile { on, view, .. },
+            ) => TargetId::View(on.clone(), *view),
+        }
+    }
+
+    fn land(&self, mode: LandMode) -> Land {
+        match self {
+            LandTarget::Project { on, project } => Land::UnfoldProject {
+                on: on.clone(),
+                project: *project,
+            },
+            LandTarget::Focus(target) => Land::Focus {
+                target: target.clone(),
+                mode,
+            },
         }
     }
 }
@@ -309,28 +326,34 @@ pub struct TileBadgeArea {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LandMode {
-    Open,
-    Select,
+    Normal,
+    Insert,
 }
 
 impl LandMode {
     const fn from_shifted(shifted: bool) -> Self {
-        if shifted { Self::Select } else { Self::Open }
+        if shifted { Self::Insert } else { Self::Normal }
     }
 
     const fn or_shifted(self, shifted: bool) -> Self {
         match (self, shifted) {
-            (Self::Select, _) | (_, true) => Self::Select,
-            (Self::Open, false) => Self::Open,
+            (Self::Insert, _) | (_, true) => Self::Insert,
+            (Self::Normal, false) => Self::Normal,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Land {
+    UnfoldProject { on: Machine, project: ProjectId },
+    Focus { target: FocusTarget, mode: LandMode },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Stay,
     Cancel,
-    Land { target: LandTarget, mode: LandMode },
+    Land(Land),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -522,7 +545,9 @@ impl Session {
         match key.code {
             KeyCode::Esc => Outcome::Cancel,
             KeyCode::Backspace => self.backspace(),
-            KeyCode::Enter => self.enter(),
+            KeyCode::Enter => self.enter(LandMode::from_shifted(
+                key.modifiers.contains(KeyModifiers::SHIFT),
+            )),
             KeyCode::Char(letter) => self.typed_char(letter, key.modifiers),
             _ => Outcome::Stay,
         }
@@ -563,7 +588,7 @@ impl Session {
         Outcome::Stay
     }
 
-    fn enter(&self) -> Outcome {
+    fn enter(&self, mode: LandMode) -> Outcome {
         if self.prefix.is_some() {
             return Outcome::Stay;
         }
@@ -574,10 +599,7 @@ impl Session {
         else {
             return Outcome::Stay;
         };
-        Outcome::Land {
-            target: entry.target.land.clone(),
-            mode: LandMode::Open,
-        }
+        Outcome::Land(entry.target.land.land(mode))
     }
 
     fn typed_char(&mut self, letter: char, modifiers: KeyModifiers) -> Outcome {
@@ -597,10 +619,7 @@ impl Session {
                 )
             });
             return match found {
-                Some(entry) => Outcome::Land {
-                    target: entry.target.land.clone(),
-                    mode,
-                },
+                Some(entry) => Outcome::Land(entry.target.land.land(mode)),
                 None => Outcome::Stay,
             };
         }
@@ -615,10 +634,7 @@ impl Session {
                     } if label_letter == key_letter
                 )
             }) {
-                return Outcome::Land {
-                    target: entry.target.land.clone(),
-                    mode: LandMode::from_shifted(shifted),
-                };
+                return Outcome::Land(entry.target.land.land(LandMode::from_shifted(shifted)));
             }
             let has_prefix = self.entries.iter().any(|entry| {
                 matches!(
@@ -1161,11 +1177,11 @@ mod tests {
             name: name.to_owned(),
             distance,
             tie: TieOrder::Below(tie),
-            land: LandTarget::Tile {
+            land: LandTarget::Focus(FocusTarget::Tile {
                 on: Machine::Local,
                 worktree,
                 view,
-            },
+            }),
         }
     }
 
@@ -1338,25 +1354,41 @@ mod tests {
     }
 
     #[test]
-    fn lowercase_opens_and_uppercase_selects() {
+    fn lowercase_shows_and_uppercase_inserts() {
         let targets = vec![tile_target(1, "main", 0, 0), tile_target(2, "claude", 1, 1)];
-        let mut open_session = Session::open(list(targets.clone()));
+        let mut show_session = Session::open(list(targets.clone()));
         assert_eq!(
-            open_session.key(&key('a')),
-            Outcome::Land {
-                target: targets[0].land.clone(),
-                mode: LandMode::Open,
-            }
+            show_session.key(&key('a')),
+            Outcome::Land(targets[0].land.land(LandMode::Normal))
         );
 
-        let mut select_session = Session::open(list(targets.clone()));
+        let mut insert_session = Session::open(list(targets.clone()));
         assert_eq!(
-            select_session.key(&shifted_key('S')),
-            Outcome::Land {
-                target: targets[1].land.clone(),
-                mode: LandMode::Select,
-            }
+            insert_session.key(&shifted_key('S')),
+            Outcome::Land(targets[1].land.land(LandMode::Insert))
         );
+    }
+
+    #[test]
+    fn folded_project_lands_as_unfold_for_plain_and_shifted_labels() {
+        let project = ProjectId::of(7).unwrap();
+        let target = Target {
+            name: "docs".to_owned(),
+            distance: 0,
+            tie: TieOrder::Below(0),
+            land: LandTarget::Project {
+                on: Machine::Local,
+                project,
+            },
+        };
+        let expected = Outcome::Land(Land::UnfoldProject {
+            on: Machine::Local,
+            project,
+        });
+        let mut plain = Session::open(list(vec![target.clone()]));
+        assert_eq!(plain.key(&key('a')), expected);
+        let mut shifted = Session::open(list(vec![target]));
+        assert_eq!(shifted.key(&shifted_key('A')), expected);
     }
 
     #[test]
@@ -1392,10 +1424,7 @@ mod tests {
         );
         assert_eq!(
             session.key(&key(second.as_char())),
-            Outcome::Land {
-                target: targets[25].land.clone(),
-                mode: LandMode::Select,
-            }
+            Outcome::Land(targets[25].land.land(LandMode::Insert))
         );
     }
 
@@ -1438,10 +1467,11 @@ mod tests {
         assert_eq!(session.key(&key('c')), Outcome::Stay);
         assert_eq!(
             session.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Outcome::Land {
-                target: targets[1].land.clone(),
-                mode: LandMode::Open,
-            }
+            Outcome::Land(targets[1].land.land(LandMode::Normal))
+        );
+        assert_eq!(
+            session.key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Outcome::Land(targets[1].land.land(LandMode::Insert))
         );
     }
 
