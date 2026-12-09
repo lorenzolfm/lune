@@ -963,7 +963,13 @@ impl Awaiting {
     }
 
     fn sleeps(&self, terminal: TerminalViewId) -> bool {
-        self.sleeping.values().any(|it| it.terminal == terminal)
+        self.going_to_sleep(terminal).is_some()
+    }
+
+    fn going_to_sleep(&self, terminal: TerminalViewId) -> Option<&Asleep> {
+        let mut putting = self.sleeping.values();
+        let putting = putting.find(|it| it.terminal == terminal);
+        putting.map(|it| &it.asleep)
     }
 
     fn sleeping_mut(&mut self, terminal: TerminalViewId) -> Option<&mut PuttingToSleep> {
@@ -6014,7 +6020,8 @@ impl Layouts {
             &self.known,
             &self.listed,
             &self.sleep_store,
-            |terminal| self.awaiting.sleeps(terminal),
+            &self.awaiting,
+            &self.restore_round,
             self.looked,
         );
     }
@@ -6371,9 +6378,13 @@ fn tell_core_terminals(
     known: &BTreeMap<TerminalViewId, Known>,
     listed: &BTreeMap<TerminalKey, server::Terminal>,
     sleep_store: &SleepStore,
-    putting_to_sleep: impl Fn(TerminalViewId) -> bool,
+    awaiting: &Awaiting,
+    restore_round: &BTreeSet<TerminalViewId>,
     looked: bool,
 ) {
+    let settling = |terminal: TerminalViewId| {
+        awaiting.makes(terminal) || awaiting.sleeps(terminal) || restore_round.contains(&terminal)
+    };
     let located = |(_, terminal): (WorktreeRef<'_>, &Terminal)| {
         let id = terminal.id();
         let located = match known.get(&id) {
@@ -6387,9 +6398,12 @@ fn tell_core_terminals(
                     None => Shown::unlisted(known.key),
                 })
             }
-            None => match sleep_store.get(id.view()) {
+            None => match sleep_store
+                .get(id.view())
+                .or_else(|| awaiting.going_to_sleep(id))
+            {
                 Some(asleep) => Located::Sleeping(asleep.clone()),
-                None if looked && !putting_to_sleep(id) => Located::Lost,
+                None if looked && !settling(id) => Located::Lost,
                 None => Located::Looking,
             },
         };
@@ -7690,6 +7704,98 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_going_to_sleep_reads_asleep_and_one_waking_is_looked_for() {
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let dir = Dir::parse("/w/lune").unwrap();
+        let main = Subfolder::parse("main").unwrap();
+        let subfolders = Listed::of(BTreeSet::from([main.clone()])).unwrap();
+        let (projects, made) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_clone(dir.clone(), subfolders.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("project made")
+        };
+        let (projects, _) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(dir, subfolders, Some(main)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let terminal = projects.terminals().next().unwrap().1.id();
+        let key = TerminalKey {
+            id: 1.try_into().unwrap(),
+            made: OwnMade::from_nanos(5),
+        };
+        let (core, commands) = mpsc::sync_channel(8);
+        let sleep_store = SleepStore::in_memory();
+        let located = |awaiting: &Awaiting, restore_round: &BTreeSet<TerminalViewId>| {
+            tell_core_terminals(
+                &core,
+                &mut None,
+                &mut Troubles::default(),
+                &projects,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &sleep_store,
+                awaiting,
+                restore_round,
+                true,
+            );
+            let Ok(Core::Terminals(told)) = commands.try_recv() else {
+                panic!("the core hears the terminals");
+            };
+            told[&terminal.view()].clone()
+        };
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        let (mut calls, _hold) = Calls::dry();
+        let mut putting = Awaiting::default();
+        putting.sleeping.insert(
+            calls.sleep(key).unwrap(),
+            PuttingToSleep {
+                terminal,
+                key,
+                asleep: asleep.clone(),
+                then: AfterSleep::StayAsleep,
+            },
+        );
+        assert_eq!(
+            located(&putting, &BTreeSet::new()),
+            Located::Sleeping(asleep),
+            "a view going to sleep reads asleep at once, so no frame drops it"
+        );
+        assert_eq!(
+            located(&Awaiting::default(), &BTreeSet::from([terminal])),
+            Located::Looking,
+            "a view waiting to wake is looked for, not lost"
+        );
+        assert_eq!(
+            located(&Awaiting::default(), &BTreeSet::new()),
+            Located::Lost
+        );
+    }
+
+    #[test]
     fn a_terminal_whose_title_only_cycles_spinner_glyphs_sends_no_core_terminals() {
         let mut next = 0u64;
         let mut fresh = || {
@@ -7783,7 +7889,8 @@ mod tests {
                 &known,
                 listed,
                 &sleep_store,
-                |_| false,
+                &Awaiting::default(),
+                &BTreeSet::new(),
                 true,
             );
             commands.try_recv().ok()

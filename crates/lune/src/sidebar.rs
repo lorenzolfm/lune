@@ -1214,6 +1214,7 @@ enum Row {
     Sleeping {
         machine: Machine,
         place: SleepingPlace,
+        rest: Rest,
         icon: &'static str,
         label: String,
         since: SystemTime,
@@ -1467,6 +1468,33 @@ impl Row {
         }
     }
 
+    fn view_in_worktree(&self) -> Option<(&Machine, ProjectId, WorktreeId, ViewId)> {
+        match self {
+            Row::View {
+                machine,
+                place,
+                view_id,
+                ..
+            } => {
+                let worktree = place.worktree();
+                Some((machine, worktree.project.id(), worktree.worktree, *view_id))
+            }
+            Row::Sleeping { machine, place, .. } => {
+                let worktree = &place.worktree;
+                Some((
+                    machine,
+                    worktree.project.id(),
+                    worktree.worktree,
+                    place.view,
+                ))
+            }
+            Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::Making { .. } => None,
+        }
+    }
+
     fn is_spot(&self, spot: &Spot) -> bool {
         match self {
             Row::Machine { machine, .. } => {
@@ -1684,7 +1712,10 @@ enum KnownTerminal {
 }
 
 impl KnownTerminal {
-    fn of(terminal: &rows::Terminal) -> Self {
+    fn of<'a>(
+        terminal: &rows::Terminal,
+        was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
+    ) -> Self {
         match &terminal.found {
             rows::Found::Running {
                 key,
@@ -1734,8 +1765,19 @@ impl KnownTerminal {
                 harness: *harness,
                 topic: topic.clone(),
                 since: *since,
+                rest: Rest::Asleep,
             }),
-            rows::Found::Lost | rows::Found::Looking => KnownTerminal::Unfound(terminal.id),
+            rows::Found::Looking => match was_asleep(terminal.id) {
+                Some(was) => {
+                    assert_eq!(was.id, terminal.id, "a view wakes under its own id");
+                    KnownTerminal::Sleeping(SleepingTerminal {
+                        rest: Rest::Waking,
+                        ..was.clone()
+                    })
+                }
+                None => KnownTerminal::Unfound(terminal.id),
+            },
+            rows::Found::Lost => KnownTerminal::Unfound(terminal.id),
         }
     }
 
@@ -1769,6 +1811,22 @@ struct SleepingTerminal {
     harness: lune_domain::agent::Harness,
     topic: Option<Said>,
     since: SystemTime,
+    rest: Rest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rest {
+    Asleep,
+    Waking,
+}
+
+impl Rest {
+    fn mark(self) -> Mark {
+        match self {
+            Rest::Asleep => Mark::Sleeping,
+            Rest::Waking => Mark::Busy,
+        }
+    }
 }
 
 impl SleepingTerminal {
@@ -1792,7 +1850,13 @@ struct FoundTerminal {
 }
 
 impl Known {
-    fn of(said: &rows::Project) -> Known {
+    fn of(said: &rows::Project, before: &[Known]) -> Known {
+        let was = before.iter().find(|known| known.project.id() == said.id);
+        let was_asleep = |id: ViewId| {
+            let worktrees = was.map_or_default(Known::worktrees).iter();
+            let mut sleeping = worktrees.flat_map(KnownWorktree::sleeping);
+            sleeping.find(|sleeping| sleeping.id == id)
+        };
         let listed = Listed {
             name: said.name.clone(),
             kept: ledger::Session::Project(said.id),
@@ -1807,7 +1871,11 @@ impl Known {
             folder: worktree.folder.clone(),
             seen: worktree.seen,
             used: worktree.used,
-            terminals: worktree.terminals.iter().map(KnownTerminal::of).collect(),
+            terminals: worktree
+                .terminals
+                .iter()
+                .map(|terminal| KnownTerminal::of(terminal, was_asleep))
+                .collect(),
             arranged: worktree.arranged,
             flow: worktree.flow.clone(),
         };
@@ -2140,7 +2208,7 @@ fn permutes<I: Ord + Copy>(kept: &[I], order: &[I]) -> bool {
     kept == order
 }
 
-fn shelved(machine: Machine, projects: Option<&api::Projects>) -> Shelf {
+fn shelved(machine: Machine, projects: Option<&api::Projects>, before: &[Known]) -> Shelf {
     let Some(api::projects::Held::Kept(kept)) = projects.and_then(|it| it.held.as_ref()) else {
         return Shelf {
             machine,
@@ -2154,7 +2222,7 @@ fn shelved(machine: Machine, projects: Option<&api::Projects>) -> Shelf {
                 kept.projects.len(),
                 "a listing read is read whole"
             );
-            Shelving::Kept(listed.iter().map(Known::of).collect())
+            Shelving::Kept(listed.iter().map(|said| Known::of(said, before)).collect())
         }
         Err(why) => Shelving::Refused(why),
     };
@@ -2177,8 +2245,9 @@ fn wanted<I: PartialEq + Copy>(all: &[I], listed: &[I]) -> Vec<I> {
     all.iter().map(|id| slot(id, &mut slots)).collect()
 }
 
-fn shelves(host: &Host) -> Vec<Shelf> {
-    let mut shelves = vec![shelved(Machine::Local, host.projects.as_ref())];
+fn shelves(host: &Host, before: &[Shelf]) -> Vec<Shelf> {
+    let here = shelf(before, &Machine::Local);
+    let mut shelves = vec![shelved(Machine::Local, host.projects.as_ref(), here)];
     for (remote, destination) in host.remotes.iter().zip(machines::named_once(&host.remotes)) {
         let Some(destination) = destination else {
             continue;
@@ -2188,7 +2257,9 @@ fn shelves(host: &Host) -> Vec<Shelf> {
             Some(Reached::Unreached(unreached)) => unreached.projects.as_ref(),
             Some(Reached::Reaching(()) | Reached::Here(())) | None => None,
         };
-        shelves.push(shelved(Machine::Remote(destination), projects));
+        let machine = Machine::Remote(destination);
+        let there = shelf(before, &machine);
+        shelves.push(shelved(machine, projects, there));
     }
     shelves
 }
@@ -4778,7 +4849,7 @@ impl SidebarState {
 
     fn shelve(&mut self, host: &Host) {
         self.live_lists = None;
-        self.shelves = shelves(host);
+        self.shelves = shelves(host, &self.shelves);
         let shelves = &mut self.shelves;
         self.unheard.retain(|unheard| {
             let on = shelves.iter().find(|shelf| shelf.machine == unheard.on);
@@ -5256,6 +5327,7 @@ impl SidebarState {
                 Row::Sleeping {
                     machine,
                     place,
+                    rest,
                     label,
                     since,
                     ..
@@ -5278,7 +5350,7 @@ impl SidebarState {
                     );
                     worktree.views.push(tray::View {
                         id: place.view,
-                        mark: Some(Mark::Sleeping.glyph(SpinnerFrame::REST).0),
+                        mark: Some(rest.mark().glyph(SpinnerFrame::REST).0),
                         new: false,
                         label: label.clone(),
                         age: Some(age(*since, wall)),
@@ -6185,84 +6257,102 @@ impl SidebarState {
                             .and_then(|finder| finder.worktree(&worktree.name, branch, dir))
                             .unzip();
                         let mut shown = Vec::with_capacity(worktree.terminals.len());
-                        let listing = by_view.into_iter().filter(|_| !worktree_folded);
-                        for Shows {
-                            terminal,
-                            marked,
-                            label,
-                            unread,
-                        } in listing
-                        {
-                            let command = terminal.command.as_deref();
-                            let program = agent(terminal)
-                                .and_then(|agent| icons::agent(agent.runs_in()))
-                                .or_else(|| command.and_then(icons::program));
-                            let dir = terminal.cwd.as_str();
-                            let (found, hits) = finder
-                                .as_ref()
-                                .and_then(|finder| finder.view(&label, None, &worktree.name, dir))
-                                .unzip();
-                            if finder.is_some()
-                                && found.is_none()
-                                && worktree_found.is_none()
-                                && named.is_none()
-                            {
-                                continue;
-                            }
-                            let place = ViewPlace::of(&worktree.place, ViewKey::of(terminal.key));
-                            let here = on && here_view.as_ref() == Some(&place);
-                            let icon = program.and_then(icons::of);
-                            let found = found
-                                .map(|fit| (Spot::on(&machine, Place::View(place.clone())), fit));
-                            let (machine, view_id) = (machine.clone(), terminal.id);
-                            let row = Row::View {
-                                machine,
-                                place,
-                                view_id,
-                                here,
-                                unread,
-                                marked,
-                                icon,
-                                label,
-                                hits: hits.unwrap_or_default(),
-                            };
-                            shown.push((row, found));
-                        }
-                        if !worktree_folded {
-                            for sleeping in worktree.sleeping() {
-                                let label = sleeping.label();
-                                let dir = sleeping.cwd.as_str();
-                                let (found, hits) = finder
-                                    .as_ref()
-                                    .and_then(|finder| {
-                                        finder.view(&label, None, &worktree.name, dir)
-                                    })
-                                    .unzip();
-                                if finder.is_some()
-                                    && found.is_none()
-                                    && worktree_found.is_none()
-                                    && named.is_none()
-                                {
-                                    continue;
+                        let mut by_view = by_view.into_iter();
+                        let terminals = worktree.terminals.iter();
+                        for known in terminals.filter(|_| !worktree_folded) {
+                            match known {
+                                KnownTerminal::Found(live) => {
+                                    let next = by_view.next();
+                                    let Shows {
+                                        terminal,
+                                        marked,
+                                        label,
+                                        unread,
+                                    } = next.expect("each live view has what it shows");
+                                    assert_eq!(
+                                        terminal.id, live.id,
+                                        "live views show in their stored order"
+                                    );
+                                    let command = terminal.command.as_deref();
+                                    let program = agent(terminal)
+                                        .and_then(|agent| icons::agent(agent.runs_in()))
+                                        .or_else(|| command.and_then(icons::program));
+                                    let dir = terminal.cwd.as_str();
+                                    let (found, hits) = finder
+                                        .as_ref()
+                                        .and_then(|finder| {
+                                            finder.view(&label, None, &worktree.name, dir)
+                                        })
+                                        .unzip();
+                                    if finder.is_some()
+                                        && found.is_none()
+                                        && worktree_found.is_none()
+                                        && named.is_none()
+                                    {
+                                        continue;
+                                    }
+                                    let place =
+                                        ViewPlace::of(&worktree.place, ViewKey::of(terminal.key));
+                                    let here = on && here_view.as_ref() == Some(&place);
+                                    let icon = program.and_then(icons::of);
+                                    let found = found.map(|fit| {
+                                        (Spot::on(&machine, Place::View(place.clone())), fit)
+                                    });
+                                    let (machine, view_id) = (machine.clone(), terminal.id);
+                                    let row = Row::View {
+                                        machine,
+                                        place,
+                                        view_id,
+                                        here,
+                                        unread,
+                                        marked,
+                                        icon,
+                                        label,
+                                        hits: hits.unwrap_or_default(),
+                                    };
+                                    shown.push((row, found));
                                 }
-                                let place = SleepingPlace {
-                                    worktree: worktree.place.clone(),
-                                    view: sleeping.id,
-                                };
-                                let found = found.map(|fit| {
-                                    (Spot::on(&machine, Place::Sleeping(place.clone())), fit)
-                                });
-                                let row = Row::Sleeping {
-                                    machine: machine.clone(),
-                                    place,
-                                    icon: icons::harness(sleeping.harness),
-                                    label,
-                                    since: sleeping.since,
-                                    hits: hits.unwrap_or_default(),
-                                };
-                                shown.push((row, found));
+                                KnownTerminal::Sleeping(sleeping) => {
+                                    let label = sleeping.label();
+                                    let dir = sleeping.cwd.as_str();
+                                    let (found, hits) = finder
+                                        .as_ref()
+                                        .and_then(|finder| {
+                                            finder.view(&label, None, &worktree.name, dir)
+                                        })
+                                        .unzip();
+                                    if finder.is_some()
+                                        && found.is_none()
+                                        && worktree_found.is_none()
+                                        && named.is_none()
+                                    {
+                                        continue;
+                                    }
+                                    let place = SleepingPlace {
+                                        worktree: worktree.place.clone(),
+                                        view: sleeping.id,
+                                    };
+                                    let found = found.map(|fit| {
+                                        (Spot::on(&machine, Place::Sleeping(place.clone())), fit)
+                                    });
+                                    let row = Row::Sleeping {
+                                        machine: machine.clone(),
+                                        place,
+                                        rest: sleeping.rest,
+                                        icon: icons::harness(sleeping.harness),
+                                        label,
+                                        since: sleeping.since,
+                                        hits: hits.unwrap_or_default(),
+                                    };
+                                    shown.push((row, found));
+                                }
+                                KnownTerminal::Unfound(_) => {}
                             }
                         }
+                        assert!(
+                            worktree_folded || by_view.next().is_none(),
+                            "every live view of an open worktree is listed"
+                        );
                         if finder.is_some()
                             && named.is_none()
                             && worktree_found.is_none()
@@ -6363,7 +6453,10 @@ impl SidebarState {
             rows.len() <= ROWS_MAX,
             "sidebar rows stay within their upper bound"
         );
-        if let Some(kin) = self.kin_of_gone(&rows) {
+        if let Some(kin) = self
+            .same_view_of_gone(&rows)
+            .or_else(|| self.kin_of_gone(&rows))
+        {
             self.lit = Some(Lit::On(kin));
         }
         self.rows = Rows::from_vec(rows);
@@ -6426,6 +6519,19 @@ impl SidebarState {
         });
         self.settle(best, seek);
         Rebuilt::Done
+    }
+
+    fn same_view_of_gone(&self, rows: &[Row]) -> Option<Spot> {
+        let Some(Lit::On(spot) | Lit::AwaitingWorktree { spot, .. }) = &self.lit else {
+            return None;
+        };
+        if rows.iter().any(|row| row.is_spot(spot)) {
+            return None;
+        }
+        let at = self.row_of(spot)?;
+        let gone = self.rows[at].view_in_worktree()?;
+        let same = rows.iter().find(|row| row.view_in_worktree() == Some(gone));
+        same.map(Row::spot)
     }
 
     fn kin_of_gone(&self, rows: &[Row]) -> Option<Spot> {
@@ -11818,6 +11924,7 @@ fn row_lines(
             }
         }
         Row::Sleeping {
+            rest,
             icon,
             label,
             since,
@@ -11828,16 +11935,17 @@ fn row_lines(
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let look = Look::Seen;
             let label_style = look.label();
-            let (glyph, glyph_style) = Mark::Sleeping.glyph(spinner_frame);
-            let mut spans = vec![
-                margin(false),
-                Span::raw(INDENT),
-                Span::raw(" "),
+            let mark = rest.mark();
+            let (glyph, glyph_style) = mark.glyph(spinner_frame);
+            let mut spans = vec![margin(false), Span::raw(INDENT), Span::raw(" ")];
+            let column: usize = spans.iter().map(Span::width).sum();
+            let spinner_visible = mark == Mark::Busy && column < width;
+            spans.extend([
                 Span::styled(glyph, glyph_style),
                 Span::raw(" "),
                 Span::styled(*icon, label_style),
                 Span::raw(" "),
-            ];
+            ]);
             let room = width.saturating_sub(LABEL + reserve + 1);
             let (shown, wide) = lit(label, room, Keep::Start, hits, label_style);
             let cuts: Vec<CutAt> = cut_at(0, LABEL, label, room).into_iter().collect();
@@ -11849,7 +11957,7 @@ fn row_lines(
                 lines: vec![Line::from(spans)],
                 numbers: Vec::new(),
                 cuts,
-                spinner_visible: false,
+                spinner_visible,
             }
         }
         Row::Making {
@@ -15814,7 +15922,7 @@ mod tests {
         assert_eq!(sidebar.notices.newest(), Some("nothing needs you"));
     }
 
-    fn looked_for(mut host: Host, terminal: u64) -> Host {
+    fn held_as(mut host: Host, project: u64, view: u32, found: &api::terminal::State) -> Host {
         let projects = host
             .projects
             .as_mut()
@@ -15822,6 +15930,8 @@ mod tests {
         let Some(api::projects::Held::Kept(kept)) = projects else {
             panic!("kept projects");
         };
+        let id = view_id_in(project, view).get();
+        let mut changed = 0;
         for project in &mut kept.projects {
             let Some(api::project::Holds::Clone(clone)) = &mut project.holds else {
                 panic!("a clone");
@@ -15830,16 +15940,177 @@ mod tests {
                 .worktrees
                 .iter_mut()
                 .flat_map(|worktree| &mut worktree.terminals);
-            for held in held.filter(|held| held.id == terminal) {
-                held.found = Some(api::terminal::Found::Looking(()));
-                held.state = Some(api::terminal::State::StateLooking(()));
+            for held in held.filter(|held| held.id == id) {
+                held.found = Some(match found {
+                    api::terminal::State::StateLooking(()) => api::terminal::Found::Looking(()),
+                    _ => api::terminal::Found::Lost(()),
+                });
+                held.state = Some(found.clone());
                 held.command = None;
                 held.titled = None;
                 held.shell = None;
                 held.held = false;
+                changed += 1;
             }
         }
+        assert_eq!(changed, 1, "one view {view} of project {project} is held");
         host
+    }
+
+    fn asleep(host: Host, project: u64, view: u32) -> Host {
+        let sleeping = api::terminal::Sleeping {
+            harness: lune_domain::agent::Harness::ClaudeCode.to_api().into(),
+            topic: Some("fixing the tests".to_owned()),
+            since: Some(Timestamp {
+                seconds: 150,
+                nanos: 0,
+            }),
+        };
+        held_as(
+            host,
+            project,
+            view,
+            &api::terminal::State::Sleeping(sleeping),
+        )
+    }
+
+    fn waking(host: Host, project: u64, view: u32) -> Host {
+        held_as(host, project, view, &api::terminal::State::StateLooking(()))
+    }
+
+    fn lost(host: Host, project: u64, view: u32) -> Host {
+        held_as(host, project, view, &api::terminal::State::StateLost(()))
+    }
+
+    fn views_listed(sidebar: &Sidebar) -> Vec<(u32, &'static str)> {
+        let view = |id: ViewId| u32::try_from(id.get() % 1_000_000).unwrap();
+        let listed = sidebar.rows.iter().filter_map(|row| match row {
+            Row::View { view_id, .. } => Some((view(*view_id), "live")),
+            Row::Sleeping {
+                place,
+                rest: Rest::Asleep,
+                ..
+            } => Some((view(place.view), "asleep")),
+            Row::Sleeping {
+                place,
+                rest: Rest::Waking,
+                ..
+            } => Some((view(place.view), "waking")),
+            Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::Making { .. } => None,
+        });
+        listed.collect()
+    }
+
+    fn lit_view(sidebar: &Sidebar) -> Option<u32> {
+        let at = sidebar.row_of(sidebar.lit_spot()?)?;
+        let (_, _, _, id) = sidebar.rows[at].view_in_worktree()?;
+        Some(u32::try_from(id.get() % 1_000_000).unwrap())
+    }
+
+    fn three_views() -> Host {
+        let views = vec![
+            view(1, 0, "/w/a", "fish"),
+            view(2, 0, "/w/a", "claude"),
+            view(3, 0, "/w/a", "nvim src/main.rs"),
+        ];
+        host(vec![own_session("s", 1, views)], Vec::new())
+    }
+
+    #[test]
+    fn a_sleeping_view_keeps_its_place_and_the_cursor_through_its_wake() {
+        let mut sidebar = fresh();
+        sidebar.hear(asleep(three_views(), 1, 2));
+        assert_eq!(
+            views_listed(&sidebar),
+            [(1, "live"), (2, "asleep"), (3, "live")]
+        );
+        let at = sidebar
+            .rows
+            .iter()
+            .find(|row| matches!(row, Row::Sleeping { .. }));
+        let at = at.expect("the sleeping view has a row").spot();
+        sidebar.light(at);
+        assert_eq!(lit_view(&sidebar), Some(2));
+        let screen_asleep = screen(&mut sidebar, true, 40, 8);
+
+        sidebar.hear(waking(three_views(), 1, 2));
+        assert_eq!(
+            views_listed(&sidebar),
+            [(1, "live"), (2, "waking"), (3, "live")],
+            "a view keeps its row while it wakes"
+        );
+        assert_eq!(lit_view(&sidebar), Some(2));
+        let screen_waking = screen(&mut sidebar, true, 40, 8);
+        assert_eq!(screen_waking.len(), screen_asleep.len());
+        let changed: Vec<_> = screen_asleep
+            .iter()
+            .zip(&screen_waking)
+            .filter(|(asleep, waking)| asleep != waking)
+            .collect();
+        assert_eq!(changed.len(), 1, "only the waking row redraws: {changed:?}");
+        assert!(changed[0].1.contains("fixing the tests"), "{changed:?}");
+
+        sidebar.hear(waking(three_views(), 1, 2));
+        assert_eq!(
+            views_listed(&sidebar),
+            [(1, "live"), (2, "waking"), (3, "live")],
+            "a view looked for again stays waking"
+        );
+
+        sidebar.hear(three_views());
+        assert_eq!(
+            views_listed(&sidebar),
+            [(1, "live"), (2, "live"), (3, "live")]
+        );
+        assert_eq!(
+            lit_view(&sidebar),
+            Some(2),
+            "the cursor stays on the view that woke"
+        );
+    }
+
+    #[test]
+    fn a_view_keeps_its_place_and_the_cursor_when_it_goes_to_sleep() {
+        let mut sidebar = fresh();
+        sidebar.hear(three_views());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 2)));
+        assert_eq!(lit_view(&sidebar), Some(2));
+
+        sidebar.hear(asleep(three_views(), 1, 2));
+        assert_eq!(
+            views_listed(&sidebar),
+            [(1, "live"), (2, "asleep"), (3, "live")]
+        );
+        assert_eq!(
+            lit_view(&sidebar),
+            Some(2),
+            "the cursor stays on the view that slept"
+        );
+    }
+
+    #[test]
+    fn a_view_lost_while_waking_and_one_never_seen_asleep_have_no_row() {
+        let mut sidebar = fresh();
+        sidebar.hear(waking(three_views(), 1, 2));
+        assert_eq!(
+            views_listed(&sidebar),
+            [(1, "live"), (3, "live")],
+            "a view looked for that was never seen asleep has no row"
+        );
+
+        sidebar.hear(asleep(three_views(), 1, 2));
+        sidebar.hear(waking(three_views(), 1, 2));
+        sidebar.hear(lost(three_views(), 1, 2));
+        assert_eq!(views_listed(&sidebar), [(1, "live"), (3, "live")]);
+        sidebar.hear(waking(three_views(), 1, 2));
+        assert_eq!(
+            views_listed(&sidebar),
+            [(1, "live"), (3, "live")],
+            "a lost view forgets it slept"
+        );
     }
 
     #[test]
@@ -15866,7 +16137,7 @@ mod tests {
         let marked = rows(&mut sidebar);
         assert_ne!(marked, unmarked);
 
-        sidebar.hear(looked_for(s(true), 2));
+        sidebar.hear(waking(s(true), 1, 2));
         assert!(
             sidebar.shelves[0].kept().is_some(),
             "{:?}",
