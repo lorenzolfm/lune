@@ -963,7 +963,7 @@ impl Awaiting {
     }
 
     fn sleeps(&self, terminal: TerminalViewId) -> bool {
-        self.sleeping.values().any(|it| it.terminal == terminal)
+        self.going_to_sleep(terminal).is_some()
     }
 
     fn going_to_sleep(&self, terminal: TerminalViewId) -> Option<&Asleep> {

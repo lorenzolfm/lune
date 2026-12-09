@@ -1712,7 +1712,10 @@ enum KnownTerminal {
 }
 
 impl KnownTerminal {
-    fn of(terminal: &rows::Terminal, was: Option<&SleepingTerminal>) -> Self {
+    fn of<'a>(
+        terminal: &rows::Terminal,
+        was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
+    ) -> Self {
         match &terminal.found {
             rows::Found::Running {
                 key,
@@ -1764,7 +1767,7 @@ impl KnownTerminal {
                 since: *since,
                 rest: Rest::Asleep,
             }),
-            rows::Found::Looking => match was {
+            rows::Found::Looking => match was_asleep(terminal.id) {
                 Some(was) => {
                     assert_eq!(was.id, terminal.id, "a view wakes under its own id");
                     KnownTerminal::Sleeping(SleepingTerminal {
@@ -1871,7 +1874,7 @@ impl Known {
             terminals: worktree
                 .terminals
                 .iter()
-                .map(|terminal| KnownTerminal::of(terminal, was_asleep(terminal.id)))
+                .map(|terminal| KnownTerminal::of(terminal, was_asleep))
                 .collect(),
             arranged: worktree.arranged,
             flow: worktree.flow.clone(),
