@@ -160,14 +160,17 @@ tell them which:
 - **Terminal** => "Rename…" (`t r`), **Worktree** => "Rename…" (`w r`) and
   **Project** => "Rename…" (`p r`) rename the current terminal, worktree or
   project (Ctrl+r also renames the highlighted row in `Super j` and `Super o`).
-- **Terminal** => "Open" (`t o`) opens a shell beside the terminal they are on;
+- **Terminal** => "Split" (`t s`) opens a shell in a pane beside the terminal
+  they are on, and **Terminal** => "Tab" (`t t`) opens one in a new tab after
+  the current one (each tab holds its own panes; `g t` and `g T` in Normal on a
+  view step through the tabs, and `Ctrl w h/j/k/l` stays inside the tab);
   **Terminal** => "Revive" (`Super T`, or `t u`) reopens the most recently
   closed terminal; **Terminal** => "Unread" (`t m`) marks or clears the unread
   dot on the focused terminal; **Terminal** => "Close" (`t d`), **Worktree** =>
   "Close" (`w d`) and **Project** => "Close" (`p d`) end the shells and agents
   in them.
 - "Agent" (`c`) opens "New" (`c n`), a terminal running the picked agent with
-  no prompt where "Open" (`t o`) would open a shell, starts "/tigerstyle"
+  no prompt in a new tab, as "Tab" (`t t`) would open a shell, starts "/tigerstyle"
   (`c t`) or "/make-illegal-states-unrepresentable" (`c m`), searches any
   other skill with "Search skills…" (`c /`), switches agents (`Space c s` /
   `c s`), or runs "Fix last command" (`c f`) / "Explain last command" (`c e`).

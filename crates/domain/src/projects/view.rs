@@ -361,8 +361,14 @@ pub struct LayoutRef<'a>(Option<&'a Laid>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Laid {
+    tabs: Vec<Tab>,
+    active: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
     tree: Tree<View>,
-    shape: Shape,
+    focus: Focus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,79 +378,24 @@ pub enum Arranged {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shape {
-    Tabs { last: Option<ViewId> },
-    Panes { focus: Option<Focus> },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Last(ViewId),
     Full(ViewId),
 }
 
 impl Focus {
-    fn view(self) -> ViewId {
+    #[must_use]
+    pub fn view(self) -> ViewId {
         match self {
             Focus::Last(view) | Focus::Full(view) => view,
-        }
-    }
-}
-
-impl Shape {
-    fn arranged(self) -> Arranged {
-        match self {
-            Shape::Tabs { .. } => Arranged::Tabs,
-            Shape::Panes { .. } => Arranged::Panes,
-        }
-    }
-
-    fn last_focus(self) -> Option<ViewId> {
-        match self {
-            Shape::Tabs { last } => last,
-            Shape::Panes { focus } => focus.map(Focus::view),
         }
     }
 
     fn full(self) -> Option<ViewId> {
         match self {
-            Shape::Panes {
-                focus: Some(Focus::Full(full)),
-            } => Some(full),
-            Shape::Panes {
-                focus: Some(Focus::Last(_)) | None,
-            }
-            | Shape::Tabs { .. } => None,
+            Focus::Full(full) => Some(full),
+            Focus::Last(_) => None,
         }
-    }
-
-    fn unfocused(arranged: Arranged) -> Shape {
-        match arranged {
-            Arranged::Tabs => Shape::Tabs { last: None },
-            Arranged::Panes => Shape::Panes { focus: None },
-        }
-    }
-
-    fn focused_on(self, view: ViewId) -> Shape {
-        match self {
-            Shape::Tabs { .. } => Shape::Tabs { last: Some(view) },
-            Shape::Panes { .. } => Shape::Panes {
-                focus: Some(Focus::Last(view)),
-            },
-        }
-    }
-
-    fn unfilled(self) -> Shape {
-        match self.last_focus() {
-            Some(view) => self.focused_on(view),
-            None => Shape::unfocused(self.arranged()),
-        }
-    }
-
-    fn arranged_as(self, arranged: Arranged) -> Shape {
-        let unfocused = Shape::unfocused(arranged);
-        self.last_focus()
-            .map_or(unfocused, |view| unfocused.focused_on(view))
     }
 }
 
@@ -466,8 +417,9 @@ impl SplitAt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placed {
-    Alone(Arranged),
+    Alone,
     Beside { at: ViewId, towards: Towards },
+    Tab,
 }
 
 #[must_use]
@@ -477,51 +429,203 @@ pub(super) enum Closed {
     Kept { laid: Laid, heir: ViewId },
 }
 
+pub struct KeptTab {
+    pub preorder: Vec<Preordered<View>>,
+    pub focus: Focus,
+}
+
+impl Tab {
+    fn read(KeptTab { preorder, focus }: KeptTab) -> Result<Tab, String> {
+        if preorder.is_empty() {
+            return Err("a tab holds no view, and so is kept as no tab".to_owned());
+        }
+        let tree = Tree::of_preorder(preorder)?;
+        match focus {
+            Focus::Last(last) => {
+                if !tree.holds(last) {
+                    return Err(format!("the tab holds no view {last} to focus"));
+                }
+            }
+            Focus::Full(full) => fills(&tree, full)?,
+        }
+        Ok(Tab { tree, focus })
+    }
+
+    fn one(view: View) -> Tab {
+        let focus = Focus::Last(view.id());
+        Tab {
+            tree: Tree::one(view),
+            focus,
+        }
+    }
+
+    #[must_use]
+    pub fn tree(&self) -> &Tree<View> {
+        &self.tree
+    }
+
+    #[must_use]
+    pub fn focus(&self) -> ViewId {
+        self.focus.view()
+    }
+
+    #[must_use]
+    pub fn shown(&self) -> Focus {
+        self.focus
+    }
+
+    #[must_use]
+    pub fn full(&self) -> Option<ViewId> {
+        self.focus.full()
+    }
+
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "a tab always holds at least one view"
+    )]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tree.len()
+    }
+
+    #[must_use]
+    pub fn holds(&self, view: ViewId) -> bool {
+        self.tree.holds(view)
+    }
+
+    pub fn views(&self) -> impl Iterator<Item = &View> {
+        self.tree.leaves()
+    }
+
+    #[must_use]
+    pub fn to_listed(&self) -> api::ListedTab {
+        api::ListedTab {
+            views: self.tree.views().into_iter().map(ViewId::get).collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> api::LaidTab {
+        api::LaidTab {
+            views: self.tree.views().into_iter().map(ViewId::get).collect(),
+            focus: self.focus().get(),
+            full: self.full().is_some(),
+        }
+    }
+
+    fn unfilled(&mut self) {
+        self.focus = Focus::Last(self.focus.view());
+    }
+
+    fn focused(&mut self, view: ViewId) {
+        assert!(self.holds(view), "view {view} is focused in its own tab");
+        if self.focus.full() != Some(view) {
+            self.focus = Focus::Last(view);
+        }
+    }
+}
+
 impl Laid {
-    pub fn read(preorder: Vec<Preordered<View>>, shape: Shape) -> Result<Laid, String> {
+    pub fn read(tabs: Vec<KeptTab>, active: usize) -> Result<Laid, String> {
+        if tabs.is_empty() {
+            return Err("a layout holds no tab, and so is kept as no layout".to_owned());
+        }
+        let count = tabs.len();
+        if active >= count {
+            return Err(format!(
+                "the layout holds {count} tabs, and no tab {active}"
+            ));
+        }
+        let tabs: Vec<Tab> = tabs.into_iter().map(Tab::read).collect::<Result<_, _>>()?;
+        let mut seen = std::collections::BTreeSet::new();
+        for view in tabs.iter().flat_map(Tab::views) {
+            let id = view.id();
+            if !seen.insert(id) {
+                return Err(format!("view {id} is laid twice"));
+            }
+        }
+        if seen.len() > LAYOUT_VIEWS_MAX {
+            let most = LAYOUT_VIEWS_MAX;
+            return Err(format!("the layout holds over {most} views"));
+        }
+        let laid = Laid { tabs, active };
+        laid.assert_held();
+        Ok(laid)
+    }
+
+    pub fn read_tabbed(
+        preorder: Vec<Preordered<View>>,
+        last: Option<ViewId>,
+    ) -> Result<Laid, String> {
         if preorder.is_empty() {
             return Err("a layout holds no view, and so is kept as no layout".to_owned());
         }
         let tree = Tree::of_preorder(preorder)?;
-        match shape {
-            Shape::Tabs { last: Some(last) }
-            | Shape::Panes {
-                focus: Some(Focus::Last(last)),
-            } => {
-                if !tree.holds(last) {
-                    return Err(format!("the layout holds no view {last} to focus"));
-                }
-            }
-            Shape::Panes {
-                focus: Some(Focus::Full(full)),
-            } => fills(&tree, full)?,
-            Shape::Tabs { last: None } | Shape::Panes { focus: None } => {}
+        let views = tree.views();
+        let active = match last {
+            None => 0,
+            Some(last) => views
+                .iter()
+                .position(|view| *view == last)
+                .ok_or_else(|| format!("the layout holds no view {last} to focus"))?,
+        };
+        let tabs = tree
+            .leaves()
+            .map(|view| KeptTab {
+                focus: Focus::Last(view.id()),
+                preorder: vec![Preordered::View(view.clone())],
+            })
+            .collect();
+        let laid = Laid::read(tabs, active)?;
+        assert_eq!(
+            laid.tabs.len(),
+            views.len(),
+            "a tabbed layout keeps a tab per view"
+        );
+        Ok(laid)
+    }
+
+    pub fn read_paned(
+        preorder: Vec<Preordered<View>>,
+        focus: Option<Focus>,
+    ) -> Result<Laid, String> {
+        let Some(first) = preorder.iter().find_map(|node| match node {
+            Preordered::View(view) => Some(view.id()),
+            Preordered::Split { .. } => None,
+        }) else {
+            return Err("a layout holds no view, and so is kept as no layout".to_owned());
+        };
+        let focus = focus.unwrap_or(Focus::Last(first));
+        Laid::read(vec![KeptTab { preorder, focus }], 0)
+    }
+
+    fn assert_held(&self) {
+        assert!(!self.tabs.is_empty(), "a layout holds a tab");
+        assert!(
+            self.active < self.tabs.len(),
+            "a layout's active tab is one of its tabs"
+        );
+        for tab in &self.tabs {
+            assert!(tab.holds(tab.focus()), "a tab focuses a view of its own");
+            assert!(
+                tab.full().is_none() || tab.len() > 1,
+                "a tab of one view shows it whole already"
+            );
         }
-        Ok(Laid { tree, shape })
     }
 
     pub fn joined(&self, other: &Laid) -> Result<Laid, String> {
-        let last_focus = self.last_focus().or(other.last_focus());
-        let arranged = self.arranged();
-        let owned = |node: Preordered<&View>| match node {
-            Preordered::Split { towards, share } => Preordered::Split { towards, share },
-            Preordered::View(view) => Preordered::View(view.clone()),
+        let tabs: Vec<Tab> = self.tabs.iter().chain(&other.tabs).cloned().collect();
+        let both = self.len() + other.len();
+        if both > LAYOUT_VIEWS_MAX {
+            let most = LAYOUT_VIEWS_MAX;
+            return Err(format!("the layouts joined hold over {most} views"));
+        }
+        let joined = Laid {
+            tabs,
+            active: self.active,
         };
-        let split = Preordered::Split {
-            towards: Towards::Right,
-            share: SHARES / 2,
-        };
-        let halves = self
-            .tree
-            .preorder()
-            .into_iter()
-            .chain(other.tree.preorder())
-            .map(owned);
-        let preorder = std::iter::once(split).chain(halves).collect();
-        let unfocused = Shape::unfocused(arranged);
-        let shape = last_focus.map_or(unfocused, |view| unfocused.focused_on(view));
-        let joined = Laid::read(preorder, shape)?;
-        let both = self.tree.len() + other.tree.len();
+        joined.assert_held();
         assert_eq!(
             joined.len(),
             both,
@@ -529,8 +633,8 @@ impl Laid {
         );
         assert_eq!(
             joined.last_focus(),
-            last_focus,
-            "a joined layout keeps a focus of either"
+            self.last_focus(),
+            "a joined layout keeps the focus of the first"
         );
         Ok(joined)
     }
@@ -541,42 +645,61 @@ impl Laid {
     }
 
     #[must_use]
-    pub fn tree(&self) -> &Tree<View> {
-        &self.tree
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
     }
 
     #[must_use]
-    pub fn shape(&self) -> Shape {
-        self.shape
+    pub fn active(&self) -> usize {
+        self.active
     }
 
     #[must_use]
-    pub fn arranged(&self) -> Arranged {
-        self.shape.arranged()
+    pub fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active]
     }
 
     #[must_use]
-    pub fn tabbed(&self) -> bool {
-        self.arranged() == Arranged::Tabs
+    pub fn tab_at(&self, view: ViewId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.holds(view))
     }
 
     #[must_use]
-    fn room_in(&self, size: Size) -> Size {
-        if self.tabbed() {
-            layout::SIZE_MAX
-        } else {
-            size
-        }
+    pub fn tab_of(&self, view: ViewId) -> Option<&Tab> {
+        self.tab_at(view).map(|at| &self.tabs[at])
+    }
+
+    fn tab_mut(&mut self, view: ViewId) -> Option<&mut Tab> {
+        let at = self.tab_at(view)?;
+        Some(&mut self.tabs[at])
+    }
+
+    #[must_use]
+    pub fn grouped(&self) -> Grouped {
+        Grouped::of_tabs(self.tabs.iter().map(Tab::len)).expect("a layout holds a tab")
     }
 
     #[must_use]
     pub fn full(&self) -> Option<ViewId> {
-        self.shape.full()
+        self.active_tab().full()
     }
 
     #[must_use]
-    pub fn last_focus(&self) -> Option<ViewId> {
-        self.shape.last_focus()
+    pub fn full_in_tab_of(&self, view: ViewId) -> Option<ViewId> {
+        let full = self.tab_of(view)?.full();
+        if let Some(full) = full {
+            assert_eq!(
+                self.tab_at(full),
+                self.tab_at(view),
+                "view {full} fills the tab of view {view}"
+            );
+        }
+        full
+    }
+
+    #[must_use]
+    pub fn last_focus(&self) -> ViewId {
+        self.active_tab().focus()
     }
 
     #[expect(
@@ -585,11 +708,11 @@ impl Laid {
     )]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tree.len()
+        self.tabs.iter().map(Tab::len).sum()
     }
 
     pub fn views(&self) -> impl Iterator<Item = &View> {
-        self.tree.leaves()
+        self.tabs.iter().flat_map(Tab::views)
     }
 
     pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
@@ -597,34 +720,61 @@ impl Laid {
     }
 
     #[must_use]
+    pub fn get(&self, view: ViewId) -> Option<&View> {
+        self.tab_of(view)?.tree.get(view)
+    }
+
+    #[must_use]
     pub fn holds(&self, view: ViewId) -> bool {
-        self.tree.holds(view)
+        self.tab_at(view).is_some()
     }
 
     #[must_use]
     pub fn beside(&self, view: ViewId, direction: layout::Direction, size: Size) -> Option<ViewId> {
-        use layout::Direction;
-        let views = self.tree.views();
-        let at = views
-            .iter()
-            .position(|it| *it == view)
-            .expect("a view stepped from is laid");
-        match (self.shape, direction) {
-            (Shape::Panes { .. }, _) => self.tree.neighbour(view, direction, size),
-            (Shape::Tabs { .. }, Direction::Up | Direction::Down) => None,
-            (Shape::Tabs { .. }, Direction::Left) => at.checked_sub(1).map(|before| views[before]),
-            (Shape::Tabs { .. }, Direction::Right) => views.get(at + 1).copied(),
+        let tab = self.tab_of(view).expect("a view stepped from is laid");
+        tab.tree.neighbour(view, direction, size)
+    }
+
+    #[must_use]
+    pub fn in_order(&self, view: ViewId, order: layout::Order) -> Option<ViewId> {
+        let tab = self.tab_of(view).expect("a view stepped from is laid");
+        tab.tree.in_order(view, order)
+    }
+
+    #[must_use]
+    pub fn tab_in_order(&self, from: ViewId, order: layout::Order) -> Option<ViewId> {
+        let at = self.tab_at(from).expect("a view stepped from is laid");
+        let count = self.tabs.len();
+        (count > 1).then(|| self.tabs[order.stepped(at, count)].focus())
+    }
+
+    #[must_use]
+    pub fn heir(&self, view: ViewId) -> Option<ViewId> {
+        let at = self.tab_at(view).expect("a view with an heir is laid");
+        let tab = &self.tabs[at];
+        if tab.len() > 1 {
+            return tab.tree.heir(view);
         }
+        let next = if at + 1 < self.tabs.len() {
+            Some(at + 1)
+        } else {
+            at.checked_sub(1)
+        };
+        next.map(|next| self.tabs[next].focus())
     }
 
     #[must_use]
     pub fn room_for(&self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<SplitAt> {
         assert!(
-            !self.tree.holds(new),
+            !self.holds(new),
             "view {new} is placed in a layout that holds it"
         );
-        let at = beside.unwrap_or_else(|| self.tree.largest(size).0);
-        let rects = self.tree.rects(size);
+        let tab = match beside {
+            Some(beside) => self.tab_of(beside)?,
+            None => self.active_tab(),
+        };
+        let at = beside.unwrap_or_else(|| tab.tree.largest(size).0);
+        let rects = tab.tree.rects(size);
         let (_, rect) = rects.iter().find(|(view, _)| *view == at)?;
         let towards = rect.longer();
         let mut ways = [towards, towards.across()].into_iter();
@@ -634,30 +784,34 @@ impl Laid {
 
     #[must_use]
     pub fn room_towards(&self, at: ViewId, towards: Towards, new: ViewId, size: Size) -> bool {
-        let room_in = self.room_in(size);
-        self.tree.room(at, towards, new, room_in).is_some()
+        self.tab_of(at)
+            .is_some_and(|tab| tab.tree.room(at, towards, new, size).is_some())
+    }
+
+    #[must_use]
+    pub fn fitted(&self, size: Size) -> Size {
+        let fitted = self
+            .tabs
+            .iter()
+            .map(|tab| tab.tree.fitted(size).get())
+            .fold(size.get(), |(columns, rows), (tab_columns, tab_rows)| {
+                (columns.max(tab_columns), rows.max(tab_rows))
+            });
+        let (columns, rows) = fitted;
+        Size::of(columns.into(), rows.into()).expect("a size fitted to tabs is a size")
     }
 
     #[must_use]
     pub fn rects(&self, size: Size) -> (Size, Vec<(&View, Rect)>) {
-        let tiles = self.tree.laid(size);
-        let (fitted, laid_out) = match self.shape {
-            Shape::Tabs { .. } => {
-                let fitted = layout::lone_whole(size);
-                let tab = Rect::whole(fitted);
-                (
-                    fitted,
-                    tiles
-                        .into_iter()
-                        .map(|(view, _)| (view, tab))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            Shape::Panes { .. } => (self.tree.fitted(size), tiles),
-        };
+        let fitted = self.fitted(size);
+        let laid_out: Vec<(&View, Rect)> = self
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.tree.laid(fitted))
+            .collect();
         assert_eq!(
             laid_out.len(),
-            self.tree.len(),
+            self.len(),
             "a layout lays out each of its views"
         );
         (fitted, laid_out)
@@ -665,28 +819,29 @@ impl Laid {
 
     #[must_use]
     pub fn sized(&self, size: Size) -> (Size, Vec<(&View, Size)>) {
-        let full = self.full();
-        let (fitted, laid_out) = self.rects(size);
-        let sized = laid_out.into_iter().map(|(view, rect)| {
-            let shown = if full == Some(view.id()) {
-                Rect::whole(fitted)
-            } else {
-                rect
-            };
-            (view, shown.inner())
-        });
-        let sized: Vec<(&View, Size)> = sized.collect();
-        for (view, inner) in &sized {
-            let ((columns, rows), (columns_fitted, rows_fitted)) = (inner.get(), fitted.get());
-            let id = view.id();
-            assert!(
-                columns + 2 * FRAME_CELLS <= columns_fitted,
-                "view {id} fits its width"
-            );
-            assert!(
-                rows + 2 * FRAME_CELLS <= rows_fitted,
-                "view {id} fits its height"
-            );
+        let fitted = self.fitted(size);
+        let mut sized: Vec<(&View, Size)> = Vec::with_capacity(self.len());
+        for tab in &self.tabs {
+            let whole = fitted;
+            for (view, rect) in tab.tree.laid(fitted) {
+                let shown = if tab.full() == Some(view.id()) {
+                    Rect::whole(whole)
+                } else {
+                    rect
+                };
+                let inner = shown.inner();
+                let ((columns, rows), (columns_fitted, rows_fitted)) = (inner.get(), whole.get());
+                let id = view.id();
+                assert!(
+                    columns + 2 * FRAME_CELLS <= columns_fitted,
+                    "view {id} fits its width"
+                );
+                assert!(
+                    rows + 2 * FRAME_CELLS <= rows_fitted,
+                    "view {id} fits its height"
+                );
+                sized.push((view, inner));
+            }
         }
         (fitted, sized)
     }
@@ -697,10 +852,13 @@ impl Laid {
     }
 
     pub(super) fn terminal_mut(&mut self, terminal: TerminalViewId) -> &mut Terminal {
-        match self
+        let tab = self
+            .tab_mut(terminal.view())
+            .expect("its layout holds the terminal");
+        match tab
             .tree
             .get_mut(terminal.view())
-            .expect("its layout holds the terminal")
+            .expect("its tab holds the terminal")
         {
             View::Terminal(held) => held,
             View::Welcome(_) | View::Review(_) => {
@@ -710,93 +868,109 @@ impl Laid {
     }
 
     pub(super) fn first(view: View) -> Laid {
-        Laid::first_as(view, Arranged::Tabs)
-    }
-
-    pub(super) fn first_as(view: View, arranged: Arranged) -> Laid {
-        let shape = Shape::unfocused(arranged);
         let first = Laid {
-            tree: Tree::one(view),
-            shape,
+            tabs: vec![Tab::one(view)],
+            active: 0,
         };
         assert_eq!(first.len(), 1, "a first layout holds its one view");
-        assert_eq!(
-            first.arranged(),
-            arranged,
-            "a first layout keeps its arrangement"
-        );
         first
+    }
+
+    fn room_left(&self) -> Result<(), String> {
+        if self.len() >= LAYOUT_VIEWS_MAX {
+            let most = LAYOUT_VIEWS_MAX;
+            return Err(format!("the layout holds {most} views, as many as it may"));
+        }
+        Ok(())
     }
 
     pub(super) fn opened(&mut self, view: View, placed: SplitAt, size: Size) -> Result<(), String> {
         let SplitAt { at, towards } = placed;
         let id = view.id();
         let count = self.len();
-        let size = self.room_in(size);
-        if !self.tree.holds(at) {
+        self.room_left()?;
+        let Some(tab) = self.tab_mut(at) else {
             return Err(format!("the layout holds no view {at}"));
-        }
-        if self.tree.len() >= LAYOUT_VIEWS_MAX {
-            let most = LAYOUT_VIEWS_MAX;
-            return Err(format!("the layout holds {most} views, as many as it may"));
-        }
-        if self.tree.room(at, towards, id, size).is_none() {
+        };
+        if tab.tree.room(at, towards, id, size).is_none() {
             return Err(format!("view {at} has no room for another beside it"));
         }
-        self.tree.split(at, towards, view, size);
-        self.shape = self.shape.unfilled();
+        tab.tree.split(at, towards, view, size);
+        tab.unfilled();
         assert!(self.holds(id), "view {id} is in the layout it opened in");
         assert_eq!(self.len(), count + 1, "a layout opens one view at a time");
         Ok(())
     }
 
+    pub(super) fn opened_tab(&mut self, view: View) -> Result<(), String> {
+        let id = view.id();
+        let (count, tabs) = (self.len(), self.tabs.len());
+        self.room_left()?;
+        self.tabs.insert(self.active + 1, Tab::one(view));
+        assert!(self.holds(id), "view {id} is in the layout it opened in");
+        assert_eq!(self.len(), count + 1, "a layout opens one view at a time");
+        assert_eq!(
+            self.tabs.len(),
+            tabs + 1,
+            "a view opened in a tab adds a tab"
+        );
+        Ok(())
+    }
+
     pub(super) fn closed(mut self, view: ViewId) -> Closed {
-        match self.tree.remove(view) {
-            Removed::Last => Closed::Last,
-            Removed::Out { heir, .. } => {
-                self.shape = match self.shape.last_focus() {
-                    Some(focus) if focus == view => self.shape.focused_on(heir),
-                    Some(_) if self.tree.len() == 1 => self.shape.unfilled(),
-                    Some(_) | None => self.shape,
-                };
-                assert!(!self.holds(view), "view {view} left its layout");
-                assert!(self.holds(heir), "view {heir} took the room of view {view}");
-                let held = self.last_focus().is_none_or(|focus| self.holds(focus));
-                assert!(held, "a layout's last focus is a view of its own");
-                Closed::Kept { laid: self, heir }
+        let at = self.tab_at(view).expect("a closed view is laid");
+        let heir = self.heir(view);
+        if self.tabs[at].len() == 1 {
+            if self.tabs.len() == 1 {
+                return Closed::Last;
+            }
+            self.tabs.remove(at);
+            if self.active > at || self.active == self.tabs.len() {
+                self.active -= 1;
+            }
+        } else {
+            let tab = &mut self.tabs[at];
+            match tab.tree.remove(view) {
+                Removed::Last => unreachable!("a tab of more than one view keeps one"),
+                Removed::Out { heir, .. } => {
+                    if tab.focus() == view {
+                        tab.focus = Focus::Last(heir);
+                    } else if tab.len() == 1 {
+                        tab.unfilled();
+                    }
+                }
             }
         }
+        let heir = heir.expect("a layout that keeps a view has an heir");
+        assert!(!self.holds(view), "view {view} left its layout");
+        assert!(self.holds(heir), "view {heir} took the room of view {view}");
+        self.assert_held();
+        Closed::Kept { laid: self, heir }
     }
 
     pub(super) fn focused(&mut self, view: ViewId) {
-        assert!(
-            self.tree.holds(view),
-            "view {view} is focused in its own layout"
-        );
-        if self.shape.full() != Some(view) {
-            self.shape = self.shape.focused_on(view);
-        }
+        let at = self.tab_at(view).expect("a focused view is laid");
+        self.tabs[at].focused(view);
+        self.active = at;
         assert_eq!(
             self.last_focus(),
-            Some(view),
+            view,
             "view {view} is its layout's last focus"
         );
     }
 
     pub(super) fn filled(&mut self, full: Option<ViewId>) -> Result<(), String> {
-        self.shape = match (self.shape, full) {
-            (Shape::Tabs { .. }, Some(_)) => {
-                return Err("a layout shown as tabs shows each view whole already".to_owned());
+        match full {
+            None => self.tabs[self.active].unfilled(),
+            Some(full) => {
+                let Some(at) = self.tab_at(full) else {
+                    return Err(format!("the layout holds no view {full}"));
+                };
+                fills(&self.tabs[at].tree, full)?;
+                self.tabs[at].focus = Focus::Full(full);
+                self.active = at;
             }
-            (Shape::Tabs { .. }, None) => self.shape,
-            (Shape::Panes { .. }, Some(full)) => {
-                fills(&self.tree, full)?;
-                Shape::Panes {
-                    focus: Some(Focus::Full(full)),
-                }
-            }
-            (Shape::Panes { .. }, None) => self.shape.unfilled(),
-        };
+        }
         assert_eq!(
             self.full(),
             full,
@@ -806,13 +980,36 @@ impl Laid {
     }
 
     pub(super) fn arranged_as(&mut self, arranged: Arranged) {
-        let last_focus = self.shape.last_focus();
-        self.shape = self.shape.arranged_as(arranged);
-        assert_eq!(
-            self.arranged(),
-            arranged,
-            "a layout is arranged as it was asked"
-        );
+        let last_focus = self.last_focus();
+        let count = self.len();
+        let tabs = std::mem::take(&mut self.tabs);
+        self.tabs = match arranged {
+            Arranged::Tabs => tabs
+                .into_iter()
+                .flat_map(|tab| {
+                    let leaves: Vec<View> = tab.tree.leaves().cloned().collect();
+                    leaves.into_iter().map(Tab::one)
+                })
+                .collect(),
+            Arranged::Panes => {
+                let mut trees = tabs.into_iter().map(|tab| tab.tree);
+                let first = trees.next().expect("a layout holds a tab");
+                let (tree, _) = trees.fold((first, 1_u32), |(tree, held), next| {
+                    let held = held + 1;
+                    let share = SHARES / held * (held - 1);
+                    (Tree::beside(&tree, &next, Towards::Right, share), held)
+                });
+                vec![Tab {
+                    tree,
+                    focus: Focus::Last(last_focus),
+                }]
+            }
+        };
+        self.active = self
+            .tab_at(last_focus)
+            .expect("a layout arranged anew keeps its views");
+        self.assert_held();
+        assert_eq!(self.len(), count, "a layout arranged anew keeps its views");
         assert_eq!(
             self.last_focus(),
             last_focus,
@@ -831,30 +1028,29 @@ impl Laid {
         growth: layout::Growth,
         size: Size,
     ) -> Result<(), String> {
-        match self.shape {
-            Shape::Tabs { .. } => {
-                return Err("a layout shown as tabs is resized by none".to_owned());
-            }
-            Shape::Panes {
-                focus: Some(Focus::Full(_)),
-            } => {
-                return Err("a layout one view fills is resized by none".to_owned());
-            }
-            Shape::Panes {
-                focus: Some(Focus::Last(_)) | None,
-            } => {}
+        let Some(tab) = self.tab_mut(view) else {
+            return Err(format!("the layout holds no view {view}"));
+        };
+        if tab.full().is_some() {
+            return Err("a tab one view fills is resized by none".to_owned());
         }
-        if !self.tree.resize(view, sides, growth, size) {
+        if !tab.tree.resize(view, sides, growth, size) {
             return Err(format!("no border of view {view} moves that way"));
         }
         Ok(())
     }
 
     pub(super) fn swapped(&mut self, one: ViewId, other: ViewId) -> Result<(), String> {
-        if self.shape.full().is_some() {
-            return Err("a layout one view fills moves none of them".to_owned());
+        let Some(tab) = self.tab_mut(one) else {
+            return Err(format!("the layout holds no view {one}"));
+        };
+        if !tab.holds(other) {
+            return Err(format!("views {one} and {other} are in two tabs"));
         }
-        self.tree.swap(one, other);
+        if tab.full().is_some() {
+            return Err("a tab one view fills moves none of them".to_owned());
+        }
+        tab.tree.swap(one, other);
         Ok(())
     }
 }
@@ -868,23 +1064,13 @@ impl<'a> LayoutRef<'a> {
     }
 
     #[must_use]
-    pub fn tree(self) -> Option<&'a Tree<View>> {
-        self.0.map(Laid::tree)
+    pub fn tabs(self) -> &'a [Tab] {
+        self.0.map_or(&[], Laid::tabs)
     }
 
     #[must_use]
-    pub fn shape(self) -> Option<Shape> {
-        self.0.map(Laid::shape)
-    }
-
-    #[must_use]
-    pub fn arranged(self) -> Option<Arranged> {
-        self.0.map(Laid::arranged)
-    }
-
-    #[must_use]
-    pub fn tabbed(self) -> bool {
-        self.0.is_some_and(Laid::tabbed)
+    pub fn grouped(self) -> Option<Grouped> {
+        self.0.map(Laid::grouped)
     }
 
     #[must_use]
@@ -893,8 +1079,18 @@ impl<'a> LayoutRef<'a> {
     }
 
     #[must_use]
+    pub fn full_in_tab_of(self, view: ViewId) -> Option<ViewId> {
+        self.0.and_then(|laid| laid.full_in_tab_of(view))
+    }
+
+    #[must_use]
+    pub fn tab_at(self, view: ViewId) -> Option<usize> {
+        self.0.and_then(|laid| laid.tab_at(view))
+    }
+
+    #[must_use]
     pub fn last_focus(self) -> Option<ViewId> {
-        self.0.and_then(Laid::last_focus)
+        self.0.map(Laid::last_focus)
     }
 
     #[must_use]
@@ -908,7 +1104,7 @@ impl<'a> LayoutRef<'a> {
     }
 
     pub fn views(self) -> impl Iterator<Item = &'a View> {
-        self.tree().into_iter().flat_map(Tree::leaves)
+        self.0.into_iter().flat_map(Laid::views)
     }
 
     pub fn terminals(self) -> impl Iterator<Item = &'a Terminal> {
@@ -993,23 +1189,13 @@ impl Layout {
     }
 
     #[must_use]
-    pub fn tree(&self) -> Option<&Tree<View>> {
-        self.as_ref().tree()
+    pub fn tabs(&self) -> &[Tab] {
+        self.as_ref().tabs()
     }
 
     #[must_use]
-    pub fn shape(&self) -> Option<Shape> {
-        self.as_ref().shape()
-    }
-
-    #[must_use]
-    pub fn arranged(&self) -> Option<Arranged> {
-        self.as_ref().arranged()
-    }
-
-    #[must_use]
-    pub fn tabbed(&self) -> bool {
-        self.as_ref().tabbed()
+    pub fn grouped(&self) -> Option<Grouped> {
+        self.as_ref().grouped()
     }
 
     #[must_use]
@@ -1083,18 +1269,19 @@ impl Layout {
         let id = view.id();
         let count = self.len();
         match (&mut self.0, placed) {
-            (None, Placed::Alone(arranged)) => {
-                self.0 = Some(Laid::first_as(view, arranged));
+            (None, Placed::Alone | Placed::Tab) => {
+                self.0 = Some(Laid::first(view));
             }
             (None, Placed::Beside { at, .. }) => {
                 return Err(format!("the layout is empty, and so holds no view {at}"));
             }
-            (Some(_), Placed::Alone(_)) => {
+            (Some(_), Placed::Alone) => {
                 return Err("the layout holds views already".to_owned());
             }
             (Some(laid), Placed::Beside { at, towards }) => {
                 laid.opened(view, SplitAt { at, towards }, size)?;
             }
+            (Some(laid), Placed::Tab) => laid.opened_tab(view)?,
         }
         assert!(self.holds(id), "view {id} is in the layout it opened in");
         assert_eq!(self.len(), count + 1, "a layout opens one view at a time");
@@ -1150,9 +1337,45 @@ fn fills(tree: &Tree<View>, full: ViewId) -> Result<(), String> {
         return Err(format!("the layout holds no view {full}"));
     }
     if tree.len() == 1 {
-        return Err("a layout of one view shows it whole already".to_owned());
+        return Err("a tab of one view shows it whole already".to_owned());
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grouped {
+    Lone,
+    Tabs,
+    Panes,
+    Mixed,
+}
+
+impl Grouped {
+    pub fn of_tabs(tabs: impl ExactSizeIterator<Item = usize>) -> Option<Grouped> {
+        let count = tabs.len();
+        let mut single = true;
+        for views in tabs {
+            assert!(views > 0, "a tab holds a view");
+            single &= views == 1;
+        }
+        match count {
+            0 => None,
+            1 if single => Some(Grouped::Lone),
+            1 => Some(Grouped::Panes),
+            _ if single => Some(Grouped::Tabs),
+            _ => Some(Grouped::Mixed),
+        }
+    }
+
+    #[must_use]
+    pub fn is(self, arranged: Arranged) -> bool {
+        matches!(
+            (self, arranged),
+            (Grouped::Lone, _)
+                | (Grouped::Tabs, Arranged::Tabs)
+                | (Grouped::Panes, Arranged::Panes)
+        )
+    }
 }
 
 impl Arranged {

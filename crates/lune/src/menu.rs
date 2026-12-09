@@ -8,7 +8,9 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{
+    self, Argv, Arranged, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
+};
 use lune_domain::rows::FlowRow;
 use lune_protocol::github::{self, Issue, PullRequest, State};
 use lune_protocol::said::Said;
@@ -51,6 +53,7 @@ use crate::sidebar::{
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
 use crate::sweep::Join;
+use crate::viewed::Placing;
 
 pub const ALL_KEYS: char = '?';
 const ALL_KEYS_DOES: &str = "All keys";
@@ -140,6 +143,13 @@ impl Label {
         Label::Key(code, KeyModifiers::NONE)
     }
 
+    pub const fn chord(lead: char, follow: char) -> Label {
+        Label::Chord(
+            GraphicChar::from_static(lead),
+            GraphicChar::from_static(follow),
+        )
+    }
+
     pub const fn two(first: char, second: char) -> Label {
         Label::Two(
             GraphicChar::from_static(first),
@@ -211,7 +221,7 @@ pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
     (Label::code(KeyCode::Esc), "close"),
 ];
 
-pub(crate) const VISUAL_KEYS: [(Label, &str); 15] = [
+pub(crate) const VISUAL_KEYS: [(Label, &str); 17] = [
     (Label::two('h', 'l'), "Cursor left, right (Normal, Visual)"),
     (Label::two('j', 'k'), "Cursor down, up (Normal, Visual)"),
     (Label::two('w', 'b'), "Next, previous word"),
@@ -235,6 +245,8 @@ pub(crate) const VISUAL_KEYS: [(Label, &str); 15] = [
         Label::char(crate::visual::TEXT_FLASH_KEY),
         "Text flash on screen (Normal, Visual)",
     ),
+    (Label::chord('g', 't'), "Next tab (Normal)"),
+    (Label::chord('g', 'T'), "Tab before (Normal)"),
     (Label::code(KeyCode::Esc), "Leave Visual / cancel"),
 ];
 
@@ -1758,7 +1770,7 @@ impl Chain {
             Offer::FlowStartPr { .. }
             | Offer::FlowControl(..)
             | Offer::Skill(..)
-            | Offer::OpenTerminal(_)
+            | Offer::OpenTerminal(..)
             | Offer::NewAgent(_)
             | Offer::SleepView(_)
             | Offer::WakeView(_)
@@ -2088,7 +2100,7 @@ enum Offer<'t> {
     Skill(OpenPlace<'t>, NameRef<'static>),
     Last(ViewAt<'t>, TerminalKey, &'t Ran, Last),
     FixChecks(ChecksIn<'t>),
-    OpenTerminal(OpenPlace<'t>),
+    OpenTerminal(OpenPlace<'t>, Placing),
     NewAgent(OpenPlace<'t>),
     SleepView(ViewId),
     WakeView(ViewId),
@@ -2137,7 +2149,7 @@ pub struct WorktreeRow {
     pub repository: Option<String>,
     pub pull_request: Option<PullRequest>,
     pub issue: Option<Issue>,
-    pub arranged: Option<Arranged>,
+    pub arranged: Option<Grouped>,
     pub flow: Option<Box<FlowRow>>,
 }
 
@@ -2409,7 +2421,8 @@ impl Context {
 
     fn offer(&self, action: Action) -> Option<Offer<'_>> {
         let offer = match action {
-            Action::OpenTerminal => Offer::OpenTerminal(self.open_place()?),
+            Action::SplitTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Split),
+            Action::TabTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Tab),
             Action::CloseTerminal => Offer::CloseView(self.view_at()?),
             Action::RenameTerminal => match &self.focus {
                 Focus::View { view, .. }
@@ -2634,7 +2647,7 @@ impl Context {
             Action::ReadAloud => Offer::Shortcut(Shortcut::ReadAloud),
             Action::StopAloud => Offer::Shortcut(Shortcut::StopAloud),
             Action::ShowTabs => {
-                if self.arranged() != Some(Arranged::Panes) {
+                if self.arranged().is_none_or(|it| it.is(Arranged::Tabs)) {
                     return None;
                 }
                 let worktree = self.worktree_id()?;
@@ -2642,7 +2655,7 @@ impl Context {
                 Offer::Arrange(worktree, view, Arranged::Tabs)
             }
             Action::ShowPanes => {
-                if self.arranged() != Some(Arranged::Tabs) {
+                if self.arranged().is_none_or(|it| it.is(Arranged::Panes)) {
                     return None;
                 }
                 let worktree = self.worktree_id()?;
@@ -2711,7 +2724,7 @@ impl Context {
     }
 
     #[must_use]
-    pub fn arranged(&self) -> Option<Arranged> {
+    pub fn arranged(&self) -> Option<Grouped> {
         self.worktree_row().and_then(|worktree| worktree.arranged)
     }
 
@@ -2910,7 +2923,7 @@ fn start_skill(
 ) -> Result<Done, String> {
     let argv = agents::on_skill(harness, skill, None);
     let opens = Opens::Command(argv.map_err(|why| format!("menu: {skill}: {why}"))?);
-    Ok(place.open(on, opens))
+    Ok(place.open(on, opens, Placing::Tab))
 }
 
 fn started_skill(
@@ -2969,16 +2982,18 @@ enum Resolves {
 }
 
 impl Resolves {
-    fn open(&self, on: &Machine, opens: Opens) -> Done {
+    fn open(&self, on: &Machine, opens: Opens, placing: Placing) -> Done {
         match self {
             Resolves::Beside(Beside { session, view, .. }) => Done::Open {
                 on: on.clone(),
+                placing,
                 session: session.clone(),
                 view: *view,
                 opens,
             },
             Resolves::In(worktree) => Done::OpenIn {
                 on: on.clone(),
+                placing,
                 worktree: *worktree,
                 opens,
             },
@@ -3215,6 +3230,7 @@ pub enum Done {
     },
     Open {
         on: Machine,
+        placing: Placing,
         session: Listed,
         view: ViewKey,
         opens: Opens,
@@ -3241,6 +3257,7 @@ pub enum Done {
     },
     OpenIn {
         on: Machine,
+        placing: Placing,
         worktree: WorktreeId,
         opens: Opens,
     },
@@ -3725,12 +3742,17 @@ impl InteractiveMenu {
                 ),
                 Err(reason) => wrong(reason),
             },
-            Offer::OpenTerminal(place) => {
-                InteractiveDid::Closed(place.resolves().open(context.machine(), Opens::Shell))
-            }
+            Offer::OpenTerminal(place, placing) => InteractiveDid::Closed(place.resolves().open(
+                context.machine(),
+                Opens::Shell,
+                placing,
+            )),
             Offer::NewAgent(place) => {
                 let opens = Opens::Command(Argv::bare(keys.agent.harness()));
-                InteractiveDid::Closed(place.resolves().open(context.machine(), opens))
+                let opened = place
+                    .resolves()
+                    .open(context.machine(), opens, Placing::Tab);
+                InteractiveDid::Closed(opened)
             }
             Offer::SleepView(view) => {
                 InteractiveDid::Closed(Done::SleepView(context.machine().clone(), view))
@@ -4618,6 +4640,7 @@ fn finish_printed(
     };
     Done::Open {
         on: on.clone(),
+        placing: Placing::Tab,
         session,
         view,
         opens,
@@ -4658,12 +4681,14 @@ fn finish_checks(
     match resolves {
         Resolves::Beside(Beside { session, view, .. }) => Done::Open {
             on,
+            placing: Placing::Tab,
             session,
             view,
             opens,
         },
         Resolves::In(worktree) => Done::OpenIn {
             on,
+            placing: Placing::Tab,
             worktree,
             opens,
         },
@@ -4699,12 +4724,14 @@ fn finish_rebased(
     match resolves {
         Resolves::Beside(Beside { session, view, .. }) => Done::Open {
             on,
+            placing: Placing::Tab,
             session,
             view,
             opens: Opens::Command(command),
         },
         Resolves::In(worktree) => Done::OpenIn {
             on,
+            placing: Placing::Tab,
             worktree,
             opens: Opens::Command(command),
         },
@@ -5062,6 +5089,7 @@ impl PullingMenu {
             }
             (At::There(place), Some(argv)) => PulledDid::Closed(Done::Open {
                 on,
+                placing: Placing::Tab,
                 session: place.listed().clone(),
                 view: ViewKey::of(place.terminal()),
                 opens: Opens::Command(argv),
@@ -6237,7 +6265,7 @@ mod tests {
         on: Machine,
         place: WorktreePlace,
         row: ViewRow,
-        arranged: Option<Arranged>,
+        arranged: Option<Grouped>,
     ) -> Context {
         let folder = row.cwd();
         let worktree = WorktreeRow {
@@ -6254,13 +6282,13 @@ mod tests {
         Context::of_view(on, directory("/w/lune"), worktree, row, Origin::Sidebar)
     }
 
-    fn view_context_arranged(on: Machine, row: ViewRow, arranged: Option<Arranged>) -> Context {
+    fn view_context_arranged(on: Machine, row: ViewRow, arranged: Option<Grouped>) -> Context {
         let place = ViewPlace::new_in("lune", 1, 1, 4).worktree().clone();
         view_context_at(on, place, row, arranged)
     }
 
     fn view_context_of(on: Machine, row: ViewRow) -> Context {
-        view_context_arranged(on, row, Some(Arranged::Tabs))
+        view_context_arranged(on, row, Some(Grouped::Tabs))
     }
 
     fn view_row() -> Context {
@@ -6281,7 +6309,7 @@ mod tests {
 
     fn own_view_on(on: Machine) -> Context {
         let place = ViewPlace::new_in("lune", 3, 1, 4).worktree().clone();
-        view_context_at(on, place, own_row(), Some(Arranged::Tabs))
+        view_context_at(on, place, own_row(), Some(Grouped::Tabs))
     }
 
     fn own_view() -> Context {
@@ -6321,7 +6349,7 @@ mod tests {
             repository: Some("/w/lune".to_owned()),
             pull_request: None,
             issue: None,
-            arranged: Some(Arranged::Tabs),
+            arranged: Some(Grouped::Tabs),
             flow: None,
         }
     }
@@ -6346,6 +6374,7 @@ mod tests {
     fn beside_row(command: Vec<String>) -> Done {
         Done::Open {
             on: Machine::Local,
+            placing: Placing::Tab,
             session: listed(),
             view: ViewKey::terminal(4),
             opens: agent(command),
@@ -6543,10 +6572,11 @@ mod tests {
         let (menu, wants) = stays(opened(own_view(), Some('t')));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 10, SpinnerFrame::REST).0),
             [
                 "─ Terminal ──────── lune/main ─",
-                " o  Open",
+                " s  Split",
+                " t  Tab",
                 " d  Close",
                 " r  Rename…",
                 " u  Revive",
@@ -6555,18 +6585,22 @@ mod tests {
                 " <BS> - Back, <ESC> - Close",
             ]
         );
-        let done = closed(menu.key(&char('o')));
-        let opens = Opens::Shell;
-        let (session, view) = (project().listed().clone(), ViewKey::terminal(4));
-        assert_eq!(
-            done,
-            Done::Open {
-                on: Machine::Local,
-                session,
-                view,
-                opens
-            }
-        );
+        for (key, placing) in [('s', Placing::Split), ('t', Placing::Tab)] {
+            let (menu, _) = stays(opened(own_view(), Some('t')));
+            let done = closed(menu.key(&char(key)));
+            let opens = Opens::Shell;
+            let (session, view) = (project().listed().clone(), ViewKey::terminal(4));
+            assert_eq!(
+                done,
+                Done::Open {
+                    on: Machine::Local,
+                    placing,
+                    session,
+                    view,
+                    opens
+                }
+            );
+        }
         let (menu, _) = stays(opened(own_view(), Some('t')));
         assert_eq!(
             closed(menu.key(&KeyEvent::from(KeyCode::Esc))),
@@ -6706,6 +6740,7 @@ mod tests {
             done,
             Done::Open {
                 on: Machine::Local,
+                placing: Placing::Tab,
                 session,
                 view,
                 opens
@@ -6760,7 +6795,7 @@ mod tests {
             view: Some(ViewKey::terminal(4)),
             arranged,
         };
-        let (tabs, panes) = (Some(Arranged::Tabs), Some(Arranged::Panes));
+        let (tabs, panes) = (Some(Grouped::Tabs), Some(Grouped::Panes));
         assert_eq!(
             closed(stays(opened(on(tabs), Some('l'))).0.key(&char('p'))),
             arrange(Arranged::Panes)
@@ -6773,6 +6808,16 @@ mod tests {
         assert!(!on(panes).fits(Action::ShowPanes));
         assert!(!on(None).fits(Action::ShowTabs));
         assert!(!on(None).fits(Action::ShowPanes));
+        let mixed = Some(Grouped::Mixed);
+        assert!(
+            on(mixed).fits(Action::ShowTabs) && on(mixed).fits(Action::ShowPanes),
+            "tabs that hold splits regroup either way"
+        );
+        let lone = Some(Grouped::Lone);
+        assert!(
+            !on(lone).fits(Action::ShowTabs) && !on(lone).fits(Action::ShowPanes),
+            "a lone view is shown as tabs and as panes at once"
+        );
     }
 
     #[test]
@@ -6858,7 +6903,7 @@ mod tests {
             open_pr_ctx,
             project_on(Machine::Local),
             Context::of_machine(vps, Origin::Sidebar),
-            view_context_arranged(Machine::Local, row(), Some(Arranged::Panes)),
+            view_context_arranged(Machine::Local, row(), Some(Grouped::Panes)),
         ];
         for action in Action::ALL
             .into_iter()
@@ -6915,6 +6960,7 @@ mod tests {
         let bare = |program: &str| agent(vec![program.to_owned()]);
         let in_worktree = |opens: Opens| Done::OpenIn {
             on: Machine::Local,
+            placing: Placing::Tab,
             worktree: worktree(),
             opens,
         };
@@ -6958,15 +7004,18 @@ mod tests {
             closed(menu.key(&char(key)))
         };
         assert_eq!(opened_by('c', 'n'), beside_row(vec!["claude".to_owned()]));
-        assert_eq!(
-            opened_by('t', 'o'),
-            Done::Open {
-                on: Machine::Local,
-                session: listed(),
-                view: ViewKey::terminal(4),
-                opens: Opens::Shell,
-            }
-        );
+        for (key, placing) in [('s', Placing::Split), ('t', Placing::Tab)] {
+            assert_eq!(
+                opened_by('t', key),
+                Done::Open {
+                    on: Machine::Local,
+                    placing,
+                    session: listed(),
+                    view: ViewKey::terminal(4),
+                    opens: Opens::Shell,
+                }
+            );
+        }
     }
 
     #[test]
@@ -7340,6 +7389,7 @@ mod tests {
             done,
             Done::OpenIn {
                 on: Machine::Local,
+                placing: Placing::Tab,
                 worktree: worktree(),
                 opens,
             }
@@ -7688,6 +7738,7 @@ mod tests {
             done,
             Done::Open {
                 on: vps(),
+                placing: Placing::Tab,
                 session,
                 view: at,
                 opens
@@ -9605,6 +9656,7 @@ mod tests {
             closed(menu.key(&char('t'))),
             Done::Open {
                 on: Machine::Local,
+                placing: Placing::Tab,
                 session: listed(),
                 view: ViewKey::terminal(4),
                 opens: Opens::Command(

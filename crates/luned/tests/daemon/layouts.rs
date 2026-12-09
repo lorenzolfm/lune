@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 
-use lune_domain::projects::{Opens, Size, ViewId, WorktreeId};
+use lune_domain::projects::{Grouped, Opens, Size, ViewId, WorktreeId};
 use lune_waits::{Patience, QUIET, Span, eventually, eventually_showing, shell};
 use luned::Daemon;
 use luned::api::change_projects_request::{
@@ -40,7 +40,7 @@ use crate::host::{Host, PATIENT, Slot, Waits, folder_in, script, side_by_side, s
 use crate::own::{self, Owned, OwnedMux};
 use crate::projects::{self, asked, command, kept, project, running, worktree};
 use crate::remote::{FakeSsh, hosts, reached, skills_on};
-use crate::starts::{MENU, Window, directory, makes_shells, mouse, projects_of};
+use crate::starts::{MENU, Window, directory, grouped, makes_shells, mouse, projects_of};
 use crate::worktree::{cloned_as_wt, git, worktree_added};
 
 const WAITS: [&str; 2] = ["sleep", "600"];
@@ -187,6 +187,10 @@ impl<'a> Shown<'a> {
         self.open_beside(open::Beside::Largest(()), words)
     }
 
+    fn open_tab(&mut self) -> u64 {
+        self.open_beside(open::Beside::Tab(()), &WAITS)
+    }
+
     fn open_beside(&mut self, beside: open::Beside, words: &[&str]) -> u64 {
         let before = self.terminals();
         let opens = Some(running(words));
@@ -209,13 +213,10 @@ impl<'a> Shown<'a> {
 
     fn arrange(&mut self, arrangement: Arrangement) -> Laid {
         self.ask(Event::Arrange(arrangement.into()));
-        let shows = |laid: &Laid| match (laid.shown, arrangement) {
-            (Some(show_response::laid::Shown::Tabbed(_)), Arrangement::Tabs)
-            | (
-                Some(show_response::laid::Shown::Tiled(_) | show_response::laid::Shown::Full(_)),
-                Arrangement::Panes,
-            ) => true,
-            (_, _) => false,
+        let shows = |laid: &Laid| match arrangement {
+            Arrangement::Tabs => laid.tabs.iter().all(|tab| tab.views.len() == 1),
+            Arrangement::Panes => laid.tabs.len() == 1,
+            Arrangement::Unspecified => false,
         };
         self.until("the layout arranged as asked", shows)
     }
@@ -331,17 +332,31 @@ impl<'a> Shown<'a> {
 
 fn focused_of(laid: &Laid) -> Option<u64> {
     match laid.shown? {
-        show_response::laid::Shown::Tiled(it)
-        | show_response::laid::Shown::Full(it)
-        | show_response::laid::Shown::Tabbed(it) => Some(it),
+        show_response::laid::Shown::Tiled(it) | show_response::laid::Shown::Full(it) => Some(it),
     }
 }
 
 fn full_of(laid: &Laid) -> Option<u64> {
     match laid.shown? {
         show_response::laid::Shown::Full(it) => Some(it),
-        show_response::laid::Shown::Tiled(_) | show_response::laid::Shown::Tabbed(_) => None,
+        show_response::laid::Shown::Tiled(_) => None,
     }
+}
+
+fn tabs_of(laid: &Laid) -> Vec<Vec<u64>> {
+    laid.tabs.iter().map(|tab| tab.views.clone()).collect()
+}
+
+fn kept_grouped(owned: &Owned, worktree: u64) -> Option<Grouped> {
+    let persisted = fs::read_to_string(kept(&owned.host)).ok()?;
+    let parsed = lune_domain::projects::parse(
+        &persisted,
+        &mut |_| unreachable!("current projects file needs no migration"),
+        &mut || unreachable!("current projects file needs no new ids"),
+    )
+    .ok()?;
+    let (_, held) = parsed.projects.find(WorktreeId::of(worktree)?)?;
+    held.layout().grouped()
 }
 
 fn key(view: &View) -> Option<TerminalKey> {
@@ -476,13 +491,14 @@ fn a_layout_opens_terminals_the_mux_holds_tagged_and_sized_to_their_place() {
 }
 
 #[test]
-fn views_open_as_tabs_that_each_fill_the_layout_and_a_step_goes_to_the_tab_beside() {
+fn views_open_as_tabs_that_each_fill_the_layout_and_a_tab_step_goes_to_the_tab_beside() {
     use show_request::Direction::{Left, Right, Up};
+    use show_request::Order::{Next, Previous};
     let owned = Owned::new();
     let worktree = worktree_in_home(&owned);
     let mut shown = Shown::new(&owned, worktree, 80, 24);
     let first = shown.open();
-    let last = shown.open();
+    let last = shown.open_tab();
     shown.ask(Event::Focus(show_request::Focus {
         to: Some(focus::To::View(first)),
         step: 0,
@@ -490,12 +506,12 @@ fn views_open_as_tabs_that_each_fill_the_layout_and_a_step_goes_to_the_tab_besid
     shown.until("the first tab focused", |laid| {
         focused_of(laid) == Some(first)
     });
-    let middle = shown.open();
+    let middle = shown.open_tab();
     let laid = shown.laid.clone().unwrap();
-    assert_eq!(laid.shown, Some(show_response::laid::Shown::Tabbed(middle)));
+    assert_eq!(laid.shown, Some(show_response::laid::Shown::Tiled(middle)));
     assert_eq!(
-        shown.terminals(),
-        [first, middle, last],
+        tabs_of(&laid),
+        [[first], [middle], [last]],
         "a tab opens after the focused one"
     );
     assert!(
@@ -515,41 +531,36 @@ fn views_open_as_tabs_that_each_fill_the_layout_and_a_step_goes_to_the_tab_besid
         let to = Some(focus::To::Direction(direction.into()));
         Event::Focus(show_request::Focus { to, step })
     };
+    let tab = |order: show_request::Order, step| {
+        let to = Some(focus::To::Tab(order.into()));
+        Event::Focus(show_request::Focus { to, step })
+    };
     let edged = |direction: show_request::Direction, step| show_response::Edged {
         worktree,
         direction: direction.into(),
         step,
     };
-    shown.ask(step(Right, 1));
+    for (at, direction) in [Right, Up, Left].into_iter().enumerate() {
+        let at = u64::try_from(at).unwrap() + 1;
+        shown.ask(step(direction, at));
+        assert_eq!(
+            shown.until_edged(),
+            edged(direction, at),
+            "a step stays inside the tab of one view"
+        );
+    }
+    shown.ask(tab(Next, 4));
     shown.until("the last tab focused", |laid| {
         focused_of(laid) == Some(last)
     });
-    shown.ask(step(Right, 2));
-    assert_eq!(
-        shown.until_edged(),
-        edged(Right, 2),
-        "the last tab is the edge on the right"
-    );
-    shown.ask(step(Up, 3));
-    assert_eq!(
-        shown.until_edged(),
-        edged(Up, 3),
-        "tabs have nothing above or below"
-    );
-    shown.ask(step(Left, 4));
-    shown.until("the middle tab focused", |laid| {
-        focused_of(laid) == Some(middle)
-    });
-    shown.ask(step(Left, 5));
-    shown.until("the first tab focused", |laid| {
+    shown.ask(tab(Next, 5));
+    shown.until("the first tab focused, round from the last", |laid| {
         focused_of(laid) == Some(first)
     });
-    shown.ask(step(Left, 6));
-    assert_eq!(
-        shown.until_edged(),
-        edged(Left, 6),
-        "the first tab is the edge on the left"
-    );
+    shown.ask(tab(Previous, 6));
+    shown.until("the last tab focused, round from the first", |laid| {
+        focused_of(laid) == Some(last)
+    });
 
     let grow = show_request::Growth::Grow.into();
     let every = Some(resize::Sides::Every(()));
@@ -560,7 +571,7 @@ fn views_open_as_tabs_that_each_fill_the_layout_and_a_step_goes_to_the_tab_besid
     shown.ask(Event::Fullscreen(()));
     assert!(
         shown.until_refused().contains("whole already"),
-        "tabs fill no view"
+        "a tab of one view fills it already"
     );
     assert!(
         shown.refused.is_empty(),
@@ -568,6 +579,58 @@ fn views_open_as_tabs_that_each_fill_the_layout_and_a_step_goes_to_the_tab_besid
         shown.refused
     );
     assert!(shown.edged.is_empty(), "{:?}", shown.edged);
+}
+
+#[test]
+fn a_split_opens_in_the_focused_tab_and_a_tab_after_it_and_a_tab_goes_with_its_last_view() {
+    let owned = Owned::new();
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::new(&owned, worktree, 80, 24);
+    let first = shown.open();
+    let second = shown.open_beside(open::Beside::Focused(()), &WAITS);
+    let third = shown.open_tab();
+    let laid = shown.laid.clone().unwrap();
+    assert_eq!(
+        tabs_of(&laid),
+        [vec![first, second], vec![third]],
+        "a split stays in its tab, a tab opens after it"
+    );
+    assert_eq!(laid.shown, Some(show_response::laid::Shown::Tiled(third)));
+    let rects: Vec<_> = laid.views.iter().map(|view| (view.id, view.rect)).collect();
+    assert_eq!(
+        rects,
+        [
+            (first, Some(rect(0, 0, 40, 24))),
+            (second, Some(rect(40, 0, 40, 24))),
+            (third, Some(rect(0, 0, 80, 24))),
+        ],
+        "each tab tiles the whole layout"
+    );
+    let listed = |owned: &Owned| {
+        let worktree = watched_worktree(owned, worktree)?;
+        let tabs: Vec<_> = worktree.tabs.iter().map(|tab| tab.views.clone()).collect();
+        Some(tabs)
+    };
+    eventually("watch lists the tabs", || {
+        (listed(&owned) == Some(vec![vec![first, second], vec![third]])).then_some(())
+    });
+    eventually("the projects file keeps two tabs", || {
+        (kept_grouped(&owned, worktree) == Some(Grouped::Mixed)).then_some(())
+    });
+
+    shown.ask(Event::Close(third));
+    let laid = shown.until("the tab of one view goes with it", |laid| {
+        laid.tabs.len() == 1
+    });
+    assert_eq!(tabs_of(&laid), [[first, second]]);
+    assert_eq!(
+        focused_of(&laid),
+        Some(second),
+        "the tab before shows the view it last focused"
+    );
+    eventually("watch lists one tab", || {
+        (listed(&owned) == Some(vec![vec![first, second]])).then_some(())
+    });
 }
 
 #[test]
@@ -606,17 +669,15 @@ fn a_worktree_shown_as_panes_tiles_its_views_keeps_that_and_goes_back_to_tabs() 
             .all(|(it, share)| sized(&owned, *it) == Some(*share))
             .then_some(())
     });
-    let arranged = |owned: &Owned| watched_worktree(owned, worktree).unwrap().arranged;
+    let arranged = |owned: &Owned| grouped(&watched_worktree(owned, worktree).unwrap());
     assert_eq!(
         arranged(&owned),
-        Some(Arrangement::Panes.into()),
+        Some(Grouped::Panes),
         "watch says it shows panes"
     );
     drop((one, other));
-    let file = |owned: &Owned| fs::read_to_string(kept(&owned.host)).unwrap();
-    let panes = r#""panes": {"#;
     eventually("panes are kept within a sweep", || {
-        file(&owned).contains(panes).then_some(())
+        (kept_grouped(&owned, worktree) == Some(Grouped::Panes)).then_some(())
     });
 
     owned.stop_daemon();
@@ -630,11 +691,11 @@ fn a_worktree_shown_as_panes_tiles_its_views_keeps_that_and_goes_back_to_tabs() 
     );
     again.arrange(Arrangement::Tabs);
     eventually("tabs are kept within a sweep", || {
-        (!file(&owned).contains("panes")).then_some(())
+        (kept_grouped(&owned, worktree) == Some(Grouped::Tabs)).then_some(())
     });
     assert_eq!(
         arranged(&owned),
-        Some(Arrangement::Tabs.into()),
+        Some(Grouped::Tabs),
         "watch says it shows tabs"
     );
     let unsaid = Arrangement::Unspecified.into();
@@ -1192,7 +1253,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 14,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 15,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();
@@ -3224,8 +3285,8 @@ fn lune_shows_another_machine_s_worktree_types_there_and_opens_a_terminal_beside
     };
     window.send(MENU);
     window.spot_of("Terminal");
-    window.send("to");
-    eventually("t o opens a terminal beside it, there", || {
+    window.send("ts");
+    eventually("t s opens a terminal beside it, there", || {
         (far_terminals() == 2).then_some(())
     });
 }
@@ -4207,7 +4268,7 @@ fn revive_view_reopens_terminals_that_ended_in_mux() {
 }
 
 #[test]
-fn revive_view_persists_panes_arrangement_when_reopening_empty_plain_folder() {
+fn revive_view_persists_its_one_view_when_reopening_an_empty_plain_folder() {
     let owned = Owned::new();
     let folder = work_folder(&owned);
     let worktree = worktree(&owned.host, project(&owned.host, &folder, None), &folder);
@@ -4237,9 +4298,9 @@ fn revive_view_persists_panes_arrangement_when_reopening_empty_plain_folder() {
         .find(WorktreeId::of(worktree).unwrap())
         .unwrap();
     assert_eq!(
-        persisted_worktree.layout().arranged(),
-        Some(lune_domain::projects::Arranged::Panes),
-        "reviving into an empty plain folder persists panes immediately"
+        persisted_worktree.layout().grouped(),
+        Some(lune_domain::projects::Grouped::Lone),
+        "reviving into an empty plain folder persists its one view immediately"
     );
 
     shown.until("revived view opens tiled in panes", |laid| {

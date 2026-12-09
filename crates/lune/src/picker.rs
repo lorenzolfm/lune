@@ -6229,6 +6229,7 @@ mod tests {
     use crate::close::Doing;
     use crate::menu::{Folder, Ran, ShelvedTerminal, ViewRow, WorktreeRow};
     use crate::spots::Hit;
+    use crate::viewed::Placing;
     use lune_domain::projects::ViewId;
 
     const NOW: Duration = Duration::from_secs(1000);
@@ -8785,11 +8786,19 @@ mod tests {
         let names: Vec<String> = shown.iter().map(|line| named(line)).collect();
         assert_eq!(
             names,
-            ["Open", "Close", "Rename…", "Revive", "Welcome", "Unread"]
+            [
+                "Split",
+                "Tab",
+                "Close",
+                "Rename…",
+                "Revive",
+                "Welcome",
+                "Unread"
+            ]
         );
         assert_eq!(
             keyed_action(&picker),
-            ("Open".to_owned(), "Space t o".to_owned())
+            ("Split".to_owned(), "Space t s".to_owned())
         );
 
         typed(&mut picker, "rev");
@@ -8829,14 +8838,14 @@ mod tests {
     #[test]
     fn sub_actions_show_origin_shortcuts_and_direct_leaves_execute_immediately() {
         for (origin, expected_open, expected_quit) in [
-            (Origin::Views, "Space t o", "Space q"),
-            (Origin::Sidebar, "Space t o", "q"),
+            (Origin::Views, "Space t s", "Space q"),
+            (Origin::Sidebar, "Space t s", "q"),
         ] {
             let mut picker = palette(origin);
             assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
             assert_eq!(
                 keyed_action(&picker),
-                ("Open".to_owned(), expected_open.to_owned())
+                ("Split".to_owned(), expected_open.to_owned())
             );
             assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
             typed(&mut picker, "quit");
@@ -8991,10 +9000,10 @@ mod tests {
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "terminal");
         press(&mut picker, KeyCode::Enter);
-        typed(&mut picker, "open");
+        typed(&mut picker, "split");
         let act = Picked::Menu {
             context: fix_context(Origin::Views),
-            action: Action::OpenTerminal,
+            action: Action::SplitTerminal,
             agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), act);
@@ -9870,6 +9879,7 @@ mod tests {
         assert!(said(&picker).contains("2/2"));
         let expected = Done::Open {
             on: Machine::Local,
+            placing: Placing::Tab,
             session: fix().project.listed().clone(),
             view: ViewKey::terminal(3),
             opens: projects::Opens::Command(
@@ -9929,6 +9939,7 @@ mod tests {
             .expect("the rendered skills list has a clickable spot for tigerstyle");
         let expected = Done::Open {
             on: Machine::Local,
+            placing: Placing::Tab,
             session: fix().project.listed().clone(),
             view: ViewKey::terminal(3),
             opens: projects::Opens::Command(
@@ -9984,6 +9995,7 @@ mod tests {
             Picked::Done {
                 done: Done::OpenIn {
                     on: Machine::Local,
+                    placing: Placing::Tab,
                     worktree: fix().worktree,
                     opens: projects::Opens::Command(
                         agents::on_skill(

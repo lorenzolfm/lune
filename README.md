@@ -91,6 +91,19 @@ commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
 `Quit`). `Super j` and `Super o` jump directly to worktrees and projects,
 `Space c s` switches agents and `Space l c` collapses the sidebar.
 
+A worktree's views sit in tabs, and each tab holds its own split of panes.
+`Terminal` › `Split` (`Space t s`) opens a shell in a pane beside the focused
+view, and `Terminal` › `Tab` (`Space t t`) opens one in a new tab after the
+current one. A split with no room left says so in a notice; it never opens a
+tab instead. `Agent` › `New`, briefs, flow steps and `lune start` open a new
+tab, and a brief or a flow step leaves the tab you are on in front. The tab
+bar on top of the views shows one entry per tab, named for its focused view
+with a pane count when it holds more than one; a click switches to it, and so
+do `g t` and `g T` in Normal on a view. `Ctrl w h/j/k/l` moves only between the
+panes of the tab shown. Closing a tab's last view closes the tab and shows the
+next one (the one before when it was last). `Layout` › `Show as tabs` puts each
+view in a tab of its own, and `Show as panes` gathers them all into one tab.
+
 Notices pop up as toasts in the top-right corner of the views. Info fades after
 3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or
 `Log` › `Dismiss notice`) dismisses the newest sooner. `Log` › `Open` shows

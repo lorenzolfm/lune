@@ -914,7 +914,7 @@ const OPENING: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opening {
     IfEmpty,
-    Beside,
+    Tab,
 }
 
 enum Asking {
@@ -934,8 +934,8 @@ pub fn opened(
     open_in(path, worktree, opens, opening).map(drop)
 }
 
-pub fn opened_beside(path: &Path, worktree: WorktreeId, opens: Opens) -> Result<ViewId, String> {
-    let made = open_in(path, worktree, opens, Opening::Beside)?;
+pub fn opened_in_tab(path: &Path, worktree: WorktreeId, opens: Opens) -> Result<ViewId, String> {
+    let made = open_in(path, worktree, opens, Opening::Tab)?;
     made.ok_or_else(|| "luned opened no view of its own".to_owned())
 }
 
@@ -956,7 +956,7 @@ fn open_in(
     });
     let beside = match opening {
         Opening::IfEmpty => Beside::Alone,
-        Opening::Beside => Beside::Focused,
+        Opening::Tab => Beside::Tab,
     };
     let mut asking = Asking::Unsent(FocusAsked::Open { beside, opens });
     let until = Instant::now() + OPENING;
@@ -971,7 +971,7 @@ fn open_in(
             Heard::Laid { laid, heard } => {
                 asking = match (asking, opening) {
                     (Asking::Unsent(_), Opening::IfEmpty) if !laid.is_empty() => return Ok(None),
-                    (Asking::Unsent(open), Opening::IfEmpty | Opening::Beside) => {
+                    (Asking::Unsent(open), Opening::IfEmpty | Opening::Tab) => {
                         let before = laid.views().map(|view| view.id).collect();
                         let asked = show.ask_focus(open);
                         Asking::Sent { before, asked }
@@ -1006,7 +1006,7 @@ fn made_in(
     match (focused.filter(|view| !before.contains(view)), opening) {
         (Some(view), _) => Ok(Some(view)),
         (None, Opening::IfEmpty) => Ok(None),
-        (None, Opening::Beside) => {
+        (None, Opening::Tab) => {
             Err("luned heard the ask to open a view, and focused no new one".to_owned())
         }
     }

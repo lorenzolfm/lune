@@ -115,7 +115,8 @@ use crate::state;
 use crate::statusbar;
 use crate::toasts;
 use crate::viewed::{
-    self, Across, CursorStyle, DrawnTiles, Heeded, Viewed, VisualExit, VisualKeyed, VisualSync,
+    self, Across, CursorStyle, DrawnTiles, Heeded, Placing, Viewed, VisualExit, VisualKeyed,
+    VisualSync,
 };
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
@@ -6594,6 +6595,10 @@ impl App {
                 self.sidebar.notify(Level::Warn, note);
                 true
             }
+            VisualKeyed::Tab(order) => {
+                self.with_shown(|right| right.step_tab(order));
+                true
+            }
         }
     }
 
@@ -7932,11 +7937,12 @@ impl App {
             Asked::Open {
                 asking,
                 on,
+                placing,
                 project,
                 beside,
                 opens,
             } => {
-                self.project_open(asking, &on, project, beside, opens, wall);
+                self.project_open(asking, &on, project, beside, (opens, placing), wall);
             }
             Asked::Welcome {
                 asking,
@@ -7969,11 +7975,12 @@ impl App {
             Asked::OpenIn {
                 asking,
                 on,
+                placing,
                 worktree,
                 opens,
             } => {
                 self.go_worktree(&on, worktree, None, wall);
-                self.with_shown(|right| right.open_beside_focused(opens));
+                self.with_shown(|right| right.open(opens, placing));
                 self.give_opened(Opener::of(asking), wall);
             }
             Asked::NewWorktree {
@@ -8732,7 +8739,7 @@ impl App {
         on: &Machine,
         project: ProjectId,
         beside: ViewKey,
-        opens: Opens,
+        (opens, placing): (Opens, Placing),
         now: SystemTime,
     ) {
         let Some(project) = self.projected.project(on, project) else {
@@ -8744,7 +8751,7 @@ impl App {
             return self.sidebar.notify(Level::Error, no_view(beside));
         };
         self.go_worktree(on, worktree, Some(target), now);
-        self.with_shown(|right| right.open_beside_focused(opens));
+        self.with_shown(|right| right.open(opens, placing));
         self.give_opened(Opener::of(asking), now);
     }
 
@@ -10733,6 +10740,8 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use lune_domain::projects::Grouped;
+
     use lune_mux::screen::{
         CursorShape, Ending, Glyph, Grapheme, SCROLLBACK_BYTES_NONE, Screen, Size,
     };
@@ -11109,7 +11118,7 @@ mod tests {
             folder: "/w/lune".to_owned(),
             seen: Some(api::worktree::Seen::Unread(())),
             terminals,
-            arranged: Some(api::Arrangement::Tabs.into()),
+            tabs: Vec::new(),
             ..api::Worktree::default()
         };
         let project = api::Project {
@@ -13822,7 +13831,7 @@ mod tests {
                 folder: "/w/lune".to_owned(),
                 seen: Some(api::worktree::Seen::Unread(())),
                 terminals: vec![term],
-                arranged: Some(api::Arrangement::Tabs.into()),
+                tabs: Vec::new(),
                 ..api::Worktree::default()
             };
             let project = api::Project {
@@ -14076,6 +14085,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                tabs: Vec::new(),
             })
             .unwrap()
         };
@@ -15015,7 +15025,7 @@ mod tests {
                     folder: dir.to_owned(),
                     seen: Some(api::worktree::Seen::Unread(())),
                     terminals: Vec::new(),
-                    arranged: Some(api::Arrangement::Tabs.into()),
+                    tabs: Vec::new(),
                     ..api::Worktree::default()
                 }],
                 listing: None,
@@ -15784,6 +15794,7 @@ mod tests {
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                tabs: Vec::new(),
             })
             .unwrap()
         };
@@ -16212,7 +16223,6 @@ mod tests {
 
     #[test]
     fn palette_from_a_view_runs_unread_and_pr_actions_without_moving_focus_to_the_sidebar() {
-        use lune_domain::projects::Arranged;
         use lune_protocol::github::{PullPage, PullRequest, State};
 
         use crate::actions::PALETTE;
@@ -16244,7 +16254,7 @@ mod tests {
                 at: Sitting::Worktree {
                     worktree,
                     layout: SeatedLayout::Live {
-                        arranged: Arranged::Tabs,
+                        arranged: Grouped::Tabs,
                         version: None,
                         view: Some(ViewKey::terminal(1)),
                     },
@@ -18003,6 +18013,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 ],
                 shown: Some(show_response::laid::Shown::Tiled(98)),
                 version: None,
+                tabs: Vec::new(),
             })
             .unwrap()
         };
@@ -18064,6 +18075,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             views,
             shown: Some(show_response::laid::Shown::Tiled(focused)),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap()
     }
@@ -18903,6 +18915,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(1)),
                 version: None,
+                tabs: Vec::new(),
             })
             .unwrap()
         };
@@ -19880,6 +19893,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap();
         app.handle_at(
@@ -20105,6 +20119,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }],
             shown: Some(show_response::laid::Shown::Tiled(1)),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap();
         app.handle_at(
@@ -20533,7 +20548,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     #[test]
     fn palette_close_and_waiting_actions_stay_in_the_palette_box_and_tuck_on_leave() {
-        use lune_domain::projects::{Arranged, Dir};
+        use lune_domain::projects::Dir;
         use lune_protocol::github::PullNumber;
         use lune_protocol::said::Said;
         use luned::prunes;
@@ -20558,7 +20573,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 at: Sitting::Worktree {
                     worktree,
                     layout: SeatedLayout::Live {
-                        arranged: Arranged::Tabs,
+                        arranged: Grouped::Tabs,
                         version: None,
                         view: Some(ViewKey::terminal(2)),
                     },
@@ -20797,7 +20812,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     #[test]
     fn palette_refuses_new_waits_when_working_is_full_and_recovers_after_one_finishes() {
-        use lune_domain::projects::Arranged;
         use lune_protocol::said::Said;
         use luned::rebases::{Came, Rebased};
 
@@ -20820,7 +20834,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 at: Sitting::Worktree {
                     worktree,
                     layout: SeatedLayout::Live {
-                        arranged: Arranged::Tabs,
+                        arranged: Grouped::Tabs,
                         version: None,
                         view: Some(ViewKey::terminal(2)),
                     },
@@ -21072,7 +21086,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 folder: folder.to_owned(),
                 seen: Some(api::worktree::Seen::Unread(())),
                 terminals,
-                arranged: Some(api::Arrangement::Tabs.into()),
+                tabs: Vec::new(),
                 ..api::Worktree::default()
             };
         let project = api::Project {
@@ -21802,7 +21816,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 folder: folder.to_owned(),
                 seen: Some(api::worktree::Seen::Unread(())),
                 terminals,
-                arranged: Some(api::Arrangement::Tabs.into()),
+                tabs: Vec::new(),
                 ..api::Worktree::default()
             };
         let host = Host {
