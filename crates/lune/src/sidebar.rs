@@ -18459,6 +18459,7 @@ mod tests {
         );
         for line in [
             " Esc             Normal in sidebar",
+            " Esc Esc         Send Esc to the program (Insert)",
             " Ctrl g          Insert / Locked (per view)",
             " Ctrl w h/j/k/l  Move views or sidebar (Normal)",
             " Space           Commands menu (views, diff, log)",

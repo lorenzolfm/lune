@@ -68,8 +68,10 @@ the row of the view you left), `Ctrl g` switches between Insert and Locked, and
 `i`, `a` or `Enter` on a view (or `Enter` in the sidebar) returns to Insert (or
 Locked) and snaps the scrollback to the bottom. In Insert, lune takes only
 `Esc`, `Ctrl g`, `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read
-aloud) and `Super` chords; lock the view with `Ctrl g` when the program needs
-`Esc`. In Normal, `Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move between views and the
+aloud) and `Super` chords. To send the program one `Esc` (to interrupt Claude
+or leave vim's insert mode), press `Esc Esc` quickly: the second `Esc` within
+300 ms goes to the view you just left and puts you back in Insert on it. Lock
+the view with `Ctrl g` when the program needs every `Esc`. In Normal, `Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move between views and the
 sidebar, `s` opens flash labels (a plain label on a worktree or view row shows
 it on the right and keeps the focus in the sidebar in Normal, a plain label on
 a tile on the right focuses that tile in Normal, a plain label on a folded

@@ -416,6 +416,10 @@ pub enum Event {
 
 const TICK: Duration = Duration::from_secs(1);
 
+const ESC_AGAIN: Duration = Duration::from_millis(300);
+
+const _: () = assert!(ESC_AGAIN.as_millis() > 0 && ESC_AGAIN.as_millis() < 1000);
+
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 const _: () = assert!(FRAME_INTERVAL.as_millis() > 0);
@@ -774,6 +778,13 @@ struct NoBox(());
 struct InsertRoute {
     target: InsertTarget,
     _no_box: NoBox,
+}
+
+#[derive(Clone, Debug)]
+struct LeftInsert {
+    view: LockedView,
+    side: SplitSide,
+    at: Instant,
 }
 
 enum KeyRoute {
@@ -2166,6 +2177,7 @@ pub struct App {
     image: images::Going,
     repeats: dictation::Repeats,
     aloud_repeats: dictation::Repeats,
+    left_insert: Option<LeftInsert>,
     aloud: Option<Aloud>,
     copies: Copies,
     speech: Option<Speech>,
@@ -3889,6 +3901,7 @@ impl App {
             image: images::Going::default(),
             repeats: dictation::Repeats::of(dictation::KEY),
             aloud_repeats: dictation::Repeats::of(aloud::KEY),
+            left_insert: None,
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, events.clone())),
@@ -6049,6 +6062,9 @@ impl App {
         };
         if heard {
             self.inputs += 1;
+            if !matches!(input, Input::Key(_)) {
+                self.left_insert = None;
+            }
         }
         match input {
             Input::Key(key) => self.key(&key, now),
@@ -6136,6 +6152,11 @@ impl App {
 
     #[must_use]
     fn key(&mut self, key: &KeyEvent, now: Moment) -> bool {
+        let left_insert = if key.kind == KeyEventKind::Release {
+            None
+        } else {
+            self.left_insert.take()
+        };
         let key = self.repeats.read(*key, now.steady);
         let key = &self.aloud_repeats.read(key, now.steady);
         if let Some(Over::Dictation(dictation, _)) = &mut self.over {
@@ -6156,6 +6177,11 @@ impl App {
         let Some(pressed) = PressedKey::parse(*key) else {
             return false;
         };
+        if let Some(left) = left_insert
+            && self.esc_again(&left, &pressed, now)
+        {
+            return true;
+        }
         let press_kind = pressed.kind();
         let chord = pressed.chord();
         if self.over.is_some() {
@@ -6293,7 +6319,7 @@ impl App {
                     }
                     return self.read_aloud() | dirty;
                 }
-                return self.key_insert(route, &pressed, now.system, dirty);
+                return self.key_insert(route, &pressed, now, dirty);
             }
             KeyRoute::Normal => {}
         }
@@ -6484,9 +6510,10 @@ impl App {
         &mut self,
         route: InsertRoute,
         key: &PressedKey,
-        now: SystemTime,
+        moment: Moment,
         dirty: bool,
     ) -> bool {
+        let now = moment.system;
         let chord = key.chord();
         if chord == NORMAL {
             if key.kind() == PressKind::Repeat {
@@ -6498,7 +6525,7 @@ impl App {
                 self.effects.cancel_ask(turn);
                 return true;
             }
-            self.leave_insert_to_sidebar(route, now);
+            self.leave_insert_to_sidebar(route, moment);
             return true;
         }
         if chord == LOCK {
@@ -9331,12 +9358,58 @@ impl App {
         assert!(held, "the sidebar holds the keys");
     }
 
-    fn leave_insert_to_sidebar(&mut self, _route: InsertRoute, now: SystemTime) {
-        self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now);
+    fn leave_insert_to_sidebar(&mut self, route: InsertRoute, now: Moment) {
+        let side = self.pane.side();
+        assert!(side.is_insert(), "only Insert is left for the sidebar");
+        self.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
         assert!(
             matches!(self.open_holder(NoBox(())), OpenHolder::Sidebar(_)),
             "Esc from Insert gives keys directly to the sidebar"
         );
+        assert!(
+            self.left_insert.is_none(),
+            "a focus change forgets a left Insert"
+        );
+        if let InsertTarget::Terminal(view) = route.target {
+            self.left_insert = Some(LeftInsert {
+                view,
+                side,
+                at: now.steady,
+            });
+        }
+    }
+
+    #[must_use]
+    fn esc_again(&mut self, left: &LeftInsert, key: &PressedKey, now: Moment) -> bool {
+        if key.chord() != NORMAL || key.kind() != PressKind::Press {
+            return false;
+        }
+        let Some(since) = now.steady.checked_duration_since(left.at) else {
+            return false;
+        };
+        if since > ESC_AGAIN {
+            return false;
+        }
+        if !matches!(self.key_route(), KeyRoute::Normal)
+            || !matches!(self.holder(), Holder::Sidebar(Holding::Nothing))
+        {
+            return false;
+        }
+        let target = InsertTarget::Terminal(left.view.clone());
+        if self.pane.insert_target().as_ref() != Some(&target) {
+            return false;
+        }
+        assert!(left.side.is_insert(), "a left Insert returns to Insert");
+        self.give(left.side, None, now.system);
+        let back = match self.key_route() {
+            KeyRoute::Insert(route) => route.target == target,
+            KeyRoute::Locked(view) => view == left.view,
+            KeyRoute::Normal => false,
+        };
+        assert!(back, "Esc Esc returns to the view it left");
+        let _ = self.key_to_session(key, now.system);
+        assert!(self.left_insert.is_none(), "Esc Esc is no first Esc");
+        true
     }
 
     #[must_use]
@@ -9943,6 +10016,7 @@ impl App {
     }
 
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
+        self.left_insert = None;
         self.clear_window_moves();
         let previous_side = self.pane.side();
         let side = if over.is_some() && side.is_flash_peek() {
@@ -18116,6 +18190,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         for (code, modifiers) in [
             NORMAL,
+            NORMAL,
             (KeyCode::Char(' '), KeyModifiers::CONTROL),
             dictation::KEY,
             aloud::KEY,
@@ -18167,6 +18242,185 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(&mut app, &mut terminal, LOCK.0, LOCK.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         assert_eq!(app.shown().take_unsent_keys(), []);
+    }
+
+    #[test]
+    fn esc_esc_sends_one_esc_to_the_view_left_and_returns_to_insert() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let start = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), start);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, start.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11), (2, 12)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            start,
+        );
+        app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
+        let view = match app.pane.insert_target() {
+            Some(InsertTarget::Terminal(view)) => view,
+            other => panic!("a terminal view takes Insert, got {other:?}"),
+        };
+        let _ = app.shown().take_unsent_keys();
+        let esc = crate::attached::key_said(&KeyEvent::new(NORMAL.0, NORMAL.1)).unwrap();
+        let soon = start + ESC_AGAIN / 2;
+        let late = start + ESC_AGAIN + Duration::from_millis(1);
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            [],
+            "the first Esc stays in lune"
+        );
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, soon);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            vec![esc.clone()],
+            "Esc Esc sends the program one Esc"
+        );
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(
+            app.pane.insert_target(),
+            Some(InsertTarget::Terminal(view.clone())),
+            "Esc Esc returns to the view it left"
+        );
+        assert!(
+            painted_bar_row(&mut app, 120, 24, soon).contains("☾ INSERT"),
+            "Esc Esc shows INSERT again"
+        );
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, soon);
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "a third Esc is a first Esc again"
+        );
+        assert_eq!(app.shown().take_unsent_keys(), []);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, soon);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(app.shown().take_unsent_keys(), vec![esc.clone()]);
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new_with_kind(
+                NORMAL.0,
+                NORMAL.1,
+                KeyEventKind::Release,
+            ))),
+            start,
+        );
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, soon);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            vec![esc.clone()],
+            "the first Esc's release does not part the two presses"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+
+        app.give(SplitSide::Collapsed(ViewMode::Insert), None, start.system);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, soon);
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Collapsed(ViewMode::Insert),
+            "Esc Esc on a collapsed view collapses the sidebar again"
+        );
+        assert_eq!(app.shown().take_unsent_keys(), vec![esc]);
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, late);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            [],
+            "a late Esc sends nothing"
+        );
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            "Esc in idle sidebar stays in Normal"
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+
+        let between = [
+            Input::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE)),
+            Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)),
+            Input::Key(KeyEvent::new_with_kind(
+                NORMAL.0,
+                NORMAL.1,
+                KeyEventKind::Repeat,
+            )),
+            Input::FocusLost,
+            Input::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ];
+        for input in between {
+            app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
+            press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+            let said = format!("{input:?}");
+            app.handle_at(Event::Input(input), start);
+            press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, soon);
+            assert_eq!(
+                app.shown().take_unsent_keys(),
+                [],
+                "{said} between the two presses sends nothing"
+            );
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Normal,
+                "{said} stays in Normal"
+            );
+            assert!(app.pane.is_sidebar(), "{said} keeps the sidebar");
+        }
+
+        app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new_with_kind(
+                NORMAL.0,
+                NORMAL.1,
+                KeyEventKind::Repeat,
+            ))),
+            soon,
+        );
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            [],
+            "a held Esc sends nothing"
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "a held Esc stays in Normal"
+        );
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, start.system);
+        press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, start);
+        assert_eq!(app.window_move(), WindowMove::Pending);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        assert_eq!(app.window_move(), WindowMove::Idle);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, soon);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            [],
+            "Esc after an Esc that cancelled a chord sends nothing"
+        );
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
     }
 
     #[test]
@@ -18247,6 +18501,17 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.pane.side(),
             SplitSide::Sidebar(SidebarSide::Pinned),
             "Esc on an idle home moves focus to the sidebar"
+        );
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Normal,
+            "Esc Esc on an idle home stays in Normal"
+        );
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+        assert!(
+            app.take_effects().is_empty(),
+            "Esc Esc on a home asks nothing"
         );
         let sidebar_prompt = home_prompt_text(&mut app, now.system);
         assert!(
