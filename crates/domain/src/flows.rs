@@ -15,6 +15,8 @@ use crate::reviews::ReviewArtifact;
 
 pub const STAGES_MAX: usize = 16;
 
+pub const STAGE_SKILLS_MAX: usize = 8;
+
 pub const FLOWS_MAX: usize = WORKTREES_MAX;
 
 pub const FLOW_NAME_DEFAULT: &str = "default";
@@ -101,6 +103,7 @@ const CONTINUE_FIX_CHECKS_PROMPT: &str = "Your previous run stopped because it h
     linters, commit your changes cleanly, and push to the branch.";
 
 const _: () = assert!(STAGES_MAX >= 5);
+const _: () = assert!(STAGE_SKILLS_MAX >= 3);
 const _: () = assert!(FLOWS_MAX > 0);
 const _: () = assert!(REBASE_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
 const _: () = assert!(FIX_CHECKS_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
@@ -288,6 +291,12 @@ impl fmt::Display for FlowLabel {
     }
 }
 
+impl AsRef<str> for FlowLabel {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ImplementPrompt(String);
@@ -350,6 +359,216 @@ impl StepPromptText {
 impl From<ImplementPrompt> for StepPromptText {
     fn from(prompt: ImplementPrompt) -> StepPromptText {
         StepPromptText(prompt.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SkillName(String);
+
+impl SkillName {
+    pub fn parse(raw: &str) -> Result<SkillName, String> {
+        if raw.trim().is_empty() {
+            return Err("review skill must not be empty".to_owned());
+        }
+        if raw.len() > NAME_BYTES_MAX {
+            return Err(format!("review skill exceeds {NAME_BYTES_MAX} bytes"));
+        }
+        if raw.starts_with('/') {
+            return Err("review skill must not start with '/'".to_owned());
+        }
+        if raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '`' | '\'' | '"'))
+        {
+            return Err(
+                "review skill must not contain whitespace, control characters, backticks, or quotes"
+                    .to_owned(),
+            );
+        }
+        Ok(SkillName(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SkillName {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<SkillName, String> {
+        SkillName::parse(&raw)
+    }
+}
+
+impl From<SkillName> for String {
+    fn from(skill: SkillName) -> String {
+        skill.0
+    }
+}
+
+impl fmt::Display for SkillName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SkillName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReviewSkillsOnDisk", into = "ReviewSkillsOnDisk")]
+pub struct ReviewSkills {
+    primary: SkillName,
+    extra: Vec<SkillName>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSkillsOnDisk {
+    skill: SkillName,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_skills: Vec<SkillName>,
+}
+
+impl TryFrom<ReviewSkillsOnDisk> for ReviewSkills {
+    type Error = String;
+
+    fn try_from(disk: ReviewSkillsOnDisk) -> Result<ReviewSkills, String> {
+        ReviewSkills::parse(disk.skill, disk.extra_skills)
+    }
+}
+
+impl From<ReviewSkills> for ReviewSkillsOnDisk {
+    fn from(skills: ReviewSkills) -> ReviewSkillsOnDisk {
+        ReviewSkillsOnDisk {
+            skill: skills.primary,
+            extra_skills: skills.extra,
+        }
+    }
+}
+
+impl ReviewSkills {
+    #[must_use]
+    pub fn single(skill: SkillName) -> ReviewSkills {
+        ReviewSkills {
+            primary: skill,
+            extra: Vec::new(),
+        }
+    }
+
+    pub fn parse(primary: SkillName, extra: Vec<SkillName>) -> Result<ReviewSkills, String> {
+        let skills_count = 1 + extra.len();
+        if skills_count > STAGE_SKILLS_MAX {
+            return Err(format!(
+                "review stage lists {skills_count} skills, exceeding limit of {STAGE_SKILLS_MAX}"
+            ));
+        }
+        assert!(extra.len() < STAGE_SKILLS_MAX);
+        for (index, item) in extra.iter().enumerate() {
+            if item == &primary || extra[..index].contains(item) {
+                return Err(format!(
+                    "duplicate review skill {:?} in one stage",
+                    item.as_str()
+                ));
+            }
+        }
+        Ok(ReviewSkills { primary, extra })
+    }
+
+    pub fn from_list(skills: Vec<SkillName>) -> Result<ReviewSkills, String> {
+        let mut iter = skills.into_iter();
+        let Some(primary) = iter.next() else {
+            return Err("review stage must list at least one skill".to_owned());
+        };
+        ReviewSkills::parse(primary, iter.collect())
+    }
+
+    #[must_use]
+    pub fn primary(&self) -> &SkillName {
+        &self.primary
+    }
+
+    #[must_use]
+    pub fn extra(&self) -> &[SkillName] {
+        &self.extra
+    }
+
+    #[must_use]
+    pub fn is_single(&self) -> bool {
+        self.extra.is_empty()
+    }
+
+    #[must_use]
+    pub fn single_skill(&self) -> Option<&SkillName> {
+        self.extra.is_empty().then_some(&self.primary)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        1 + self.extra.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &SkillName> {
+        std::iter::once(&self.primary).chain(self.extra.iter())
+    }
+
+    #[must_use]
+    pub fn comma_separated(&self) -> String {
+        if self.extra.is_empty() {
+            return self.primary.as_str().to_owned();
+        }
+        let bytes = self.iter().map(|s| s.as_str().len()).sum::<usize>() + self.extra.len() * 2;
+        let mut out = String::with_capacity(bytes);
+        out.push_str(self.primary.as_str());
+        for extra in &self.extra {
+            out.push_str(", ");
+            out.push_str(extra.as_str());
+        }
+        assert_eq!(out.len(), bytes);
+        out
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> Vec<String> {
+        self.iter().map(|skill| skill.as_str().to_owned()).collect()
+    }
+
+    pub fn of_api(
+        stage_skill: Option<&str>,
+        stage_skills: &[String],
+    ) -> Result<Option<ReviewSkills>, String> {
+        let legacy = stage_skill.map(SkillName::parse).transpose()?;
+        if stage_skills.is_empty() {
+            return Ok(legacy.map(ReviewSkills::single));
+        }
+        if stage_skills.len() > STAGE_SKILLS_MAX {
+            return Err(format!(
+                "flow lists {} stage skills, exceeding {STAGE_SKILLS_MAX}",
+                stage_skills.len()
+            ));
+        }
+        let mut parsed = Vec::with_capacity(stage_skills.len());
+        for raw in stage_skills {
+            parsed.push(SkillName::parse(raw)?);
+        }
+        let skills = ReviewSkills::from_list(parsed)?;
+        if let Some(legacy_skill) = legacy
+            && skills.single_skill() != Some(&legacy_skill)
+        {
+            return Err("flow stage_skill disagrees with stage_skills".to_owned());
+        }
+        Ok(Some(skills))
     }
 }
 
@@ -612,6 +831,15 @@ impl FlowPolicy {
 impl FlowSpec {
     #[must_use]
     pub fn default_spec() -> FlowSpec {
+        let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
+        let review_skills = ReviewSkills::parse(
+            skill("thermo-nuclear-review"),
+            vec![
+                skill("tigerstyle"),
+                skill("make-illegal-states-unrepresentable"),
+            ],
+        )
+        .expect("built-in default review skills are unique and bounded");
         FlowSpec {
             name: FLOW_NAME_DEFAULT.to_owned(),
             stages: vec![
@@ -620,22 +848,8 @@ impl FlowSpec {
                     kind: StageKind::Implement,
                 },
                 StageSpec {
-                    label: "tigerstyle".to_owned(),
-                    kind: StageKind::ReviewSkill {
-                        skill: "tigerstyle".to_owned(),
-                    },
-                },
-                StageSpec {
-                    label: "illegal-states".to_owned(),
-                    kind: StageKind::ReviewSkill {
-                        skill: "make-illegal-states-unrepresentable".to_owned(),
-                    },
-                },
-                StageSpec {
-                    label: "thermo-nuclear".to_owned(),
-                    kind: StageKind::ReviewSkill {
-                        skill: "thermo-nuclear-review".to_owned(),
-                    },
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(review_skills),
                 },
                 StageSpec {
                     label: "land".to_owned(),
@@ -679,9 +893,9 @@ impl FlowSpec {
         for stage in rest {
             let kind = match &stage.kind {
                 StageKind::Implement => unreachable!("validate_stages keeps implement first"),
-                StageKind::ReviewSkill { skill } => RunStageKind::Agent(AgentStage::ReviewSkill {
-                    skill: FlowLabel::parse("review skill", skill)?,
-                }),
+                StageKind::ReviewSkill(skills) => {
+                    RunStageKind::Agent(AgentStage::ReviewSkill(skills.clone()))
+                }
                 StageKind::Land => RunStageKind::Land,
             };
             stages.push(RunStage {
@@ -693,11 +907,14 @@ impl FlowSpec {
             return Err(format!("flow {}: has no stages after implement", self.name));
         }
         validate_run_stages(&self.name, &stages, false)?;
+        assert_ne!(stages.len(), 0);
+        assert!(stages.len() <= STAGES_MAX);
         Ok(stages)
     }
 }
 
 fn validate_stages(flow_name: &str, stages: &[StageSpec]) -> Result<(), String> {
+    assert_ne!(flow_name, "");
     if stages.is_empty() {
         return Err(format!("flow {flow_name}: must define at least one stage"));
     }
@@ -707,6 +924,8 @@ fn validate_stages(flow_name: &str, stages: &[StageSpec]) -> Result<(), String> 
             stages.len()
         ));
     }
+    assert_ne!(stages.len(), 0);
+    assert!(stages.len() <= STAGES_MAX);
     for (index, stage) in stages.iter().enumerate() {
         validate_label("stage label", &stage.label)?;
         let last = index + 1 == stages.len();
@@ -719,8 +938,7 @@ fn validate_stages(flow_name: &str, stages: &[StageSpec]) -> Result<(), String> 
                     "flow {flow_name}: land stage may appear at most once and must be last"
                 ));
             }
-            StageKind::ReviewSkill { skill } => validate_label("review skill", skill)?,
-            StageKind::Implement | StageKind::Land => {}
+            StageKind::Implement | StageKind::ReviewSkill(_) | StageKind::Land => {}
         }
     }
     Ok(())
@@ -750,6 +968,7 @@ fn validate_run_stages(
     stages: &[RunStage],
     is_review: bool,
 ) -> Result<(), String> {
+    assert_ne!(flow_name, "");
     if stages.is_empty() {
         return Err(format!("flow {flow_name}: runs no stage"));
     }
@@ -759,6 +978,8 @@ fn validate_run_stages(
             stages.len()
         ));
     }
+    assert_ne!(stages.len(), 0);
+    assert!(stages.len() <= STAGES_MAX);
     let mut seen_illegal_states = false;
     let mut seen_thermo_nuclear = false;
     let mut saw_triage = false;
@@ -854,11 +1075,12 @@ pub struct StageSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StageKind {
     Implement,
-    ReviewSkill { skill: String },
+    ReviewSkill(ReviewSkills),
     Land,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunStage {
     pub label: FlowLabel,
     pub kind: RunStageKind,
@@ -866,13 +1088,12 @@ pub struct RunStage {
 
 impl RunStage {
     #[must_use]
-    pub fn skill(&self) -> Option<FlowLabel> {
+    pub fn skills(&self) -> Option<ReviewSkills> {
         match &self.kind {
-            RunStageKind::Agent(AgentStage::ReviewSkill { skill }) => Some(skill.clone()),
-            RunStageKind::Review(ReviewStage::Audit(artifact)) => Some(
-                FlowLabel::parse("review skill", artifact.skill_name())
-                    .expect("built-in review skill label"),
-            ),
+            RunStageKind::Agent(AgentStage::ReviewSkill(skills)) => Some(skills.clone()),
+            RunStageKind::Review(ReviewStage::Audit(artifact)) => Some(ReviewSkills::single(
+                SkillName::parse(artifact.skill_name()).expect("built-in review skill name"),
+            )),
             RunStageKind::Agent(AgentStage::Implement { .. })
             | RunStageKind::Review(ReviewStage::Triage)
             | RunStageKind::Land => None,
@@ -888,9 +1109,10 @@ pub enum RunStageKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AgentStage {
     Implement { prompt: ImplementPrompt },
-    ReviewSkill { skill: FlowLabel },
+    ReviewSkill(ReviewSkills),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3941,10 +4163,18 @@ impl fmt::Display for StepAt {
 pub fn step_and_skill(
     step: StepAt,
     stage_label: &FlowLabel,
-    stage_skill: Option<&FlowLabel>,
+    stage_skills: Option<&ReviewSkills>,
 ) -> String {
-    match stage_skill {
-        Some(skill) => format!("step {step} {stage_label} (skill {skill})"),
+    match stage_skills {
+        Some(skills) if skills.is_single() => {
+            format!("step {step} {stage_label} (skill {})", skills.primary())
+        }
+        Some(skills) => {
+            format!(
+                "step {step} {stage_label} (skills {})",
+                skills.comma_separated()
+            )
+        }
         None => format!("step {step} {stage_label}"),
     }
 }
@@ -3957,7 +4187,7 @@ pub struct FlowSummary {
     pub harness: FlowHarness,
     pub step: StepAt,
     pub stage_label: FlowLabel,
-    pub stage_skill: Option<FlowLabel>,
+    pub stage_skills: Option<ReviewSkills>,
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
@@ -4945,8 +5175,8 @@ impl FlowRun {
     #[must_use]
     fn current_step_and_skill(&self) -> String {
         let stage = self.current_stage();
-        let skill = stage.skill();
-        step_and_skill(self.current_step(), &stage.label, skill.as_ref())
+        let skills = stage.skills();
+        step_and_skill(self.current_step(), &stage.label, skills.as_ref())
     }
 
     fn held_step(&self) -> Option<HeldStep<'_>> {
@@ -5107,7 +5337,7 @@ impl FlowRun {
         let step = self.current_step();
         let stage = self.current_stage();
         let stage_label = stage.label.clone();
-        let stage_skill = stage.skill();
+        let stage_skills = stage.skills();
         let (badge, status, detail) = match &self.phase {
             FlowPhase::Done(FlowDone::Merged) => ("merged".to_owned(), FlowStatus::Merged, None),
             FlowPhase::Done(FlowDone::ReadyToMerge) => {
@@ -5153,10 +5383,10 @@ impl FlowRun {
             FlowPhase::StoppingForTakeOver { .. } => (
                 format!("{step} takeover"),
                 FlowStatus::StoppingForTakeOver,
-                Some(format!(
+                Some(clamp_reason(&format!(
                     "stopping {} for takeover",
                     self.current_step_and_skill()
-                )),
+                ))),
             ),
             FlowPhase::Landing(land) => {
                 let tag = match land {
@@ -5188,6 +5418,12 @@ impl FlowRun {
             }
         };
         assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+        assert!(
+            detail
+                .as_ref()
+                .is_none_or(|text| text.len() <= REASON_BYTES_MAX),
+            "a summary detail fits its bound"
+        );
         FlowSummary {
             worktree: self.worktree,
             flow_name: self.flow_name.clone(),
@@ -5195,7 +5431,7 @@ impl FlowRun {
             harness: self.harness,
             step,
             stage_label,
-            stage_skill,
+            stage_skills,
             badge,
             status,
             detail,
@@ -7914,8 +8150,43 @@ mod tests {
         }
     }
 
+    fn single_review_skill(name: &str) -> ReviewSkills {
+        ReviewSkills::single(SkillName::parse(name).unwrap())
+    }
+
+    fn three_review_spec() -> FlowSpec {
+        FlowSpec {
+            name: "three-review".to_owned(),
+            stages: vec![
+                StageSpec {
+                    label: "implement".to_owned(),
+                    kind: StageKind::Implement,
+                },
+                StageSpec {
+                    label: "tigerstyle".to_owned(),
+                    kind: StageKind::ReviewSkill(single_review_skill("tigerstyle")),
+                },
+                StageSpec {
+                    label: "illegal-states".to_owned(),
+                    kind: StageKind::ReviewSkill(single_review_skill(
+                        "make-illegal-states-unrepresentable",
+                    )),
+                },
+                StageSpec {
+                    label: "thermo-nuclear".to_owned(),
+                    kind: StageKind::ReviewSkill(single_review_skill("thermo-nuclear-review")),
+                },
+                StageSpec {
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        }
+    }
+
     #[test]
-    fn default_flow_from_pr_runs_four_stages_and_merges_unattended() {
+    fn default_flow_from_pr_runs_review_and_merges_unattended() {
         let (mut run, effects) = FlowRun::start(
             wt(1),
             FlowSpec::default_spec(),
@@ -7924,69 +8195,56 @@ mod tests {
             FlowEntry::PullRequest,
         )
         .unwrap();
-        assert_eq!(run.stages.len(), 4);
-        assert_eq!(run.summary().badge, "1/4 tigerstyle");
+        assert_eq!(run.stages.len(), 2);
+        assert_eq!(run.summary().badge, "1/2 review");
+        assert_eq!(
+            run.summary()
+                .stage_skills
+                .as_ref()
+                .map(ReviewSkills::comma_separated)
+                .as_deref(),
+            Some("thermo-nuclear-review, tigerstyle, make-illegal-states-unrepresentable")
+        );
         assert!(matches!(
             effects.as_slice(),
-            [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == "tigerstyle"
+            [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == "review"
         ));
 
-        for (step_idx, (vid, next_label)) in
-            [(10, "illegal-states"), (11, "thermo-nuclear"), (12, "land")]
-                .into_iter()
-                .enumerate()
-        {
-            assert_eq!(
-                run.handle(FlowEvent::ViewOpened { view: view(vid) }),
-                Vec::new()
-            );
-            assert_eq!(
-                run.handle(FlowEvent::SessionCaptured {
-                    view: view(vid),
-                    session_id: format!("s-{vid}"),
-                }),
-                Vec::new()
-            );
-            let effects = run.handle(FlowEvent::TerminalExited {
-                view: view(vid),
-                exit: TerminalExit::Code(0),
-                failure: None,
-            });
-            assert_eq!(
-                effects,
-                vec![FlowEffect::CheckStagePostConditions {
+        assert_eq!(
+            run.handle(FlowEvent::ViewOpened { view: view(10) }),
+            Vec::new()
+        );
+        assert_eq!(
+            run.handle(FlowEvent::SessionCaptured {
+                view: view(10),
+                session_id: "s-10".to_owned(),
+            }),
+            Vec::new()
+        );
+        let effects = run.handle(FlowEvent::TerminalExited {
+            view: view(10),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        assert_eq!(
+            effects,
+            vec![FlowEffect::CheckStagePostConditions {
+                worktree: wt(1),
+                require_open_pr: false,
+            }]
+        );
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        assert_eq!(
+            effects,
+            vec![
+                FlowEffect::PushIfAhead { worktree: wt(1) },
+                FlowEffect::CloseStepView {
                     worktree: wt(1),
-                    require_open_pr: false,
-                }]
-            );
-            let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
-            if step_idx < 2 {
-                assert!(
-                    matches!(
-                        effects.as_slice(),
-                        [FlowEffect::OpenUnattendedStage { view_name, replaces, .. }]
-                            if view_name == next_label && *replaces == Some(view(vid))
-                    ),
-                    "the next step's view takes the passed one's place: {effects:?}"
-                );
-                assert_eq!(
-                    run.summary().badge,
-                    format!("{}/4 {next_label}", step_idx + 2)
-                );
-            } else {
-                assert_eq!(
-                    effects,
-                    vec![
-                        FlowEffect::PushIfAhead { worktree: wt(1) },
-                        FlowEffect::CloseStepView {
-                            worktree: wt(1),
-                            view: view(vid),
-                        },
-                    ]
-                );
-                assert_eq!(run.summary().badge, "4/4 CI");
-            }
-        }
+                    view: view(10),
+                },
+            ]
+        );
+        assert_eq!(run.summary().badge, "2/2 CI");
 
         let effects = run.handle(FlowEvent::PushFinished {
             result: Ok(oid('a')),
@@ -8015,7 +8273,7 @@ mod tests {
                 expected_head: oid('a'),
             }]
         );
-        assert_eq!(run.summary().badge, "4/4 merging");
+        assert_eq!(run.summary().badge, "2/2 merging");
 
         let effects = run.handle(FlowEvent::MergeFinished {
             outcome: MergeOutcome::Merged,
@@ -8035,11 +8293,7 @@ mod tests {
             .collect();
         assert_eq!(
             past,
-            [
-                ("tigerstyle", "s-10"),
-                ("illegal-states", "s-11"),
-                ("thermo-nuclear", "s-12"),
-            ],
+            [("review", "s-10")],
             "each passed step keeps its session to resume"
         );
     }
@@ -8087,11 +8341,11 @@ mod tests {
         assert_eq!(title, "Flow paused: step failed");
         assert_eq!(
             detail,
-            format!("tigerstyle failed: error: unknown option '--bogus' try --help{advice}")
+            format!("review failed: error: unknown option '--bogus' try --help{advice}")
         );
 
         let (_, detail) = paused_by(None);
-        assert_eq!(detail, format!("tigerstyle ended with exit code 1{advice}"));
+        assert_eq!(detail, format!("review ended with exit code 1{advice}"));
     }
 
     #[test]
@@ -8164,7 +8418,7 @@ mod tests {
         assert_eq!(
             detail,
             &format!(
-                "tigerstyle failed to authenticate: authentication failed or timed out{auth_advice}"
+                "review failed to authenticate: authentication failed or timed out{auth_advice}"
             )
         );
         assert_eq!(
@@ -8289,7 +8543,7 @@ mod tests {
         assert!(
             run.past_steps
                 .iter()
-                .all(|step| step.name.as_str() == "tigerstyle")
+                .all(|step| step.name.as_str() == "review")
         );
         assert_eq!(run.summary().past_steps, run.past_steps);
 
@@ -8309,7 +8563,7 @@ mod tests {
     fn an_interactive_stage_s_view_closes_once_it_passes() {
         let (mut run, _) = FlowRun::start(
             wt(1),
-            FlowSpec::default_spec(),
+            three_review_spec(),
             FlowMode::Interactive,
             FlowHarness::ClaudeCode,
             FlowEntry::PullRequest,
@@ -8453,8 +8707,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(run.stages.len(), 5);
-        assert_eq!(run.summary().badge, "1/5 implement");
+        assert_eq!(run.stages.len(), 3);
+        assert_eq!(run.summary().badge, "1/3 implement");
         assert!(matches!(
             effects.as_slice(),
             [FlowEffect::OpenUnattendedStage {
@@ -8527,7 +8781,7 @@ mod tests {
         let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
         assert!(matches!(
             effects.as_slice(),
-            [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == "tigerstyle"
+            [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == "review"
         ));
     }
 
@@ -8535,7 +8789,7 @@ mod tests {
     fn interactive_mode_advances_and_flips_to_unattended_with_auto_rest() {
         let (mut run, effects) = FlowRun::start(
             wt(3),
-            FlowSpec::default_spec(),
+            three_review_spec(),
             FlowMode::Interactive,
             FlowHarness::Pi,
             FlowEntry::PullRequest,
@@ -9141,9 +9395,7 @@ mod tests {
         spec.stages = vec![
             StageSpec {
                 label: "tigerstyle".to_owned(),
-                kind: StageKind::ReviewSkill {
-                    skill: "tigerstyle".to_owned(),
-                },
+                kind: StageKind::ReviewSkill(single_review_skill("tigerstyle")),
             },
             StageSpec {
                 label: "land".to_owned(),
@@ -11069,9 +11321,9 @@ mod tests {
             0,
             RunStage {
                 label: FlowLabel::parse("stage label", "tigerstyle").unwrap(),
-                kind: RunStageKind::Agent(AgentStage::ReviewSkill {
-                    skill: FlowLabel::parse("review skill", "tigerstyle").unwrap(),
-                }),
+                kind: RunStageKind::Agent(AgentStage::ReviewSkill(single_review_skill(
+                    "tigerstyle",
+                ))),
             },
         );
         assert!(run.validate().is_err());
@@ -11244,7 +11496,7 @@ mod tests {
     fn taking_over_a_ship_names_its_step_and_skill_from_running_or_paused() {
         let (mut run, _) = FlowRun::start(
             wt(1),
-            FlowSpec::default_spec(),
+            three_review_spec(),
             FlowMode::Unattended,
             FlowHarness::ClaudeCode,
             FlowEntry::PullRequest,
@@ -11267,7 +11519,11 @@ mod tests {
         assert_eq!(running.step, StepAt::of(2, 4).unwrap());
         assert_eq!(running.stage_label.as_str(), "illegal-states");
         assert_eq!(
-            running.stage_skill.as_ref().map(FlowLabel::as_str),
+            running
+                .stage_skills
+                .as_ref()
+                .and_then(ReviewSkills::single_skill)
+                .map(SkillName::as_str),
             Some("make-illegal-states-unrepresentable")
         );
         assert!(!running.status.is_taken_over());
@@ -11325,7 +11581,11 @@ mod tests {
         let taken = from_running.summary();
         assert!(taken.status.is_taken_over());
         assert_eq!(
-            taken.stage_skill.as_ref().map(FlowLabel::as_str),
+            taken
+                .stage_skills
+                .as_ref()
+                .and_then(ReviewSkills::single_skill)
+                .map(SkillName::as_str),
             Some("make-illegal-states-unrepresentable")
         );
         assert_eq!(
@@ -11441,10 +11701,10 @@ mod tests {
         impl_run.handle(FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent));
         let taken = impl_run.summary();
         assert!(taken.status.is_taken_over());
-        assert_eq!(taken.stage_skill, None);
+        assert_eq!(taken.stage_skills, None);
         assert_eq!(
             taken.detail.as_deref(),
-            Some("you took over at step 1/5 implement; resume when ready")
+            Some("you took over at step 1/3 implement; resume when ready")
         );
     }
 
@@ -11585,13 +11845,13 @@ mod tests {
                 StepFailure::TimedOut {
                     limit_secs: limit(30),
                 },
-                "tigerstyle ran past its 30s limit",
+                "review ran past its 30s limit",
             ),
             (
                 StepFailure::Idle {
                     limit_secs: limit(60),
                 },
-                "tigerstyle was idle past its 1m limit",
+                "review was idle past its 1m limit",
             ),
         ] {
             let (mut run, _) = FlowRun::start(
@@ -11830,7 +12090,7 @@ mod tests {
     fn taking_over_a_running_or_paused_stage_resumes_by_checking_and_advancing_not_rerunning() {
         let (mut running, _) = FlowRun::start(
             wt(1),
-            FlowSpec::default_spec(),
+            three_review_spec(),
             FlowMode::Unattended,
             FlowHarness::ClaudeCode,
             FlowEntry::PullRequest,
@@ -12291,11 +12551,11 @@ mod tests {
         let recorded = run
             .report_step(StepSaid::parse("gh auth token expired").unwrap())
             .unwrap();
-        assert_eq!(recorded.step_name.as_str(), "tigerstyle");
+        assert_eq!(recorded.step_name.as_str(), "review");
         assert_eq!(recorded.effect, ReportStepEffect::Recorded);
         assert_eq!(
             run.summary().detail.as_deref(),
-            Some("tigerstyle reported: gh auth token expired")
+            Some("review reported: gh auth token expired")
         );
         let idempotent = run
             .report_step(StepSaid::parse("gh auth token expired").unwrap())
@@ -12321,7 +12581,7 @@ mod tests {
         assert_eq!(title, "Flow paused: step failed");
         assert_eq!(
             detail,
-            "tigerstyle reported: gh auth token expired; retry the step, or take over to see what went wrong"
+            "review reported: gh auth token expired; retry the step, or take over to see what went wrong"
         );
         let summary = run.summary();
         assert_eq!(summary.status.pause_reason(), Some(PauseReason::StepFailed));
@@ -12363,7 +12623,7 @@ mod tests {
             panic!("expected pause alert: {effects:?}");
         };
         assert!(
-            detail.starts_with("tigerstyle reported: postgres unreachable; "),
+            detail.starts_with("review reported: postgres unreachable; "),
             "{detail}"
         );
         assert_eq!(
@@ -12388,7 +12648,7 @@ mod tests {
             panic!("expected restart alert: {restart_effects:?}");
         };
         assert!(
-            detail.starts_with("tigerstyle reported: missing tool: protoc; "),
+            detail.starts_with("review reported: missing tool: protoc; "),
             "{detail}"
         );
         assert_eq!(
@@ -12418,7 +12678,7 @@ mod tests {
         bogus_interactive_json["phase"] = serde_json::json!({
             "RunningStage": {
                 "view": null,
-                "view_name": "tigerstyle",
+                "view_name": "review",
                 "session_id": null,
                 "reported": "bogus"
             }
@@ -12431,7 +12691,7 @@ mod tests {
         legacy_interactive_json["phase"] = serde_json::json!({
             "RunningStage": {
                 "view": null,
-                "view_name": "tigerstyle",
+                "view_name": "review",
                 "session_id": null
             }
         });
@@ -12524,7 +12784,7 @@ mod tests {
             panic!("expected worker-failed pause alert: {effects:?}");
         };
         assert!(
-            detail.starts_with("tigerstyle reported: db unreachable; "),
+            detail.starts_with("review reported: db unreachable; "),
             "worker failure must preserve an already-recorded report: {detail}"
         );
 
@@ -12545,5 +12805,128 @@ mod tests {
         reverted
             .report_step(StepSaid::parse("fresh report after revert").unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn default_flow_loads_all_three_review_skills_in_one_stage() {
+        let spec = FlowSpec::default_spec();
+        assert_eq!(spec.validate(), Ok(()));
+        let stages = spec
+            .effective_stages(FlowEntry::Implement {
+                prompt: "Tackle #1102".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(stages.len(), 3);
+        assert_eq!(stages[0].label.as_str(), "implement");
+        assert_eq!(stages[1].label.as_str(), "review");
+        let summary_skills = stages[1].skills().expect("review stage reports its skills");
+        assert_eq!(summary_skills.single_skill(), None);
+        let RunStageKind::Agent(AgentStage::ReviewSkill(skills)) = &stages[1].kind else {
+            panic!("expected combined review stage: {:?}", stages[1].kind);
+        };
+        assert_eq!(skills, &summary_skills);
+        assert_eq!(skills.primary().as_str(), "thermo-nuclear-review");
+        let extras: Vec<&str> = skills.extra().iter().map(SkillName::as_str).collect();
+        assert_eq!(
+            extras,
+            ["tigerstyle", "make-illegal-states-unrepresentable"]
+        );
+        assert_eq!(stages[2].label.as_str(), "land");
+    }
+
+    #[test]
+    fn review_skills_enforces_invariants_on_construction_and_deserialization() {
+        assert!(SkillName::parse("").is_err());
+        assert!(SkillName::parse("   ").is_err());
+        assert!(SkillName::parse("/tigerstyle").is_err());
+        assert!(SkillName::parse("foo bar").is_err());
+        assert!(SkillName::parse("a`b").is_err());
+        assert!(SkillName::parse("a'b").is_err());
+        assert!(SkillName::parse("a\"b").is_err());
+        assert_eq!(
+            SkillName::parse("plugin:skill").unwrap().as_str(),
+            "plugin:skill"
+        );
+
+        let skill = |raw: &str| SkillName::parse(raw).unwrap();
+        assert!(
+            ReviewSkills::parse(skill("tigerstyle"), vec![skill("tigerstyle")])
+                .unwrap_err()
+                .contains("duplicate")
+        );
+        assert!(
+            ReviewSkills::parse(
+                skill("thermo-nuclear-review"),
+                vec![skill("tigerstyle"), skill("tigerstyle")],
+            )
+            .unwrap_err()
+            .contains("duplicate")
+        );
+        assert!(
+            ReviewSkills::parse(
+                skill("s0"),
+                (1..=STAGE_SKILLS_MAX)
+                    .map(|i| skill(&format!("s{i}")))
+                    .collect(),
+            )
+            .unwrap_err()
+            .contains("exceeding limit")
+        );
+
+        let legacy: AgentStage =
+            serde_json::from_str(r#"{"ReviewSkill":{"skill":"tigerstyle"}}"#).unwrap();
+        assert_eq!(
+            legacy,
+            AgentStage::ReviewSkill(single_review_skill("tigerstyle"))
+        );
+        let encoded_single = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded_single.contains("extra_skills"), "{encoded_single}");
+
+        assert!(
+            serde_json::from_str::<AgentStage>(
+                r#"{"ReviewSkill":{"skill":"tigerstyle","extra_skills":["tigerstyle"]}}"#
+            )
+            .is_err(),
+            "standalone AgentStage deserialization rejects duplicate skills"
+        );
+        assert!(
+            serde_json::from_str::<AgentStage>(
+                r#"{"ReviewSkill":{"skill":"tigerstyle","skills":["other"]}}"#
+            )
+            .is_err(),
+            "unknown field `skills` on AgentStage::ReviewSkill is rejected rather than ignored"
+        );
+        assert!(
+            serde_json::from_str::<AgentStage>(r#"{"ReviewSkill":{"skill":"/tigerstyle"}}"#)
+                .is_err(),
+            "slash-prefixed skill name is rejected on disk"
+        );
+        assert!(
+            serde_json::from_str::<RunStage>(r#"{"label":"land","kind":"Land","extra":1}"#)
+                .is_err(),
+            "unknown field on RunStage is rejected"
+        );
+
+        let (run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        let saved = serde_json::to_value(&run).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded, run);
+
+        let mut dup_disk = saved;
+        dup_disk["stages"][0]["kind"]["Agent"]["ReviewSkill"]["extra_skills"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("tigerstyle"));
+        assert!(
+            serde_json::from_value::<FlowRun>(dup_disk).is_err(),
+            "duplicate extra skill on disk fails deserialization"
+        );
     }
 }

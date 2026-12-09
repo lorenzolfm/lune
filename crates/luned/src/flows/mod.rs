@@ -510,8 +510,21 @@ fn alerts_said(effects: Vec<FlowEffect>) -> Vec<(WorktreeId, String)> {
 }
 
 fn stage_said(summary: &FlowSummary) -> String {
-    match summary.stage_skill.as_ref() {
-        Some(skill) => format!("{} {} (skill {skill})", summary.step, summary.stage_label),
+    match summary.stage_skills.as_ref() {
+        Some(skills) if skills.is_single() => {
+            format!(
+                "{} {} (skill {})",
+                summary.step,
+                summary.stage_label,
+                skills.primary()
+            )
+        }
+        Some(skills) => format!(
+            "{} {} (skills {})",
+            summary.step,
+            summary.stage_label,
+            skills.comma_separated()
+        ),
         None => format!("{} {}", summary.step, summary.stage_label),
     }
 }
@@ -1368,7 +1381,7 @@ impl Actor {
                         step_and_skill(
                             summary.step,
                             &summary.stage_label,
-                            summary.stage_skill.as_ref()
+                            summary.stage_skills.as_ref()
                         )
                     )
                 }
@@ -2943,9 +2956,14 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             })
             .collect(),
         stage_skill: summary
-            .stage_skill
+            .stage_skills
             .as_ref()
+            .and_then(|skills| skills.single_skill())
             .map(|skill| skill.as_str().to_owned()),
+        stage_skills: summary
+            .stage_skills
+            .as_ref()
+            .map_or_else(Vec::new, lune_domain::flows::ReviewSkills::to_api),
         taken_over: summary.status.is_taken_over(),
         notice_dismissed: summary.status.is_notice_dismissed(),
         status: Some(summary.status.to_api_status()),
@@ -2959,7 +2977,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::Receiver;
 
-    use lune_domain::flows::{FlowSpec, GitOid, LandState, PausedView, StageKind, StageSpec};
+    use lune_domain::flows::{
+        FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageKind, StageSpec,
+    };
 
     use super::*;
 
@@ -3506,9 +3526,7 @@ mod tests {
         assert!(!summary.status.is_taken_over());
         assert_eq!(
             summary.detail.as_deref(),
-            Some(
-                "the takeover did not open at tigerstyle: no room for the view; resume when ready"
-            )
+            Some("the takeover did not open at review: no room for the view; resume when ready")
         );
     }
 
@@ -3531,7 +3549,7 @@ mod tests {
         assert!(!summary.status.is_taken_over());
         assert_eq!(
             summary.detail.as_deref(),
-            Some("you paused it at tigerstyle; resume when ready")
+            Some("you paused it at review; resume when ready")
         );
         assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
         assert!(h.worker_rx.try_recv().is_err());
@@ -3782,7 +3800,22 @@ mod tests {
 
     #[test]
     fn a_passed_step_s_view_gives_way_to_the_next_and_abort_closes_the_last() {
-        let spec = FlowSpec::default_spec();
+        let skill = |raw: &str| ReviewSkills::single(SkillName::parse(raw).unwrap());
+        let mut spec = FlowSpec::default_spec();
+        spec.stages = vec![
+            StageSpec {
+                label: "tigerstyle".to_owned(),
+                kind: StageKind::ReviewSkill(skill("tigerstyle")),
+            },
+            StageSpec {
+                label: "illegal-states".to_owned(),
+                kind: StageKind::ReviewSkill(skill("make-illegal-states-unrepresentable")),
+            },
+            StageSpec {
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            },
+        ];
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         assert_eq!(h.open_the_step(), view(501));
@@ -4067,7 +4100,7 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
-        assert_eq!(paused.detail(), Some("tigerstyle ran past its 30m limit"));
+        assert_eq!(paused.detail(), Some("review ran past its 30m limit"));
     }
 
     #[test]
@@ -4106,7 +4139,22 @@ mod tests {
 
     #[test]
     fn a_worker_slot_is_held_until_handled_and_freed_before_its_follow_up() {
-        let spec = FlowSpec::default_spec();
+        let skill = |raw: &str| ReviewSkills::single(SkillName::parse(raw).unwrap());
+        let mut spec = FlowSpec::default_spec();
+        spec.stages = vec![
+            StageSpec {
+                label: "tigerstyle".to_owned(),
+                kind: StageKind::ReviewSkill(skill("tigerstyle")),
+            },
+            StageSpec {
+                label: "illegal-states".to_owned(),
+                kind: StageKind::ReviewSkill(skill("make-illegal-states-unrepresentable")),
+            },
+            StageSpec {
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            },
+        ];
         let mut h = harnessed(spec.clone());
         let held: Vec<WorkerSlot> = (0..WORKERS_MAX - 1)
             .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
@@ -4989,9 +5037,9 @@ mod tests {
 
         let review_prompt = StepPrompt::ShipStage {
             dir: dir.clone(),
-            stage: AgentStage::ReviewSkill {
-                skill: lune_domain::flows::FlowLabel::parse("skill", "tigerstyle").unwrap(),
-            },
+            stage: AgentStage::ReviewSkill(ReviewSkills::single(
+                SkillName::parse("tigerstyle").unwrap(),
+            )),
             pr_url: None,
         }
         .text(FlowHarness::ClaudeCode, limits, || started)
@@ -5115,11 +5163,11 @@ mod tests {
 
         let reason = StepSaid::parse("gh login expired").unwrap();
         let response = h.actor.report_flow_step(wt(1), &reason, &stamp).unwrap();
-        assert_eq!(response.step_name, "tigerstyle");
+        assert_eq!(response.step_name, "review");
         assert_eq!(response.reason, "gh login expired");
         assert_eq!(
             response.flow.as_ref().and_then(|f| f.detail.as_deref()),
-            Some("tigerstyle reported: gh login expired")
+            Some("review reported: gh login expired")
         );
         assert_eq!(
             store::read_step_report(&report_path).unwrap(),
@@ -5151,10 +5199,7 @@ mod tests {
             panic!("expected paused flow, got {:?}", h.phase());
         };
         assert_eq!(paused.reason(), lune_domain::flows::PauseReason::StepFailed);
-        assert_eq!(
-            paused.detail(),
-            Some("tigerstyle reported: gh login expired")
-        );
+        assert_eq!(paused.detail(), Some("review reported: gh login expired"));
 
         h.actor
             .control_flow(wt(1), FlowControl::RetryStep, &h.worker_tx)

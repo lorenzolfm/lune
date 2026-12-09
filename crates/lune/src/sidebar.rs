@@ -5521,7 +5521,7 @@ impl SidebarState {
                     .map(|flow| statusbar::FlowInfo {
                         step: flow.step,
                         stage_label: flow.stage_label.clone(),
-                        stage_skill: flow.stage_skill.clone(),
+                        stage_skills: flow.stage_skills.clone(),
                     });
                 (
                     remote_machine_name(on),
@@ -12173,8 +12173,21 @@ fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
 
 fn flow_line_text(flow: &FlowRow) -> String {
     if flow.status.is_taken_over() {
-        match flow.stage_skill.as_ref() {
-            Some(skill) => format!("{} {} · skill {skill}", flow.step, flow.stage_label),
+        match flow.stage_skills.as_ref() {
+            Some(skills) if skills.is_single() => {
+                format!(
+                    "{} {} · skill {}",
+                    flow.step,
+                    flow.stage_label,
+                    skills.primary()
+                )
+            }
+            Some(skills) => format!(
+                "{} {} · skills {}",
+                flow.step,
+                flow.stage_label,
+                skills.comma_separated()
+            ),
             None => format!("{} {}", flow.step, flow.stage_label),
         }
     } else {
@@ -19048,7 +19061,7 @@ mod tests {
             mode: lune_domain::flows::FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
             stage_label: label("implement"),
-            stage_skill: None,
+            stage_skills: None,
             badge: reason.label().to_owned(),
             status: FlowStatus::Paused {
                 reason,
@@ -19165,13 +19178,17 @@ mod tests {
 
     #[test]
     fn taken_over_flow_shows_step_and_skill_in_sidebar_and_status_bar() {
+        use lune_domain::flows::{ReviewSkills, SkillName};
+
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
+        let single_skill =
+            ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(3, 5).unwrap(),
             stage_label: label("illegal-states"),
-            stage_skill: Some(label("make-illegal-states-unrepresentable")),
+            stage_skills: Some(single_skill.clone()),
             badge: "paused".to_owned(),
             status: FlowStatus::Paused {
                 reason: PauseReason::UserPaused,
@@ -19192,8 +19209,20 @@ mod tests {
             flow_line_text(&taken),
             "3/5 illegal-states · skill make-illegal-states-unrepresentable"
         );
+        let mut multi_skill = taken.clone();
+        multi_skill.stage_skills = Some(
+            ReviewSkills::parse(
+                SkillName::parse("thermo-nuclear-review").unwrap(),
+                vec![SkillName::parse("tigerstyle").unwrap()],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            flow_line_text(&multi_skill),
+            "3/5 illegal-states · skills thermo-nuclear-review, tigerstyle"
+        );
         let mut without_skill = taken.clone();
-        without_skill.stage_skill = None;
+        without_skill.stage_skills = None;
         assert_eq!(flow_line_text(&without_skill), "3/5 illegal-states");
         let mut not_taken = taken.clone();
         not_taken.status = FlowStatus::Paused {
@@ -19229,7 +19258,7 @@ mod tests {
             Some(statusbar::FlowInfo {
                 step: StepAt::of(3, 5).unwrap(),
                 stage_label: label("illegal-states"),
-                stage_skill: Some(label("make-illegal-states-unrepresentable")),
+                stage_skills: Some(single_skill),
             })
         );
     }

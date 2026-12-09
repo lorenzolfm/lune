@@ -673,8 +673,12 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
     println!("stage: {} {}", flow.step, flow.stage_label);
-    if let Some(skill) = flow.stage_skill.as_ref() {
-        println!("skill: {skill}");
+    if let Some(skills) = flow.stage_skills.as_ref() {
+        if skills.is_single() {
+            println!("skill: {}", skills.primary());
+        } else {
+            println!("skills: {}", skills.comma_separated());
+        }
     }
     println!("status: {}", flow.badge);
     if let Some(reason) = flow.status.pause_reason() {

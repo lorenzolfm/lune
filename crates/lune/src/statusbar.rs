@@ -2,7 +2,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::flows::{FlowBadgeKind, FlowLabel, StepAt};
+use lune_domain::flows::{FlowBadgeKind, FlowLabel, ReviewSkills, StepAt};
 use lune_protocol::forwards::Port;
 use lune_protocol::git::Changed;
 use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
@@ -192,7 +192,7 @@ impl ViewInfo {
 pub struct FlowInfo {
     pub step: StepAt,
     pub stage_label: FlowLabel,
-    pub stage_skill: Option<FlowLabel>,
+    pub stage_skills: Option<ReviewSkills>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -972,10 +972,15 @@ fn build_taken_over_flow(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<S
         style,
     ));
     if policy.tier().show_flow_skill()
-        && let Some(skill) = flow.stage_skill.as_ref()
+        && let Some(skills) = flow.stage_skills.as_ref()
     {
         spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
-        spans.push(Span::styled(format!("skill {skill}"), style));
+        let text = if skills.is_single() {
+            format!("skill {}", skills.primary())
+        } else {
+            format!("skills {}", skills.comma_separated())
+        };
+        spans.push(Span::styled(text, style));
     }
     Some(spans)
 }
@@ -1840,13 +1845,17 @@ mod tests {
 
     #[test]
     fn taken_over_flow_shows_step_and_skill_and_degrades_without_overflow() {
+        use lune_domain::flows::SkillName;
+
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let mut snapshot = full_snapshot(wall);
         snapshot.taken_over_flow = Some(FlowInfo {
             step: StepAt::of(3, 5).unwrap(),
             stage_label: label("illegal-states"),
-            stage_skill: Some(label("make-illegal-states-unrepresentable")),
+            stage_skills: Some(ReviewSkills::single(
+                SkillName::parse("make-illegal-states-unrepresentable").unwrap(),
+            )),
         });
         let wide = Rect::new(0, 0, 220, 1);
         let mut buffer = Buffer::empty(wide);
@@ -1857,11 +1866,33 @@ mod tests {
             "{rendered}"
         );
 
+        let multi_skill = Snapshot {
+            taken_over_flow: Some(FlowInfo {
+                step: StepAt::of(2, 3).unwrap(),
+                stage_label: label("review"),
+                stage_skills: Some(
+                    ReviewSkills::parse(
+                        SkillName::parse("thermo-nuclear-review").unwrap(),
+                        vec![SkillName::parse("tigerstyle").unwrap()],
+                    )
+                    .unwrap(),
+                ),
+            }),
+            ..full_snapshot(wall)
+        };
+        let mut buffer = Buffer::empty(wide);
+        draw(&mut buffer, wide, &multi_skill, SpinnerFrame::REST, wall);
+        let rendered = row_text(&buffer, wide);
+        assert!(
+            rendered.contains("⏸ 2/3 review · skills thermo-nuclear-review, tigerstyle"),
+            "{rendered}"
+        );
+
         let no_skill = Snapshot {
             taken_over_flow: Some(FlowInfo {
                 step: StepAt::of(1, 5).unwrap(),
                 stage_label: label("implement"),
-                stage_skill: None,
+                stage_skills: None,
             }),
             ..full_snapshot(wall)
         };
@@ -2080,7 +2111,7 @@ mod tests {
             taken_over_flow: Some(FlowInfo {
                 step: StepAt::of(1, 2).unwrap(),
                 stage_label: FlowLabel::parse("label", "review").unwrap(),
-                stage_skill: None,
+                stage_skills: None,
             }),
             ..Snapshot::default()
         };

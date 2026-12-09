@@ -142,11 +142,11 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(!second.status.success(), "a second dismiss is refused");
 
     let taken = said(&lune(&owned.host, &feat, &["flow", "takeover"]));
-    assert!(taken.contains("stage: 1/5 implement"), "{taken}");
-    assert!(taken.contains("step 1/5 implement:"), "{taken}");
+    assert!(taken.contains("stage: 1/3 implement"), "{taken}");
+    assert!(taken.contains("step 1/3 implement:"), "{taken}");
     let status = said(&lune(&owned.host, &feat, &["flow", "status"]));
-    assert!(status.contains("stage: 1/5 implement"), "{status}");
-    assert!(status.contains("step 1/5 implement:"), "{status}");
+    assert!(status.contains("stage: 1/3 implement"), "{status}");
+    assert!(status.contains("step 1/3 implement:"), "{status}");
 
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
     eventually("the abort is logged", || {
@@ -1413,23 +1413,22 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     );
 
     said(&lune(&owned.host, &feat, &["flow", "skip"]));
-    let review_paused = eventually("tigerstyle pauses after turn 1 with its report", || {
+    let review_paused = eventually("review pauses with its report", || {
         let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
-        (out.contains("stage: 2/5 tigerstyle") && out.contains("status: step failed"))
-            .then_some(out)
+        (out.contains("stage: 2/3 review") && out.contains("status: step failed")).then_some(out)
     });
     assert!(
-        review_paused.contains("tigerstyle reported: missing cargo clippy component"),
+        review_paused.contains("review reported: missing cargo clippy component"),
         "{review_paused}"
     );
     let recorded = fs::read_to_string(&calls).unwrap();
-    let tiger_calls = recorded
+    let review_calls = recorded
         .lines()
         .filter(|line| line.contains("tigerstyle"))
         .count();
     assert_eq!(
-        tiger_calls, 1,
-        "turn 2 of tigerstyle must not run after reporting in turn 1:\n{recorded}"
+        review_calls, 1,
+        "review stage must not rerun after reporting:\n{recorded}"
     );
     assert!(
         recorded.contains("lune flow report"),

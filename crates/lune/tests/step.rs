@@ -399,8 +399,7 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
             failure,
         },
     );
-    let said =
-        "tigerstyle ran past its 1s limit; retry the step, or take over to see what went wrong";
+    let said = "review ran past its 1s limit; retry the step, or take over to see what went wrong";
     let [FlowEffect::Alert { detail, .. }] = alerts.as_slice() else {
         panic!("the paused flow alerts once: {alerts:?}");
     };
@@ -765,7 +764,8 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
             failure,
         },
     );
-    let said = "tigerstyle ran past its 1s limit; resume to continue the same session, or retry to start over";
+    let said =
+        "review ran past its 1s limit; resume to continue the same session, or retry to start over";
     let [FlowEffect::Alert { detail, .. }] = alerts.as_slice() else {
         panic!("the paused flow alerts once: {alerts:?}");
     };
