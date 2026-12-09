@@ -17,7 +17,7 @@ use lune_domain::projects::{
     Ask, Change, CloneTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed,
     ReviveWorktree, Subfolder,
 };
-use lune_domain::projects::{Holds, ProjectName, WorktreeRef};
+use lune_domain::projects::{Holds, ProjectName, Tab, WorktreeRef};
 use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
 use lune_domain::projects::{
     Laid, LayoutRef, Made, MoveTo, Project, ProjectId, Projects, Ran, Relaid, Runs, SplitAt,
@@ -413,6 +413,7 @@ pub enum Beside {
     Largest,
     Focused,
     Towards(Towards),
+    Tab,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,6 +421,7 @@ enum BesideLaid {
     Largest,
     Focused,
     Towards(Towards),
+    Tab,
 }
 
 impl Beside {
@@ -429,6 +431,7 @@ impl Beside {
             Beside::Largest => Some(BesideLaid::Largest),
             Beside::Focused => Some(BesideLaid::Focused),
             Beside::Towards(towards) => Some(BesideLaid::Towards(towards)),
+            Beside::Tab => Some(BesideLaid::Tab),
         }
     }
 }
@@ -450,6 +453,7 @@ pub enum Focus {
     },
     Order(Order),
     View(ViewId),
+    Tab(Order),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,6 +475,7 @@ impl Asked {
                     Said::Largest(()) => Beside::Largest,
                     Said::Focused(()) => Beside::Focused,
                     Said::Alone(()) => Beside::Alone,
+                    Said::Tab(()) => Beside::Tab,
                     Said::Towards(towards) => Beside::Towards(towards_of(towards)?),
                 };
                 let opens = Opens::of_api(opens).map_err(|why| format!("open: {why}"))?;
@@ -489,6 +494,7 @@ impl Asked {
                     }
                     To::Order(order) => Focus::Order(order_of(order)?),
                     To::View(view) => Focus::View(id("focus", view).map(ViewId::new)?),
+                    To::Tab(order) => Focus::Tab(order_of(order)?),
                 })
             }
             Event::Resize(show_request::Resize { sides, growth }) => {
@@ -729,14 +735,12 @@ enum ClosedPlace {
     Folder {
         project: ProjectId,
         worktree: WorktreeId,
-        arranged: Arranged,
     },
     Clone {
         project: ProjectId,
         worktree: WorktreeId,
         subfolder: Subfolder,
         worktree_name: Option<Name>,
-        arranged: Arranged,
     },
 }
 
@@ -750,12 +754,6 @@ impl ClosedPlace {
     fn worktree(&self) -> WorktreeId {
         match self {
             ClosedPlace::Folder { worktree, .. } | ClosedPlace::Clone { worktree, .. } => *worktree,
-        }
-    }
-
-    fn arranged(&self) -> Arranged {
-        match self {
-            ClosedPlace::Folder { arranged, .. } | ClosedPlace::Clone { arranged, .. } => *arranged,
         }
     }
 }
@@ -785,7 +783,6 @@ enum PreparedTarget {
     ExistingEmpty {
         worktree: WorktreeId,
         size: Size,
-        arranged: Arranged,
     },
     ExistingLaid {
         worktree: WorktreeId,
@@ -797,7 +794,6 @@ enum PreparedTarget {
         listed: Listed,
         subfolder: Subfolder,
         name: Option<Name>,
-        arranged: Arranged,
     },
 }
 
@@ -2330,7 +2326,7 @@ impl Layouts {
             .filter(|it| it.showing_worktree(worktree));
         let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
         let view = terminal.view();
-        let (placed, inner) = placement(found.layout(), None, BesideLaid::Largest, view, size)?;
+        let (placed, inner) = placement(found.layout(), None, BesideLaid::Tab, view, size)?;
         let folder = project
             .folder(worktree)
             .expect("a worktree held has its folder");
@@ -2502,7 +2498,7 @@ impl Layouts {
             .map(|(held_in, _)| {
                 (
                     held_in.id(),
-                    held_in.layout().tree().heir(view),
+                    held_in.layout().heir(view),
                     held_in.layout().full() == Some(view),
                 )
             });
@@ -2992,17 +2988,13 @@ impl Layouts {
             .values()
             .filter(|it| it.showing_worktree(worktree));
         let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let focus = replaces
-            .filter(|view| found.layout().holds(*view))
-            .or_else(|| found.layout().last_focus());
-        let preferred = if focus.is_some() {
-            BesideLaid::Focused
-        } else {
-            BesideLaid::Largest
-        };
+        let outgoing = replaces.filter(|view| found.layout().holds(*view));
         let view = terminal.view();
-        let (placed, inner) = placement(found.layout(), focus, preferred, view, size)
-            .or_else(|_| placement(found.layout(), focus, BesideLaid::Largest, view, size))?;
+        let (placed, inner) = match outgoing {
+            Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
+                .or_else(|_| placement(found.layout(), None, BesideLaid::Tab, view, size))?,
+            None => placement(found.layout(), None, BesideLaid::Tab, view, size)?,
+        };
         let folder = project
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
@@ -3023,7 +3015,9 @@ impl Layouts {
             self.troubles
                 .say(format!("flow view {view} could not be renamed: {why}"));
         }
-        self.focus_on(None, view);
+        if outgoing.is_some() {
+            self.focus_on(None, view);
+        }
         let runs = RunsOwned::Command {
             program: argv.program().to_owned(),
             args: argv.args().to_vec(),
@@ -3274,6 +3268,17 @@ impl Layouts {
                 let to = self.stepped(worktree, from, Step::Order(order), size)?;
                 self.focus(client, to)?;
             }
+            Asked::Focus(Focus::Tab(order)) => {
+                let from = focused()?;
+                let laid = self
+                    .layout(worktree)?
+                    .laid()
+                    .ok_or("the layout holds no view")?;
+                let Some(to) = laid.tab_in_order(from, order) else {
+                    return Ok(Done::Quiet);
+                };
+                self.focus(client, to)?;
+            }
             Asked::Resize { sides, growth } => {
                 let Some(view) = focus else {
                     return Ok(Done::Quiet);
@@ -3293,20 +3298,24 @@ impl Layouts {
                 self.changed(Change::Swap { one, other })?;
             }
             Asked::Fullscreen => {
-                let full = match self.layout(worktree)?.full() {
+                let from = focused()?;
+                let layout = self.layout(worktree)?;
+                let tab = layout.laid().and_then(|laid| laid.tab_of(from));
+                let full = match tab.and_then(Tab::full) {
                     Some(_) => None,
-                    None => Some(focused()?),
+                    None => Some(from),
                 };
+                if full.is_none() {
+                    self.relaid(Relaid::Focus { view: from })?;
+                }
                 self.relaid(Relaid::Fill { worktree, full })?;
                 if full.is_none() {
                     self.wake_visible_in(worktree, focus);
                 }
             }
             Asked::Arrange(arranged) => {
-                let Some(shown) = self.layout(worktree)?.arranged() else {
-                    return Ok(Done::Quiet);
-                };
-                if shown == arranged {
+                let layout = self.layout(worktree)?;
+                if layout.grouped().is_none_or(|grouped| grouped.is(arranged)) {
                     return Ok(Done::Quiet);
                 }
                 self.changed(Change::Arrange { worktree, arranged })?;
@@ -3353,10 +3362,10 @@ impl Layouts {
         size: Size,
     ) -> Result<ViewId, String> {
         let layout = self.layout(worktree)?;
-        let tree = layout.tree().ok_or("the layout holds no view")?;
+        let laid = layout.laid().ok_or("the layout holds no view")?;
         let to = match step {
-            Step::Direction(direction) => layout.beside(from, direction, size),
-            Step::Order(order) => tree.in_order(from, order),
+            Step::Direction(direction) => laid.beside(from, direction, size),
+            Step::Order(order) => laid.in_order(from, order),
         };
         to.ok_or_else(|| "no other terminal is there".to_owned())
     }
@@ -3422,10 +3431,9 @@ impl Layouts {
         let (project, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
         let (placed, inner) = match (shown.layout().laid(), beside.laid()) {
             (Some(_), None) => return Ok(None),
-            (None, _) => (Placed::Alone(Arranged::Tabs), layout::lone(size)),
+            (None, _) => (Placed::Alone, layout::lone(size)),
             (Some(laid), Some(beside)) => {
-                let (split, inner) = placement_laid(laid, focus, beside, terminal.view(), size)?;
-                (split.placed(), inner)
+                placement_laid(laid, focus, beside, terminal.view(), size)?
             }
         };
         let home = project
@@ -4230,7 +4238,7 @@ impl Layouts {
         let (held_in, held_view) = projects.holding_view(view).ok_or_else(unheld)?;
         let worktree = held_in.id();
         let was_full = held_in.layout().full() == Some(view);
-        let heir = held_in.layout().tree().heir(view);
+        let heir = held_in.layout().heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
         let forgotten = matches!(recalled, Recalled::Forgotten);
@@ -4348,7 +4356,7 @@ impl Layouts {
         let Some(shown) = shown.laid() else {
             return Vec::new();
         };
-        let focus = shown.layout().last_focus();
+        let focus = Some(shown.layout().last_focus());
         let mut views: Vec<&View> = shown.layout().views().collect();
         assert!(
             views.len() <= LAYOUT_VIEWS_MAX,
@@ -4395,12 +4403,10 @@ impl Layouts {
             "snapshotted view {view_id} belongs to worktree {}",
             worktree.id()
         );
-        let arranged = worktree.layout().arranged();
         let place = match project.holds() {
             Holds::Folder(_) => ClosedPlace::Folder {
                 project: project.id(),
                 worktree: worktree.id(),
-                arranged,
             },
             Holds::Clone(_) => {
                 let subfolder = project
@@ -4412,7 +4418,6 @@ impl Layouts {
                     worktree: worktree.id(),
                     subfolder,
                     worktree_name: worktree.renamed().cloned(),
-                    arranged,
                 }
             }
         };
@@ -4582,25 +4587,21 @@ impl Layouts {
                 let folder = project
                     .folder(place.worktree())
                     .expect("a held worktree has a folder");
-                (
-                    folder,
-                    self.prepared_existing(place.worktree(), shown, place.arranged()),
-                )
+                (folder, self.prepared_existing(place.worktree(), shown))
             } else {
                 let Some(project) = projects.project_of(place.project()) else {
                     return Ok(TargetResolution::Gone);
                 };
                 match (project.holds(), place) {
-                    (Holds::Folder(own), ClosedPlace::Folder { arranged, .. }) => (
+                    (Holds::Folder(own), ClosedPlace::Folder { .. }) => (
                         project.dir().clone(),
-                        self.prepared_existing(own.id(), own.as_ref(), *arranged),
+                        self.prepared_existing(own.id(), own.as_ref()),
                     ),
                     (
                         Holds::Clone(rows),
                         ClosedPlace::Clone {
                             subfolder,
                             worktree_name,
-                            arranged,
                             ..
                         },
                     ) => {
@@ -4640,7 +4641,6 @@ impl Layouts {
                                     listed,
                                     subfolder: subfolder.clone(),
                                     name: worktree_name.clone(),
-                                    arranged: *arranged,
                                 },
                             )
                         }
@@ -4686,12 +4686,7 @@ impl Layouts {
         Ok(TargetResolution::Ready(PreparedRevive { target, kind }))
     }
 
-    fn prepared_existing(
-        &self,
-        worktree: WorktreeId,
-        shown: WorktreeRef<'_>,
-        arranged: Arranged,
-    ) -> PreparedTarget {
+    fn prepared_existing(&self, worktree: WorktreeId, shown: WorktreeRef<'_>) -> PreparedTarget {
         assert_eq!(
             shown.id(),
             worktree,
@@ -4705,11 +4700,7 @@ impl Layouts {
                     .filter(|it| it.showing_worktree(worktree));
                 let size = fit(shown_clients, LayoutRef::EMPTY, &self.known)
                     .map_or(UNSHOWN_SIZE, |fit| fit.size);
-                PreparedTarget::ExistingEmpty {
-                    worktree,
-                    size,
-                    arranged,
-                }
+                PreparedTarget::ExistingEmpty { worktree, size }
             }
             Some(laid) => self.prepared_existing_laid(worktree, laid),
         }
@@ -4725,7 +4716,7 @@ impl Layouts {
         PreparedTarget::ExistingLaid {
             worktree,
             size,
-            focus: laid.last_focus(),
+            focus: Some(laid.last_focus()),
         }
     }
 
@@ -4764,16 +4755,12 @@ impl Layouts {
         let view_id = layout::Leaf::id(&view);
 
         let (revived_worktree, worktree, inner) = match prepared.target {
-            PreparedTarget::ExistingEmpty {
-                worktree,
-                size,
-                arranged,
-            } => {
+            PreparedTarget::ExistingEmpty { worktree, size } => {
                 self.store
                     .change(Change::Open {
                         worktree,
                         view,
-                        placed: Placed::Alone(arranged),
+                        placed: Placed::Alone,
                         size,
                     })
                     .map_err(ReviveFailure::Requeue)?;
@@ -4797,15 +4784,12 @@ impl Layouts {
                         "no worktree has the id {worktree}"
                     )))
                 })?;
-                let (placed, inner) = if focus.is_some() {
-                    placement(shown.layout(), focus, BesideLaid::Focused, view_id, size).or_else(
-                        |_| placement(shown.layout(), focus, BesideLaid::Largest, view_id, size),
-                    )
-                } else {
-                    placement(shown.layout(), None, BesideLaid::Largest, view_id, size)
-                }
-                .map_err(Failed::Refused)
-                .map_err(ReviveFailure::Requeue)?;
+                let (placed, inner) =
+                    placement(shown.layout(), focus, BesideLaid::Focused, view_id, size)
+                        .or_else(|_| {
+                            placement(shown.layout(), focus, BesideLaid::Largest, view_id, size)
+                        })
+                        .unwrap_or((Placed::Tab, layout::lone(size)));
                 self.store
                     .change(Change::Open {
                         worktree,
@@ -4821,7 +4805,6 @@ impl Layouts {
                 listed,
                 subfolder,
                 name,
-                arranged,
             } => {
                 let worktree = self
                     .store
@@ -4830,7 +4813,6 @@ impl Layouts {
                         listed,
                         subfolder,
                         name,
-                        arranged,
                         view,
                     })
                     .map_err(ReviveFailure::Requeue)?;
@@ -5996,8 +5978,7 @@ impl Layouts {
         if followed {
             let last_focus = held_in.layout().last_focus();
             assert_eq!(
-                last_focus,
-                Some(view),
+                last_focus, view,
                 "terminal {terminal} is focused where it went"
             );
         }
@@ -6276,16 +6257,12 @@ fn visible_views(layout: LayoutRef<'_>, focus: Option<ViewId>) -> Vec<ViewId> {
     let Some(laid) = layout.laid() else {
         return Vec::new();
     };
-    let views: Vec<ViewId> = if let Some(full) = laid.full() {
-        vec![full]
-    } else if laid.tabbed() {
-        focus
-            .filter(|&view| laid.holds(view))
-            .or_else(|| laid.last_focus())
-            .into_iter()
-            .collect()
-    } else {
-        laid.views().map(layout::Leaf::id).collect()
+    let tab = focus
+        .and_then(|view| laid.tab_of(view))
+        .unwrap_or_else(|| laid.active_tab());
+    let views: Vec<ViewId> = match tab.full() {
+        Some(full) => vec![full],
+        None => tab.tree().views(),
     };
     assert!(views.len() <= LAYOUT_VIEWS_MAX);
     views
@@ -6975,10 +6952,9 @@ fn placement(
     size: Size,
 ) -> Result<(Placed, Size), String> {
     let Some(laid) = layout.laid() else {
-        return Ok((Placed::Alone(Arranged::Tabs), layout::lone(size)));
+        return Ok((Placed::Alone, layout::lone(size)));
     };
-    let (split, inner) = placement_laid(laid, focus, beside, new, size)?;
-    Ok((split.placed(), inner))
+    placement_laid(laid, focus, beside, new, size)
 }
 
 fn placement_laid(
@@ -6987,47 +6963,42 @@ fn placement_laid(
     beside: BesideLaid,
     new: ViewId,
     size: Size,
-) -> Result<(SplitAt, Size), String> {
-    let tree = layout.tree();
+) -> Result<(Placed, Size), String> {
     assert!(
-        !tree.holds(new),
+        !layout.holds(new),
         "view {new} is placed in a layout that holds it"
     );
     let focused = || focus.ok_or("the layout holds no view to open beside");
     let roomless = |at: ViewId| format!("view {at} has no room beside it");
-    if layout.tabbed() {
-        let placed = match beside {
-            BesideLaid::Towards(towards) => {
-                let at = focused()?;
-                let room = layout.room_towards(at, towards, new, size);
-                room.then_some(SplitAt { at, towards })
-                    .ok_or_else(|| roomless(at))?
-            }
-            BesideLaid::Focused | BesideLaid::Largest => layout
-                .room_for(new, focus, size)
-                .ok_or("no view has room for another")?,
-        };
-        return Ok((placed, layout::lone(size)));
-    }
+    let tree_of = |at: ViewId| {
+        layout
+            .tab_of(at)
+            .map(Tab::tree)
+            .ok_or_else(|| format!("the layout holds no view {at}"))
+    };
     match beside {
+        BesideLaid::Tab => Ok((Placed::Tab, layout::lone(size))),
         BesideLaid::Towards(towards) => {
             let at = focused()?;
-            let inner = tree
+            let inner = tree_of(at)?
                 .room(at, towards, new, size)
                 .ok_or_else(|| roomless(at))?;
-            Ok((SplitAt { at, towards }, inner))
+            Ok((SplitAt { at, towards }.placed(), inner))
         }
         BesideLaid::Focused => {
             let at = focused()?;
-            let (towards, inner) = tree
+            let (towards, inner) = tree_of(at)?
                 .room_beside(at, new, size)
                 .ok_or_else(|| roomless(at))?;
-            Ok((SplitAt { at, towards }, inner))
+            Ok((SplitAt { at, towards }.placed(), inner))
         }
         BesideLaid::Largest => {
-            let room = tree.room_beside_largest(new, size);
+            let tab = focus
+                .and_then(|at| layout.tab_of(at))
+                .unwrap_or_else(|| layout.active_tab());
+            let room = tab.tree().room_beside_largest(new, size);
             let (at, towards, inner) = room.ok_or("no view has room for another")?;
-            Ok((SplitAt { at, towards }, inner))
+            Ok((SplitAt { at, towards }.placed(), inner))
         }
     }
 }
@@ -7141,10 +7112,12 @@ fn laid(
             rows: rows.into(),
         }),
         views,
-        shown: match (layout.full(), focus) {
-            (None, Some(focus)) if layout.tabbed() => {
-                Some(show_response::laid::Shown::Tabbed(focus.get()))
-            }
+        shown: match (
+            focus
+                .and_then(|focus| layout.laid()?.tab_of(focus))
+                .and_then(Tab::full),
+            focus,
+        ) {
             (Some(full), _) => {
                 assert_eq!(
                     focus,
@@ -7157,6 +7130,7 @@ fn laid(
             (None, None) => None,
         },
         version: None,
+        tabs: layout.tabs().iter().map(Tab::to_api).collect(),
     }
 }
 
@@ -8878,7 +8852,6 @@ mod tests {
             target: PreparedTarget::ExistingEmpty {
                 worktree,
                 size: UNSHOWN_SIZE,
-                arranged: Arranged::Panes,
             },
             kind: PreparedKind::Terminal(Box::new(PreparedTerminal {
                 spawn_folder: home,

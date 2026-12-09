@@ -741,7 +741,7 @@ pub(crate) mod tests {
     use lune_domain::projects::Runs;
     use lune_domain::projects::layout::Towards;
     use lune_domain::projects::{
-        Arranged, Id, Listed, Name, Opens, Placed, ProjectId, ProjectName,
+        Arranged, Grouped, Id, Listed, Name, Opens, Placed, ProjectId, ProjectName,
     };
     use lune_domain::projects::{Size, Subfolder, Terminal, USED_MILLIS_MAX, Used, View};
     use lune_waits::{Gap, apart};
@@ -937,8 +937,8 @@ pub(crate) mod tests {
         let refused = [
             ("{", "EOF"),
             (
-                r#"{"version": 15, "projects": []}"#,
-                "version 15, and this luned reads only 1 to 14",
+                r#"{"version": 16, "projects": []}"#,
+                "version 16, and this luned reads only 1 to 15",
             ),
             (
                 r#"{"version": 2, "projects": [], "views": []}"#,
@@ -1014,7 +1014,7 @@ pub(crate) mod tests {
                 "view": {"full": "0000000000000003",
                 "tree": [{"terminal": {"id": "0000000000000003", "folder": "/a",
                 "runs": "shell"}}]}}]}]}"#,
-                "a layout of one view shows it whole already",
+                "a tab of one view shows it whole already",
             ),
             (
                 r#"{"version": 2, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
@@ -1037,7 +1037,10 @@ pub(crate) mod tests {
             fs::write(&file, text).unwrap();
             let (core, commands) = channel();
             let mut store = store_at(Ok(file.clone()), core);
-            let unkept = store.unkept().unwrap().to_owned();
+            let unkept = store
+                .unkept()
+                .unwrap_or_else(|| panic!("read {text}"))
+                .to_owned();
             assert!(unkept.contains(why), "{unkept:?} for {text}");
             assert!(unkept.ends_with("and so it is left as it is"), "{unkept}");
             assert_eq!(heard(&commands), [Err(unkept.clone())]);
@@ -1218,7 +1221,7 @@ pub(crate) mod tests {
             panic!("/a/b is in /a's own worktree");
         };
         let terminal = Terminal::new(store.fresh_terminal().unwrap(), dir("/a"), Runs::Shell);
-        let (placed, size) = (Placed::Alone(Arranged::Tabs), Size::of(80, 24).unwrap());
+        let (placed, size) = (Placed::Alone, Size::of(80, 24).unwrap());
         let view = View::Terminal(terminal);
         store
             .change(Change::Open {
@@ -1393,9 +1396,7 @@ pub(crate) mod tests {
                 size,
             }
         };
-        store
-            .change(opened(first, Placed::Alone(Arranged::Tabs)))
-            .unwrap();
+        store.change(opened(first, Placed::Alone)).unwrap();
         let beside = Placed::Beside {
             at: one,
             towards: Towards::Right,
@@ -1403,14 +1404,15 @@ pub(crate) mod tests {
         store.change(opened(second, beside)).unwrap();
         let read = || parse(&fs::read_to_string(&file).unwrap()).unwrap();
         let full = |projects: &Projects| projects.find(worktree).unwrap().1.layout().full();
-        store
-            .change(Change::Arrange {
-                worktree,
-                arranged: Arranged::Panes,
-            })
-            .unwrap();
-        let tabbed = |projects: &Projects| projects.find(worktree).unwrap().1.layout().tabbed();
-        assert!(tabbed(&read()), "an arrangement too waits for the flush");
+        let arrange = |arranged| Change::Arrange { worktree, arranged };
+        store.change(arrange(Arranged::Tabs)).unwrap();
+        let grouped = |projects: &Projects| projects.find(worktree).unwrap().1.layout().grouped();
+        assert_eq!(
+            grouped(&read()),
+            Some(Grouped::Panes),
+            "an arrangement too waits for the flush"
+        );
+        store.change(arrange(Arranged::Panes)).unwrap();
 
         store
             .relaid(Relaid::Fill {
@@ -1478,18 +1480,8 @@ pub(crate) mod tests {
                 size,
             }
         };
-        store
-            .change(opened(first, Placed::Alone(Arranged::Tabs)))
-            .unwrap();
-        store
-            .change(opened(
-                second,
-                Placed::Beside {
-                    at: one,
-                    towards: Towards::Right,
-                },
-            ))
-            .unwrap();
+        store.change(opened(first, Placed::Alone)).unwrap();
+        store.change(opened(second, Placed::Tab)).unwrap();
         let listing = || {
             core::ask(&core, Command::HostAll)
                 .expect("the core answers")

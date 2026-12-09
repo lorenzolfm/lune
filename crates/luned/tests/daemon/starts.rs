@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use base64::Engine as _;
+use lune_domain::projects::Grouped;
 use lune_mux::screen::{Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size, View};
 use lune_waits::{Began, QUIET, Span, eventually, eventually_or_stalled, seen_within};
 use luned::api;
@@ -42,7 +43,9 @@ pub const NORMAL: &str = from_normal!("");
 
 pub const MENU: &str = from_normal!(" ");
 
-pub const SPLIT: &str = from_normal!(" to");
+pub const SPLIT: &str = from_normal!(" ts");
+
+pub const TAB: &str = from_normal!(" tt");
 
 const NO_BUS: &str = "no notifications:";
 
@@ -360,6 +363,10 @@ fn real(path: &Path) -> String {
     fs::canonicalize(path).unwrap().to_str().unwrap().to_owned()
 }
 
+pub fn grouped(worktree: &api::Worktree) -> Option<Grouped> {
+    Grouped::of_tabs(worktree.tabs.iter().map(|tab| tab.views.len()))
+}
+
 pub fn shown(owned: &Owned, folder: &Path) -> Option<api::Worktree> {
     let folder = real(folder);
     let projects = projects_of(owned);
@@ -578,7 +585,7 @@ fn a_new_worktree_on_a_view_in_a_folder_of_a_project_shows_that_folder_in_the_pr
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    window.send(SPLIT);
+    window.send(TAB);
     eventually("a second view opens in work", || {
         (shown(&owned, &dir.path)?.terminals.len() == 2).then_some(())
     });

@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use lune_domain::projects::Grouped;
 use lune_waits::{QUIET, Span, eventually, eventually_showing};
-use luned::api::Arrangement;
 use luned::api::terminal::Found;
 use serde_json::json;
 
@@ -11,8 +11,8 @@ use crate::own::Owned;
 use crate::projects::{project, worktree};
 use crate::starts::UNSHOWN;
 use crate::starts::{
-    MENU, NORMAL, SPLIT, Window, cloned, directory, from_normal, in_sidebar, mouse, projects_of,
-    seats_in, shown, sidebar_view_rows, work_in,
+    MENU, NORMAL, SPLIT, TAB, Window, cloned, directory, from_normal, grouped, in_sidebar, mouse,
+    projects_of, seats_in, shown, sidebar_view_rows, work_in,
 };
 use crate::worktree::{git, worktree_added};
 
@@ -56,9 +56,8 @@ const TABS: &str = from_normal!(" lt");
 
 fn as_panes(owned: &Owned, window: &mut Window, folder: &Path) {
     window.send(PANES);
-    let panes = Some(Arrangement::Panes.into());
     eventually("the worktree is shown as panes", || {
-        (shown(owned, folder)?.arranged == panes).then_some(())
+        (grouped(&shown(owned, folder)?) == Some(Grouped::Panes)).then_some(())
     });
 }
 
@@ -190,7 +189,6 @@ fn the_menu_opens_a_view_beside_the_one_lune_shows_and_closes_it() {
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    as_panes(&owned, &mut window, &dir.path);
     window.send(SPLIT);
     let split = eventually("a second terminal opens in the layout", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
@@ -234,13 +232,13 @@ fn the_menu_opens_a_view_beside_the_one_lune_shows_and_closes_it() {
 }
 
 #[test]
-fn views_open_as_tabs_ctrl_h_and_ctrl_l_step_through_them_and_the_menu_shows_panes_and_back() {
+fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back() {
     let owned = Owned::new();
     let dir = work_in(&owned, "work");
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    window.send(SPLIT);
+    window.send(TAB);
     eventually("a second terminal opens as a tab of the first", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
         let found = terminals
@@ -257,12 +255,12 @@ fn views_open_as_tabs_ctrl_h_and_ctrl_l_step_through_them_and_the_menu_shows_pan
     eventually("the tab opened has the keys", || {
         window.shows(PRINTED).then_some(())
     });
-    window.send(&format!("{NORMAL}{RIGHT}{LEFT}"));
-    eventually("Ctrl h shows the tab before", || {
+    window.send(&format!("{NORMAL}{RIGHT}gT"));
+    eventually("g T shows the tab before", || {
         (!window.shows(PRINTED)).then_some(())
     });
-    window.send(RIGHT);
-    eventually("Ctrl l shows the tab after", || {
+    window.send("gt");
+    eventually("g t shows the tab after", || {
         window.shows(PRINTED).then_some(())
     });
     window.seated("work/main");
@@ -270,9 +268,45 @@ fn views_open_as_tabs_ctrl_h_and_ctrl_l_step_through_them_and_the_menu_shows_pan
     eventually("panes are drawn beside each other", || seam(&window));
     window.send(TABS);
     eventually("tabs again, one filling the view", || {
-        let tabbed = shown(&owned, &dir.path)?.arranged == Some(Arrangement::Tabs.into());
+        let tabbed = grouped(&shown(&owned, &dir.path)?) == Some(Grouped::Tabs);
         let tabs = tabbed && seam(&window).is_none();
         (tabs && window.shows(PRINTED)).then_some(())
+    });
+}
+
+#[test]
+fn a_split_stays_in_its_tab_a_tab_opens_after_it_and_ctrl_l_stays_inside_the_tab() {
+    let owned = Owned::new();
+    let dir = work_in(&owned, "work");
+    let mut window = Window::open(&owned.host, &dir, &[]);
+    eventually("lune shows work", || shown(&owned, &dir.path));
+    window.seated("work/main");
+    let tabs = |owned: &Owned| -> Option<Vec<usize>> {
+        let worktree = shown(owned, &dir.path)?;
+        Some(worktree.tabs.iter().map(|tab| tab.views.len()).collect())
+    };
+    window.send(SPLIT);
+    eventually("a split draws two panes in the one tab", || {
+        (tabs(&owned)? == [2] && seam(&window).is_some()).then_some(())
+    });
+    window.send(TAB);
+    eventually("a tab opens after it and fills the view", || {
+        let opened = tabs(&owned)? == [2, 1];
+        (opened && seam(&window).is_none() && frames(&window) == Some(1)).then_some(())
+    });
+    window.send(TYPED);
+    eventually("the tab opened has the keys", || {
+        window.shows(PRINTED).then_some(())
+    });
+    let again = "printf 'own-%s\\n' 43\r";
+    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}i{again}"));
+    eventually("Ctrl l at the tab's edge stays in it", || {
+        let both = window.shows(PRINTED) && window.shows("own-43");
+        (both && seam(&window).is_none()).then_some(())
+    });
+    window.send(&format!("{NORMAL}{RIGHT}gT"));
+    eventually("g T shows the split tab again", || {
+        (seam(&window).is_some() && !window.shows(PRINTED)).then_some(())
     });
 }
 
@@ -283,11 +317,11 @@ fn keys_typed_right_after_opening_a_tab_reach_the_tab_opened() {
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    window.send(&format!("{SPLIT}{TYPED}"));
+    window.send(&format!("{TAB}{TYPED}"));
     eventually("the tab opened has the keys", || {
         window.shows(PRINTED).then_some(())
     });
-    window.send(&format!("{NORMAL}{RIGHT}{LEFT}"));
+    window.send(&format!("{NORMAL}{RIGHT}gT"));
     eventually("the first tab got none of them", || {
         (!window.shows(PRINTED)).then_some(())
     });
@@ -300,7 +334,7 @@ fn keys_typed_right_after_stepping_to_a_tab_reach_the_tab_stepped_to() {
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    window.send(SPLIT);
+    window.send(TAB);
     eventually("a second terminal opens as a tab of the first", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
         let found = terminals
@@ -308,11 +342,11 @@ fn keys_typed_right_after_stepping_to_a_tab_reach_the_tab_stepped_to() {
             .filter(|it| matches!(it.found, Some(Found::Key(_))));
         (found.count() == 2 && frames(&window) == Some(1)).then_some(())
     });
-    window.send(&format!("{NORMAL}{RIGHT}{LEFT}i{TYPED}"));
+    window.send(&format!("{NORMAL}{RIGHT}gTi{TYPED}"));
     eventually("the tab stepped to has the keys", || {
         window.shows(PRINTED).then_some(())
     });
-    window.send(&format!("{NORMAL}{RIGHT}{RIGHT}"));
+    window.send(&format!("{NORMAL}{RIGHT}gt"));
     eventually("the tab stepped away from got none of them", || {
         (!window.shows(PRINTED)).then_some(())
     });
@@ -338,7 +372,6 @@ fn the_menu_opens_a_welcome_view_beside_the_terminal_and_d_d_in_it_closes_it() {
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    as_panes(&owned, &mut window, &dir.path);
     window.send(WELCOME);
     eventually("a welcome view is drawn beside the terminal", || {
         (frames(&window) == Some(2) && window.shows("runs no terminal")).then_some(())
@@ -455,13 +488,12 @@ fn a_view_opened_from_the_sidebar_or_its_menu_takes_the_keys() {
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    as_panes(&owned, &mut window, &dir.path);
     let mut before = tops(&window);
     let empty = (35, 10);
     let click_sidebar = [mouse(0, empty, 'M'), mouse(0, empty, 'm')].concat();
     for (keys, count) in [
-        (format!("{click_sidebar} to"), 2),
-        (format!("{NORMAL}{RIGHT} to"), 3),
+        (format!("{click_sidebar} ts"), 2),
+        (format!("{NORMAL}{RIGHT} ts"), 3),
     ] {
         window.send(&keys);
         let drawn = eventually(&format!("{count} terminals are drawn"), || {
@@ -578,7 +610,6 @@ fn ctrl_h_and_ctrl_l_move_between_views_and_alt_equals_and_minus_resize_the_focu
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    as_panes(&owned, &mut window, &dir.path);
     window.send(SPLIT);
     let split = eventually("two frames are drawn beside each other", || seam(&window));
     for (key, to) in [(LEFT, Side::Left), (RIGHT, Side::Right), (LEFT, Side::Left)] {
@@ -697,7 +728,6 @@ fn an_edge_answered_after_a_click_on_another_view_leaves_the_keys_with_the_view(
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
-    as_panes(&owned, &mut window, &dir.path);
     window.send(SPLIT);
     let split = eventually("two frames are drawn beside each other", || seam(&window));
     window.send(&format!("{NORMAL}{RIGHT}{LEFT}i"));
@@ -744,7 +774,6 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
     let mut window = Window::open(&owned.host, &dir, &[]);
     let first = eventually("lune shows work", || shown(&owned, &dir.path)).id;
     window.seated("work/main");
-    as_panes(&owned, &mut window, &dir.path);
     window.send(SPLIT);
     let split = eventually("two frames are drawn beside each other", || seam(&window));
     eventually("the view opened has the keys", || {
@@ -1401,7 +1430,6 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         window.shows("☾ INSERT").then_some(())
     });
 
-    as_panes(&owned, &mut window, &dir.path);
     window.send(SPLIT);
     let split = eventually("two panes sit side by side", || seam(&window));
 

@@ -13,10 +13,10 @@ use crate::flows::{
     SessionId, StepAt, StepLimits,
 };
 use crate::mux::TerminalKey;
-use crate::projects::{Arranged, Dir, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId};
 use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
+use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
@@ -139,7 +139,7 @@ pub struct Worktree {
     pub terminals: Vec<Terminal>,
     pub used: Option<Used>,
     pub seen: Seen,
-    pub arranged: Option<Arranged>,
+    pub arranged: Option<Grouped>,
     pub flow: Option<Box<FlowRow>>,
 }
 
@@ -518,8 +518,7 @@ fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, St
     let used = used.map_err(|why| format!("worktree {named}'s last use: {why}"))?;
     let seen = worktree.seen.and_then(Seen::of_api);
     let seen = seen.ok_or_else(|| format!("worktree {named} says no stage lune knows"))?;
-    let arranged = worktree.arranged.map(Arranged::said).transpose();
-    let arranged = arranged.map_err(|why| format!("worktree {named}'s arrangement: {why}"))?;
+    let arranged = arranged_of(worktree).map_err(|why| format!("worktree {named} {why}"))?;
     let flow = worktree
         .flow
         .as_ref()
@@ -538,6 +537,19 @@ fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, St
         arranged,
         flow,
     })
+}
+
+fn arranged_of(worktree: &api::Worktree) -> Result<Option<Grouped>, String> {
+    let tabs = &worktree.tabs;
+    if tabs.len() > LAYOUT_VIEWS_MAX {
+        return Err(format!("has over {LAYOUT_VIEWS_MAX} tabs"));
+    }
+    for tab in tabs {
+        if tab.views.is_empty() {
+            return Err("has an empty tab".to_owned());
+        }
+    }
+    Ok(Grouped::of_tabs(tabs.iter().map(|tab| tab.views.len())))
 }
 
 fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result<Unopened, String> {
@@ -981,8 +993,10 @@ mod tests {
                 "worktree docs's folder: \"w/docs\" is no absolute path",
             ),
             (
-                |it| it.arranged = Some(99),
-                "worktree docs's arrangement: it says neither tabs nor panes",
+                |it| {
+                    it.tabs = vec![api::ListedTab { views: Vec::new() }];
+                },
+                "worktree docs has an empty tab",
             ),
         ];
         for (broke, why) in broken {

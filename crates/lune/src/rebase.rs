@@ -55,7 +55,7 @@ fn handed(path: &Path, dir: &Dir, agent: Argv) -> Result<(), String> {
     let folder = worktrees::real(dir.as_path())?;
     match worktrees::worked_in(path, &folder, &agent)? {
         Landed::Made(_) => Ok(()),
-        Landed::Found(worktree) => worktrees::opened(path, worktree, agent, Opening::Beside),
+        Landed::Found(worktree) => worktrees::opened(path, worktree, agent, Opening::Tab),
     }
 }
 

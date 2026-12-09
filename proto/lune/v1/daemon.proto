@@ -980,10 +980,20 @@ message Worktree {
   }
   repeated Terminal terminals = 8;
   google.protobuf.Timestamp used_at = 9;
-  optional Arrangement arranged = 10;
   optional FlowSummary flow = 12;
-  reserved 11;
-  reserved "views";
+  repeated ListedTab tabs = 13;
+  reserved 10, 11;
+  reserved "views", "arranged";
+}
+
+message ListedTab {
+  repeated fixed64 views = 1;
+}
+
+message LaidTab {
+  repeated fixed64 views = 1;
+  fixed64 focus = 2;
+  bool full = 3;
 }
 
 message Terminal {
@@ -1306,6 +1316,7 @@ message ShowRequest {
       Towards towards = 2;
       google.protobuf.Empty focused = 3;
       google.protobuf.Empty alone = 4;
+      google.protobuf.Empty tab = 6;
     }
     Opens opens = 5;
   }
@@ -1315,6 +1326,7 @@ message ShowRequest {
       Direction direction = 1;
       Order order = 2;
       fixed64 view = 3;
+      Order tab = 5;
     }
     fixed64 step = 4;
   }
@@ -1417,9 +1429,11 @@ message ShowResponse {
     oneof shown {
       fixed64 tiled = 4;
       fixed64 full = 5;
-      fixed64 tabbed = 6;
     }
     Version version = 7;
+    repeated LaidTab tabs = 8;
+    reserved 6;
+    reserved "tabbed";
   }
 
   message View {

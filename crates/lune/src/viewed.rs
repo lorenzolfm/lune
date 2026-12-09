@@ -12,7 +12,7 @@ use crossterm::event::{
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    Arranged, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
+    Arranged, Grouped, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
 };
 use lune_protocol::ReadRowsCount;
 use luned::folder;
@@ -23,7 +23,7 @@ use luned::mux::own::server::{RowsReader, Terminals};
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen, Viewer};
 use luned::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
-    Rect as Placed, Show, Shows, View, Where,
+    Order, Rect as Placed, Show, Shows, View, Where,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -110,6 +110,12 @@ const UNSENT_FOR: Duration = Duration::from_secs(10);
 const _: () = assert!(UNSENT_MAX <= viewer::SAID_MAX / 4);
 
 #[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placing {
+    Split,
+    Tab,
+}
+
 pub fn layout_size(columns: NonZeroU16, rows: NonZeroU16) -> Size {
     let rows = NonZeroU16::new(rows.get().saturating_sub(TAB_BAR_ROWS).max(1))
         .expect("a layout has at least 1 row");
@@ -198,6 +204,7 @@ pub enum VisualKeyed {
     Copied(Excerpt),
     NothingToCopy,
     Note(String),
+    Tab(Order),
 }
 
 type MuxFetch = Box<dyn Fn(u32, ReadRowsCount, Option<u64>) -> Result<PageFetch, String>>;
@@ -702,13 +709,11 @@ impl Layout {
         self.laid()?.focused().map(|view| view.id)
     }
 
-    fn arranged(&self) -> Option<(Arranged, Option<luned::api::Version>)> {
+    fn arranged(&self) -> Option<(Grouped, Option<luned::api::Version>)> {
         let laid = self.laid()?;
-        let arranged = match laid.shows()? {
-            Shows::Tabs => Arranged::Tabs,
-            Shows::Tiled | Shows::Full => Arranged::Panes,
-        };
-        Some((arranged, laid.version()))
+        laid.shows()?;
+        let grouped = Grouped::of_tabs(laid.tabs().iter().map(|tab| tab.views.len()))?;
+        Some((grouped, laid.version()))
     }
 
     fn welcomes(&self) -> bool {
@@ -1245,7 +1250,7 @@ impl Layout {
         let focused = self.focused();
         let tiles: Vec<DrawnTile> = match laid.shows() {
             Some(Shows::Tiled) => laid
-                .in_order()
+                .in_tab()
                 .map(|view| DrawnTile {
                     view: view.id,
                     title: self.view_title(view),
@@ -1263,7 +1268,7 @@ impl Layout {
                 })
                 .into_iter()
                 .collect(),
-            Some(Shows::Tabs) | None => Vec::new(),
+            None => Vec::new(),
         };
         (views, DrawnTiles::new(tiles))
     }
@@ -1294,21 +1299,48 @@ impl Layout {
         tabs.map(|tab| (tab.worktree, tab.name.as_str()))
     }
 
-    fn view_tabs(&self, outer: Rect) -> Vec<TabSpan<ViewId>> {
-        let Some(laid) = self.laid().filter(|laid| laid.shows() == Some(Shows::Tabs)) else {
+    fn bar_holder(&self) -> Option<(&View, Placed)> {
+        let laid = self.laid().filter(|laid| laid.tabs().len() > 1)?;
+        match laid.shows()? {
+            Shows::Full => laid.focused_at(),
+            Shows::Tiled => laid
+                .in_tab()
+                .find(|view| view.rect.row == 0 && view.rect.column == 0)
+                .map(|view| (view, view.rect)),
+        }
+    }
+
+    fn view_tabs(&self, view: ViewId, outer: Rect) -> Vec<TabSpan<ViewId>> {
+        let Some((holder, _)) = self.bar_holder() else {
+            return Vec::new();
+        };
+        if holder.id != view {
+            return Vec::new();
+        }
+        let Some(laid) = self.laid() else {
             return Vec::new();
         };
         let width = outer.width.saturating_sub(2);
         if width == 0 {
             return Vec::new();
         }
-        let focused = laid
-            .focused()
-            .expect("a layout shown as tabs focuses one")
-            .id;
+        let focused = laid.focused().expect("a layout of tabs focuses a view").id;
+        let current = laid.tab().expect("a layout of tabs shows one of them");
         let named: Vec<(ViewId, String)> = laid
-            .in_order()
-            .map(|view| (view.id, self.view_title(view)))
+            .tabs()
+            .iter()
+            .enumerate()
+            .map(|(at, tab)| {
+                let id = if at == current { focused } else { tab.focus };
+                let title = laid
+                    .view(id)
+                    .map_or_else(String::new, |it| self.view_title(it));
+                let named = match tab.views.len() {
+                    1 => title,
+                    panes => format!("{title} ({panes})"),
+                };
+                (id, named)
+            })
             .collect();
         let named_refs: Vec<(ViewId, &str)> = named
             .iter()
@@ -1354,11 +1386,11 @@ impl Layout {
     }
 
     fn tab_under(&self, at: Position) -> Option<ViewId> {
-        let (_, placed) = self.laid()?.focused_at()?;
+        let (holder, placed) = self.bar_holder()?;
         let outer = view_rect(Rect::default(), placed);
         if at.y == outer.y {
             let column = at.x.checked_sub(outer.x)?.checked_sub(1)?;
-            span_under(&self.view_tabs(outer), column)
+            span_under(&self.view_tabs(holder.id, outer), column)
         } else {
             None
         }
@@ -1580,7 +1612,7 @@ impl Layout {
             } else {
                 Style::new().fg(moonlight::MUTE)
             };
-            let tabs = self.view_tabs(outer);
+            let tabs = self.view_tabs(view_id, outer);
             let titled = match &view_found {
                 Found::Review => self
                     .titles
@@ -1596,7 +1628,14 @@ impl Layout {
             };
             let title = if tabs.is_empty() { titled.as_str() } else { "" };
             border(buffer, views, outer, title, Style::new().fg(edge), named);
-            draw_view_tabs(buffer, views, outer, &tabs, view_id, colour);
+            draw_view_tabs(
+                buffer,
+                views,
+                outer,
+                &tabs,
+                focused.unwrap_or(view_id),
+                colour,
+            );
             let seen = screen_rect(outer).intersection(views);
             if seen.is_empty() {
                 continue;
@@ -2182,7 +2221,7 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn arranged(&self) -> Option<(Arranged, Option<luned::api::Version>)> {
+    pub fn arranged(&self) -> Option<(Grouped, Option<luned::api::Version>)> {
         self.show
             .is_live()
             .then(|| self.layout.arranged())
@@ -2495,6 +2534,7 @@ impl Viewed {
             FocusAsked::Step { step, .. } => WaitKind::Step(*step),
             FocusAsked::Welcome | FocusAsked::Review => WaitKind::NonTerminal,
             FocusAsked::Go(_)
+            | FocusAsked::Tab(_)
             | FocusAsked::Open { .. }
             | FocusAsked::Close(_)
             | FocusAsked::Focus(_) => WaitKind::Focus,
@@ -2601,12 +2641,17 @@ impl Viewed {
         self.ask(LayoutAsked::Arrange(arranged));
     }
 
-    pub fn open_beside_focused(&mut self, opens: Opens) {
+    pub fn open(&mut self, opens: Opens, placing: Placing) {
         self.mark_opening();
-        self.ask_focus(FocusAsked::Open {
-            beside: Beside::Focused,
-            opens,
-        });
+        let beside = match placing {
+            Placing::Split => Beside::Focused,
+            Placing::Tab => Beside::Tab,
+        };
+        self.ask_focus(FocusAsked::Open { beside, opens });
+    }
+
+    pub fn step_tab(&mut self, order: Order) {
+        self.ask_focus(FocusAsked::Tab(order));
     }
 
     #[must_use]
@@ -2982,10 +3027,16 @@ impl<'a> ActiveVisual<'a> {
                     return (VisualKeyed::Changed, None);
                 }
                 self.session.input = VisualInput::Idle;
-                if key.code == KeyCode::Char('g') && key.modifiers.is_empty() {
-                    return self.motion(Motion::Top);
+                let bare = key.modifiers.is_empty();
+                let bare_or_shift = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+                match key.code {
+                    KeyCode::Char('g') if bare => self.motion(Motion::Top),
+                    KeyCode::Char('t') if bare => (VisualKeyed::Tab(Order::Next), None),
+                    KeyCode::Char('T') if bare_or_shift => {
+                        (VisualKeyed::Tab(Order::Previous), None)
+                    }
+                    _ => (VisualKeyed::Changed, None),
                 }
-                (VisualKeyed::Changed, None)
             }
             VisualInput::Idle => self.idle_key(key),
         }
@@ -3364,6 +3415,17 @@ mod tests {
         luned::api::TerminalKey::from(key(id))
     }
 
+    fn tab_each(views: &[u64]) -> Vec<luned::api::LaidTab> {
+        views
+            .iter()
+            .map(|&view| luned::api::LaidTab {
+                views: vec![view],
+                focus: view,
+                full: false,
+            })
+            .collect()
+    }
+
     fn laid(views: Vec<show_response::View>, focused: u64, full: bool) -> Laid {
         use show_response::laid::Shown as Said;
         Laid::heard(show_response::Laid {
@@ -3379,6 +3441,7 @@ mod tests {
                 Said::Tiled(focused)
             }),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap()
     }
@@ -3586,8 +3649,9 @@ mod tests {
                     rows: 4,
                 }),
                 views: vec![tab(11, Some(1)), tab(12, Some(2)), tab(13, None)],
-                shown: Some(Said::Tabbed(focused)),
+                shown: Some(Said::Tiled(focused)),
                 version: None,
+                tabs: tab_each(&[11, 12, 13]),
             })
             .unwrap()
         };
@@ -3629,6 +3693,79 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_of_two_panes_draws_them_alone_and_its_bar_entry_counts_them() {
+        use show_response::laid::Shown as Said;
+        let mut layout = split_layout();
+        layout.titles.insert(terminal(13), "p3".to_owned());
+        let laid = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 60,
+                rows: 4,
+            }),
+            views: vec![
+                view(11, (0, 0, 30, 4), Some(1)),
+                view(12, (30, 0, 30, 4), Some(2)),
+                view(13, (0, 0, 60, 4), None),
+            ],
+            shown: Some(Said::Tiled(12)),
+            version: None,
+            tabs: vec![
+                luned::api::LaidTab {
+                    views: vec![11, 12],
+                    focus: 12,
+                    full: false,
+                },
+                luned::api::LaidTab {
+                    views: vec![13],
+                    focus: 13,
+                    full: false,
+                },
+            ],
+        })
+        .unwrap();
+        layout.laid_out(laid);
+        let drawn: Vec<ViewId> = layout
+            .drawn()
+            .into_iter()
+            .map(|(view, _)| view.id)
+            .collect();
+        assert_eq!(
+            drawn,
+            [terminal(12), terminal(11)],
+            "the tab shown draws its panes and no other tab's view"
+        );
+        let outer = Rect::new(0, 0, 30, 4);
+        let spans = layout.view_tabs(terminal(11), outer);
+        let named: Vec<(ViewId, &str)> = spans.iter().map(|span| (span.id, span.name())).collect();
+        assert_eq!(
+            named,
+            [(terminal(12), "p2 (2)"), (terminal(13), "p3")],
+            "the top-left pane holds one entry per tab, with a count of panes past one"
+        );
+        assert!(
+            layout.view_tabs(terminal(12), outer).is_empty(),
+            "only the top-left pane holds the bar"
+        );
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 5));
+        layout.draw(
+            Clean::of_empty(&mut buffer, Rect::new(0, 0, 60, 5)),
+            None,
+            None,
+        );
+        let border = row(&buffer, 1, 0, 30);
+        assert!(border.contains("p2 (2)"), "{border:?}");
+        assert!(border.contains("p3"), "{border:?}");
+        let other = &spans[1];
+        let down = mouse(MouseEventKind::Down(MouseButton::Left));
+        assert_eq!(
+            layout.moused(down, spot(1, 1 + other.column), 60),
+            Moused::Focus(terminal(13)),
+            "a click on another tab's entry goes to that tab"
+        );
+    }
+
+    #[test]
     fn tabs_share_the_border_and_the_focused_one_is_always_drawn() {
         use show_response::laid::Shown as Said;
         let mut layout = split_layout();
@@ -3646,8 +3783,9 @@ mod tests {
                 rows: 4,
             }),
             views: vec![tab(11, Some(1)), tab(12, Some(2)), tab(13, None)],
-            shown: Some(Said::Tabbed(13)),
+            shown: Some(Said::Tiled(13)),
             version: None,
+            tabs: tab_each(&[11, 12, 13]),
         });
         layout.laid_out(tabs.unwrap());
         let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 5));
@@ -3658,7 +3796,7 @@ mod tests {
         );
         assert_eq!(row(&buffer, 1, 0, 20), "╭  a  ─  a  ─ ● t ─╮");
         let drawn = |columns| {
-            let spans = layout.view_tabs(Rect::new(0, 0, columns, 4));
+            let spans = layout.view_tabs(terminal(13), Rect::new(0, 0, columns, 4));
             spans
                 .iter()
                 .map(|span| (span.id, span.column, span.columns))
@@ -3913,6 +4051,7 @@ mod tests {
             views,
             shown,
             version: None,
+            tabs: Vec::new(),
         };
         Heard::Laid {
             laid: Laid::heard(said).unwrap(),
@@ -4279,6 +4418,7 @@ mod tests {
             views: vec![review_view],
             shown: Some(show_response::laid::Shown::Tiled(12)),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap();
         assert_eq!(layout.laid_out(laid), LaidOut::Shown);
@@ -4812,6 +4952,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 views: Vec::new(),
                 shown: None,
                 version: None,
+                tabs: Vec::new(),
             };
             Heard::Laid {
                 laid: Laid::heard(said).unwrap(),
@@ -4831,6 +4972,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 views,
                 shown: Some(Said::Tiled(v)),
                 version: None,
+                tabs: Vec::new(),
             };
             Heard::Laid {
                 laid: Laid::heard(said).unwrap(),
@@ -4902,7 +5044,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             Heeded::Changed
         ));
         assert!(viewed.live());
-        assert_eq!(viewed.arranged(), Some((Arranged::Panes, None)));
+        assert_eq!(viewed.arranged(), Some((Grouped::Panes, None)));
 
         assert!(matches!(
             viewed.heard(Heard::Lost("gone".to_owned())),
@@ -4930,9 +5072,13 @@ diff --git a/src/lib.rs b/src/lib.rs
                 columns: 20,
                 rows: 4,
             }),
-            views: one,
-            shown: Some(Said::Tabbed(11)),
+            views: vec![
+                view(11, (0, 0, 20, 4), Some(1)),
+                view(12, (0, 0, 20, 4), Some(2)),
+            ],
+            shown: Some(Said::Tiled(11)),
             version: None,
+            tabs: tab_each(&[11, 12]),
         };
         let fresh = Heard::Laid {
             laid: Laid::heard(tabs).unwrap(),
@@ -4940,7 +5086,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         assert!(matches!(viewed.heard(fresh), Heeded::Changed));
         assert!(viewed.live());
-        assert_eq!(viewed.arranged(), Some((Arranged::Tabs, None)));
+        assert_eq!(viewed.arranged(), Some((Grouped::Tabs, None)));
     }
 
     #[test]
@@ -5154,6 +5300,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![phone_view, sibling],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap();
         assert_eq!(layout.laid_out(laid_two), LaidOut::Shown);
@@ -5269,6 +5416,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![hosted_view],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap();
         assert_eq!(hosted.laid_out(laid_hosted), LaidOut::Shown);
@@ -5312,6 +5460,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             views: vec![sleeping_view],
             shown: Some(show_response::laid::Shown::Tiled(11)),
             version: None,
+            tabs: Vec::new(),
         })
         .unwrap();
         assert_eq!(layout.laid_out(laid), LaidOut::Shown);
@@ -5348,8 +5497,9 @@ diff --git a/src/lib.rs b/src/lib.rs
                 view(11, (0, 0, 20, 4), Some(1)),
                 view(12, (0, 0, 20, 4), Some(2)),
             ],
-            shown: Some(Said::Tabbed(12)),
+            shown: Some(Said::Tiled(12)),
             version: None,
+            tabs: tab_each(&[11, 12]),
         })
         .unwrap();
         assert_eq!(layout.laid_out(tabs), LaidOut::Shown);

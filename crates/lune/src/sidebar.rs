@@ -18,7 +18,7 @@ use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Used, ViewId};
-use lune_domain::projects::{Arranged, ProjectName, WorktreeId};
+use lune_domain::projects::{Arranged, Grouped, ProjectName, WorktreeId};
 use lune_domain::rows::{self, FlowRow, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
@@ -97,7 +97,7 @@ use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
 use crate::tray;
-use crate::viewed::FocusedView;
+use crate::viewed::{FocusedView, Placing};
 
 pub const COLUMNS: u16 = 32;
 
@@ -490,7 +490,7 @@ pub enum SeatedLayout {
     Unlaid,
     Disconnected(ViewKey),
     Live {
-        arranged: Arranged,
+        arranged: Grouped,
         version: Option<api::Version>,
         view: Option<ViewKey>,
     },
@@ -531,7 +531,7 @@ impl Seat {
         }
     }
 
-    fn live_arranged(&self) -> Option<(Arranged, Option<api::Version>)> {
+    fn live_arranged(&self) -> Option<(Grouped, Option<api::Version>)> {
         match self.at {
             Sitting::Worktree {
                 layout:
@@ -1686,7 +1686,7 @@ struct KnownWorktree {
     seen: projects::Seen,
     used: Option<Used>,
     terminals: Vec<KnownTerminal>,
-    arranged: Option<Arranged>,
+    arranged: Option<Grouped>,
     flow: Option<Box<FlowRow>>,
 }
 
@@ -2075,7 +2075,7 @@ fn arranged_for_worktree(
     seat: Option<&Seat>,
     on: &Machine,
     holding: &KnownWorktree,
-) -> Option<Arranged> {
+) -> Option<Grouped> {
     let seated =
         seat.filter(|seat| seat.on == *on && seat.worktree() == Some(holding.place.worktree));
     let live = seated
@@ -2434,6 +2434,7 @@ pub enum Asked {
     Open {
         asking: Held,
         on: Machine,
+        placing: Placing,
         project: ProjectId,
         beside: ViewKey,
         opens: Opens,
@@ -2485,6 +2486,7 @@ pub enum Asked {
     OpenIn {
         asking: Held,
         on: Machine,
+        placing: Placing,
         worktree: WorktreeId,
         opens: Opens,
     },
@@ -8432,12 +8434,14 @@ impl SidebarState {
             Done::Pull { on, target, pulls } => self.start_pull(taken, on, target, pulls),
             Done::Open {
                 on,
+                placing,
                 session,
                 view,
                 opens,
             } => Asked::Open {
                 asking: taken.held(),
                 on,
+                placing,
                 project: session.project(),
                 beside: view,
                 opens,
@@ -8469,11 +8473,13 @@ impl SidebarState {
             },
             Done::OpenIn {
                 on,
+                placing,
                 worktree,
                 opens,
             } => Asked::OpenIn {
                 asking: taken.held(),
                 on,
+                placing,
                 worktree,
                 opens,
             },
@@ -12965,15 +12971,21 @@ mod tests {
                     state: None,
                 };
                 let id = tab_of(session.id, view.tab).get();
+                let tab = api::ListedTab {
+                    views: vec![terminal.id],
+                };
                 match worktrees.iter_mut().find(|it| it.id == id) {
-                    Some(worktree) => worktree.terminals.push(terminal),
+                    Some(worktree) => {
+                        worktree.terminals.push(terminal);
+                        worktree.tabs.push(tab);
+                    }
                     None => worktrees.push(api::Worktree {
                         id,
                         name: view.tab_name.clone(),
                         folder: view.cwd.clone(),
                         seen: Some(api::worktree::Seen::Unread(())),
                         terminals: vec![terminal],
-                        arranged: Some(api::Arrangement::Tabs.into()),
+                        tabs: vec![tab],
                         ..api::Worktree::default()
                     }),
                 }
@@ -13242,7 +13254,12 @@ mod tests {
             folder: folder.to_owned(),
             seen: Some(api::worktree::Seen::Unread(())),
             terminals: views.iter().map(terminal).collect(),
-            arranged: (!views.is_empty()).then_some(api::Arrangement::Tabs.into()),
+            tabs: views
+                .iter()
+                .map(|view| api::ListedTab {
+                    views: vec![u64::from(*view)],
+                })
+                .collect(),
             ..api::Worktree::default()
         }
     }
@@ -18235,7 +18252,7 @@ mod tests {
         );
         sidebar.keys_clicked(Keyed::Legend, &char(' '), moment(160_000));
         sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
-        let clicked = clicks(&mut sidebar, 12);
+        let clicked = clicks(&mut sidebar, 11);
         let menu: Vec<(&str, Option<Hit>)> = clicked
             .iter()
             .map(|(text, hit)| (text.as_str(), hit.clone()))
@@ -18244,7 +18261,8 @@ mod tests {
             menu,
             [
                 ("─ Terminal ──────── lune/main ─", None),
-                (" o  Open", Some(on_menu(KeyCode::Char('o')))),
+                (" s  Split", Some(on_menu(KeyCode::Char('s')))),
+                (" t  Tab", Some(on_menu(KeyCode::Char('t')))),
                 (" d  Close", Some(on_menu(KeyCode::Char('d')))),
                 (" r  Rename…", Some(on_menu(KeyCode::Char('r')))),
                 (" u  Revive", Some(on_menu(KeyCode::Char('u')))),
@@ -18475,7 +18493,10 @@ mod tests {
             " z a    Fold or unfold",
             " Space  Commands",
             " ?      All keys",
-            " t o  Terminal: Open",
+            " t s  Terminal: Split",
+            " t t  Terminal: Tab",
+            " g t     Next tab (Normal)",
+            " g T     Tab before (Normal)",
             " t d  Terminal: Close",
             " w d  Worktree: Close",
             " p r  Project: Rename…",
@@ -18656,6 +18677,7 @@ mod tests {
         let open = Asked::Open {
             asking: Held::Open,
             on: Machine::Local,
+            placing: Placing::Tab,
             project,
             beside,
             opens,
@@ -18687,6 +18709,7 @@ mod tests {
             Asked::Open {
                 asking: Held::Open,
                 on: Machine::Local,
+                placing: Placing::Tab,
                 project,
                 beside,
                 opens,
@@ -19962,17 +19985,18 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(view_of("s", 10, 1)));
         type_in(&mut sidebar, " t");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 14, moment(160_000));
-        assert_eq!(lines[6], "─ Terminal ──────── lune/main ─", "{lines:?}");
+        assert_eq!(lines[5], "─ Terminal ──────── lune/main ─", "{lines:?}");
         let (project, beside) = (listed("s", 10).project(), view_key(10, 1));
         let opens = Opens::Shell;
         let view = Asked::Open {
             asking: Held::Open,
             on: Machine::Local,
+            placing: Placing::Tab,
             project,
             beside,
             opens,
         };
-        assert_eq!(sidebar.key(&char('o'), moment(160_000)), view);
+        assert_eq!(sidebar.key(&char('t'), moment(160_000)), view);
     }
 
     #[test]
@@ -20012,6 +20036,7 @@ mod tests {
         let open = Asked::Open {
             asking: Held::Open,
             on: Machine::Local,
+            placing: Placing::Tab,
             project,
             beside,
             opens,
@@ -20269,6 +20294,7 @@ mod tests {
         let view = Asked::Open {
             asking: Held::Open,
             on: Machine::Local,
+            placing: Placing::Tab,
             project,
             beside,
             opens,
@@ -20285,7 +20311,7 @@ mod tests {
         let at = Sitting::Worktree {
             worktree: older.worktree.worktree,
             layout: SeatedLayout::Live {
-                arranged: Arranged::Panes,
+                arranged: Grouped::Tabs,
                 version: None,
                 view: Some(older.view),
             },
@@ -20306,11 +20332,11 @@ mod tests {
             on: Machine::Local,
             worktree: older.worktree.worktree,
             view: Some(older.view),
-            arranged: Arranged::Tabs,
+            arranged: Arranged::Panes,
         };
-        assert_eq!(sidebar.key(&char('t'), moment(160_000)), expected);
+        assert_eq!(sidebar.key(&char('p'), moment(160_000)), expected);
         let other = sidebar.context_at(&Machine::Local, own_view_of("young", 2, 1), Origin::Views);
-        assert_eq!(other.and_then(|ctx| ctx.arranged()), Some(Arranged::Tabs));
+        assert_eq!(other.and_then(|ctx| ctx.arranged()), Some(Grouped::Panes));
     }
 
     #[test]
@@ -20352,7 +20378,7 @@ mod tests {
         };
         sidebar.sit(
             seat_with(SeatedLayout::Live {
-                arranged: Arranged::Panes,
+                arranged: Grouped::Tabs,
                 version: Some(version(11)),
                 view: Some(older.view),
             }),
@@ -20360,13 +20386,13 @@ mod tests {
         );
         assert_eq!(
             arranged_of(&sidebar),
-            Some(Arranged::Panes),
+            Some(Grouped::Tabs),
             "newer show beats older watch"
         );
 
         sidebar.sit(
             seat_with(SeatedLayout::Live {
-                arranged: Arranged::Panes,
+                arranged: Grouped::Tabs,
                 version: Some(version(9)),
                 view: Some(older.view),
             }),
@@ -20374,7 +20400,7 @@ mod tests {
         );
         assert_eq!(
             arranged_of(&sidebar),
-            Some(Arranged::Tabs),
+            Some(Grouped::Panes),
             "newer watch beats stale show"
         );
 
@@ -20384,7 +20410,7 @@ mod tests {
         );
         assert_eq!(
             arranged_of(&sidebar),
-            Some(Arranged::Tabs),
+            Some(Grouped::Panes),
             "disconnected show yields to watch"
         );
         assert_eq!(sidebar.here_place(), Some(older));
@@ -22609,11 +22635,12 @@ mod tests {
         let asked = Asked::Open {
             asking: Held::Open,
             on: on.clone(),
+            placing: Placing::Tab,
             project,
             beside,
             opens,
         };
-        assert_eq!(sidebar.key(&char('o'), moment(160_000)), asked);
+        assert_eq!(sidebar.key(&char('t'), moment(160_000)), asked);
         assert!(sidebar.open().is_none());
 
         let lines = screen(&mut sidebar, true, area.width, area.height);
@@ -25175,7 +25202,7 @@ mod tests {
                 at: Sitting::Worktree {
                     worktree: older,
                     layout: SeatedLayout::Live {
-                        arranged: Arranged::Tabs,
+                        arranged: Grouped::Tabs,
                         version: None,
                         view: None,
                     },
@@ -26081,7 +26108,7 @@ mod tests {
                 at: Sitting::Worktree {
                     worktree: fix_id,
                     layout: SeatedLayout::Live {
-                        arranged: Arranged::Tabs,
+                        arranged: Grouped::Tabs,
                         version: None,
                         view: None,
                     },
@@ -26115,7 +26142,7 @@ mod tests {
                 at: Sitting::Worktree {
                     worktree: fix_id,
                     layout: SeatedLayout::Live {
-                        arranged: Arranged::Tabs,
+                        arranged: Grouped::Tabs,
                         version: None,
                         view: Some(ViewKey::terminal(999)),
                     },

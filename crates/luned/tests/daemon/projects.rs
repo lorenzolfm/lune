@@ -239,6 +239,12 @@ fn commands_of(held: &mut Held) -> Vec<Vec<Option<String>>> {
         };
         for worktree in worktrees {
             let terminals = std::mem::take(&mut worktree.terminals);
+            let tabs = std::mem::take(&mut worktree.tabs);
+            let mut laid: Vec<u64> = tabs.into_iter().flat_map(|tab| tab.views).collect();
+            let mut ids: Vec<u64> = terminals.iter().map(|it| it.id).collect();
+            laid.sort_unstable();
+            ids.sort_unstable();
+            assert_eq!(laid, ids, "the tabs lay out the worktree's terminals");
             commands.push(terminals.into_iter().map(|it| it.command).collect());
         }
     }
@@ -284,7 +290,7 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
                         seen: Some(Seen::Stage(Stage::Working.into())),
                         terminals: Vec::new(),
                         used_at: None,
-                        arranged: Some(api::Arrangement::Tabs.into()),
+                        tabs: Vec::new(),
                         flow: None,
                     }],
                     listing: Some(Listing::Unopened(project::Unopened {
@@ -305,7 +311,7 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
                     seen: Some(Seen::Stage(Stage::NoBranch.into())),
                     terminals: Vec::new(),
                     used_at: None,
-                    arranged: None,
+                    tabs: Vec::new(),
                     flow: None,
                 })),
             },
@@ -591,7 +597,7 @@ fn an_old_file_forgets_the_worktrees_it_kept_with_no_view_and_is_written_again()
     );
     let written = fs::read_to_string(&file).unwrap();
     assert!(
-        written.starts_with("{\n  \"version\": 14,"),
+        written.starts_with("{\n  \"version\": 15,"),
         "written at once: {written}"
     );
     assert!(!written.contains("\"old\""), "{written}");
@@ -784,11 +790,11 @@ fn a_projects_file_luned_cannot_read_is_left_as_it_is_and_no_change_is_kept() {
     let host = Host::new();
     let file = kept(&host);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let newer = "{\"version\": 15, \"projects\": [], \"views\": []}\n";
+    let newer = "{\"version\": 16, \"projects\": [], \"views\": []}\n";
     fs::write(&file, newer).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let mut daemon = start(host.vars()).unwrap();
-    let unread = "of version 15, and this luned reads only 1 to 14";
+    let unread = "of version 16, and this luned reads only 1 to 15";
     daemon.says("luned says it cannot read the file", |line| {
         line.contains(unread)
     });

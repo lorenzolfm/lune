@@ -25,10 +25,10 @@ pub use spot::CLONE_WORKTREES_MAX;
 pub use spot::{BARE, Bareness, CloneRoot, Listed, Spot, clone_root, porcelain};
 pub use view::View;
 pub use view::{
-    Argv, Arranged, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs, Session, SplitAt,
-    quoted,
+    Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs, Session,
+    SplitAt, quoted,
 };
-pub use view::{Focus, Shape};
+pub use view::{Focus, KeptTab, Tab};
 pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX};
 pub use view::{Terminal, TerminalViewId};
 
@@ -1058,10 +1058,11 @@ impl WorktreeMut<'_> {
         match self {
             WorktreeMut::Folder(own) => own.layout.opened(view, placed, size),
             WorktreeMut::Clone(row) => match placed {
-                Placed::Alone(_) => Err("the layout holds views already".to_owned()),
+                Placed::Alone => Err("the layout holds views already".to_owned()),
                 Placed::Beside { at, towards } => {
                     row.layout.opened(view, SplitAt { at, towards }, size)
                 }
+                Placed::Tab => row.layout.opened_tab(view),
             },
         }
     }
@@ -1204,7 +1205,6 @@ pub struct ReviveWorktree {
     pub listed: Listed,
     pub subfolder: Subfolder,
     pub name: Option<Name>,
-    pub arranged: Arranged,
     pub view: View,
 }
 
@@ -1983,7 +1983,6 @@ impl Projects {
             listed,
             subfolder,
             name,
-            arranged,
             view,
         } = revive;
         let id = layout::Leaf::id(&view);
@@ -2014,7 +2013,7 @@ impl Projects {
         }
         let made = changed.drawn_excluding(id.0, &mut draw)?;
         assert_ne!(made.0, id.0, "revived worktree and view have distinct ids");
-        let mut layout = Laid::first_as(view, arranged);
+        let mut layout = Laid::first(view);
         layout.focused(id);
         let worktree = Worktree::laid(made, name, layout);
         changed.rows(project)?.push((subfolder, worktree));
@@ -2076,11 +2075,10 @@ impl Projects {
                 }
                 let (_, target) = changed.find(to).ok_or_else(|| unknown("worktree", to))?;
                 let placed = match target.layout.laid() {
-                    None => Placed::Alone(Arranged::Tabs),
+                    None => Placed::Alone,
                     Some(laid) => laid
                         .room_for(terminal.view(), None, size)
-                        .ok_or_else(|| format!("worktree {to} has no room for {terminal}"))?
-                        .placed(),
+                        .map_or(Placed::Tab, SplitAt::placed),
                 };
                 changed.remove_view(terminal.view())?;
                 let mut landed = changed.worktree_mut(to)?;
@@ -2630,7 +2628,7 @@ impl Projects {
     pub fn holding_view(&self, view: ViewId) -> Option<(WorktreeRef<'_, &Laid>, &View)> {
         self.worktrees().find_map(|(_, worktree)| {
             let laid = worktree.laid()?;
-            let held = laid.layout.tree().get(view)?;
+            let held = laid.layout.get(view)?;
             Some((laid, held))
         })
     }
@@ -3875,7 +3873,7 @@ mod tests {
             for _ in 1..LAYOUT_VIEWS_MAX {
                 let view = ViewId::of(next).unwrap();
                 next += 1;
-                let tree = layout(&projects, main).tree().unwrap();
+                let tree = layout(&projects, main).laid().unwrap().active_tab().tree();
                 let (at, towards, _) = tree.room_beside_largest(view, size).unwrap();
                 let (worktree, view) = (main, View::Welcome(view));
                 let placed = Placed::Beside { at, towards };
@@ -3962,9 +3960,17 @@ mod tests {
         projects.find(worktree).unwrap().1.layout()
     }
 
+    fn views_of(projects: &Projects, worktree: WorktreeId) -> Vec<ViewId> {
+        layout(projects, worktree)
+            .views()
+            .map(layout::Leaf::id)
+            .collect()
+    }
+
     fn arranged(projects: &mut Projects, worktree: WorktreeId, arranged: Arranged) {
         (*projects, _) = change(projects, Change::Arrange { worktree, arranged }).unwrap();
-        assert_eq!(layout(projects, worktree).arranged(), Some(arranged));
+        let grouped = layout(projects, worktree).grouped();
+        assert!(grouped.is_some_and(|it| it.is(arranged)), "{grouped:?}");
     }
 
     #[test]
@@ -3973,7 +3979,7 @@ mod tests {
         let lune = clone(&mut projects, "/w/lune", &[]);
         let main = worktree(&mut projects, lune, "/w/lune/main");
         let one = first(&projects, main);
-        let refused = change(&projects, opening(main, 100, Placed::Alone(Arranged::Tabs)));
+        let refused = change(&projects, opening(main, 100, Placed::Alone));
         assert!(
             refused.unwrap_err().contains("holds views already"),
             "it opens with one"
@@ -3983,7 +3989,7 @@ mod tests {
             towards: layout::Towards::Right,
         };
         let two = opened(&mut projects, main, 101, right);
-        assert_eq!(layout(&projects, main).tree().unwrap().views(), [one, two]);
+        assert_eq!(views_of(&projects, main), [one, two]);
         assert_eq!(
             projects.holding_terminal(two).map(|(it, _)| it.id()),
             Some(main)
@@ -3992,15 +3998,10 @@ mod tests {
             worktree: main,
             full,
         };
-        let tabs = projects.relaid(fill(Some(two))).unwrap_err();
-        assert!(
-            tabs.contains("tabs shows each view whole"),
-            "tabs fill no view: {tabs}"
-        );
         arranged(&mut projects, main, Arranged::Panes);
 
         (projects, _) = change(&projects, Change::Swap { one, other: two }).unwrap();
-        assert_eq!(layout(&projects, main).tree().unwrap().views(), [two, one]);
+        assert_eq!(views_of(&projects, main), [two, one]);
         projects = projects.relaid(fill(Some(two))).unwrap();
         assert_eq!(layout(&projects, main).full(), Some(two));
         let swap = change(&projects, Change::Swap { one, other: two });
@@ -4156,12 +4157,156 @@ mod tests {
 
         let vault = project(&mut projects, "/w/vault");
         let own = own(&projects, vault);
-        let three = opened(&mut projects, own, 102, Placed::Alone(Arranged::Tabs));
+        let three = opened(&mut projects, own, 102, Placed::Alone);
         (projects, _) = change(&projects, Change::Close { view: three }).unwrap();
         assert!(
             layout(&projects, own).is_empty(),
             "a folder's worktree is its project, and stays"
         );
+    }
+
+    #[test]
+    fn a_tab_holds_a_split_of_its_own_and_goes_with_its_last_view() {
+        let mut projects = Projects::default();
+        let lune = clone(&mut projects, "/w/lune", &[]);
+        let main = worktree(&mut projects, lune, "/w/lune/main");
+        let one = first(&projects, main);
+        let tabs = |projects: &Projects| -> Vec<Vec<ViewId>> {
+            let laid = layout(projects, main).laid().unwrap();
+            let ids = |tab: &Tab| tab.views().map(layout::Leaf::id).collect();
+            laid.tabs().iter().map(ids).collect()
+        };
+        let active = |projects: &Projects| layout(projects, main).laid().unwrap().active();
+        let two = opened(&mut projects, main, 101, Placed::Tab);
+        assert_eq!(
+            tabs(&projects),
+            [vec![one], vec![two]],
+            "a tab opens after the active one"
+        );
+        assert_eq!(active(&projects), 1, "and is focused");
+        let right = Placed::Beside {
+            at: two,
+            towards: layout::Towards::Right,
+        };
+        let three = opened(&mut projects, main, 102, right);
+        assert_eq!(
+            tabs(&projects),
+            [vec![one], vec![two, three]],
+            "a split opens in the tab of the view it is beside"
+        );
+        projects = projects.relaid(Relaid::Focus { view: one }).unwrap();
+        assert_eq!(active(&projects), 0);
+        let four = opened(&mut projects, main, 103, Placed::Tab);
+        assert_eq!(
+            tabs(&projects),
+            [vec![one], vec![four], vec![two, three]],
+            "a tab opens right after the active one"
+        );
+        projects = projects.relaid(Relaid::Focus { view: three }).unwrap();
+        projects = projects.relaid(Relaid::Focus { view: four }).unwrap();
+        let laid = layout(&projects, main).laid().unwrap();
+        assert_eq!(
+            laid.tab_of(two).map(Tab::focus),
+            Some(three),
+            "a tab keeps its own focus while another is active"
+        );
+        assert_eq!(laid.tab_in_order(four, layout::Order::Next), Some(three));
+        assert_eq!(laid.tab_in_order(one, layout::Order::Previous), Some(three));
+        assert_eq!(
+            laid.beside(two, layout::Direction::Right, Size::of(80, 24).unwrap()),
+            Some(three),
+            "a step between panes stays in the tab"
+        );
+        assert_eq!(
+            laid.beside(four, layout::Direction::Right, Size::of(80, 24).unwrap()),
+            None
+        );
+        let across = change(&projects, Change::Swap { one, other: two });
+        assert!(
+            across.unwrap_err().contains("two tabs"),
+            "a swap stays in a tab"
+        );
+
+        (projects, _) = change(&projects, Change::Close { view: four }).unwrap();
+        assert_eq!(
+            tabs(&projects),
+            [vec![one], vec![two, three]],
+            "a tab goes with its last view"
+        );
+        assert_eq!(
+            layout(&projects, main).last_focus(),
+            Some(three),
+            "and the next tab is active"
+        );
+        projects = projects.relaid(Relaid::Focus { view: one }).unwrap();
+        (projects, _) = change(&projects, Change::Close { view: one }).unwrap();
+        assert_eq!(tabs(&projects), [vec![two, three]]);
+        assert_eq!(layout(&projects, main).last_focus(), Some(three));
+        (projects, _) = change(&projects, Change::Close { view: three }).unwrap();
+        assert_eq!(
+            layout(&projects, main).last_focus(),
+            Some(two),
+            "a pane closed gives its tab's focus to its heir"
+        );
+
+        let five = opened(&mut projects, main, 104, Placed::Tab);
+        let six = opened(&mut projects, main, 105, Placed::Tab);
+        projects = projects.relaid(Relaid::Focus { view: six }).unwrap();
+        (projects, _) = change(&projects, Change::Close { view: six }).unwrap();
+        assert_eq!(
+            layout(&projects, main).last_focus(),
+            Some(five),
+            "the last tab closed makes the one before it active"
+        );
+        arranged(&mut projects, main, Arranged::Panes);
+        assert_eq!(
+            tabs(&projects),
+            [vec![two, five]],
+            "panes gather every tab into one"
+        );
+        assert_eq!(layout(&projects, main).last_focus(), Some(five));
+        arranged(&mut projects, main, Arranged::Tabs);
+        assert_eq!(
+            tabs(&projects),
+            [vec![two], vec![five]],
+            "tabs give each view its own"
+        );
+        assert_eq!(active(&projects), 1);
+    }
+
+    #[test]
+    fn a_terminal_moved_splits_the_active_tab_where_there_is_room_and_else_opens_a_tab() {
+        let mut projects = Projects::default();
+        let lune = clone(&mut projects, "/w/lune", &[]);
+        let main = worktree(&mut projects, lune, "/w/lune/main");
+        let feat = worktree(&mut projects, lune, "/w/lune/feat");
+        let one = first(&projects, main);
+        let two = opened(&mut projects, main, 101, Placed::Tab);
+        let three = opened(&mut projects, main, 102, Placed::Tab);
+        let tabs = |projects: &Projects| layout(projects, feat).tabs().len();
+        let moving = |projects: &Projects, terminal: ViewId, size| {
+            projects
+                .moved(
+                    TerminalViewId::new(terminal),
+                    MoveTo::Worktree(feat),
+                    size,
+                    false,
+                    counting(),
+                )
+                .unwrap()
+                .0
+        };
+        projects = moving(&projects, one, Size::of(80, 24).unwrap());
+        assert_eq!(
+            tabs(&projects),
+            1,
+            "a view moved splits the active tab with room"
+        );
+        assert_eq!(layout(&projects, feat).len(), 2);
+        projects = moving(&projects, two, Size::of(5, 3).unwrap());
+        assert_eq!(tabs(&projects), 2, "and with none opens a tab");
+        assert!(layout(&projects, feat).holds(two));
+        assert_eq!(views_of(&projects, main), [three]);
     }
 
     #[test]
@@ -4201,11 +4346,8 @@ mod tests {
         let to;
         (projects, to) = moving(&projects, two, MoveTo::Worktree(feat)).unwrap();
         assert_eq!(to, feat, "a move into a worktree there lands in it");
-        assert_eq!(layout(&projects, main).tree().unwrap().views(), [one]);
-        assert_eq!(
-            layout(&projects, feat).tree().unwrap().views(),
-            [three, two]
-        );
+        assert_eq!(views_of(&projects, main), [one]);
+        assert_eq!(views_of(&projects, feat), [three, two]);
         let (_, moved) = projects.holding_terminal(two).unwrap();
         assert_eq!(
             moved.name().map(Name::as_str),
@@ -4227,11 +4369,7 @@ mod tests {
         };
         let (moved, fix) = moving(&projects, one, fix).unwrap();
         projects = moved;
-        assert_eq!(
-            layout(&projects, fix).tree().unwrap().views(),
-            [one],
-            "holding the one moved"
-        );
+        assert_eq!(views_of(&projects, fix), [one], "holding the one moved");
         assert!(
             projects.find(main).is_none(),
             "a worktree goes with its last terminal moved out"
@@ -4268,8 +4406,8 @@ mod tests {
         let last_focus = |projects: &Projects, worktree| layout(projects, worktree).last_focus();
         assert_eq!(
             last_focus(&projects, main),
-            None,
-            "no view is focused in a new worktree yet"
+            Some(one),
+            "a new worktree focuses its first view"
         );
         let right = Placed::Beside {
             at: one,
@@ -4308,7 +4446,7 @@ mod tests {
         );
         assert_eq!(
             last_focus(&projects, feat),
-            None,
+            Some(four),
             "a moved view takes no focus where it goes"
         );
         projects = projects.relaid(Relaid::Focus { view: four }).unwrap();
@@ -4443,7 +4581,7 @@ mod tests {
         );
         let vault = project(&mut projects, "/w/vault");
         let own = own(&projects, vault);
-        opened(&mut projects, own, 102, Placed::Alone(Arranged::Tabs));
+        opened(&mut projects, own, 102, Placed::Alone);
         projects = projects.closed(Closing::Worktree(own)).unwrap();
         assert!(
             layout(&projects, own).is_empty(),
@@ -4701,7 +4839,7 @@ mod tests {
         let mut projects = Projects::default();
         let lune = project(&mut projects, "/w/lune");
         let own = own(&projects, lune);
-        let one = opened(&mut projects, own, 100, Placed::Alone(Arranged::Tabs));
+        let one = opened(&mut projects, own, 100, Placed::Alone);
         let right = Placed::Beside {
             at: one,
             towards: layout::Towards::Right,
@@ -4916,7 +5054,7 @@ mod tests {
         let mut projects = Projects::default();
         let lune = project(&mut projects, "/w/lune");
         let main = worktree(&mut projects, lune, "/w/lune/main");
-        let one = opened(&mut projects, main, 100, Placed::Alone(Arranged::Tabs));
+        let one = opened(&mut projects, main, 100, Placed::Alone);
         let welcome = ViewId::of(101).unwrap();
         let placed = Placed::Beside {
             at: one,
@@ -4930,10 +5068,7 @@ mod tests {
             size,
         };
         (projects, _) = change(&projects, open).unwrap();
-        assert_eq!(
-            layout(&projects, main).tree().unwrap().views(),
-            [one, welcome]
-        );
+        assert_eq!(views_of(&projects, main), [one, welcome]);
         let terminals = projects.terminals().map(|(_, it)| it.id().view());
         let terminals: Vec<ViewId> = terminals.collect();
         assert_eq!(terminals, [one], "a welcome view is no terminal");
@@ -4960,7 +5095,7 @@ mod tests {
         assert!(change(&projects, twice).unwrap_err().contains("is taken"));
 
         (projects, _) = change(&projects, Change::Close { view: one }).unwrap();
-        assert_eq!(layout(&projects, main).tree().unwrap().views(), [welcome]);
+        assert_eq!(views_of(&projects, main), [welcome]);
         (projects, _) = change(&projects, Change::Close { view: welcome }).unwrap();
         assert!(
             layout(&projects, main).is_empty(),
@@ -5002,7 +5137,7 @@ mod tests {
         );
         let one = first(&projects, main);
         assert!(
-            change(&projects, open(101, Placed::Alone(Arranged::Tabs)))
+            change(&projects, open(101, Placed::Alone))
                 .unwrap_err()
                 .contains("already")
         );
@@ -5033,9 +5168,10 @@ mod tests {
         let new = terminal_view(103).view();
         let room = |projects: &Projects, size| layout(projects, main).room_for(new, None, size);
         let towards = |towards| Some(SplitAt { at: one, towards });
-        assert!(
-            room(&projects, tiny).is_some(),
-            "a tab needs no room on the client"
+        assert_eq!(
+            room(&projects, tiny),
+            None,
+            "a split needs room on the client"
         );
         assert_eq!(
             room(&projects, size),
@@ -5049,15 +5185,21 @@ mod tests {
             "on any client"
         );
         assert!(
-            change(&projects, cramped()).is_ok(),
-            "a tab needs no room beside another"
-        );
-        arranged(&mut projects, main, Arranged::Panes);
-        assert_eq!(room(&projects, tiny), None, "panes need room on the client");
-        assert!(
             change(&projects, cramped())
                 .unwrap_err()
                 .contains("no room")
+        );
+        let tab = Change::Open {
+            worktree: main,
+            view: View::Terminal(terminal(102)),
+            placed: Placed::Tab,
+            size: tiny,
+        };
+        (projects, _) = change(&projects, tab).unwrap();
+        assert_eq!(
+            layout(&projects, main).tabs().len(),
+            2,
+            "a tab needs no room on the client"
         );
         let drawn = projects.fresh(&mut || Ok(one.0));
         assert!(
@@ -5145,7 +5287,7 @@ mod tests {
     }
 
     #[test]
-    fn revive_worktree_reopens_a_closed_clone_worktree_with_its_view_name_and_arrangement() {
+    fn revive_worktree_reopens_a_closed_clone_worktree_with_its_view_and_name() {
         use api::change_projects_request::{Change as Asked, ReviveView};
 
         let ask = Ask::of_api(Asked::ReviveView(ReviveView {}), |_| {
@@ -5211,7 +5353,6 @@ mod tests {
                 listed: listed.clone(),
                 subfolder: tree("feat"),
                 name: Some(name("feature work")),
-                arranged: Arranged::Panes,
                 view: View::Welcome(revived_view),
             },
         )
@@ -5221,7 +5362,7 @@ mod tests {
         assert_eq!(revived_project.subfolder(reopened), Some(&tree("feat")));
         assert_eq!(revived_project.worktree_at(&tree("feat")), Some(reopened));
         assert_eq!(revived_worktree.renamed(), Some(&name("feature work")));
-        assert_eq!(revived_worktree.layout().arranged(), Some(Arranged::Panes));
+        assert_eq!(revived_worktree.layout().tabs().len(), 1);
         assert_eq!(revived_worktree.layout().last_focus(), Some(revived_view));
 
         let duplicate = revive(
@@ -5231,7 +5372,6 @@ mod tests {
                 listed: listed.clone(),
                 subfolder: tree("feat"),
                 name: None,
-                arranged: Arranged::Tabs,
                 view: View::Review(ViewId::of(100).unwrap()),
             },
         );
@@ -5244,7 +5384,6 @@ mod tests {
                 listed: listed.clone(),
                 subfolder: tree("removed"),
                 name: None,
-                arranged: Arranged::Tabs,
                 view: View::Review(ViewId::of(100).unwrap()),
             },
         );
@@ -5257,7 +5396,6 @@ mod tests {
                 listed: listing(&["main", "feat", "other"]),
                 subfolder: tree("other"),
                 name: None,
-                arranged: Arranged::Tabs,
                 view: View::Review(revived_view),
             },
         );
@@ -5271,23 +5409,14 @@ mod tests {
                 listed: listing(&["sub"]),
                 subfolder: tree("sub"),
                 name: None,
-                arranged: Arranged::Tabs,
                 view: View::Welcome(ViewId::of(101).unwrap()),
             },
         );
         assert!(in_plain.unwrap_err().contains("holds no worktree"));
 
         let own_plain = own(&projects, plain);
-        let alone_panes = opened(
-            &mut projects,
-            own_plain,
-            105,
-            Placed::Alone(Arranged::Panes),
-        );
-        assert_eq!(
-            layout(&projects, own_plain).arranged(),
-            Some(Arranged::Panes)
-        );
+        let alone_panes = opened(&mut projects, own_plain, 105, Placed::Alone);
+        assert_eq!(layout(&projects, own_plain).tabs().len(), 1);
         assert_eq!(layout(&projects, own_plain).last_focus(), Some(alone_panes));
 
         let colliding_view = ViewId::of(102).unwrap();
@@ -5299,7 +5428,6 @@ mod tests {
                     listed: listing(&["main", "feat", "collide"]),
                     subfolder: tree("collide"),
                     name: None,
-                    arranged: Arranged::Tabs,
                     view: View::Welcome(colliding_view),
                 },
                 || Ok(draws.next().unwrap()),
@@ -5318,7 +5446,6 @@ mod tests {
                 listed: listing(&["main", "feat", "collide-all"]),
                 subfolder: tree("collide-all"),
                 name: None,
-                arranged: Arranged::Tabs,
                 view: View::Welcome(colliding_view),
             },
             || Ok(colliding_view.0),
@@ -5339,7 +5466,6 @@ mod tests {
                 listed,
                 subfolder: long_subfolder.clone(),
                 name: None,
-                arranged: Arranged::Tabs,
                 view: View::Welcome(ViewId::of(104).unwrap()),
             },
         );
@@ -5374,12 +5500,7 @@ mod tests {
         );
 
         let plain_own = own(&rooted_projects, plain_root);
-        let _ = opened(
-            &mut rooted_projects,
-            plain_own,
-            106,
-            Placed::Alone(Arranged::Tabs),
-        );
+        let _ = opened(&mut rooted_projects, plain_own, 106, Placed::Alone);
         let rooted_err = change(
             &rooted_projects,
             Change::Rooted {

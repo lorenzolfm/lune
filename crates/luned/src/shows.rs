@@ -114,7 +114,7 @@ impl PeerEcho {
     }
 }
 
-pub use lune_domain::projects::layout::{Direction, Growth, Rect};
+pub use lune_domain::projects::layout::{Direction, Growth, Order, Rect};
 
 fn right(rect: Rect) -> u32 {
     u32::from(rect.column) + u32::from(rect.columns)
@@ -187,7 +187,13 @@ impl View {
 pub enum Shows {
     Tiled,
     Full,
-    Tabs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub views: Vec<ViewId>,
+    pub focus: ViewId,
+    pub full: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +202,8 @@ struct Showing {
     focused: View,
     after: Vec<View>,
     shows: Shows,
+    tabs: Vec<Tab>,
+    tab: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,10 +264,34 @@ impl Laid {
     }
 
     #[must_use]
+    pub fn tabs(&self) -> &[Tab] {
+        self.shown.as_ref().map_or(&[], |shown| &shown.tabs)
+    }
+
+    #[must_use]
+    pub fn tab(&self) -> Option<usize> {
+        self.shown.as_ref().map(|shown| shown.tab)
+    }
+
+    pub fn in_tab(&self) -> impl Iterator<Item = &View> {
+        let tab = self
+            .shown
+            .as_ref()
+            .map(|shown| &shown.tabs[shown.tab].views);
+        self.in_order()
+            .filter(move |view| tab.is_some_and(|views| views.contains(&view.id)))
+    }
+
+    #[must_use]
+    pub fn view(&self, id: ViewId) -> Option<&View> {
+        self.views().find(|view| view.id == id)
+    }
+
+    #[must_use]
     pub fn focused_at(&self) -> Option<(&View, Rect)> {
         let shown = self.shown.as_ref()?;
         let rect = match shown.shows {
-            Shows::Full | Shows::Tabs => self.whole(),
+            Shows::Full => self.whole(),
             Shows::Tiled => shown.focused.rect,
         };
         Some((&shown.focused, rect))
@@ -268,8 +300,18 @@ impl Laid {
     #[must_use]
     pub fn drawn(&self) -> Vec<(&View, Rect)> {
         match self.shows() {
-            Some(Shows::Full | Shows::Tabs) => self.focused_at().into_iter().collect(),
-            Some(Shows::Tiled) | None => self.views().map(|view| (view, view.rect)).collect(),
+            Some(Shows::Full) => self.focused_at().into_iter().collect(),
+            Some(Shows::Tiled) | None => {
+                let tab = self
+                    .shown
+                    .as_ref()
+                    .map(|shown| &shown.tabs[shown.tab].views);
+                let in_tab = |view: &&View| tab.is_some_and(|views| views.contains(&view.id));
+                self.views()
+                    .filter(in_tab)
+                    .map(|view| (view, view.rect))
+                    .collect()
+            }
         }
     }
 
@@ -302,6 +344,7 @@ impl Laid {
             ));
         }
         let version = laid.version;
+        let said_tabs = laid.tabs;
         let mut before = laid
             .views
             .into_iter()
@@ -318,16 +361,33 @@ impl Laid {
             }
             None => return Err("a layout of terminals focuses none".to_owned()),
             Some(Said::Tiled(focused)) => (focused, Shows::Tiled),
-            Some(Said::Full(_)) if before.len() == 1 => {
-                return Err("a layout of one terminal fills itself with it".to_owned());
-            }
             Some(Said::Full(full)) => (full, Shows::Full),
-            Some(Said::Tabbed(focused)) => (focused, Shows::Tabs),
         };
-        tiles(&before, size, shows)?;
         let at = before.iter().position(|view| view.id.get() == focused);
         let unheld = || format!("a layout focuses terminal {focused:016x}, which it lays out not");
         let at = at.ok_or_else(unheld)?;
+        let focused_id = before[at].id;
+        let tabs = heard_tabs(said_tabs, &before, focused_id)?;
+        let tab = tabs
+            .iter()
+            .position(|tab| tab.views.contains(&focused_id))
+            .expect("every view laid out is in a tab");
+        if shows == Shows::Full && tabs[tab].views.len() == 1 {
+            return Err("a tab of one terminal fills itself with it".to_owned());
+        }
+        for each in &tabs {
+            let views: Vec<View> = before
+                .iter()
+                .filter(|view| each.views.contains(&view.id))
+                .cloned()
+                .collect();
+            tiles(&views, size)?;
+        }
+        let keys: Vec<TerminalKey> = before.iter().filter_map(View::key).collect();
+        let distinct: BTreeSet<&TerminalKey> = keys.iter().collect();
+        if distinct.len() != keys.len() {
+            return Err("two terminals share lune-mux's terminal".to_owned());
+        }
         let after = before.split_off(at + 1);
         let focused = before
             .pop()
@@ -340,6 +400,8 @@ impl Laid {
                 focused,
                 after,
                 shows,
+                tabs,
+                tab,
             }),
             version,
         })
@@ -401,18 +463,64 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
     Ok(View { id, rect, found })
 }
 
-fn tiles(views: &[View], size: Size, shows: Shows) -> Result<(), String> {
+fn heard_tabs(
+    said: Vec<api::LaidTab>,
+    views: &[View],
+    focused: ViewId,
+) -> Result<Vec<Tab>, String> {
+    if said.is_empty() {
+        let views: Vec<ViewId> = views.iter().map(|view| view.id).collect();
+        return Ok(vec![Tab {
+            views,
+            focus: focused,
+            full: false,
+        }]);
+    }
+    if said.len() > LAYOUT_VIEWS_MAX {
+        return Err(format!("a layout of over {LAYOUT_VIEWS_MAX} tabs"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut tabs = Vec::with_capacity(said.len());
+    for tab in said {
+        let ids = tab
+            .views
+            .iter()
+            .map(|id| ViewId::of(*id).ok_or("a tab holds view 0"));
+        let ids: Vec<ViewId> = ids.collect::<Result<_, _>>()?;
+        if ids.is_empty() {
+            return Err("a layout holds an empty tab".to_owned());
+        }
+        for id in &ids {
+            if !views.iter().any(|view| view.id == *id) {
+                return Err(format!(
+                    "a tab holds view {id}, which the layout lays out not"
+                ));
+            }
+            if !seen.insert(*id) {
+                return Err(format!("view {id} is in two tabs"));
+            }
+        }
+        let focus = ViewId::of(tab.focus).ok_or("a tab focuses view 0")?;
+        if !ids.contains(&focus) {
+            return Err(format!("a tab focuses view {focus}, which it holds not"));
+        }
+        tabs.push(Tab {
+            views: ids,
+            focus,
+            full: tab.full,
+        });
+    }
+    if seen.len() != views.len() {
+        return Err("a layout lays out a view in no tab".to_owned());
+    }
+    Ok(tabs)
+}
+
+fn tiles(views: &[View], size: Size) -> Result<(), String> {
     let (columns, rows) = size.get();
-    let tabbed = shows == Shows::Tabs;
     for (at, one) in views.iter().enumerate() {
         if right(one.rect) > u32::from(columns) || bottom(one.rect) > u32::from(rows) {
             return Err(format!("view {} is placed off its layout", one.id));
-        }
-        if tabbed && one.rect != Rect::whole(size) {
-            return Err(format!(
-                "view {} is a tab that fills not its layout",
-                one.id
-            ));
         }
         for other in &views[at + 1..] {
             if one.id == other.id {
@@ -426,13 +534,10 @@ fn tiles(views: &[View], size: Size, shows: Shows) -> Result<(), String> {
                     "terminals {one} and {other} share lune-mux's terminal {id}"
                 ));
             }
-            if !tabbed && overlaps(one.rect, other.rect) {
+            if overlaps(one.rect, other.rect) {
                 return Err(format!("view {} is laid over {}", other.id, one.id));
             }
         }
-    }
-    if tabbed {
-        return Ok(());
     }
     let covered: u64 = views.iter().map(|view| cells(view.rect)).sum();
     let whole = u64::from(columns) * u64::from(rows);
@@ -471,6 +576,7 @@ pub enum Beside {
     Alone,
     Largest,
     Focused,
+    Tab,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,6 +603,7 @@ pub enum FocusAsked {
         direction: Direction,
         step: NonZeroU64,
     },
+    Tab(Order),
 }
 
 enum Outgoing {
@@ -537,6 +644,7 @@ impl Outgoing {
                             Beside::Alone => Said::Alone(()),
                             Beside::Largest => Said::Largest(()),
                             Beside::Focused => Said::Focused(()),
+                            Beside::Tab => Said::Tab(()),
                         };
                         let (beside, opens) = (Some(beside), Some(opens.to_api()));
                         Event::Open(show_request::Open { beside, opens })
@@ -557,6 +665,16 @@ impl Outgoing {
                         Event::Focus(show_request::Focus {
                             to: Some(to),
                             step: step.get(),
+                        })
+                    }
+                    FocusAsked::Tab(order) => {
+                        let order = match order {
+                            Order::Next => show_request::Order::Next,
+                            Order::Previous => show_request::Order::Previous,
+                        };
+                        Event::Focus(show_request::Focus {
+                            to: Some(show_request::focus::To::Tab(order.into())),
+                            step: 0,
                         })
                     }
                 };
@@ -834,6 +952,23 @@ mod tests {
             views,
             shown,
             version: None,
+            tabs: Vec::new(),
+        }
+    }
+
+    fn laid_in_tabs(
+        views: Vec<show_response::View>,
+        shown: Said,
+        tabs: &[&[u64]],
+    ) -> show_response::Laid {
+        let tabs = tabs.iter().map(|views| api::LaidTab {
+            views: views.to_vec(),
+            focus: views[0],
+            full: false,
+        });
+        show_response::Laid {
+            tabs: tabs.collect(),
+            ..laid(views, Some(shown))
         }
     }
 
@@ -881,27 +1016,47 @@ mod tests {
     }
 
     #[test]
-    fn tabs_each_fill_the_layout_keep_their_order_and_draw_the_focused_one_alone() {
-        let tab = |terminal, key| placed(terminal, (0, 0, 80, 24), key);
-        let tabs = vec![tab(1, Some(3)), tab(2, None), tab(5, Some(4))];
-        let read = Laid::heard(laid(tabs.clone(), Some(Said::Tabbed(2)))).unwrap();
-        let order: Vec<u64> = read.in_order().map(|view| view.id.get()).collect();
-        assert_eq!(order, [1, 2, 5], "tabs keep the layout's order");
-        let drawn: Vec<(u64, u16)> = read
-            .drawn()
-            .iter()
-            .map(|(view, rect)| (view.id.get(), rect.columns))
-            .collect();
-        assert_eq!((read.shows(), drawn), (Some(Shows::Tabs), vec![(2, 80)]));
-        let lone = Laid::heard(laid(vec![tab(1, Some(3))], Some(Said::Tabbed(1)))).unwrap();
-        assert_eq!(lone.in_order().count(), 1, "one view is one tab");
-        let unfilled = Laid::heard(laid(halves(), Some(Said::Tabbed(1)))).unwrap_err();
-        assert!(unfilled.contains("fills not its layout"), "{unfilled}");
-        let twice = vec![tab(1, Some(3)), tab(2, Some(3))];
-        let shared = Laid::heard(laid(twice, Some(Said::Tabbed(1)))).unwrap_err();
+    fn tabs_each_tile_the_layout_and_only_the_focused_one_is_drawn() {
+        let views = || {
+            let mut views = halves();
+            views.push(placed(5, (0, 0, 80, 24), Some(4)));
+            views
+        };
+        let tabs: &[&[u64]] = &[&[1, 2], &[5]];
+        let drawn = |read: &Laid| -> Vec<(u64, u16)> {
+            read.drawn()
+                .iter()
+                .map(|(view, rect)| (view.id.get(), rect.columns))
+                .collect()
+        };
+        let split = Laid::heard(laid_in_tabs(views(), tiled(2), tabs)).unwrap();
+        assert_eq!(split.tabs().len(), 2);
+        assert_eq!(split.tab(), Some(0), "the focused view's tab is shown");
+        assert_eq!(
+            drawn(&split),
+            [(2, 40), (1, 40)],
+            "a tab draws its panes, focused first"
+        );
+        let order: Vec<u64> = split.in_order().map(|view| view.id.get()).collect();
+        assert_eq!(order, [1, 2, 5], "every tab's views are kept, in order");
+        let other = Laid::heard(laid_in_tabs(views(), tiled(5), tabs)).unwrap();
+        assert_eq!((other.tab(), drawn(&other)), (Some(1), vec![(5, 80)]));
+        let filled = Laid::heard(laid_in_tabs(views(), full(1), tabs)).unwrap();
+        assert_eq!(drawn(&filled), [(1, 80)]);
+        let lone = Laid::heard(laid_in_tabs(views(), full(5), tabs)).unwrap_err();
+        assert!(lone.contains("fills itself"), "{lone}");
+        let unheld = Laid::heard(laid_in_tabs(views(), tiled(1), &[&[1, 2]])).unwrap_err();
+        assert!(unheld.contains("in no tab"), "{unheld}");
+        let astray = Laid::heard(laid_in_tabs(views(), tiled(1), &[&[1, 2], &[5, 9]]));
+        assert!(astray.unwrap_err().contains("lays out not"));
+        let twice = Laid::heard(laid_in_tabs(views(), tiled(1), &[&[1, 2], &[5, 2]]));
+        assert!(twice.unwrap_err().contains("two tabs"));
+        let over = Laid::heard(laid_in_tabs(views(), tiled(1), &[&[1, 2, 5]])).unwrap_err();
+        assert!(over.contains("laid over"), "{over}");
+        let mut shared = views();
+        shared[2] = placed(5, (0, 0, 80, 24), Some(3));
+        let shared = Laid::heard(laid_in_tabs(shared, tiled(1), tabs)).unwrap_err();
         assert!(shared.contains("share lune-mux's terminal"), "{shared}");
-        let astray = Laid::heard(laid(tabs, Some(Said::Tabbed(9)))).unwrap_err();
-        assert!(astray.contains("lays out not"), "{astray}");
     }
 
     #[test]

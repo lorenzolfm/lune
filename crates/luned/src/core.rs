@@ -8,9 +8,8 @@ use std::time::{Duration, SystemTime};
 use lune_domain::agent::{Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    Arranged, Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen,
-    Stage, Subfolder, Terminal, VIEWS_MAX, ViewId, WORKTREES_MAX, Worktree, WorktreeId,
-    WorktreeRef,
+    Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen, Stage,
+    Subfolder, Tab, Terminal, VIEWS_MAX, ViewId, WORKTREES_MAX, Worktree, WorktreeId, WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
@@ -1584,32 +1583,28 @@ impl Known {
             Ok(projects) => projects,
             Err(why) => return api::projects::Held::Unkept(why.clone()),
         };
-        let worktree =
-            |folder: Dir, given: &str, worktree: WorktreeRef<'_>, arranged: Option<Arranged>| {
-                let renamed = worktree.renamed().map(Name::as_str);
-                let terminals = self.built_terminals(worktree);
-                api::Worktree {
-                    id: worktree.id().get(),
-                    name: renamed.unwrap_or(given).to_owned(),
-                    renamed: renamed.is_some(),
-                    seen: Some(self.seen(&folder).to_api()),
-                    folder: folder.as_str().to_owned(),
-                    terminals,
-                    used_at: worktree.used().map(|used| used.time().into()),
-                    arranged: arranged.map(|it| it.to_api().into()),
-                    flow: self.flows.get(&worktree.id()).cloned(),
-                }
-            };
+        let worktree = |folder: Dir, given: &str, worktree: WorktreeRef<'_>| {
+            let renamed = worktree.renamed().map(Name::as_str);
+            let terminals = self.built_terminals(worktree);
+            let layout = worktree.layout();
+            let tabs = layout.tabs().iter().map(Tab::to_listed).collect();
+            api::Worktree {
+                id: worktree.id().get(),
+                name: renamed.unwrap_or(given).to_owned(),
+                renamed: renamed.is_some(),
+                seen: Some(self.seen(&folder).to_api()),
+                folder: folder.as_str().to_owned(),
+                terminals,
+                used_at: worktree.used().map(|used| used.time().into()),
+                tabs,
+                flow: self.flows.get(&worktree.id()).cloned(),
+            }
+        };
         let holds = |project: &Project| match project.holds() {
             Holds::Folder(own) => {
                 let dir = project.dir();
                 let given = self.branch(dir).unwrap_or_else(|| dir.last());
-                api::project::Holds::Folder(worktree(
-                    dir.clone(),
-                    given,
-                    own.as_ref(),
-                    own.layout().arranged(),
-                ))
+                api::project::Holds::Folder(worktree(dir.clone(), given, own.as_ref()))
             }
             Holds::Clone(rows) => {
                 let listing = Some(self.listing(project.dir(), rows));
@@ -1622,7 +1617,7 @@ impl Known {
                         Some(branch) if subfolder.named_for(branch) => branch,
                         Some(_) | None => subfolder.as_str(),
                     };
-                    worktree(folder, given, it.as_ref(), Some(it.layout().arranged()))
+                    worktree(folder, given, it.as_ref())
                 });
                 let clone = api::project::Clone {
                     worktrees: rows.collect(),

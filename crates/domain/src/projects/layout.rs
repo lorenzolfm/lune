@@ -409,6 +409,28 @@ pub fn lone_whole(size: Size) -> Size {
     Least::VIEW.raised(size)
 }
 
+impl<L: Leaf + Clone> Tree<L> {
+    #[must_use]
+    pub fn beside(one: &Tree<L>, other: &Tree<L>, towards: Towards, share: u32) -> Tree<L> {
+        let count = one.len() + other.len();
+        let owned = |node: Preordered<&L>| match node {
+            Preordered::Split { towards, share } => Preordered::Split { towards, share },
+            Preordered::View(view) => Preordered::View(view.clone()),
+        };
+        let halves = one
+            .preorder()
+            .into_iter()
+            .chain(other.preorder())
+            .map(owned);
+        let preorder = std::iter::once(Preordered::Split { towards, share })
+            .chain(halves)
+            .collect();
+        let joined = Tree::of_preorder(preorder).expect("two trees side by side make a tree");
+        assert_eq!(joined.len(), count, "trees side by side keep every view");
+        joined
+    }
+}
+
 impl<L: Leaf> Tree<L> {
     #[must_use]
     pub fn one(view: L) -> Tree<L> {

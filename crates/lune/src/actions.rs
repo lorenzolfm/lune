@@ -334,7 +334,8 @@ macro_rules! actions {
 }
 
 actions! {
-    OpenTerminal,
+    SplitTerminal,
+    TabTerminal,
     CloseTerminal,
     RenameTerminal,
     ReviveTerminal,
@@ -598,12 +599,13 @@ impl Action {
     #[must_use]
     pub const fn spec(self) -> Spec {
         match self {
-            Action::OpenTerminal => sub(
+            Action::SplitTerminal => sub(
                 Domain::Terminal,
-                'o',
-                "Open",
-                &["new", "shell", "pane", "split", "tab"],
+                's',
+                "Split",
+                &["new", "shell", "pane", "open"],
             ),
+            Action::TabTerminal => sub(Domain::Terminal, 't', "Tab", &["new", "shell", "open"]),
             Action::CloseTerminal => sub(
                 Domain::Terminal,
                 'd',
