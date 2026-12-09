@@ -2019,10 +2019,13 @@ impl Layouts {
             return Err(format!("no layout holds view {pane}"));
         };
         let worktree = worktree_ref.id();
-        let exited_full = self
-            .layout(worktree)?
-            .full()
-            .is_some_and(|full| full != pane);
+        let layout = self.layout(worktree)?;
+        let shown_anew = self
+            .clients
+            .values()
+            .filter_map(Client::showing)
+            .filter(|(shown, _)| *shown == worktree)
+            .any(|(_, from)| shows_anew(layout, from, pane));
         self.relaid(Relaid::Focus { view: pane })?;
         for client in self.clients.values_mut() {
             if let ClientPlace::Showing {
@@ -2040,7 +2043,7 @@ impl Layouts {
             Ok(Some(pane)),
             "focused pane becomes the worktree's last focus"
         );
-        if exited_full {
+        if shown_anew {
             self.wake_visible_in(worktree, Some(pane));
         } else {
             self.wake_focused_view(pane);
@@ -2499,7 +2502,7 @@ impl Layouts {
                 (
                     held_in.id(),
                     held_in.layout().heir(view),
-                    held_in.layout().full() == Some(view),
+                    shows_anew_closing(held_in.layout(), view),
                 )
             });
         let heir = before.and_then(|(_, heir, _)| heir);
@@ -2518,14 +2521,12 @@ impl Layouts {
                 focus_moved = true;
             }
         }
-        if let Some((worktree, heir, was_full)) = before {
-            let shown = self
-                .clients
-                .values()
-                .any(|client| client.showing_worktree(worktree));
-            if was_full && shown {
+        if let Some((worktree, heir, shown_anew)) = before
+            && focus_moved
+        {
+            if shown_anew {
                 self.wake_visible_in(worktree, heir);
-            } else if focus_moved && let Some(heir) = heir {
+            } else if let Some(heir) = heir {
                 self.wake_focused_view(heir);
             }
         }
@@ -3371,13 +3372,10 @@ impl Layouts {
     }
 
     fn focus(&mut self, client: ClientId, view: ViewId) -> Result<(), String> {
-        let (worktree, _) = self.clients[&client]
+        let (worktree, from) = self.clients[&client]
             .showing()
             .expect("a showing client focuses");
-        let exited_full = self
-            .layout(worktree)?
-            .full()
-            .is_some_and(|full| full != view);
+        let shown_anew = shows_anew(self.layout(worktree)?, from, view);
         self.relaid(Relaid::Focus { view })?;
         let ClientPlace::Showing { focus, .. } = &mut self.client(client).place else {
             unreachable!("a showing client focuses");
@@ -3394,7 +3392,7 @@ impl Layouts {
             full.is_none_or(|full| full == view),
             "a focus on view {view} tiles the rest"
         );
-        if exited_full {
+        if shown_anew {
             self.wake_visible_in(worktree, Some(view));
         } else {
             self.wake_focused_view(view);
@@ -4237,7 +4235,7 @@ impl Layouts {
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (held_in, held_view) = projects.holding_view(view).ok_or_else(unheld)?;
         let worktree = held_in.id();
-        let was_full = held_in.layout().full() == Some(view);
+        let shown_anew = shows_anew_closing(held_in.layout(), view);
         let heir = held_in.layout().heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
@@ -4296,14 +4294,12 @@ impl Layouts {
                 "a forgotten close leaves the undo-close history alone"
             );
         }
-        let shown = self
-            .clients
-            .values()
-            .any(|client| client.showing_worktree(worktree));
-        if was_full && shown {
-            self.wake_visible_in(worktree, heir);
-        } else if focus_moved && let Some(heir) = heir {
-            self.wake_focused_view(heir);
+        if focus_moved {
+            if shown_anew {
+                self.wake_visible_in(worktree, heir);
+            } else if let Some(heir) = heir {
+                self.wake_focused_view(heir);
+            }
         }
         Ok(())
     }
@@ -6080,11 +6076,10 @@ impl Layouts {
                 continue;
             };
             let layout = shown.layout();
-            if let Some(full) = layout.full() {
-                *focus = Some(full);
-            } else if !focus.is_some_and(|focus| layout.holds(focus)) {
-                *focus = arrival(shown);
-            }
+            *focus = match focus.filter(|focus| layout.holds(*focus)) {
+                Some(held) => Some(layout.full_in_tab_of(held).unwrap_or(held)),
+                None => arrival(shown),
+            };
         }
         for (id, left) in gone {
             let client = clients
@@ -6251,6 +6246,20 @@ impl Layouts {
             "no more than {SIZE_HOLDS_MAX} terminals are held at once"
         );
     }
+}
+
+fn shows_anew(layout: LayoutRef<'_>, from: Option<ViewId>, to: ViewId) -> bool {
+    assert!(layout.holds(to), "view {to} is focused in its own layout");
+    let exited_full = layout.full_in_tab_of(to).is_some_and(|full| full != to);
+    let switched = from.and_then(|from| layout.tab_at(from)) != layout.tab_at(to);
+    exited_full || switched
+}
+
+fn shows_anew_closing(laid: &Laid, view: ViewId) -> bool {
+    let tab = laid.tab_of(view).expect("a view closed is in a tab");
+    let filled = tab.full() == Some(view);
+    let tab_goes = tab.len() == 1;
+    filled || tab_goes
 }
 
 fn visible_views(layout: LayoutRef<'_>, focus: Option<ViewId>) -> Vec<ViewId> {
@@ -8759,6 +8768,136 @@ mod tests {
             "stranded client navigating to a worktree must wake visible sleeping views"
         );
         assert!(layouts.awaiting.makes(first) || layouts.restore_round.contains(&first));
+    }
+
+    #[test]
+    fn a_tab_shown_anew_wakes_its_panes_and_a_fill_stays_in_its_tab() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let work_dir = scratch.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.store = projects::store_at(Ok(file), core);
+        layouts.sleep_store = SleepStore::in_memory();
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let [first, second, third] = [(); 3].map(|()| layouts.store.fresh_terminal().unwrap());
+        for (terminal, beside) in [
+            (first, BesideLaid::Largest),
+            (second, BesideLaid::Focused),
+            (third, BesideLaid::Tab),
+        ] {
+            let layout = layouts.layout(worktree).unwrap();
+            let focus = layout.last_focus();
+            let (placed, _) =
+                placement(layout, focus, beside, terminal.view(), UNSHOWN_SIZE).unwrap();
+            let view = View::Terminal(Terminal::new(terminal, home.clone(), Runs::Shell));
+            layouts
+                .changed(Change::Open {
+                    worktree,
+                    view,
+                    placed,
+                    size: UNSHOWN_SIZE,
+                })
+                .unwrap();
+        }
+        let tabs = layouts.layout(worktree).unwrap().tabs().len();
+        assert_eq!(tabs, 2, "a split tab and a tab of its own");
+
+        let (out, _rx) = answers::channel(8);
+        let client = layouts
+            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(third.view())))
+        );
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        let sleeps = |layouts: &mut Layouts| {
+            layouts.awaiting.making.clear();
+            layouts.restore_round.clear();
+            layouts
+                .sleep_store
+                .insert(first.view(), asleep.clone())
+                .unwrap();
+        };
+        let woken = |layouts: &Layouts| {
+            !layouts.sleep_store.contains(first.view())
+                && (layouts.awaiting.makes(first) || layouts.restore_round.contains(&first))
+        };
+
+        sleeps(&mut layouts);
+        layouts.focus(client, second.view()).unwrap();
+        assert!(
+            woken(&layouts),
+            "a step to another tab wakes the panes beside the one it focuses"
+        );
+
+        layouts.focus(client, third.view()).unwrap();
+        sleeps(&mut layouts);
+        layouts
+            .closed_as(third.view(), Recalled::Forgotten)
+            .unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(second.view())))
+        );
+        assert!(
+            woken(&layouts),
+            "a tab closed with its last view wakes the panes of the tab shown in its place"
+        );
+
+        let fourth = layouts.store.fresh_terminal().unwrap();
+        let view = View::Terminal(Terminal::new(fourth, home, Runs::Shell));
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view,
+                placed: Placed::Tab,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let (out, _rx) = answers::channel(8);
+        let other = layouts
+            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .unwrap();
+        layouts.focus(other, fourth.view()).unwrap();
+        layouts.focus(client, second.view()).unwrap();
+        layouts.asked(client, Asked::Fullscreen).unwrap();
+        layouts.settle();
+        let focus_of = |layouts: &Layouts, client| layouts.clients[&client].showing();
+        assert_eq!(
+            focus_of(&layouts, client),
+            Some((worktree, Some(second.view())))
+        );
+        assert_eq!(
+            focus_of(&layouts, other),
+            Some((worktree, Some(fourth.view()))),
+            "a view filling its tab leaves a client on another tab where it is"
+        );
     }
 
     #[test]

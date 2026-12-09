@@ -6813,6 +6813,11 @@ mod tests {
             on(mixed).fits(Action::ShowTabs) && on(mixed).fits(Action::ShowPanes),
             "tabs that hold splits regroup either way"
         );
+        let lone = Some(Grouped::Lone);
+        assert!(
+            !on(lone).fits(Action::ShowTabs) && !on(lone).fits(Action::ShowPanes),
+            "a lone view is shown as tabs and as panes at once"
+        );
     }
 
     #[test]

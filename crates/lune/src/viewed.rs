@@ -109,13 +109,13 @@ const UNSENT_FOR: Duration = Duration::from_secs(10);
 
 const _: () = assert!(UNSENT_MAX <= viewer::SAID_MAX / 4);
 
-#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placing {
     Split,
     Tab,
 }
 
+#[must_use]
 pub fn layout_size(columns: NonZeroU16, rows: NonZeroU16) -> Size {
     let rows = NonZeroU16::new(rows.get().saturating_sub(TAB_BAR_ROWS).max(1))
         .expect("a layout has at least 1 row");
@@ -5044,7 +5044,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             Heeded::Changed
         ));
         assert!(viewed.live());
-        assert_eq!(viewed.arranged(), Some((Grouped::Panes, None)));
+        assert_eq!(viewed.arranged(), Some((Grouped::Lone, None)));
 
         assert!(matches!(
             viewed.heard(Heard::Lost("gone".to_owned())),

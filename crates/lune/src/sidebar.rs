@@ -20336,7 +20336,7 @@ mod tests {
         };
         assert_eq!(sidebar.key(&char('p'), moment(160_000)), expected);
         let other = sidebar.context_at(&Machine::Local, own_view_of("young", 2, 1), Origin::Views);
-        assert_eq!(other.and_then(|ctx| ctx.arranged()), Some(Grouped::Panes));
+        assert_eq!(other.and_then(|ctx| ctx.arranged()), Some(Grouped::Lone));
     }
 
     #[test]
@@ -20400,7 +20400,7 @@ mod tests {
         );
         assert_eq!(
             arranged_of(&sidebar),
-            Some(Grouped::Panes),
+            Some(Grouped::Lone),
             "newer watch beats stale show"
         );
 
@@ -20410,7 +20410,7 @@ mod tests {
         );
         assert_eq!(
             arranged_of(&sidebar),
-            Some(Grouped::Panes),
+            Some(Grouped::Lone),
             "disconnected show yields to watch"
         );
         assert_eq!(sidebar.here_place(), Some(older));

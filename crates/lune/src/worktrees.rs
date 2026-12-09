@@ -934,7 +934,7 @@ pub fn opened(
     open_in(path, worktree, opens, opening).map(drop)
 }
 
-pub fn opened_beside(path: &Path, worktree: WorktreeId, opens: Opens) -> Result<ViewId, String> {
+pub fn opened_in_tab(path: &Path, worktree: WorktreeId, opens: Opens) -> Result<ViewId, String> {
     let made = open_in(path, worktree, opens, Opening::Tab)?;
     made.ok_or_else(|| "luned opened no view of its own".to_owned())
 }

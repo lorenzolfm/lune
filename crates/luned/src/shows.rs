@@ -367,13 +367,16 @@ impl Laid {
         let unheld = || format!("a layout focuses terminal {focused:016x}, which it lays out not");
         let at = at.ok_or_else(unheld)?;
         let focused_id = before[at].id;
-        let tabs = heard_tabs(said_tabs, &before, focused_id)?;
+        let tabs = heard_tabs(said_tabs, &before, focused_id, shows)?;
         let tab = tabs
             .iter()
             .position(|tab| tab.views.contains(&focused_id))
             .expect("every view laid out is in a tab");
-        if shows == Shows::Full && tabs[tab].views.len() == 1 {
+        if tabs.iter().any(|tab| tab.full && tab.views.len() == 1) {
             return Err("a tab of one terminal fills itself with it".to_owned());
+        }
+        if tabs[tab].full != (shows == Shows::Full) {
+            return Err("the tab shown is filled, and the layout says otherwise".to_owned());
         }
         for each in &tabs {
             let views: Vec<View> = before
@@ -467,13 +470,14 @@ fn heard_tabs(
     said: Vec<api::LaidTab>,
     views: &[View],
     focused: ViewId,
+    shows: Shows,
 ) -> Result<Vec<Tab>, String> {
     if said.is_empty() {
         let views: Vec<ViewId> = views.iter().map(|view| view.id).collect();
         return Ok(vec![Tab {
             views,
             focus: focused,
-            full: false,
+            full: shows == Shows::Full,
         }]);
     }
     if said.len() > LAYOUT_VIEWS_MAX {
@@ -961,10 +965,16 @@ mod tests {
         shown: Said,
         tabs: &[&[u64]],
     ) -> show_response::Laid {
+        let filled = match shown {
+            Said::Full(full) => Some(full),
+            Said::Tiled(_) => None,
+        };
         let tabs = tabs.iter().map(|views| api::LaidTab {
             views: views.to_vec(),
-            focus: views[0],
-            full: false,
+            focus: filled
+                .filter(|full| views.contains(full))
+                .unwrap_or(views[0]),
+            full: filled.is_some_and(|full| views.contains(&full)),
         });
         show_response::Laid {
             tabs: tabs.collect(),
@@ -1043,6 +1053,10 @@ mod tests {
         assert_eq!((other.tab(), drawn(&other)), (Some(1), vec![(5, 80)]));
         let filled = Laid::heard(laid_in_tabs(views(), full(1), tabs)).unwrap();
         assert_eq!(drawn(&filled), [(1, 80)]);
+        let mut unsaid = laid_in_tabs(views(), tiled(1), tabs);
+        unsaid.tabs[0].full = true;
+        let unsaid = Laid::heard(unsaid).unwrap_err();
+        assert!(unsaid.contains("says otherwise"), "{unsaid}");
         let lone = Laid::heard(laid_in_tabs(views(), full(5), tabs)).unwrap_err();
         assert!(lone.contains("fills itself"), "{lone}");
         let unheld = Laid::heard(laid_in_tabs(views(), tiled(1), &[&[1, 2]])).unwrap_err();

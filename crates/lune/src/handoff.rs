@@ -474,7 +474,7 @@ fn asked_anew(
     let projects = tasks.block_on(projects_of(daemon))?;
     let worktree = worktree_of(&projects, here)?;
     let argv = harness.argv(chrome)?;
-    let view = worktrees::opened_beside(folder, worktree, Opens::Command(argv))
+    let view = worktrees::opened_in_tab(folder, worktree, Opens::Command(argv))
         .map_err(|why| format!("no view opened for {}: {why}", harness.program()))?;
     let within = READY.min(until.saturating_duration_since(Instant::now()));
     let (agent, key) = tasks.block_on(ready_in(daemon, worktree, view, harness, within))?;

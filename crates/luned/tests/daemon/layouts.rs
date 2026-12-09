@@ -4268,7 +4268,7 @@ fn revive_view_reopens_terminals_that_ended_in_mux() {
 }
 
 #[test]
-fn revive_view_persists_panes_arrangement_when_reopening_empty_plain_folder() {
+fn revive_view_persists_its_one_view_when_reopening_an_empty_plain_folder() {
     let owned = Owned::new();
     let folder = work_folder(&owned);
     let worktree = worktree(&owned.host, project(&owned.host, &folder, None), &folder);
@@ -4299,8 +4299,8 @@ fn revive_view_persists_panes_arrangement_when_reopening_empty_plain_folder() {
         .unwrap();
     assert_eq!(
         persisted_worktree.layout().grouped(),
-        Some(lune_domain::projects::Grouped::Panes),
-        "reviving into an empty plain folder persists panes immediately"
+        Some(lune_domain::projects::Grouped::Lone),
+        "reviving into an empty plain folder persists its one view immediately"
     );
 
     shown.until("revived view opens tiled in panes", |laid| {

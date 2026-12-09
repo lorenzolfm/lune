@@ -685,6 +685,19 @@ impl Laid {
     }
 
     #[must_use]
+    pub fn full_in_tab_of(&self, view: ViewId) -> Option<ViewId> {
+        let full = self.tab_of(view)?.full();
+        if let Some(full) = full {
+            assert_eq!(
+                self.tab_at(full),
+                self.tab_at(view),
+                "view {full} fills the tab of view {view}"
+            );
+        }
+        full
+    }
+
+    #[must_use]
     pub fn last_focus(&self) -> ViewId {
         self.active_tab().focus()
     }
@@ -1066,6 +1079,16 @@ impl<'a> LayoutRef<'a> {
     }
 
     #[must_use]
+    pub fn full_in_tab_of(self, view: ViewId) -> Option<ViewId> {
+        self.0.and_then(|laid| laid.full_in_tab_of(view))
+    }
+
+    #[must_use]
+    pub fn tab_at(self, view: ViewId) -> Option<usize> {
+        self.0.and_then(|laid| laid.tab_at(view))
+    }
+
+    #[must_use]
     pub fn last_focus(self) -> Option<ViewId> {
         self.0.map(Laid::last_focus)
     }
@@ -1321,6 +1344,7 @@ fn fills(tree: &Tree<View>, full: ViewId) -> Result<(), String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grouped {
+    Lone,
     Tabs,
     Panes,
     Mixed,
@@ -1336,6 +1360,7 @@ impl Grouped {
         }
         match count {
             0 => None,
+            1 if single => Some(Grouped::Lone),
             1 => Some(Grouped::Panes),
             _ if single => Some(Grouped::Tabs),
             _ => Some(Grouped::Mixed),
@@ -1346,7 +1371,9 @@ impl Grouped {
     pub fn is(self, arranged: Arranged) -> bool {
         matches!(
             (self, arranged),
-            (Grouped::Tabs, Arranged::Tabs) | (Grouped::Panes, Arranged::Panes)
+            (Grouped::Lone, _)
+                | (Grouped::Tabs, Arranged::Tabs)
+                | (Grouped::Panes, Arranged::Panes)
         )
     }
 }
