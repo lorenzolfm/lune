@@ -718,6 +718,18 @@ impl Key {
             }
         }
     }
+
+    fn machine(&self) -> Option<&Machine> {
+        match self {
+            Key::Worktree { on, .. }
+            | Key::Project { on, .. }
+            | Key::Unopened { on, .. }
+            | Key::Machine { on }
+            | Key::Agent { on, .. }
+            | Key::New { on, .. } => Some(on),
+            Key::Domain(_) | Key::Action(_) | Key::Pasted { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -765,11 +777,16 @@ mod label {
     pub(super) struct Named {
         text: String,
         own_start: usize,
+        machined: bool,
     }
 
     impl Named {
         pub(super) fn whole(text: String) -> Self {
-            Self { text, own_start: 0 }
+            Self {
+                text,
+                own_start: 0,
+                machined: false,
+            }
         }
 
         pub(super) fn placed(project: &str, own: &str) -> Self {
@@ -778,7 +795,31 @@ mod label {
             text.push_str(" › ");
             let own_start = text.len();
             text.push_str(own);
-            Self { text, own_start }
+            Self {
+                text,
+                own_start,
+                machined: false,
+            }
+        }
+
+        pub(super) fn prefix_machine(&mut self, machine: &str) {
+            assert!(!self.machined, "a row's machine is named at most once");
+            let mut text = String::with_capacity(machine.len() + " › ".len() + self.text.len());
+            text.push_str(machine);
+            text.push_str(" › ");
+            let offset = text.len();
+            text.push_str(&self.text);
+            self.text = text;
+            self.own_start += offset;
+            self.machined = true;
+            assert!(
+                self.text.is_char_boundary(self.own_start),
+                "own name stays on a UTF-8 boundary"
+            );
+        }
+
+        pub(super) fn is_machined(&self) -> bool {
+            self.machined
         }
 
         pub(super) fn shown(&self) -> &str {
@@ -4271,12 +4312,48 @@ impl Picker {
                 }
             }
         }
+        self.disambiguate_machines(&mut found);
         found.sort_by_key(|(used, ..)| Reverse(*used));
         let mut rows = matched(finder, candidates_of(&found));
         if finder.is_none() {
             rows.extend(machines);
         }
         rows
+    }
+
+    fn disambiguate_machines(&self, found: &mut [Found]) {
+        if self.listing.shelves.len() <= 1 {
+            return;
+        }
+        let mut first_on: HashMap<&str, Option<&Machine>> = HashMap::with_capacity(found.len());
+        for (_, name, _, key) in found.iter() {
+            let Some(on) = key.machine() else {
+                continue;
+            };
+            first_on
+                .entry(name.shown())
+                .and_modify(|seen| {
+                    if *seen != Some(on) {
+                        *seen = None;
+                    }
+                })
+                .or_insert(Some(on));
+        }
+        let ambiguous: Vec<bool> = found
+            .iter()
+            .map(|(_, name, _, _)| first_on.get(name.shown()) == Some(&None))
+            .collect();
+        assert_eq!(
+            ambiguous.len(),
+            found.len(),
+            "one ambiguity flag per listed row"
+        );
+        for ((_, name, _, key), is_ambiguous) in found.iter_mut().zip(ambiguous) {
+            if is_ambiguous && let Some(on) = key.machine() {
+                let machine = self.machine_name(on);
+                name.prefix_machine(&machine);
+            }
+        }
     }
 
     fn worktree_rows_scoped(
@@ -4923,21 +5000,59 @@ impl Picker {
                 let worktree = self.row_worktree(on, place);
                 let away = self.shelved(on).and_then(|shelved| shelved.away);
                 let usable = width.saturating_sub(fixed(0));
-                let spare = usable.saturating_sub(row.shown().width().min(usable / 2));
+                let machined = row.name.is_machined();
+                let spare = if machined {
+                    usable.saturating_sub(row.shown().width())
+                } else {
+                    usable.saturating_sub(row.shown().width().min(usable / 2))
+                };
                 let style = if away.is_some() { dim } else { grey };
-                let branch = worktree.named.apart().into_iter();
-                let right = branch.map(|branch| Span::styled(sidebar::cut(branch, spare), style));
+                let right: Vec<Span<'static>> = worktree
+                    .named
+                    .apart()
+                    .and_then(|branch| {
+                        let cut = sidebar::cut(branch, spare);
+                        if machined && (cut.is_empty() || (cut == "…" && branch.as_str() != "…"))
+                        {
+                            None
+                        } else {
+                            Some(Span::styled(cut, style))
+                        }
+                    })
+                    .into_iter()
+                    .collect();
                 let style = match (away, fill) {
                     (Some(_), _) => dim,
                     (None, Fill::Rule) => Style::new().fg(NAME).add_modifier(Modifier::BOLD),
                     (None, Fill::Blank) => bold,
                 };
-                (None, style, right.collect())
+                (None, style, right)
             }
             Key::Project { on, lone, .. } => {
                 let away = self.shelved(on).and_then(|shelved| shelved.away);
-                let mut right = self.tag(on, away);
+                let machined = row.name.is_machined();
+                let mut right = if machined {
+                    away.into_iter()
+                        .flat_map(|word| {
+                            [Span::styled(word, Style::new().fg(ERROR)), Span::raw("  ")]
+                        })
+                        .collect()
+                } else {
+                    self.tag(on, away)
+                };
                 right.push(Span::styled(lone.tag(), grey));
+                if machined {
+                    let usable = width.saturating_sub(fixed(0));
+                    let right_width: usize = right.iter().map(|span| span.content.width()).sum();
+                    if row.shown().width() + right_width > usable {
+                        right.clear();
+                        if let Some(word) = away
+                            && row.shown().width() + word.width() <= usable
+                        {
+                            right.push(Span::styled(word, Style::new().fg(ERROR)));
+                        }
+                    }
+                }
                 (None, if away.is_some() { dim } else { bold }, right)
             }
             Key::Unopened { on, .. } => {
@@ -5006,7 +5121,12 @@ impl Picker {
         };
         let right_width: usize = right.iter().map(|span| span.content.width()).sum();
         let lead_width = lead.as_ref().map_or(0, |lead| lead.content.width() + 1);
-        let room = width.saturating_sub(fixed(lead_width) + right_width);
+        let between = if right_width == 0 && fill == Fill::Blank {
+            0
+        } else {
+            fill.least()
+        };
+        let room = width.saturating_sub(1 + lead_width + between + right_width + 1);
         let (name, named) = sidebar::lit(row.shown(), room, Keep::Start, &row.hits, name_style);
         let mut spans = vec![Span::raw(" ")];
         if let Some(lead) = lead {
@@ -7677,6 +7797,149 @@ mod tests {
             !rows(&picker).contains(&"mini".to_owned()),
             "{:?}",
             rows(&picker)
+        );
+    }
+
+    #[test]
+    fn ambiguous_worktrees_and_clones_name_their_machine_and_filter_on_it() {
+        let mac = Machine::Remote("mac".parse().unwrap());
+        let old = projects::Dir::parse("/home/you/notes/old").unwrap();
+        let mut local_notes = housed("notes", 2, Vec::new());
+        set_unopened(&mut local_notes, Unopened::Listed(vec![old.clone()]));
+        let mut mac_notes = housed("notes", 20, Vec::new());
+        set_unopened(&mut mac_notes, Unopened::Listed(vec![old]));
+        let local_lune = housed(
+            "lune",
+            1,
+            vec![
+                worktree(worktree_id(1, 1), "main", Some(30), &[1]),
+                worktree(worktree_id(1, 2), "docs", Some(10), &[2]),
+            ],
+        );
+        let mac_lune = housed(
+            "lune",
+            10,
+            vec![worktree(worktree_id(10, 1), "main", Some(20), &[3])],
+        );
+        let solo = housed("solo", 30, Vec::new());
+        let listing = Listing {
+            this: "here".to_owned(),
+            remotes: vec![("mac".parse().unwrap(), Runs::default())],
+            shelves: vec![
+                shelved(
+                    Machine::Local,
+                    vec![local_lune.clone(), local_notes.clone()],
+                ),
+                shelved(mac, vec![mac_lune, mac_notes, solo]),
+            ],
+            ..Listing::default()
+        };
+        let mut picker = opened(listing);
+        assert_eq!(
+            rows(&picker),
+            [
+                "here › lune › main",
+                "mac › lune › main",
+                "lune › docs",
+                "here › notes",
+                "mac › notes",
+                "solo",
+            ]
+        );
+        let (lines, _) = list(&picker);
+        assert!(
+            lines[4].starts_with("mac › notes") && !lines[4].contains("mac  none open"),
+            "an ambiguous clone does not repeat its machine on the right: {:?}",
+            lines[4]
+        );
+        assert!(
+            lines[5].contains("mac  no worktree"),
+            "a unique clone keeps its machine tag on the right: {:?}",
+            lines[5]
+        );
+
+        typed(&mut picker, "mac");
+        assert_eq!(rows(&picker), ["mac › lune › main", "mac › notes"]);
+        let hits: Vec<String> = found(&picker).into_iter().map(|(_, hit)| hit).collect();
+        assert_eq!(
+            hits,
+            ["mac", "mac"],
+            "highlighting covers the machine name when it is shown"
+        );
+
+        retyped(&mut picker, "main");
+        assert_eq!(rows(&picker), ["here › lune › main", "mac › lune › main"]);
+        let hits: Vec<String> = found(&picker).into_iter().map(|(_, hit)| hit).collect();
+        assert_eq!(hits, ["main", "main"]);
+
+        retyped(&mut picker, "");
+        down_to(&mut picker, "here › notes");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(
+            rows(&picker),
+            ["notes › old"],
+            "the scoped list stays unchanged"
+        );
+
+        let one_machine = Listing {
+            this: "here".to_owned(),
+            shelves: vec![shelved(Machine::Local, vec![local_lune, local_notes])],
+            ..Listing::default()
+        };
+        let single = opened(one_machine);
+        assert_eq!(rows(&single), ["lune › main", "lune › docs", "notes"]);
+    }
+
+    #[test]
+    fn narrow_picker_drops_ambiguous_row_details_before_cutting_its_label() {
+        let mac = Machine::Remote("mac".parse().unwrap());
+        let mut here_main = worktree(worktree_id(1, 1), "main", Some(30), &[1]);
+        branched(&mut here_main, "feature/very-long-branch");
+        let mut mac_main = worktree(worktree_id(10, 1), "main", Some(20), &[2]);
+        branched(&mut mac_main, "feature/very-long-branch");
+        let listing = Listing {
+            this: "here".to_owned(),
+            remotes: vec![("mac".parse().unwrap(), Runs::default())],
+            shelves: vec![
+                shelved(
+                    Machine::Local,
+                    vec![
+                        housed("lune", 1, vec![here_main]),
+                        housed("notes", 2, Vec::new()),
+                    ],
+                ),
+                shelved(
+                    mac,
+                    vec![
+                        housed("lune", 10, vec![mac_main]),
+                        housed("notes", 20, Vec::new()),
+                    ],
+                ),
+            ],
+            ..Listing::default()
+        };
+        let picker = opened(listing);
+
+        let over = Rect::new(0, 0, 40, 30);
+        let mut buffer = Buffer::empty(over);
+        picker.draw(&mut buffer, over, now());
+        let area = Picker::area(over);
+        let inner = |rect: Rect| Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
+        let results = inner(Layout::of(inner(area)).results.unwrap());
+        assert_eq!(results.width, 20);
+        let lines: Vec<String> = text(&buffer, results)
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "here › lune › main",
+                "mac › lune › main",
+                "here › notes",
+                "mac › notes",
+            ],
+            "details drop before any part of machine › project › worktree is cut"
         );
     }
 
