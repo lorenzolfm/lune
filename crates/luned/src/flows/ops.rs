@@ -12,7 +12,7 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
     MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
-    ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId,
+    ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
     StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
@@ -1744,6 +1744,42 @@ pub fn with_report_instruction(prompt: &str) -> Result<StepPromptText, String> {
     StepPromptText::parse(out)
 }
 
+fn quoted_skills_phrase(first: &SkillName, rest: &[SkillName]) -> String {
+    let phrase = match rest {
+        [] => format!("`{first}` skill"),
+        [second] => format!("`{first}` and `{second}` skills"),
+        _ => {
+            const SEP: &str = ", ";
+            const LAST_SEP: &str = ", and ";
+            const SUFFIX: &str = " skills";
+            let count = 1 + rest.len();
+            let names_bytes =
+                first.as_str().len() + rest.iter().map(|skill| skill.as_str().len()).sum::<usize>();
+            let capacity =
+                names_bytes + count * 2 + (count - 2) * SEP.len() + LAST_SEP.len() + SUFFIX.len();
+            let mut joined = String::with_capacity(capacity);
+            joined.push('`');
+            joined.push_str(first.as_str());
+            joined.push('`');
+            for (index, skill) in rest.iter().enumerate() {
+                if index + 1 == rest.len() {
+                    joined.push_str(LAST_SEP);
+                } else {
+                    joined.push_str(SEP);
+                }
+                joined.push('`');
+                joined.push_str(skill.as_str());
+                joined.push('`');
+            }
+            joined.push_str(SUFFIX);
+            assert_eq!(joined.len(), capacity);
+            joined
+        }
+    };
+    assert_ne!(phrase, "");
+    phrase
+}
+
 pub fn stage_prompt(
     dir: &Dir,
     harness: FlowHarness,
@@ -1754,10 +1790,20 @@ pub fn stage_prompt(
         AgentStage::Implement { prompt } => {
             format!("{}\n\n{IMPLEMENT_SUFFIX}", prompt.as_str())
         }
-        AgentStage::ReviewSkill { skill } => {
-            let spelled = spelled_skill(harness, skill.as_str());
+        AgentStage::ReviewSkill(skills) => {
+            let spelled = spelled_skill(harness, skills.primary().as_str());
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
-            format!("{spelled} Review the full PR diff for {scope}. {REVIEW_SUFFIX}")
+            match skills.extra().split_first() {
+                None => format!("{spelled} Review the full PR diff for {scope}. {REVIEW_SUFFIX}"),
+                Some((first, rest)) => {
+                    let others = quoted_skills_phrase(first, rest);
+                    format!(
+                        "{spelled} Also load the {others} in this session so all review lenses \
+                         are active, then review the full PR diff for {scope} through each of \
+                         them. {REVIEW_SUFFIX}"
+                    )
+                }
+            }
         }
     };
     StepPromptText::parse(text)
@@ -1918,19 +1964,35 @@ pub fn interactive_stage_argv(
         AgentStage::Implement { prompt } => {
             Argv::on_words(harness.harness(), prompt.as_str().to_owned(), &[])
         }
-        AgentStage::ReviewSkill { skill } => {
-            let spelled = spelled_skill(harness, skill.as_str());
-            let scope = pr_scope(dir, pr_url.map(PullPage::url));
-            let prompt = format!("{spelled} {scope}");
-            let words = match harness {
-                FlowHarness::ClaudeCode | FlowHarness::Pi => {
-                    vec![harness.program().to_owned(), prompt]
-                }
-                FlowHarness::Antigravity => {
-                    vec![harness.program().to_owned(), "-i".to_owned(), prompt]
-                }
+        AgentStage::ReviewSkill(skills) => {
+            let spelled = spelled_skill(harness, skills.primary().as_str());
+            let build = |scope: String| {
+                let prompt = match skills.extra().split_first() {
+                    None => format!("{spelled} {scope}"),
+                    Some((first, rest)) => {
+                        let others = quoted_skills_phrase(first, rest);
+                        format!(
+                            "{spelled} Also load the {others} in this session, then review \
+                             {scope} through each of them."
+                        )
+                    }
+                };
+                let words = match harness {
+                    FlowHarness::ClaudeCode | FlowHarness::Pi => {
+                        vec![harness.program().to_owned(), prompt]
+                    }
+                    FlowHarness::Antigravity => {
+                        vec![harness.program().to_owned(), "-i".to_owned(), prompt]
+                    }
+                };
+                Argv::parse(words)
             };
-            Argv::parse(words)
+            let scope = pr_scope(dir, pr_url.map(PullPage::url));
+            match build(scope) {
+                Ok(argv) => Ok(argv),
+                Err(_) if pr_url.is_some() => build(pr_scope(dir, None)),
+                Err(why) => Err(why),
+            }
         }
     }
 }
@@ -3169,9 +3231,9 @@ mod tests {
         let implement = AgentStage::Implement {
             prompt: lune_domain::flows::ImplementPrompt::parse("Fix issue #1".to_owned()).unwrap(),
         };
-        let review = AgentStage::ReviewSkill {
-            skill: lune_domain::flows::FlowLabel::parse("review skill", "audit").unwrap(),
-        };
+        let review = AgentStage::ReviewSkill(lune_domain::flows::ReviewSkills::single(
+            SkillName::parse("audit").unwrap(),
+        ));
 
         let implement_prompt =
             stage_prompt(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
@@ -3209,8 +3271,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (dir, _) = init_clean_git_repo(tmp.path());
         let pr = PullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
-        let skill = lune_domain::flows::FlowLabel::parse("skill", "tigerstyle").unwrap();
-        let stage = AgentStage::ReviewSkill { skill };
+        let skill = SkillName::parse("tigerstyle").unwrap();
+        let stage = AgentStage::ReviewSkill(lune_domain::flows::ReviewSkills::single(skill));
 
         let claude = stage_prompt(&dir, FlowHarness::ClaudeCode, &stage, Some(&pr)).unwrap();
         let claude = claude.as_str();
@@ -3382,5 +3444,140 @@ mod tests {
         let nul_err =
             with_step_limits("work\0more", limits, window, StepLimitsRun::Fresh).unwrap_err();
         assert!(nul_err.contains("NUL"), "{nul_err}");
+    }
+
+    #[test]
+    fn stage_prompt_and_interactive_argv_render_single_and_multi_skill_review_stages() {
+        use lune_domain::flows::{NAME_BYTES_MAX, ReviewSkills, STAGE_SKILLS_MAX};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, _) = init_clean_git_repo(tmp.path());
+        let skill = |raw: &str| SkillName::parse(raw).unwrap();
+
+        let single = AgentStage::ReviewSkill(ReviewSkills::single(skill("tigerstyle")));
+        let single_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &single, None).unwrap();
+        assert!(
+            single_prompt
+                .as_str()
+                .starts_with("/tigerstyle Review the full PR diff for "),
+            "{}",
+            single_prompt.as_str()
+        );
+        assert!(
+            single_prompt.as_str().ends_with(REVIEW_SUFFIX),
+            "{}",
+            single_prompt.as_str()
+        );
+        let single_argv =
+            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &single, None).unwrap();
+        assert_eq!(single_argv.words()[0], "claude");
+        assert!(
+            single_argv.words()[1].starts_with("/tigerstyle "),
+            "{:?}",
+            single_argv.words()
+        );
+
+        let two = AgentStage::ReviewSkill(
+            ReviewSkills::parse(skill("thermo-nuclear-review"), vec![skill("tigerstyle")]).unwrap(),
+        );
+        let two_prompt = stage_prompt(&dir, FlowHarness::Pi, &two, None).unwrap();
+        assert!(
+            two_prompt.as_str().starts_with(
+                "/skill:thermo-nuclear-review Also load the `tigerstyle` skill in this session"
+            ),
+            "{}",
+            two_prompt.as_str()
+        );
+
+        let three = AgentStage::ReviewSkill(
+            ReviewSkills::parse(
+                skill("thermo-nuclear-review"),
+                vec![
+                    skill("tigerstyle"),
+                    skill("make-illegal-states-unrepresentable"),
+                ],
+            )
+            .unwrap(),
+        );
+        let three_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &three, None).unwrap();
+        assert!(
+            three_prompt.as_str().starts_with(
+                "/thermo-nuclear-review Also load the `tigerstyle` and \
+                 `make-illegal-states-unrepresentable` skills in this session"
+            ),
+            "{}",
+            three_prompt.as_str()
+        );
+        assert!(
+            three_prompt.as_str().ends_with(REVIEW_SUFFIX),
+            "{}",
+            three_prompt.as_str()
+        );
+        let three_argv =
+            interactive_stage_argv(&dir, FlowHarness::Antigravity, &three, None).unwrap();
+        assert_eq!(&three_argv.words()[..2], ["agy", "-i"]);
+        assert!(
+            three_argv.words()[2].starts_with(
+                "/thermo-nuclear-review Also load the `tigerstyle` and \
+                 `make-illegal-states-unrepresentable` skills in this session"
+            ),
+            "{:?}",
+            three_argv.words()
+        );
+
+        let four = AgentStage::ReviewSkill(
+            ReviewSkills::parse(
+                skill("thermo-nuclear-review"),
+                vec![
+                    skill("tigerstyle"),
+                    skill("make-illegal-states-unrepresentable"),
+                    skill("security-audit"),
+                ],
+            )
+            .unwrap(),
+        );
+        let four_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &four, None).unwrap();
+        assert!(
+            four_prompt.as_str().contains(
+                "`tigerstyle`, `make-illegal-states-unrepresentable`, and `security-audit` skills"
+            ),
+            "{}",
+            four_prompt.as_str()
+        );
+
+        let max_skills = AgentStage::ReviewSkill(
+            ReviewSkills::from_list(
+                (0..STAGE_SKILLS_MAX)
+                    .map(|i| {
+                        let prefix = format!("s{i}-");
+                        skill(&format!(
+                            "{prefix}{}",
+                            "a".repeat(NAME_BYTES_MAX - prefix.len())
+                        ))
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let long_host = format!(
+            "{}.{}.{}.{}.example.com",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(50),
+        );
+        let long_pr = PullPage::parse(&format!(
+            "https://{long_host}/{}/{}/pull/42",
+            "o".repeat(39),
+            "r".repeat(100),
+        ))
+        .unwrap();
+        let max_argv =
+            interactive_stage_argv(&dir, FlowHarness::Pi, &max_skills, Some(&long_pr)).unwrap();
+        assert_eq!(max_argv.words()[0], "pi");
+        assert!(
+            !max_argv.words()[1].contains(long_pr.url()),
+            "falls back to omitting long PR URL when the full command line would exceed LINE_BYTES_MAX"
+        );
     }
 }

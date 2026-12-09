@@ -6781,7 +6781,9 @@ mod tests {
             mode: FlowMode::Interactive,
             step: StepAt::of(1, 4).unwrap(),
             stage_label: label("tigerstyle"),
-            stage_skill: Some(label("tigerstyle")),
+            stage_skills: Some(lune_domain::flows::ReviewSkills::single(
+                lune_domain::flows::SkillName::parse("tigerstyle").unwrap(),
+            )),
             badge: "paused".to_owned(),
             status: lune_domain::flows::FlowStatus::Paused {
                 reason: lune_domain::flows::PauseReason::UserPaused,
@@ -9397,7 +9399,10 @@ mod tests {
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
             stage_label: label("illegal-states"),
-            stage_skill: Some(label("make-illegal-states-unrepresentable")),
+            stage_skills: Some(lune_domain::flows::ReviewSkills::single(
+                lune_domain::flows::SkillName::parse("make-illegal-states-unrepresentable")
+                    .unwrap(),
+            )),
             badge: "paused".to_owned(),
             status: lune_domain::flows::FlowStatus::Paused {
                 reason: lune_domain::flows::PauseReason::DirtyTree,

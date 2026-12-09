@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
     CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FlowPolicy,
-    FlowSpec, InteractiveLandPolicy, MergeMethod, REBASE_ATTEMPTS_MAX_DEFAULT, STAGES_MAX,
-    STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, StageKind, StageSpec, StepIdle, StepTimeout,
+    FlowSpec, InteractiveLandPolicy, MergeMethod, REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills,
+    STAGE_SKILLS_MAX, STAGES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName,
+    StageKind, StageSpec, StepIdle, StepTimeout,
 };
+use serde::Deserialize;
 use toml::Value;
 
 const CONFIG_BYTES_MAX: usize = 1024 * 1024;
@@ -226,59 +228,112 @@ fn parse_stages(value: &Value) -> Result<Vec<StageSpec>, String> {
     Ok(stages)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageTableOnDisk {
+    kind: Option<StageKindName>,
+    label: Option<String>,
+    skill: Option<String>,
+    skills: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StageKindName {
+    Implement,
+    Land,
+    Review,
+    Skill,
+}
+
 fn parse_stage(value: &Value) -> Result<StageSpec, String> {
     if let Some(shorthand) = value.as_str() {
-        return Ok(stage_from_shorthand(shorthand));
+        return stage_from_shorthand(shorthand);
     }
-    let table = value
-        .as_table()
-        .ok_or_else(|| "each stage must be a string or table".to_owned())?;
-    let kind_name = table.get("kind").and_then(Value::as_str);
-    let skill = table.get("skill").and_then(Value::as_str);
-    let label = table.get("label").and_then(Value::as_str).map(str::trim);
-    match (kind_name, skill) {
-        (Some("implement"), None) => Ok(StageSpec {
+    if !value.is_table() {
+        return Err("each stage must be a string or table".to_owned());
+    }
+    let stage: StageTableOnDisk = value
+        .clone()
+        .try_into()
+        .map_err(|error| format!("invalid stage table: {error}"))?;
+    let label = stage.label.as_deref().map(str::trim);
+    match (stage.kind, stage.skill, stage.skills) {
+        (Some(StageKindName::Implement), None, None) => Ok(StageSpec {
             label: label.unwrap_or("implement").to_owned(),
             kind: StageKind::Implement,
         }),
-        (Some("land"), None) => Ok(StageSpec {
+        (Some(StageKindName::Land), None, None) => Ok(StageSpec {
             label: label.unwrap_or("land").to_owned(),
             kind: StageKind::Land,
         }),
-        (None | Some("review" | "skill"), Some(skill)) => {
-            let trimmed = skill.trim().trim_start_matches('/');
-            let fallback = default_skill_label(trimmed);
+        (None | Some(StageKindName::Review | StageKindName::Skill), Some(skill_raw), None) => {
+            let skill = parse_config_skill(&skill_raw)?;
+            let fallback = default_skill_label(skill.as_str());
             Ok(StageSpec {
                 label: label.unwrap_or(fallback).to_owned(),
-                kind: StageKind::ReviewSkill {
-                    skill: trimmed.to_owned(),
-                },
+                kind: StageKind::ReviewSkill(ReviewSkills::single(skill)),
             })
         }
+        (None | Some(StageKindName::Review | StageKindName::Skill), None, Some(skills_raw)) => {
+            let skills = parse_stage_skills(&skills_raw)?;
+            let fallback = if skills.is_single() {
+                default_skill_label(skills.primary().as_str())
+            } else {
+                "review"
+            };
+            Ok(StageSpec {
+                label: label.unwrap_or(fallback).to_owned(),
+                kind: StageKind::ReviewSkill(skills),
+            })
+        }
+        (None | Some(StageKindName::Review | StageKindName::Skill), Some(_), Some(_)) => {
+            Err("stage table cannot specify both skill and skills".to_owned())
+        }
         _ => Err(
-            "stage table must specify kind = \"implement\" | \"land\" or skill = \"...\""
+            "stage table must specify kind = \"implement\" | \"land\", skill = \"...\", or skills = [...]"
                 .to_owned(),
         ),
     }
 }
 
-fn stage_from_shorthand(raw: &str) -> StageSpec {
+fn parse_config_skill(raw: &str) -> Result<SkillName, String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    SkillName::parse(trimmed)
+}
+
+fn parse_stage_skills(items: &[String]) -> Result<ReviewSkills, String> {
+    if items.len() > STAGE_SKILLS_MAX {
+        return Err(format!(
+            "stage skills lists {} entries, exceeding limit of {STAGE_SKILLS_MAX}",
+            items.len()
+        ));
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        parsed.push(parse_config_skill(item)?);
+    }
+    ReviewSkills::from_list(parsed)
+}
+
+fn stage_from_shorthand(raw: &str) -> Result<StageSpec, String> {
     let trimmed = raw.trim().trim_start_matches('/');
     match trimmed {
-        "implement" => StageSpec {
+        "implement" => Ok(StageSpec {
             label: "implement".to_owned(),
             kind: StageKind::Implement,
-        },
-        "land" => StageSpec {
+        }),
+        "land" => Ok(StageSpec {
             label: "land".to_owned(),
             kind: StageKind::Land,
-        },
-        skill => StageSpec {
-            label: default_skill_label(skill).to_owned(),
-            kind: StageKind::ReviewSkill {
-                skill: skill.to_owned(),
-            },
-        },
+        }),
+        skill => {
+            let skill = SkillName::parse(skill)?;
+            Ok(StageSpec {
+                label: default_skill_label(skill.as_str()).to_owned(),
+                kind: StageKind::ReviewSkill(ReviewSkills::single(skill)),
+            })
+        }
     }
 }
 
@@ -444,5 +499,97 @@ stages = [{ skill = "tigerstyle", label = "  style pass                         
         let loaded = parse_flows_toml(toml);
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.get("padded").unwrap().stages[0].label, "style pass");
+    }
+
+    #[test]
+    fn parses_multi_skill_review_stages_and_rejects_invalid_skill_lists() {
+        let toml = r#"
+[flows.combined]
+stages = [
+  "implement",
+  { skills = ["/thermo-nuclear-review", "/tigerstyle", "make-illegal-states-unrepresentable"] },
+  "land",
+]
+
+[flows.single_in_list]
+stages = [{ skills = ["make-illegal-states-unrepresentable"] }, "land"]
+
+[flows.named]
+stages = [{ label = "audit", skills = ["tigerstyle", "thermo-nuclear-review"] }, "land"]
+
+[flows.empty_list]
+stages = [{ skills = [] }, "land"]
+
+[flows.both_forms]
+stages = [{ skill = "tigerstyle", skills = ["thermo-nuclear-review"] }, "land"]
+
+[flows.duplicate_skills]
+stages = [{ skills = ["tigerstyle", "/tigerstyle"] }, "land"]
+
+[flows.non_string]
+stages = [{ skills = ["tigerstyle", 42] }, "land"]
+
+[flows.unknown_extra_skills_key]
+stages = [{ skill = "thermo-nuclear-review", extra_skills = ["tigerstyle"] }, "land"]
+
+[flows.non_string_kind]
+stages = [{ kind = 123, skills = ["tigerstyle"] }, "land"]
+
+[flows.non_string_label]
+stages = [{ label = 42, skills = ["tigerstyle"] }, "land"]
+
+[flows.space_in_skill]
+stages = [{ skills = ["foo bar"] }, "land"]
+
+[flows.backtick_in_skill]
+stages = [{ skills = ["thermo-nuclear-review", "bad`skill"] }, "land"]
+"#;
+        let skill = |raw: &str| SkillName::parse(raw).unwrap();
+        let loaded = parse_flows_toml(toml);
+        let combined = loaded.get("combined").unwrap();
+        assert_eq!(combined.stages[1].label, "review");
+        assert_eq!(
+            combined.stages[1].kind,
+            StageKind::ReviewSkill(
+                ReviewSkills::parse(
+                    skill("thermo-nuclear-review"),
+                    vec![
+                        skill("tigerstyle"),
+                        skill("make-illegal-states-unrepresentable"),
+                    ],
+                )
+                .unwrap()
+            )
+        );
+
+        let single = loaded.get("single_in_list").unwrap();
+        assert_eq!(single.stages[0].label, "illegal-states");
+        assert_eq!(
+            single.stages[0].kind,
+            StageKind::ReviewSkill(ReviewSkills::single(skill(
+                "make-illegal-states-unrepresentable",
+            )))
+        );
+
+        let named = loaded.get("named").unwrap();
+        assert_eq!(named.stages[0].label, "audit");
+
+        for rejected in [
+            "empty_list",
+            "both_forms",
+            "duplicate_skills",
+            "non_string",
+            "unknown_extra_skills_key",
+            "non_string_kind",
+            "non_string_label",
+            "space_in_skill",
+            "backtick_in_skill",
+        ] {
+            assert!(
+                loaded.get(rejected).is_none(),
+                "{rejected} should have been rejected"
+            );
+        }
+        assert_eq!(loaded.warnings.len(), 9, "{:?}", loaded.warnings);
     }
 }

@@ -10562,7 +10562,7 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
 
 fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String> {
     let row = rows::FlowRow::of_api(summary)?;
-    let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_ref());
+    let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skills.as_ref());
     match row.status {
         flows::FlowStatus::Paused {
             taken_over: true, ..
@@ -14693,6 +14693,9 @@ mod tests {
                 controls: vec![luned::api::FlowControl::Resume.into()],
                 past_steps: Vec::new(),
                 stage_skill: stage_skill.map(str::to_owned),
+                stage_skills: stage_skill
+                    .map(|skill| vec![skill.to_owned()])
+                    .unwrap_or_default(),
                 taken_over: true,
                 notice_dismissed: false,
                 status: None,
@@ -14733,6 +14736,20 @@ mod tests {
         not_taken.taken_over = false;
         assert!(take_over_notice(&not_taken).is_err());
 
+        let mut multi = summary(2, "review", None);
+        multi.stage_skills = vec![
+            "thermo-nuclear-review".to_owned(),
+            "tigerstyle".to_owned(),
+            "make-illegal-states-unrepresentable".to_owned(),
+        ];
+        assert_eq!(
+            take_over_notice(&multi).as_deref(),
+            Ok(
+                "ship: took over step 2/5 review (skills thermo-nuclear-review, tigerstyle, \
+                 make-illegal-states-unrepresentable)"
+            )
+        );
+
         let blank_skill = summary(2, "illegal-states", Some(" "));
         assert!(take_over_notice(&blank_skill).is_err());
 
@@ -14747,7 +14764,7 @@ mod tests {
             mode: FlowMode::Unattended,
             step: flows::StepAt::of(1, 5).unwrap(),
             stage_label: flows::FlowLabel::parse("stage label", "implement").unwrap(),
-            stage_skill: None,
+            stage_skills: None,
             badge: "step failed".to_owned(),
             status,
             detail: detail.map(str::to_owned),

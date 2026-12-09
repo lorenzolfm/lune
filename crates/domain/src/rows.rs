@@ -9,8 +9,8 @@ use lune_protocol::v1::{self as api, terminal};
 use crate::agent::Harness;
 
 use crate::flows::{
-    BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, SessionId,
-    StepAt, StepLimits,
+    BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, ReviewSkills,
+    SessionId, StepAt, StepLimits,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{Arranged, Dir, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId};
@@ -24,7 +24,7 @@ pub struct FlowRow {
     pub mode: FlowMode,
     pub step: StepAt,
     pub stage_label: FlowLabel,
-    pub stage_skill: Option<FlowLabel>,
+    pub stage_skills: Option<ReviewSkills>,
     pub badge: String,
     pub status: FlowStatus,
     pub detail: Option<String>,
@@ -38,11 +38,7 @@ impl FlowRow {
     pub fn of_api(said: &api::FlowSummary) -> Result<FlowRow, String> {
         let flow_name = FlowLabel::parse("flow name", &said.flow_name)?;
         let stage_label = FlowLabel::parse("stage label", &said.stage_label)?;
-        let stage_skill = said
-            .stage_skill
-            .as_deref()
-            .map(|skill| FlowLabel::parse("stage skill", skill))
-            .transpose()?;
+        let stage_skills = ReviewSkills::of_api(said.stage_skill.as_deref(), &said.stage_skills)?;
         if said.badge.trim().is_empty() {
             return Err("flow has an empty badge".to_owned());
         }
@@ -107,7 +103,7 @@ impl FlowRow {
             mode,
             step,
             stage_label,
-            stage_skill,
+            stage_skills,
             badge: said.badge.clone(),
             status,
             detail: said.detail.clone(),
@@ -1075,6 +1071,7 @@ mod tests {
             ],
             past_steps: Vec::new(),
             stage_skill: Some("tigerstyle".to_owned()),
+            stage_skills: vec!["tigerstyle".to_owned()],
             taken_over: false,
             notice_dismissed: false,
             status: None,
@@ -1084,7 +1081,10 @@ mod tests {
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
         assert_eq!(
-            row.stage_skill.as_ref().map(FlowLabel::as_str),
+            row.stage_skills
+                .as_ref()
+                .map(ReviewSkills::comma_separated)
+                .as_deref(),
             Some("tigerstyle")
         );
         assert!(!row.status.is_taken_over());
@@ -1157,7 +1157,45 @@ mod tests {
 
         let mut blank_skill = valid();
         blank_skill.stage_skill = Some(" ".to_owned());
+        blank_skill.stage_skills = Vec::new();
         assert!(FlowRow::of_api(&blank_skill).is_err());
+
+        let mut legacy_only = valid();
+        legacy_only.stage_skills = Vec::new();
+        assert_eq!(
+            FlowRow::of_api(&legacy_only)
+                .unwrap()
+                .stage_skills
+                .as_ref()
+                .map(ReviewSkills::comma_separated)
+                .as_deref(),
+            Some("tigerstyle")
+        );
+
+        let mut multi_skill = valid();
+        multi_skill.stage_skill = None;
+        multi_skill.stage_skills = vec![
+            "thermo-nuclear-review".to_owned(),
+            "tigerstyle".to_owned(),
+            "make-illegal-states-unrepresentable".to_owned(),
+        ];
+        assert_eq!(
+            FlowRow::of_api(&multi_skill)
+                .unwrap()
+                .stage_skills
+                .as_ref()
+                .map(ReviewSkills::comma_separated)
+                .as_deref(),
+            Some("thermo-nuclear-review, tigerstyle, make-illegal-states-unrepresentable")
+        );
+
+        let mut disagreeing = multi_skill.clone();
+        disagreeing.stage_skill = Some("tigerstyle".to_owned());
+        assert!(FlowRow::of_api(&disagreeing).is_err());
+
+        let mut duplicate_skills = multi_skill;
+        duplicate_skills.stage_skills = vec!["tigerstyle".to_owned(), "tigerstyle".to_owned()];
+        assert!(FlowRow::of_api(&duplicate_skills).is_err());
 
         let mut running_taken_over = valid();
         running_taken_over.taken_over = true;
