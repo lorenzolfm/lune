@@ -418,7 +418,8 @@ const TICK: Duration = Duration::from_secs(1);
 
 const ESC_AGAIN: Duration = Duration::from_millis(300);
 
-const _: () = assert!(ESC_AGAIN.as_millis() > 0 && ESC_AGAIN.as_millis() < 1000);
+const _: () = assert!(ESC_AGAIN.as_millis() > 0);
+const _: () = assert!(ESC_AGAIN.as_millis() < 1000);
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -9390,11 +9391,13 @@ impl App {
         if since > ESC_AGAIN {
             return false;
         }
-        if !matches!(self.key_route(), KeyRoute::Normal)
-            || !matches!(self.holder(), Holder::Sidebar(Holding::Nothing))
-        {
+        if !matches!(self.holder(), Holder::Sidebar(Holding::Nothing)) {
             return false;
         }
+        assert!(
+            matches!(self.key_route(), KeyRoute::Normal),
+            "an idle sidebar takes keys in Normal"
+        );
         let target = InsertTarget::Terminal(left.view.clone());
         if self.pane.insert_target().as_ref() != Some(&target) {
             return false;
