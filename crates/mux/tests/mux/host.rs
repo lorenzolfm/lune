@@ -44,6 +44,12 @@ impl Server {
         Server::started(command).await
     }
 
+    pub async fn start_with_hangups_ignored() -> Server {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "trap '' HUP && exec \"$0\" \"$1\"", LUNE_MUX]);
+        Server::started(command).await
+    }
+
     async fn started(mut command: Command) -> Server {
         let runtime = tempfile::tempdir().unwrap();
         command

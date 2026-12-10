@@ -1,5 +1,8 @@
+use std::thread;
+
 use lune_mux::api;
 use lune_waits::{QUIET, Span};
+use rustix::process::{Pid, Signal};
 
 use crate::host::{Server, Viewer, new_terminal, run, script, size, watched_until};
 
@@ -150,5 +153,48 @@ fn ctrl_c_behind_a_flood_of_answers_leaves(flushes: &str, left: &str) {
         viewer.until_row(key.id, "drawn").await;
         viewer.press_ctrl(key, 'c').await;
         viewer.until_row(key.id, left).await;
+    });
+}
+
+fn running_pid(listing: &api::Listing) -> Option<Pid> {
+    let program = listing.terminals.first()?.program.as_ref()?;
+    let api::terminal::Program::Runs(running) = program else {
+        return None;
+    };
+    Pid::from_raw(running.pid.cast_signed())
+}
+
+struct KilledIfLeftOnFailure(Pid);
+
+impl Drop for KilledIfLeftOnFailure {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = rustix::process::kill_process_group(self.0, Signal::KILL);
+        }
+    }
+}
+
+#[test]
+fn a_program_ends_with_its_terminal_under_a_server_started_with_hangups_ignored() {
+    run(async {
+        let server = Server::start_with_hangups_ignored().await;
+        let mut mux = server.client().await;
+        let mut watch = mux.watch(api::WatchRequest {}).await.unwrap().into_inner();
+        let loops = script("while :; do sleep 1; done", api::Ends::Holds);
+        new_terminal(&mut mux, loops, b"loops", size(20, 4)).await;
+        let listing = watched_until(&mut watch, "the program runs", |listing| {
+            running_pid(listing).is_some()
+        })
+        .await;
+        let program = KilledIfLeftOnFailure(running_pid(&listing).unwrap());
+        drop(watch);
+        drop(mux);
+        drop(server);
+        lune_waits::eventually_async("the program ended with its terminal", async || {
+            rustix::process::test_kill_process(program.0)
+                .is_err()
+                .then_some(())
+        })
+        .await;
     });
 }

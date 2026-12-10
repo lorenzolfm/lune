@@ -36,6 +36,22 @@ const TERM: &str = "xterm-256color";
 
 const OPEN_MAX: u64 = 10_240;
 
+const SIGNALS_A_PROGRAM_STARTS_WITH_AT_THEIR_DEFAULT: [libc::c_int; 13] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGALRM,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+    libc::SIGCHLD,
+    libc::SIGCONT,
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+    libc::SIGWINCH,
+];
+
 #[cfg(target_os = "linux")]
 const KEY_TURNED_OFF: u8 = 0;
 
@@ -367,9 +383,10 @@ fn device_of(terminal: impl AsFd) -> rustix::io::Result<u64> {
     unsafe_code,
     reason = "std has no safe way to start a command in a session of its own. The closure runs \
               in the child, between its fork and its exec, where only what a signal handler may \
-              do is safe: `setsid`, the ioctl and `setrlimit` are system calls alone, and their \
-              errors hold no memory. Stdin is the terminal there, as std set it up before the \
-              closure"
+              do is safe: `setsid`, the ioctl, `setrlimit` and `signal` are system calls alone, \
+              and their errors hold no memory. Stdin is the terminal there, as std set it up \
+              before the closure. `signal` is given only SIG_DFL, so no handler of ours outlives \
+              the exec"
 )]
 pub fn leads(command: &mut Command, terminal: OwnedFd) -> &mut Command {
     command.stdin(terminal);
@@ -380,6 +397,11 @@ pub fn leads(command: &mut Command, terminal: OwnedFd) -> &mut Command {
             rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
             if let Some(files) = files {
                 rustix::process::setrlimit(Resource::Nofile, files)?;
+            }
+            for signal in SIGNALS_A_PROGRAM_STARTS_WITH_AT_THEIR_DEFAULT {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
