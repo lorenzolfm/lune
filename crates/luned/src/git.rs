@@ -961,8 +961,7 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
     truncated |= untracked_truncated;
     let oid = match (oid_before, head_oid(dir)) {
         (Some(before), Ok(after)) if before == after => Some(before),
-        (Some(_), Ok(_)) => None,
-        (before, _) => before,
+        (Some(_) | None, Ok(_) | Err(_)) => None,
     };
     Ok(ReadDiff::new(base, head, raw, truncated, untracked)?.with_head_oid(oid))
 }

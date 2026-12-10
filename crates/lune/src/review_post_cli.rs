@@ -28,6 +28,12 @@ pub fn run(link: &str) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(why) = luned::log::start(luned::log::Process::Lune) {
+        eprintln!(
+            "lune: review --post keeps no log: {}",
+            sanitize_terminal(&why)
+        );
+    }
     let cwd = match agreed::directory(None) {
         Ok(dir) => Some(dir),
         Err(why) => {

@@ -38,7 +38,7 @@ const GIT: Duration = Duration::from_secs(30);
 
 pub const INSPECTING: Duration = GH.saturating_add(GIT);
 
-pub const POSTING: Duration = GH.saturating_mul(3);
+pub const POSTING: Duration = GH.saturating_mul(3).saturating_add(GIT);
 
 pub const SHORT_SHA_BYTES: usize = 12;
 
@@ -55,10 +55,11 @@ const GITHUB_API_ERRORS_MAX: usize = 4;
 pub const SAVE_WARNING_BYTES_MAX: usize = 2048;
 
 const GH_UNAUTHENTICATED: i32 = 4;
+const GH_HOSTNAME: &str = "github.com";
 
 const _: () = assert!(GH.as_secs() > 0);
 const _: () = assert!(INSPECTING.as_secs() > GH.as_secs());
-const _: () = assert!(POSTING.as_secs() > GH.as_secs());
+const _: () = assert!(POSTING.as_secs() > GH.saturating_mul(3).as_secs());
 const _: () = assert!(SHORT_SHA_BYTES > 0);
 const _: () = assert!(SHORT_SHA_BYTES <= 40);
 const _: () = assert!(REVIEW_DIRS_MAX > 0);
@@ -1307,8 +1308,16 @@ fn submit_review_file(
         page.number().get()
     );
     let mut gh = gh_command(dir);
-    gh.args(["api", &endpoint, "--method", "POST", "--input"])
-        .arg(payload_path);
+    gh.args([
+        "api",
+        "--hostname",
+        GH_HOSTNAME,
+        &endpoint,
+        "--method",
+        "POST",
+        "--input",
+    ])
+    .arg(payload_path);
     let ran = program::run(&mut gh, GH).map_err(|error| {
         let why = unrun("gh", &gh, &error);
         match error.kind() {
@@ -1334,7 +1343,7 @@ fn submit_review_file(
                 status,
             });
             let said = format!("gh api: {why}");
-            return Err(if posted_none(&why, status) {
+            return Err(if posted_none(&stderr, status) {
                 Unposted::Refused(said)
             } else {
                 Unposted::InDoubt(said)
@@ -1360,7 +1369,7 @@ fn fetch_review_comments(
         page.number().get()
     );
     let mut gh = gh_command(dir);
-    gh.args(["api", "--paginate", &endpoint]);
+    gh.args(["api", "--hostname", GH_HOSTNAME, "--paginate", &endpoint]);
     let ran = program::run(&mut gh, GH).map_err(|error| unrun("gh", &gh, &error))?;
     let stdout = match ran {
         Ran::Stuck => return Err("gh api did not answer in time".to_owned()),
@@ -1751,29 +1760,16 @@ fn extract_github_api_error(stdout: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn posted_none(why: &str, status: ExitStatus) -> bool {
+fn posted_none(stderr: &[u8], status: ExitStatus) -> bool {
     if status.code() == Some(GH_UNAUTHENTICATED) {
         return true;
     }
-    let lower = why.to_ascii_lowercase();
-    let definite_4xx = [
-        "http 400",
-        "http 401",
-        "http 403",
-        "http 404",
-        "http 422",
-        "line could not be resolved",
-        "unprocessable entity",
-        "validation failed",
-        "resource not accessible",
-        "not found",
-        "forbidden",
-        "unauthorized",
-        "not logged into",
-        "authentication",
-        "permission",
-    ];
-    definite_4xx.iter().any(|needle| lower.contains(needle))
+    let stderr = String::from_utf8_lossy(stderr);
+    let Some(line) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return false;
+    };
+    let body = line.strip_prefix("gh: ").unwrap_or(line);
+    body.starts_with("HTTP 4") || body.contains("(HTTP 4")
 }
 
 fn unrun(program: &str, command: &Command, error: &io::Error) -> String {
@@ -1954,11 +1950,26 @@ mod tests {
             status: exit1,
         });
         assert!(detail.contains("Line could not be resolved"), "{detail}");
-        assert!(posted_none(&detail, exit1));
-        assert!(posted_none("Resource not accessible (HTTP 403)", exit1));
-        assert!(posted_none("not logged in", exit4));
-        assert!(!posted_none("gh: Internal Server Error (HTTP 500)", exit1));
-        assert!(!posted_none("dial tcp: i/o timeout", exit1));
+        assert!(posted_none(b"gh: Unprocessable Entity (HTTP 422)\n", exit1));
+        assert!(posted_none(
+            b"gh: Resource not accessible (HTTP 403)\n",
+            exit1
+        ));
+        assert!(posted_none(b"HTTP 404: Not Found\n", exit1));
+        assert!(posted_none(
+            b"To get started with GitHub CLI, please run:  gh auth login\n",
+            exit4
+        ));
+        assert!(!posted_none(
+            b"gh: Internal Server Error (HTTP 500)\n",
+            exit1
+        ));
+        assert!(!posted_none(b"dial tcp: i/o timeout\n", exit1));
+        assert!(!posted_none(
+            b"Post \"https://api.github.com/repos/acme/permissions-not-found/pulls/7/reviews\": read tcp: connection reset by peer\n",
+            exit1
+        ));
+        assert!(!posted_none(b"", exit1));
     }
 
     #[test]

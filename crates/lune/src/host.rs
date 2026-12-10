@@ -5657,10 +5657,17 @@ impl App {
                         );
                     }
                 }
+                let marked_posted = matches!(
+                    &outcome,
+                    Ok(ReviewPostOutcome::Posted(_)) | Err(ReviewUnposted::InDoubt(_))
+                );
                 if let Some(Over::ReviewPost(post)) = &mut self.over
                     && post.number() == number
                 {
                     post.posted(outcome);
+                }
+                if marked_posted {
+                    let _ = self.sync_review_findings(true);
                 }
                 true
             }
@@ -22678,6 +22685,43 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(saved.findings()[0].is_edited());
         let saved_md = std::fs::read_to_string(review_dir.join("findings.md")).unwrap();
         assert!(saved_md.contains("extra detail"));
+
+        assert!(
+            app.context()
+                .fits(crate::actions::Action::ReviewNextFinding)
+        );
+        std::fs::write(
+            review_dir.join("review.json"),
+            format!(r#"{{"head_sha":"{head_sha}","summary":"Fixes retry shift overflow.","findings":[]}}"#),
+        )
+        .unwrap();
+        let page = GitHubPullPage::parse(pr_url).unwrap();
+        let review_url = luned::review_post::ReviewLink::parse_for_pull(
+            "https://github.com/lorenzolfm/lune/pull/42#pullrequestreview-7",
+            &page,
+        )
+        .unwrap();
+        app.handle_at(
+            Event::ReviewPostSubmitted {
+                number: ReviewPostId::of(1),
+                page: page.clone(),
+                outcome: Ok(ReviewPostOutcome::Posted(
+                    luned::review_post::PostedReview::new(
+                        page,
+                        lune_domain::flows::GitOid::parse(head_sha).unwrap(),
+                        review_url,
+                        luned::review_post::PostedCount::of(1).unwrap(),
+                        None,
+                    ),
+                )),
+            },
+            now,
+        );
+        assert!(
+            !app.context()
+                .fits(crate::actions::Action::ReviewNextFinding),
+            "a finished post reloads the review view from review.json"
+        );
 
         std::fs::write(review_dir.join("review.json"), "{ broken").unwrap();
         app.handle_at(

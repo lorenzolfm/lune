@@ -138,7 +138,7 @@ impl FlowStore {
             ));
         }
         assert!(encoded.len() <= FILE_BYTES_MAX);
-        write_file_atomic(path, &encoded)
+        write_atomic(path, &encoded, FILE_BYTES_MAX, ".flows.json")
     }
 
     pub fn set_aside(&self) -> Result<Option<PathBuf>, String> {
@@ -659,6 +659,31 @@ mod tests {
         store.save(&registry).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded, registry);
+    }
+
+    #[test]
+    fn a_state_folder_reached_through_a_symlink_still_saves_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("persist");
+        fs::create_dir_all(&real).unwrap();
+        let linked = dir.path().join("state");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let store = FlowStore::at(&linked);
+
+        let mut registry = FlowRegistry::default();
+        registry
+            .start(
+                WorktreeId::of(42).unwrap(),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+        store.save(&registry).unwrap();
+
+        assert_eq!(store.load().unwrap(), registry);
+        assert_eq!(FlowStore::at(&real).load().unwrap(), registry);
     }
 
     #[test]

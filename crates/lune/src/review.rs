@@ -1379,7 +1379,7 @@ impl ReviewPane {
             KeyCode::Char(ch) if bare => viewer.search_push(ch, viewport),
             _ => {}
         }
-        self.keep_display_visible(body, None);
+        self.sync_selection_from_cursor(body);
         ReviewAction::None
     }
 
@@ -3660,6 +3660,43 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
             lines.push(row);
         }
         lines.join("\n")
+    }
+
+    #[test]
+    fn a_search_that_moves_the_cursor_off_a_finding_leaves_it_unselected() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let review_json = format!(
+            r#"{{"head_sha":"{sha}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":2,"side":"RIGHT","summary":"Magic constant 2","body":"named constant?"}}]}}"#
+        );
+        std::fs::write(dir.path().join("findings.md"), "# Review Findings\n").unwrap();
+        std::fs::write(dir.path().join("review.json"), review_json).unwrap();
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        assert!(pane.sync_findings(dir.path(), &sha, false));
+        let area = Rect::new(0, 0, 110, 24);
+        pane.draw(&mut Buffer::empty(area), area, true, None);
+
+        pane.key(&KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        pane.key(&KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            pane.current_finding_id().as_ref().map(FindingId::as_str),
+            Some("f1")
+        );
+
+        pane.key(&KeyEvent::from(KeyCode::Char('/')));
+        for ch in "main".chars() {
+            pane.key(&KeyEvent::from(KeyCode::Char(ch)));
+        }
+        pane.key(&KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(pane.current_finding_id(), None);
+        pane.key(&KeyEvent::from(KeyCode::Char('x')));
+        let saved = lune_domain::reviews::ReviewReport::parse(
+            &std::fs::read_to_string(dir.path().join("review.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!saved.findings()[0].is_skipped());
     }
 
     #[test]

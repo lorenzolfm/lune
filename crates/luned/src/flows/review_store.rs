@@ -7,8 +7,8 @@ use std::time::Duration;
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
     FINDINGS_FILE, FINDINGS_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReviewArtifact, ReviewFinding,
-    ReviewReport, extract_findings_summary, preserve_edited_findings, render_findings_markdown,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReviewFinding, ReviewReport,
+    extract_findings_summary, preserve_edited_findings, render_findings_markdown,
 };
 use lune_protocol::github::GitHubPullPage;
 
@@ -291,17 +291,6 @@ pub fn save_review_dir(
 ) -> Result<(), String> {
     let _lock = ReviewLock::acquire_exclusive(dir)?;
     write_review_pair_locked(dir, report, pr_summary, None)
-}
-
-pub fn clear_audit_artifact(dir: &Path, artifact: ReviewArtifact) -> Result<(), String> {
-    let _lock = ReviewLock::acquire_exclusive(dir)?;
-    remove_if_present(&dir.join(artifact.file_name()))
-}
-
-pub fn clear_triage_staging(dir: &Path) -> Result<(), String> {
-    let _lock = ReviewLock::acquire_exclusive(dir)?;
-    remove_if_present(&dir.join(REVIEW_INCOMING_JSON_FILE))?;
-    remove_if_present(&dir.join(FINDINGS_INCOMING_FILE))
 }
 
 fn write_review_pair_locked(

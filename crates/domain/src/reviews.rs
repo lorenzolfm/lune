@@ -19,8 +19,6 @@ pub const CONTEXT_FILE: &str = "context.md";
 
 pub const REVIEW_JSON_FILE: &str = "review.json";
 
-pub const PRIOR_POSTED_FILE: &str = ".prior-posted.json";
-
 pub const FINDINGS_INCOMING_FILE: &str = "findings.incoming.md";
 
 pub const REVIEW_INCOMING_JSON_FILE: &str = "review.incoming.json";
@@ -1725,13 +1723,6 @@ impl ReviewReport {
         }
     }
 
-    #[must_use]
-    pub fn has_posted_comments(&self) -> bool {
-        self.findings
-            .iter()
-            .any(|finding| finding.posted_url().is_some())
-    }
-
     pub fn set_comment_skipped(&mut self, id: &FindingId, skipped: bool) -> Result<(), String> {
         if self.is_in_pending_post(id) {
             return Err(format!(
@@ -1801,78 +1792,6 @@ impl ReviewReport {
             }
         }
         Ok(updated)
-    }
-
-    pub fn preserve_posted_from(&mut self, previous: &ReviewReport) -> Result<usize, String> {
-        if self.pending_post.is_some() {
-            return Err(
-                "cannot preserve posted URLs while a review post is pending verification"
-                    .to_owned(),
-            );
-        }
-        if self.head_sha != previous.head_sha {
-            return Ok(0);
-        }
-        let prev_posted: Vec<(&ReviewFinding, &ReviewLink)> = previous
-            .findings
-            .iter()
-            .filter_map(|prev| prev.posted_url().map(|link| (prev, link)))
-            .collect();
-        let mut used = vec![false; prev_posted.len()];
-        let mut preserved = 0usize;
-
-        for finding in &mut self.findings {
-            if !finding.is_postable() {
-                continue;
-            }
-            if let Some((idx, link)) =
-                prev_posted
-                    .iter()
-                    .enumerate()
-                    .find_map(|(idx, (prev, link))| {
-                        if used[idx] {
-                            return None;
-                        }
-                        let same_anchor = prev.path() == finding.path()
-                            && prev.span() == finding.span()
-                            && prev.side() == finding.side();
-                        let same_body = prev.comment_body() == finding.comment_body();
-                        (same_anchor && same_body).then(|| (idx, (*link).clone()))
-                    })
-            {
-                used[idx] = true;
-                if finding.mark_posted(link).is_ok() {
-                    preserved += 1;
-                }
-            }
-        }
-
-        for finding in &mut self.findings {
-            if !finding.is_postable() {
-                continue;
-            }
-            if let Some((idx, link)) =
-                prev_posted
-                    .iter()
-                    .enumerate()
-                    .find_map(|(idx, (prev, link))| {
-                        if used[idx] {
-                            return None;
-                        }
-                        let same_anchor = prev.path() == finding.path()
-                            && prev.span() == finding.span()
-                            && prev.side() == finding.side();
-                        same_anchor.then(|| (idx, (*link).clone()))
-                    })
-            {
-                used[idx] = true;
-                if finding.mark_posted(link).is_ok() {
-                    preserved += 1;
-                }
-            }
-        }
-
-        Ok(preserved)
     }
 }
 
@@ -2202,6 +2121,25 @@ pub fn preserve_edited_findings(
     }
 
     for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
+        if matched_previous.contains(&previous_index) || !previous_finding.is_posted() {
+            continue;
+        }
+        if let Some(target_index) = merged.iter().enumerate().find_map(|(idx, candidate)| {
+            (!matched_incoming.contains(&idx)
+                && candidate.id == previous_finding.id
+                && same_finding_file(candidate, previous_finding))
+            .then_some(idx)
+        }) {
+            assert!(matched_incoming.insert(target_index));
+            assert!(matched_previous.insert(previous_index));
+            if merge_preserved_finding(previous_finding, &mut merged[target_index]) {
+                changed = true;
+            }
+            assert!(merged[target_index].is_posted());
+        }
+    }
+
+    for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
         if matched_previous.contains(&previous_index) || !previous_finding.is_user_curated() {
             continue;
         }
@@ -2264,7 +2202,11 @@ pub fn preserve_edited_findings(
 }
 
 fn same_finding_location(left: &ReviewFinding, right: &ReviewFinding) -> bool {
-    left.path == right.path && left.lines.line() == right.lines.line() && left.side == right.side
+    same_finding_file(left, right) && left.lines.line() == right.lines.line()
+}
+
+fn same_finding_file(left: &ReviewFinding, right: &ReviewFinding) -> bool {
+    left.path == right.path && left.side == right.side
 }
 
 fn merge_preserved_finding(previous: &ReviewFinding, target: &mut ReviewFinding) -> bool {
@@ -2748,6 +2690,36 @@ mod tests {
     }
 
     #[test]
+    fn a_posted_finding_the_rerun_moved_a_line_stays_posted_and_is_not_postable_again() {
+        let previous = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":7,"side":"RIGHT","summary":"bug","body":"fix?","posted_url":"https://github.com/o/r/pull/1#r1"}}]}}"#
+        ))
+        .unwrap();
+        let mut incoming = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":8,"side":"RIGHT","summary":"bug","body":"fix?"}}]}}"#
+        ))
+        .unwrap();
+
+        assert!(preserve_edited_findings(&previous, &mut incoming).unwrap());
+
+        assert_eq!(incoming.findings().len(), 1);
+        let kept = &incoming.findings()[0];
+        assert!(kept.is_posted());
+        assert!(!kept.is_postable());
+        assert_eq!(kept.lines.line().get(), 7);
+        assert!(incoming.validate().is_ok());
+
+        let mut other_file = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"b.rs","line":8,"side":"RIGHT","summary":"bug","body":"fix?"}}]}}"#
+        ))
+        .unwrap();
+        assert!(preserve_edited_findings(&previous, &mut other_file).unwrap());
+        assert_eq!(other_file.findings().len(), 2);
+        assert!(other_file.findings()[0].is_postable());
+        assert!(other_file.findings()[1].is_posted());
+    }
+
+    #[test]
     fn preserve_edited_findings_matches_location_safely_and_handles_max_len_id_collisions() {
         let prev_json = format!(
             r#"{{
@@ -3030,7 +3002,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_control_chars_and_preserves_posted_by_anchor_only() {
+    fn rejects_control_chars_and_holds_a_pending_post_finding() {
         assert!(FindingSummary::parse("bad\x1b[31mred").is_err());
         assert!(FindingSummary::parse("two\nlines").is_err());
         assert!(FindingBody::parse("bad\x1b[31mred").is_err());
@@ -3039,37 +3011,15 @@ mod tests {
         assert!(serde_json::from_str::<PendingPost>(r#"{"finding_ids":[]}"#).is_err());
         assert!(serde_json::from_str::<PendingPost>(r#"{"finding_ids":["f1","f1"]}"#).is_err());
 
-        let prev_json = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/old.rs","line":10,"side":"RIGHT","summary":"old","body":"old body","posted_url":"https://github.com/acme/widget/pull/42#discussion_r1"}}]}}"#
-        );
-        let prev = ReviewReport::parse(&prev_json).unwrap();
-
-        let next_json = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[
-                {{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/brand_new.rs","line":99,"side":"RIGHT","summary":"new bug","body":"new body"}},
-                {{"id":"f2","tag":"comment","skill":"thermo-nuclear","path":"src/old.rs","line":10,"side":"RIGHT","summary":"old renumbered","body":"old body"}}
-            ]}}"#
-        );
-        let mut next = ReviewReport::parse(&next_json).unwrap();
-        assert_eq!(next.preserve_posted_from(&prev), Ok(1));
-        assert!(
-            next.findings()[0].posted_url().is_none(),
-            "new finding reusing sequential id f1 at another location must not be marked posted"
-        );
-        assert_eq!(
-            next.findings()[1].posted_url().map(ReviewLink::url),
-            Some("https://github.com/acme/widget/pull/42#discussion_r1")
-        );
-
+        let mut next = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/brand_new.rs","line":99,"side":"RIGHT","summary":"new bug","body":"new body"}}]}}"#
+        ))
+        .unwrap();
         let f1 = FindingId::parse("f1").unwrap();
         next.begin_post(vec![f1.clone()]).unwrap();
         assert!(
             next.set_comment_skipped(&f1, true).is_err(),
             "cannot skip finding while in pending_post"
-        );
-        assert!(
-            next.preserve_posted_from(&prev).is_err(),
-            "cannot preserve posted URLs while pending_post is set"
         );
         assert!(next.mark_posted(&BTreeMap::new()).is_err());
     }

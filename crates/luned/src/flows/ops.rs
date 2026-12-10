@@ -18,9 +18,10 @@ use lune_domain::flows::{
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
-    CONTEXT_FILE, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE, ILLEGAL_STATES_FILE,
-    MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE, REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE,
-    ReviewArtifact, ReviewFinding, ReviewReport, THERMO_NUCLEAR_FILE,
+    CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
+    FINDINGS_MAX, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewReport,
+    THERMO_NUCLEAR_FILE,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, State};
 use lune_protocol::said::Said;
@@ -75,7 +76,9 @@ const REVIEW_CONTEXT_WORST_CASE_BYTES: usize = REVIEW_CONTEXT_OVERHEAD_BYTES_MAX
     + REVIEW_COMMENTS_MAX
         * (FINDING_PATH_BYTES_MAX + REVIEW_META_BYTES_MAX * 2 + REVIEW_COMMENT_BODY_BYTES_MAX + 96)
     + REVIEW_DIFF_INLINE_BYTES_MAX
-    + 3 * REVIEW_ERROR_BYTES_MAX;
+    + 3 * REVIEW_ERROR_BYTES_MAX
+    + FINDINGS_MAX
+        * (FINDING_ID_BYTES_MAX + FINDING_PATH_BYTES_MAX + 3 * REVIEW_COMMENT_BODY_BYTES_MAX + 160);
 
 const _: () = assert!(REVIEW_START_GH_LIMIT.as_secs() > 0);
 const _: () = assert!(REVIEW_START_GH_LIMIT.as_secs() <= github::LIMIT.as_secs());
@@ -746,7 +749,7 @@ fn prepare_triage_stage(
     let curated = review_store::read_curated_findings(review_dir)?;
     let context_md = render_triage_context(review, &context, &curated);
     let context_path = review_dir.join(CONTEXT_FILE);
-    write_file_atomic(&context_path, &context_md)?;
+    store::write_file_atomic(&context_path, context_md.as_bytes())?;
     Ok(render_triage_prompt(
         harness,
         review,
@@ -1142,7 +1145,7 @@ fn lock_review_dir_for_flow(review_dir: &Path) -> Result<File, String> {
     store::lock_review_dir(review_dir).map_err(|error| match error {
         store::ReviewLockError::MissingDir(why) | store::ReviewLockError::Io(why) => why,
         store::ReviewLockError::Busy => {
-            "another review post is currently running for this commit".to_owned()
+            "this commit's review folder is busy: a post or a findings edit holds it".to_owned()
         }
     })
 }
@@ -1295,7 +1298,7 @@ pub fn check_review_audit(
     }
     if !combined.trim().is_empty() {
         assert!(combined.len() <= MARKDOWN_BYTES_MAX);
-        write_file_atomic(&target, &combined).map_err(StageGateFailure::Failed)?;
+        store::write_file_atomic(&target, combined.as_bytes()).map_err(StageGateFailure::Failed)?;
         return Ok(());
     }
     Err(StageGateFailure::Failed(format!(
