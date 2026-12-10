@@ -22575,6 +22575,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 }],
                 shown: Some(show_response::laid::Shown::Tiled(10)),
                 version: None,
+                tabs: Vec::new(),
             })
             .unwrap()
         };

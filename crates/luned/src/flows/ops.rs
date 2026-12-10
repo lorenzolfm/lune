@@ -3212,7 +3212,8 @@ mod tests {
             inputs,
         )
         .unwrap();
-        let triage_prompt = render_triage_prompt(FlowHarness::Pi, &review, &review_dir, inputs);
+        let triage_prompt =
+            render_triage_prompt(FlowHarness::Pi, &review, &review_dir, inputs, false);
         let continue_audit = continue_stage_prompt(
             &UnattendedStage::Review {
                 review: review.clone(),
