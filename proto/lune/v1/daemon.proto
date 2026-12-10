@@ -58,6 +58,8 @@ service Daemon {
   rpc CloseForward(CloseForwardRequest) returns (CloseForwardResponse);
   rpc ListForwards(ListForwardsRequest) returns (ListForwardsResponse);
   rpc Tunnel(stream TunnelFromClient) returns (stream TunnelFromServer);
+  rpc InspectReviewPost(InspectReviewPostRequest) returns (stream InspectReviewPostResponse);
+  rpc PostReviewComments(PostReviewCommentsRequest) returns (stream PostReviewCommentsResponse);
 }
 
 message On {
@@ -1270,6 +1272,7 @@ message ReadDiffResponse {
   bytes patch = 3;
   bool truncated = 4;
   repeated Untracked untracked = 5;
+  optional string head_oid = 6;
 
   message Untracked {
     string path = 1;
@@ -1997,4 +2000,69 @@ message PostPullAckRequest {
 
 message PostPullAckResponse {
   string review_url = 1;
+}
+
+message InspectReviewPostRequest {
+  On on = 1;
+  string url = 2;
+  optional string dir = 3;
+}
+
+enum ReviewDiffSide {
+  REVIEW_DIFF_SIDE_UNSPECIFIED = 0;
+  REVIEW_DIFF_SIDE_RIGHT = 1;
+  REVIEW_DIFF_SIDE_LEFT = 2;
+}
+
+message ReviewPostCandidate {
+  string id = 1;
+  string path = 2;
+  uint32 line = 3;
+  optional uint32 start_line = 4;
+  ReviewDiffSide side = 5;
+  string summary = 6;
+  string body = 7;
+}
+
+message InspectReviewPostResponse {
+  string reviewed_head = 1;
+  string live_head = 2;
+  repeated ReviewPostCandidate candidates = 3;
+  uint32 already_posted_count = 4;
+  uint32 skipped_count = 5;
+  string report_digest = 6;
+}
+
+enum PostHeadPolicy {
+  POST_HEAD_POLICY_UNSPECIFIED = 0;
+  POST_HEAD_POLICY_REQUIRE_CURRENT = 1;
+  POST_HEAD_POLICY_ALLOW_OUTDATED = 2;
+}
+
+message PostReviewCommentsRequest {
+  On on = 1;
+  string url = 2;
+  optional string dir = 3;
+  string reviewed_head = 4;
+  PostHeadPolicy head_policy = 5;
+  string report_digest = 6;
+}
+
+message PostReviewCommentsResponse {
+  oneof outcome {
+    Posted posted = 1;
+    HeadMoved head_moved = 2;
+    google.protobuf.Empty changed = 3;
+  }
+
+  message Posted {
+    string review_url = 1;
+    uint32 posted_count = 2;
+    optional string save_warning = 3;
+  }
+
+  message HeadMoved {
+    string reviewed_head = 1;
+    string live_head = 2;
+  }
 }

@@ -33,6 +33,7 @@ use crate::prune;
 use crate::rebase;
 use crate::resume;
 use crate::review_cli;
+use crate::review_post_cli;
 use crate::start;
 use crate::terminate;
 
@@ -147,12 +148,13 @@ pub enum Command {
                  terminal of lune's, it takes the lune on that terminal to the worktree). With \
                  `--ack`, read its current head commit from GitHub, warn if this worktree is on \
                  another commit, and post a COMMENT review whose last line is `ACK <sha>` or \
-                 `utACK <sha>` once confirmed"
+                 `utACK <sha>` once confirmed. With `--post`, ask first and post the review's \
+                 unposted `comment` findings as one GitHub COMMENT review"
     )]
     Review {
         #[arg(
             long,
-            conflicts_with = "harness",
+            conflicts_with_all = ["harness", "post"],
             help = "Post an ACK (or utACK) COMMENT review with the pull request's current head commit"
         )]
         ack: bool,
@@ -164,8 +166,15 @@ pub enum Command {
         link: PullPage,
         #[arg(
             long,
+            conflicts_with_all = ["harness", "ack"],
+            help = "Post the review's unposted `comment` findings for this pull request as one \
+                    GitHub review after confirming"
+        )]
+        post: bool,
+        #[arg(
+            long,
             value_enum,
-            conflicts_with = "ack",
+            conflicts_with_all = ["ack", "post"],
             help = "Agent harness: claude, pi, or agy (defaults to the harness picked last in \
                     lune's menu; codex is not supported). Applies to this run only"
         )]
@@ -481,9 +490,16 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 }
             }
         }
-        Command::Review { ack, link, harness } => {
+        Command::Review {
+            ack,
+            link,
+            post,
+            harness,
+        } => {
             if *ack {
                 review_cli::run(link)
+            } else if *post {
+                review_post_cli::run(link.url())
             } else {
                 start::review(link.url(), *harness, folder)
             }

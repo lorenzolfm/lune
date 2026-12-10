@@ -1,12 +1,11 @@
-use std::collections::BTreeSet;
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
+use lune_protocol::git::GitOid;
 use lune_protocol::github::GitHubPullPage;
 use serde::{Deserialize, Serialize};
-
-use crate::flows::GitOid;
 
 pub const REVIEWS_DIR: &str = "reviews";
 
@@ -19,6 +18,12 @@ pub const FINDINGS_FILE: &str = "findings.md";
 pub const CONTEXT_FILE: &str = "context.md";
 
 pub const REVIEW_JSON_FILE: &str = "review.json";
+
+pub const FINDINGS_INCOMING_FILE: &str = "findings.incoming.md";
+
+pub const REVIEW_INCOMING_JSON_FILE: &str = "review.incoming.json";
+
+pub const REVIEW_LOCK_FILE: &str = ".review.lock";
 
 pub const REVIEW_JSON_BYTES_MAX: usize = 4 * 1024 * 1024;
 
@@ -34,21 +39,36 @@ pub const FINDING_SUMMARY_BYTES_MAX: usize = 1024;
 
 pub const FINDING_BODY_BYTES_MAX: usize = 32 * 1024;
 
-pub const REVIEW_SUMMARY_BYTES_MAX: usize = 8 * 1024;
+pub const PR_SUMMARY_BYTES_MAX: usize = 8 * 1024;
 
 pub const POSTED_URL_BYTES_MAX: usize = 2048;
+
+pub const REPORT_DIGEST_HEX_LEN: usize = 64;
+
+pub const REPORT_TEXT_BYTES_TOTAL_MAX: usize = 768 * 1024;
+
+const SUMMARY_LINES_MAX: usize = 2048;
+
+const FINDING_ID_DEDUPE_ATTEMPTS_MAX: u32 = 1000;
 
 const _: () = assert!(REVIEW_JSON_BYTES_MAX > 0);
 const _: () = assert!(MARKDOWN_BYTES_MAX > 0);
 const _: () = assert!(FINDINGS_MAX > 0);
+const _: () = assert!(FINDINGS_MAX <= u32::MAX as usize);
 const _: () = assert!(FINDING_ID_BYTES_MAX > 0);
 const _: () = assert!(FINDING_PATH_BYTES_MAX > 0);
 const _: () = assert!(FINDING_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(FINDING_BODY_BYTES_MAX > 0);
-const _: () = assert!(REVIEW_SUMMARY_BYTES_MAX > 0);
+const _: () = assert!(PR_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(POSTED_URL_BYTES_MAX > 0);
+const _: () = assert!(REPORT_DIGEST_HEX_LEN == 64);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX > 0);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 4 <= REVIEW_JSON_BYTES_MAX);
+const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 4 <= MARKDOWN_BYTES_MAX);
+const _: () = assert!(SUMMARY_LINES_MAX > 0);
+const _: () = assert!(FINDING_ID_DEDUPE_ATTEMPTS_MAX > 1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReviewArtifact {
     IllegalStates,
@@ -90,6 +110,8 @@ pub enum FindingTag {
 }
 
 impl FindingTag {
+    pub const ALL: [FindingTag; 3] = [FindingTag::Comment, FindingTag::FollowUp, FindingTag::Drop];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -98,9 +120,54 @@ impl FindingTag {
             FindingTag::Drop => "drop",
         }
     }
+
+    #[must_use]
+    pub const fn section_heading(self) -> &'static str {
+        match self {
+            FindingTag::Comment => "Comments",
+            FindingTag::FollowUp => "Follow-ups",
+            FindingTag::Drop => "Dropped",
+        }
+    }
 }
 
 impl fmt::Display for FindingTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NonCommentTag {
+    FollowUp,
+    Drop,
+}
+
+impl NonCommentTag {
+    #[must_use]
+    pub const fn of(tag: FindingTag) -> Option<NonCommentTag> {
+        match tag {
+            FindingTag::Comment => None,
+            FindingTag::FollowUp => Some(NonCommentTag::FollowUp),
+            FindingTag::Drop => Some(NonCommentTag::Drop),
+        }
+    }
+
+    #[must_use]
+    pub const fn into_tag(self) -> FindingTag {
+        match self {
+            NonCommentTag::FollowUp => FindingTag::FollowUp,
+            NonCommentTag::Drop => FindingTag::Drop,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.into_tag().as_str()
+    }
+}
+
+impl fmt::Display for NonCommentTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -116,7 +183,14 @@ pub enum FindingSkill {
 
 impl FindingSkill {
     pub fn parse(raw: &str) -> Result<FindingSkill, String> {
-        match raw.trim().trim_start_matches('/') {
+        if raw.len() > FINDING_ID_BYTES_MAX {
+            return Err(format!(
+                "finding skill exceeds {FINDING_ID_BYTES_MAX} bytes"
+            ));
+        }
+        let trimmed = raw.trim();
+        let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        match normalized {
             "illegal-states" | "make-illegal-states-unrepresentable" => {
                 Ok(FindingSkill::IllegalStates)
             }
@@ -187,18 +261,20 @@ pub struct FindingId(String);
 
 impl FindingId {
     pub fn parse(raw: &str) -> Result<FindingId, String> {
+        if raw.len() > FINDING_ID_BYTES_MAX {
+            return Err(format!("finding id exceeds {FINDING_ID_BYTES_MAX} bytes"));
+        }
         if raw.trim().is_empty() {
             return Err("finding id must not be empty".to_owned());
         }
         if raw.trim() != raw {
             return Err("finding id must not start or end with whitespace".to_owned());
         }
-        if raw.len() > FINDING_ID_BYTES_MAX {
-            return Err(format!("finding id exceeds {FINDING_ID_BYTES_MAX} bytes"));
-        }
         if raw.chars().any(char::is_control) {
             return Err("finding id must not contain control characters".to_owned());
         }
+        assert_ne!(raw, "");
+        assert!(raw.len() <= FINDING_ID_BYTES_MAX);
         Ok(FindingId(raw.to_owned()))
     }
 
@@ -234,16 +310,16 @@ pub struct ReviewPath(String);
 
 impl ReviewPath {
     pub fn parse(raw: &str) -> Result<ReviewPath, String> {
+        if raw.len() > FINDING_PATH_BYTES_MAX {
+            return Err(format!(
+                "finding path exceeds {FINDING_PATH_BYTES_MAX} bytes"
+            ));
+        }
         if raw.trim().is_empty() {
             return Err("finding path must not be empty".to_owned());
         }
         if raw.trim() != raw {
             return Err("finding path must not start or end with whitespace".to_owned());
-        }
-        if raw.len() > FINDING_PATH_BYTES_MAX {
-            return Err(format!(
-                "finding path exceeds {FINDING_PATH_BYTES_MAX} bytes"
-            ));
         }
         if raw.chars().any(char::is_control) {
             return Err("finding path must not contain control characters".to_owned());
@@ -260,6 +336,8 @@ impl ReviewPath {
                 ));
             }
         }
+        assert_ne!(raw, "");
+        assert!(raw.len() <= FINDING_PATH_BYTES_MAX);
         Ok(ReviewPath(raw.to_owned()))
     }
 
@@ -289,17 +367,98 @@ impl fmt::Display for ReviewPath {
     }
 }
 
-fn validate_non_empty_text(field: &str, raw: &str, bytes_max: usize) -> Result<(), String> {
-    if raw.trim().is_empty() {
-        return Err(format!("{field} must not be empty"));
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LineRange {
+    start: Option<NonZeroU32>,
+    end: NonZeroU32,
+}
+
+impl LineRange {
+    #[must_use]
+    pub const fn single(line: NonZeroU32) -> LineRange {
+        LineRange {
+            start: None,
+            end: line,
+        }
     }
-    if raw.len() > bytes_max {
-        return Err(format!("{field} exceeds {bytes_max} bytes"));
+
+    pub fn span(start: NonZeroU32, end: NonZeroU32) -> Result<LineRange, String> {
+        if start >= end {
+            return Err(format!(
+                "start_line ({start}) must be less than line ({end})"
+            ));
+        }
+        Ok(LineRange {
+            start: Some(start),
+            end,
+        })
     }
-    if raw.as_bytes().contains(&0) {
-        return Err(format!("{field} must not contain NUL bytes"));
+
+    pub fn of(start: Option<NonZeroU32>, end: NonZeroU32) -> Result<LineRange, String> {
+        match start {
+            Some(start) => LineRange::span(start, end),
+            None => Ok(LineRange::single(end)),
+        }
     }
-    Ok(())
+
+    #[must_use]
+    pub const fn line(self) -> NonZeroU32 {
+        self.end
+    }
+
+    #[must_use]
+    pub const fn start_line(self) -> Option<NonZeroU32> {
+        self.start
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LineSpan {
+    Single(NonZeroU32),
+    Multi { start: NonZeroU32, end: NonZeroU32 },
+}
+
+impl LineSpan {
+    pub fn of(line: NonZeroU32, start_line: Option<NonZeroU32>) -> Result<LineSpan, String> {
+        match start_line {
+            None => Ok(LineSpan::Single(line)),
+            Some(start) => {
+                if start >= line {
+                    return Err(format!(
+                        "start_line ({start}) must be less than line ({line})"
+                    ));
+                }
+                Ok(LineSpan::Multi { start, end: line })
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn from_range(range: LineRange) -> LineSpan {
+        match range.start_line() {
+            None => LineSpan::Single(range.line()),
+            Some(start) => LineSpan::Multi {
+                start,
+                end: range.line(),
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn line(self) -> NonZeroU32 {
+        match self {
+            LineSpan::Single(line) => line,
+            LineSpan::Multi { end, .. } => end,
+        }
+    }
+
+    #[must_use]
+    pub const fn start_line(self) -> Option<NonZeroU32> {
+        match self {
+            LineSpan::Single(_) => None,
+            LineSpan::Multi { start, .. } => Some(start),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -308,7 +467,15 @@ pub struct FindingSummary(String);
 
 impl FindingSummary {
     pub fn parse(raw: &str) -> Result<FindingSummary, String> {
-        validate_non_empty_text("summary", raw, FINDING_SUMMARY_BYTES_MAX)?;
+        if raw.len() > FINDING_SUMMARY_BYTES_MAX {
+            return Err(format!("summary exceeds {FINDING_SUMMARY_BYTES_MAX} bytes"));
+        }
+        if raw.trim().is_empty() {
+            return Err("summary must not be empty".to_owned());
+        }
+        if raw.chars().any(char::is_control) {
+            return Err("summary must not contain control characters".to_owned());
+        }
         Ok(FindingSummary(raw.to_owned()))
     }
 
@@ -338,13 +505,26 @@ impl fmt::Display for FindingSummary {
     }
 }
 
+fn has_disallowed_multiline_control(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t' | '\r'))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct FindingBody(String);
 
 impl FindingBody {
     pub fn parse(raw: &str) -> Result<FindingBody, String> {
-        validate_non_empty_text("body", raw, FINDING_BODY_BYTES_MAX)?;
+        if raw.len() > FINDING_BODY_BYTES_MAX {
+            return Err(format!("body exceeds {FINDING_BODY_BYTES_MAX} bytes"));
+        }
+        if raw.trim().is_empty() {
+            return Err("body must not be empty".to_owned());
+        }
+        if has_disallowed_multiline_control(raw) {
+            return Err("body must not contain control characters".to_owned());
+        }
         Ok(FindingBody(raw.to_owned()))
     }
 
@@ -376,12 +556,69 @@ impl fmt::Display for FindingBody {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct ReviewSummary(String);
+pub struct ReviewLink(String);
 
-impl ReviewSummary {
-    pub fn parse(raw: &str) -> Result<ReviewSummary, String> {
-        validate_non_empty_text("review summary", raw, REVIEW_SUMMARY_BYTES_MAX)?;
-        Ok(ReviewSummary(raw.to_owned()))
+impl ReviewLink {
+    pub fn parse(raw: &str) -> Result<ReviewLink, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("review URL must not be empty".to_owned());
+        }
+        if trimmed.len() > POSTED_URL_BYTES_MAX {
+            return Err(format!("review URL exceeds {POSTED_URL_BYTES_MAX} bytes"));
+        }
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']'))
+        {
+            return Err(format!(
+                "review URL {trimmed:?} contains invalid characters"
+            ));
+        }
+        let (before_hash, fragment) = match trimmed.split_once('#') {
+            Some((base, frag)) => (base, Some(frag)),
+            None => (trimmed, None),
+        };
+        if let Some(frag) = fragment
+            && frag.is_empty()
+        {
+            return Err(format!(
+                "review URL {trimmed:?} is not a valid GitHub pull URL"
+            ));
+        }
+        let page = GitHubPullPage::parse(before_hash)
+            .map_err(|_| format!("review URL {trimmed:?} is not a valid GitHub pull URL"))?;
+        let canonical = match fragment {
+            Some(frag) => format!("{}#{frag}", page.url()),
+            None => page.url().to_owned(),
+        };
+        if canonical.len() > POSTED_URL_BYTES_MAX {
+            return Err(format!("review URL exceeds {POSTED_URL_BYTES_MAX} bytes"));
+        }
+        Ok(ReviewLink(canonical))
+    }
+
+    pub fn parse_for_pull(raw: &str, page: &GitHubPullPage) -> Result<ReviewLink, String> {
+        let link = ReviewLink::parse(raw)?;
+        if !link.belongs_to(page) {
+            return Err(format!(
+                "review URL {:?} does not belong to {}",
+                link.url(),
+                page.url()
+            ));
+        }
+        Ok(link)
+    }
+
+    #[must_use]
+    pub fn belongs_to(&self, page: &GitHubPullPage) -> bool {
+        let before_hash = self.0.split('#').next().unwrap_or("");
+        GitHubPullPage::parse(before_hash).is_ok_and(|link_page| link_page == *page)
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.0
     }
 
     #[must_use]
@@ -390,21 +627,21 @@ impl ReviewSummary {
     }
 }
 
-impl TryFrom<String> for ReviewSummary {
+impl TryFrom<String> for ReviewLink {
     type Error = String;
 
-    fn try_from(raw: String) -> Result<ReviewSummary, String> {
-        ReviewSummary::parse(&raw)
+    fn try_from(raw: String) -> Result<ReviewLink, String> {
+        ReviewLink::parse(&raw)
     }
 }
 
-impl From<ReviewSummary> for String {
-    fn from(summary: ReviewSummary) -> String {
-        summary.0
+impl From<ReviewLink> for String {
+    fn from(link: ReviewLink) -> String {
+        link.0
     }
 }
 
-impl fmt::Display for ReviewSummary {
+impl fmt::Display for ReviewLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -412,25 +649,17 @@ impl fmt::Display for ReviewSummary {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct PostedUrl(String);
+pub struct ReportDigest(String);
 
-impl PostedUrl {
-    pub fn parse(raw: &str) -> Result<PostedUrl, String> {
-        let Some(rest) = raw.strip_prefix("https://") else {
-            return Err(format!("posted_url {raw:?} is not a valid https URL"));
-        };
-        if rest.is_empty() || rest.starts_with('/') {
-            return Err(format!("posted_url {raw:?} must include a host"));
+impl ReportDigest {
+    pub fn parse(raw: &str) -> Result<ReportDigest, String> {
+        let hex = raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if raw.len() != REPORT_DIGEST_HEX_LEN || !hex {
+            return Err(format!("{raw:?} is not a valid review report digest"));
         }
-        if raw.len() > POSTED_URL_BYTES_MAX {
-            return Err(format!("posted_url exceeds {POSTED_URL_BYTES_MAX} bytes"));
-        }
-        if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(format!(
-                "posted_url {raw:?} must not contain control or whitespace characters"
-            ));
-        }
-        Ok(PostedUrl(raw.to_owned()))
+        Ok(ReportDigest(raw.to_owned()))
     }
 
     #[must_use]
@@ -439,276 +668,178 @@ impl PostedUrl {
     }
 }
 
-impl TryFrom<String> for PostedUrl {
+impl TryFrom<String> for ReportDigest {
     type Error = String;
 
-    fn try_from(raw: String) -> Result<PostedUrl, String> {
-        PostedUrl::parse(&raw)
+    fn try_from(raw: String) -> Result<ReportDigest, String> {
+        ReportDigest::parse(&raw)
     }
 }
 
-impl From<PostedUrl> for String {
-    fn from(url: PostedUrl) -> String {
-        url.0
+impl From<ReportDigest> for String {
+    fn from(digest: ReportDigest) -> String {
+        digest.0
     }
 }
 
-impl fmt::Display for PostedUrl {
+impl fmt::Display for ReportDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LineRange {
-    start: NonZeroU32,
-    end: NonZeroU32,
-}
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ReportSummary(String);
 
-impl LineRange {
-    pub fn new(start: NonZeroU32, end: NonZeroU32) -> Result<LineRange, String> {
-        if start >= end {
+impl ReportSummary {
+    pub fn parse(raw: &str) -> Result<ReportSummary, String> {
+        if raw.len() > PR_SUMMARY_BYTES_MAX {
             return Err(format!(
-                "start_line ({start}) must be less than line ({end})"
+                "review summary exceeds {PR_SUMMARY_BYTES_MAX} bytes"
             ));
         }
-        assert!(start < end);
-        Ok(LineRange { start, end })
+        if raw.trim().is_empty() {
+            return Err("review summary must not be empty when present".to_owned());
+        }
+        if has_disallowed_multiline_control(raw) {
+            return Err("review summary must not contain control characters".to_owned());
+        }
+        Ok(ReportSummary(raw.to_owned()))
     }
 
     #[must_use]
-    pub const fn start(self) -> NonZeroU32 {
-        self.start
-    }
-
-    #[must_use]
-    pub const fn end(self) -> NonZeroU32 {
-        self.end
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LineSpan {
-    Single(NonZeroU32),
-    Range(LineRange),
+impl TryFrom<String> for ReportSummary {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<ReportSummary, String> {
+        ReportSummary::parse(&raw)
+    }
 }
 
-impl LineSpan {
-    pub fn of(start_line: Option<NonZeroU32>, line: NonZeroU32) -> Result<LineSpan, String> {
-        match start_line {
-            Some(start) => LineRange::new(start, line).map(LineSpan::Range),
-            None => Ok(LineSpan::Single(line)),
-        }
+impl From<ReportSummary> for String {
+    fn from(summary: ReportSummary) -> String {
+        summary.0
     }
+}
 
-    #[must_use]
-    pub const fn line(self) -> NonZeroU32 {
-        match self {
-            LineSpan::Single(line) => line,
-            LineSpan::Range(range) => range.end(),
-        }
-    }
-
-    #[must_use]
-    pub const fn start_line(self) -> Option<NonZeroU32> {
-        match self {
-            LineSpan::Single(_) => None,
-            LineSpan::Range(range) => Some(range.start()),
-        }
+impl fmt::Display for ReportSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeliveryState {
-    Pending,
-    Skipped,
-    Posted(PostedUrl),
-}
-
-impl DeliveryState {
-    #[must_use]
-    pub const fn is_skipped(&self) -> bool {
-        matches!(self, DeliveryState::Skipped)
-    }
-
-    #[must_use]
-    pub fn posted_url(&self) -> Option<&PostedUrl> {
-        match self {
-            DeliveryState::Posted(url) => Some(url),
-            DeliveryState::Pending | DeliveryState::Skipped => None,
-        }
-    }
+pub enum CommentState {
+    Pending { edited: bool, skipped: bool },
+    Posted { url: ReviewLink, edited: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FindingAction {
+pub enum FindingDisposition {
     Comment {
-        body: FindingBody,
-        edited: bool,
-        delivery: DeliveryState,
+        draft: FindingBody,
+        state: CommentState,
     },
     FollowUp {
-        body: Option<FindingBody>,
+        note: Option<FindingBody>,
         edited: bool,
-        delivery: DeliveryState,
+        skipped: bool,
     },
     Drop {
         reason: Option<FindingBody>,
+        edited: bool,
+        skipped: bool,
     },
 }
 
-impl FindingAction {
+impl FindingDisposition {
     #[must_use]
     pub const fn tag(&self) -> FindingTag {
         match self {
-            FindingAction::Comment { .. } => FindingTag::Comment,
-            FindingAction::FollowUp { .. } => FindingTag::FollowUp,
-            FindingAction::Drop { .. } => FindingTag::Drop,
+            FindingDisposition::Comment { .. } => FindingTag::Comment,
+            FindingDisposition::FollowUp { .. } => FindingTag::FollowUp,
+            FindingDisposition::Drop { .. } => FindingTag::Drop,
         }
     }
 
     #[must_use]
     pub fn body(&self) -> Option<&FindingBody> {
         match self {
-            FindingAction::Comment { body, .. } => Some(body),
-            FindingAction::FollowUp { body, .. } => body.as_ref(),
-            FindingAction::Drop { reason } => reason.as_ref(),
-        }
-    }
-
-    #[must_use]
-    pub const fn is_skipped(&self) -> bool {
-        match self {
-            FindingAction::Comment { delivery, .. } | FindingAction::FollowUp { delivery, .. } => {
-                delivery.is_skipped()
-            }
-            FindingAction::Drop { .. } => false,
+            FindingDisposition::Comment { draft, .. } => Some(draft),
+            FindingDisposition::FollowUp { note, .. } => note.as_ref(),
+            FindingDisposition::Drop { reason, .. } => reason.as_ref(),
         }
     }
 
     #[must_use]
     pub const fn is_edited(&self) -> bool {
         match self {
-            FindingAction::Comment { edited, .. } | FindingAction::FollowUp { edited, .. } => {
-                *edited
+            FindingDisposition::Comment {
+                state: CommentState::Pending { edited, .. } | CommentState::Posted { edited, .. },
+                ..
             }
-            FindingAction::Drop { .. } => false,
+            | FindingDisposition::FollowUp { edited, .. }
+            | FindingDisposition::Drop { edited, .. } => *edited,
         }
-    }
-
-    #[must_use]
-    pub fn posted_url(&self) -> Option<&PostedUrl> {
-        match self {
-            FindingAction::Comment { delivery, .. } | FindingAction::FollowUp { delivery, .. } => {
-                delivery.posted_url()
-            }
-            FindingAction::Drop { .. } => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "ReviewFindingOnDisk", into = "ReviewFindingOnDisk")]
-pub struct ReviewFinding {
-    id: FindingId,
-    skill: FindingSkill,
-    path: ReviewPath,
-    span: LineSpan,
-    side: DiffSide,
-    summary: FindingSummary,
-    action: FindingAction,
-}
-
-impl ReviewFinding {
-    #[must_use]
-    pub fn new(
-        id: FindingId,
-        skill: FindingSkill,
-        path: ReviewPath,
-        span: LineSpan,
-        side: DiffSide,
-        summary: FindingSummary,
-        action: FindingAction,
-    ) -> ReviewFinding {
-        ReviewFinding {
-            id,
-            skill,
-            path,
-            span,
-            side,
-            summary,
-            action,
-        }
-    }
-
-    #[must_use]
-    pub fn id(&self) -> &FindingId {
-        &self.id
-    }
-
-    #[must_use]
-    pub const fn tag(&self) -> FindingTag {
-        self.action.tag()
-    }
-
-    #[must_use]
-    pub const fn skill(&self) -> FindingSkill {
-        self.skill
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &ReviewPath {
-        &self.path
-    }
-
-    #[must_use]
-    pub const fn span(&self) -> LineSpan {
-        self.span
-    }
-
-    #[must_use]
-    pub const fn line(&self) -> NonZeroU32 {
-        self.span.line()
-    }
-
-    #[must_use]
-    pub const fn start_line(&self) -> Option<NonZeroU32> {
-        self.span.start_line()
-    }
-
-    #[must_use]
-    pub const fn side(&self) -> DiffSide {
-        self.side
-    }
-
-    #[must_use]
-    pub fn summary(&self) -> &FindingSummary {
-        &self.summary
-    }
-
-    #[must_use]
-    pub fn action(&self) -> &FindingAction {
-        &self.action
-    }
-
-    #[must_use]
-    pub fn body(&self) -> Option<&FindingBody> {
-        self.action.body()
     }
 
     #[must_use]
     pub const fn is_skipped(&self) -> bool {
-        self.action.is_skipped()
+        match self {
+            FindingDisposition::Comment {
+                state: CommentState::Pending { skipped, .. },
+                ..
+            }
+            | FindingDisposition::FollowUp { skipped, .. }
+            | FindingDisposition::Drop { skipped, .. } => *skipped,
+            FindingDisposition::Comment {
+                state: CommentState::Posted { .. },
+                ..
+            } => false,
+        }
     }
 
     #[must_use]
-    pub const fn is_edited(&self) -> bool {
-        self.action.is_edited()
+    pub fn posted_url(&self) -> Option<&ReviewLink> {
+        match self {
+            FindingDisposition::Comment {
+                state: CommentState::Posted { url, .. },
+                ..
+            } => Some(url),
+            FindingDisposition::Comment {
+                state: CommentState::Pending { .. },
+                ..
+            }
+            | FindingDisposition::FollowUp { .. }
+            | FindingDisposition::Drop { .. } => None,
+        }
     }
 
     #[must_use]
-    pub fn posted_url(&self) -> Option<&PostedUrl> {
-        self.action.posted_url()
+    pub const fn is_posted(&self) -> bool {
+        matches!(
+            self,
+            FindingDisposition::Comment {
+                state: CommentState::Posted { .. },
+                ..
+            }
+        )
+    }
+
+    #[must_use]
+    pub const fn is_user_curated(&self) -> bool {
+        self.is_edited() || self.is_skipped() || self.is_posted()
+    }
+
+    #[must_use]
+    pub fn is_postable(&self) -> bool {
+        self.tag() == FindingTag::Comment && !self.is_skipped() && self.posted_url().is_none()
     }
 }
 
@@ -734,13 +865,25 @@ struct ReviewFindingOnDisk {
     posted_url: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReviewFindingOnDisk", into = "ReviewFindingOnDisk")]
+pub struct ReviewFinding {
+    id: FindingId,
+    skill: FindingSkill,
+    path: ReviewPath,
+    lines: LineRange,
+    side: DiffSide,
+    summary: FindingSummary,
+    disposition: FindingDisposition,
+}
+
 impl TryFrom<ReviewFindingOnDisk> for ReviewFinding {
     type Error = String;
 
     fn try_from(raw: ReviewFindingOnDisk) -> Result<ReviewFinding, String> {
         let id = raw.id;
-        let span =
-            LineSpan::of(raw.start_line, raw.line).map_err(|why| format!("finding {id}: {why}"))?;
+        let lines = LineRange::of(raw.start_line, raw.line)
+            .map_err(|why| format!("finding {id}: {why}"))?;
         let summary =
             FindingSummary::parse(&raw.summary).map_err(|why| format!("finding {id}: {why}"))?;
         let body = match raw.body {
@@ -749,57 +892,60 @@ impl TryFrom<ReviewFindingOnDisk> for ReviewFinding {
             }
             None => None,
         };
-        let action = match raw.tag {
-            FindingTag::Drop => {
-                if raw.posted_url.is_some() {
-                    return Err(format!(
-                        "finding {id}: dropped finding cannot carry a posted_url"
-                    ));
-                }
-                if raw.skipped {
-                    return Err(format!(
-                        "finding {id}: dropped finding cannot be marked skipped"
-                    ));
-                }
-                if raw.edited {
-                    return Err(format!(
-                        "finding {id}: dropped finding cannot be marked edited"
-                    ));
-                }
-                FindingAction::Drop { reason: body }
+        let posted_url = match raw.posted_url {
+            Some(url) => {
+                Some(ReviewLink::parse(&url).map_err(|why| format!("finding {id}: {why}"))?)
             }
-            FindingTag::Comment | FindingTag::FollowUp => {
-                let delivery = match (raw.skipped, raw.posted_url) {
-                    (true, Some(_)) => {
-                        return Err(format!(
-                            "finding {id}: skipped finding cannot carry a posted_url"
-                        ));
-                    }
-                    (true, None) => DeliveryState::Skipped,
-                    (false, Some(url)) => DeliveryState::Posted(
-                        PostedUrl::parse(&url).map_err(|why| format!("finding {id}: {why}"))?,
-                    ),
-                    (false, None) => DeliveryState::Pending,
+            None => None,
+        };
+        let disposition = match raw.tag {
+            FindingTag::Comment => {
+                let Some(draft) = body else {
+                    return Err(format!(
+                        "finding {id}: comment finding must include a non-empty draft body"
+                    ));
                 };
-                match raw.tag {
-                    FindingTag::Comment => {
-                        let Some(body) = body else {
+                let state = match posted_url {
+                    Some(url) => {
+                        if raw.skipped {
                             return Err(format!(
-                                "finding {id}: comment finding must include a non-empty draft body"
+                                "finding {id}: posted comment cannot also be marked skipped"
                             ));
-                        };
-                        FindingAction::Comment {
-                            body,
+                        }
+                        CommentState::Posted {
+                            url,
                             edited: raw.edited,
-                            delivery,
                         }
                     }
-                    FindingTag::FollowUp => FindingAction::FollowUp {
-                        body,
+                    None => CommentState::Pending {
                         edited: raw.edited,
-                        delivery,
+                        skipped: raw.skipped,
                     },
-                    FindingTag::Drop => unreachable!("drop handled in outer match"),
+                };
+                FindingDisposition::Comment { draft, state }
+            }
+            FindingTag::FollowUp => {
+                if posted_url.is_some() {
+                    return Err(format!(
+                        "finding {id}: only comment findings may carry posted_url"
+                    ));
+                }
+                FindingDisposition::FollowUp {
+                    note: body,
+                    edited: raw.edited,
+                    skipped: raw.skipped,
+                }
+            }
+            FindingTag::Drop => {
+                if posted_url.is_some() {
+                    return Err(format!(
+                        "finding {id}: only comment findings may carry posted_url"
+                    ));
+                }
+                FindingDisposition::Drop {
+                    reason: body,
+                    edited: raw.edited,
+                    skipped: raw.skipped,
                 }
             }
         };
@@ -807,53 +953,42 @@ impl TryFrom<ReviewFindingOnDisk> for ReviewFinding {
             id,
             skill: raw.skill,
             path: raw.path,
-            span,
+            lines,
             side: raw.side,
             summary,
-            action,
+            disposition,
         })
     }
 }
 
 impl From<ReviewFinding> for ReviewFindingOnDisk {
     fn from(finding: ReviewFinding) -> ReviewFindingOnDisk {
-        let tag = finding.action.tag();
-        let (body, skipped, edited, posted_url) = match finding.action {
-            FindingAction::Comment {
-                body,
+        let tag = finding.disposition.tag();
+        let (body, edited, skipped, posted_url) = match finding.disposition {
+            FindingDisposition::Comment { draft, state } => match state {
+                CommentState::Pending { edited, skipped } => (Some(draft.0), edited, skipped, None),
+                CommentState::Posted { url, edited } => (Some(draft.0), edited, false, Some(url.0)),
+            },
+            FindingDisposition::FollowUp {
+                note,
                 edited,
-                delivery,
-            } => {
-                let (skipped, posted_url) = match delivery {
-                    DeliveryState::Pending => (false, None),
-                    DeliveryState::Skipped => (true, None),
-                    DeliveryState::Posted(url) => (false, Some(url.into())),
-                };
-                (Some(body.into()), skipped, edited, posted_url)
-            }
-            FindingAction::FollowUp {
-                body,
+                skipped,
+            } => (note.map(|b| b.0), edited, skipped, None),
+            FindingDisposition::Drop {
+                reason,
                 edited,
-                delivery,
-            } => {
-                let (skipped, posted_url) = match delivery {
-                    DeliveryState::Pending => (false, None),
-                    DeliveryState::Skipped => (true, None),
-                    DeliveryState::Posted(url) => (false, Some(url.into())),
-                };
-                (body.map(Into::into), skipped, edited, posted_url)
-            }
-            FindingAction::Drop { reason } => (reason.map(Into::into), false, false, None),
+                skipped,
+            } => (reason.map(|b| b.0), edited, skipped, None),
         };
         ReviewFindingOnDisk {
             id: finding.id,
             tag,
             skill: finding.skill,
             path: finding.path,
-            line: finding.span.line(),
-            start_line: finding.span.start_line(),
+            line: finding.lines.line(),
+            start_line: finding.lines.start_line(),
             side: finding.side,
-            summary: finding.summary.into(),
+            summary: finding.summary.0,
             body,
             skipped,
             edited,
@@ -862,21 +997,397 @@ impl From<ReviewFinding> for ReviewFindingOnDisk {
     }
 }
 
+impl ReviewFinding {
+    #[must_use]
+    pub fn new(
+        id: FindingId,
+        skill: FindingSkill,
+        path: ReviewPath,
+        lines: LineRange,
+        side: DiffSide,
+        summary: FindingSummary,
+        disposition: FindingDisposition,
+    ) -> ReviewFinding {
+        ReviewFinding {
+            id,
+            skill,
+            path,
+            lines,
+            side,
+            summary,
+            disposition,
+        }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &FindingId {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn tag(&self) -> FindingTag {
+        self.disposition.tag()
+    }
+
+    #[must_use]
+    pub const fn skill(&self) -> FindingSkill {
+        self.skill
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &ReviewPath {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn lines(&self) -> LineRange {
+        self.lines
+    }
+
+    #[must_use]
+    pub const fn span(&self) -> LineSpan {
+        LineSpan::from_range(self.lines)
+    }
+
+    #[must_use]
+    pub const fn line(&self) -> NonZeroU32 {
+        self.lines.line()
+    }
+
+    #[must_use]
+    pub const fn start_line(&self) -> Option<NonZeroU32> {
+        self.lines.start_line()
+    }
+
+    #[must_use]
+    pub const fn side(&self) -> DiffSide {
+        self.side
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &FindingSummary {
+        &self.summary
+    }
+
+    #[must_use]
+    pub fn disposition(&self) -> &FindingDisposition {
+        &self.disposition
+    }
+
+    #[must_use]
+    pub fn body(&self) -> Option<&FindingBody> {
+        self.disposition.body()
+    }
+
+    #[must_use]
+    pub fn comment_body(&self) -> Option<&FindingBody> {
+        match &self.disposition {
+            FindingDisposition::Comment { draft, .. } => Some(draft),
+            FindingDisposition::FollowUp { .. } | FindingDisposition::Drop { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn body_str(&self) -> Option<&str> {
+        self.disposition.body().map(FindingBody::as_str)
+    }
+
+    #[must_use]
+    pub const fn is_edited(&self) -> bool {
+        self.disposition.is_edited()
+    }
+
+    #[must_use]
+    pub const fn is_skipped(&self) -> bool {
+        self.disposition.is_skipped()
+    }
+
+    #[must_use]
+    pub fn posted_url(&self) -> Option<&ReviewLink> {
+        self.disposition.posted_url()
+    }
+
+    #[must_use]
+    pub const fn is_posted(&self) -> bool {
+        self.disposition.is_posted()
+    }
+
+    #[must_use]
+    pub const fn is_user_curated(&self) -> bool {
+        self.disposition.is_user_curated()
+    }
+
+    #[must_use]
+    pub fn is_postable(&self) -> bool {
+        self.disposition.is_postable()
+    }
+
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        match self.lines.start_line() {
+            Some(start) => format!("{}:{start}-{}", self.path, self.lines.line()),
+            None => format!("{}:{}", self.path, self.lines.line()),
+        }
+    }
+
+    pub fn set_draft(&mut self, draft: &str) -> Result<(), String> {
+        if self.is_posted() {
+            return Err(format!(
+                "finding {}: already posted to GitHub and cannot be edited",
+                self.id
+            ));
+        }
+        match &mut self.disposition {
+            FindingDisposition::Comment {
+                draft: current,
+                state: CommentState::Pending { edited, .. },
+            } => {
+                *current = FindingBody::parse(draft).map_err(|why| {
+                    if draft.trim().is_empty() {
+                        format!(
+                            "finding {}: comment finding must include a non-empty draft body",
+                            self.id
+                        )
+                    } else {
+                        format!("finding {}: {why}", self.id)
+                    }
+                })?;
+                *edited = true;
+            }
+            FindingDisposition::Comment {
+                state: CommentState::Posted { .. },
+                ..
+            } => {
+                unreachable!("posted findings returned early above");
+            }
+            FindingDisposition::FollowUp { note, edited, .. } => {
+                *note = parse_optional_draft(&self.id, draft)?;
+                *edited = true;
+            }
+            FindingDisposition::Drop { reason, edited, .. } => {
+                *reason = parse_optional_draft(&self.id, draft)?;
+                *edited = true;
+            }
+        }
+        assert!(self.is_edited());
+        Ok(())
+    }
+
+    pub fn set_tag(&mut self, tag: FindingTag, draft: Option<&str>) -> Result<(), String> {
+        if self.is_posted() {
+            return Err(format!(
+                "finding {}: already posted to GitHub and cannot be re-tagged",
+                self.id
+            ));
+        }
+        let skipped = self.is_skipped();
+        let next_body = match draft {
+            Some(text) => parse_optional_draft(&self.id, text)?,
+            None => self.body().cloned(),
+        };
+        let next_disposition = match tag {
+            FindingTag::Comment => {
+                let Some(draft) = next_body else {
+                    return Err(format!(
+                        "finding {}: comment finding must include a non-empty draft body",
+                        self.id
+                    ));
+                };
+                FindingDisposition::Comment {
+                    draft,
+                    state: CommentState::Pending {
+                        edited: true,
+                        skipped,
+                    },
+                }
+            }
+            FindingTag::FollowUp => FindingDisposition::FollowUp {
+                note: next_body,
+                edited: true,
+                skipped,
+            },
+            FindingTag::Drop => FindingDisposition::Drop {
+                reason: next_body,
+                edited: true,
+                skipped,
+            },
+        };
+        self.disposition = next_disposition;
+        assert!(self.is_edited());
+        Ok(())
+    }
+
+    pub fn toggle_skipped(&mut self) -> Result<bool, String> {
+        match &mut self.disposition {
+            FindingDisposition::Comment {
+                state: CommentState::Posted { .. },
+                ..
+            } => Err(format!(
+                "finding {}: already posted to GitHub and cannot be skipped",
+                self.id
+            )),
+            FindingDisposition::Comment {
+                state: CommentState::Pending { skipped, .. },
+                ..
+            }
+            | FindingDisposition::FollowUp { skipped, .. }
+            | FindingDisposition::Drop { skipped, .. } => {
+                *skipped = !*skipped;
+                Ok(*skipped)
+            }
+        }
+    }
+
+    pub fn set_skipped(&mut self, next_skipped: bool) -> Result<(), String> {
+        let FindingDisposition::Comment { state, .. } = &mut self.disposition else {
+            return Err(format!("finding {} is not a comment finding", self.id));
+        };
+        match state {
+            CommentState::Posted { .. } => Err(format!(
+                "finding {} is already posted and cannot change skipped state",
+                self.id
+            )),
+            CommentState::Pending { skipped, .. } => {
+                *skipped = next_skipped;
+                Ok(())
+            }
+        }
+    }
+
+    fn mark_posted(&mut self, link: ReviewLink) -> Result<(), String> {
+        let FindingDisposition::Comment { state, .. } = &mut self.disposition else {
+            return Err(format!(
+                "finding {} is no longer a comment finding",
+                self.id
+            ));
+        };
+        match *state {
+            CommentState::Pending {
+                edited,
+                skipped: false,
+            } => {
+                *state = CommentState::Posted { url: link, edited };
+                Ok(())
+            }
+            CommentState::Pending { skipped: true, .. } => Err(format!(
+                "finding {} is skipped and cannot be marked posted",
+                self.id
+            )),
+            CommentState::Posted { .. } => {
+                Err(format!("finding {} is already marked posted", self.id))
+            }
+        }
+    }
+
+    fn text_bytes(&self) -> usize {
+        self.id
+            .as_str()
+            .len()
+            .saturating_add(self.path.as_str().len())
+            .saturating_add(self.summary.as_str().len())
+            .saturating_add(self.body_str().map_or(0, str::len))
+            .saturating_add(self.posted_url().map_or(0, |url| url.as_str().len()))
+    }
+}
+
+fn parse_optional_draft(id: &FindingId, raw: &str) -> Result<Option<FindingBody>, String> {
+    if raw.len() > FINDING_BODY_BYTES_MAX {
+        return Err(format!(
+            "finding {id}: body exceeds {FINDING_BODY_BYTES_MAX} bytes"
+        ));
+    }
+    if has_disallowed_multiline_control(raw) {
+        return Err(format!(
+            "finding {id}: body must not contain control characters"
+        ));
+    }
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    FindingBody::parse(raw)
+        .map(Some)
+        .map_err(|why| format!("finding {id}: {why}"))
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes by reference"
+)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingPostOnDisk {
+    finding_ids: Vec<FindingId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "ReviewReportOnDisk", into = "ReviewReportOnDisk")]
-pub struct ReviewReport {
-    head_sha: GitOid,
-    summary: Option<ReviewSummary>,
-    findings: Vec<ReviewFinding>,
+#[serde(try_from = "PendingPostOnDisk")]
+pub struct PendingPost {
+    finding_ids: Vec<FindingId>,
+}
+
+impl TryFrom<PendingPostOnDisk> for PendingPost {
+    type Error = String;
+
+    fn try_from(raw: PendingPostOnDisk) -> Result<PendingPost, String> {
+        PendingPost::new(raw.finding_ids)
+    }
+}
+
+impl PendingPost {
+    pub fn new(finding_ids: Vec<FindingId>) -> Result<PendingPost, String> {
+        if finding_ids.is_empty() {
+            return Err("pending_post must name at least one finding".to_owned());
+        }
+        if finding_ids.len() > FINDINGS_MAX {
+            return Err(format!(
+                "pending_post lists {} findings, exceeding limit of {FINDINGS_MAX}",
+                finding_ids.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for id in &finding_ids {
+            if !seen.insert(id.as_str()) {
+                return Err(format!(
+                    "pending_post contains duplicate finding id {:?}",
+                    id.as_str()
+                ));
+            }
+        }
+        Ok(PendingPost { finding_ids })
+    }
+
+    #[must_use]
+    pub fn finding_ids(&self) -> &[FindingId] {
+        &self.finding_ids
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewReportOnDisk {
+    #[serde(with = "crate::flows::git_oid")]
     head_sha: GitOid,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<String>,
     findings: Vec<ReviewFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_post: Option<PendingPost>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReviewReportOnDisk", into = "ReviewReportOnDisk")]
+pub struct ReviewReport {
+    head_sha: GitOid,
+    revision: u64,
+    summary: Option<ReportSummary>,
+    findings: Vec<ReviewFinding>,
+    pending_post: Option<PendingPost>,
 }
 
 impl TryFrom<ReviewReportOnDisk> for ReviewReport {
@@ -886,9 +1397,15 @@ impl TryFrom<ReviewReportOnDisk> for ReviewReport {
         let summary = raw
             .summary
             .as_deref()
-            .map(ReviewSummary::parse)
+            .map(ReportSummary::parse)
             .transpose()?;
-        ReviewReport::new(raw.head_sha, summary, raw.findings)
+        ReviewReport::build(
+            raw.head_sha,
+            raw.revision,
+            summary,
+            raw.findings,
+            raw.pending_post,
+        )
     }
 }
 
@@ -896,8 +1413,10 @@ impl From<ReviewReport> for ReviewReportOnDisk {
     fn from(report: ReviewReport) -> ReviewReportOnDisk {
         ReviewReportOnDisk {
             head_sha: report.head_sha,
-            summary: report.summary.map(Into::into),
+            revision: report.revision,
+            summary: report.summary.map(|summary| summary.0),
             findings: report.findings,
+            pending_post: report.pending_post,
         }
     }
 }
@@ -905,27 +1424,51 @@ impl From<ReviewReport> for ReviewReportOnDisk {
 impl ReviewReport {
     pub fn new(
         head_sha: GitOid,
-        summary: Option<ReviewSummary>,
+        summary: Option<ReportSummary>,
         findings: Vec<ReviewFinding>,
     ) -> Result<ReviewReport, String> {
-        if findings.len() > FINDINGS_MAX {
-            return Err(format!(
-                "review lists {} findings, exceeding limit of {FINDINGS_MAX}",
-                findings.len()
-            ));
-        }
-        let mut seen = BTreeSet::new();
-        for finding in &findings {
-            if !seen.insert(finding.id().as_str()) {
-                return Err(format!("duplicate finding id {:?}", finding.id().as_str()));
+        ReviewReport::build(head_sha, 0, summary, findings, None)
+    }
+
+    fn build(
+        head_sha: GitOid,
+        revision: u64,
+        summary: Option<ReportSummary>,
+        findings: Vec<ReviewFinding>,
+        pending_post: Option<PendingPost>,
+    ) -> Result<ReviewReport, String> {
+        validate_report_parts(summary.as_ref(), &findings)?;
+        let pending_post = match pending_post {
+            None => None,
+            Some(pending) => {
+                let validated = PendingPost::new(pending.finding_ids)?;
+                for id in validated.finding_ids() {
+                    let matched = findings.iter().find(|finding| finding.id() == id);
+                    match matched {
+                        Some(finding) if finding.is_postable() => {}
+                        Some(_) => {
+                            return Err(format!(
+                                "pending_post references finding {:?}, which is not an unposted comment",
+                                id.as_str()
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "pending_post references unknown finding {:?}",
+                                id.as_str()
+                            ));
+                        }
+                    }
+                }
+                Some(validated)
             }
-        }
-        assert!(findings.len() <= FINDINGS_MAX);
-        assert_eq!(seen.len(), findings.len());
+        };
         Ok(ReviewReport {
             head_sha,
+            revision,
             summary,
             findings,
+            pending_post,
         })
     }
 
@@ -942,8 +1485,31 @@ impl ReviewReport {
     }
 
     #[must_use]
-    pub fn summary(&self) -> Option<&ReviewSummary> {
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn bump_revision(&mut self) -> Result<u64, String> {
+        let next = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| "review revision counter overflowed".to_owned())?;
+        self.revision = next;
+        Ok(next)
+    }
+
+    pub fn set_revision(&mut self, revision: u64) {
+        self.revision = revision;
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> Option<&ReportSummary> {
         self.summary.as_ref()
+    }
+
+    #[must_use]
+    pub fn summary_str(&self) -> Option<&str> {
+        self.summary.as_ref().map(ReportSummary::as_str)
     }
 
     #[must_use]
@@ -951,29 +1517,348 @@ impl ReviewReport {
         &self.findings
     }
 
+    #[must_use]
+    pub fn finding(&self, id: &FindingId) -> Option<&ReviewFinding> {
+        self.findings.iter().find(|finding| finding.id == *id)
+    }
+
+    #[must_use]
+    pub fn pending_post(&self) -> Option<&PendingPost> {
+        self.pending_post.as_ref()
+    }
+
+    fn is_in_pending_post(&self, id: &FindingId) -> bool {
+        self.pending_post.as_ref().is_some_and(|pending| {
+            pending
+                .finding_ids()
+                .iter()
+                .any(|pending_id| pending_id == id)
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        validate_report_parts(self.summary.as_ref(), &self.findings)
+    }
+
     pub fn validate_for_head(&self, expected_head: &GitOid) -> Result<(), String> {
+        self.validate()?;
         if self.head_sha != *expected_head {
             return Err(format!(
                 "review.json head_sha ({}) does not match reviewed head ({expected_head})",
                 self.head_sha
             ));
         }
-        assert_eq!(self.head_sha, *expected_head);
         Ok(())
     }
 
-    pub fn to_json_pretty(&self) -> Result<String, String> {
-        let encoded = serde_json::to_string_pretty(self)
-            .map_err(|error| format!("review.json did not encode: {error}"))?;
-        if encoded.len() > REVIEW_JSON_BYTES_MAX {
+    pub fn validate_for_pull(
+        &self,
+        page: &GitHubPullPage,
+        expected_head: &GitOid,
+    ) -> Result<(), String> {
+        self.validate_for_head(expected_head)?;
+        for finding in &self.findings {
+            if let Some(link) = finding.posted_url()
+                && !link.belongs_to(page)
+            {
+                return Err(format!(
+                    "finding {}: posted_url {:?} does not belong to {}",
+                    finding.id(),
+                    link.url(),
+                    page.url()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_incoming_posted_urls(
+        &self,
+        previous: Option<&ReviewReport>,
+    ) -> Result<(), String> {
+        for finding in &self.findings {
+            let Some(url) = finding.posted_url() else {
+                continue;
+            };
+            let matches_previous = previous.is_some_and(|prev| {
+                prev.findings.iter().any(|existing| {
+                    same_finding_location(existing, finding) && existing.posted_url() == Some(url)
+                })
+            });
+            if !matches_previous {
+                return Err(format!(
+                    "finding {}: triage output cannot mark unposted finding with posted_url",
+                    finding.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn edit_finding_draft(&mut self, id: &FindingId, draft: &str) -> Result<(), String> {
+        if self.is_in_pending_post(id) {
             return Err(format!(
-                "encoded review.json ({} bytes) exceeds {REVIEW_JSON_BYTES_MAX} bytes",
-                encoded.len()
+                "finding {id}: cannot edit while a review post is pending verification"
             ));
         }
-        assert!(encoded.len() <= REVIEW_JSON_BYTES_MAX);
-        Ok(encoded)
+        let index = self
+            .findings
+            .iter()
+            .position(|finding| finding.id == *id)
+            .ok_or_else(|| format!("finding {id}: not found"))?;
+        let mut candidate = self.findings[index].clone();
+        candidate.set_draft(draft)?;
+        self.check_replacement_budget(index, &candidate)?;
+        self.findings[index] = candidate;
+        Ok(())
     }
+
+    pub fn set_finding_tag(
+        &mut self,
+        id: &FindingId,
+        tag: FindingTag,
+        draft: Option<&str>,
+    ) -> Result<(), String> {
+        if self.is_in_pending_post(id) {
+            return Err(format!(
+                "finding {id}: cannot re-tag while a review post is pending verification"
+            ));
+        }
+        let index = self
+            .findings
+            .iter()
+            .position(|finding| finding.id == *id)
+            .ok_or_else(|| format!("finding {id}: not found"))?;
+        let mut candidate = self.findings[index].clone();
+        candidate.set_tag(tag, draft)?;
+        self.check_replacement_budget(index, &candidate)?;
+        self.findings[index] = candidate;
+        Ok(())
+    }
+
+    pub fn toggle_finding_skipped(&mut self, id: &FindingId) -> Result<bool, String> {
+        if self.is_in_pending_post(id) {
+            return Err(format!(
+                "finding {id}: cannot change skipped state while a review post is pending verification"
+            ));
+        }
+        let index = self
+            .findings
+            .iter()
+            .position(|finding| finding.id == *id)
+            .ok_or_else(|| format!("finding {id}: not found"))?;
+        self.findings[index].toggle_skipped()
+    }
+
+    fn check_replacement_budget(
+        &self,
+        replace_index: usize,
+        replacement: &ReviewFinding,
+    ) -> Result<(), String> {
+        let mut total_text_bytes = self
+            .summary
+            .as_ref()
+            .map_or(0, |summary| summary.as_str().len());
+        for (idx, finding) in self.findings.iter().enumerate() {
+            let bytes = if idx == replace_index {
+                replacement.text_bytes()
+            } else {
+                finding.text_bytes()
+            };
+            total_text_bytes = total_text_bytes.saturating_add(bytes);
+            if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
+                return Err(format!(
+                    "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn postable_comments(&self) -> impl Iterator<Item = &ReviewFinding> {
+        self.findings.iter().filter(|finding| finding.is_postable())
+    }
+
+    #[must_use]
+    pub fn postable_digest(&self) -> ReportDigest {
+        let mut hasher = Sha256::new();
+        hasher.update_field(self.head_sha.as_str().as_bytes());
+        for finding in self.postable_comments() {
+            let body = finding
+                .comment_body()
+                .expect("every postable finding is a comment with a body");
+            hasher.update_field(finding.id().as_str().as_bytes());
+            hasher.update_field(finding.path().as_str().as_bytes());
+            match finding.start_line() {
+                Some(start) => hasher.update_field(&start.get().to_be_bytes()),
+                None => hasher.update_field(&[]),
+            }
+            hasher.update_field(&finding.line().get().to_be_bytes());
+            hasher.update_field(finding.side().as_str().as_bytes());
+            hasher.update_field(body.as_str().as_bytes());
+        }
+        ReportDigest(hasher.finish_hex())
+    }
+
+    #[must_use]
+    pub fn comment_counts(&self) -> CommentCounts {
+        assert!(self.findings.len() <= FINDINGS_MAX);
+        let mut already_posted = 0u32;
+        let mut skipped = 0u32;
+        for finding in &self.findings {
+            let FindingDisposition::Comment { state, .. } = &finding.disposition else {
+                continue;
+            };
+            match state {
+                CommentState::Posted { .. } => already_posted += 1,
+                CommentState::Pending { skipped: true, .. } => skipped += 1,
+                CommentState::Pending { skipped: false, .. } => {}
+            }
+        }
+        let findings_count = u32::try_from(self.findings.len()).expect("FINDINGS_MAX fits u32");
+        assert!(already_posted + skipped <= findings_count);
+        CommentCounts {
+            already_posted,
+            skipped,
+        }
+    }
+
+    pub fn set_comment_skipped(&mut self, id: &FindingId, skipped: bool) -> Result<(), String> {
+        if self.is_in_pending_post(id) {
+            return Err(format!(
+                "finding {:?} is part of a pending review post and cannot change skipped state",
+                id.as_str()
+            ));
+        }
+        let finding = self
+            .findings
+            .iter_mut()
+            .find(|finding| finding.id() == id)
+            .ok_or_else(|| format!("unknown finding id {:?}", id.as_str()))?;
+        finding.set_skipped(skipped)
+    }
+
+    pub fn begin_post(&mut self, finding_ids: Vec<FindingId>) -> Result<(), String> {
+        if self.pending_post.is_some() {
+            return Err(
+                "a previous review post is still pending verification on GitHub".to_owned(),
+            );
+        }
+        let pending = PendingPost::new(finding_ids)?;
+        for id in pending.finding_ids() {
+            let matched = self.findings.iter().find(|finding| finding.id() == id);
+            match matched {
+                Some(finding) if finding.is_postable() => {}
+                Some(_) => {
+                    return Err(format!(
+                        "finding {:?} is not an unposted comment",
+                        id.as_str()
+                    ));
+                }
+                None => {
+                    return Err(format!("unknown finding {:?}", id.as_str()));
+                }
+            }
+        }
+        self.pending_post = Some(pending);
+        Ok(())
+    }
+
+    pub fn clear_pending_post(&mut self) {
+        self.pending_post = None;
+    }
+
+    pub fn mark_posted(
+        &mut self,
+        posted_urls: &BTreeMap<FindingId, ReviewLink>,
+    ) -> Result<usize, String> {
+        if posted_urls.is_empty() {
+            return Err("posted_urls must not be empty".to_owned());
+        }
+        for finding in &self.findings {
+            if posted_urls.contains_key(finding.id()) && !finding.is_postable() {
+                return Err(format!(
+                    "finding {} cannot be marked posted in its current state",
+                    finding.id()
+                ));
+            }
+        }
+        self.pending_post = None;
+        let mut updated = 0usize;
+        for finding in &mut self.findings {
+            if let Some(link) = posted_urls.get(finding.id()) {
+                finding.mark_posted(link.clone())?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommentCounts {
+    pub already_posted: u32,
+    pub skipped: u32,
+}
+
+fn validate_report_parts(
+    summary: Option<&ReportSummary>,
+    findings: &[ReviewFinding],
+) -> Result<(), String> {
+    let mut total_text_bytes = summary.map_or(0, |text| text.as_str().len());
+    if findings.len() > FINDINGS_MAX {
+        return Err(format!(
+            "review lists {} findings, exceeding limit of {FINDINGS_MAX}",
+            findings.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for finding in findings {
+        if !seen.insert(finding.id.as_str()) {
+            return Err(format!("duplicate finding id {:?}", finding.id.as_str()));
+        }
+        total_text_bytes = total_text_bytes.saturating_add(finding.text_bytes());
+        if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
+            return Err(format!(
+                "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
+            ));
+        }
+    }
+    assert!(findings.len() <= FINDINGS_MAX);
+    assert!(total_text_bytes <= REPORT_TEXT_BYTES_TOTAL_MAX);
+    Ok(())
+}
+
+fn validate_path_component(field: &str, component: &str) -> Result<(), String> {
+    let mut parts = Path::new(component).components();
+    let single_normal = matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+        && !component.contains('/')
+        && !component.contains('\\');
+    if !single_normal {
+        return Err(format!(
+            "review folder {field} {component:?} is not a safe path component"
+        ));
+    }
+    Ok(())
+}
+
+pub fn pr_reviews_dir(state_dir: &Path, pr: &GitHubPullPage) -> Result<PathBuf, String> {
+    let owner = pr.repository().owner().to_ascii_lowercase();
+    let repo = pr.repository().name().to_ascii_lowercase();
+    let number = pr.number().get().to_string();
+    for (field, component) in [
+        ("owner", owner.as_str()),
+        ("repo", repo.as_str()),
+        ("number", number.as_str()),
+    ] {
+        validate_path_component(field, component)?;
+    }
+    let root = state_dir.join(REVIEWS_DIR);
+    let dir = root.join(owner).join(repo).join(number);
+    assert!(dir.starts_with(state_dir));
+    assert!(dir.starts_with(&root));
+    Ok(dir)
 }
 
 pub fn review_dir(
@@ -981,32 +1866,529 @@ pub fn review_dir(
     pr: &GitHubPullPage,
     head_sha: &GitOid,
 ) -> Result<PathBuf, String> {
-    let owner = pr.repository().owner().to_ascii_lowercase();
-    let repo = pr.repository().name().to_ascii_lowercase();
-    let number = pr.number().get().to_string();
+    let pr_dir = pr_reviews_dir(state_dir, pr)?;
     let sha = head_sha.as_str();
-    for (field, component) in [
-        ("owner", owner.as_str()),
-        ("repo", repo.as_str()),
-        ("number", number.as_str()),
-        ("head_sha", sha),
-    ] {
-        let mut parts = Path::new(component).components();
-        let single_normal = matches!(parts.next(), Some(Component::Normal(_)))
-            && parts.next().is_none()
-            && !component.contains('/')
-            && !component.contains('\\');
-        if !single_normal {
-            return Err(format!(
-                "review folder {field} {component:?} is not a safe path component"
-            ));
+    validate_path_component("head_sha", sha)?;
+    let dir = pr_dir.join(sha);
+    assert!(dir.starts_with(state_dir));
+    assert!(dir.starts_with(&pr_dir));
+    Ok(dir)
+}
+
+#[must_use]
+pub fn extract_findings_summary(markdown: &str) -> Option<String> {
+    let (bounded_input, _) = clamp_utf8(markdown, MARKDOWN_BYTES_MAX);
+    let mut lines = bounded_input.lines().take(SUMMARY_LINES_MAX).peekable();
+    while let Some(line) = lines.peek() {
+        if line.trim().is_empty() {
+            lines.next();
+        } else {
+            break;
         }
     }
-    let root = state_dir.join(REVIEWS_DIR);
-    let dir = root.join(owner).join(repo).join(number).join(sha);
-    assert!(dir.starts_with(state_dir));
-    assert!(dir.starts_with(&root));
-    Ok(dir)
+    if let Some(first) = lines.peek() {
+        let trimmed = first.trim();
+        if trimmed.starts_with("# ") || is_summary_heading(trimmed) {
+            lines.next();
+        }
+    }
+    while let Some(line) = lines.peek() {
+        if line.trim().is_empty() {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(first) = lines.peek()
+        && is_summary_heading(first.trim())
+    {
+        lines.next();
+    }
+
+    let mut summary_lines: Vec<String> = Vec::new();
+    let mut accumulated_bytes = 0usize;
+    let mut saw_text = false;
+    let mut saw_blank_after_text = false;
+    let mut in_fence: Option<(char, usize)> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if let Some((fence_char, fence_len)) = in_fence {
+            if is_closing_fence(trimmed, fence_char, fence_len) {
+                in_fence = None;
+            }
+        } else if let Some(fence) = opening_fence(trimmed) {
+            in_fence = Some(fence);
+        } else {
+            if trimmed.starts_with('#') {
+                break;
+            }
+            if is_horizontal_rule(trimmed) {
+                break;
+            }
+            if is_list_item(trimmed) && (!saw_text || saw_blank_after_text) {
+                break;
+            }
+        }
+        if trimmed.is_empty() && in_fence.is_none() {
+            if saw_text {
+                saw_blank_after_text = true;
+                summary_lines.push(String::new());
+                accumulated_bytes = accumulated_bytes.saturating_add(1);
+            }
+            continue;
+        }
+        saw_text = true;
+        saw_blank_after_text = false;
+        let line_clean: String = line
+            .trim_end()
+            .chars()
+            .map(|ch| {
+                if ch.is_control() && ch != '\t' {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        accumulated_bytes = accumulated_bytes.saturating_add(line_clean.len().saturating_add(1));
+        summary_lines.push(line_clean);
+        if accumulated_bytes >= PR_SUMMARY_BYTES_MAX {
+            break;
+        }
+    }
+    while summary_lines.last().is_some_and(String::is_empty) {
+        summary_lines.pop();
+    }
+    let joined = summary_lines.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (bounded, _) = clamp_utf8(trimmed, PR_SUMMARY_BYTES_MAX);
+    assert_ne!(bounded, "");
+    assert!(bounded.len() <= PR_SUMMARY_BYTES_MAX);
+    Some(bounded.to_owned())
+}
+
+fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&ch| ch == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&ch| ch == fence_char).count();
+    count >= min_len && trimmed[count * fence_char.len_utf8()..].trim().is_empty()
+}
+
+fn is_summary_heading(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("## ") else {
+        return false;
+    };
+    let lower = rest.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "summary" | "pr summary" | "pull request summary" | "overview" | "what this pr does"
+    )
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let dashes = trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.contains("---");
+    let stars = trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***");
+    dashes || stars
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && trimmed.as_bytes()[digits..].starts_with(b". ")
+}
+
+#[must_use]
+pub fn clamp_utf8(text: &str, bytes_max: usize) -> (&str, bool) {
+    if text.len() <= bytes_max {
+        return (text, false);
+    }
+    let end = text.floor_char_boundary(bytes_max);
+    assert!(end <= bytes_max);
+    assert!(text.is_char_boundary(end));
+    (&text[..end], true)
+}
+
+#[must_use]
+pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>) -> String {
+    assert!(report.findings.len() <= FINDINGS_MAX);
+    let mut markdown = String::with_capacity(256 + report.findings.len() * 192);
+    markdown.push_str("# Review Findings\n\n");
+    let summary = pr_summary
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| report.summary_str().map(str::trim));
+    if let Some(summary) = summary {
+        markdown.push_str(summary);
+        markdown.push_str("\n\n");
+    }
+
+    for tag in FindingTag::ALL {
+        writeln!(markdown, "## {}\n", tag.section_heading())
+            .expect("writing to String is infallible");
+        let mut wrote_any = false;
+        for finding in report
+            .findings
+            .iter()
+            .filter(|finding| finding.tag() == tag)
+        {
+            wrote_any = true;
+            let mut flags = String::new();
+            if finding.is_edited() {
+                flags.push_str(" [edited]");
+            }
+            if finding.is_skipped() {
+                flags.push_str(" [skipped]");
+            }
+            if finding.is_posted() {
+                flags.push_str(" [posted]");
+            }
+            writeln!(
+                markdown,
+                "- **`{}`** (`{}`, {}, `{}`){} — {}",
+                finding.id,
+                finding.location_label(),
+                finding.side,
+                finding.skill,
+                flags,
+                finding.summary.as_str().trim(),
+            )
+            .expect("writing to String is infallible");
+            if let Some(body) = finding.body_str() {
+                for line in body.lines() {
+                    if line.is_empty() {
+                        markdown.push_str("  >\n");
+                    } else {
+                        writeln!(markdown, "  > {line}").expect("writing to String is infallible");
+                    }
+                }
+            }
+            if let Some(url) = finding.posted_url() {
+                writeln!(markdown, "  - Posted: {url}").expect("writing to String is infallible");
+            }
+        }
+        if !wrote_any {
+            markdown.push_str("_None._\n");
+        }
+        markdown.push('\n');
+    }
+    markdown
+}
+
+pub fn preserve_edited_findings(
+    previous: &ReviewReport,
+    incoming: &mut ReviewReport,
+) -> Result<bool, String> {
+    assert!(previous.findings.len() <= FINDINGS_MAX);
+    assert!(incoming.findings.len() <= FINDINGS_MAX);
+
+    let mut merged = incoming.findings.clone();
+    let mut changed = false;
+    let mut matched_incoming = BTreeSet::new();
+    let mut matched_previous = BTreeSet::new();
+    let mut append = Vec::new();
+
+    for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
+        if !previous_finding.is_user_curated() {
+            continue;
+        }
+        if let Some(target_index) = merged.iter().enumerate().find_map(|(idx, candidate)| {
+            (!matched_incoming.contains(&idx)
+                && candidate.id == previous_finding.id
+                && same_finding_location(candidate, previous_finding))
+            .then_some(idx)
+        }) {
+            assert!(matched_incoming.insert(target_index));
+            assert!(matched_previous.insert(previous_index));
+            if merge_preserved_finding(previous_finding, &mut merged[target_index]) {
+                changed = true;
+            }
+        }
+    }
+
+    for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
+        if matched_previous.contains(&previous_index) || !previous_finding.is_posted() {
+            continue;
+        }
+        if let Some(target_index) = merged.iter().enumerate().find_map(|(idx, candidate)| {
+            (!matched_incoming.contains(&idx)
+                && candidate.id == previous_finding.id
+                && same_finding_file(candidate, previous_finding))
+            .then_some(idx)
+        }) {
+            assert!(matched_incoming.insert(target_index));
+            assert!(matched_previous.insert(previous_index));
+            if merge_preserved_finding(previous_finding, &mut merged[target_index]) {
+                changed = true;
+            }
+            assert!(merged[target_index].is_posted());
+        }
+    }
+
+    for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
+        if matched_previous.contains(&previous_index) || !previous_finding.is_user_curated() {
+            continue;
+        }
+        let target_index = merged.iter().enumerate().find_map(|(idx, candidate)| {
+            (!matched_incoming.contains(&idx) && same_finding_location(candidate, previous_finding))
+                .then_some(idx)
+        });
+
+        if let Some(idx) = target_index {
+            assert!(matched_incoming.insert(idx));
+            if merge_preserved_finding(previous_finding, &mut merged[idx]) {
+                changed = true;
+            }
+        } else {
+            append.push(previous_finding.clone());
+        }
+    }
+
+    let mut existing_ids: BTreeSet<String> = merged
+        .iter()
+        .map(|finding| finding.id.as_str().to_owned())
+        .collect();
+
+    for mut kept in append {
+        if merged.len() >= FINDINGS_MAX {
+            return Err(format!(
+                "preserving curated findings exceeds limit of {FINDINGS_MAX} findings"
+            ));
+        }
+        if existing_ids.contains(kept.id.as_str()) {
+            let mut reassigned = None;
+            for suffix in 2u32..=(FINDING_ID_DEDUPE_ATTEMPTS_MAX + 1) {
+                let suffix_str = format!("-{suffix}");
+                let prefix_bytes_max = FINDING_ID_BYTES_MAX.saturating_sub(suffix_str.len());
+                let (prefix, _) = clamp_utf8(kept.id.as_str(), prefix_bytes_max);
+                let candidate = format!("{}{suffix_str}", prefix.trim_end());
+                if !existing_ids.contains(&candidate)
+                    && let Ok(id) = FindingId::parse(&candidate)
+                {
+                    reassigned = Some(id);
+                    break;
+                }
+            }
+            let Some(id) = reassigned else {
+                return Err(format!(
+                    "finding {}: could not assign unique id while preserving edits",
+                    kept.id
+                ));
+            };
+            kept.id = id;
+        }
+        assert!(existing_ids.insert(kept.id.as_str().to_owned()));
+        merged.push(kept);
+        changed = true;
+    }
+    validate_report_parts(incoming.summary.as_ref(), &merged)?;
+    incoming.findings = merged;
+    assert!(incoming.findings.len() <= FINDINGS_MAX);
+    Ok(changed)
+}
+
+fn same_finding_location(left: &ReviewFinding, right: &ReviewFinding) -> bool {
+    same_finding_file(left, right) && left.lines.line() == right.lines.line()
+}
+
+fn same_finding_file(left: &ReviewFinding, right: &ReviewFinding) -> bool {
+    left.path == right.path && left.side == right.side
+}
+
+fn merge_preserved_finding(previous: &ReviewFinding, target: &mut ReviewFinding) -> bool {
+    if previous.is_posted() {
+        let mut changed = false;
+        if target.lines != previous.lines {
+            target.lines = previous.lines;
+            changed = true;
+        }
+        if target.disposition != previous.disposition {
+            target.disposition = previous.disposition.clone();
+            changed = true;
+        }
+        return changed;
+    }
+    if previous.is_edited() {
+        if target.disposition != previous.disposition {
+            target.disposition = previous.disposition.clone();
+            return true;
+        }
+        return false;
+    }
+    if previous.is_skipped() && !target.is_skipped() {
+        match &mut target.disposition {
+            FindingDisposition::Comment {
+                state: CommentState::Pending { skipped, .. },
+                ..
+            }
+            | FindingDisposition::FollowUp { skipped, .. }
+            | FindingDisposition::Drop { skipped, .. } => {
+                *skipped = true;
+                return true;
+            }
+            FindingDisposition::Comment {
+                state: CommentState::Posted { .. },
+                ..
+            } => {}
+        }
+    }
+    false
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    const INIT: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Sha256 {
+        Sha256 {
+            state: Sha256::INIT,
+            buffer: [0; 64],
+            buffer_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update_field(&mut self, bytes: &[u8]) {
+        let len = u64::try_from(bytes.len()).expect("usize fits u64");
+        self.update(&len.to_be_bytes());
+        self.update(bytes);
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(input.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
+            self.buffer_len += take;
+            input = &input[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+            self.buffer_len = input.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut schedule = [0u32; 64];
+        for (slot, chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = schedule[i - 15].rotate_right(7)
+                ^ schedule[i - 15].rotate_right(18)
+                ^ (schedule[i - 15] >> 3);
+            let s1 = schedule[i - 2].rotate_right(17)
+                ^ schedule[i - 2].rotate_right(19)
+                ^ (schedule[i - 2] >> 10);
+            schedule[i] = schedule[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(schedule[i - 7])
+                .wrapping_add(s1);
+        }
+        let [
+            mut v0,
+            mut v1,
+            mut v2,
+            mut v3,
+            mut v4,
+            mut v5,
+            mut v6,
+            mut v7,
+        ] = self.state;
+        for (&round_k, &word) in Sha256::K.iter().zip(&schedule) {
+            let s1 = v4.rotate_right(6) ^ v4.rotate_right(11) ^ v4.rotate_right(25);
+            let ch = (v4 & v5) ^ ((!v4) & v6);
+            let temp1 = v7
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(round_k)
+                .wrapping_add(word);
+            let s0 = v0.rotate_right(2) ^ v0.rotate_right(13) ^ v0.rotate_right(22);
+            let maj = (v0 & v1) ^ (v0 & v2) ^ (v1 & v2);
+            let temp2 = s0.wrapping_add(maj);
+
+            v7 = v6;
+            v6 = v5;
+            v5 = v4;
+            v4 = v3.wrapping_add(temp1);
+            v3 = v2;
+            v2 = v1;
+            v1 = v0;
+            v0 = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in self.state.iter_mut().zip([v0, v1, v2, v3, v4, v5, v6, v7]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buffer_len > 56 {
+            let pad = [0u8; 64];
+            let rem = 64 - self.buffer_len;
+            self.update(&pad[..rem]);
+        }
+        let pad = [0u8; 56];
+        let rem = 56 - self.buffer_len;
+        self.update(&pad[..rem]);
+        self.update(&bit_len.to_be_bytes());
+        assert_eq!(self.buffer_len, 0);
+
+        let mut out = String::with_capacity(REPORT_DIGEST_HEX_LEN);
+        for word in self.state {
+            let _ = write!(out, "{word:08x}");
+        }
+        assert_eq!(out.len(), REPORT_DIGEST_HEX_LEN);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1060,6 +2442,7 @@ mod tests {
     fn parses_valid_review_report_and_canonicalizes_skills() {
         let report = ReviewReport::parse(&valid_json()).unwrap();
         assert_eq!(report.head_sha().as_str(), SHA_A);
+        assert_eq!(report.revision(), 0);
         assert_eq!(report.findings().len(), 3);
         assert_eq!(report.findings()[0].tag(), FindingTag::Comment);
         assert_eq!(report.findings()[0].skill(), FindingSkill::ThermoNuclear);
@@ -1074,48 +2457,32 @@ mod tests {
         let other = GitOid::parse(SHA_B).unwrap();
         assert!(report.validate_for_head(&other).is_err());
 
-        let encoded = report.to_json_pretty().unwrap();
+        let encoded = serde_json::to_string_pretty(&report).unwrap();
         let round_tripped = ReviewReport::parse(&encoded).unwrap();
         assert_eq!(round_tripped, report);
     }
 
     #[test]
-    fn rejects_invalid_review_reports_including_via_direct_serde() {
+    fn rejects_invalid_review_reports_and_illegal_lifecycle_states() {
         let missing_body = format!(
             r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug"}}]}}"#
         );
         assert!(ReviewReport::parse(&missing_body).is_err());
-        assert!(serde_json::from_str::<ReviewReport>(&missing_body).is_err());
 
-        let blank_follow_up_body = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"follow-up","skill":"illegal-states","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"   "}}]}}"#
+        let empty_non_comment_body = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"drop","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"dup","body":"   "}}]}}"#
         );
-        assert!(ReviewReport::parse(&blank_follow_up_body).is_err());
+        assert!(ReviewReport::parse(&empty_non_comment_body).is_err());
 
-        let bare_https_posted = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"fix?","posted_url":"https://"}}]}}"#
+        let posted_drop = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"drop","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"dup","posted_url":"https://github.com/o/r/pull/1#r1"}}]}}"#
         );
-        assert!(ReviewReport::parse(&bare_https_posted).is_err());
+        assert!(ReviewReport::parse(&posted_drop).is_err());
 
-        let dropped_with_posted = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"drop","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"dup","posted_url":"https://github.com/a/b/pull/1#discussion_r1"}}]}}"#
+        let posted_and_skipped = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"fix?","skipped":true,"posted_url":"https://github.com/o/r/pull/1#r1"}}]}}"#
         );
-        assert!(ReviewReport::parse(&dropped_with_posted).is_err());
-
-        let dropped_skipped = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"drop","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"dup","skipped":true}}]}}"#
-        );
-        assert!(ReviewReport::parse(&dropped_skipped).is_err());
-
-        let dropped_edited = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"drop","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"dup","edited":true}}]}}"#
-        );
-        assert!(ReviewReport::parse(&dropped_edited).is_err());
-
-        let skipped_with_posted = format!(
-            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"fix?","skipped":true,"posted_url":"https://github.com/a/b/pull/1#discussion_r1"}}]}}"#
-        );
-        assert!(ReviewReport::parse(&skipped_with_posted).is_err());
+        assert!(ReviewReport::parse(&posted_and_skipped).is_err());
 
         let dup_id = format!(
             r#"{{"head_sha":"{SHA_A}","findings":[
@@ -1124,7 +2491,6 @@ mod tests {
             ]}}"#
         );
         assert!(ReviewReport::parse(&dup_id).is_err());
-        assert!(serde_json::from_str::<ReviewReport>(&dup_id).is_err());
 
         let traversal = format!(
             r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"drop","skill":"thermo-nuclear","path":"../etc/passwd","line":1,"side":"RIGHT","summary":"a"}}]}}"#
@@ -1143,22 +2509,518 @@ mod tests {
 
         let extra = format!(r#"{{"head_sha":"{SHA_A}","findings":[],"unexpected":1}}"#);
         assert!(ReviewReport::parse(&extra).is_err());
+
+        assert!(serde_json::from_str::<ReviewReport>(&missing_body).is_err());
+        assert!(serde_json::from_str::<ReviewReport>(&dup_id).is_err());
     }
 
     #[test]
     fn builds_review_dir_under_state_folder() {
         let pr = GitHubPullPage::parse("https://github.com/lorenzolfm/lune/pull/1085").unwrap();
-        let mixed = GitHubPullPage::parse("https://github.com/LorenzoLFM/Lune/pull/1085").unwrap();
         let sha = GitOid::parse(SHA_A).unwrap();
         let dir = review_dir(Path::new("/state/lune"), &pr, &sha).unwrap();
         assert_eq!(
             dir,
             PathBuf::from(format!("/state/lune/reviews/lorenzolfm/lune/1085/{SHA_A}"))
         );
+
+        let mixed_case =
+            GitHubPullPage::parse("https://github.com/LorenzoLFM/Lune/pull/1085").unwrap();
+        let mixed_dir = review_dir(Path::new("/state/lune"), &mixed_case, &sha).unwrap();
+        assert_eq!(mixed_dir, dir);
+    }
+
+    #[test]
+    fn editing_and_retagging_mark_finding_edited_and_protect_posted_comments() {
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        let f1 = FindingId::parse("f1").unwrap();
+        let f3 = FindingId::parse("f3").unwrap();
+        assert!(!report.finding(&f1).unwrap().is_edited());
+        assert!(report.edit_finding_draft(&f1, "   \n ").is_err());
+        report.edit_finding_draft(&f1, "line 1\nline 2").unwrap();
+        assert!(report.finding(&f1).unwrap().is_edited());
         assert_eq!(
-            review_dir(Path::new("/state/lune"), &mixed, &sha).unwrap(),
-            dir,
-            "mixed-case GitHub owner/repo must map to the same lowercase review directory"
+            report.finding(&f1).unwrap().body_str(),
+            Some("line 1\nline 2")
         );
+
+        assert_eq!(report.finding(&f3).unwrap().tag(), FindingTag::Drop);
+        assert!(report.finding(&f3).unwrap().body().is_none());
+        assert!(
+            report
+                .set_finding_tag(&f3, FindingTag::Comment, None)
+                .is_err()
+        );
+        report
+            .set_finding_tag(&f3, FindingTag::Comment, Some("actually worth mentioning?"))
+            .unwrap();
+        assert_eq!(report.finding(&f3).unwrap().tag(), FindingTag::Comment);
+        assert!(report.finding(&f3).unwrap().is_edited());
+        assert_eq!(
+            report.finding(&f3).unwrap().body_str(),
+            Some("actually worth mentioning?")
+        );
+
+        report
+            .set_finding_tag(&f1, FindingTag::FollowUp, None)
+            .unwrap();
+        assert_eq!(report.finding(&f1).unwrap().tag(), FindingTag::FollowUp);
+        assert!(report.toggle_finding_skipped(&f1).unwrap());
+        assert!(report.finding(&f1).unwrap().is_skipped());
+        assert!(report.validate().is_ok());
+
+        let posted_json = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"p1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"fix?","posted_url":"https://github.com/o/r/pull/1#r1"}}]}}"#
+        );
+        let mut posted = ReviewReport::parse(&posted_json).unwrap();
+        let p1 = FindingId::parse("p1").unwrap();
+        assert!(posted.edit_finding_draft(&p1, "new text").is_err());
+        assert!(posted.set_finding_tag(&p1, FindingTag::Drop, None).is_err());
+        assert!(posted.toggle_finding_skipped(&p1).is_err());
+    }
+
+    #[test]
+    fn renders_findings_markdown_and_round_trips_pr_summary() {
+        let mut report = ReviewReport::parse(&valid_json()).unwrap();
+        let f1 = FindingId::parse("f1").unwrap();
+        report
+            .edit_finding_draft(&f1, "first line\nsecond line")
+            .unwrap();
+        report.toggle_finding_skipped(&f1).unwrap();
+
+        let summary = "Adds retry backoff to the client.\nKeeps jitter bounded.";
+        let md = render_findings_markdown(&report, Some(summary));
+        assert!(md.contains("## Comments"));
+        assert!(md.contains("## Follow-ups"));
+        assert!(md.contains("## Dropped"));
+        assert!(md.contains("[edited] [skipped]"));
+        assert!(md.contains("  > first line\n  > second line"));
+        assert_eq!(extract_findings_summary(&md).as_deref(), Some(summary));
+
+        let custom =
+            "# PR #42 Findings\n\n## Summary\nFixes a race in shutdown.\n\n## Comments\n- item\n";
+        assert_eq!(
+            extract_findings_summary(custom).as_deref(),
+            Some("Fixes a race in shutdown.")
+        );
+    }
+
+    #[test]
+    fn preserves_edited_skipped_and_posted_findings_across_later_triage_run() {
+        let prev_json = format!(
+            r#"{{
+  "head_sha": "{SHA_A}",
+  "summary": "Adds retry backoff.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/client.rs",
+      "line": 42,
+      "side": "RIGHT",
+      "summary": "overflow",
+      "body": "my hand-written draft",
+      "edited": true
+    }},
+    {{
+      "id": "f2",
+      "tag": "comment",
+      "skill": "illegal-states",
+      "path": "src/config.rs",
+      "line": 18,
+      "side": "RIGHT",
+      "summary": "already posted",
+      "body": "posted comment",
+      "posted_url": "https://github.com/o/r/pull/1#r1"
+    }},
+    {{
+      "id": "f3",
+      "tag": "drop",
+      "skill": "both",
+      "path": "src/old.rs",
+      "line": 9,
+      "side": "LEFT",
+      "summary": "skipped by user",
+      "skipped": true
+    }}
+  ]
+}}"#
+        );
+        let previous = ReviewReport::parse(&prev_json).unwrap();
+        let incoming_json = format!(
+            r#"{{
+  "head_sha": "{SHA_A}",
+  "summary": "Adds retry backoff.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/client.rs",
+      "line": 42,
+      "side": "RIGHT",
+      "summary": "overflow",
+      "body": "agent rewrote this"
+    }}
+  ]
+}}"#
+        );
+        let mut incoming = ReviewReport::parse(&incoming_json).unwrap();
+
+        assert!(preserve_edited_findings(&previous, &mut incoming).unwrap());
+        let f1 = FindingId::parse("f1").unwrap();
+        let f2 = FindingId::parse("f2").unwrap();
+        let f3 = FindingId::parse("f3").unwrap();
+        assert_eq!(
+            incoming.finding(&f1).unwrap().body_str(),
+            Some("my hand-written draft")
+        );
+        assert!(incoming.finding(&f1).unwrap().is_edited());
+        assert_eq!(
+            incoming
+                .finding(&f2)
+                .unwrap()
+                .posted_url()
+                .map(ReviewLink::as_str),
+            Some("https://github.com/o/r/pull/1#r1")
+        );
+        assert!(incoming.finding(&f3).unwrap().is_skipped());
+        assert!(incoming.validate().is_ok());
+    }
+
+    #[test]
+    fn a_posted_finding_the_rerun_moved_a_line_stays_posted_and_is_not_postable_again() {
+        let previous = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":7,"side":"RIGHT","summary":"bug","body":"fix?","posted_url":"https://github.com/o/r/pull/1#r1"}}]}}"#
+        ))
+        .unwrap();
+        let mut incoming = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":8,"side":"RIGHT","summary":"bug","body":"fix?"}}]}}"#
+        ))
+        .unwrap();
+
+        assert!(preserve_edited_findings(&previous, &mut incoming).unwrap());
+
+        assert_eq!(incoming.findings().len(), 1);
+        let kept = &incoming.findings()[0];
+        assert!(kept.is_posted());
+        assert!(!kept.is_postable());
+        assert_eq!(kept.lines.line().get(), 7);
+        assert!(incoming.validate().is_ok());
+
+        let mut other_file = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"b.rs","line":8,"side":"RIGHT","summary":"bug","body":"fix?"}}]}}"#
+        ))
+        .unwrap();
+        assert!(preserve_edited_findings(&previous, &mut other_file).unwrap());
+        assert_eq!(other_file.findings().len(), 2);
+        assert!(other_file.findings()[0].is_postable());
+        assert!(other_file.findings()[1].is_posted());
+    }
+
+    #[test]
+    fn preserve_edited_findings_matches_location_safely_and_handles_max_len_id_collisions() {
+        let prev_json = format!(
+            r#"{{
+  "head_sha": "{SHA_A}",
+  "findings": [
+    {{
+      "id": "old-id",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/client.rs",
+      "line": 42,
+      "side": "RIGHT",
+      "summary": "a",
+      "body": "edited via old-id",
+      "edited": true
+    }},
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/other.rs",
+      "line": 10,
+      "side": "RIGHT",
+      "summary": "b",
+      "body": "edited via exact f1",
+      "edited": true
+    }}
+  ]
+}}"#
+        );
+        let previous = ReviewReport::parse(&prev_json).unwrap();
+        let incoming_json = format!(
+            r#"{{
+  "head_sha": "{SHA_A}",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/client.rs",
+      "line": 42,
+      "side": "RIGHT",
+      "summary": "a",
+      "body": "agent draft"
+    }}
+  ]
+}}"#
+        );
+        let mut incoming = ReviewReport::parse(&incoming_json).unwrap();
+        assert!(preserve_edited_findings(&previous, &mut incoming).unwrap());
+        let f1 = FindingId::parse("f1").unwrap();
+        let f1_deduped = FindingId::parse("f1-2").unwrap();
+        assert_eq!(incoming.findings().len(), 2);
+        assert_eq!(
+            incoming.finding(&f1).unwrap().path().as_str(),
+            "src/client.rs"
+        );
+        assert_eq!(
+            incoming.finding(&f1).unwrap().body_str(),
+            Some("edited via old-id")
+        );
+        assert_eq!(
+            incoming.finding(&f1_deduped).unwrap().path().as_str(),
+            "src/other.rs"
+        );
+        assert_eq!(
+            incoming.finding(&f1_deduped).unwrap().body_str(),
+            Some("edited via exact f1")
+        );
+
+        let max_id = "x".repeat(FINDING_ID_BYTES_MAX);
+        let prev_max_json = format!(
+            r#"{{
+  "head_sha": "{SHA_A}",
+  "findings": [
+    {{
+      "id": "{max_id}",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/client.rs",
+      "line": 99,
+      "side": "RIGHT",
+      "summary": "a",
+      "body": "kept edited",
+      "edited": true
+    }}
+  ]
+}}"#
+        );
+        let prev_max = ReviewReport::parse(&prev_max_json).unwrap();
+        let mut inc_max = ReviewReport::parse(&prev_max_json).unwrap();
+        assert!(!preserve_edited_findings(&prev_max, &mut inc_max).unwrap());
+
+        let prev_two_json = format!(
+            r#"{{
+  "head_sha": "{SHA_A}",
+  "findings": [
+    {{
+      "id": "{max_id}",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/client.rs",
+      "line": 42,
+      "side": "RIGHT",
+      "summary": "a",
+      "body": "kept edited",
+      "edited": true
+    }}
+  ]
+}}"#
+        );
+        let prev_one = ReviewReport::parse(&prev_two_json).unwrap();
+        let inc_same_id_diff_line = format!(
+            r#"{{
+  "head_sha": "{SHA_A}",
+  "findings": [
+    {{
+      "id": "{max_id}",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/client.rs",
+      "line": 99,
+      "side": "RIGHT",
+      "summary": "a",
+      "body": "incoming"
+    }}
+  ]
+}}"#
+        );
+        let mut inc_same = ReviewReport::parse(&inc_same_id_diff_line).unwrap();
+        assert!(preserve_edited_findings(&prev_one, &mut inc_same).unwrap());
+        assert_eq!(inc_same.findings().len(), 2);
+        assert_eq!(
+            inc_same
+                .finding(&FindingId::parse(&max_id).unwrap())
+                .unwrap()
+                .body_str(),
+            Some("incoming")
+        );
+        assert_eq!(
+            inc_same.findings()[1].id().as_str().len(),
+            FINDING_ID_BYTES_MAX
+        );
+        assert!(inc_same.findings()[1].id().as_str().ends_with("-2"));
+        assert_eq!(inc_same.findings()[1].body_str(), Some("kept edited"));
+        assert!(inc_same.validate().is_ok());
+
+        let mut prev_other = ReviewReport::parse(&prev_two_json).unwrap();
+        let mut second = prev_other.findings[0].clone();
+        second.id =
+            FindingId::parse(&format!("{}y", "x".repeat(FINDING_ID_BYTES_MAX - 1))).unwrap();
+        second.lines = LineRange::single(NonZeroU32::new(88).unwrap());
+        prev_other.findings.push(second);
+        let mut inc_collide = ReviewReport::parse(&inc_same_id_diff_line).unwrap();
+        assert!(preserve_edited_findings(&prev_other, &mut inc_collide).unwrap());
+        assert_eq!(inc_collide.findings().len(), 3);
+        assert!(inc_collide.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_skill_summary_posted_url_and_total_payload() {
+        assert!(FindingSkill::parse("//////both").is_err());
+        assert!(FindingSkill::parse(&"a".repeat(FINDING_ID_BYTES_MAX + 1)).is_err());
+        assert_eq!(FindingSkill::parse("/both").unwrap(), FindingSkill::Both);
+
+        assert!(FindingSummary::parse("line1\nline2").is_err());
+        assert!(FindingBody::parse("bad\x1b[31mred").is_err());
+        assert!(ReportSummary::parse("bad\x07bell").is_err());
+        assert!(ReviewLink::parse("https://").is_err());
+        assert!(ReviewLink::parse("https:///path").is_err());
+        assert!(ReviewLink::parse("https://?foo").is_err());
+        assert!(ReviewLink::parse("https://@evil.com").is_err());
+        assert!(
+            ReviewLink::parse("https://evil.example/acme/widget/pull/42#discussion_r1").is_err()
+        );
+        assert!(ReviewLink::parse("https://github.com/o/r/pull/1(x)").is_err());
+        assert!(ReviewLink::parse("https://github.com/o/r/pull/1#r1").is_ok());
+        assert!(
+            ReviewReport::parse(&format!(
+                r#"{{"head_sha":"{SHA_A}","findings":[],"pending_post":{{"finding_ids":["f1"]}}}}"#
+            ))
+            .is_err()
+        );
+
+        let head = GitOid::parse(SHA_A).unwrap();
+        let chunk = FindingBody::parse(&"a".repeat(FINDING_BODY_BYTES_MAX)).unwrap();
+        let needed = REPORT_TEXT_BYTES_TOTAL_MAX / FINDING_BODY_BYTES_MAX + 2;
+        let mut findings = Vec::new();
+        for index in 0..needed {
+            findings.push(ReviewFinding::new(
+                FindingId::parse(&format!("f{index}")).unwrap(),
+                FindingSkill::ThermoNuclear,
+                ReviewPath::parse("src/lib.rs").unwrap(),
+                LineRange::single(NonZeroU32::new(1).unwrap()),
+                DiffSide::Right,
+                FindingSummary::parse("summary").unwrap(),
+                FindingDisposition::Comment {
+                    draft: chunk.clone(),
+                    state: CommentState::Pending {
+                        edited: false,
+                        skipped: false,
+                    },
+                },
+            ));
+        }
+        assert!(ReviewReport::new(head, None, findings).is_err());
+    }
+
+    #[test]
+    fn extract_findings_summary_caps_output_at_utf8_boundary_and_handles_fences() {
+        let mut huge = String::from("# Review Findings\n\n");
+        let line = "é".repeat(500);
+        for _ in 0..40 {
+            huge.push_str(&line);
+            huge.push('\n');
+        }
+        let summary = extract_findings_summary(&huge).unwrap();
+        assert!(summary.len() <= PR_SUMMARY_BYTES_MAX);
+
+        let with_fence = "# Review Findings\n\nAdds check:\n```bash\n# comment inside fence\necho ok\n```\n\n## Comments\n- f1\n";
+        let extracted = extract_findings_summary(with_fence).unwrap();
+        assert!(extracted.contains("# comment inside fence"), "{extracted}");
+        assert!(!extracted.contains("## Comments"), "{extracted}");
+
+        let with_esc = "# Review Findings\n\nClean\x1b]52;c;abc\x07summary.\n";
+        let clean = extract_findings_summary(with_esc).unwrap();
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+    }
+
+    #[test]
+    fn sha256_matches_standard_test_vectors() {
+        assert_eq!(
+            Sha256::new().finish_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut abc = Sha256::new();
+        abc.update(b"abc");
+        assert_eq!(
+            abc.finish_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn digest_changes_when_postable_comment_body_changes() {
+        let a = ReviewReport::parse(&valid_json()).unwrap();
+        let edited = valid_json().replace("saturating_mul", "checked_mul");
+        let b = ReviewReport::parse(&edited).unwrap();
+        assert_ne!(a.postable_digest(), b.postable_digest());
+    }
+
+    #[test]
+    fn review_link_handles_case_and_www_drift_and_rejects_path_traversal() {
+        let lower = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let www = GitHubPullPage::parse("https://www.github.com/Acme/Widget/pull/42").unwrap();
+        assert_eq!(lower, www);
+        assert_eq!(www.url(), "https://github.com/Acme/Widget/pull/42");
+
+        let canonical_link = ReviewLink::parse_for_pull(
+            "https://github.com/Acme/Widget/pull/42#pullrequestreview-99",
+            &lower,
+        )
+        .unwrap();
+        assert!(canonical_link.belongs_to(&lower));
+        assert!(canonical_link.belongs_to(&www));
+
+        let bad_links = [
+            "https://github.com/acme/widget/pull/42/../../../../settings/tokens",
+            "https://github.com/acme/widget/pull/42/files",
+            "https://github.com/acme/widget/pull/42#",
+            "https://github.com/acme/widget/pull/0042#discussion_r1",
+        ];
+        for raw in bad_links {
+            assert!(
+                ReviewLink::parse(raw).is_err(),
+                "expected invalid review link to be rejected: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_control_chars_and_holds_a_pending_post_finding() {
+        assert!(FindingSummary::parse("bad\x1b[31mred").is_err());
+        assert!(FindingSummary::parse("two\nlines").is_err());
+        assert!(FindingBody::parse("bad\x1b[31mred").is_err());
+        assert!(FindingBody::parse("two\nlines\tok").is_ok());
+
+        assert!(serde_json::from_str::<PendingPost>(r#"{"finding_ids":[]}"#).is_err());
+        assert!(serde_json::from_str::<PendingPost>(r#"{"finding_ids":["f1","f1"]}"#).is_err());
+
+        let mut next = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/brand_new.rs","line":99,"side":"RIGHT","summary":"new bug","body":"new body"}}]}}"#
+        ))
+        .unwrap();
+        let f1 = FindingId::parse("f1").unwrap();
+        next.begin_post(vec![f1.clone()]).unwrap();
+        assert!(
+            next.set_comment_skipped(&f1, true).is_err(),
+            "cannot skip finding while in pending_post"
+        );
+        assert!(next.mark_posted(&BTreeMap::new()).is_err());
     }
 }

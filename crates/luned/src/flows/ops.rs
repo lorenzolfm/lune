@@ -18,14 +18,19 @@ use lune_domain::flows::{
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
-    CONTEXT_FILE, FINDING_PATH_BYTES_MAX, FINDINGS_FILE, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewReport, THERMO_NUCLEAR_FILE,
+    CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
+    FINDINGS_MAX, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewReport,
+    THERMO_NUCLEAR_FILE,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, State};
 use lune_protocol::said::Said;
 use serde::Deserialize;
 
+use super::review_store;
+
 use crate::checks::{self, Failing, Log};
+use crate::flows::store;
 use crate::git::{self, Common, ShortBranch};
 use crate::github::{self, PullLookup, Pulled};
 use crate::links;
@@ -71,7 +76,9 @@ const REVIEW_CONTEXT_WORST_CASE_BYTES: usize = REVIEW_CONTEXT_OVERHEAD_BYTES_MAX
     + REVIEW_COMMENTS_MAX
         * (FINDING_PATH_BYTES_MAX + REVIEW_META_BYTES_MAX * 2 + REVIEW_COMMENT_BODY_BYTES_MAX + 96)
     + REVIEW_DIFF_INLINE_BYTES_MAX
-    + 3 * REVIEW_ERROR_BYTES_MAX;
+    + 3 * REVIEW_ERROR_BYTES_MAX
+    + FINDINGS_MAX
+        * (FINDING_ID_BYTES_MAX + FINDING_PATH_BYTES_MAX + 3 * REVIEW_COMMENT_BODY_BYTES_MAX + 160);
 
 const _: () = assert!(REVIEW_START_GH_LIMIT.as_secs() > 0);
 const _: () = assert!(REVIEW_START_GH_LIMIT.as_secs() <= github::LIMIT.as_secs());
@@ -181,9 +188,9 @@ const CONTINUE_AUDIT_PR_PROMPT: &str = "Your previous run stopped because it hit
 
 const CONTINUE_TRIAGE_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
     limit. Continue from where you left off: finish triaging the findings and write both \
-    `findings.md` and valid `review.json` in the review folder. The review is saved for the user \
-    to read before anything reaches the PR, so leave repository files untouched and do not \
-    commit, push, or post to GitHub.";
+    `findings.incoming.md` and valid `review.incoming.json` in the review folder. The review is \
+    saved for the user to read before anything reaches the PR, so leave repository files \
+    untouched and do not commit, push, or post to GitHub.";
 
 const MERGE_RACE_MARKERS: [&str; 6] = [
     "base branch was modified",
@@ -280,6 +287,7 @@ pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhPrHead {
+    #[serde(with = "lune_domain::flows::git_oid")]
     head_ref_oid: GitOid,
 }
 
@@ -738,10 +746,17 @@ fn prepare_triage_stage(
     inputs: ReviewAuditOutcomes,
 ) -> Result<String, String> {
     let context = fetch_review_context(dir, review);
-    let context_md = render_triage_context(review, &context);
+    let curated = review_store::read_curated_findings(review_dir)?;
+    let context_md = render_triage_context(review, &context, &curated);
     let context_path = review_dir.join(CONTEXT_FILE);
-    write_file_atomic(&context_path, &context_md)?;
-    Ok(render_triage_prompt(harness, review, review_dir, inputs))
+    store::write_file_atomic(&context_path, context_md.as_bytes())?;
+    Ok(render_triage_prompt(
+        harness,
+        review,
+        review_dir,
+        inputs,
+        !curated.is_empty(),
+    ))
 }
 
 fn audit_outcome_label(outcome: AuditOutcome, present_on_disk: bool) -> &'static str {
@@ -753,7 +768,11 @@ fn audit_outcome_label(outcome: AuditOutcome, present_on_disk: bool) -> &'static
     }
 }
 
-fn render_triage_context(review: &ReviewContext, context: &ReviewPullContext) -> String {
+fn render_triage_context(
+    review: &ReviewContext,
+    context: &ReviewPullContext,
+    curated: &[ReviewFinding],
+) -> String {
     if let Ok(comments) = &context.inline_comments {
         assert!(comments.len() <= REVIEW_COMMENTS_MAX);
     }
@@ -944,10 +963,33 @@ fn render_triage_context(review: &ReviewContext, context: &ReviewPullContext) ->
     }
     let _ = writeln!(out, "{UNTRUSTED_PR_CLOSE_TAG}");
 
+    if !curated.is_empty() {
+        out.push_str(
+            "\n## Hand-edited findings to preserve\n\
+             The user already edited or marked the findings below by hand. \
+             Do NOT overwrite their `tag`, `body`, `skipped`, `posted_url`, or `edited: true` flag:\n",
+        );
+        for finding in curated {
+            let body_preview = finding.body_str().map_or("", |text| {
+                clamp_utf8(text.trim(), REVIEW_COMMENT_BODY_BYTES_MAX).0
+            });
+            let _ = writeln!(
+                out,
+                "- id={} location={} [{}] tag={} edited={} skipped={} body={body_preview:?}",
+                finding.id(),
+                finding.location_label(),
+                finding.side(),
+                finding.tag(),
+                finding.is_edited(),
+                finding.is_skipped(),
+            );
+        }
+    }
+
     let (clamped, was_clamped) = clamp_utf8(&out, MARKDOWN_BYTES_MAX);
     if was_clamped {
         let mut bounded = clamped.to_owned();
-        let suffix = format!("\n[truncated]\n{UNTRUSTED_PR_CLOSE_TAG}\n");
+        let suffix = "\n[truncated]\n";
         let keep = MARKDOWN_BYTES_MAX.saturating_sub(suffix.len());
         let (prefix, _) = clamp_utf8(&bounded, keep);
         bounded = format!("{prefix}{suffix}");
@@ -963,13 +1005,14 @@ fn render_triage_prompt(
     review: &ReviewContext,
     review_dir: &Path,
     inputs: ReviewAuditOutcomes,
+    has_curated: bool,
 ) -> String {
     let my_voice = spelled_skill(harness, "my-voice");
     let illegal_path = review_dir.join(ILLEGAL_STATES_FILE);
     let thermo_path = review_dir.join(THERMO_NUCLEAR_FILE);
     let context_path = review_dir.join(CONTEXT_FILE);
-    let findings_path = review_dir.join(FINDINGS_FILE);
-    let json_path = review_dir.join(REVIEW_JSON_FILE);
+    let findings_path = review_dir.join(FINDINGS_INCOMING_FILE);
+    let json_path = review_dir.join(REVIEW_INCOMING_JSON_FILE);
 
     let mut prompt = String::new();
     let _ = writeln!(
@@ -1065,11 +1108,17 @@ fn render_triage_prompt(
          - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
          - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
          - `body` is required and non-empty for every `comment` finding; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
-         - Omit `skipped`, `edited`, and `posted_url` when writing initial triage findings.\n\
+         - Optional boolean fields `edited` and `skipped` and optional `posted_url` may be present on previously hand-edited findings; preserve them.\n\
          - If there are zero findings, write `\"findings\": []`.",
         review.head_sha(),
         review.head_sha()
     );
+
+    if has_curated {
+        prompt.push_str(
+            "\nNote: `context.md` lists hand-edited findings from a prior review at the end; preserve them verbatim.\n",
+        );
+    }
 
     assert!(
         prompt.len() <= TRIAGE_PROMPT_ARGV_BYTES_MAX,
@@ -1092,14 +1141,42 @@ pub fn clear_review_artifact(review_dir: &Path, artifact: ReviewArtifact) -> Res
     remove_if_exists(&review_dir.join(artifact.file_name()))
 }
 
-pub fn clear_review_stage_outputs(review_dir: &Path, stage: ReviewStage) -> Result<(), String> {
+fn lock_review_dir_for_flow(review_dir: &Path) -> Result<File, String> {
+    store::lock_review_dir(review_dir).map_err(|error| match error {
+        store::ReviewLockError::MissingDir(why) | store::ReviewLockError::Io(why) => why,
+        store::ReviewLockError::Busy => {
+            "this commit's review folder is busy: a post or a findings edit holds it".to_owned()
+        }
+    })
+}
+
+pub fn prepare_fresh_review_stage(
+    review_dir: &Path,
+    stage: ReviewStage,
+    review: &ReviewContext,
+) -> Result<(), String> {
     assert!(!review_dir.as_os_str().is_empty());
+    fs::create_dir_all(review_dir).map_err(|error| format!("{}: {error}", review_dir.display()))?;
+    let _lock = lock_review_dir_for_flow(review_dir)?;
     match stage {
         ReviewStage::Audit(artifact) => clear_review_artifact(review_dir, artifact),
         ReviewStage::Triage => {
+            let json_path = review_dir.join(REVIEW_JSON_FILE);
+            if let Ok(Some(raw)) = store::read_bounded_nofollow(&json_path, REVIEW_JSON_BYTES_MAX)
+                && let Ok(report) = ReviewReport::parse(&raw)
+                && report
+                    .validate_for_pull(review.pr(), review.head_sha())
+                    .is_ok()
+                && report.pending_post().is_some()
+            {
+                return Err(crate::review_post::pending_post_message(
+                    review.pr(),
+                    review.head_sha(),
+                ));
+            }
             remove_if_exists(&review_dir.join(CONTEXT_FILE))?;
-            remove_if_exists(&review_dir.join(FINDINGS_FILE))?;
-            remove_if_exists(&review_dir.join(REVIEW_JSON_FILE))
+            remove_if_exists(&review_dir.join(FINDINGS_INCOMING_FILE))?;
+            remove_if_exists(&review_dir.join(REVIEW_INCOMING_JSON_FILE))
         }
     }
 }
@@ -1191,7 +1268,7 @@ pub fn check_review_audit(
     assert!(!review_dir.as_os_str().is_empty());
     check_review_worktree_unmodified(dir, expected_head)?;
     let target = review_dir.join(artifact.file_name());
-    match read_text_bounded(&target, MARKDOWN_BYTES_MAX) {
+    match store::read_bounded_nofollow(&target, MARKDOWN_BYTES_MAX) {
         Ok(Some(existing)) if !existing.trim().is_empty() => {
             assert!(existing.len() <= MARKDOWN_BYTES_MAX);
             return Ok(());
@@ -1221,7 +1298,7 @@ pub fn check_review_audit(
     }
     if !combined.trim().is_empty() {
         assert!(combined.len() <= MARKDOWN_BYTES_MAX);
-        write_file_atomic(&target, &combined).map_err(StageGateFailure::Failed)?;
+        store::write_file_atomic(&target, combined.as_bytes()).map_err(StageGateFailure::Failed)?;
         return Ok(());
     }
     Err(StageGateFailure::Failed(format!(
@@ -1233,39 +1310,12 @@ pub fn check_review_audit(
 pub fn check_review_triage(
     dir: &Dir,
     review_dir: &Path,
-    expected_head: &GitOid,
+    review: &ReviewContext,
 ) -> Result<(), StageGateFailure> {
     assert!(!review_dir.as_os_str().is_empty());
-    check_review_worktree_unmodified(dir, expected_head)?;
-    let findings_path = review_dir.join(FINDINGS_FILE);
-    match read_text_bounded(&findings_path, MARKDOWN_BYTES_MAX) {
-        Ok(Some(text)) if !text.trim().is_empty() => {
-            assert!(text.len() <= MARKDOWN_BYTES_MAX);
-        }
-        Ok(Some(_) | None) => {
-            return Err(StageGateFailure::Failed(format!(
-                "{FINDINGS_FILE} was not written or is empty"
-            )));
-        }
-        Err(why) => return Err(StageGateFailure::Failed(why)),
-    }
-
-    let json_path = review_dir.join(REVIEW_JSON_FILE);
-    let raw = match read_text_bounded(&json_path, REVIEW_JSON_BYTES_MAX) {
-        Ok(Some(text)) => text,
-        Ok(None) => {
-            return Err(StageGateFailure::Failed(format!(
-                "{REVIEW_JSON_FILE} was not written"
-            )));
-        }
-        Err(why) => return Err(StageGateFailure::Failed(why)),
-    };
-    let report = ReviewReport::parse(&raw).map_err(StageGateFailure::Failed)?;
-    report
-        .validate_for_head(expected_head)
-        .map_err(StageGateFailure::Failed)?;
-    assert_eq!(report.head_sha(), expected_head);
-    Ok(())
+    check_review_worktree_unmodified(dir, review.head_sha())?;
+    review_store::commit_triage_staging_for_pull(review_dir, Some(review.pr()), review.head_sha())
+        .map_err(StageGateFailure::Failed)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2904,27 +2954,106 @@ mod tests {
         let review_dir = dir.path().join("review");
         fs::create_dir_all(&review_dir).unwrap();
         let other = GitOid::parse(&"b".repeat(40)).unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let ctx = ReviewContext::new(pr, head.clone());
 
-        assert!(check_review_triage(&worktree, &review_dir, &head).is_err());
+        assert!(check_review_triage(&worktree, &review_dir, &ctx).is_err());
 
-        std::fs::write(review_dir.join(FINDINGS_FILE), "# Summary\nAll good.\n").unwrap();
-        assert!(check_review_triage(&worktree, &review_dir, &head).is_err());
+        std::fs::write(
+            review_dir.join(FINDINGS_INCOMING_FILE),
+            "# Summary\nAll good.\n",
+        )
+        .unwrap();
+        assert!(check_review_triage(&worktree, &review_dir, &ctx).is_err());
 
         let wrong_head = format!(r#"{{"head_sha":"{other}","findings":[]}}"#);
-        std::fs::write(review_dir.join(REVIEW_JSON_FILE), wrong_head).unwrap();
-        assert!(check_review_triage(&worktree, &review_dir, &head).is_err());
+        std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), wrong_head).unwrap();
+        assert!(check_review_triage(&worktree, &review_dir, &ctx).is_err());
 
         let valid = format!(
             r#"{{"head_sha":"{head}","summary":"Small fix","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":"checked_add?"}}]}}"#
         );
-        std::fs::write(review_dir.join(REVIEW_JSON_FILE), valid).unwrap();
-        assert_eq!(check_review_triage(&worktree, &review_dir, &head), Ok(()));
+        std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), &valid).unwrap();
+        assert_eq!(check_review_triage(&worktree, &review_dir, &ctx), Ok(()));
 
+        let prior_json = format!(
+            r#"{{"head_sha":"{head}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":"checked_add?","posted_url":"https://github.com/acme/widget/pull/42#discussion_r1"}}]}}"#
+        );
+        std::fs::write(review_dir.join(REVIEW_JSON_FILE), &prior_json).unwrap();
+        prepare_fresh_review_stage(&review_dir, ReviewStage::Triage, &ctx).unwrap();
+        assert!(
+            review_dir.join(REVIEW_JSON_FILE).exists(),
+            "live review.json stays intact until staged triage output is committed"
+        );
+        assert!(!review_dir.join(FINDINGS_INCOMING_FILE).exists());
+        assert!(!review_dir.join(REVIEW_INCOMING_JSON_FILE).exists());
+
+        prepare_fresh_review_stage(&review_dir, ReviewStage::Triage, &ctx).unwrap();
+        std::fs::write(review_dir.join(FINDINGS_INCOMING_FILE), "# Fresh summary\n").unwrap();
+        std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), &valid).unwrap();
+        assert_eq!(check_review_triage(&worktree, &review_dir, &ctx), Ok(()));
+        let merged = ReviewReport::parse(
+            &std::fs::read_to_string(review_dir.join(REVIEW_JSON_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.findings()[0]
+                .posted_url()
+                .map(lune_domain::reviews::ReviewLink::url),
+            Some("https://github.com/acme/widget/pull/42#discussion_r1")
+        );
+
+        let with_pending = format!(
+            r#"{{"head_sha":"{head}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":"checked_add?"}}],"pending_post":{{"finding_ids":["f1"]}}}}"#
+        );
+        std::fs::write(review_dir.join(REVIEW_JSON_FILE), &with_pending).unwrap();
+        assert!(
+            prepare_fresh_review_stage(&review_dir, ReviewStage::Triage, &ctx).is_err(),
+            "prepare_fresh_review_stage refuses to overwrite pending_post"
+        );
+        std::fs::write(review_dir.join(FINDINGS_INCOMING_FILE), "# Fresh summary\n").unwrap();
+        std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), &valid).unwrap();
+        assert!(
+            check_review_triage(&worktree, &review_dir, &ctx).is_err(),
+            "commit_triage_staging refuses to overwrite pending_post"
+        );
+        std::fs::write(review_dir.join(REVIEW_JSON_FILE), &valid).unwrap();
+        std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), &with_pending).unwrap();
+        assert!(
+            check_review_triage(&worktree, &review_dir, &ctx).is_err(),
+            "triage output setting pending_post is rejected"
+        );
+
+        std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), &valid).unwrap();
         fs::write(worktree.as_path().join("edited.txt"), "dirty\n").unwrap();
-        let dirty_err = check_review_triage(&worktree, &review_dir, &head).unwrap_err();
+        let dirty_err = check_review_triage(&worktree, &review_dir, &ctx).unwrap_err();
         assert!(
             matches!(dirty_err, StageGateFailure::Failed(ref why) if why.contains("uncommitted changes")),
             "{dirty_err:?}"
+        );
+    }
+
+    #[test]
+    fn review_stage_reads_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (worktree, head) = init_clean_git_repo(dir.path());
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        let review_dir = dir.path().join("review");
+        std::fs::create_dir_all(&review_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, review_dir.join(ILLEGAL_STATES_FILE)).unwrap();
+
+        let err = check_review_audit(
+            &worktree,
+            &head,
+            &review_dir,
+            ReviewArtifact::IllegalStates,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StageGateFailure::Failed(ref why) if why.contains("symlink")),
+            "expected symlink refusal, got {err:?}"
         );
     }
 
@@ -3021,7 +3150,7 @@ mod tests {
             }),
             live_head_sha: Some(moved_sha),
         };
-        let context_md = render_triage_context(&review, &context);
+        let context_md = render_triage_context(&review, &context, &[]);
         assert!(
             context_md.len() <= MARKDOWN_BYTES_MAX,
             "{}",
@@ -3047,7 +3176,8 @@ mod tests {
         let review_dir = Path::new(
             "/state/lune/reviews/acme/widget/42/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         );
-        let prompt = render_triage_prompt(FlowHarness::ClaudeCode, &review, review_dir, inputs);
+        let prompt =
+            render_triage_prompt(FlowHarness::ClaudeCode, &review, review_dir, inputs, false);
         assert!(
             prompt.len() <= TRIAGE_PROMPT_ARGV_BYTES_MAX,
             "compact triage prompt must stay well under Linux MAX_ARG_STRLEN: {}",
@@ -3085,7 +3215,8 @@ mod tests {
             inputs,
         )
         .unwrap();
-        let triage_prompt = render_triage_prompt(FlowHarness::Pi, &review, &review_dir, inputs);
+        let triage_prompt =
+            render_triage_prompt(FlowHarness::Pi, &review, &review_dir, inputs, false);
         let continue_audit = continue_stage_prompt(
             &UnattendedStage::Review {
                 review: review.clone(),
@@ -3151,22 +3282,30 @@ mod tests {
     }
 
     #[test]
-    fn clear_review_stage_outputs_removes_stale_files() {
+    fn prepare_fresh_review_stage_removes_stale_files() {
         let dir = tempfile::tempdir().unwrap();
         let illegal = dir.path().join("illegal-states.md");
         let thermo = dir.path().join("thermo-nuclear.md");
         let context = dir.path().join("context.md");
         let findings = dir.path().join("findings.md");
         let review_json = dir.path().join("review.json");
+        let findings_incoming = dir.path().join(FINDINGS_INCOMING_FILE);
+        let review_incoming = dir.path().join(REVIEW_INCOMING_JSON_FILE);
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let ctx = ReviewContext::new(pr, head);
         fs::write(&illegal, "stale illegal").unwrap();
         fs::write(&thermo, "stale thermo").unwrap();
         fs::write(&context, "stale context").unwrap();
-        fs::write(&findings, "stale findings").unwrap();
+        fs::write(&findings, "curated findings").unwrap();
         fs::write(&review_json, "{}").unwrap();
+        fs::write(&findings_incoming, "stale incoming findings").unwrap();
+        fs::write(&review_incoming, "{}").unwrap();
 
-        clear_review_stage_outputs(
+        prepare_fresh_review_stage(
             dir.path(),
             ReviewStage::Audit(ReviewArtifact::IllegalStates),
+            &ctx,
         )
         .unwrap();
         assert!(!illegal.exists());
@@ -3174,12 +3313,16 @@ mod tests {
         assert!(context.exists());
         assert!(findings.exists());
         assert!(review_json.exists());
+        assert!(findings_incoming.exists());
+        assert!(review_incoming.exists());
 
-        clear_review_stage_outputs(dir.path(), ReviewStage::Triage).unwrap();
+        prepare_fresh_review_stage(dir.path(), ReviewStage::Triage, &ctx).unwrap();
         assert!(thermo.exists());
         assert!(!context.exists());
-        assert!(!findings.exists());
-        assert!(!review_json.exists());
+        assert!(findings.exists());
+        assert!(review_json.exists());
+        assert!(!findings_incoming.exists());
+        assert!(!review_incoming.exists());
     }
 
     #[test]
@@ -3579,5 +3722,83 @@ mod tests {
             !max_argv.words()[1].contains(long_pr.url()),
             "falls back to omitting long PR URL when the full command line would exceed LINE_BYTES_MAX"
         );
+    }
+
+    #[test]
+    fn check_review_triage_preserves_hand_edited_findings_across_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        let (worktree, head) = init_clean_git_repo(dir.path());
+        let review_dir = dir.path().join("review");
+        fs::create_dir_all(&review_dir).unwrap();
+
+        let edited_prev = format!(
+            r#"{{
+  "head_sha": "{head}",
+  "summary": "Adds widget",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 7,
+      "side": "RIGHT",
+      "summary": "overflow",
+      "body": "hand-edited draft that must survive",
+      "edited": true
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(
+            review_dir.join(lune_domain::reviews::REVIEW_JSON_FILE),
+            edited_prev,
+        )
+        .unwrap();
+
+        let overwritten = format!(
+            r#"{{
+  "head_sha": "{head}",
+  "summary": "Adds widget",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 7,
+      "side": "RIGHT",
+      "summary": "overflow",
+      "body": "triage agent overwrote this"
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(
+            review_dir.join(FINDINGS_INCOMING_FILE),
+            "# Review Findings\n\nAdds widget.\n\n## Comments\n- f1\n",
+        )
+        .unwrap();
+        std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), overwritten).unwrap();
+
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let ctx = ReviewContext::new(pr, head.clone());
+        assert_eq!(check_review_triage(&worktree, &review_dir, &ctx), Ok(()));
+        assert!(!review_dir.join(FINDINGS_INCOMING_FILE).exists());
+        assert!(!review_dir.join(REVIEW_INCOMING_JSON_FILE).exists());
+
+        let persisted = lune_domain::reviews::ReviewReport::parse(
+            &std::fs::read_to_string(review_dir.join(lune_domain::reviews::REVIEW_JSON_FILE))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            persisted.findings()[0].body_str(),
+            Some("hand-edited draft that must survive")
+        );
+        assert!(persisted.findings()[0].is_edited());
+        let md =
+            std::fs::read_to_string(review_dir.join(lune_domain::reviews::FINDINGS_FILE)).unwrap();
+        assert!(md.contains("hand-edited draft that must survive"));
     }
 }

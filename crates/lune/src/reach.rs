@@ -37,6 +37,10 @@ use luned::repositories::{
     CloneFolder, Found, FoundGitHub, GITHUB_LIST_PATIENCE, GITHUB_REPOSITORIES_MAX,
     GitHubRepository, REPOSITORIES_MAX, Repository,
 };
+use luned::review_post::{
+    self, InspectedReviewPost, Inspection as ReviewPostInspection, PostOutcome,
+    Submission as ReviewPostSubmission, Unposted as ReviewUnposted,
+};
 use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
@@ -450,6 +454,88 @@ impl Luned {
         })?;
         ReviewLink::of_answer(submission.page(), &answer)
             .map_err(|why| Unposted::InDoubt(told_by(self.on.destination(), &why)))
+    }
+
+    pub fn inspect_review_post(
+        &mut self,
+        inspection: &ReviewPostInspection,
+        wanted: &Wanted,
+    ) -> Option<Result<InspectedReviewPost, String>> {
+        if !wanted.still() {
+            return None;
+        }
+        let page = inspection.page().clone();
+        let request = inspection.asked(self.asked_on());
+        let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
+        self.tasks.block_on(async move {
+            let mut given_up = pin!(wanted.given_up());
+            let mut answer = {
+                let ask = daemon.inspect_review_post(patience, request);
+                let mut ask = pin!(ask);
+                let opened = std::future::poll_fn(|cx| {
+                    if given_up.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    if let Poll::Ready(done) = ask.as_mut().poll(cx) {
+                        return Poll::Ready(Some(done));
+                    }
+                    Poll::Pending
+                })
+                .await?;
+                match opened {
+                    Ok(answer) => answer,
+                    Err(unasked) => return Some(Err(unasked.said(on))),
+                }
+            };
+            let deadline = tokio::time::Instant::now() + review_post::INSPECTING;
+            let mut until = pin!(tokio::time::sleep_until(deadline));
+            let mut next = pin!(answer.message());
+            let said = std::future::poll_fn(|cx| {
+                if given_up.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                if until.as_mut().poll(cx).is_ready() {
+                    let why = format!(
+                        "luned said nothing for {}s",
+                        review_post::INSPECTING.as_secs()
+                    );
+                    return Poll::Ready(Some(Err(told_by(on, &why))));
+                }
+                if let Poll::Ready(message) = next.as_mut().poll(cx) {
+                    return Poll::Ready(Some(match message {
+                        Ok(Some(inspected)) => InspectedReviewPost::of(page.clone(), &inspected)
+                            .map_err(|why| told_by(on, &why)),
+                        Ok(None) => Err(told_by(on, "luned's answer ended with nothing in it")),
+                        Err(status) => Err(said_by(on, &status)),
+                    }));
+                }
+                Poll::Pending
+            })
+            .await?;
+            Some(said)
+        })
+    }
+
+    pub fn post_review_comments(
+        &mut self,
+        submission: &ReviewPostSubmission,
+    ) -> Result<PostOutcome, ReviewUnposted> {
+        let request = submission.asked(self.asked_on());
+        let answer = self.answer_or_code(review_post::POSTING, |daemon, patience| async move {
+            daemon.post_review_comments(patience, request).await
+        });
+        let answer = answer.map_err(|error| match error {
+            AnswerError::Refused(why) => ReviewUnposted::Refused(why),
+            AnswerError::Asked(why, code) => ReviewUnposted::of(why, Some(code)),
+            AnswerError::InDoubt(why) => ReviewUnposted::InDoubt(why),
+        })?;
+        PostOutcome::of(
+            submission.page().clone(),
+            submission.reviewed_head().clone(),
+            submission.head_policy(),
+            answer,
+        )
+        .map_err(|why| ReviewUnposted::InDoubt(told_by(self.on.destination(), &why)))
     }
 
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {

@@ -19,6 +19,7 @@ use crate::projects::Failed;
 use crate::rebases::Unrebased;
 use crate::remote::{self, Destination};
 use crate::repositories::CloneError;
+use crate::review_post::Unposted as ReviewUnposted;
 use crate::{client, daemon};
 
 #[derive(Debug)]
@@ -47,6 +48,7 @@ pub(crate) enum DaemonError {
     Unrebased(Unrebased),
     Unfiled(Unfiled),
     Unposted(Unposted),
+    ReviewUnposted(ReviewUnposted),
     Unanswered(Unanswered),
     Flows(flows::Unreached),
     Hardware(hardware::Unread),
@@ -80,6 +82,7 @@ impl DaemonError {
             | DaemonError::Unrebased(Unrebased::Refused(_))
             | DaemonError::Unfiled(Unfiled::Refused(_))
             | DaemonError::Unposted(Unposted::Refused(_))
+            | DaemonError::ReviewUnposted(ReviewUnposted::Refused(_))
             | DaemonError::Unanswered(Unanswered::Refused(_))
             | DaemonError::Relay(Unrelayed::Socket(_)) => ErrorCode::FailedPrecondition,
 
@@ -102,6 +105,7 @@ impl DaemonError {
             | DaemonError::Unrebased(Unrebased::InDoubt(_))
             | DaemonError::Unfiled(Unfiled::InDoubt(_))
             | DaemonError::Unposted(Unposted::InDoubt(_))
+            | DaemonError::ReviewUnposted(ReviewUnposted::InDoubt(_))
             | DaemonError::Unanswered(Unanswered::Changed) => ErrorCode::Aborted,
 
             DaemonError::Core(CoreError::TooManyQuestions | CoreError::TooManyWatchers)
@@ -180,6 +184,7 @@ impl fmt::Display for DaemonError {
             DaemonError::Unrebased(error) => write!(f, "{error}"),
             DaemonError::Unfiled(error) => write!(f, "{error}"),
             DaemonError::Unposted(error) => write!(f, "{error}"),
+            DaemonError::ReviewUnposted(error) => write!(f, "{error}"),
             DaemonError::Unanswered(error) => write!(f, "{error}"),
             DaemonError::Flows(error) => write!(f, "{error}"),
             DaemonError::Hardware(error) => write!(f, "{error}"),
@@ -702,6 +707,7 @@ daemon_error_from! {
     Unrebased => Unrebased,
     Unfiled => Unfiled,
     Unposted => Unposted,
+    ReviewUnposted => ReviewUnposted,
     Unanswered => Unanswered,
     flows::Unreached => Flows,
     hardware::Unread => Hardware,
@@ -1427,6 +1433,23 @@ mod tests {
                 Some(posted_in_doubt.code())
             ),
             Unposted::InDoubt("cut off".to_owned())
+        );
+
+        let posted_refused = Status::from(ReviewUnposted::Refused("no permission".to_owned()));
+        assert_eq!(
+            ReviewUnposted::of(
+                posted_refused.message().to_owned(),
+                Some(posted_refused.code())
+            ),
+            ReviewUnposted::Refused("no permission".to_owned())
+        );
+        let posted_in_doubt = Status::from(ReviewUnposted::InDoubt("timed out".to_owned()));
+        assert_eq!(
+            ReviewUnposted::of(
+                posted_in_doubt.message().to_owned(),
+                Some(posted_in_doubt.code())
+            ),
+            ReviewUnposted::InDoubt("timed out".to_owned())
         );
 
         let pruned_refused = [

@@ -92,6 +92,7 @@ use crate::prune;
 use crate::pull::{
     Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, WorkFrom, Worked,
 };
+use crate::review::ReviewCommand;
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
@@ -2472,6 +2473,7 @@ pub enum Asked {
         worktree: WorktreeId,
         view: Option<ViewKey>,
     },
+    ReviewCommand(ReviewCommand),
     DiffPanel {
         on: Machine,
         worktree: WorktreeId,
@@ -2564,6 +2566,11 @@ pub enum Asked {
     AckPull {
         on: Machine,
         page: checks::PullPage,
+        dir: Dir,
+    },
+    PostReviewComments {
+        on: Machine,
+        page: lune_protocol::github::GitHubPullPage,
         dir: Dir,
     },
     Ssh(Destination),
@@ -4539,6 +4546,15 @@ impl Sidebar {
     #[must_use]
     pub fn worktree_context(&self) -> Context {
         self.state().worktree_context()
+    }
+
+    #[must_use]
+    pub fn pull_request_for(
+        &self,
+        machine: &Machine,
+        dir: &Dir,
+    ) -> Option<lune_protocol::github::PullPage> {
+        self.state().pull_request_for(machine, dir)
     }
 
     #[must_use]
@@ -7796,6 +7812,22 @@ impl SidebarState {
         })
     }
 
+    #[must_use]
+    pub fn pull_request_for(
+        &self,
+        machine: &Machine,
+        dir: &Dir,
+    ) -> Option<lune_protocol::github::PullPage> {
+        self.seen(machine).and_then(|seen| {
+            seen.pull_requests
+                .iter()
+                .take(lune_protocol::github::PULL_REQUESTS_MAX)
+                .filter(|pr| pr.dir == dir.as_str())
+                .find_map(PullRequest::of_api)
+                .map(|pr| pr.page)
+        })
+    }
+
     fn ran_in(&self, machine: &Machine, session: &Listed, key: TerminalKey) -> Ran {
         self.terminal_of(machine, session, key)
             .map_or(Ran::Unhooked, |shown| ran(&shown.told))
@@ -8458,6 +8490,7 @@ impl SidebarState {
                 worktree,
                 view,
             },
+            Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
             Done::Arrange {
                 on,
@@ -8528,6 +8561,9 @@ impl SidebarState {
             Done::Forward => Asked::Forward,
             Done::FileIssue(on) => Asked::FileIssue { on },
             Done::AckPull { on, page, dir } => Asked::AckPull { on, page, dir },
+            Done::PostReviewComments { on, page, dir } => {
+                Asked::PostReviewComments { on, page, dir }
+            }
             Done::Ssh(destination) => Asked::Ssh(destination),
             Done::Forget(destination) => Asked::Forget(destination),
             Done::Quit => Asked::Quit,
@@ -18470,6 +18506,7 @@ mod tests {
                 " Move",
                 " Sidebar",
                 " Visual",
+                " Review",
                 " Commands",
                 " Pasted link",
                 " Anywhere"
