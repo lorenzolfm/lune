@@ -2273,10 +2273,17 @@ impl Layouts {
             Change::ForgetProject { project } => Some(*project),
             _ => None,
         };
+        let reordered = match &change {
+            Change::ReorderTerminals { worktree, .. } => Some(*worktree),
+            _ => None,
+        };
         let Some(opens) = change.opens() else {
             let made = self.store.change(change)?;
             if let Some(project) = forgot {
                 self.forget_closed_project(project);
+            }
+            if let Some(worktree) = reordered {
+                self.wake_shown_in(worktree);
             }
             return Ok(Changing::Done(Outcome::of_made(made)));
         };
@@ -5627,6 +5634,20 @@ impl Layouts {
         }
     }
 
+    fn wake_shown_in(&mut self, worktree: WorktreeId) {
+        let focuses: Vec<Option<ViewId>> = self
+            .clients
+            .values()
+            .filter_map(Client::showing)
+            .filter(|(shown, _)| *shown == worktree)
+            .map(|(_, focus)| focus)
+            .collect();
+        assert!(focuses.len() <= CLIENTS_MAX);
+        for focus in focuses {
+            self.wake_visible_in(worktree, focus);
+        }
+    }
+
     fn wake_visible_in(&mut self, worktree: WorktreeId, focus: Option<ViewId>) {
         let sleeping: Vec<TerminalViewId> = {
             let Some(projects) = self.store.projects() else {
@@ -8768,6 +8789,88 @@ mod tests {
             "stranded client navigating to a worktree must wake visible sleeping views"
         );
         assert!(layouts.awaiting.makes(first) || layouts.restore_round.contains(&first));
+    }
+
+    #[test]
+    fn terminals_reordered_into_a_tab_a_client_shows_wake() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let work_dir = scratch.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (dry_calls, _keep_calls) = Calls::dry();
+        layouts.calls = dry_calls;
+        layouts.store = projects::store_at(Ok(file), core);
+        layouts.sleep_store = SleepStore::in_memory();
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let [first, second, third] = [(); 3].map(|()| layouts.store.fresh_terminal().unwrap());
+        for (terminal, beside) in [
+            (first, BesideLaid::Largest),
+            (second, BesideLaid::Focused),
+            (third, BesideLaid::Tab),
+        ] {
+            let layout = layouts.layout(worktree).unwrap();
+            let focus = layout.last_focus();
+            let (placed, _) =
+                placement(layout, focus, beside, terminal.view(), UNSHOWN_SIZE).unwrap();
+            let view = View::Terminal(Terminal::new(terminal, home.clone(), Runs::Shell));
+            layouts
+                .changed(Change::Open {
+                    worktree,
+                    view,
+                    placed,
+                    size: UNSHOWN_SIZE,
+                })
+                .unwrap();
+        }
+        let (out, _rx) = answers::channel(8);
+        let client = layouts
+            .came(worktree, UNSHOWN_SIZE, None, false, None, out)
+            .unwrap();
+        layouts.focus(client, second.view()).unwrap();
+        layouts.awaiting.making.clear();
+        layouts.restore_round.clear();
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        layouts.sleep_store.insert(third.view(), asleep).unwrap();
+
+        let [first, second, third_view] = [first, second, third].map(|it| it.view());
+        let reorder = Change::ReorderTerminals {
+            worktree,
+            seen: vec![first, second, third_view],
+            terminals: vec![third_view, second, first],
+        };
+        assert!(layouts.changed_opening(reorder).is_ok());
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(second)))
+        );
+        assert!(
+            !layouts.sleep_store.contains(third_view)
+                && (layouts.awaiting.makes(third) || layouts.restore_round.contains(&third)),
+            "a terminal reordered into the tab a client shows wakes"
+        );
     }
 
     #[test]
