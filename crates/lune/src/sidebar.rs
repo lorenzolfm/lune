@@ -3554,11 +3554,13 @@ mod row_list {
             index.checked_sub(1).map(|above| &self.0[above])
         }
 
+        #[cfg(test)]
         pub(super) fn gap_at(&self, index: usize) -> usize {
             gap(&self.0[index], self.above(index))
         }
 
         pub(super) fn gap_below(&self, index: usize, above: Option<usize>) -> usize {
+            assert_ne!(above, Some(index), "a row is not above itself");
             gap(&self.0[index], above.map(|above| &self.0[above]))
         }
 
@@ -3567,7 +3569,7 @@ mod row_list {
         }
 
         pub(super) fn height_below(&self, index: usize, above: Option<usize>) -> usize {
-            height(&self.0[index], above.map(|above| &self.0[above]))
+            self.gap_below(index, above) + self.0[index].own()
         }
 
         pub(super) fn line_of(&self, index: usize) -> usize {
@@ -7578,24 +7580,23 @@ impl SidebarState {
         let rows = spans.rows();
         let from = rows.iter().position(|span| span.contains(&at))?;
         let lifted = rows[from].clone();
+        assert_eq!(at, lifted.start, "the grabbed row starts its span");
         if !over {
             return Some((spans, lifted));
         }
         let lines = |span: Range<usize>| self.rows.span_lines(span);
         let pointer = (top + usize::from(line)) as isize - HEADER as isize;
-        let grabbed =
-            lines(lifted.start..at) + self.rows.gap_at(at) - self.rows.gap_at(lifted.start);
         let mut above = rows[0].start.checked_sub(1);
         let mut end = self.rows.line_of(rows[0].start);
         let mut firsts = Vec::with_capacity(rows.len());
         for (index, span) in rows.iter().enumerate() {
             if index != from {
-                firsts.push(end + self.rows.gap_below(lifted.start, above) + grabbed);
+                firsts.push(end + self.rows.gap_below(lifted.start, above));
                 end += self.rows.height_below(span.start, above) + lines(span.start + 1..span.end);
                 above = Some(span.end - 1);
             }
         }
-        firsts.push(end + self.rows.gap_below(lifted.start, above) + grabbed);
+        firsts.push(end + self.rows.gap_below(lifted.start, above));
         assert_eq!(
             firsts.len(),
             rows.len(),
