@@ -3467,16 +3467,21 @@ mod row_list {
         }
     }
 
-    fn gap(row: &Row, at_top: bool) -> usize {
+    fn gap(row: &Row, above: Option<&Row>) -> usize {
         match row {
-            Row::Machine { .. } => usize::from(!at_top),
+            Row::Machine { .. } => usize::from(above.is_some()),
+            Row::Project { under, .. } if under.folded() && above.is_some_and(folded_project) => 0,
             Row::Project { .. } | Row::Making { .. } => 1,
             Row::Worktree { .. } | Row::View { .. } | Row::Sleeping { .. } => 0,
         }
     }
 
-    fn height(row: &Row, at_top: bool) -> usize {
-        gap(row, at_top) + row.own()
+    fn folded_project(row: &Row) -> bool {
+        matches!(row, Row::Project { under, .. } if under.folded())
+    }
+
+    fn height(row: &Row, above: Option<&Row>) -> usize {
+        gap(row, above) + row.own()
     }
 
     impl Rows {
@@ -3517,13 +3522,15 @@ mod row_list {
             }
             let count = order.map_or(self.0.len(), <[usize]>::len);
             let mut start = 0;
+            let mut above = None;
             (0..count).map(move |index| {
                 let at = order.map_or(index, |order| order[index]);
                 let row = &self.0[at];
                 let row_start = start;
-                let first = row_start + gap(row, index == 0);
+                let first = row_start + gap(row, above);
                 let end = first + row.own();
                 start = end;
+                above = Some(row);
                 PlacedRow {
                     index,
                     at,
@@ -3543,12 +3550,26 @@ mod row_list {
             self.placed_in(order).last().map_or(0, |placed| placed.end)
         }
 
+        fn above(&self, index: usize) -> Option<&Row> {
+            index.checked_sub(1).map(|above| &self.0[above])
+        }
+
+        #[cfg(test)]
         pub(super) fn gap_at(&self, index: usize) -> usize {
-            gap(&self.0[index], index == 0)
+            gap(&self.0[index], self.above(index))
+        }
+
+        pub(super) fn gap_below(&self, index: usize, above: Option<usize>) -> usize {
+            assert_ne!(above, Some(index), "a row is not above itself");
+            gap(&self.0[index], above.map(|above| &self.0[above]))
         }
 
         pub(super) fn height_at(&self, index: usize) -> usize {
-            height(&self.0[index], index == 0)
+            height(&self.0[index], self.above(index))
+        }
+
+        pub(super) fn height_below(&self, index: usize, above: Option<usize>) -> usize {
+            self.gap_below(index, above) + self.0[index].own()
         }
 
         pub(super) fn line_of(&self, index: usize) -> usize {
@@ -3563,7 +3584,7 @@ mod row_list {
         pub(super) fn span_lines(&self, span: Range<usize>) -> usize {
             assert!(span.start <= span.end, "row span is ordered");
             assert!(span.end <= self.0.len(), "row span stays within rows");
-            span.map(|index| height(&self.0[index], index == 0)).sum()
+            span.map(|index| self.height_at(index)).sum()
         }
     }
 
@@ -7559,23 +7580,35 @@ impl SidebarState {
         let rows = spans.rows();
         let from = rows.iter().position(|span| span.contains(&at))?;
         let lifted = rows[from].clone();
+        assert_eq!(at, lifted.start, "the grabbed row starts its span");
         if !over {
             return Some((spans, lifted));
         }
         let lines = |span: Range<usize>| self.rows.span_lines(span);
-        let above = HEADER + lines(lifted.start..at) + self.rows.gap_at(at);
-        let top = (top + usize::from(line)) as isize - above as isize;
-        let mut line = self.rows.line_of(rows[0].start);
-        let mut gaps = Vec::with_capacity(rows.len());
+        let pointer = (top + usize::from(line)) as isize - HEADER as isize;
+        let mut above = rows[0].start.checked_sub(1);
+        let mut end = self.rows.line_of(rows[0].start);
+        let mut firsts = Vec::with_capacity(rows.len());
         for (index, span) in rows.iter().enumerate() {
             if index != from {
-                gaps.push(line);
-                line += lines(span.clone());
+                firsts.push(end + self.rows.gap_below(lifted.start, above));
+                end += self.rows.height_below(span.start, above) + lines(span.start + 1..span.end);
+                above = Some(span.end - 1);
             }
         }
-        gaps.push(line);
-        let distance = |gap: &usize| ((gaps[*gap] as isize - top).unsigned_abs(), *gap != from);
-        let to = (0..gaps.len()).min_by_key(distance).unwrap_or(from);
+        firsts.push(end + self.rows.gap_below(lifted.start, above));
+        assert_eq!(
+            firsts.len(),
+            rows.len(),
+            "the lifted span lands in one of its slots"
+        );
+        let distance = |slot: &usize| {
+            (
+                (firsts[*slot] as isize - pointer).unsigned_abs(),
+                *slot != from,
+            )
+        };
+        let to = (0..firsts.len()).min_by_key(distance).unwrap_or(from);
         Some((spans.moved(from..from + 1, to), lifted))
     }
 
@@ -13453,6 +13486,80 @@ mod tests {
             click(&mut sidebar, 10, 10, area),
             show_here(Place::Session(listed("newer", 20)))
         );
+    }
+
+    #[test]
+    fn folded_projects_stack_and_an_open_project_keeps_its_blank_line() {
+        let mut sidebar = searched();
+        fold(&mut sidebar, "bipa");
+        fold(&mut sidebar, "notes");
+        sidebar.rebuild(test_wall());
+        assert_eq!(
+            rows_shown(&mut sidebar),
+            [
+                " ▸ bipa",
+                " ▸ notes",
+                "",
+                " ● zed",
+                "  ▾ Tab #1",
+                "     \u{eb31} htop",
+                "  ▾ Tab #2",
+                "       z-e-d",
+                "  ▾ Tab #3",
+                "       less logs",
+            ]
+        );
+        fold(&mut sidebar, "zed");
+        sidebar.rebuild(test_wall());
+        assert_eq!(rows_shown(&mut sidebar), [" ▸ bipa", " ▸ notes", " ▸ zed"]);
+    }
+
+    #[test]
+    fn folding_a_project_moves_the_rows_below_it_and_keeps_the_cursor() {
+        let mut sidebar = searched();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        fold(&mut sidebar, "bipa");
+        fold(&mut sidebar, "zed");
+        sidebar.rebuild(test_wall());
+        let zed = Spot::Local(Place::Session(listed("zed", 30)));
+        sidebar.light(zed.clone());
+        let area = Rect::new(0, 0, 32, 28);
+        let zed_line = |sidebar: &mut Sidebar| {
+            let lines = screen(sidebar, true, area.width, area.height);
+            lines
+                .iter()
+                .position(|line| line.starts_with(" ▸ zed"))
+                .unwrap()
+        };
+        let open = zed_line(&mut sidebar);
+        let shown = rows_shown(&mut sidebar);
+        assert_eq!(shown[..3], [" ▸ bipa", "", " ● notes"]);
+        let below_notes = shown.iter().position(|row| row == " ▸ zed").unwrap();
+        assert_eq!(
+            shown[below_notes - 1],
+            "",
+            "an open project keeps the next one apart"
+        );
+
+        fold(&mut sidebar, "notes");
+        sidebar.rebuild(test_wall());
+        assert_eq!(
+            zed_line(&mut sidebar),
+            open - 4,
+            "notes' tab, view and blank line go"
+        );
+        assert_eq!(sidebar.lit_spot(), Some(&zed));
+        let buffer = drawn(&mut sidebar, true, area.width, area.height);
+        let y = u16::try_from(open - 4).unwrap();
+        assert_eq!(buffer[(1, y)].bg, LIT);
+
+        let notes = Fold::Project(&Machine::Local, ProjectId::of(20).unwrap());
+        sidebar.edit(|state| {
+            let _ = state.folds.set(notes, false);
+        });
+        sidebar.rebuild(test_wall());
+        assert_eq!(zed_line(&mut sidebar), open);
+        assert_eq!(sidebar.lit_spot(), Some(&zed));
     }
 
     fn two_worktrees() -> Sidebar {
