@@ -126,6 +126,13 @@ const SELECTED_KEYS: [(Label, &str); 4] = [
     (Label::code(KeyCode::Esc), "Done"),
 ];
 
+const SELECTED_TERMINAL_KEYS: [(Label, &str); 4] = [
+    (Label::two('j', 'k'), "Grow"),
+    (Label::two('J', 'K'), "Move"),
+    (Label::char('v'), "Worktree, then project"),
+    (Label::code(KeyCode::Esc), "Done"),
+];
+
 const COPIED_SHOWS: Duration = Duration::from_secs(3);
 
 pub const NARROWEST: u16 = 16;
@@ -2176,7 +2183,18 @@ impl Shelf {
             Order::Worktrees { project, worktrees } => self
                 .known(*project)
                 .is_some_and(|known| permutes(&known.order(), worktrees)),
+            Order::Terminals {
+                worktree,
+                terminals,
+            } => self.known_worktree(*worktree).is_some_and(|known| {
+                permutes(&known.terminal_ids().collect::<Vec<_>>(), terminals)
+            }),
         }
+    }
+
+    fn known_worktree(&self, worktree: WorktreeId) -> Option<&KnownWorktree> {
+        let mut worktrees = self.projects().iter().flat_map(Known::worktrees);
+        worktrees.find(|known| known.place.worktree == worktree)
     }
 
     fn reorder(&mut self, order: &Order) {
@@ -2192,6 +2210,22 @@ impl Shelf {
                 let known = known.expect("the project reordered is shelved");
                 let at = |worktree: &KnownWorktree| position(worktrees, worktree.place.worktree);
                 known.worktrees_mut().sort_by_key(at);
+            }
+            Order::Terminals {
+                worktree,
+                terminals,
+            } => {
+                let mut known = self.projects_mut().iter_mut();
+                let known = known.find_map(|known| {
+                    known
+                        .worktrees_mut()
+                        .iter_mut()
+                        .find(|known| known.place.worktree == *worktree)
+                });
+                let known = known.expect("the worktree reordered is shelved");
+                known
+                    .terminals
+                    .sort_by_key(|terminal| position(terminals, terminal.id()));
             }
         }
     }
@@ -3911,6 +3945,29 @@ impl Layout {
 enum Movable {
     Project(Machine, ProjectRow),
     Worktree(Machine, WorktreePlace),
+    Terminal(Machine, TerminalRow),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalRow {
+    Live(ViewPlace),
+    Asleep(SleepingPlace),
+}
+
+impl TerminalRow {
+    fn worktree(&self) -> &WorktreePlace {
+        match self {
+            TerminalRow::Live(place) => &place.worktree,
+            TerminalRow::Asleep(place) => &place.worktree,
+        }
+    }
+
+    fn place(&self) -> Place {
+        match self {
+            TerminalRow::Live(place) => Place::View(place.clone()),
+            TerminalRow::Asleep(place) => Place::Sleeping(place.clone()),
+        }
+    }
 }
 
 impl Movable {
@@ -3921,8 +3978,23 @@ impl Movable {
             Spot::Local(place) | Spot::Remote(_, place) => match place {
                 Place::Session(session) => Some(Movable::Project(machine, ProjectRow::of(session))),
                 Place::Worktree(place) => Some(Movable::Worktree(machine, place)),
-                Place::View(_) | Place::Sleeping(_) => None,
+                Place::View(place) => Some(Movable::Terminal(machine, TerminalRow::Live(place))),
+                Place::Sleeping(place) => {
+                    Some(Movable::Terminal(machine, TerminalRow::Asleep(place)))
+                }
             },
+        }
+    }
+
+    fn wider(&self) -> Option<Movable> {
+        match self {
+            Movable::Project(..) => None,
+            Movable::Worktree(machine, place) => {
+                Some(Movable::Project(machine.clone(), place.project.clone()))
+            }
+            Movable::Terminal(machine, row) => {
+                Some(Movable::Worktree(machine.clone(), row.worktree().clone()))
+            }
         }
     }
 
@@ -3932,6 +4004,7 @@ impl Movable {
                 Spot::on(machine, Place::Session(project.listed().clone()))
             }
             Movable::Worktree(machine, place) => Spot::on(machine, Place::Worktree(place.clone())),
+            Movable::Terminal(machine, row) => Spot::on(machine, row.place()),
         }
     }
 }
@@ -3940,6 +4013,7 @@ impl Movable {
 enum Spans {
     Projects(Machine, Vec<(ProjectId, Range<usize>)>),
     Worktrees(Machine, ProjectRow, Vec<(WorktreeId, Range<usize>)>),
+    Terminals(Machine, WorktreePlace, Vec<(ViewId, Range<usize>)>),
 }
 
 impl Spans {
@@ -3947,6 +4021,7 @@ impl Spans {
         match self {
             Spans::Projects(_, projects) => projects.len(),
             Spans::Worktrees(_, _, worktrees) => worktrees.len(),
+            Spans::Terminals(_, _, terminals) => terminals.len(),
         }
     }
 
@@ -3954,6 +4029,7 @@ impl Spans {
         match self {
             Spans::Projects(_, projects) => spanned_rows(projects),
             Spans::Worktrees(_, _, worktrees) => spanned_rows(worktrees),
+            Spans::Terminals(_, _, terminals) => spanned_rows(terminals),
         }
     }
 
@@ -3966,6 +4042,11 @@ impl Spans {
                 machine.clone(),
                 project.clone(),
                 moved(worktrees, taken, to),
+            ),
+            Spans::Terminals(machine, worktree, terminals) => Spans::Terminals(
+                machine.clone(),
+                worktree.clone(),
+                moved(terminals, taken, to),
             ),
         }
     }
@@ -3993,6 +4074,11 @@ pub enum Reorder {
         seen: Vec<WorktreeId>,
         wanted: Vec<WorktreeId>,
     },
+    Terminals {
+        worktree: WorktreeId,
+        seen: Vec<ViewId>,
+        wanted: Vec<ViewId>,
+    },
 }
 
 impl Reorder {
@@ -4002,6 +4088,10 @@ impl Reorder {
             Reorder::Worktrees { project, seen, .. } => Order::Worktrees {
                 project: *project,
                 worktrees: seen.clone(),
+            },
+            Reorder::Terminals { worktree, seen, .. } => Order::Terminals {
+                worktree: *worktree,
+                terminals: seen.clone(),
             },
         }
     }
@@ -4015,6 +4105,12 @@ impl Reorder {
                 project: *project,
                 worktrees: wanted.clone(),
             },
+            Reorder::Terminals {
+                worktree, wanted, ..
+            } => Order::Terminals {
+                worktree: *worktree,
+                terminals: wanted.clone(),
+            },
         }
     }
 }
@@ -4026,6 +4122,10 @@ enum Order {
         project: ProjectId,
         worktrees: Vec<WorktreeId>,
     },
+    Terminals {
+        worktree: WorktreeId,
+        terminals: Vec<ViewId>,
+    },
 }
 
 impl Order {
@@ -4033,6 +4133,7 @@ impl Order {
         match self {
             Order::Projects(_) => Ordered::Projects,
             Order::Worktrees { project, .. } => Ordered::Worktrees(*project),
+            Order::Terminals { worktree, .. } => Ordered::Terminals(*worktree),
         }
     }
 }
@@ -4041,6 +4142,7 @@ impl Order {
 enum Ordered {
     Projects,
     Worktrees(ProjectId),
+    Terminals(WorktreeId),
 }
 
 pub const MOVES_MAX: usize = 64;
@@ -6683,6 +6785,15 @@ impl SidebarState {
                 Row::Worktree { machine, place, .. }
                     if machine == of && place.project.id() == held.project.id()
             ),
+            Mode::Reorder(Movable::Terminal(of, held)) => match row {
+                Row::View { machine, place, .. } => {
+                    machine == of && place.worktree.same(held.worktree())
+                }
+                Row::Sleeping { machine, place, .. } => {
+                    machine == of && place.worktree.same(held.worktree())
+                }
+                _ => false,
+            },
             Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Flash(_) | Mode::Menu(..) => {
                 match row {
                     Row::Machine {
@@ -7367,21 +7478,28 @@ impl SidebarState {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
         };
-        let Some(movable) = Movable::of(spot.worktree().unwrap_or(spot)) else {
+        let Some(movable) = Movable::of(spot) else {
             return;
+        };
+        let lone = matches!(movable, Movable::Terminal(..)) && self.spans(&movable).len() < 2;
+        let movable = match movable.wider() {
+            Some(wider) if lone => wider,
+            _ => movable,
         };
         self.light(movable.spot());
         self.modes.enter(NonMenu::Reorder(movable));
     }
 
     fn widen(&mut self) {
-        let Mode::Reorder(Movable::Worktree(machine, place)) = self.modes.mode() else {
+        let Some(wider) = (match self.modes.mode() {
+            Mode::Reorder(held) => held.wider(),
+            _ => None,
+        }) else {
             let _ = self.unselect();
             return;
         };
-        let project = Movable::Project(machine.clone(), place.project.clone());
-        self.light(project.spot());
-        self.modes.widen_reorder(project);
+        self.light(wider.spot());
+        self.modes.widen_reorder(wider);
     }
 
     fn unselect(&mut self) -> Option<IdleSlot> {
@@ -7471,6 +7589,34 @@ impl SidebarState {
                     .map(|((start, id), end)| (*id, *start..end));
                 Spans::Worktrees(machine.clone(), held.project.clone(), spans.collect())
             }
+            Movable::Terminal(machine, held) => {
+                let worktree = held.worktree();
+                let rows = self.rows.iter().enumerate();
+                let rows = rows.filter_map(|(at, row)| match row {
+                    Row::View {
+                        machine: of,
+                        place,
+                        view_id,
+                        ..
+                    } if of == machine && place.worktree.same(worktree) => {
+                        Some((*view_id, at..at + 1))
+                    }
+                    Row::Sleeping {
+                        machine: of, place, ..
+                    } if of == machine && place.worktree.same(worktree) => {
+                        Some((place.view, at..at + 1))
+                    }
+                    _ => None,
+                });
+                let spans: Vec<(ViewId, Range<usize>)> = rows.collect();
+                assert!(
+                    spans
+                        .windows(2)
+                        .all(|pair| pair[0].1.end == pair[1].1.start),
+                    "a worktree's views are listed together"
+                );
+                Spans::Terminals(machine.clone(), worktree.clone(), spans)
+            }
         }
     }
 
@@ -7507,6 +7653,32 @@ impl SidebarState {
                     machine.clone(),
                     Reorder::Worktrees {
                         project,
+                        seen,
+                        wanted,
+                    },
+                )
+            }
+            Spans::Terminals(machine, worktree, spans) => {
+                let known = shelf(&self.shelves, machine).iter();
+                let known = known.flat_map(Known::worktrees);
+                let mut known = known.filter(|known| known.place.worktree == worktree.worktree);
+                let Some(known) = known.next() else {
+                    self.notify(
+                        Level::Error,
+                        "that worktree is no longer listed: nothing moved".to_owned(),
+                    );
+                    return Asked::Nothing;
+                };
+                let listed: Vec<ViewId> = spans.iter().map(|(id, _)| *id).collect();
+                let seen: Vec<ViewId> = known.terminal_ids().collect();
+                let wanted = wanted(&seen, &listed);
+                if wanted == seen {
+                    return Asked::Nothing;
+                }
+                (
+                    machine.clone(),
+                    Reorder::Terminals {
+                        worktree: worktree.worktree,
                         seen,
                         wanted,
                     },
@@ -10739,7 +10911,12 @@ impl SidebarState {
                 let (title, keys) = lead.keys();
                 Bottom::Keys(title, keys)
             }
-            Mode::Reorder(_) => Bottom::Keys(Action::Reorder.name(), &SELECTED_KEYS),
+            Mode::Reorder(Movable::Terminal(..)) => {
+                Bottom::Keys(Action::Reorder.name(), &SELECTED_TERMINAL_KEYS)
+            }
+            Mode::Reorder(Movable::Project(..) | Movable::Worktree(..)) => {
+                Bottom::Keys(Action::Reorder.name(), &SELECTED_KEYS)
+            }
             Mode::Idle | Mode::Pending(Pending::Chord(_, ChordWait::Until(_))) => Bottom::Hint,
             Mode::Menu(Placed::Afloat, _) => Bottom::Nothing,
         }
@@ -23467,6 +23644,76 @@ mod tests {
                 order,
                 ticket: 1
             }
+        );
+    }
+
+    #[test]
+    fn v_on_a_view_beside_others_moves_it_among_its_worktree_s_views() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![session(
+                "older",
+                10,
+                vec![
+                    view(1, 0, "/w/a", "claude"),
+                    view(2, 0, "/w/a", "nvim src/main.rs"),
+                    view(3, 0, "/w/a", "htop"),
+                ],
+            )],
+            Vec::new(),
+        ));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(view_of("older", 10, 1)));
+        type_in(&mut sidebar, "v");
+        assert_eq!(
+            sidebar.lit_spot().cloned(),
+            Some(Spot::Local(view_of("older", 10, 1))),
+            "v holds the view itself"
+        );
+        let shown = |sidebar: &mut Sidebar| -> Vec<&str> {
+            let rows = rows_shown(sidebar);
+            let at = |name: &str| rows.iter().position(|row| row.contains(name)).unwrap();
+            let mut names = ["claude", "nvim", "htop"];
+            names.sort_by_key(|name| at(name));
+            names.to_vec()
+        };
+        let ids = |views: &[u32]| -> Vec<ViewId> {
+            views.iter().map(|view| view_id_in(10, *view)).collect()
+        };
+        let moved = |seen: &[u32], wanted: &[u32]| Asked::Move {
+            on: Machine::Local,
+            order: Reorder::Terminals {
+                worktree: tab_of(10, 0),
+                seen: ids(seen),
+                wanted: ids(wanted),
+            },
+            ticket: 1,
+        };
+        assert_eq!(
+            sidebar.key(&char('J'), moment(160_000)),
+            moved(&[1, 2, 3], &[2, 1, 3])
+        );
+        assert_eq!(shown(&mut sidebar), ["nvim", "claude", "htop"]);
+        assert_eq!(
+            sidebar.key(&char('J'), moment(160_000)),
+            moved(&[2, 1, 3], &[2, 3, 1])
+        );
+        assert_eq!(shown(&mut sidebar), ["nvim", "htop", "claude"]);
+        assert_eq!(
+            sidebar.key(&char('J'), moment(160_000)),
+            Asked::Nothing,
+            "the last view stays the last"
+        );
+
+        type_in(&mut sidebar, "v");
+        let worktree = WorktreePlace {
+            project: project_row("older", 10),
+            worktree: tab_of(10, 0),
+        };
+        assert_eq!(
+            sidebar.lit_spot().cloned(),
+            Some(Spot::Local(Place::Worktree(worktree))),
+            "v again holds the view's worktree"
         );
     }
 

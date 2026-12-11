@@ -1090,6 +1090,13 @@ impl WorktreeMut<'_> {
             WorktreeMut::Clone(row) => row.layout.filled(full),
         }
     }
+
+    fn reordered(&mut self, terminals: &[ViewId]) -> Result<(), String> {
+        match self {
+            WorktreeMut::Folder(own) => own.layout.reordered(terminals),
+            WorktreeMut::Clone(row) => row.layout.reordered(terminals),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1147,6 +1154,11 @@ pub enum Change {
         project: ProjectId,
         seen: Vec<WorktreeId>,
         worktrees: Vec<WorktreeId>,
+    },
+    ReorderTerminals {
+        worktree: WorktreeId,
+        seen: Vec<ViewId>,
+        terminals: Vec<ViewId>,
     },
     ForgetProject {
         project: ProjectId,
@@ -1355,6 +1367,24 @@ impl Ask {
                     worktrees,
                 }
             }
+            Asked::ReorderTerminals(asked::ReorderTerminals {
+                worktree,
+                seen,
+                terminals,
+            }) => {
+                let worktree = id("worktree", worktree).map(WorktreeId)?;
+                let ids = |field, ids: Vec<u64>| -> Result<Vec<ViewId>, String> {
+                    ids.into_iter()
+                        .map(|it| id(field, it).map(ViewId))
+                        .collect()
+                };
+                let (seen, terminals) = (ids("seen", seen)?, ids("terminals", terminals)?);
+                Change::ReorderTerminals {
+                    worktree,
+                    seen,
+                    terminals,
+                }
+            }
             Asked::ForgetProject(asked::ForgetProject { project }) => Change::ForgetProject {
                 project: id("project", project).map(ProjectId)?,
             },
@@ -1437,6 +1467,7 @@ impl Change {
             | Change::RenameWorktree { .. }
             | Change::ReorderProjects { .. }
             | Change::ReorderWorktrees { .. }
+            | Change::ReorderTerminals { .. }
             | Change::ForgetProject { .. }
             | Change::RenameTerminal { .. }
             | Change::Open { .. }
@@ -1729,6 +1760,11 @@ impl Projects {
                 let project = self.projects.iter().find(|it| it.id == *project)?;
                 stale(project.worktrees().map(WorktreeRef::id), seen, "worktrees")
             }
+            Change::ReorderTerminals { worktree, seen, .. } => {
+                let (_, worktree) = self.find(*worktree)?;
+                let terminals = worktree.layout().terminals().map(|it| it.id().view());
+                stale(terminals, seen, "terminals")
+            }
             _ => None,
         }
     }
@@ -1870,6 +1906,14 @@ impl Projects {
                     }
                     Holds::Clone(rows) => reordered(rows, |(_, it)| it.id, asked.0, asked.1)?,
                 }
+                None
+            }
+            Change::ReorderTerminals {
+                worktree,
+                terminals,
+                ..
+            } => {
+                changed.worktree_mut(worktree)?.reordered(&terminals)?;
                 None
             }
             Change::ForgetProject { project } => {
@@ -4162,6 +4206,121 @@ mod tests {
         assert!(
             layout(&projects, own).is_empty(),
             "a folder's worktree is its project, and stays"
+        );
+    }
+
+    #[test]
+    fn terminals_reorder_into_the_slots_of_the_tabs_they_are_laid_in() {
+        let mut projects = Projects::default();
+        let lune = clone(&mut projects, "/w/lune", &[]);
+        let main = worktree(&mut projects, lune, "/w/lune/main");
+        let one = first(&projects, main);
+        let tabs = |projects: &Projects| -> Vec<Vec<ViewId>> {
+            let laid = layout(projects, main).laid().unwrap();
+            let ids = |tab: &Tab| tab.views().map(layout::Leaf::id).collect();
+            laid.tabs().iter().map(ids).collect()
+        };
+        let two = opened(&mut projects, main, 101, Placed::Tab);
+        let right = Placed::Beside {
+            at: two,
+            towards: layout::Towards::Right,
+        };
+        let three = opened(&mut projects, main, 102, right);
+        let welcome = ViewId::of(103).unwrap();
+        let open_welcome = Change::Open {
+            worktree: main,
+            view: View::Welcome(welcome),
+            placed: Placed::Tab,
+            size: Size::of(80, 24).unwrap(),
+        };
+        (projects, _) = change(&projects, open_welcome).unwrap();
+        projects = projects.relaid(Relaid::Focus { view: three }).unwrap();
+        let fill = Relaid::Fill {
+            worktree: main,
+            full: Some(three),
+        };
+        projects = projects.relaid(fill).unwrap();
+        assert_eq!(
+            tabs(&projects),
+            [vec![one], vec![two, three], vec![welcome]]
+        );
+        let reorder = |seen: &[ViewId], terminals: &[ViewId]| Change::ReorderTerminals {
+            worktree: main,
+            seen: seen.to_vec(),
+            terminals: terminals.to_vec(),
+        };
+
+        (projects, _) = change(&projects, reorder(&[one, two, three], &[one, three, two])).unwrap();
+        assert_eq!(
+            tabs(&projects),
+            [vec![one], vec![three, two], vec![welcome]],
+            "terminals reordered in one tab trade panes"
+        );
+        assert_eq!(
+            layout(&projects, main).full(),
+            Some(three),
+            "and a tab that holds the same terminals stays filled"
+        );
+
+        (projects, _) = change(&projects, reorder(&[one, three, two], &[three, one, two])).unwrap();
+        assert_eq!(
+            tabs(&projects),
+            [vec![three], vec![one, two], vec![welcome]],
+            "a terminal moved past a tab's edge trades tabs, and the welcome keeps its slot"
+        );
+        let laid = layout(&projects, main).laid().unwrap();
+        assert_eq!(
+            laid.last_focus(),
+            three,
+            "the terminal shown stays shown in its new tab"
+        );
+        assert_eq!(laid.active(), 0);
+        let split = laid.tab_of(one).unwrap();
+        assert_eq!(
+            split.full(),
+            None,
+            "a tab whose terminals change is filled by none"
+        );
+        assert_eq!(
+            split.focus(),
+            one,
+            "and focuses the terminal in its focus's slot"
+        );
+
+        let is_stale = |it| matches!(it, Err(Refused::Stale(why)) if why.contains("since"));
+        for seen in [vec![one, three, two], vec![three, one], vec![]] {
+            assert!(is_stale(refused(
+                &projects,
+                reorder(&seen, &[one, two, three])
+            )));
+        }
+        let gone = ViewId::of(99).unwrap();
+        for wanted in [
+            vec![one, two],
+            vec![one, two, two],
+            vec![one, two, three, gone],
+        ] {
+            let unlike = change(&projects, reorder(&[three, one, two], &wanted)).unwrap_err();
+            assert!(
+                unlike.contains("asked for are not the terminals laid"),
+                "{unlike}"
+            );
+        }
+        let with_welcome = change(
+            &projects,
+            reorder(&[three, one, two], &[welcome, three, one]),
+        );
+        assert!(with_welcome.is_err(), "a welcome is no terminal to reorder");
+        let nowhere = Change::ReorderTerminals {
+            worktree: WorktreeId::of(99).unwrap(),
+            seen: vec![],
+            terminals: vec![],
+        };
+        assert!(change(&projects, nowhere).is_err());
+        assert_eq!(
+            tabs(&projects),
+            [vec![three], vec![one, two], vec![welcome]],
+            "a reorder refused moves nothing"
         );
     }
 

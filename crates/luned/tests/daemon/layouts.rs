@@ -12,7 +12,7 @@ use lune_waits::{Patience, QUIET, Span, eventually, eventually_showing, shell};
 use luned::Daemon;
 use luned::api::change_projects_request::{
     AddWorktree, Bring, Change, CloseProject, CloseView, CloseWorktree, RenameTerminal,
-    RenameWorktree, ReviveView,
+    RenameWorktree, ReorderTerminals, ReviveView,
 };
 use luned::api::change_projects_response::{Made, Opened};
 use luned::api::projects::Held;
@@ -1500,6 +1500,67 @@ fn a_resize_moves_a_border_and_a_move_trades_two_terminals_places() {
         refused.contains("moves none"),
         "a full layout's resize is quiet, not {refused}"
     );
+}
+
+#[test]
+fn terminals_reordered_trade_slots_across_tabs_and_each_client_keeps_its_terminal() {
+    let owned = Owned::new();
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::new(&owned, worktree, 80, 24);
+    let first = shown.open();
+    let second = shown.open_tab();
+    let third = shown.open_beside(open::Beside::Focused(()), &WAITS);
+    shown.ask(Event::Fullscreen(()));
+    shown.until("the third terminal fills its tab", |laid| {
+        full_of(laid) == Some(third)
+    });
+    let mut other = Shown::new(&owned, worktree, 80, 24);
+    other.ask(Event::Focus(show_request::Focus {
+        to: Some(focus::To::View(first)),
+        step: 0,
+    }));
+    other.until("the other client on the first terminal", |laid| {
+        focused_of(laid) == Some(first)
+    });
+    assert_eq!(
+        tabs_of(shown.laid.as_ref().unwrap()),
+        [vec![first], vec![second, third]]
+    );
+    let reorder = |seen: &[u64], terminals: &[u64]| {
+        let (seen, terminals) = (seen.to_vec(), terminals.to_vec());
+        let reorder = ReorderTerminals {
+            worktree,
+            terminals,
+            seen,
+        };
+        projects::asked(&owned.host, Change::ReorderTerminals(reorder))
+    };
+
+    reorder(&[first, second, third], &[third, first, second]).unwrap();
+    let moved = [vec![third], vec![first, second]];
+    let laid = shown.until("the terminals in the order asked", |laid| {
+        tabs_of(laid) == moved
+    });
+    assert_eq!(
+        laid.shown,
+        Some(show_response::laid::Shown::Tiled(third)),
+        "a client keeps its terminal, which fills a tab no longer"
+    );
+    other.until("the other client keeps its terminal", |laid| {
+        tabs_of(laid) == moved && focused_of(laid) == Some(first)
+    });
+    eventually(
+        "the worktree lists its terminals in the order asked",
+        || {
+            let ids: Vec<u64> = watched(&owned, worktree).iter().map(|it| it.id).collect();
+            (ids == [third, first, second]).then_some(())
+        },
+    );
+    let stale = reorder(&[first, second, third], &[first, second, third]).unwrap_err();
+    assert_eq!(stale.code(), Code::Aborted, "{stale:?}");
+    assert!(stale.message().contains("they changed since"), "{stale:?}");
+    let unlike = reorder(&[third, first, second], &[third, first]).unwrap_err();
+    assert_eq!(unlike.code(), Code::InvalidArgument, "{unlike:?}");
 }
 
 #[test]

@@ -19,7 +19,7 @@ use luned::api::change_projects_request::{
     Bring, Join, RenameTerminal, ReviveView, SleepView, WakeView,
 };
 use luned::api::change_projects_request::{CloseView, CloseWorktree, Pull, Start};
-use luned::api::change_projects_request::{ReorderProjects, ReorderWorktrees};
+use luned::api::change_projects_request::{ReorderProjects, ReorderTerminals, ReorderWorktrees};
 use luned::api::change_projects_response::Made;
 use luned::api::clone_repository_response::Landed as ClonedAnswered;
 use luned::api::make_worktree_response::Landed as Answered;
@@ -518,6 +518,19 @@ pub fn reordered(
             Change::ReorderWorktrees(ReorderWorktrees {
                 project,
                 worktrees,
+                seen,
+            })
+        }
+        Reorder::Terminals {
+            worktree,
+            seen,
+            wanted,
+        } => {
+            let ids = |ids: &[ViewId]| ids.iter().map(|it| it.get()).collect();
+            let (worktree, terminals, seen) = (worktree.get(), ids(wanted), ids(seen));
+            Change::ReorderTerminals(ReorderTerminals {
+                worktree,
+                terminals,
                 seen,
             })
         }
