@@ -23675,11 +23675,11 @@ mod tests {
             Vec::new(),
         ));
         let lines = screen(&mut beside, true, 32, 26);
-        let line = |name: &str| {
+        let row_of = |name: &str| {
             let at = lines.iter().position(|line| line.contains(name)).unwrap();
             u16::try_from(at).unwrap()
         };
-        let (claude, htop) = (line("claude"), line("htop"));
+        let (claude, htop) = (row_of("claude"), row_of("htop"));
         framed(&mut beside, area);
         dragged(&mut beside, area, (7, claude), (7, htop));
         assert!(matches!(beside.viewport.moving(), Some(Moving::Lifted(_))));

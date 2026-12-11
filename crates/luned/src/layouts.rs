@@ -8855,7 +8855,7 @@ mod tests {
         };
         layouts.sleep_store.insert(third.view(), asleep).unwrap();
 
-        let [first, second, third_view] = [first, second, third].map(|it| it.view());
+        let [first, second, third_view] = [first, second, third].map(TerminalViewId::view);
         let reorder = Change::ReorderTerminals {
             worktree,
             seen: vec![first, second, third_view],
