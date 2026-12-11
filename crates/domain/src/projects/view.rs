@@ -517,6 +517,37 @@ impl Tab {
         self.focus = Focus::Last(self.focus.view());
     }
 
+    fn refilled(&mut self, slots: &mut impl Iterator<Item = View>) {
+        let before = self.tree.views();
+        let focused_at = before.iter().position(|view| *view == self.focus());
+        let focused_at = focused_at.expect("a tab focuses a view of its own");
+        let preorder = self.tree.preorder().into_iter().map(|node| match node {
+            Preordered::Split { towards, share } => Preordered::Split { towards, share },
+            Preordered::View(_) => {
+                Preordered::View(slots.next().expect("the views wanted fill every slot"))
+            }
+        });
+        self.tree = Tree::of_preorder(preorder.collect()).expect("a tab refilled keeps its shape");
+        let after = self.tree.views();
+        assert_eq!(after.len(), before.len(), "a tab refilled keeps its size");
+        let (mut was, mut is) = (before, after.clone());
+        was.sort_unstable();
+        is.sort_unstable();
+        if was != is {
+            let focus = self.focus();
+            let kept = if self.holds(focus) {
+                focus
+            } else {
+                after[focused_at]
+            };
+            self.focus = Focus::Last(kept);
+        }
+        assert!(
+            self.holds(self.focus()),
+            "a tab refilled focuses a view of its own"
+        );
+    }
+
     fn focused(&mut self, view: ViewId) {
         assert!(self.holds(view), "view {view} is focused in its own tab");
         if self.focus.full() != Some(view) {
@@ -1053,6 +1084,61 @@ impl Laid {
         tab.tree.swap(one, other);
         Ok(())
     }
+
+    pub(super) fn reordered(&mut self, terminals: &[ViewId]) -> Result<(), String> {
+        let laid: Vec<ViewId> = self.terminals().map(|it| it.id.view()).collect();
+        let (mut held, mut asked) = (laid, terminals.to_vec());
+        held.sort_unstable();
+        asked.sort_unstable();
+        if held != asked {
+            return Err("the terminals asked for are not the terminals laid".to_owned());
+        }
+        assert!(
+            held.windows(2).all(|pair| pair[0] < pair[1]),
+            "a layout lays no terminal twice"
+        );
+        let mut asked = terminals.iter();
+        let wanted: Vec<ViewId> = self
+            .views()
+            .map(|view| match view {
+                View::Terminal(_) => *asked.next().expect("each terminal slot is asked for"),
+                View::Welcome(id) | View::Review(id) => *id,
+            })
+            .collect();
+        assert!(
+            asked.next().is_none(),
+            "every terminal asked for has a slot"
+        );
+        let shown = self.last_focus();
+        let count = self.tabs.len();
+        let mut taken: std::collections::BTreeMap<ViewId, View> =
+            self.views().map(|view| (view.id(), view.clone())).collect();
+        let mut slots = wanted.iter().map(|id| {
+            let view = taken.remove(id);
+            view.expect("each view wanted is laid once")
+        });
+        for tab in &mut self.tabs {
+            tab.refilled(&mut slots);
+        }
+        assert!(slots.next().is_none(), "every view wanted is laid");
+        assert!(taken.is_empty(), "every view laid is laid again");
+        self.active = self
+            .tab_at(shown)
+            .expect("a layout reordered keeps its views");
+        self.tabs[self.active].focused(shown);
+        self.assert_held();
+        assert_eq!(self.tabs.len(), count, "a layout reordered keeps its tabs");
+        assert_eq!(
+            self.last_focus(),
+            shown,
+            "a layout reordered keeps what it shows"
+        );
+        assert!(
+            self.views().map(View::id).eq(wanted.iter().copied()),
+            "the views are laid as asked"
+        );
+        Ok(())
+    }
 }
 
 impl<'a> LayoutRef<'a> {
@@ -1320,6 +1406,14 @@ impl Layout {
                 Some(full) => Err(format!("the layout is empty, and so holds no view {full}")),
             },
             Some(laid) => laid.filled(full),
+        }
+    }
+
+    pub(super) fn reordered(&mut self, terminals: &[ViewId]) -> Result<(), String> {
+        match &mut self.0 {
+            None if terminals.is_empty() => Ok(()),
+            None => Err("the layout is empty, and so holds no terminal to reorder".to_owned()),
+            Some(laid) => laid.reordered(terminals),
         }
     }
 

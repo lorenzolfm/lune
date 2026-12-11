@@ -47,6 +47,7 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
             | Change::RenameTerminal(_)
             | Change::ReorderProjects(_)
             | Change::ReorderWorktrees(_)
+            | Change::ReorderTerminals(_)
             | Change::SleepView(_)
             | Change::WakeView(_),
         ) => Ok(()),
@@ -520,6 +521,7 @@ mod tests {
             Change::RenameTerminal(change::RenameTerminal::default()),
             Change::ReorderProjects(change::ReorderProjects::default()),
             Change::ReorderWorktrees(change::ReorderWorktrees::default()),
+            Change::ReorderTerminals(change::ReorderTerminals::default()),
         ];
         for change in &served {
             assert!(served_change(Some(change)).is_ok(), "{change:?}");

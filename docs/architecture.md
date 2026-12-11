@@ -207,7 +207,8 @@ as not served:
   `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
-  worktree or a terminal, or reorder projects or worktrees.
+  worktree or a terminal, reorder projects or worktrees, or reorder a
+  worktree's terminals.
 
 The phone watches one luned per machine in its Machines list, each with its own
 connection, so every machine has to list the phone in its own `devices` file.

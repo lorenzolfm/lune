@@ -1092,6 +1092,7 @@ message ChangeProjectsRequest {
     ReviveView revive_view = 18;
     SleepView sleep_view = 20;
     WakeView wake_view = 21;
+    ReorderTerminals reorder_terminals = 22;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
@@ -1147,6 +1148,12 @@ message ChangeProjectsRequest {
   message ReorderWorktrees {
     fixed64 project = 1;
     repeated fixed64 worktrees = 2;
+    repeated fixed64 seen = 3;
+  }
+
+  message ReorderTerminals {
+    fixed64 worktree = 1;
+    repeated fixed64 terminals = 2;
     repeated fixed64 seen = 3;
   }
 
