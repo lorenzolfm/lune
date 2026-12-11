@@ -3024,9 +3024,9 @@ mod menu_mode {
             Some((lead, IdleSlot(())))
         }
 
-        pub(super) fn widen_reorder(&mut self, project: Movable) {
+        pub(super) fn widen_reorder(&mut self, wider: Movable) {
             if let Mode::Reorder(_) = self.mode {
-                self.mode = Mode::Reorder(project);
+                self.mode = Mode::Reorder(wider);
             }
         }
 
@@ -7481,9 +7481,8 @@ impl SidebarState {
         let Some(movable) = Movable::of(spot) else {
             return;
         };
-        let lone = matches!(movable, Movable::Terminal(..)) && self.spans(&movable).len() < 2;
         let movable = match movable.wider() {
-            Some(wider) if lone => wider,
+            Some(wider) if self.alone(&movable) => wider,
             _ => movable,
         };
         self.light(movable.spot());
@@ -7785,7 +7784,12 @@ impl SidebarState {
     }
 
     fn lifting(&self, at: usize) -> Option<Movable> {
-        Movable::of(self.rows[at].spot())
+        let movable = Movable::of(self.rows[at].spot())?;
+        (!self.alone(&movable)).then_some(movable)
+    }
+
+    fn alone(&self, movable: &Movable) -> bool {
+        matches!(movable, Movable::Terminal(..)) && self.spans(movable).len() < 2
     }
 
     fn lit_closable(&self) -> Option<(Closable, Context)> {
@@ -23643,6 +23647,56 @@ mod tests {
                 on: Machine::Local,
                 order,
                 ticket: 1
+            }
+        );
+    }
+
+    #[test]
+    fn a_drag_off_a_lone_view_s_row_sweeps_and_off_one_beside_others_moves_it() {
+        let area = Rect::new(0, 0, 32, 26);
+        let mut lone = searched();
+        framed(&mut lone, area);
+        dragged(&mut lone, area, (7, 6), (9, 7));
+        assert!(
+            !matches!(lone.viewport.moving(), Some(Moving::Lifted(_))),
+            "a view alone in its worktree has nowhere to go"
+        );
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 9, 7);
+        let up = lone.mouse_rows(up, area, test_wall());
+        assert!(matches!(up, Asked::CopyText(_)), "{up:?}");
+
+        let mut beside = fresh();
+        beside.hear(host(
+            vec![session(
+                "older",
+                10,
+                vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "htop")],
+            )],
+            Vec::new(),
+        ));
+        let lines = screen(&mut beside, true, 32, 26);
+        let line = |name: &str| {
+            let at = lines.iter().position(|line| line.contains(name)).unwrap();
+            u16::try_from(at).unwrap()
+        };
+        let (claude, htop) = (line("claude"), line("htop"));
+        framed(&mut beside, area);
+        dragged(&mut beside, area, (7, claude), (7, htop));
+        assert!(matches!(beside.viewport.moving(), Some(Moving::Lifted(_))));
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), 7, htop);
+        let ids = |views: &[u32]| -> Vec<ViewId> {
+            views.iter().map(|view| view_id_in(10, *view)).collect()
+        };
+        assert_eq!(
+            beside.mouse_rows(up, area, test_wall()),
+            Asked::Move {
+                on: Machine::Local,
+                order: Reorder::Terminals {
+                    worktree: tab_of(10, 0),
+                    seen: ids(&[1, 2]),
+                    wanted: ids(&[2, 1]),
+                },
+                ticket: 1,
             }
         );
     }

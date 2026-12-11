@@ -517,6 +517,37 @@ impl Tab {
         self.focus = Focus::Last(self.focus.view());
     }
 
+    fn refilled(&mut self, slots: &mut impl Iterator<Item = View>) {
+        let before = self.tree.views();
+        let focused_at = before.iter().position(|view| *view == self.focus());
+        let focused_at = focused_at.expect("a tab focuses a view of its own");
+        let preorder = self.tree.preorder().into_iter().map(|node| match node {
+            Preordered::Split { towards, share } => Preordered::Split { towards, share },
+            Preordered::View(_) => {
+                Preordered::View(slots.next().expect("the views wanted fill every slot"))
+            }
+        });
+        self.tree = Tree::of_preorder(preorder.collect()).expect("a tab refilled keeps its shape");
+        let after = self.tree.views();
+        assert_eq!(after.len(), before.len(), "a tab refilled keeps its size");
+        let (mut was, mut is) = (before, after.clone());
+        was.sort_unstable();
+        is.sort_unstable();
+        if was != is {
+            let focus = self.focus();
+            let kept = if self.holds(focus) {
+                focus
+            } else {
+                after[focused_at]
+            };
+            self.focus = Focus::Last(kept);
+        }
+        assert!(
+            self.holds(self.focus()),
+            "a tab refilled focuses a view of its own"
+        );
+    }
+
     fn focused(&mut self, view: ViewId) {
         assert!(self.holds(view), "view {view} is focused in its own tab");
         if self.focus.full() != Some(view) {
@@ -1082,35 +1113,12 @@ impl Laid {
         let count = self.tabs.len();
         let mut taken: std::collections::BTreeMap<ViewId, View> =
             self.views().map(|view| (view.id(), view.clone())).collect();
-        let mut slots = wanted.iter();
+        let mut slots = wanted.iter().map(|id| {
+            let view = taken.remove(id);
+            view.expect("each view wanted is laid once")
+        });
         for tab in &mut self.tabs {
-            let before = tab.tree.views();
-            let focused_at = before.iter().position(|view| *view == tab.focus());
-            let focused_at = focused_at.expect("a tab focuses a view of its own");
-            let preorder = tab.tree.preorder().into_iter().map(|node| match node {
-                Preordered::Split { towards, share } => Preordered::Split { towards, share },
-                Preordered::View(_) => {
-                    let id = slots.next().expect("the views wanted fill every slot");
-                    let view = taken.remove(id);
-                    Preordered::View(view.expect("each view wanted is laid once"))
-                }
-            });
-            tab.tree =
-                Tree::of_preorder(preorder.collect()).expect("a tab refilled keeps its shape");
-            let after = tab.tree.views();
-            assert_eq!(after.len(), before.len(), "a tab refilled keeps its size");
-            let (mut was, mut is) = (before, after.clone());
-            was.sort_unstable();
-            is.sort_unstable();
-            if was != is {
-                let focus = tab.focus();
-                let kept = if tab.holds(focus) {
-                    focus
-                } else {
-                    after[focused_at]
-                };
-                tab.focus = Focus::Last(kept);
-            }
+            tab.refilled(&mut slots);
         }
         assert!(slots.next().is_none(), "every view wanted is laid");
         assert!(taken.is_empty(), "every view laid is laid again");
