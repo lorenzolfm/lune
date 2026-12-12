@@ -322,12 +322,35 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
 }
 
 #[test]
+fn a_step_whose_agent_is_silent_while_its_command_uses_cpu_outlives_its_idle_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "#!/bin/sh\n\
+        printf '%s\\n' '{\"type\":\"system\",\"session_id\":\"s-1\"}'\n\
+        sh -c 'while :; do :; done'\n";
+    write_script(dir.path(), "claude", body);
+    let mut child = step_command(dir.path(), "claude")
+        .args(["--idle-secs", "1", "--timeout-secs", "4"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = lune_waits::ended("the busy silent step ends at its cap", &mut child);
+    assert!(!status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(
+        stdout.contains("error: the step ran past its 4s limit"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("was idle"), "{stdout}");
+}
+
+#[test]
 fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let failure_out = dir.path().join("failure.json");
     let body = "#!/bin/sh\n\
         printf '%s\\n' '{\"type\":\"system\",\"session_id\":\"s-1\"}'\n\
-        exec sleep 300\n";
+        sleep 300\n";
     write_script(dir.path(), "claude", body);
     let mut child = step_command(dir.path(), "claude")
         .args(["--idle-secs", "1", "--failure-out"])
@@ -340,7 +363,8 @@ fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
     let mut stdout = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
     assert!(
-        stdout.contains("claude was idle: it printed nothing for 1s"),
+        stdout
+            .contains("claude was idle: it printed nothing, and its commands used no CPU, for 1s"),
         "{stdout}"
     );
     assert_eq!(

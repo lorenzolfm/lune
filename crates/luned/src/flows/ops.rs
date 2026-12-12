@@ -2508,8 +2508,8 @@ pub fn with_step_limits(
         }
     };
     let notice = format!(
-        "{wall}; idle limit of {idle_spoken} (no output for {idle_spoken} stops the step—a long \
-         build or test run that prints nothing counts as idle)."
+        "{wall}; idle limit of {idle_spoken} (no output for {idle_spoken} stops the step, unless \
+         a command you started, such as a build or a test run, still uses CPU)."
     );
     assert!(
         notice.len() <= STEP_LIMITS_NOTICE_BYTES_MAX,

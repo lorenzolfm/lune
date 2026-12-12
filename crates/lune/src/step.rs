@@ -21,6 +21,7 @@ use lune_domain::flows::{
     STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure, StepFiles, StepReport, StepSaid, StepStamp,
 };
 use lune_protocol::TERMINAL_END_GRACE;
+use luned::AgentPid;
 use luned::program::Alone;
 use rustix::process::Signal;
 use serde::de::DeserializeOwned;
@@ -101,6 +102,12 @@ const STOP_POLL: Duration = Duration::from_millis(STOP_POLL_MS);
 const STOP_POLLS_PER_STEP_MAX: usize =
     (TIMEOUT_SECS_MAX * 1000).div_ceil(STOP_POLL_MS) as usize + 1;
 
+const CHILDREN_LOOK_MS: u64 = 500;
+
+const CHILDREN_LOOK: Duration = Duration::from_millis(CHILDREN_LOOK_MS);
+
+const CHILDREN_BUSY_SHARE_INVERSE: u32 = 100;
+
 const SIGNALLED_WAIT_MS: u64 = 500;
 
 const SIGNALLED_WAIT: Duration = Duration::from_millis(SIGNALLED_WAIT_MS);
@@ -115,6 +122,11 @@ const _: () = assert!(
     "a signalled step kills its agent's group in half the grace lune-mux gives the step"
 );
 
+const _: () = assert!(
+    CHILDREN_LOOK_MS < IDLE_SECS_MIN * 1000,
+    "an agent's busy commands are looked at more than once in its shortest idle limit"
+);
+const _: () = assert!(CHILDREN_BUSY_SHARE_INVERSE > 1);
 const _: () = assert!(TIMEOUT_SECS_MIN > 0);
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(TIMEOUT_SECS_DEFAULT <= TIMEOUT_SECS_MAX);
@@ -421,7 +433,7 @@ impl fmt::Display for Unfinished {
                 limit_secs,
             } => write!(
                 f,
-                "{} was idle: it printed nothing for {}s",
+                "{} was idle: it printed nothing, and its commands used no CPU, for {}s",
                 harness.program(),
                 limit_secs.get()
             ),
@@ -1085,6 +1097,9 @@ fn run_turn(
         ))
     })?;
     let child = agent.child();
+    let mut children = ChildrenCpu::started(
+        AgentPid::new(child.id()).expect("a spawned agent has a pid above init"),
+    );
     let stdout = child.stdout.take().expect("spawned child has piped stdout");
     let stderr = child.stderr.take().expect("spawned child has piped stderr");
 
@@ -1136,6 +1151,9 @@ fn run_turn(
             failure = Some(Unfinished::TimedOut(step.timeout_secs));
             break;
         };
+        if children.busy_since_last_look(now) {
+            last_heard = now;
+        }
         let Some(idle_remaining) = (last_heard + idle_max).checked_duration_since(now) else {
             failure = Some(Unfinished::Idle {
                 harness,
@@ -1225,6 +1243,34 @@ fn run_turn(
         }
     })?;
     Ok(summary)
+}
+
+struct ChildrenCpu {
+    agent: AgentPid,
+    spent: Duration,
+    looked_at: Instant,
+}
+
+impl ChildrenCpu {
+    fn started(agent: AgentPid) -> ChildrenCpu {
+        ChildrenCpu {
+            agent,
+            spent: luned::cpu_spent_below(agent),
+            looked_at: Instant::now(),
+        }
+    }
+
+    fn busy_since_last_look(&mut self, now: Instant) -> bool {
+        let window = now.saturating_duration_since(self.looked_at);
+        if window < CHILDREN_LOOK {
+            return false;
+        }
+        let spent = luned::cpu_spent_below(self.agent);
+        let used = spent.saturating_sub(self.spent);
+        self.spent = spent;
+        self.looked_at = now;
+        used.saturating_mul(CHILDREN_BUSY_SHARE_INVERSE) >= window
+    }
 }
 
 fn heard_line(
