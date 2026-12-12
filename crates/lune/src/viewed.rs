@@ -2451,6 +2451,7 @@ impl Viewed {
                     finding_ids,
                 },
                 FindingsAction::PostComments { pr } => ReviewAction::PostComments { pr: Some(pr) },
+                FindingsAction::AckPull { pr } => ReviewAction::AckPull { pr: Some(pr) },
             };
         }
         let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
@@ -3061,6 +3062,9 @@ impl Viewed {
                 ),
                 FindingsAction::PostComments { pr } => {
                     (Heeded::Changed, ReviewAction::PostComments { pr: Some(pr) })
+                }
+                FindingsAction::AckPull { pr } => {
+                    (Heeded::Changed, ReviewAction::AckPull { pr: Some(pr) })
                 }
             };
             return (heeded, action);

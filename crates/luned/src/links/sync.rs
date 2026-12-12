@@ -39,7 +39,7 @@ struct Viewed {
     head_ref_oid: String,
 }
 
-pub(super) fn to_head(dir: &Dir, link: &Link, remote: Option<&str>) -> Result<GitOid, String> {
+pub(crate) fn to_head(dir: &Dir, link: &Link, remote: Option<&str>) -> Result<GitOid, String> {
     let remote = match remote {
         Some(remote) => Some(remote.to_owned()),
         None => remote_of(dir, link)?,

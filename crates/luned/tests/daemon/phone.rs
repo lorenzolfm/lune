@@ -1350,6 +1350,20 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn watch_review(
+            &self,
+            _: Request<api::WatchReviewRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn unwatch_review(
+            &self,
+            _: Request<api::UnwatchReviewRequest>,
+        ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn change_projects(
             &self,
             _: Request<ChangeProjectsRequest>,

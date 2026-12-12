@@ -34,21 +34,61 @@ pub fn run(page: &PullPage) -> ExitCode {
     let mut input = stdin.lock();
     let mut err = io::stderr().lock();
     let mut out = io::stdout().lock();
-    run_ack_with(page, Some(&cwd), &mut input, &mut err, &mut out)
+    let mut posted_watch = None;
+    let code = run_ack_with_posted(
+        page,
+        Some(&cwd),
+        &mut input,
+        &mut err,
+        &mut out,
+        &mut posted_watch,
+    );
+    if let Some((gh_page, head)) = posted_watch
+        && let Ok(path) = luned::folder::find()
+        && let Ok(Some(folder)) = luned::folder::open(&path)
+        && folder.socket().exists()
+        && let Ok(mut daemon) = crate::reach::Luned::at(
+            folder.path(),
+            &crate::machines::Machine::Local,
+            crate::reach::ANSWER,
+        )
+    {
+        let _ = daemon.watch_review(&gh_page, &head, Some(&cwd));
+    }
+    code
 }
 
-pub fn run_ack_with(
+fn run_ack_with_posted(
     page: &PullPage,
     cwd: Option<&Dir>,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
     out: &mut impl Write,
+    posted_watch: &mut Option<(
+        lune_protocol::github::GitHubPullPage,
+        lune_domain::flows::GitOid,
+    )>,
 ) -> ExitCode {
     let inspected = match ack::inspect_for_cli(page, cwd) {
         Ok(inspected) => inspected,
         Err(why) => return report_error(prompt, &why),
     };
-    run_ack_inspected(page, &inspected, input, prompt, out, Submission::post)
+    run_ack_inspected(page, &inspected, input, prompt, out, |submission| {
+        let link = submission.post()?;
+        ack::record_draft_ack_posted(submission.page(), submission.head(), &link);
+        if let Ok(gh_page) = lune_protocol::github::GitHubPullPage::of(submission.page().clone()) {
+            if let Ok(state_dir) = luned::state::folder() {
+                let _ = luned::review_watch::record_user_posted_at(
+                    &state_dir,
+                    gh_page.clone(),
+                    submission.head().clone(),
+                    cwd.cloned(),
+                );
+            }
+            *posted_watch = Some((gh_page, submission.head().clone()));
+        }
+        Ok(link)
+    })
 }
 
 fn run_ack_inspected(

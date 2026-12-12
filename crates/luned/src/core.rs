@@ -15,7 +15,7 @@ use lune_domain::projects::{
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
-use lune_protocol::github::{Issue, PullRequest};
+use lune_protocol::github::{GitHubPullPage, Issue, PullRequest};
 use lune_protocol::machine::MachineId;
 use lune_protocol::program_status::{ChildProgramStatus, ProgramPhase, ProgramStatus, bound_fair};
 use lune_protocol::said::Said;
@@ -293,6 +293,12 @@ pub enum Command {
     },
     Flows(BTreeMap<WorktreeId, api::FlowSummary>),
     AttachFlows(SyncSender<crate::flows::Command>),
+    WatchedReviews(Vec<api::WatchedReview>),
+    WorktreeForPull {
+        pr: GitHubPullPage,
+        hint_dir: Option<Dir>,
+        answer: oneshot::Sender<Option<(WorktreeId, crate::layouts::Rooted)>>,
+    },
     Forwards(ForwardsSnapshot),
 }
 
@@ -360,6 +366,7 @@ pub struct Local {
     pub sayings: Vec<api::Saying>,
     pub projects: api::projects::Held,
     pub held_views: Result<Vec<HeldView>, String>,
+    pub watched_reviews: Vec<api::WatchedReview>,
 }
 
 impl Local {
@@ -388,6 +395,7 @@ impl Local {
                 held: Some(self.projects.clone()),
             }),
             forwards,
+            watched_reviews: self.watched_reviews.clone(),
         }
     }
 
@@ -405,6 +413,7 @@ impl Local {
             projects: Some(api::Projects {
                 held: Some(self.projects.clone()),
             }),
+            watched_reviews: self.watched_reviews.clone(),
         }
     }
 }
@@ -824,6 +833,7 @@ struct Known {
     sayings: Sayings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
+    watched_reviews: Vec<api::WatchedReview>,
     forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
     forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
@@ -843,6 +853,7 @@ impl Known {
             sayings: Vec::new(),
             projects: api::projects::Held::Unkept(initial_projects.to_owned()),
             held_views: Err(initial_projects.to_owned()),
+            watched_reviews: Vec::new(),
         };
         let known = Known {
             found: Scan {
@@ -877,6 +888,7 @@ impl Known {
             sayings: Sayings::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
+            watched_reviews: Vec::new(),
             forwards: Arc::new(Vec::new()),
             forwards_revision: None,
             told_revision: None,
@@ -1127,6 +1139,16 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.told_revision = None;
                 known.told_sessions.clear();
                 known.notify_flows();
+                continue;
+            }
+            Command::WatchedReviews(now) if now == known.watched_reviews => continue,
+            Command::WatchedReviews(now) => known.watched_reviews = now,
+            Command::WorktreeForPull {
+                pr,
+                hint_dir,
+                answer,
+            } => {
+                let _ = answer.send(known.worktree_for_pull(&pr, hint_dir.as_ref()));
                 continue;
             }
             Command::Forwards(now) => {
@@ -1544,7 +1566,42 @@ impl Known {
             sayings: self.sayings.fresh(now),
             projects: self.built_projects(),
             held_views: self.built_held_views(),
+            watched_reviews: self.watched_reviews.clone(),
         }
+    }
+
+    fn worktree_for_pull(
+        &self,
+        pr: &GitHubPullPage,
+        hint_dir: Option<&Dir>,
+    ) -> Option<(WorktreeId, crate::layouts::Rooted)> {
+        let projects = self.projects.as_ref().ok()?;
+        let mut by_hint = None;
+        for project in projects.all() {
+            for (dir, worktree) in project.placed() {
+                if let Some(found) = self.pull_request(&dir)
+                    && found.page.url() == pr.url()
+                {
+                    return Some((
+                        worktree.id(),
+                        crate::layouts::Rooted {
+                            dir,
+                            revision: self.revision,
+                        },
+                    ));
+                }
+                if hint_dir == Some(&dir) && by_hint.is_none() {
+                    by_hint = Some((
+                        worktree.id(),
+                        crate::layouts::Rooted {
+                            dir,
+                            revision: self.revision,
+                        },
+                    ));
+                }
+            }
+        }
+        by_hint
     }
 
     fn built_held_views(&self) -> Result<Vec<HeldView>, String> {

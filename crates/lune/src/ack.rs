@@ -240,6 +240,17 @@ impl Draft {
         }
     }
 
+    fn with_prefill(target: AckTarget, prefill: Option<&(AckKind, Option<String>)>) -> Draft {
+        let mut draft = Draft::new(target);
+        if let Some((kind, note)) = prefill {
+            draft.kind = *kind;
+            if let Some(text) = note {
+                draft.note.paste(text, PASTE_SCAN_BYTES_MAX);
+            }
+        }
+        draft
+    }
+
     fn head(&self) -> &GitOid {
         self.target.head()
     }
@@ -282,12 +293,25 @@ pub struct Ack {
     number: AckId,
     on: Machine,
     page: PullPage,
+    prefill: Option<(AckKind, Option<String>)>,
     stage: Stage,
 }
 
 impl Ack {
+    #[cfg(test)]
     #[must_use]
     pub fn new(number: AckId, on: Machine, page: PullPage, dir: Dir) -> (Ack, Inspecting) {
+        Ack::new_with_draft(number, on, page, dir, None)
+    }
+
+    #[must_use]
+    pub fn new_with_draft(
+        number: AckId,
+        on: Machine,
+        page: PullPage,
+        dir: Dir,
+        prefill: Option<(AckKind, Option<String>)>,
+    ) -> (Ack, Inspecting) {
         let inspecting = Inspecting {
             number,
             on: on.clone(),
@@ -297,6 +321,7 @@ impl Ack {
             number,
             on,
             page,
+            prefill,
             stage: Stage::Checking,
         };
         (ack, inspecting)
@@ -319,7 +344,7 @@ impl Ack {
         self.stage = match inspected {
             Ok(CheckedWorktree::Moved(moved)) => Stage::HeadMoved(moved),
             Ok(CheckedWorktree::Matched(head)) => Stage::Compose {
-                draft: Draft::new(AckTarget::Matched(head)),
+                draft: Draft::with_prefill(AckTarget::Matched(head), self.prefill.as_ref()),
                 error: None,
             },
             Err(why) => Stage::Failed(why),
@@ -390,7 +415,10 @@ impl Ack {
                 KeyCode::Char('y' | 'Y') if bare => {
                     let moved = moved.clone();
                     self.stage = Stage::Compose {
-                        draft: Draft::new(AckTarget::MovedConfirmed(moved)),
+                        draft: Draft::with_prefill(
+                            AckTarget::MovedConfirmed(moved),
+                            self.prefill.as_ref(),
+                        ),
                         error: None,
                     };
                     Keyed::Nothing

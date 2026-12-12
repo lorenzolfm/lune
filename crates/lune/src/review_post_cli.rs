@@ -45,23 +45,44 @@ pub fn run(link: &str) -> ExitCode {
     let mut input = stdin.lock();
     let mut err = io::stderr().lock();
     let mut out = io::stdout().lock();
-    run_with(
+    let mut posted_watch = None;
+    let code = run_with_posted(
         &state_dir,
         link,
         cwd.as_ref(),
         &mut input,
         &mut err,
         &mut out,
-    )
+        &mut posted_watch,
+    );
+    if let Some((page, head)) = posted_watch {
+        notify_daemon_watch(&page, &head, cwd.as_ref());
+    }
+    code
 }
 
-pub fn run_with(
+fn notify_daemon_watch(page: &GitHubPullPage, head: &GitOid, cwd: Option<&Dir>) {
+    if let Ok(path) = luned::folder::find()
+        && let Ok(Some(folder)) = luned::folder::open(&path)
+        && folder.socket().exists()
+        && let Ok(mut daemon) = crate::reach::Luned::at(
+            folder.path(),
+            &crate::machines::Machine::Local,
+            crate::reach::ANSWER,
+        )
+    {
+        let _ = daemon.watch_review(page, head, cwd);
+    }
+}
+
+fn run_with_posted(
     state_dir: &Path,
     link: &str,
     cwd: Option<&Dir>,
     input: &mut impl BufRead,
     prompt: &mut impl Write,
     out: &mut impl Write,
+    posted_watch: &mut Option<(GitHubPullPage, GitOid)>,
 ) -> ExitCode {
     let page = match parse_pull_link(link) {
         Ok(page) => page,
@@ -83,7 +104,18 @@ pub fn run_with(
         prompt,
         out,
         |reviewed_head, head_policy, digest| {
-            review_post::post_at(state_dir, &page, cwd, reviewed_head, head_policy, digest)
+            let outcome =
+                review_post::post_at(state_dir, &page, cwd, reviewed_head, head_policy, digest)?;
+            if let PostOutcome::Posted(ref posted) = outcome {
+                let _ = luned::review_watch::record_user_posted_at(
+                    state_dir,
+                    posted.page().clone(),
+                    posted.reviewed_head().clone(),
+                    cwd.cloned(),
+                );
+                *posted_watch = Some((posted.page().clone(), posted.reviewed_head().clone()));
+            }
+            Ok(outcome)
         },
     )
 }
@@ -96,20 +128,25 @@ fn run_inspected(
     mut post: impl FnMut(&GitOid, PostHeadPolicy, &ReportDigest) -> Result<PostOutcome, Unposted>,
 ) -> ExitCode {
     let ready = match inspected {
-        InspectedReviewPost::NothingToPost { page, counts, .. } => {
+        InspectedReviewPost::NothingToPost {
+            page,
+            counts,
+            already_posted_replies,
+            ..
+        } => {
             let target = format!("{}{}", page.repository(), page.number());
-            let note = if counts.already_posted > 0 {
-                format!(
-                    "all {} comment finding(s) on {target} are already posted",
-                    counts.already_posted
-                )
+            let total_already = counts
+                .already_posted
+                .saturating_add(*already_posted_replies);
+            let note = if total_already > 0 {
+                format!("all {total_already} comment/reply item(s) on {target} are already posted")
             } else if counts.skipped > 0 {
                 format!(
                     "no unposted comment findings to post for {target} ({} skipped)",
                     counts.skipped
                 )
             } else {
-                format!("no unposted comment findings to post for {target}")
+                format!("no unposted comment findings or replies to post for {target}")
             };
             if writeln!(prompt, "{note}").is_err() {
                 return ExitCode::FAILURE;
@@ -124,15 +161,14 @@ fn run_inspected(
         return ExitCode::FAILURE;
     }
 
-    let count = ready.candidates().len();
-    let noun = comment_noun(count);
+    let items_phrase = post_items_phrase(ready.candidates().len(), ready.replies().len());
     let question = if ready.head_moved() {
         format!(
-            "Post {count} {noun} on {target} at reviewed commit {} anyway? [y/N] ",
+            "Post {items_phrase} on {target} at reviewed commit {} anyway? [y/N] ",
             short_sha(ready.reviewed_head())
         )
     } else {
-        format!("Post {count} {noun} on {target}? [y/N] ")
+        format!("Post {items_phrase} on {target}? [y/N] ")
     };
 
     match ask_yes_no(prompt, input, &question) {
@@ -165,7 +201,7 @@ fn run_inspected(
                 return ExitCode::FAILURE;
             }
             let retry_question = format!(
-                "Post {count} {noun} on {target} at reviewed commit {} anyway? [y/N] ",
+                "Post {items_phrase} on {target} at reviewed commit {} anyway? [y/N] ",
                 short_sha(moved.reviewed())
             );
             match ask_yes_no(prompt, input, &retry_question) {
@@ -250,6 +286,18 @@ fn sanitize_terminal(text: &str) -> String {
         .collect()
 }
 
+fn post_items_phrase(comments: usize, replies: usize) -> String {
+    match (comments, replies) {
+        (0, r) => format!("{r} {}", if r == 1 { "reply" } else { "replies" }),
+        (c, 0) => format!("{c} {}", comment_noun(c)),
+        (c, r) => format!(
+            "{c} {} and {r} {}",
+            comment_noun(c),
+            if r == 1 { "reply" } else { "replies" }
+        ),
+    }
+}
+
 fn comment_noun(count: usize) -> &'static str {
     if count == 1 { "comment" } else { "comments" }
 }
@@ -289,12 +337,14 @@ fn write_summary(prompt: &mut impl Write, ready: &ReadyToPost, target: &str) -> 
             ready.live_head(),
         )?;
     }
-    let count = ready.candidates().len();
-    let noun = comment_noun(count);
+    let items_phrase = post_items_phrase(ready.candidates().len(), ready.replies().len());
     let counts = ready.counts();
     let mut extras = Vec::new();
-    if counts.already_posted > 0 {
-        extras.push(format!("{} already posted", counts.already_posted));
+    let already = counts
+        .already_posted
+        .saturating_add(ready.already_posted_replies());
+    if already > 0 {
+        extras.push(format!("{already} already posted"));
     }
     if counts.skipped > 0 {
         extras.push(format!("{} skipped", counts.skipped));
@@ -306,21 +356,36 @@ fn write_summary(prompt: &mut impl Write, ready: &ReadyToPost, target: &str) -> 
     };
     writeln!(
         prompt,
-        "Will post {count} {noun} on {target} at commit {}{extra_note}:",
+        "Will post {items_phrase} on {target} at commit {}{extra_note}:",
         short_sha(ready.reviewed_head())
     )
     .map_err(|error| format!("output does not write: {error}"))?;
-    for (index, candidate) in ready.candidates().iter().enumerate() {
+    let mut index = 0usize;
+    for candidate in ready.candidates() {
+        index += 1;
         let location = match candidate.start_line() {
             Some(start) => format!("{}:{start}-{}", candidate.path(), candidate.line()),
             None => format!("{}:{}", candidate.path(), candidate.line()),
         };
         writeln!(
             prompt,
-            "  {}. {location} [{}] — {}",
-            index + 1,
+            "  {index}. {location} [{}] — {}",
             candidate.side(),
             sanitize_terminal(candidate.summary().as_str())
+        )
+        .map_err(|error| format!("output does not write: {error}"))?;
+    }
+    for reply in ready.replies() {
+        index += 1;
+        let location = match (reply.path(), reply.line()) {
+            (Some(path), Some(line)) => format!("{path}:{line}"),
+            (Some(path), None) => path.to_string(),
+            (None, _) => format!("comment #{}", reply.comment_id()),
+        };
+        writeln!(
+            prompt,
+            "  {index}. reply {location} — {}",
+            sanitize_terminal(reply.body().as_str())
         )
         .map_err(|error| format!("output does not write: {error}"))?;
     }

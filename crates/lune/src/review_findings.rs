@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag, ReviewFinding, ReviewMode,
-    ReviewReport,
+    DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag,
+    ReviewFinding, ReviewMode, ReviewReport, ThreadReply, ThreadStatus,
 };
 use lune_protocol::github::GitHubPullPage;
 use luned::flows::review_store::{self, LoadReviewOutcome, SavedReview, UpdateOutcome};
@@ -125,7 +125,7 @@ pub fn load_review_dir(dir: &Path, expected_head: &GitOid) -> LoadOutcome {
         LoadReviewOutcome::Loaded { report, pr_summary } => {
             LoadOutcome::Loaded(Box::new(LoadedFindings {
                 dir: dir.to_owned(),
-                report,
+                report: *report,
                 pr_summary,
             }))
         }
@@ -156,9 +156,17 @@ impl DraftPurpose {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftTarget {
+    Finding(FindingId),
+    Reply(FindingId),
+    DraftAck(DraftAckKind),
+}
+
 #[derive(Clone, Debug)]
 pub struct DraftEditor {
     pub finding_id: FindingId,
+    pub target: DraftTarget,
     pub location: String,
     pub summary: String,
     pub purpose: DraftPurpose,
@@ -225,6 +233,64 @@ impl DraftEditor {
         DraftEditor::build(finding, DraftPurpose::PickWithDraft)
     }
 
+    #[must_use]
+    pub fn edit_reply(reply: &ThreadReply) -> DraftEditor {
+        let raw = reply.body_str().unwrap_or("");
+        let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
+        let cursor = text.len();
+        DraftEditor {
+            finding_id: reply.id().clone(),
+            target: DraftTarget::Reply(reply.id().clone()),
+            location: reply.location_label(),
+            summary: reply.reason().as_str().to_owned(),
+            purpose: DraftPurpose::Edit {
+                requires_non_empty: false,
+            },
+            text,
+            cursor,
+            scroll: 0,
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn pick_reply_with_draft(reply: &ThreadReply) -> DraftEditor {
+        let raw = reply.body_str().unwrap_or("");
+        let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
+        let cursor = text.len();
+        DraftEditor {
+            finding_id: reply.id().clone(),
+            target: DraftTarget::Reply(reply.id().clone()),
+            location: reply.location_label(),
+            summary: reply.reason().as_str().to_owned(),
+            purpose: DraftPurpose::PickWithDraft,
+            text,
+            cursor,
+            scroll: 0,
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn edit_draft_ack(head: &GitOid, ack: &DraftAck) -> DraftEditor {
+        let raw = ack.note_str().unwrap_or("");
+        let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
+        let cursor = text.len();
+        DraftEditor {
+            finding_id: FindingId::parse("ack").expect("ack is a valid id"),
+            target: DraftTarget::DraftAck(ack.kind()),
+            location: ack.ack_line(head),
+            summary: "Optional note included above the ACK line".to_owned(),
+            purpose: DraftPurpose::Edit {
+                requires_non_empty: false,
+            },
+            text,
+            cursor,
+            scroll: 0,
+            error: None,
+        }
+    }
+
     fn build(finding: &ReviewFinding, purpose: DraftPurpose) -> DraftEditor {
         let raw = finding.body_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
@@ -233,6 +299,7 @@ impl DraftEditor {
         assert!(text.is_char_boundary(cursor));
         DraftEditor {
             finding_id: finding.id().clone(),
+            target: DraftTarget::Finding(finding.id().clone()),
             location: finding.location_label(),
             summary: finding.summary().as_str().to_owned(),
             purpose,
@@ -748,6 +815,41 @@ pub enum FindingsAction {
     PostComments {
         pr: GitHubPullPage,
     },
+    AckPull {
+        pr: GitHubPullPage,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectableItem {
+    DraftAck,
+    ThreadReply(usize),
+    Finding(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectedKey {
+    DraftAck,
+    ThreadReply(FindingId),
+    Finding(FindingId),
+}
+
+fn selectable_items(report: &ReviewReport) -> Vec<SelectableItem> {
+    let mut items = Vec::with_capacity(
+        usize::from(report.draft_ack().is_some())
+            + report.thread_replies().len()
+            + report.findings().len(),
+    );
+    if report.draft_ack().is_some() {
+        items.push(SelectableItem::DraftAck);
+    }
+    for idx in 0..report.thread_replies().len() {
+        items.push(SelectableItem::ThreadReply(idx));
+    }
+    for idx in grouped_finding_indices(report) {
+        items.push(SelectableItem::Finding(idx));
+    }
+    items
 }
 
 #[derive(Clone, Debug)]
@@ -799,9 +901,17 @@ impl FindingsPane {
     pub fn tab_label(&self) -> String {
         match &self.state {
             FindingsPaneState::Loaded(view) => {
-                let picked = view.loaded.report.picked_count();
+                let picked = view.loaded.report.picked_count()
+                    + view.loaded.report.postable_replies().count();
                 if picked > 0 {
                     format!("{TAB} ({picked})")
+                } else if view
+                    .loaded
+                    .report
+                    .draft_ack()
+                    .is_some_and(|a| !a.is_posted())
+                {
+                    format!("{TAB} (ACK)")
                 } else {
                     TAB.to_owned()
                 }
@@ -879,7 +989,7 @@ impl FindingsPane {
                 && *fresh != view.loaded
             {
                 view.loaded = *fresh;
-                let total = view.loaded.report.findings().len();
+                let total = selectable_items(&view.loaded.report).len();
                 if total == 0 {
                     view.cursor = 0;
                 } else {
@@ -925,19 +1035,30 @@ impl FindingsPane {
                 }
                 let (previous_selected, previous_scroll, previous_follow) = match &self.state {
                     FindingsPaneState::Loaded(view) if same_source => {
-                        (selected_finding_id(view), view.scroll, view.follow_cursor)
+                        (selected_item_key(view), view.scroll, view.follow_cursor)
                     }
-                    FindingsPaneState::Loaded(view) => (selected_finding_id(view), 0, true),
+                    FindingsPaneState::Loaded(view) => (selected_item_key(view), 0, true),
                     FindingsPaneState::Unavailable(_) => (None, 0, true),
                 };
                 match load_review_dir(&dir, &head_sha) {
                     LoadOutcome::Loaded(loaded) => {
                         let cursor = previous_selected
                             .as_ref()
-                            .and_then(|id| {
-                                grouped_finding_indices(&loaded.report)
-                                    .into_iter()
-                                    .position(|idx| loaded.report.findings()[idx].id() == id)
+                            .and_then(|key| {
+                                selectable_items(&loaded.report).into_iter().position(
+                                    |item| match (key, item) {
+                                        (SelectedKey::DraftAck, SelectableItem::DraftAck) => true,
+                                        (
+                                            SelectedKey::ThreadReply(id),
+                                            SelectableItem::ThreadReply(idx),
+                                        ) => loaded.report.thread_replies()[idx].id() == id,
+                                        (
+                                            SelectedKey::Finding(id),
+                                            SelectableItem::Finding(idx),
+                                        ) => loaded.report.findings()[idx].id() == id,
+                                        _ => false,
+                                    },
+                                )
                             })
                             .unwrap_or(0);
                         let changed = match &self.state {
@@ -987,11 +1108,11 @@ impl FindingsPane {
         let FindingsPaneState::Loaded(view) = &mut self.state else {
             return false;
         };
-        let grouped = grouped_finding_indices(&view.loaded.report);
-        let Some(pos) = grouped
-            .iter()
-            .position(|&idx| view.loaded.report.findings()[idx].id() == id)
-        else {
+        let items = selectable_items(&view.loaded.report);
+        let Some(pos) = items.iter().position(|item| match item {
+            SelectableItem::Finding(idx) => view.loaded.report.findings()[*idx].id() == id,
+            SelectableItem::DraftAck | SelectableItem::ThreadReply(_) => false,
+        }) else {
             return false;
         };
         if view.cursor == pos {
@@ -1029,14 +1150,27 @@ impl FindingsPane {
                     return FindingsAction::Redraw;
                 }
                 EditorOutcome::Save(draft) => {
-                    let finding_id = editor.finding_id.clone();
+                    let target = editor.target.clone();
                     let purpose = editor.purpose;
-                    let result = view.loaded.mutate_and_save(move |report| match purpose {
-                        DraftPurpose::Edit { .. } => report.edit_finding_draft(&finding_id, &draft),
-                        DraftPurpose::PickWithDraft => {
-                            report.pick_finding_with_draft(&finding_id, &draft)
-                        }
-                    });
+                    let result =
+                        view.loaded
+                            .mutate_and_save(move |report| match (target, purpose) {
+                                (DraftTarget::Finding(finding_id), DraftPurpose::Edit { .. }) => {
+                                    report.edit_finding_draft(&finding_id, &draft)
+                                }
+                                (DraftTarget::Finding(finding_id), DraftPurpose::PickWithDraft) => {
+                                    report.pick_finding_with_draft(&finding_id, &draft)
+                                }
+                                (DraftTarget::Reply(reply_id), DraftPurpose::Edit { .. }) => {
+                                    report.edit_reply_draft(&reply_id, &draft)
+                                }
+                                (DraftTarget::Reply(reply_id), DraftPurpose::PickWithDraft) => {
+                                    report.pick_reply_with_draft(&reply_id, &draft)
+                                }
+                                (DraftTarget::DraftAck(kind), _) => {
+                                    report.edit_draft_ack(kind, &draft)
+                                }
+                            });
                     return match result {
                         Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
                         Ok(MutationOutcome::Conflict) => {
@@ -1059,8 +1193,8 @@ impl FindingsPane {
             }
         }
 
-        let grouped = grouped_finding_indices(&view.loaded.report);
-        let len = grouped.len();
+        let items = selectable_items(&view.loaded.report);
+        let len = items.len();
         if len > 0 {
             view.cursor = view.cursor.min(len - 1);
         } else {
@@ -1157,72 +1291,186 @@ impl FindingsPane {
                 }
                 FindingsAction::Redraw
             }
-            KeyCode::Char('x') if bare => {
-                let Some(&idx) = grouped.get(view.cursor) else {
+            KeyCode::Char('x') if bare => match items.get(view.cursor) {
+                None => FindingsAction::None,
+                Some(SelectableItem::DraftAck) => {
+                    let Some(ack) = view.loaded.report.draft_ack().cloned() else {
+                        return FindingsAction::None;
+                    };
+                    if ack.is_posted() {
+                        return FindingsAction::Notice(
+                            "drafted ACK is already posted to GitHub".to_owned(),
+                        );
+                    }
+                    let next_kind = ack.kind().toggle();
+                    let note = ack.note_str().unwrap_or("").to_owned();
+                    match view
+                        .loaded
+                        .mutate_and_save(move |report| report.edit_draft_ack(next_kind, &note))
+                    {
+                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
+                        Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
+                            "review.json changed on disk; reloaded latest findings".to_owned(),
+                        ),
+                        Err(why) => {
+                            FindingsAction::Notice(format!("could not update ACK kind: {why}"))
+                        }
+                    }
+                }
+                Some(SelectableItem::ThreadReply(idx)) => {
+                    let reply = view.loaded.report.thread_replies()[*idx].clone();
+                    if reply.is_posted() {
+                        return FindingsAction::Notice(format!(
+                            "reply {} is already posted to GitHub",
+                            reply.id()
+                        ));
+                    }
+                    if reply.body().is_none() {
+                        view.editor = Some(DraftEditor::pick_reply_with_draft(&reply));
+                        return FindingsAction::Redraw;
+                    }
+                    let id = reply.id().clone();
+                    match view
+                        .loaded
+                        .mutate_and_save(move |report| report.toggle_reply_picked(&id).map(|_| ()))
+                    {
+                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
+                        Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
+                            "review.json changed on disk; reloaded latest findings".to_owned(),
+                        ),
+                        Err(why) => {
+                            FindingsAction::Notice(format!("could not update reply pick: {why}"))
+                        }
+                    }
+                }
+                Some(SelectableItem::Finding(idx)) => {
+                    let mode = view.loaded.report.mode();
+                    let finding = view.loaded.report.findings()[*idx].clone();
+                    if finding.is_posted() {
+                        return FindingsAction::Notice(format!(
+                            "finding {} is already posted to GitHub",
+                            finding.id()
+                        ));
+                    }
+                    if finding.is_fixed() {
+                        return FindingsAction::Notice(format!(
+                            "finding {} is already fixed",
+                            finding.id()
+                        ));
+                    }
+                    if finding.needs_draft_to_pick(mode) {
+                        view.editor = Some(DraftEditor::pick_with_draft(&finding));
+                        return FindingsAction::Redraw;
+                    }
+                    let id = finding.id().clone();
+                    match view.loaded.mutate_and_save(move |report| {
+                        report.toggle_finding_picked(&id).map(|_| ())
+                    }) {
+                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
+                        Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
+                            "review.json changed on disk; reloaded latest findings".to_owned(),
+                        ),
+                        Err(why) => FindingsAction::Notice(format!("could not update pick: {why}")),
+                    }
+                }
+            },
+            KeyCode::Char('t') if bare => {
+                if !matches!(items.get(view.cursor), Some(SelectableItem::DraftAck)) {
+                    return FindingsAction::None;
+                }
+                let Some(ack) = view.loaded.report.draft_ack().cloned() else {
                     return FindingsAction::None;
                 };
-                let mode = view.loaded.report.mode();
-                let finding = view.loaded.report.findings()[idx].clone();
-                if finding.is_posted() {
-                    return FindingsAction::Notice(format!(
-                        "finding {} is already posted to GitHub",
-                        finding.id()
-                    ));
+                if ack.is_posted() {
+                    return FindingsAction::Notice(
+                        "drafted ACK is already posted to GitHub".to_owned(),
+                    );
                 }
-                if finding.is_fixed() {
-                    return FindingsAction::Notice(format!(
-                        "finding {} is already fixed",
-                        finding.id()
-                    ));
-                }
-                if finding.needs_draft_to_pick(mode) {
-                    view.editor = Some(DraftEditor::pick_with_draft(&finding));
-                    return FindingsAction::Redraw;
-                }
-                let id = finding.id().clone();
+                let next_kind = ack.kind().toggle();
+                let note = ack.note_str().unwrap_or("").to_owned();
                 match view
                     .loaded
-                    .mutate_and_save(move |report| report.toggle_finding_picked(&id).map(|_| ()))
+                    .mutate_and_save(move |report| report.edit_draft_ack(next_kind, &note))
                 {
                     Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
                     Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
                         "review.json changed on disk; reloaded latest findings".to_owned(),
                     ),
-                    Err(why) => FindingsAction::Notice(format!("could not update pick: {why}")),
+                    Err(why) => FindingsAction::Notice(format!("could not update ACK kind: {why}")),
                 }
             }
-            KeyCode::Char('e' | 'i') if bare => {
-                let Some(&idx) = grouped.get(view.cursor) else {
-                    return FindingsAction::None;
-                };
-                let mode = view.loaded.report.mode();
-                let finding = &view.loaded.report.findings()[idx];
-                if finding.is_posted() {
-                    return FindingsAction::Notice(format!(
-                        "finding {} is already posted and cannot be edited",
-                        finding.id()
+            KeyCode::Char('e' | 'i') if bare => match items.get(view.cursor) {
+                None => FindingsAction::None,
+                Some(SelectableItem::DraftAck) => {
+                    let Some(ack) = view.loaded.report.draft_ack() else {
+                        return FindingsAction::None;
+                    };
+                    if ack.is_posted() {
+                        return FindingsAction::Notice(
+                            "drafted ACK is already posted and cannot be edited".to_owned(),
+                        );
+                    }
+                    view.editor = Some(DraftEditor::edit_draft_ack(
+                        view.loaded.report.head_sha(),
+                        ack,
                     ));
+                    FindingsAction::Redraw
                 }
-                if finding.is_fixed() {
-                    return FindingsAction::Notice(format!(
-                        "finding {} is already fixed and cannot be edited",
-                        finding.id()
-                    ));
+                Some(SelectableItem::ThreadReply(idx)) => {
+                    let reply = &view.loaded.report.thread_replies()[*idx];
+                    if reply.is_posted() {
+                        return FindingsAction::Notice(format!(
+                            "reply {} is already posted and cannot be edited",
+                            reply.id()
+                        ));
+                    }
+                    view.editor = Some(DraftEditor::edit_reply(reply));
+                    FindingsAction::Redraw
                 }
-                view.editor = Some(DraftEditor::edit(finding, mode));
-                FindingsAction::Redraw
-            }
-            KeyCode::Enter if bare => {
-                let Some(&idx) = grouped.get(view.cursor) else {
-                    return FindingsAction::None;
-                };
-                let finding_id = view.loaded.report.findings()[idx].id().clone();
-                FindingsAction::JumpToDiff {
-                    finding_id,
-                    pr: view.pr.clone(),
-                    head_sha: view.loaded.report.head_sha().clone(),
+                Some(SelectableItem::Finding(idx)) => {
+                    let mode = view.loaded.report.mode();
+                    let finding = &view.loaded.report.findings()[*idx];
+                    if finding.is_posted() {
+                        return FindingsAction::Notice(format!(
+                            "finding {} is already posted and cannot be edited",
+                            finding.id()
+                        ));
+                    }
+                    if finding.is_fixed() {
+                        return FindingsAction::Notice(format!(
+                            "finding {} is already fixed and cannot be edited",
+                            finding.id()
+                        ));
+                    }
+                    view.editor = Some(DraftEditor::edit(finding, mode));
+                    FindingsAction::Redraw
                 }
-            }
+            },
+            KeyCode::Enter if bare => match items.get(view.cursor) {
+                Some(SelectableItem::Finding(idx)) => {
+                    let finding_id = view.loaded.report.findings()[*idx].id().clone();
+                    FindingsAction::JumpToDiff {
+                        finding_id,
+                        pr: view.pr.clone(),
+                        head_sha: view.loaded.report.head_sha().clone(),
+                    }
+                }
+                Some(SelectableItem::DraftAck) => {
+                    if view
+                        .loaded
+                        .report
+                        .draft_ack()
+                        .is_some_and(|a| !a.is_posted())
+                    {
+                        FindingsAction::AckPull {
+                            pr: view.pr.clone(),
+                        }
+                    } else {
+                        FindingsAction::None
+                    }
+                }
+                Some(SelectableItem::ThreadReply(_)) | None => FindingsAction::None,
+            },
             KeyCode::Char('a') if bare => {
                 let picked_ids: Vec<FindingId> = view
                     .loaded
@@ -1230,21 +1478,37 @@ impl FindingsPane {
                     .picked_findings()
                     .map(|finding| finding.id().clone())
                     .collect();
-                if picked_ids.is_empty() {
-                    return FindingsAction::Notice(
-                        "No findings picked — press x on findings to pick them first".to_owned(),
-                    );
-                }
                 if view.loaded.report.mode().is_own_pr() {
-                    FindingsAction::StartFix {
+                    if picked_ids.is_empty() {
+                        return FindingsAction::Notice(
+                            "No findings picked — press x on findings to pick them first"
+                                .to_owned(),
+                        );
+                    }
+                    return FindingsAction::StartFix {
                         pr: view.pr.clone(),
                         reviewed_head: view.loaded.report.head_sha().clone(),
                         finding_ids: picked_ids,
-                    }
-                } else {
+                    };
+                }
+                let picked_replies = view.loaded.report.postable_replies().count();
+                if !picked_ids.is_empty() || picked_replies > 0 {
                     FindingsAction::PostComments {
                         pr: view.pr.clone(),
                     }
+                } else if view
+                    .loaded
+                    .report
+                    .draft_ack()
+                    .is_some_and(|a| !a.is_posted())
+                {
+                    FindingsAction::AckPull {
+                        pr: view.pr.clone(),
+                    }
+                } else {
+                    FindingsAction::Notice(
+                        "No findings or replies picked — press x to pick them first".to_owned(),
+                    )
                 }
             }
             _ => FindingsAction::None,
@@ -1256,7 +1520,7 @@ impl FindingsPane {
         match &self.state {
             FindingsPaneState::Unavailable(_) => crate::review::ReviewFindingsContext::None,
             FindingsPaneState::Loaded(view) => {
-                if view.loaded.report.findings().is_empty() {
+                if selectable_items(&view.loaded.report).is_empty() {
                     crate::review::ReviewFindingsContext::SummaryOnly
                 } else {
                     crate::review::ReviewFindingsContext::OnFinding
@@ -1304,11 +1568,17 @@ impl FindingsPane {
     }
 }
 
-fn selected_finding_id(view: &LoadedFindingsView) -> Option<FindingId> {
-    let grouped = grouped_finding_indices(&view.loaded.report);
-    grouped
-        .get(view.cursor)
-        .map(|&idx| view.loaded.report.findings()[idx].id().clone())
+fn selected_item_key(view: &LoadedFindingsView) -> Option<SelectedKey> {
+    let items = selectable_items(&view.loaded.report);
+    match items.get(view.cursor)? {
+        SelectableItem::DraftAck => Some(SelectedKey::DraftAck),
+        SelectableItem::ThreadReply(idx) => Some(SelectedKey::ThreadReply(
+            view.loaded.report.thread_replies()[*idx].id().clone(),
+        )),
+        SelectableItem::Finding(idx) => Some(SelectedKey::Finding(
+            view.loaded.report.findings()[*idx].id().clone(),
+        )),
+    }
 }
 
 fn draw_unavailable_pane(buffer: &mut Buffer, area: Rect, reason: &FindingsUnavailableReason) {
@@ -1442,7 +1712,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
     }
     rows.push(Line::default());
 
-    let total = view.loaded.report.findings().len();
+    let total = selectable_items(&view.loaded.report).len();
     if total == 0 {
         view.cursor = 0;
         rows.push(Line::styled(
@@ -1456,6 +1726,91 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
     let mut selected_start_row = 0usize;
     let mut selected_end_row = 0usize;
     let mut flat_pos = 0usize;
+
+    if let Some(ack) = view.loaded.report.draft_ack() {
+        let active = flat_pos == view.cursor;
+        rows.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                "Draft ACK",
+                Style::new()
+                    .fg(moonlight::GREEN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if active {
+            selected_start_row = rows.len();
+        }
+        rows.push(format_draft_ack_row(head, ack, active, width));
+        if let Some(note) = ack.note_str() {
+            let note_width = width.saturating_sub(9).max(1);
+            let row_bg = if active {
+                moonlight::LIFTED
+            } else {
+                moonlight::INK
+            };
+            let body_fg = if ack.is_posted() {
+                moonlight::MUTE
+            } else {
+                moonlight::TEXT
+            };
+            for wrapped in wrap_box_text(note, note_width).into_iter().take(4) {
+                rows.push(Line::from(vec![
+                    Span::styled("         ", Style::new().bg(row_bg)),
+                    Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                ]));
+            }
+        }
+        if active {
+            selected_end_row = rows.len().saturating_sub(1);
+        }
+        flat_pos += 1;
+        rows.push(Line::default());
+    }
+
+    if !view.loaded.report.thread_replies().is_empty() {
+        let replies = view.loaded.report.thread_replies();
+        rows.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("Thread Replies ({})", replies.len()),
+                Style::new()
+                    .fg(moonlight::CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        for reply in replies {
+            let active = flat_pos == view.cursor;
+            if active {
+                selected_start_row = rows.len();
+            }
+            rows.push(format_thread_reply_row(reply, active, width));
+            if let Some(body) = reply.body_str() {
+                let note_width = width.saturating_sub(9).max(1);
+                let row_bg = if active {
+                    moonlight::LIFTED
+                } else {
+                    moonlight::INK
+                };
+                let body_fg = if reply.is_posted() {
+                    moonlight::MUTE
+                } else {
+                    moonlight::TEXT
+                };
+                for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
+                    rows.push(Line::from(vec![
+                        Span::styled("         ", Style::new().bg(row_bg)),
+                        Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                    ]));
+                }
+            }
+            if active {
+                selected_end_row = rows.len().saturating_sub(1);
+            }
+            flat_pos += 1;
+        }
+        rows.push(Line::default());
+    }
     for tag in FindingTag::ordered_for(mode) {
         let indices: Vec<usize> = view
             .loaded
@@ -1544,10 +1899,21 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
         line.render(Rect::new(area.x, top_y + row_y, area.width, 1), buffer);
     }
 
+    let picked_replies = view.loaded.report.postable_replies().count();
+    let total_picked = counts.picked + picked_replies;
+    let unposted_ack = view
+        .loaded
+        .report
+        .draft_ack()
+        .is_some_and(|a| !a.is_posted());
     let action_label = if mode.is_own_pr() {
         format!("Fix {} picked", counts.picked)
+    } else if total_picked > 0 {
+        format!("Post {total_picked} picked")
+    } else if unposted_ack {
+        "ACK PR".to_owned()
     } else {
-        format!("Post {} picked", counts.picked)
+        "Post 0 picked".to_owned()
     };
     let footer = menu::keys_line(
         width,
@@ -1575,6 +1941,133 @@ pub fn grouped_finding_indices(report: &ReviewReport) -> Vec<usize> {
     }
     assert_eq!(out.len(), report.findings().len());
     out
+}
+
+fn format_draft_ack_row(
+    head: &GitOid,
+    ack: &DraftAck,
+    active: bool,
+    width: usize,
+) -> Line<'static> {
+    let bg = if active {
+        moonlight::LIFTED
+    } else {
+        moonlight::INK
+    };
+    let marker = if active { " ▸ " } else { "   " };
+    let (badge, badge_color) = if ack.is_posted() {
+        ("[✓]", moonlight::GREEN)
+    } else {
+        ("[★]", moonlight::GREEN)
+    };
+    let line = format!(" {} {}", ack.kind().tag(), short_sha(head));
+    let mut status_badges = Vec::new();
+    if ack.is_posted() {
+        status_badges.push((" [posted]", moonlight::GREEN));
+    } else {
+        status_badges.push((
+            " [ready — press a to ACK, t to toggle utACK]",
+            moonlight::GREEN,
+        ));
+    }
+    if ack.is_edited() {
+        status_badges.push((" [edited]", moonlight::CYAN));
+    }
+    let mut spans = vec![
+        Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
+        Span::styled(
+            badge,
+            Style::new()
+                .fg(badge_color)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            sidebar::cut(&line, width.saturating_sub(marker.width() + badge.width())),
+            Style::new()
+                .fg(if active { ACCENT } else { moonlight::TEXT })
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    for (text, color) in status_badges {
+        spans.push(Span::styled(text, Style::new().fg(color).bg(bg)));
+    }
+    Line::from(spans)
+}
+
+fn format_thread_reply_row(reply: &ThreadReply, active: bool, width: usize) -> Line<'static> {
+    let bg = if active {
+        moonlight::LIFTED
+    } else {
+        moonlight::INK
+    };
+    let marker = if active { " ▸ " } else { "   " };
+    let (checkbox, check_color) = if reply.is_posted() {
+        ("[✓]", moonlight::GREEN)
+    } else if reply.is_picked() {
+        ("[x]", ACCENT)
+    } else {
+        ("[ ]", moonlight::MUTE)
+    };
+    let loc = format!(" {}  {}", reply.id(), reply.location_label());
+    let (status_label, status_color) = match reply.status() {
+        ThreadStatus::Addressed => (" [addressed]", moonlight::GREEN),
+        ThreadStatus::Answered => (" [answered]", moonlight::CYAN),
+        ThreadStatus::Ignored => (" [ignored]", moonlight::YELLOW),
+        ThreadStatus::Open => (" [open]", moonlight::MUTE),
+    };
+    let mut outcome_badges: Vec<(&'static str, Color)> = vec![(status_label, status_color)];
+    if reply.is_posted() {
+        outcome_badges.push((" [posted]", moonlight::GREEN));
+    }
+    if reply.is_edited() {
+        outcome_badges.push((" [edited]", moonlight::CYAN));
+    }
+    let badge_width: usize = outcome_badges.iter().map(|(text, _)| text.width()).sum();
+    let fixed_width = marker.width() + checkbox.width() + loc.width() + badge_width + 2;
+    let reason_room = width.saturating_sub(fixed_width);
+    let reason = if reason_room > 0 {
+        format!(
+            "  {}",
+            sidebar::cut(reply.reason().as_str().trim(), reason_room)
+        )
+    } else {
+        String::new()
+    };
+    let text_fg = if reply.is_posted() || !reply.is_picked() {
+        moonlight::MUTE
+    } else {
+        moonlight::TEXT
+    };
+    let mut spans = vec![
+        Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
+        Span::styled(
+            checkbox,
+            Style::new()
+                .fg(check_color)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            loc,
+            Style::new()
+                .fg(if active { ACCENT } else { moonlight::BLUE })
+                .bg(bg)
+                .add_modifier(if active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+    ];
+    for (badge, color) in outcome_badges {
+        spans.push(Span::styled(badge, Style::new().fg(color).bg(bg)));
+    }
+    if !reason.is_empty() {
+        spans.push(Span::styled(reason, Style::new().fg(text_fg).bg(bg)));
+    }
+    Line::from(spans)
 }
 
 fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize) -> Line<'static> {
@@ -2283,6 +2776,74 @@ mod tests {
         assert!(
             !screen.contains('\x1b'),
             "escape sequence leaked:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn findings_pane_renders_edits_and_acts_on_thread_replies_and_draft_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/cashubtc/cdk/pull/2736").unwrap();
+        let head = GitOid::parse(&"b".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{
+                "head_sha": "{head}",
+                "next_step": "reply",
+                "findings": [],
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/a.rs","line":10,"status":"addressed","reason":"fixed","body":"ty"}},
+                    {{"id":"r2","comment_id":102,"path":"src/b.rs","line":20,"status":"open","reason":"missing check","body":"still missing?"}}
+                ]
+            }}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, None).unwrap();
+
+        let mut pane = FindingsPane::empty();
+        assert!(pane.sync(
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                dir: dir.path().to_path_buf(),
+                head_sha: head.clone(),
+                worktree_head: Some(head.clone()),
+            },
+            false,
+        ));
+        assert_eq!(pane.tab_label(), "findings (2)");
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('a'))),
+            FindingsAction::PostComments { pr: pr.clone() }
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('x'))),
+            FindingsAction::Mutated
+        );
+        assert_eq!(pane.tab_label(), "findings (1)");
+
+        let ack_dir = tempfile::tempdir().unwrap();
+        let ack_report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{head}","next_step":"ack","findings":[],"draft_ack":{{"kind":"ack","note":"tested locally"}}}}"#
+        ))
+        .unwrap();
+        review_store::save_review_dir(ack_dir.path(), &ack_report, None).unwrap();
+
+        let mut ack_pane = FindingsPane::empty();
+        assert!(ack_pane.sync(
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                dir: ack_dir.path().to_path_buf(),
+                head_sha: head.clone(),
+                worktree_head: Some(head),
+            },
+            false,
+        ));
+        assert_eq!(ack_pane.tab_label(), "findings (ACK)");
+        assert_eq!(
+            ack_pane.key(&KeyEvent::from(KeyCode::Char('t'))),
+            FindingsAction::Mutated
+        );
+        assert_eq!(
+            ack_pane.key(&KeyEvent::from(KeyCode::Char('a'))),
+            FindingsAction::AckPull { pr }
         );
     }
 }

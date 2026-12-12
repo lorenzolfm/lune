@@ -24,12 +24,12 @@ use lune_domain::flows::{
     PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
     ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StepFailure, StepLimits,
     StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
-    TerminalExit, UnattendedStage, default_review_skills, review_stages, step_and_skill,
+    TerminalExit, UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
-use lune_protocol::github::PullPage;
+use lune_protocol::github::{GitHubPullPage, PullPage};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -203,6 +203,7 @@ pub enum Command {
         revision: Revision,
     },
     AgentSessions(BTreeMap<ViewId, String>),
+    AttachReviewWatch(SyncSender<crate::review_watch::Command>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,6 +459,8 @@ impl Actor {
             core,
             layouts,
             wake_github,
+            review_watch: None,
+            active_review_cycles: BTreeMap::new(),
             worktrees: Worktrees::default(),
             generations: BTreeMap::new(),
             next_generation: NonZeroU64::MIN,
@@ -565,6 +568,8 @@ struct Actor {
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
+    review_watch: Option<SyncSender<crate::review_watch::Command>>,
+    active_review_cycles: BTreeMap<WorktreeId, (GitHubPullPage, lune_domain::flows::GitOid)>,
     worktrees: Worktrees,
     generations: BTreeMap<WorktreeId, NonZeroU64>,
     next_generation: NonZeroU64,
@@ -790,6 +795,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
             last_sweep = Instant::now();
         }
         actor.flush_dirty();
+        actor.sync_review_watch();
         let summaries = actor.registry.summaries();
         actor.say_stages(&summaries);
         actor.tell_core(&summaries);
@@ -1101,7 +1107,7 @@ impl Actor {
             .get(FLOW_NAME_DEFAULT)
             .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
         let skills = review_skills.unwrap_or_else(default_review_skills);
-        let stage_labels: Vec<String> = review_stages(&skills)
+        let stage_labels: Vec<String> = review_stages_for(&skills, review.has_new_commits())
             .into_iter()
             .map(|stage| stage.label.as_str().to_owned())
             .collect();
@@ -1500,6 +1506,52 @@ impl Actor {
             .map(|summary| summary_to_api(&summary))))
     }
 
+    fn sync_review_watch(&mut self) {
+        let Some(watch) = &self.review_watch else {
+            return;
+        };
+        let mut live_ids = Vec::new();
+        for (worktree, run) in self.registry.iter() {
+            let Some(ctx) = run.review() else {
+                continue;
+            };
+            live_ids.push(worktree);
+            match run.phase() {
+                FlowPhase::Done(lune_domain::flows::FlowDone::Reviewed) => {
+                    if let Some((pr, head)) = self.active_review_cycles.remove(&worktree) {
+                        assert_eq!(pr, *ctx.pr());
+                        assert_eq!(head, *ctx.head_sha());
+                        crate::review_watch::notify_flow_finished(watch, &pr, head);
+                    }
+                }
+                FlowPhase::Paused(_) => {
+                    if let Some((pr, _)) = self.active_review_cycles.remove(&worktree) {
+                        crate::review_watch::notify_flow_stopped(watch, &pr);
+                    }
+                }
+                _ if run.is_active() => {
+                    self.active_review_cycles
+                        .insert(worktree, (ctx.pr().clone(), ctx.head_sha().clone()));
+                }
+                _ => {
+                    if let Some((pr, _)) = self.active_review_cycles.remove(&worktree) {
+                        crate::review_watch::notify_flow_stopped(watch, &pr);
+                    }
+                }
+            }
+        }
+        let dropped: Vec<(WorktreeId, GitHubPullPage)> = self
+            .active_review_cycles
+            .iter()
+            .filter(|(wt, _)| !live_ids.contains(wt))
+            .map(|(&wt, (pr, _))| (wt, pr.clone()))
+            .collect();
+        for (wt, pr) in dropped {
+            self.active_review_cycles.remove(&wt);
+            crate::review_watch::notify_flow_stopped(watch, &pr);
+        }
+    }
+
     fn tell_core(&mut self, summaries: &BTreeMap<WorktreeId, FlowSummary>) {
         let summaries: BTreeMap<WorktreeId, api::FlowSummary> = summaries
             .iter()
@@ -1700,6 +1752,9 @@ impl Actor {
                 if self.registry.len() != before {
                     self.dirty = true;
                 }
+            }
+            Command::AttachReviewWatch(watch) => {
+                self.review_watch = Some(watch);
             }
             Command::AgentSessions(sessions) => {
                 let worktrees: Vec<(WorktreeId, ViewId)> = self

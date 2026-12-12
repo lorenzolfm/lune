@@ -1736,6 +1736,13 @@ enum FlowTransition {
 }
 
 type FlowStates = HashMap<(Machine, WorktreeId), FlowState>;
+type WatchedReviewStates = HashMap<
+    (Machine, String),
+    (
+        lune_domain::flows::GitOid,
+        lune_domain::review_watch::CycleStepReady,
+    ),
+>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SyncedTabs {
     viewed: u64,
@@ -1895,6 +1902,10 @@ enum Effect {
     InspectReviewPost(review_post::Inspecting),
     CancelInspectReviewPost(ReviewPostId),
     PostReviewComments(review_post::Submitting),
+    UnwatchReview {
+        on: Machine,
+        page: GitHubPullPage,
+    },
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -2270,6 +2281,7 @@ pub struct App {
     alerts: Alerts,
     desktop: Desktop,
     flow_states: Option<FlowStates>,
+    watched_review_ready: Option<WatchedReviewStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
     pending_findings_select: Option<(Machine, WorktreeId, lune_domain::reviews::FindingId)>,
     pending_diff_jump: Option<(Machine, WorktreeId, lune_domain::reviews::FindingId)>,
@@ -3166,6 +3178,46 @@ impl Runner {
                         app.apply_at(submitting.into_refused(busy.to_string()), now);
                     }
                 }
+            }
+            Effect::UnwatchReview { on, page } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("unwatch: {why}"), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("unwatch: {busy}"), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let result = caught("unwatching review panicked", || {
+                        Luned::at(&luned, &on, reach::ANSWER)?.unwatch_review(&page)
+                    });
+                    let target = format!("{}#{}", page.repository(), page.number().get());
+                    match result {
+                        Ok(true) => {
+                            let note = Said::new(format!("stopped watching {target}"))
+                                .expect("unwatch notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Ok(false) => {
+                            let note = Said::new(format!("{target} was not being watched"))
+                                .expect("unwatch notice is non-empty");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note = Said::new(format!("unwatch {target}: {why}"))
+                                .expect("unwatch error notice is non-empty");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }));
             }
             Effect::Picker { number, ask } => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
@@ -4122,6 +4174,7 @@ impl App {
             alerts: Alerts::new(focused),
             desktop,
             flow_states: None,
+            watched_review_ready: None,
             last_reviewed_worktree: None,
             pending_findings_select: None,
             pending_diff_jump: None,
@@ -4457,6 +4510,9 @@ impl App {
             }
             Effect::PostReviewComments(submitting) => {
                 self.apply_at(submitting.into_refused(why), now);
+            }
+            Effect::UnwatchReview { .. } => {
+                self.notice_at(Level::Error, format!("unwatch: {why}"), now);
             }
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
@@ -5225,8 +5281,9 @@ impl App {
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
-                let reviewed_worktrees = self.check_flow_transitions();
+                let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
                     let mut refetch_ports = None;
@@ -5655,6 +5712,7 @@ impl App {
                         log::say(&format!("ack: posted {kind} on {target}: {url}"));
                         self.sidebar
                             .notify(Level::Info, format!("posted {kind} on {target}: {url}"));
+                        let _ = self.sync_review_findings(true);
                     }
                     Err(Unposted::Refused(_)) => {}
                     Err(Unposted::InDoubt(why)) => {
@@ -5693,12 +5751,23 @@ impl App {
                 );
                 match &outcome {
                     Ok(ReviewPostOutcome::Posted(posted)) => {
-                        let count = posted.posted_count().get();
-                        let noun = if count == 1 { "comment" } else { "comments" };
+                        let comments = posted.comments_count();
+                        let replies = posted.replies_count();
+                        let summary = match (comments, replies) {
+                            (0, r) => format!("{r} {}", if r == 1 { "reply" } else { "replies" }),
+                            (c, 0) => {
+                                format!("{c} {}", if c == 1 { "comment" } else { "comments" })
+                            }
+                            (c, r) => format!(
+                                "{c} {} and {r} {}",
+                                if c == 1 { "comment" } else { "comments" },
+                                if r == 1 { "reply" } else { "replies" }
+                            ),
+                        };
                         self.sidebar.notify(
                             Level::Info,
                             format!(
-                                "Posted {count} {noun} on {target}: {}",
+                                "Posted {summary} on {target}: {}",
                                 posted.review_url().url()
                             ),
                         );
@@ -7291,6 +7360,10 @@ impl App {
                 self.open_review_post_from_view(pr, now);
                 true
             }
+            ReviewAction::AckPull { pr } => {
+                self.open_ack_from_view(pr, now);
+                true
+            }
         }
     }
 
@@ -8654,6 +8727,9 @@ impl App {
             Asked::PostReviewComments { on, page, dir } => {
                 self.open_review_post(on, page, dir, wall);
             }
+            Asked::UnwatchReview { on, page } => {
+                self.queue_effect(Effect::UnwatchReview { on, page });
+            }
             Asked::OpenFindings { on, worktree } => {
                 self.open_findings_for(&on, worktree, wall);
             }
@@ -8810,6 +8886,35 @@ impl App {
             }
         }
         reviewed
+    }
+
+    fn check_watched_review_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
+        let mut current = WatchedReviewStates::new();
+        let mut newly_ready = Vec::new();
+        for (machine, worktree_id, row) in self.sidebar.watched_reviews_ready() {
+            let Some((head, step)) = row.ready_step else {
+                continue;
+            };
+            let key = (machine.clone(), row.pr.url().to_owned());
+            let next = (head, step);
+            if let Some(previous) = self.watched_review_ready.as_ref()
+                && previous.get(&key) != Some(&next)
+            {
+                let notice = next.1.notice_text(&row.pr);
+                self.sidebar.notify(Level::Info, notice.clone());
+                self.desktop.tell(Told::flow(
+                    notice,
+                    format!("Open {} to edit and post", row.pr.url()),
+                ));
+                if let Some(worktree_id) = worktree_id {
+                    self.last_reviewed_worktree = Some((machine.clone(), worktree_id));
+                    newly_ready.push((machine, worktree_id));
+                }
+            }
+            current.insert(key, next);
+        }
+        self.watched_review_ready = Some(current);
+        newly_ready
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
@@ -9505,6 +9610,26 @@ impl App {
         self.open_review_post(on, page, dir, now);
     }
 
+    fn open_ack_from_view(&mut self, pr: Option<GitHubPullPage>, now: SystemTime) {
+        let target = self.viewed().and_then(|right| {
+            let on = right.machine().clone();
+            let wt_id = right.worktree();
+            let (_, wt) = self.projected.holding(&on, wt_id)?;
+            let page = pr
+                .map(GitHubPullPage::into_pull_page)
+                .or_else(|| self.sidebar.pull_request_for(&on, &wt.folder))?;
+            Some((on, page, wt.folder.clone()))
+        });
+        let Some((on, page, dir)) = target else {
+            self.sidebar.notify(
+                Level::Error,
+                "ack: could not determine pull request for this worktree".to_owned(),
+            );
+            return;
+        };
+        self.open_ack(on, page, dir, now);
+    }
+
     #[must_use]
     fn maybe_fetch_diff(&mut self, force: bool) -> bool {
         let Some(right) = self.viewed() else {
@@ -9844,8 +9969,25 @@ impl App {
             );
             return;
         }
+        let prefill = if on == Machine::Local
+            && let Some(Ok(state_dir)) = self.state_folder.as_ref().map(state::Folder::root)
+            && let Ok(gh_page) = GitHubPullPage::of(page.clone())
+            && let Ok(Some(saved)) =
+                luned::flows::review_store::latest_review_for_pull(state_dir, &gh_page)
+            && let luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } =
+                luned::flows::review_store::load_review_dir(&saved.dir, &saved.head_sha)
+            && let Some(draft_ack) = report.draft_ack().filter(|ack| !ack.is_posted())
+        {
+            let kind = match draft_ack.kind() {
+                lune_domain::reviews::DraftAckKind::Ack => AckKind::Ack,
+                lune_domain::reviews::DraftAckKind::UtAck => AckKind::UtAck,
+            };
+            Some((kind, draft_ack.note_str().map(str::to_owned)))
+        } else {
+            None
+        };
         let number = self.next_ack();
-        let (ack, inspecting) = Ack::new(number, on, page, dir);
+        let (ack, inspecting) = Ack::new_with_draft(number, on, page, dir, prefill);
         self.give(self.pane.side(), Some(Over::Ack(ack)), now);
         self.queue_effect(Effect::InspectAck(inspecting));
     }
@@ -23620,5 +23762,111 @@ diff --git a/src/lib.rs b/src/lib.rs
             screen.contains("1111111") && screen.contains("2222222"),
             "diff view should explain HEAD moved past reviewed commit:\n{screen}"
         );
+    }
+
+    #[test]
+    fn watched_review_ready_emits_reply_and_ack_notices_and_prefills_ack_modal() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        let pr_url = "https://github.com/cashubtc/cdk/pull/2736";
+
+        let make_host = |seq: u64, watched: Vec<luned::api::WatchedReview>| luned::api::Host {
+            version: Some(luned::api::Version { pid: 1, seq }),
+            watched_reviews: watched,
+            ..luned::api::Host::default()
+        };
+
+        app.handle_at(Event::Daemon(Ok(make_host(1, Vec::new()))), now);
+        assert!(app.sidebar.notices().newest().is_none());
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(
+                2,
+                vec![luned::api::WatchedReview {
+                    pr_url: pr_url.to_owned(),
+                    last_reviewed_head: sha_a.clone(),
+                    worktree_dir: Some("/w/cdk/pr-2736".to_owned()),
+                    state: luned::api::WatchedReviewState::Ready.into(),
+                    ready_step: Some(luned::api::WatchedReviewStep {
+                        head_sha: sha_a,
+                        kind: Some(luned::api::watched_review_step::Kind::Reply(
+                            luned::api::watched_review_step::ReplyStep {
+                                reply_count: 3,
+                                comment_count: 0,
+                            },
+                        )),
+                    }),
+                }],
+            ))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("3 replies drafted on cashubtc/cdk#2736")
+        );
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(
+                3,
+                vec![luned::api::WatchedReview {
+                    pr_url: pr_url.to_owned(),
+                    last_reviewed_head: sha_b.clone(),
+                    worktree_dir: Some("/w/cdk/pr-2736".to_owned()),
+                    state: luned::api::WatchedReviewState::Ready.into(),
+                    ready_step: Some(luned::api::WatchedReviewStep {
+                        head_sha: sha_b.clone(),
+                        kind: Some(luned::api::watched_review_step::Kind::Ack(())),
+                    }),
+                }],
+            ))),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("ready to ACK cashubtc/cdk#2736")
+        );
+
+        let gh_pr = GitHubPullPage::parse(pr_url).unwrap();
+        let head = lune_domain::flows::GitOid::parse(&sha_b).unwrap();
+        let folder = lune_domain::reviews::review_dir(state.path(), &gh_pr, &head).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(lune_domain::reviews::REVIEW_JSON_FILE),
+            format!(
+                r#"{{"head_sha":"{sha_b}","next_step":"ack","findings":[],"draft_ack":{{"kind":"utack","note":"reviewed cleanly"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let page = PullPage::parse(pr_url).unwrap();
+        let dir = Dir::parse("/w/cdk/pr-2736").unwrap();
+        app.open_ack(Machine::Local, page, dir, now.system);
+        let effects = app.take_effects();
+        let ack_id = match effects.as_slice() {
+            [Effect::InspectAck(inspecting)] => inspecting.number(),
+            other => panic!("expected InspectAck, got {other:?}"),
+        };
+        app.handle_at(
+            Event::AckInspected {
+                number: ack_id,
+                inspected: Ok(luned::ack::CheckedWorktree::Matched(head)),
+            },
+            now,
+        );
+        app.post_ack();
+        match app.take_effects().as_slice() {
+            [Effect::PostAck(submitting)] => {
+                assert_eq!(submitting.kind(), AckKind::UtAck);
+                assert!(
+                    submitting.body().contains("reviewed cleanly")
+                        && submitting.body().contains(&format!("utACK {sha_b}")),
+                    "unexpected prefilled ACK body: {}",
+                    submitting.body()
+                );
+            }
+            other => panic!("expected PostAck, got {other:?}"),
+        }
     }
 }

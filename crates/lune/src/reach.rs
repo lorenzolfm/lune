@@ -5,9 +5,10 @@ use std::pin::{Pin, pin};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use lune_domain::flows::GitOid;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Dir, OwnedFolder, WorktreeId};
-use lune_protocol::github::NameWithOwner;
+use lune_protocol::github::{GitHubPullPage, NameWithOwner};
 use lune_protocol::said::Said;
 use luned::ack::{
     self, InspectedAck, Inspection as AckInspection, ReviewLink, Submission as AckSubmission,
@@ -20,7 +21,7 @@ use luned::api::{
     ListFlowsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
     ListListeningPortsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
     ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsResponse,
+    StartReviewFlowRequest, TranscriptEndsResponse, UnwatchReviewRequest, WatchReviewRequest,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -537,6 +538,33 @@ impl Luned {
             answer,
         )
         .map_err(|why| ReviewUnposted::InDoubt(told_by(self.on.destination(), &why)))
+    }
+
+    pub fn watch_review(
+        &mut self,
+        page: &GitHubPullPage,
+        reviewed_head: &GitOid,
+        dir: Option<&Dir>,
+    ) -> Result<(), String> {
+        let request = WatchReviewRequest {
+            on: self.asked_on(),
+            url: page.url().to_owned(),
+            reviewed_head: reviewed_head.as_str().to_owned(),
+            dir: dir.map(|d| d.as_str().to_owned()),
+        };
+        self.ask(|daemon, patience| async move { daemon.watch_review(patience, request).await })
+    }
+
+    pub fn unwatch_review(&mut self, page: &GitHubPullPage) -> Result<bool, String> {
+        let request = UnwatchReviewRequest {
+            on: self.asked_on(),
+            url: page.url().to_owned(),
+        };
+        let reply =
+            self.ask(
+                |daemon, patience| async move { daemon.unwatch_review(patience, request).await },
+            )?;
+        Ok(reply.removed)
     }
 
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {

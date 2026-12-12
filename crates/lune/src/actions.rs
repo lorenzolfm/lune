@@ -379,6 +379,7 @@ actions! {
     ReviewPickFinding,
     ReviewActOnFindings,
     PostReviewComments,
+    UnwatchReview,
     Ask,
     FileIssue,
     IssueFromLink,
@@ -854,6 +855,12 @@ impl Action {
                 'c',
                 "Post comments",
                 &["pr", "pull", "github", "submit", "drafts"],
+            ),
+            Action::UnwatchReview => sub(
+                Domain::Review,
+                'u',
+                "Unwatch",
+                &["stop", "watch", "pr", "pull", "review"],
             ),
             Action::Ask => leaf(Domain::Ask, "Ask", &["question", "chat"]),
             Action::FileIssue => sub(

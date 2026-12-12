@@ -18,10 +18,11 @@ use crate::git;
 use crate::log;
 use crate::program::Alone;
 
-pub(super) const EVENTS: [&str; 4] = [
+pub(super) const EVENTS: [&str; 5] = [
     "com.github.pull_request.check_suite.status.changed.v1",
     "com.github.pull_request.head.changed.v1",
     "com.github.pull_request.merge_conflict.v1",
+    "com.github.pull_request.review.submitted.v1",
     "com.github.pull_request.state.changed.v1",
 ];
 
@@ -663,8 +664,8 @@ mod tests {
             "one subscription is shared by every listener"
         );
         assert!(
-            !EVENTS.iter().any(|event| event.contains("review")),
-            "reviews are not listened to until lune shows them"
+            EVENTS.contains(&"com.github.pull_request.review.submitted.v1"),
+            "submitted reviews are listened to for watched PR review cycles"
         );
     }
 
