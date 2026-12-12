@@ -1285,6 +1285,20 @@ fn a_review_view_is_listed_reordered_and_closed_through_change_projects() {
         .then_some(())
     });
 
+    let terminal_refused = asked(
+        &owned.host,
+        Change::CloseView(CloseView {
+            terminal: None,
+            view: Some(terminal),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        terminal_refused.code(),
+        Code::InvalidArgument,
+        "CloseView.view refuses to close a terminal without its TerminalKey: {terminal_refused:?}"
+    );
+
     asked(
         &owned.host,
         Change::CloseView(CloseView {

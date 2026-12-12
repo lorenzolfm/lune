@@ -2777,15 +2777,18 @@ impl Layouts {
                 let closing = self.close_terminal(terminal, Recall::Kept)?;
                 Ok(Changing::ClosingView(closing))
             }
-            CloseTarget::View(view) => {
+            CloseTarget::NonTerminal(view) => {
                 let projects = self.kept().map_err(Failed::NotKept)?;
-                if projects.holding_view(view).is_none() {
+                let Some((_, held)) = projects.holding_view(view) else {
                     return Err(Failed::Gone(format!("no layout holds the view {view}")));
+                };
+                if held.terminal().is_some() {
+                    return Err(Failed::Refused(format!(
+                        "view {view} is a terminal; close it by its terminal key"
+                    )));
                 }
-                match self.close(view)? {
-                    Closes::Now => Ok(Changing::Done(Outcome::Done)),
-                    Closes::Later(closing) => Ok(Changing::ClosingView(closing)),
-                }
+                self.close_now(view, Recall::Kept)?;
+                Ok(Changing::Done(Outcome::Done))
             }
         }
     }

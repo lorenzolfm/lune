@@ -1609,8 +1609,12 @@ impl Known {
                 "a worktree layout holds at most {LAYOUT_VIEWS_MAX} views"
             );
             assert!(
-                terminals.len() <= listed_views.len(),
-                "listed views include every terminal"
+                listed_views
+                    .iter()
+                    .filter(|view| matches!(view.kind, Some(api::listed_view::Kind::Terminal(()))))
+                    .map(|view| view.id)
+                    .eq(terminals.iter().map(|terminal| terminal.id)),
+                "listed terminal views match terminals in order"
             );
             api::Worktree {
                 id: worktree.id().get(),

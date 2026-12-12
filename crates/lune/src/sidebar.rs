@@ -1275,7 +1275,6 @@ enum Row {
     NonTerminal {
         machine: Machine,
         place: NonTerminalPlace,
-        kind: NonTerminalKind,
         here: bool,
         hits: Vec<usize>,
     },
@@ -2158,16 +2157,11 @@ impl<'a> FlashRow<'a> {
                 view: *view_id,
                 name: label,
             }),
-            Row::NonTerminal {
-                machine,
-                place,
-                kind,
-                ..
-            } => Some(FlashRow::View {
+            Row::NonTerminal { machine, place, .. } => Some(FlashRow::View {
                 on: machine,
                 place: FlashViewPlace::NonTerminal(place),
                 view: place.view,
-                name: kind.label(),
+                name: place.kind.label(),
             }),
             Row::Machine { .. }
             | Row::Project { .. }
@@ -5661,12 +5655,7 @@ impl SidebarState {
                         age: Some(age(*since, wall)),
                     });
                 }
-                Row::NonTerminal {
-                    machine,
-                    place,
-                    kind,
-                    ..
-                } => {
+                Row::NonTerminal { machine, place, .. } => {
                     let worktree = worktrees
                         .last_mut()
                         .expect("a view row comes after its worktree's row");
@@ -5684,7 +5673,7 @@ impl SidebarState {
                         id: place.view,
                         mark: None,
                         new: false,
-                        label: kind.label().to_owned(),
+                        label: place.kind.label().to_owned(),
                         age: None,
                     });
                 }
@@ -6747,7 +6736,6 @@ impl SidebarState {
                                     let row = Row::NonTerminal {
                                         machine: machine.clone(),
                                         place,
-                                        kind: *kind,
                                         here,
                                         hits: hits.unwrap_or_default(),
                                     };
@@ -12548,8 +12536,9 @@ fn row_lines(
             }
         }
         Row::NonTerminal {
-            kind, here, hits, ..
+            place, here, hits, ..
         } => {
+            let kind = place.kind;
             let label = kind.label();
             let label_style = Look::Plain.label();
             let mut spans = vec![margin(*here)];
@@ -12561,7 +12550,7 @@ fn row_lines(
                 spans.push(Span::raw(" ".repeat(MARK)));
             }
             spans.push(Span::raw(" "));
-            match non_terminal_icon(*kind) {
+            match non_terminal_icon(kind) {
                 Some(icon) => spans.push(Span::styled(icon, label_style)),
                 None => spans.push(Span::raw(" ".repeat(icons::WIDTH))),
             }

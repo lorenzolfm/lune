@@ -9866,7 +9866,12 @@ impl App {
                     .worktrees()
                     .iter()
                     .find(|it| it.id == place.worktree.worktree)
-                    .is_some_and(|it| it.view(place.view).is_some());
+                    .is_some_and(|it| {
+                        matches!(
+                            it.view(place.view),
+                            Some(rows::View::NonTerminal { kind, .. }) if *kind == place.kind
+                        )
+                    });
                 if !held {
                     return Err(format!("luned lists no view {} in {session}", place.view));
                 }
