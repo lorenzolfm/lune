@@ -2874,6 +2874,10 @@ mod tests {
         let gh_script = format!(
             "#!/bin/sh\n\
              log='{log}'\n\
+             if [ \"$1 $2\" = 'api --hostname' ]; then\n\
+                 printf '%s\\n' '{{\"total_count\":0,\"check_suites\":[]}}'\n\
+                 exit 0\n\
+             fi\n\
              if [ \"$#\" = 4 ] && [ \"$1 $2 $3\" = 'pr view --json' ]; then\n\
                  IFS= read -r head < .git/HEAD || exit 1\n\
                  case \"$head\" in\n\
@@ -3067,6 +3071,10 @@ mod tests {
             "#!/bin/sh\n\
              mode=$(cat '{mode}')\n\
              log='{log}'\n\
+             if [ \"$1 $2\" = 'api --hostname' ]; then\n\
+                 printf '%s\\n' '{{\"total_count\":0,\"check_suites\":[]}}'\n\
+                 exit 0\n\
+             fi\n\
              if [ \"$1 $2\" = 'repo view' ]; then\n\
                  if [ \"$mode\" = 'fork-parent' ]; then\n\
                      printf '%s\\n' '{{\"defaultBranchRef\":{{\"name\":\"main\"}},\"parent\":{{\"name\":\"repo\",\"owner\":{{\"login\":\"upstream\"}}}},\"url\":\"https://github.com/me/repo\"}}'\n\

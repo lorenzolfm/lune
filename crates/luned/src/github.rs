@@ -574,13 +574,43 @@ fn find(
     };
     let ran = program::run(&mut gh, LIMIT)
         .map_err(|error| format!("{asked} could not be run: {error}"))?;
-    match ran.answer() {
-        Ok(said) => parse(&said)
-            .map(Some)
-            .map_err(|why| format!("{asked} said what does not read: {why}")),
-        Err(why) if NONE.iter().any(|none| why.starts_with(none)) => Ok(None),
-        Err(why) => Err(format!("{asked}: {why}")),
+    let pulled = match ran.answer() {
+        Ok(said) => {
+            parse(&said).map_err(|why| format!("{asked} said what does not read: {why}"))?
+        }
+        Err(why) if NONE.iter().any(|none| why.starts_with(none)) => return Ok(None),
+        Err(why) => return Err(format!("{asked}: {why}")),
+    };
+    if !suites_may_pend(&pulled) {
+        return Ok(Some(pulled));
     }
+    let unfinished = checks::asked_suites(&pulled.pull_request.page, &pulled.head)?;
+    Ok(Some(with_unfinished_suites(pulled, unfinished)))
+}
+
+fn suites_may_pend(pulled: &Pulled) -> bool {
+    match pulled.pull_request.state {
+        State::Open {
+            checks: Some(checks),
+            ..
+        } => checks.pending == 0,
+        State::Open { checks: None, .. } | State::Merged | State::Closed => false,
+    }
+}
+
+pub(crate) fn with_unfinished_suites(mut pulled: Pulled, unfinished: u32) -> Pulled {
+    assert!(
+        suites_may_pend(&pulled),
+        "only a pull request with no pending check counts suites"
+    );
+    if let State::Open {
+        checks: Some(checks),
+        ..
+    } = &mut pulled.pull_request.state
+    {
+        checks.pending = unfinished;
+    }
+    pulled
 }
 
 fn viewed_repository(
@@ -1489,10 +1519,14 @@ impl Rests {
     }
 }
 
+const HEAD_SETTLES: Duration = Duration::from_mins(1);
+
 struct Said {
     at: Instant,
     found: Option<PullRequestAt>,
     statuses_pending: bool,
+    head_moved_at: Option<Instant>,
+    settling: bool,
 }
 
 impl Said {
@@ -1549,7 +1583,7 @@ impl Asked {
         let Some(said) = self.said.as_ref() else {
             return false;
         };
-        if said.statuses_pending {
+        if said.statuses_pending || said.settling {
             return false;
         }
         let settled = |found: &PullRequest| found.verdict().is_some() && !found.is_pending();
@@ -1646,10 +1680,14 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         let new = before
             .as_ref()
             .is_none_or(|was| was.pull_request() != pull_request);
+        let head_moved_at = head_moved_at(before.as_ref(), found.as_ref(), now);
+        let settling = settling(before.as_ref(), found.as_ref(), head_moved_at, now);
         let said = Said {
             at: now,
             found,
             statuses_pending,
+            head_moved_at,
+            settling,
         };
         (Some(said), trouble, 0, new)
     };
@@ -1671,8 +1709,9 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         .as_ref()
         .and_then(Said::pull_request)
         .is_some_and(PullRequest::is_pending);
+    let settling = said.as_ref().is_some_and(|said| said.settling);
     let rest = match rested {
-        _ if moved => rests.pending(),
+        _ if moved || settling => rests.pending(),
         _ if !pending => rests.settled(),
         Some(rested) if !new => rested
             .saturating_mul(2)
@@ -1692,6 +1731,41 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         failed,
         trouble,
     }
+}
+
+fn head_moved_at(
+    before: Option<&Said>,
+    found: Option<&PullRequestAt>,
+    now: Instant,
+) -> Option<Instant> {
+    let (before, found) = (before?, found?);
+    let Some(was) = before.found.as_ref() else {
+        return Some(now);
+    };
+    if was.pull_request.page != found.pull_request.page {
+        return Some(now);
+    }
+    if was.head == found.head {
+        return before.head_moved_at;
+    }
+    Some(now)
+}
+
+fn settling(
+    before: Option<&Said>,
+    found: Option<&PullRequestAt>,
+    head_moved_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    let Some(found) = found.filter(|found| found.pull_request.is_open()) else {
+        return false;
+    };
+    let fresh = head_moved_at.is_some_and(|at| now.saturating_duration_since(at) < HEAD_SETTLES);
+    let was = before.and_then(Said::pull_request);
+    let turned = was.is_some_and(|was| {
+        was.page == found.pull_request.page && was.verdict() != found.pull_request.verdict()
+    });
+    fresh || turned
 }
 
 fn head_said(said: &Result<Answer, String>) -> Option<&GitOid> {
@@ -1857,7 +1931,19 @@ pub fn follow(
                 };
                 let due: Vec<Branch> = due.into_iter().take(free(&asked)).cloned().collect();
                 for branch in due {
-                    nudged.remove(&branch);
+                    if nudged.remove(&branch).is_some() {
+                        let page = asked
+                            .get(&branch)
+                            .and_then(Ask::asked)
+                            .and_then(Asked::page);
+                        if let Some(page) = page {
+                            log::say(&format!(
+                                "gh is asked about {} of {} after an event on it",
+                                branch.1,
+                                page.url()
+                            ));
+                        }
+                    }
                     let dir = on[&branch][0].clone();
                     let (of, forks) = (branch.clone(), Arc::clone(&forks));
                     let (answer, wake) = (answer.clone(), wake.clone());
@@ -2084,7 +2170,7 @@ mod tests {
     use lune_domain::flows::GitOid;
     use lune_domain::projects::Dir;
     use lune_protocol::github::{
-        Checks, GitHubOwner, Mergeability, PullNumber, PullPage, PullRequest, State,
+        Checks, GitHubOwner, Mergeability, PullNumber, PullPage, PullRequest, State, Verdict,
     };
     use lune_protocol::said;
 
@@ -2092,12 +2178,12 @@ mod tests {
     use lune_protocol::linear::LinearIssuePage;
 
     use super::{
-        Answer, Asked, BRANCH_NAME_BYTES_MAX, CLOSES_MAX, Closes, GitHubHeard, GitHubKept, Heads,
-        IssueAsking, IssueHeard, IssueStep, Lineage, Others, PullRequestAt, Pulled, RepositoryName,
-        Rests, Said, SelectorError, ViewSelector, ViewedRepository, answered, checks_changed,
-        closes_of, closes_wanted, fork_of, head_said, issue_step, issue_viewed, issued_local,
-        moved_past_tracking, next_of, parse, remember_issue, shown, standing, stored_issue,
-        unpoisoned,
+        Answer, Asked, BRANCH_NAME_BYTES_MAX, CLOSES_MAX, Closes, GitHubHeard, GitHubKept,
+        HEAD_SETTLES, Heads, IssueAsking, IssueHeard, IssueStep, Lineage, Others, PullRequestAt,
+        Pulled, RepositoryName, Rests, Said, SelectorError, ViewSelector, ViewedRepository,
+        answered, checks_changed, closes_of, closes_wanted, fork_of, head_said, issue_step,
+        issue_viewed, issued_local, moved_past_tracking, next_of, parse, remember_issue, shown,
+        standing, stored_issue, suites_may_pend, unpoisoned, with_unfinished_suites,
     };
     use crate::git;
 
@@ -2290,6 +2376,8 @@ mod tests {
                 at,
                 found: Some(PullRequestAt::of(pulled(found.clone()))),
                 statuses_pending: false,
+                head_moved_at: None,
+                settling: false,
             }),
             failed: 1,
             trouble: None,
@@ -2384,14 +2472,125 @@ mod tests {
             stayed(checks(1, 1)),
             failed(),
             stayed(checks(0, 2)),
+            stayed(checks(0, 2)),
         ];
         for said in said {
             asked = answered(Some(asked), said, rests);
             rested.push(asked.rest);
         }
         let secs = Duration::from_secs;
-        let rests = [15, 30, 60, 120, 120, 15, 30, 120].map(secs);
+        let rests = [15, 30, 60, 120, 120, 15, 30, 15, 120].map(secs);
         assert_eq!(rested, rests);
+    }
+
+    #[test]
+    fn a_new_head_or_a_turned_verdict_is_asked_about_soon_before_events_are_trusted() {
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
+        let checks = |pending, passed| {
+            Some(Checks {
+                pending,
+                failed: 0,
+                passed,
+            })
+        };
+        let of = |number, head: &str, checks| {
+            let known = Some(Mergeability::Mergeable);
+            let pull_request = pull("owner/repo", number, open_state(checks, known));
+            let head = GitOid::parse(&head.repeat(40)).unwrap();
+            Ok(Answer::Stayed(Some(Pulled {
+                head,
+                ..pulled(pull_request)
+            })))
+        };
+        let at = |head: &str, checks| of(7, head, checks);
+        let after =
+            |asked: &Asked| next_of(asked, true, None, rests).duration_since(asked.answered_at);
+
+        let first = answered(None, at("a", checks(0, 1)), rests);
+        assert_eq!(after(&first), rests.streamed());
+        let moved = answered(Some(first), at("b", checks(0, 1)), rests);
+        assert_eq!(
+            after(&moved),
+            rests.pending(),
+            "GitHub may not have made a just-pushed head's suites yet"
+        );
+        let mut still = answered(Some(moved), at("b", checks(0, 1)), rests);
+        assert_eq!(after(&still), rests.pending());
+        let said = still.said.as_mut().unwrap();
+        said.head_moved_at = said.head_moved_at.unwrap().checked_sub(HEAD_SETTLES);
+        let settled = answered(Some(still), at("b", checks(0, 1)), rests);
+        assert_eq!(after(&settled), rests.streamed());
+
+        let pending = answered(Some(settled), at("b", checks(1, 1)), rests);
+        assert_eq!(after(&pending), rests.pending());
+        let passed = answered(Some(pending), at("b", checks(0, 2)), rests);
+        assert_eq!(
+            after(&passed),
+            rests.pending(),
+            "a verdict that just turned stands only once a second ask says it again"
+        );
+        let stayed = answered(Some(passed), at("b", checks(0, 2)), rests);
+        assert_eq!(after(&stayed), rests.streamed());
+
+        let none = answered(Some(stayed), Ok(Answer::Stayed(None)), rests);
+        let opened = answered(Some(none), at("b", checks(0, 2)), rests);
+        assert_eq!(
+            after(&opened),
+            rests.pending(),
+            "GitHub may not have made a just-opened pull request's suites yet"
+        );
+        let mut opened = answered(Some(opened), at("b", checks(0, 2)), rests);
+        let said = opened.said.as_mut().unwrap();
+        said.head_moved_at = said.head_moved_at.unwrap().checked_sub(HEAD_SETTLES);
+        let settled = answered(Some(opened), at("b", checks(0, 2)), rests);
+        assert_eq!(after(&settled), rests.streamed());
+        let another = answered(Some(settled), of(8, "b", checks(0, 2)), rests);
+        assert_eq!(
+            after(&another),
+            rests.pending(),
+            "a pull request opened in place of another is as new"
+        );
+    }
+
+    #[test]
+    fn a_suite_github_has_not_run_yet_keeps_a_passing_rollup_pending() {
+        let viewed = serde_json::json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/lorenzolfm/lune/pull/1136",
+            "baseRefName": "main",
+            "headRefName": "issue-1133",
+            "headRefOid": "ba0d2b39d218e33b0a99f7db2a2820d90c4c032e",
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun",
+                "name": "title",
+                "workflowName": "title",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-12T12:44:43Z",
+                "completedAt": "2026-12-12T12:44:46Z"
+            }]
+        });
+        let rolled = parse(viewed.to_string().as_bytes()).unwrap();
+        assert_eq!(rolled.pull_request.verdict(), Some(Verdict::Passing));
+        assert!(suites_may_pend(&rolled));
+        let rolled = with_unfinished_suites(rolled, 1);
+        assert_eq!(rolled.pull_request.verdict(), Some(Verdict::Pending));
+        assert!(!suites_may_pend(&rolled), "a pending rollup asks no more");
+
+        let merged = pull("owner/repo", 7, State::Merged);
+        assert!(!suites_may_pend(&pulled(merged)));
+        let unread = pull("owner/repo", 7, open_state(None, None));
+        assert!(
+            !suites_may_pend(&pulled(unread)),
+            "an unread rollup stands as it is"
+        );
     }
 
     #[test]
@@ -2482,6 +2681,8 @@ mod tests {
             at: at.checked_sub(Duration::from_secs(62)).unwrap(),
             found: found.map(|found| PullRequestAt::of(pulled(found))),
             statuses_pending: false,
+            head_moved_at: None,
+            settling: false,
         };
         let changed = |was: &PullRequest, now: &PullRequest, failed| {
             checks_changed(&said(Some(was.clone())), Some(now), failed, at)

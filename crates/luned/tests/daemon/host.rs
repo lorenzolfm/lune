@@ -324,6 +324,14 @@ if [ "$1 $2" = "api --hostname" ] && case "$*" in */actions/jobs/*/logs) true;; 
     echo "gh: Not Found (HTTP 404)" >&2
     exit 1
 fi
+if [ "$1 $2" = "api --hostname" ] && case "$4" in repos/*/commits/*/check-suites*) true;; *) false;; esac; then
+    head=${4#repos/*/commits/}
+    head=${head%%/*}
+    echo "$*" >> "$pulls/suited"
+    [ -f "$pulls/suites-$head" ] && exec cat "$pulls/suites-$head"
+    echo '{"total_count":0,"check_suites":[]}'
+    exit 0
+fi
 if [ "$1" = api ]; then
     [ -f "$pulls/api" ] && exec cat "$pulls/api"
     echo "gh: Not Found (HTTP 404)" >&2
@@ -503,6 +511,25 @@ exec cat "$said"
             said.to_string(),
         )
         .unwrap();
+    }
+
+    pub fn suites(&self, head: &str, suites: &serde_json::Value) {
+        let said = serde_json::json!({
+            "total_count": suites.as_array().unwrap().len(),
+            "check_suites": suites,
+        });
+        let path = self.pulls.join(format!("suites-{head}"));
+        let writing = path.with_extension("writing");
+        fs::write(&writing, said.to_string()).unwrap();
+        fs::rename(writing, path).unwrap();
+    }
+
+    pub fn suited(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("suited")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
     }
 
     pub fn log(&self, job: u64, log: &str) {

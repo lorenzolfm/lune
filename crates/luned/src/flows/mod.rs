@@ -4794,6 +4794,77 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_waits_while_github_has_a_suite_it_has_not_run_yet() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let head = "1".repeat(40);
+        let pushed = worker_done(
+            &h,
+            FlowEvent::PushFinished {
+                result: Ok(GitOid::parse(&head).unwrap()),
+                now_secs: 10,
+            },
+        );
+        h.actor.handle_worker_done(pushed, &h.worker_tx);
+        let viewed = serde_json::json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/lorenzolfm/lune/pull/1136",
+            "baseRefName": "main",
+            "headRefName": "issue-1133",
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "completedAt": "2026-12-12T12:44:46Z",
+                    "conclusion": "SUCCESS",
+                    "name": "title",
+                    "startedAt": "2026-12-12T12:44:43Z",
+                    "status": "COMPLETED",
+                    "workflowName": "title"
+                }
+            ]
+        });
+        let suites = serde_json::json!({
+            "total_count": 2,
+            "check_suites": [
+                { "status": "completed", "latest_check_runs_count": 1,
+                  "app": { "id": 15368, "slug": "github-actions" } },
+                { "status": "queued", "latest_check_runs_count": 0,
+                  "app": { "id": 15368, "slug": "github-actions" } }
+            ]
+        });
+        let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
+        let unfinished = crate::checks::unfinished_suites(suites.to_string().as_bytes()).unwrap();
+        let pulled = crate::github::with_unfinished_suites(pulled, unfinished);
+        let snapshot = ops::snapshot_of_pulled(pulled);
+        assert_eq!(
+            snapshot.checks,
+            Some(lune_protocol::github::Checks {
+                pending: 1,
+                failed: 0,
+                passed: 1,
+            })
+        );
+        let seen = worker_done(
+            &h,
+            FlowEvent::PrSnapshot {
+                snapshot,
+                now_secs: 40,
+            },
+        );
+        h.actor.handle_worker_done(seen, &h.worker_tx);
+        assert!(
+            matches!(h.phase(), FlowPhase::Landing(LandState::WaitingPr { .. })),
+            "a flow past its settle window waits on the queued suite instead of merging: {:?}",
+            h.phase()
+        );
+    }
+
+    #[test]
     fn an_unreadable_check_rollup_pauses_instead_of_merging_unattended() {
         let spec = land_spec();
         let mut h = harnessed(spec.clone());
