@@ -1119,21 +1119,6 @@ impl Action {
     }
 
     #[must_use]
-    pub const fn of_flow_control(control: FlowControl) -> Action {
-        match control {
-            FlowControl::Advance => Action::FlowAdvance,
-            FlowControl::AutoRest => Action::FlowAutoRest,
-            FlowControl::Pause => Action::FlowPause,
-            FlowControl::Resume => Action::FlowResume,
-            FlowControl::RetryStep => Action::FlowRetryStep,
-            FlowControl::SkipStep => Action::FlowSkipStep,
-            FlowControl::TakeOver => Action::FlowTakeOver,
-            FlowControl::DismissNotice => Action::FlowDismissNotice,
-            FlowControl::Abort => Action::FlowAbort,
-        }
-    }
-
-    #[must_use]
     pub const fn flow_control(self) -> Option<FlowControl> {
         match self {
             Action::FlowAdvance => Some(FlowControl::Advance),
@@ -1457,10 +1442,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_flow_control_has_an_action_that_maps_back_to_it() {
+    fn each_flow_control_has_one_action() {
         for control in FlowControl::ALL {
-            let action = Action::of_flow_control(control);
-            assert_eq!(action.flow_control(), Some(control), "{action:?}");
+            let actions = Action::ALL
+                .into_iter()
+                .filter(|action| action.flow_control() == Some(control));
+            assert_eq!(actions.count(), 1, "{control:?}");
         }
     }
 

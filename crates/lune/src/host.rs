@@ -5234,7 +5234,7 @@ impl App {
                 self.sidebar.unmoved(&on, ticket, &order, note, now.system);
                 self.sidebar_changed()
             }
-            Event::Copy(clip) => self.clip(clip, now.steady),
+            Event::Copy(clip) => self.clip(clip),
             Event::Image(went) => self.image_went(went, now.system),
             Event::ImageSlow(on) => self.sidebar.image_going(Some(on)),
             Event::Folds => self.sidebar.refold(now.system) && self.sidebar_changed(),
@@ -5542,7 +5542,7 @@ impl App {
                 self.desktop.tell(Told::issue(&to.to_string(), &filed));
                 match filed {
                     Ok(filed) => {
-                        let _ = self.clip(Clip::Filed(filed), now.steady);
+                        let _ = self.clip(Clip::Filed(filed));
                     }
                     Err(_) => self.unfiled.keep(number, repository, to, words),
                 }
@@ -7452,7 +7452,7 @@ impl App {
         ImageKey::Handled
     }
 
-    fn clip(&mut self, clip: Clip, steady: Instant) -> bool {
+    fn clip(&mut self, clip: Clip) -> bool {
         if !self.effects.has_room() {
             log::say("lune refused an effect because pending effects are at EFFECTS_MAX");
             return false;
@@ -7466,7 +7466,7 @@ impl App {
             "checked effects room accepts the clip write"
         );
         if let Some(copied) = copied {
-            self.sidebar.copied(copied, steady);
+            self.sidebar.copied(&copied);
             return true;
         }
         false
@@ -12061,6 +12061,16 @@ mod tests {
             .collect()
     }
 
+    fn told_error(app: &mut App, said: &str) {
+        let toast = app.sidebar.notices().toasts().next();
+        let toast = toast.map(|toast| (toast.level(), toast.text().to_owned()));
+        assert!(
+            matches!(&toast, Some((Level::Error, text)) if text.contains(said)),
+            "{toast:?}"
+        );
+        app.sidebar.dismiss_every_notice();
+    }
+
     fn right_text(app: &mut App, now: Moment) -> String {
         let buffer = painted_buffer(app, 80, 24, now);
         let (_, right, _) = app.areas();
@@ -12259,6 +12269,7 @@ mod tests {
         app.naming = Naming::Busy;
         let now = next();
         app.follow(asked, now);
+        told_error(&mut app, "lune names a session already");
         let shown = right_text(&mut app, now);
         assert!(
             shown.contains("The worktree of #921 did not open"),
@@ -12465,6 +12476,7 @@ mod tests {
             now,
         );
         assert!(app.over.is_none(), "esc closes the box");
+        told_error(&mut app, "so no agent starts there");
         let shown = right_text(&mut app, now);
         let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
@@ -12508,6 +12520,7 @@ mod tests {
             now,
         );
         assert_eq!(making_shown(&app), Some(menu), "the view stays to say why");
+        told_error(&mut app, "lorenzolfm/lune#7: gh: no issue");
         let shown = right_text(&mut app, now);
         assert!(shown.contains("No worktree of #7 was made"), "{shown}");
         assert!(
@@ -14933,6 +14946,7 @@ mod tests {
     fn notices_toast_over_the_views_top_right_corner_and_fade_by_level() {
         let (mut terminal, _written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
+        let logged = app.sidebar.notices().log().len();
         let now = Moment::now();
         noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
         noticed_at(
@@ -14974,13 +14988,14 @@ mod tests {
             !text.contains("width: denied"),
             "an error fades too: {text}"
         );
-        assert_eq!(app.sidebar.notices().log().len(), 2);
+        assert_eq!(app.sidebar.notices().log().len(), logged + 2);
     }
 
     #[test]
     fn the_log_opens_filters_yanks_and_closes_from_its_commands() {
         let (mut terminal, _written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
+        let logged = app.sidebar.notices().log().len();
         let now = Moment::now();
         noticed_at(&mut app, &mut terminal, Level::Warn, "folds: unread", now);
         noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
@@ -14998,11 +15013,12 @@ mod tests {
 
         app.follow(Asked::Log(LogCommand::Open), later);
         let text = painted_text(&painted_buffer(&mut app, 100, 24, later)).join("\n");
+        let counted = format!("{} notices", logged + 3);
         for said in [
             "nothing needs you",
             "width: denied",
             "folds: unread",
-            "3 notices",
+            counted.as_str(),
         ] {
             assert!(text.contains(said), "the log shows {said:?}: {text}");
         }
@@ -15044,7 +15060,7 @@ mod tests {
         assert!(app.log.is_none(), "Esc closes the log");
         app.follow(Asked::Log(LogCommand::Yank), later);
         let whole: Vec<String> = yanked(&mut app).lines().map(str::to_owned).collect();
-        assert_eq!(whole.len(), 3, "{whole:?}");
+        assert_eq!(whole.len(), logged + 3, "{whole:?}");
         assert!(whole[0].ends_with(" info nothing needs you"), "{whole:?}");
         assert!(whole[2].ends_with(" warn folds: unread"), "{whole:?}");
 
@@ -16904,7 +16920,7 @@ mod tests {
 
         let excerpt = Excerpt::of("not copied".to_owned()).unwrap();
         assert!(
-            !app.clip(Clip::Excerpt(excerpt), now.steady),
+            !app.clip(Clip::Excerpt(excerpt)),
             "clip refuses without marking dirty when effects queue is full"
         );
         assert!(

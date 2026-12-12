@@ -2467,12 +2467,6 @@ impl Context {
     }
 
     #[must_use]
-    pub fn flow(&self) -> Option<&FlowRow> {
-        self.worktree_row()
-            .and_then(|worktree| worktree.flow.as_deref())
-    }
-
-    #[must_use]
     pub fn fits(&self, action: Action) -> bool {
         self.offer(action).is_some()
     }
