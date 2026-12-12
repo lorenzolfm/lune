@@ -869,6 +869,32 @@ const _: () = assert!(
     "each harness with no topic source says why in TopicSource::No"
 );
 
+const fn every_skip_permissions_flag_is_a_long_option() -> bool {
+    let mut index = 0;
+    while index < Harness::ALL.len() {
+        if let Some(flag) = Harness::ALL[index].skip_permissions() {
+            let bytes = flag.as_bytes();
+            if bytes.len() <= 2 || bytes[0] != b'-' || bytes[1] != b'-' {
+                return false;
+            }
+            let mut byte_index = 2;
+            while byte_index < bytes.len() {
+                if !bytes[byte_index].is_ascii_graphic() {
+                    return false;
+                }
+                byte_index += 1;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    every_skip_permissions_flag_is_a_long_option(),
+    "each skip_permissions flag is a single ASCII long option"
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,6 +997,7 @@ mod tests {
                 Flows::Runs(flow) => {
                     assert_eq!(flow.harness(), harness);
                     assert_eq!(flow.program(), harness.program());
+                    assert_eq!(flow.skip_permissions(), harness.skip_permissions());
                     assert_eq!(FlowHarness::of(harness), Ok(flow));
                 }
                 Flows::No { why } => {

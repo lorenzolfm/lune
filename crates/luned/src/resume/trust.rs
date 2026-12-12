@@ -815,7 +815,8 @@ mod tests {
     #[test]
     fn built_in_resume_rules_keep_skip_permissions_flags_for_ship_and_tackle_launches() {
         let state = parse_config_toml("", None, Some(Path::new("/home/u")));
-        let cases: [(&str, &[&str], &[&str]); 6] = [
+        let loaded = state.loaded().expect("empty config loads built-in rules");
+        let cases: [(&str, &[&str], &[&str]); 9] = [
             (
                 "claude",
                 &[
@@ -841,6 +842,11 @@ mod tests {
                 &["claude", "--resume", UUID, "--dangerously-skip-permissions"],
             ),
             (
+                "claude",
+                &["claude", "--dangerously-skip-permissions"],
+                &["claude", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
                 "agy",
                 &[
                     "agy",
@@ -852,7 +858,22 @@ mod tests {
             ),
             (
                 "agy",
+                &[
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "-i",
+                    "/tigerstyle main..HEAD",
+                ],
+                &["agy", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
+                "agy",
                 &["agy", "--dangerously-skip-permissions", "--resume", UUID],
+                &["agy", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
+                "agy",
+                &["agy", "--dangerously-skip-permissions"],
                 &["agy", "--resume", UUID, "--dangerously-skip-permissions"],
             ),
             (
@@ -871,14 +892,30 @@ mod tests {
                 ],
             ),
         ];
-        for (rule, launch, resumed) in cases {
-            let record = sample_record(rule, None, Some(launch), resumed, Some("/home/u/code"));
+        for (rule_name, launch, resumed) in cases {
+            let rule = loaded
+                .rules
+                .get(rule_name)
+                .unwrap_or_else(|| panic!("missing built-in rule {rule_name}"));
+            let flags_spec = rule.flags.as_ref().expect("built-in rule has flags");
+            let launch_words: Vec<String> = launch.iter().map(|&word| word.to_owned()).collect();
+            let kept = extract_kept_args(&launch_words, rule.program(), flags_spec)
+                .unwrap_or_else(|err| panic!("rule={rule_name} launch={launch:?}: {err:?}"));
+            let mut synthesized: Vec<String> = resumed[..3].iter().map(|&w| w.to_owned()).collect();
+            synthesized.extend(kept);
+            assert_eq!(
+                synthesized, resumed,
+                "synthesized resume argv mismatch for rule={rule_name} launch={launch:?}"
+            );
+
+            let record =
+                sample_record(rule_name, None, Some(launch), resumed, Some("/home/u/code"));
             assert_eq!(
                 evaluate(&record, &state, false, None, false),
                 TrustVerdict::Trusted {
-                    rule: rule.to_owned()
+                    rule: rule_name.to_owned()
                 },
-                "rule={rule} launch={launch:?}"
+                "rule={rule_name} launch={launch:?}"
             );
         }
     }

@@ -2584,6 +2584,10 @@ pub fn interactive_stage_argv(
                         )
                     }
                 };
+                assert!(
+                    prompt.starts_with('/'),
+                    "review skill prompt must start with a slash command, not an option"
+                );
                 let mut words = vec![harness.program().to_owned()];
                 if let Some(flag) = harness.skip_permissions() {
                     words.push(flag.to_owned());
@@ -2694,14 +2698,25 @@ pub fn takeover_argv(
     access: StepAccess,
 ) -> Result<Argv, String> {
     let mut words = vec![harness.program().to_owned()];
-    if access == StepAccess::Standard
-        && let Some(flag) = harness.skip_permissions()
-    {
-        words.push(flag.to_owned());
+    match access {
+        StepAccess::Standard => {
+            if let Some(flag) = harness.skip_permissions() {
+                words.push(flag.to_owned());
+            }
+        }
+        StepAccess::ReviewOnly => {}
     }
     if let Some(id) = session_id {
         words.push(harness.harness().resumes().to_owned());
         words.push(id.as_str().to_owned());
+    }
+    if let Some(flag) = harness.skip_permissions() {
+        let has_flag = words.iter().any(|word| word == flag);
+        assert_eq!(
+            has_flag,
+            access == StepAccess::Standard,
+            "skip-permissions flag presence must match StepAccess"
+        );
     }
     Argv::parse(words)
 }
