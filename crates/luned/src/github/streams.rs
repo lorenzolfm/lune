@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use lune_protocol::github::PullPage;
 use rustix::process::Signal;
+use serde::Deserialize;
 
 use super::Answered;
 use crate::git;
@@ -23,6 +24,8 @@ pub(super) const EVENTS: [&str; 4] = [
     "com.github.pull_request.merge_conflict.v1",
     "com.github.pull_request.state.changed.v1",
 ];
+
+const EVENT_PREFIX: &str = "com.github.pull_request.";
 
 pub(super) const STREAMS_MAX: usize = 8;
 
@@ -376,7 +379,7 @@ impl Streams {
         let stderr = child.stderr.take().expect("its stderr is piped");
         let (tell, wake) = (self.tell.clone(), self.wake.clone());
         let teller = (id, tell, wake);
-        let events = read_events(stdout, Arc::clone(&told), teller.clone());
+        let events = read_events(stdout, url.to_owned(), Arc::clone(&told), teller.clone());
         let said = events.and_then(|()| read_said(stderr, Arc::clone(&told), teller));
         if let Err(error) = said {
             drop(children);
@@ -453,8 +456,37 @@ fn send_once(in_flight: &AtomicBool, teller: &Teller, heard: Heard) -> bool {
     send_heard(teller, heard)
 }
 
+#[derive(Deserialize)]
+struct Event {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    data: Option<EventData>,
+}
+
+#[derive(Deserialize)]
+struct EventData {
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+fn event_said(line: &[u8], url: &str) -> String {
+    let Ok(event) = serde_json::from_slice::<Event>(line) else {
+        let line = bounded(&String::from_utf8_lossy(line));
+        return format!("event that does not read on {url}: {line}");
+    };
+    let kind = event.kind.strip_prefix(EVENT_PREFIX).unwrap_or(&event.kind);
+    let conclusion = event.data.and_then(|data| data.conclusion);
+    let said = match conclusion {
+        Some(conclusion) => format!("event {kind} ({conclusion}) on {url}"),
+        None => format!("event {kind} on {url}"),
+    };
+    bounded(&said)
+}
+
 fn read_events(
     stdout: impl Read + Send + 'static,
+    url: String,
     told: Arc<Told>,
     teller: Teller,
 ) -> io::Result<()> {
@@ -465,6 +497,7 @@ fn read_events(
                 if line.is_empty() {
                     return true;
                 }
+                log::say(&event_said(line, &url));
                 send_once(&told.event, &teller, Heard::Event)
             });
             if let Err(error) = read {
@@ -585,12 +618,39 @@ mod tests {
     use lune_protocol::github::PullPage;
 
     use super::{
-        EVENTS, Failure, LINE_BYTES_MAX, Line, OFF, RETRY_FIRST, Stderr, Streams, Wanted,
-        each_line, failure,
+        EVENTS, Failure, LINE_BYTES_MAX, Line, OFF, RETRY_FIRST, SAID_LINE_CHARS_MAX, Stderr,
+        Streams, Wanted, each_line, event_said, failure,
     };
 
     fn said(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_event_is_said_by_its_type_and_conclusion() {
+        let url = "https://github.com/owner/repo/pull/7";
+        let said = |line: &str| event_said(line.as_bytes(), url);
+        let suite = r#"{"type":"com.github.pull_request.check_suite.status.changed.v1",
+            "data":{"api_url":"https://api.github.com/repos/owner/repo/check-suites/1",
+            "conclusion":"failure"}}"#;
+        assert_eq!(
+            said(&suite.replace('\n', "")),
+            format!("event check_suite.status.changed.v1 (failure) on {url}")
+        );
+        assert_eq!(
+            said(r#"{"type":"com.github.pull_request.head.changed.v1","data":{}}"#),
+            format!("event head.changed.v1 on {url}")
+        );
+        assert_eq!(
+            said(r#"{"type":"dev.other.event"}"#),
+            format!("event dev.other.event on {url}")
+        );
+        assert_eq!(
+            said("not an event"),
+            format!("event that does not read on {url}: not an event")
+        );
+        let long = format!(r#"{{"type":"{}"}}"#, "x".repeat(2 * SAID_LINE_CHARS_MAX));
+        assert_eq!(said(&long).chars().count(), SAID_LINE_CHARS_MAX);
     }
 
     #[test]

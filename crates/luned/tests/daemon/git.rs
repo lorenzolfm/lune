@@ -1634,6 +1634,138 @@ fn a_pull_request_shows_what_its_events_tell_of_within_seconds() {
     });
 }
 
+fn suite(status: &str, runs: u32) -> serde_json::Value {
+    json!({
+        "status": status,
+        "latest_check_runs_count": runs,
+        "app": { "id": 15368, "slug": "github-actions" },
+    })
+}
+
+fn passed_run(name: &str) -> serde_json::Value {
+    json!({
+        "__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+    })
+}
+
+fn checks_shown(host: &Host, dir: &str) -> Option<api::Checks> {
+    let pull_requests = host.host().pull_requests.into_iter();
+    pull_requests.into_iter().find(|it| it.dir == dir)?.checks
+}
+
+const HEAD: &str = "0000000000000000000000000000000000000000";
+
+#[test]
+fn a_suite_github_has_made_but_not_run_keeps_the_checks_pending() {
+    let host = Host::new();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    let rollup = json!([passed_run("title")]);
+    host.gh
+        .suites(HEAD, &json!([suite("completed", 1), suite("queued", 0)]));
+    host.gh.open(
+        "main",
+        &open_pull(
+            7,
+            &json!({ "statusCheckRollup": rollup, "mergeable": "MERGEABLE" }),
+        ),
+    );
+    let cwd = tree.path().display().to_string();
+    let _daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let pending = api::Checks {
+        pending: 1,
+        failed: 0,
+        passed: 1,
+    };
+    eventually("the queued suite holds the checks pending", || {
+        (checks_shown(&host, &cwd) == Some(pending)).then_some(())
+    });
+    assert!(
+        host.gh
+            .suited()
+            .iter()
+            .all(|asked| asked
+                == &format!("api --hostname github.com repos/owner/repo/commits/{HEAD}/check-suites?per_page=100")),
+        "{:?}",
+        host.gh.suited()
+    );
+
+    let rollup = json!([passed_run("title"), passed_run("code")]);
+    host.gh
+        .suites(HEAD, &json!([suite("completed", 1), suite("completed", 1)]));
+    host.gh.open(
+        "main",
+        &open_pull(
+            7,
+            &json!({ "statusCheckRollup": rollup, "mergeable": "MERGEABLE" }),
+        ),
+    );
+    let passed = api::Checks {
+        pending: 0,
+        failed: 0,
+        passed: 2,
+    };
+    eventually("the checks pass once every suite completes", || {
+        (checks_shown(&host, &cwd) == Some(passed)).then_some(())
+    });
+}
+
+#[test]
+fn a_passing_head_that_grows_a_suite_turns_pending_at_the_next_event() {
+    let host = Host::new();
+    host.gh.stream();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    let rollup = json!([passed_run("title")]);
+    host.gh.suites(HEAD, &json!([suite("completed", 1)]));
+    host.gh.open(
+        "main",
+        &open_pull(
+            7,
+            &json!({ "statusCheckRollup": rollup, "mergeable": "MERGEABLE" }),
+        ),
+    );
+    let cwd = tree.path().display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let passed = api::Checks {
+        pending: 0,
+        failed: 0,
+        passed: 1,
+    };
+    eventually("the checks pass", || {
+        (checks_shown(&host, &cwd) == Some(passed)).then_some(())
+    });
+    listens_alone(&host, 7);
+    asked_at_least(&host, "gh is asked again once the stream listens", 2);
+
+    host.gh
+        .suites(HEAD, &json!([suite("completed", 1), suite("queued", 0)]));
+    let event = r#"{"type":"com.github.pull_request.check_suite.status.changed.v1","data":{"conclusion":"success"}}"#;
+    host.gh.tell(7, event);
+    let pending = api::Checks {
+        pending: 1,
+        failed: 0,
+        passed: 1,
+    };
+    eventually(
+        "the checks turn pending long before the streamed poll",
+        || (checks_shown(&host, &cwd) == Some(pending)).then_some(()),
+    );
+    let page = "https://github.com/owner/repo/pull/7";
+    let heard = format!("event check_suite.status.changed.v1 (success) on {page}");
+    daemon.says("luned says what event it heard", |line| {
+        line.ends_with(&heard)
+    });
+    let asked = format!("gh is asked about main of {page} after an event on it");
+    daemon.says("luned says the event led to an ask", |line| {
+        line.ends_with(&asked)
+    });
+}
+
 #[test]
 fn a_stream_ends_with_its_worktree_and_with_luned() {
     let host = Host::new();

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use lune_protocol::github::PullPage;
 
+use lune_protocol::git::GitOid;
 use lune_protocol::github::Checks;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::parse_rfc3339_utc;
@@ -566,6 +567,99 @@ pub(crate) fn rolled_up(rollup: Option<serde_json::Value>) -> Option<Rollup> {
         checks: counted(&checks),
         statuses_pending,
     })
+}
+
+pub(crate) const SUITES_MAX: usize = 100;
+
+const _: () = assert!(SUITES_MAX > 0);
+const _: () = assert!(SUITES_MAX <= u32::MAX as usize);
+
+const ACTIONS: &str = "github-actions";
+
+#[derive(Deserialize)]
+struct SuitesSaid {
+    check_suites: Vec<SuiteSaid>,
+}
+
+#[derive(Deserialize)]
+struct SuiteSaid {
+    status: SuiteStatus,
+    latest_check_runs_count: u32,
+    #[serde(default)]
+    app: Option<SuiteApp>,
+}
+
+#[derive(Deserialize)]
+struct SuiteApp {
+    id: u64,
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SuiteStatus {
+    Completed,
+    #[serde(other)]
+    Unfinished,
+}
+
+impl SuiteSaid {
+    fn ran(&self) -> bool {
+        self.latest_check_runs_count > 0
+    }
+
+    fn of_actions(&self) -> bool {
+        let slug = self.app.as_ref().and_then(|app| app.slug.as_deref());
+        slug == Some(ACTIONS)
+    }
+
+    fn app_id(&self) -> Option<u64> {
+        self.app.as_ref().map(|app| app.id)
+    }
+}
+
+pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
+    let said: SuitesSaid = serde_json::from_slice(said).map_err(|error| error.to_string())?;
+    let suites = said.check_suites;
+    if suites.len() > SUITES_MAX {
+        return Err(format!(
+            "it named {} check suites, above the {SUITES_MAX} limit",
+            suites.len()
+        ));
+    }
+    let apps_that_ran: Vec<u64> = suites
+        .iter()
+        .filter(|suite| suite.ran())
+        .filter_map(SuiteSaid::app_id)
+        .collect();
+    assert!(apps_that_ran.len() <= suites.len());
+    let will_run = |suite: &&SuiteSaid| {
+        suite.ran()
+            || suite.of_actions()
+            || suite.app_id().is_some_and(|id| apps_that_ran.contains(&id))
+    };
+    let unfinished = suites
+        .iter()
+        .filter(|suite| suite.status == SuiteStatus::Unfinished)
+        .filter(will_run)
+        .count();
+    assert!(unfinished <= SUITES_MAX);
+    Ok(u32::try_from(unfinished).expect("the suites counted are bounded"))
+}
+
+pub(crate) fn asked_suites(page: &PullPage, head: &GitOid) -> Result<u32, String> {
+    let path = format!(
+        "repos/{}/commits/{head}/check-suites?per_page={SUITES_MAX}",
+        page.repository()
+    );
+    let asked = format!("gh api --hostname {} {path}", page.host());
+    let mut gh = Command::new("gh");
+    gh.args(["api", "--hostname", page.host(), &path]);
+    let ran = program::run(git::local(&mut gh), ASKED)
+        .map_err(|error| format!("{asked} could not be run: {error}"))?;
+    let said = ran.answer().map_err(|why| format!("{asked}: {why}"))?;
+    unfinished_suites(&said).map_err(|why| format!("{asked} said what does not read: {why}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1947,5 +2041,62 @@ mod tests {
         );
         let over_limit = serde_json::Value::Array(vec![entry; ROLLUP_CHECKS_MAX + 1]);
         assert_eq!(rolled_up(Some(over_limit)), None);
+    }
+
+    #[test]
+    fn a_suite_counts_as_pending_until_it_completes_unless_its_app_never_runs_here() {
+        let suite = |slug: &str, id: u64, status: &str, runs: u32| {
+            serde_json::json!({
+                "id": 132_402_469_801_u64,
+                "status": status,
+                "conclusion": null,
+                "latest_check_runs_count": runs,
+                "app": { "id": id, "slug": slug },
+            })
+        };
+        let actions = |status: &str, runs| suite(ACTIONS, 15368, status, runs);
+        let unfinished = |suites: Vec<serde_json::Value>| {
+            let said = serde_json::json!({ "total_count": suites.len(), "check_suites": suites });
+            unfinished_suites(said.to_string().as_bytes())
+        };
+        assert_eq!(
+            unfinished(vec![actions("completed", 1), actions("queued", 0)]),
+            Ok(1),
+            "a workflow GitHub has queued but not yet given a run is pending"
+        );
+        assert_eq!(unfinished(vec![actions("in_progress", 9)]), Ok(1));
+        assert_eq!(
+            unfinished(vec![actions("completed", 1), actions("completed", 11)]),
+            Ok(0)
+        );
+        assert_eq!(unfinished(Vec::new()), Ok(0));
+        let renovate = suite("renovate", 2740, "queued", 0);
+        let codspeed = suite("codspeed", 34_563, "queued", 0);
+        assert_eq!(
+            unfinished(vec![
+                actions("completed", 11),
+                renovate.clone(),
+                codspeed.clone()
+            ]),
+            Ok(0),
+            "an app that leaves its suites queued with no runs is no check"
+        );
+        let codspeed_ran = suite("codspeed", 34_563, "completed", 2);
+        assert_eq!(
+            unfinished(vec![codspeed_ran, codspeed, renovate]),
+            Ok(1),
+            "an app that ran on this head will run its queued suite too"
+        );
+        let appless = serde_json::json!({
+            "status": "queued", "latest_check_runs_count": 0, "app": null,
+        });
+        assert_eq!(unfinished(vec![appless]), Ok(0));
+        let waiting = suite("ci-app", 7, "waiting", 3);
+        assert_eq!(unfinished(vec![waiting]), Ok(1));
+
+        assert_eq!(unfinished(vec![actions("queued", 0); SUITES_MAX]), Ok(100));
+        assert!(unfinished(vec![actions("queued", 0); SUITES_MAX + 1]).is_err());
+        assert!(unfinished_suites(b"{}").is_err());
+        assert!(unfinished_suites(b"not json").is_err());
     }
 }
