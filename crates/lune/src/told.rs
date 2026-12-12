@@ -66,7 +66,7 @@ mod tests {
 
     const NOTHING: [(Level, &str); 0] = [];
 
-    fn seen(_: &u8) -> bool {
+    fn seen<T>(_: &T) -> bool {
         false
     }
 
