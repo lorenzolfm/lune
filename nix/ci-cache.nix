@@ -3,16 +3,27 @@
   root,
   system,
   rawGroups,
+  rawSharedGroups ? { },
   cachedArtifactPaths,
   groupsBySystem,
   allSystemsCiCache,
   atticExemptGroups ? [ ],
+  atticScopes ? [ ],
+  atticPush,
+  flakeInputPaths ? [ ],
 }:
 let
   inherit (pkgs) lib;
   ciPath = ".github/workflows/ci.yml";
   groupPathsMax = 8;
   groupNamePattern = "[a-z][a-z0-9-]*";
+  isStoreOutputPath =
+    path:
+    builtins.isString path
+    && builtins.match "/nix/store/[0-9a-df-np-sv-z]{32}-[^/ \t\r\n]+" path != null
+    && !(lib.hasSuffix ".drv" path);
+  sharedGroupNames = builtins.attrNames rawSharedGroups;
+  overlappingGroups = builtins.filter (name: rawGroups ? ${name}) sharedGroupNames;
 
   validateGroup =
     groupName: drvs:
@@ -42,7 +53,7 @@ let
           message = "ciCache.${system}.${groupName}: contains duplicate store paths";
         }
         {
-          ok = builtins.all (path: lib.hasPrefix "/nix/store/" path && !(lib.hasSuffix ".drv" path)) paths;
+          ok = builtins.all isStoreOutputPath paths;
           message = "ciCache.${system}.${groupName}: contains a non-output store path";
         }
         {
@@ -53,12 +64,53 @@ let
     in
     lib.foldr (check: next: lib.throwIfNot check.ok check.message next) paths checks;
 
-  groups = lib.mapAttrs validateGroup rawGroups;
+  validateSharedGroup =
+    groupName: paths:
+    let
+      inAttic = builtins.filter (path: builtins.elem path cachedArtifactPaths) paths;
+      checks = [
+        {
+          ok = builtins.match groupNamePattern groupName != null;
+          message = "ciCache.${system}.${groupName}: invalid shared group name";
+        }
+        {
+          ok = builtins.isList paths && builtins.all builtins.isString paths;
+          message = "ciCache.${system}.${groupName}: shared entries must all be store path strings";
+        }
+        {
+          ok = paths != [ ];
+          message = "ciCache.${system}.${groupName}: shared group is empty";
+        }
+        {
+          ok = builtins.length paths <= groupPathsMax;
+          message = "ciCache.${system}.${groupName}: has ${toString (builtins.length paths)} paths, exceeding ${toString groupPathsMax}";
+        }
+        {
+          ok = builtins.length paths == builtins.length (lib.unique paths);
+          message = "ciCache.${system}.${groupName}: contains duplicate store paths";
+        }
+        {
+          ok = builtins.all isStoreOutputPath paths;
+          message = "ciCache.${system}.${groupName}: contains a non-output store path";
+        }
+        {
+          ok = inAttic == [ ];
+          message = "ciCache.${system}.${groupName}: shared paths must not be in cachedArtifacts (pushed to Attic): ${lib.concatStringsSep ", " inAttic}";
+        }
+      ];
+    in
+    lib.foldr (check: next: lib.throwIfNot check.ok check.message next) paths checks;
+
+  groups =
+    lib.throwIfNot (overlappingGroups == [ ])
+      "ciCache.${system}: shared groups overlap per-system groups: ${lib.concatStringsSep ", " overlappingGroups}"
+      (lib.mapAttrs validateGroup rawGroups // lib.mapAttrs validateSharedGroup rawSharedGroups);
 
   mkExportScript =
     {
       name,
       exportGroups,
+      localOnlyGroups ? [ ],
       nixBin ? "nix",
     }:
     let
@@ -66,6 +118,7 @@ let
         lib.mapAttrsToList (groupName: paths: ''
           ${lib.escapeShellArg groupName})
             paths=(${lib.escapeShellArgs (map builtins.unsafeDiscardStringContext paths)})
+            local_only=${if builtins.elem groupName localOnlyGroups then "true" else "false"}
             ;;
         '') exportGroups
       );
@@ -139,6 +192,7 @@ let
         fi
 
         paths=()
+        local_only=false
         case "$group" in
           ${groupCases}
           *)
@@ -147,13 +201,18 @@ let
             ;;
         esac
 
+        if [[ $mode == substitute && $local_only == true ]]; then
+          echo "${name}: --substitute is not allowed for local-only group $group" >&2
+          exit 2
+        fi
+
         if (( ''${#paths[@]} == 0 || ''${#paths[@]} > ${toString groupPathsMax} )); then
           echo "${name}: group $group has ''${#paths[@]} paths, expected 1..${toString groupPathsMax}" >&2
           exit 1
         fi
 
         for path in "''${paths[@]}"; do
-          if [[ ! $path =~ ^/nix/store/[^[:space:]]+$ || $path == *.drv ]]; then
+          if [[ ! $path =~ ^/nix/store/[0-9a-df-np-sv-z]{32}-[^/[:space:]]+$ || $path == *.drv ]]; then
             echo "${name}: invalid store output path for $group: $path" >&2
             exit 1
           fi
@@ -236,12 +295,15 @@ let
   export = mkExportScript {
     name = "ci-cache-export";
     exportGroups = groups;
+    localOnlyGroups = sharedGroupNames;
   };
 
   sampleExport = mkExportScript {
     name = "ci-cache-export-test";
+    localOnlyGroups = [ "local-only" ];
     exportGroups = {
       sample = [ pkgs.coreutils.outPath ];
+      local-only = [ pkgs.coreutils.outPath ];
       missing = [ "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing" ];
       partial = [
         pkgs.coreutils.outPath
@@ -251,6 +313,21 @@ let
   };
 
   groupsBySystemJson = builtins.toJSON groupsBySystem;
+  sharedGroupsJson = builtins.toJSON sharedGroupNames;
+  atticScopesJson = builtins.toJSON atticScopes;
+
+  sharedParityFailures = lib.concatMap (
+    groupName:
+    let
+      values = map (sys: allSystemsCiCache.${sys}.${groupName} or null) (
+        builtins.attrNames allSystemsCiCache
+      );
+    in
+    if values == [ ] || builtins.length (lib.unique values) != 1 || builtins.head values == null then
+      [ "ciCache shared group ${groupName} differs across systems" ]
+    else
+      [ ]
+  ) sharedGroupNames;
 
   workflowAuditJq = pkgs.writeText "ci-cache-audit.jq" ''
     def key_re: "^nix-(?<group>${groupNamePattern})-v1-(?<system>[a-z0-9_-]+|\\$\\{\\{ matrix\\.system \\}\\})-(?<expr>\\$\\{\\{ hashFiles\\([^)]+\\) \\}\\})$";
@@ -258,6 +335,7 @@ let
     def all_systems: ($groupsBySystem | keys);
     def all_groups: ($groupsBySystem | [.[] | .[]] | unique);
     def has_group($sys; $g): (($groupsBySystem[$sys] // []) | index($g) != null);
+    def is_shared($g): (($sharedGroups | index($g)) != null);
 
     def job_systems($job):
       if ($job.strategy.matrix.include? // null | type) == "array" then
@@ -338,7 +416,15 @@ let
                   end
                 )
                 + (
-                  if $sys == "''${{ matrix.system }}" then
+                  if $sys == "shared" then
+                    if is_shared($g) then
+                      (all_systems | map(select(has_group(.; $g) | not) | "${ciPath}: \($s.job) / \($s.step_name): shared group \($g) missing from ciCache.\(.)"))
+                    else
+                      ["${ciPath}: \($s.job) / \($s.step_name): non-shared group \($g) cannot use system shared"]
+                    end
+                  elif is_shared($g) then
+                    ["${ciPath}: \($s.job) / \($s.step_name): shared group \($g) must use system shared, not \($sys)"]
+                  elif $sys == "''${{ matrix.system }}" then
                     (
                       if $s.matrix_systems == null or ($s.matrix_systems | length) == 0 then
                         (all_systems | map(select(has_group(.; $g) | not) | "${ciPath}: \($s.job) / \($s.step_name): matrix group \($g) missing from ciCache.\(.)"))
@@ -439,6 +525,13 @@ let
                           []
                         end
                       )
+                      + (
+                        if is_shared($g) and ($c.cmd | test("--substitute|export_args")) then
+                          ["${ciPath}: job \($c.job): shared/local-only group \($g) must not pass --substitute"]
+                        else
+                          []
+                        end
+                      )
                   end
               )
           ] | flatten
@@ -474,8 +567,93 @@ let
           | "${ciPath}: unparseable hashFiles(...) entry in nix cache key: \(.)"
         ]
       ) as $hash_token_errors
+    | [
+        $root.jobs | to_entries[]
+        | .key as $job_name
+        | .value as $job
+        | (($job.steps // [])[])
+        | select((.run // "") | contains("attic-push"))
+        | {
+            job: $job_name,
+            scope: ((.env.ATTIC_SCOPE? // $job.env.ATTIC_SCOPE? // "") | tostring),
+            system: ((.env.ATTIC_SYSTEM? // $job.env.ATTIC_SYSTEM? // "") | tostring),
+            has_matrix: (($job.strategy.matrix? // null) != null),
+            matrix_systems: job_systems($job)
+          }
+      ] as $attic_steps
+    | (
+        (if ($atticScopes | length) == 0 then ["${ciPath}: atticScopes must be non-empty"] else [] end)
+        + (
+          [
+            $attic_steps[]
+            | . as $a
+            | (
+                if ($atticScopes | index($a.scope)) == null then
+                  ["${ciPath}: job \($a.job): attic-push ATTIC_SCOPE \($a.scope | tojson) is not in atticTargets scopes"]
+                else
+                  []
+                end
+              )
+              + (
+                if $a.system == "''${{ matrix.system }}" then
+                  if $a.has_matrix then
+                    if $a.matrix_systems != null then
+                      ($a.matrix_systems | map(. as $ms | select(($groupsBySystem | has($ms)) | not) | "${ciPath}: job \($a.job): attic-push matrix system \($ms) is not a known system"))
+                    else
+                      []
+                    end
+                  else
+                    ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM uses matrix.system without a strategy.matrix"]
+                  end
+                elif ($groupsBySystem | has($a.system)) then
+                  []
+                else
+                  ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM \($a.system | tojson) is not a known system"]
+                end
+              )
+          ] | flatten
+        )
+        + (
+          ([$attic_steps[].scope] | unique) as $used_scopes
+          | [
+              $atticScopes[]
+              | . as $scope
+              | select(($used_scopes | index($scope)) == null)
+              | "${ciPath}: atticTargets scope \($scope) is not pushed by any job"
+            ]
+        )
+      ) as $attic_errors
+    | [
+        $root.jobs | to_entries[]
+        | .key as $job_name
+        | .value as $job
+        | (($job.steps // [])[])
+        | select((.run // "") | contains("nix flake prefetch-inputs"))
+        | {
+            job: $job_name,
+            run: (.run // "")
+          }
+      ] as $prefetch_steps
+    | (
+        (if ($prefetch_steps | length) == 0 then ["${ciPath}: no nix flake prefetch-inputs steps found"] else [] end)
+        + [
+          $prefetch_steps[]
+          | select(((.run | contains("--option substituters")) and (.run | test("--option extra-substituters (\"\"|\\x27\\x27)"))) | not)
+          | "${ciPath}: job \(.job): nix flake prefetch-inputs must override --option substituters and clear --option extra-substituters so Attic is never queried"
+        ]
+        + (
+          ([$valid_steps[] | select(.action == "restore" and is_shared(.group)) | .job] | unique) as $shared_restore_jobs
+          | ([$prefetch_steps[].job] | unique) as $prefetch_jobs
+          | [
+              $shared_restore_jobs[]
+              | . as $job
+              | select(($prefetch_jobs | index($job)) == null)
+              | "${ciPath}: job \($job) restores a shared cache without running nix flake prefetch-inputs"
+            ]
+        )
+      ) as $prefetch_errors
     | {
-        errors: ($step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors),
+        errors: ($step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $attic_errors + $prefetch_errors),
         hash_patterns: [$hash_file_tokens[] | select(test("^'[^']+'$")) | .[1:-1]]
       }
   '';
@@ -490,176 +668,219 @@ let
         ];
       }
       (
-        builtins.seq (builtins.deepSeq allSystemsCiCache null) ''
-          ${lib.getExe pkgs.bash} -euo pipefail <<'EOF'
-          ci_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/${ciPath}"})"
-          audit="$(jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} -f ${workflowAuditJq} <<<"$ci_json")"
-          error_count="$(jq -r '.errors | length' <<<"$audit")"
-          if (( error_count > 0 )); then
-            jq -r '.errors[]' <<<"$audit" >&2
-            exit 1
-          fi
+        builtins.seq
+          (lib.throwIfNot (sharedParityFailures == [ ]) (lib.concatStringsSep "\n" sharedParityFailures) (
+            builtins.deepSeq allSystemsCiCache null
+          ))
+          ''
+            ${lib.getExe pkgs.bash} -euo pipefail <<'EOF'
+            ci_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/${ciPath}"})"
+            audit="$(jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} --argjson atticScopes ${lib.escapeShellArg atticScopesJson} -f ${workflowAuditJq} <<<"$ci_json")"
+            error_count="$(jq -r '.errors | length' <<<"$audit")"
+            if (( error_count > 0 )); then
+              jq -r '.errors[]' <<<"$audit" >&2
+              exit 1
+            fi
 
-          mapfile -t hash_patterns < <(jq -r '.hash_patterns[]' <<<"$audit")
-          if (( ''${#hash_patterns[@]} == 0 )); then
-            echo "${ciPath}: no hashFiles(...) patterns extracted from nix cache keys" >&2
-            exit 1
-          fi
+            mapfile -t hash_patterns < <(jq -r '.hash_patterns[]' <<<"$audit")
+            if (( ''${#hash_patterns[@]} == 0 )); then
+              echo "${ciPath}: no hashFiles(...) patterns extracted from nix cache keys" >&2
+              exit 1
+            fi
 
-          (
-            cd ${lib.escapeShellArg "${root}"}
-            shopt -s nullglob
-            for pattern in "''${hash_patterns[@]}"; do
-              if [[ -z $pattern || $pattern == /* || $pattern == *..* || $pattern == *[[:space:]]* ]]; then
-                echo "${ciPath}: invalid hashFiles(...) pattern: $pattern" >&2
-                exit 1
-              fi
-              matches=($pattern)
-              if (( ''${#matches[@]} == 0 )); then
-                echo "${ciPath}: hashFiles(...) pattern matches no files: $pattern" >&2
-                exit 1
-              fi
-              for matched in "''${matches[@]}"; do
-                if [[ ! -f $matched ]]; then
-                  echo "${ciPath}: hashFiles(...) pattern $pattern matched non-file $matched" >&2
+            (
+              cd ${lib.escapeShellArg "${root}"}
+              shopt -s nullglob
+              for pattern in "''${hash_patterns[@]}"; do
+                if [[ -z $pattern || $pattern == /* || $pattern == *..* || $pattern == *[[:space:]]* ]]; then
+                  echo "${ciPath}: invalid hashFiles(...) pattern: $pattern" >&2
                   exit 1
                 fi
+                matches=($pattern)
+                if (( ''${#matches[@]} == 0 )); then
+                  echo "${ciPath}: hashFiles(...) pattern matches no files: $pattern" >&2
+                  exit 1
+                fi
+                for matched in "''${matches[@]}"; do
+                  if [[ ! -f $matched ]]; then
+                    echo "${ciPath}: hashFiles(...) pattern $pattern matched non-file $matched" >&2
+                    exit 1
+                  fi
+                done
               done
-            done
-          )
+            )
 
-          runner_temp="$(mktemp -d)"
-          fake_bin="$(mktemp -d)"
-          trap 'rm -rf -- "$runner_temp" "$fake_bin"' EXIT
-          export RUNNER_TEMP="$runner_temp"
-          export GITHUB_OUTPUT="$runner_temp/github-output"
-          : > "$GITHUB_OUTPUT"
+            runner_temp="$(mktemp -d)"
+            fake_bin="$(mktemp -d)"
+            trap 'rm -rf -- "$runner_temp" "$fake_bin"' EXIT
+            export RUNNER_TEMP="$runner_temp"
+            export GITHUB_OUTPUT="$runner_temp/github-output"
+            : > "$GITHUB_OUTPUT"
 
-          if ${lib.getExe export} --group unknown 2>/dev/null; then
-            exit 1
-          fi
-          if ${lib.getExe export} 2>/dev/null; then
-            exit 1
-          fi
-          if ${lib.getExe export} --group checks --target-dir "$RUNNER_TEMP/nix-cache-checks" 2>/dev/null; then
-            exit 1
-          fi
-          if ${lib.getExe export} --group checks --output-key save_checks 2>/dev/null; then
-            exit 1
-          fi
-          if ${lib.getExe export} --group checks --group checks 2>/dev/null; then
-            exit 1
-          fi
-          if ${lib.getExe export} --group checks --from-substituter https://attic.example/main 2>/dev/null; then
-            exit 1
-          fi
-          if ${lib.getExe export} --group checks --substitute --substitute 2>/dev/null; then
-            exit 1
-          fi
+            if ${lib.getExe export} --group unknown 2>/dev/null; then
+              exit 1
+            fi
+            if ${lib.getExe export} 2>/dev/null; then
+              exit 1
+            fi
+            if ${lib.getExe export} --group checks --target-dir "$RUNNER_TEMP/nix-cache-checks" 2>/dev/null; then
+              exit 1
+            fi
+            if ${lib.getExe export} --group checks --output-key save_checks 2>/dev/null; then
+              exit 1
+            fi
+            if ${lib.getExe export} --group checks --group checks 2>/dev/null; then
+              exit 1
+            fi
+            if ${lib.getExe export} --group checks --from-substituter https://attic.example/main 2>/dev/null; then
+              exit 1
+            fi
+            if ${lib.getExe export} --group checks --substitute --substitute 2>/dev/null; then
+              exit 1
+            fi
 
-          skip_out="$(${lib.getExe sampleExport} --group missing)"
-          [[ $skip_out == *"skipping missing"* ]]
-          [[ ! -s $GITHUB_OUTPUT ]]
-          [[ ! -e $RUNNER_TEMP/nix-cache-missing ]]
+            skip_out="$(${lib.getExe sampleExport} --group missing)"
+            [[ $skip_out == *"skipping missing"* ]]
+            [[ ! -s $GITHUB_OUTPUT ]]
+            [[ ! -e $RUNNER_TEMP/nix-cache-missing ]]
 
-          cat > "$fake_bin/nix" <<'NIX'
-          #!${lib.getExe pkgs.bash}
-          set -euo pipefail
-          case "''${1:-}" in
-            build)
-              shift
-              if [[ ''${1:-} != --no-link || ''${2:-} != --max-jobs || ''${3:-} != 0 ]]; then
-                exit 1
-              fi
-              shift 3
-              if [[ ''${FAKE_NIX_SUB_FAIL:-0} == 1 ]]; then
-                exit 1
-              fi
-              printf '%s\n' "$*" > "$FAKE_NIX_LOG"
-              exit 0
-              ;;
-            copy)
-              shift
-              if [[ ''${1:-} == --no-check-sigs && ''${2:-} == --to ]]; then
-                url="$3"
+            cat > "$fake_bin/nix" <<'NIX'
+            #!${lib.getExe pkgs.bash}
+            set -euo pipefail
+            case "''${1:-}" in
+              build)
+                shift
+                if [[ ''${1:-} != --no-link || ''${2:-} != --max-jobs || ''${3:-} != 0 ]]; then
+                  exit 1
+                fi
                 shift 3
-                target_path="''${url#file://}"
-                target_path="''${target_path%%\?*}"
-                mkdir -p "$target_path"
-                if [[ ''${FAKE_NIX_OMIT_INFO:-0} != 1 ]]; then
-                  printf 'StoreDir: /nix/store\n' > "$target_path/nix-cache-info"
+                if [[ ''${FAKE_NIX_SUB_FAIL:-0} == 1 ]]; then
+                  exit 1
                 fi
-                if [[ ''${FAKE_NIX_OMIT_NARINFO:-0} != 1 ]]; then
-                  for store_path in "$@"; do
-                    base="''${store_path#/nix/store/}"
-                    hash="''${base%%-*}"
-                    printf 'StorePath: %s\n' "$store_path" > "$target_path/$hash.narinfo"
-                  done
-                fi
+                printf '%s\n' "$*" > "$FAKE_NIX_LOG"
                 exit 0
+                ;;
+              copy)
+                shift
+                if [[ ''${1:-} == --no-check-sigs && ''${2:-} == --to ]]; then
+                  url="$3"
+                  shift 3
+                  target_path="''${url#file://}"
+                  target_path="''${target_path%%\?*}"
+                  mkdir -p "$target_path"
+                  if [[ ''${FAKE_NIX_OMIT_INFO:-0} != 1 ]]; then
+                    printf 'StoreDir: /nix/store\n' > "$target_path/nix-cache-info"
+                  fi
+                  if [[ ''${FAKE_NIX_OMIT_NARINFO:-0} != 1 ]]; then
+                    for store_path in "$@"; do
+                      base="''${store_path#/nix/store/}"
+                      hash="''${base%%-*}"
+                      printf 'StorePath: %s\n' "$store_path" > "$target_path/$hash.narinfo"
+                    done
+                  fi
+                  exit 0
+                fi
+                exit 1
+                ;;
+              *)
+                exit 1
+                ;;
+            esac
+            NIX
+            chmod 0700 "$fake_bin/nix"
+
+            export PATH="$fake_bin:$PATH"
+            export FAKE_NIX_LOG="$runner_temp/nix.log"
+            sample_base="${pkgs.coreutils.outPath}"
+            sample_base="''${sample_base#/nix/store/}"
+            sample_hash="''${sample_base%%-*}"
+
+            ${lib.getExe sampleExport} --group sample
+            [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
+            [[ -f $RUNNER_TEMP/nix-cache-sample/nix-cache-info ]]
+            [[ -f $RUNNER_TEMP/nix-cache-sample/$sample_hash.narinfo ]]
+            shopt -s nullglob
+            leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
+            (( ''${#leftovers[@]} == 0 ))
+
+            : > "$GITHUB_OUTPUT"
+            rm -f -- "$FAKE_NIX_LOG"
+            if ${lib.getExe sampleExport} --group local-only --substitute 2>/dev/null; then
+              exit 1
+            fi
+            [[ ! -e $FAKE_NIX_LOG ]]
+            [[ ! -s $GITHUB_OUTPUT ]]
+
+            : > "$GITHUB_OUTPUT"
+            rm -f -- "$FAKE_NIX_LOG"
+            ${lib.getExe sampleExport} --group local-only
+            [[ "$(cat "$GITHUB_OUTPUT")" == "save_local_only=true" ]]
+            [[ -f $RUNNER_TEMP/nix-cache-local-only/nix-cache-info ]]
+
+            : > "$GITHUB_OUTPUT"
+            rm -f -- "$FAKE_NIX_LOG"
+            ${lib.getExe sampleExport} --group sample --substitute
+            [[ ! -e $FAKE_NIX_LOG ]]
+            [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
+
+            : > "$GITHUB_OUTPUT"
+            rm -f -- "$FAKE_NIX_LOG"
+            warn_out="$(FAKE_NIX_SUB_FAIL=1 ${lib.getExe sampleExport} --group partial --substitute)"
+            [[ $warn_out == ::warning::* ]]
+            [[ ! -s $GITHUB_OUTPUT ]]
+
+            : > "$GITHUB_OUTPUT"
+            rm -f -- "$FAKE_NIX_LOG"
+            if ${lib.getExe sampleExport} --group partial --substitute 2>/dev/null; then
+              exit 1
+            fi
+            [[ "$(cat "$FAKE_NIX_LOG")" == "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing" ]]
+            [[ ! -s $GITHUB_OUTPUT ]]
+
+            rm -rf -- "$RUNNER_TEMP/nix-cache-sample"
+            : > "$GITHUB_OUTPUT"
+            if FAKE_NIX_OMIT_INFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
+              exit 1
+            fi
+            [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
+            leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
+            (( ''${#leftovers[@]} == 0 ))
+
+            : > "$GITHUB_OUTPUT"
+            if FAKE_NIX_OMIT_NARINFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
+              exit 1
+            fi
+            [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
+            leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
+            (( ''${#leftovers[@]} == 0 ))
+
+            if ATTIC_TOKEN="" ${lib.getExe atticPush} 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} /nix/store/../../etc/passwd 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}/bin" 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "/nix/store/00000000000000000000000000000000-lune.drv" 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}" "${pkgs.coreutils.outPath}" 2>/dev/null; then
+              exit 1
+            fi
+            for forbidden_input in ${lib.escapeShellArgs (map builtins.unsafeDiscardStringContext flakeInputPaths)}; do
+              if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "$forbidden_input" 2>/dev/null; then
+                exit 1
               fi
-              exit 1
-              ;;
-            *)
-              exit 1
-              ;;
-          esac
-          NIX
-          chmod 0700 "$fake_bin/nix"
-
-          export PATH="$fake_bin:$PATH"
-          export FAKE_NIX_LOG="$runner_temp/nix.log"
-          sample_base="${pkgs.coreutils.outPath}"
-          sample_base="''${sample_base#/nix/store/}"
-          sample_hash="''${sample_base%%-*}"
-
-          ${lib.getExe sampleExport} --group sample
-          [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
-          [[ -f $RUNNER_TEMP/nix-cache-sample/nix-cache-info ]]
-          [[ -f $RUNNER_TEMP/nix-cache-sample/$sample_hash.narinfo ]]
-          shopt -s nullglob
-          leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
-          (( ''${#leftovers[@]} == 0 ))
-
-          : > "$GITHUB_OUTPUT"
-          rm -f -- "$FAKE_NIX_LOG"
-          ${lib.getExe sampleExport} --group sample --substitute
-          [[ ! -e $FAKE_NIX_LOG ]]
-          [[ "$(cat "$GITHUB_OUTPUT")" == "save_sample=true" ]]
-
-          : > "$GITHUB_OUTPUT"
-          rm -f -- "$FAKE_NIX_LOG"
-          warn_out="$(FAKE_NIX_SUB_FAIL=1 ${lib.getExe sampleExport} --group partial --substitute)"
-          [[ $warn_out == ::warning::* ]]
-          [[ ! -s $GITHUB_OUTPUT ]]
-
-          : > "$GITHUB_OUTPUT"
-          rm -f -- "$FAKE_NIX_LOG"
-          if ${lib.getExe sampleExport} --group partial --substitute 2>/dev/null; then
-            exit 1
-          fi
-          [[ "$(cat "$FAKE_NIX_LOG")" == "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing" ]]
-          [[ ! -s $GITHUB_OUTPUT ]]
-
-          rm -rf -- "$RUNNER_TEMP/nix-cache-sample"
-          : > "$GITHUB_OUTPUT"
-          if FAKE_NIX_OMIT_INFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
-            exit 1
-          fi
-          [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
-          leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
-          (( ''${#leftovers[@]} == 0 ))
-
-          : > "$GITHUB_OUTPUT"
-          if FAKE_NIX_OMIT_NARINFO=1 ${lib.getExe sampleExport} --group sample 2>/dev/null; then
-            exit 1
-          fi
-          [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
-          leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
-          (( ''${#leftovers[@]} == 0 ))
-          EOF
-          touch "$out"
-        ''
+            done
+            no_token_out="$(ATTIC_TOKEN="" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}")"
+            [[ $no_token_out == *"No ATTIC_TOKEN"* ]]
+            nothing_out="$(ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing")"
+            [[ $nothing_out == *"built nothing"* ]]
+            EOF
+            touch "$out"
+          ''
       );
 in
 {
