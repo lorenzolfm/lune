@@ -1145,7 +1145,7 @@ fn a_welcome_view_opens_beside_the_focus_and_closes_as_a_terminal_does() {
 }
 
 #[test]
-fn a_review_view_opens_beside_the_focus_persists_and_reads_the_worktree_diff() {
+fn a_review_view_opens_in_its_own_tab_persists_and_reads_the_worktree_diff() {
     let owned = Owned::new();
     let repo = fs::canonicalize(owned.host.home.path())
         .unwrap()
@@ -1176,6 +1176,11 @@ fn a_review_view_opens_beside_the_focus_persists_and_reads_the_worktree_diff() {
         focused_of(&laid),
         Some(review),
         "the review view opened takes the focus"
+    );
+    assert_eq!(
+        tabs_of(&laid),
+        [vec![terminal], vec![review]],
+        "the review view opens in its own tab, not beside the terminal"
     );
     assert_eq!(
         owned.listing().terminals.len(),

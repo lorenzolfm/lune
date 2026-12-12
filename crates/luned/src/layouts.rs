@@ -3513,19 +3513,14 @@ impl Layouts {
     }
 
     fn review(&mut self, client: ClientId) -> Result<(), String> {
-        let (worktree, focus) = self.clients[&client]
+        let (worktree, _) = self.clients[&client]
             .showing()
             .expect("a showing client reviews");
         let size = self.size_of(client);
         let view = self.store.fresh().map_err(Failed::said)?;
         let projects = self.kept()?;
         let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
-        let beside = if focus.is_some() {
-            BesideLaid::Focused
-        } else {
-            BesideLaid::Largest
-        };
-        let (placed, _) = placement(shown.layout(), focus, beside, view, size)?;
+        let (placed, _) = placement(shown.layout(), None, BesideLaid::Tab, view, size)?;
         self.changed(Change::Open {
             worktree,
             view: View::Review(view),
