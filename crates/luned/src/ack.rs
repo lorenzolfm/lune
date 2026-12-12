@@ -734,10 +734,22 @@ impl fmt::Display for Unposted {
 impl std::error::Error for Unposted {}
 
 pub fn record_draft_ack_posted(page: &PullPage, head: &GitOid, review_url: &ReviewLink) {
-    let Ok(state_dir) = state::folder() else {
-        return;
+    let state_dir = match state::folder() {
+        Ok(dir) => dir,
+        Err(why) => {
+            crate::log::say(&format!(
+                "ack: could not locate state folder to record posted draft ACK for {}: {why}",
+                page.url()
+            ));
+            return;
+        }
     };
-    let _ = record_draft_ack_posted_at(&state_dir, page, head, review_url);
+    if let Err(why) = record_draft_ack_posted_at(&state_dir, page, head, review_url) {
+        crate::log::say(&format!(
+            "ack: could not record posted draft ACK for {}: {why}",
+            page.url()
+        ));
+    }
 }
 
 pub fn record_draft_ack_posted_at(
@@ -791,7 +803,7 @@ pub fn inspect_for_cli(page: &PullPage, cwd: Option<&Dir>) -> Result<InspectedAc
     Inspection::new(page.clone(), dir).inspect()
 }
 
-fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
+pub fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
     let listed = match links::remotes_gh_reads(dir) {
         Remotes::Listed(listed) => listed,
         Remotes::InBare(_) | Remotes::Unlisted => return Ok(false),

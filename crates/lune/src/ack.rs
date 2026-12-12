@@ -240,11 +240,13 @@ impl Draft {
         }
     }
 
-    fn with_prefill(target: AckTarget, prefill: Option<&(AckKind, Option<String>)>) -> Draft {
+    fn with_prefill(target: AckTarget, prefill: Option<&AckPrefill>) -> Draft {
         let mut draft = Draft::new(target);
-        if let Some((kind, note)) = prefill {
-            draft.kind = *kind;
-            if let Some(text) = note {
+        if let Some(prefill) = prefill
+            && *draft.head() == prefill.head
+        {
+            draft.kind = prefill.kind;
+            if let Some(text) = &prefill.note {
                 draft.note.paste(text, PASTE_SCAN_BYTES_MAX);
             }
         }
@@ -288,12 +290,19 @@ enum Overflow {
     KeepBottom,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AckPrefill {
+    pub head: GitOid,
+    pub kind: AckKind,
+    pub note: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Ack {
     number: AckId,
     on: Machine,
     page: PullPage,
-    prefill: Option<(AckKind, Option<String>)>,
+    prefill: Option<AckPrefill>,
     stage: Stage,
 }
 
@@ -310,7 +319,7 @@ impl Ack {
         on: Machine,
         page: PullPage,
         dir: Dir,
-        prefill: Option<(AckKind, Option<String>)>,
+        prefill: Option<AckPrefill>,
     ) -> (Ack, Inspecting) {
         let inspecting = Inspecting {
             number,

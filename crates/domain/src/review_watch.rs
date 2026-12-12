@@ -105,6 +105,11 @@ impl PrActivitySnapshot {
             if thread.thread_id.len() > THREAD_ID_BYTES_MAX {
                 return Err(format!("thread id exceeds {THREAD_ID_BYTES_MAX} bytes"));
             }
+            if !thread.is_resolved && thread.resolved_by_viewer {
+                return Err(format!(
+                    "thread {key} cannot be resolved_by_viewer while unresolved"
+                ));
+            }
             if thread.other_reply_ids.len() > OTHER_EVENTS_MAX {
                 return Err(format!(
                     "thread {key} lists {} replies, exceeding limit of {OTHER_EVENTS_MAX}",
@@ -226,9 +231,37 @@ pub fn diff_activity(
     triggers
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReplyCounts {
+    reply_count: u32,
+    comment_count: u32,
+}
+
+impl ReplyCounts {
+    pub fn new(reply_count: u32, comment_count: u32) -> Result<ReplyCounts, String> {
+        if reply_count == 0 && comment_count == 0 {
+            return Err("reply step requires at least one drafted reply or comment".to_owned());
+        }
+        Ok(ReplyCounts {
+            reply_count,
+            comment_count,
+        })
+    }
+
+    #[must_use]
+    pub const fn reply_count(self) -> u32 {
+        self.reply_count
+    }
+
+    #[must_use]
+    pub const fn comment_count(self) -> u32 {
+        self.comment_count
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum CycleStepReady {
+enum CycleStepReadyOnDisk {
     Reply {
         reply_count: u32,
         comment_count: u32,
@@ -236,15 +269,45 @@ pub enum CycleStepReady {
     Ack,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "CycleStepReadyOnDisk", into = "CycleStepReadyOnDisk")]
+pub enum CycleStepReady {
+    Reply(ReplyCounts),
+    Ack,
+}
+
+impl TryFrom<CycleStepReadyOnDisk> for CycleStepReady {
+    type Error = String;
+
+    fn try_from(raw: CycleStepReadyOnDisk) -> Result<CycleStepReady, String> {
+        match raw {
+            CycleStepReadyOnDisk::Reply {
+                reply_count,
+                comment_count,
+            } => CycleStepReady::reply(reply_count, comment_count),
+            CycleStepReadyOnDisk::Ack => Ok(CycleStepReady::Ack),
+        }
+    }
+}
+
+impl From<CycleStepReady> for CycleStepReadyOnDisk {
+    fn from(step: CycleStepReady) -> CycleStepReadyOnDisk {
+        match step {
+            CycleStepReady::Reply(counts) => CycleStepReadyOnDisk::Reply {
+                reply_count: counts.reply_count,
+                comment_count: counts.comment_count,
+            },
+            CycleStepReady::Ack => CycleStepReadyOnDisk::Ack,
+        }
+    }
+}
+
 impl CycleStepReady {
     pub fn reply(reply_count: u32, comment_count: u32) -> Result<CycleStepReady, String> {
-        if reply_count == 0 && comment_count == 0 {
-            return Err("reply step requires at least one drafted reply or comment".to_owned());
-        }
-        Ok(CycleStepReady::Reply {
+        Ok(CycleStepReady::Reply(ReplyCounts::new(
             reply_count,
             comment_count,
-        })
+        )?))
     }
 
     #[must_use]
@@ -252,11 +315,9 @@ impl CycleStepReady {
         let target = format!("{}#{}", pr.repository(), pr.number().get());
         match self {
             CycleStepReady::Ack => format!("ready to ACK {target}"),
-            CycleStepReady::Reply {
-                reply_count,
-                comment_count,
-            } => {
-                assert!(reply_count > 0 || comment_count > 0);
+            CycleStepReady::Reply(counts) => {
+                let reply_count = counts.reply_count();
+                let comment_count = counts.comment_count();
                 let reply_word = if reply_count == 1 { "reply" } else { "replies" };
                 let comment_word = if comment_count == 1 {
                     "comment"
@@ -278,11 +339,9 @@ impl CycleStepReady {
     pub fn sidebar_badge(self) -> String {
         match self {
             CycleStepReady::Ack => "ready to ACK".to_owned(),
-            CycleStepReady::Reply {
-                reply_count,
-                comment_count,
-            } => {
-                assert!(reply_count > 0 || comment_count > 0);
+            CycleStepReady::Reply(counts) => {
+                let reply_count = counts.reply_count();
+                let comment_count = counts.comment_count();
                 let reply_word = if reply_count == 1 { "reply" } else { "replies" };
                 let comment_word = if comment_count == 1 {
                     "comment"
@@ -413,12 +472,18 @@ impl TryFrom<WatchedPrOnDisk> for WatchedPr {
             baseline.validate()?;
         }
         match &raw.phase {
-            WatchPhase::Quiet => {}
+            WatchPhase::Quiet | WatchPhase::CycleReady { .. } => {}
             WatchPhase::Debouncing {
+                first_event_at,
+                last_event_at,
                 latest_snapshot,
                 triggers,
-                ..
             } => {
+                if first_event_at > last_event_at {
+                    return Err(
+                        "debouncing phase has first_event_at after last_event_at".to_owned()
+                    );
+                }
                 latest_snapshot.validate()?;
                 if triggers.is_empty() || triggers.len() > DEBOUNCE_TRIGGERS_MAX {
                     return Err("debouncing phase has invalid trigger count".to_owned());
@@ -429,18 +494,19 @@ impl TryFrom<WatchedPrOnDisk> for WatchedPr {
             } => {
                 snapshot.validate()?;
                 if let Some(pending) = pending {
+                    if pending.first_event_at > pending.last_event_at {
+                        return Err(
+                            "running-cycle pending activity has first_event_at after last_event_at"
+                                .to_owned(),
+                        );
+                    }
                     pending.latest_snapshot.validate()?;
-                }
-            }
-            WatchPhase::CycleReady { step, .. } => {
-                if let CycleStepReady::Reply {
-                    reply_count: 0,
-                    comment_count: 0,
-                } = step
-                {
-                    return Err(
-                        "cycle-ready reply step must have at least one reply or comment".to_owned(),
-                    );
+                    if pending.triggers.is_empty() || pending.triggers.len() > DEBOUNCE_TRIGGERS_MAX
+                    {
+                        return Err(
+                            "running-cycle pending activity has invalid trigger count".to_owned()
+                        );
+                    }
                 }
             }
         }
@@ -505,13 +571,10 @@ impl WatchedPr {
             WatchPhase::RunningCycle { .. } => (api::WatchedReviewState::Running, None),
             WatchPhase::CycleReady { head_sha, step } => {
                 let kind = match *step {
-                    CycleStepReady::Reply {
-                        reply_count,
-                        comment_count,
-                    } => {
+                    CycleStepReady::Reply(counts) => {
                         api::watched_review_step::Kind::Reply(api::watched_review_step::ReplyStep {
-                            reply_count,
-                            comment_count,
+                            reply_count: counts.reply_count(),
+                            comment_count: counts.comment_count(),
                         })
                     }
                     CycleStepReady::Ack => api::watched_review_step::Kind::Ack(()),
@@ -535,12 +598,15 @@ impl WatchedPr {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchedReviewRowState {
     Quiet,
     Debouncing,
     Running,
-    Ready,
+    Ready {
+        head_sha: GitOid,
+        step: CycleStepReady,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,26 +615,31 @@ pub struct WatchedReviewRow {
     pub last_reviewed_head: GitOid,
     pub worktree_dir: Option<Dir>,
     pub state: WatchedReviewRowState,
-    pub ready_step: Option<(GitOid, CycleStepReady)>,
 }
 
 impl WatchedReviewRow {
+    #[must_use]
+    pub fn ready_step(&self) -> Option<(&GitOid, CycleStepReady)> {
+        match &self.state {
+            WatchedReviewRowState::Ready { head_sha, step } => Some((head_sha, *step)),
+            WatchedReviewRowState::Quiet
+            | WatchedReviewRowState::Debouncing
+            | WatchedReviewRowState::Running => None,
+        }
+    }
+
     pub fn of_api(said: &api::WatchedReview) -> Result<WatchedReviewRow, String> {
         let pr = GitHubPullPage::parse(&said.pr_url)?;
         let last_reviewed_head = GitOid::parse(&said.last_reviewed_head)?;
         let worktree_dir = said.worktree_dir.as_deref().map(Dir::parse).transpose()?;
-        let state = match api::WatchedReviewState::try_from(said.state) {
-            Ok(api::WatchedReviewState::Quiet) => WatchedReviewRowState::Quiet,
-            Ok(api::WatchedReviewState::Debouncing) => WatchedReviewRowState::Debouncing,
-            Ok(api::WatchedReviewState::Running) => WatchedReviewRowState::Running,
-            Ok(api::WatchedReviewState::Ready) => WatchedReviewRowState::Ready,
-            Ok(api::WatchedReviewState::Unspecified) | Err(_) => {
-                return Err(format!("unknown watched review state {}", said.state));
-            }
-        };
-        let ready_step = match (&said.ready_step, state) {
-            (Some(step), WatchedReviewRowState::Ready) => {
-                let head = GitOid::parse(&step.head_sha)?;
+        let api_state = api::WatchedReviewState::try_from(said.state)
+            .map_err(|_| format!("unknown watched review state {}", said.state))?;
+        let state = match (api_state, &said.ready_step) {
+            (api::WatchedReviewState::Quiet, None) => WatchedReviewRowState::Quiet,
+            (api::WatchedReviewState::Debouncing, None) => WatchedReviewRowState::Debouncing,
+            (api::WatchedReviewState::Running, None) => WatchedReviewRowState::Running,
+            (api::WatchedReviewState::Ready, Some(step)) => {
+                let head_sha = GitOid::parse(&step.head_sha)?;
                 let kind = match &step.kind {
                     Some(api::watched_review_step::Kind::Reply(reply)) => {
                         CycleStepReady::reply(reply.reply_count, reply.comment_count)?
@@ -576,22 +647,31 @@ impl WatchedReviewRow {
                     Some(api::watched_review_step::Kind::Ack(())) => CycleStepReady::Ack,
                     None => return Err("watched review ready_step omitted kind".to_owned()),
                 };
-                Some((head, kind))
+                WatchedReviewRowState::Ready {
+                    head_sha,
+                    step: kind,
+                }
             }
-            (None, WatchedReviewRowState::Ready) => {
+            (api::WatchedReviewState::Ready, None) => {
                 return Err("watched review in Ready state omitted ready_step".to_owned());
             }
-            (Some(_), _) => {
+            (
+                api::WatchedReviewState::Quiet
+                | api::WatchedReviewState::Debouncing
+                | api::WatchedReviewState::Running,
+                Some(_),
+            ) => {
                 return Err("watched review not in Ready state carried ready_step".to_owned());
             }
-            (None, _) => None,
+            (api::WatchedReviewState::Unspecified, _) => {
+                return Err(format!("unknown watched review state {}", said.state));
+            }
         };
         Ok(WatchedReviewRow {
             pr,
             last_reviewed_head,
             worktree_dir,
             state,
-            ready_step,
         })
     }
 }
@@ -773,10 +853,10 @@ impl WatchRegistry {
         pr: &GitHubPullPage,
         snapshot: PrActivitySnapshot,
         now_secs: u64,
-    ) -> Vec<WatchEffect> {
+    ) -> (Vec<WatchEffect>, bool) {
         let key = pr_key(pr);
         if !self.watched.contains_key(&key) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         match snapshot.state {
             PullActivityState::Merged => {
@@ -784,20 +864,26 @@ impl WatchRegistry {
                     .watched
                     .remove(&key)
                     .expect("checked presence before removal");
-                return vec![WatchEffect::Unwatched {
-                    pr: removed.pr,
-                    reason: UnwatchReason::Merged,
-                }];
+                return (
+                    vec![WatchEffect::Unwatched {
+                        pr: removed.pr,
+                        reason: UnwatchReason::Merged,
+                    }],
+                    true,
+                );
             }
             PullActivityState::Closed => {
                 let removed = self
                     .watched
                     .remove(&key)
                     .expect("checked presence before removal");
-                return vec![WatchEffect::Unwatched {
-                    pr: removed.pr,
-                    reason: UnwatchReason::Closed,
-                }];
+                return (
+                    vec![WatchEffect::Unwatched {
+                        pr: removed.pr,
+                        reason: UnwatchReason::Closed,
+                    }],
+                    true,
+                );
             }
             PullActivityState::Open => {}
         }
@@ -808,17 +894,37 @@ impl WatchRegistry {
             .expect("checked presence before mutation");
 
         let Some(baseline) = item.baseline.as_ref() else {
-            item.baseline = Some(snapshot);
-            item.phase = WatchPhase::Quiet;
-            return Vec::new();
+            if snapshot.head_sha == item.last_reviewed_head {
+                item.baseline = Some(snapshot);
+                item.phase = WatchPhase::Quiet;
+            } else {
+                let mut baseline = snapshot.clone();
+                baseline.head_sha = item.last_reviewed_head.clone();
+                let trigger = ActivityTrigger::HeadChanged {
+                    from: item.last_reviewed_head.clone(),
+                    to: snapshot.head_sha.clone(),
+                };
+                item.baseline = Some(baseline);
+                item.phase = WatchPhase::Debouncing {
+                    first_event_at: now_secs,
+                    last_event_at: now_secs,
+                    latest_snapshot: snapshot,
+                    triggers: vec![trigger],
+                };
+            }
+            return (Vec::new(), true);
         };
 
+        let mut changed = false;
         match &mut item.phase {
             WatchPhase::Quiet | WatchPhase::CycleReady { .. } => {
                 let triggers = diff_activity(baseline, &snapshot);
                 if triggers.is_empty() {
-                    item.baseline = Some(snapshot);
-                    return Vec::new();
+                    if *baseline != snapshot {
+                        item.baseline = Some(snapshot);
+                        changed = true;
+                    }
+                    return (Vec::new(), changed);
                 }
                 item.phase = WatchPhase::Debouncing {
                     first_event_at: now_secs,
@@ -826,6 +932,7 @@ impl WatchRegistry {
                     latest_snapshot: snapshot,
                     triggers,
                 };
+                changed = true;
             }
             WatchPhase::Debouncing {
                 last_event_at,
@@ -835,7 +942,7 @@ impl WatchRegistry {
             } => {
                 let delta = diff_activity(latest_snapshot, &snapshot);
                 if delta.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
                 *last_event_at = (*last_event_at).max(now_secs);
                 *latest_snapshot = snapshot;
@@ -847,6 +954,7 @@ impl WatchRegistry {
                         triggers.push(trigger);
                     }
                 }
+                changed = true;
             }
             WatchPhase::RunningCycle {
                 snapshot: cycle_snapshot,
@@ -858,7 +966,7 @@ impl WatchRegistry {
                     .map_or(&*cycle_snapshot, |p| &p.latest_snapshot);
                 let delta = diff_activity(compare_against, &snapshot);
                 if delta.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 }
                 match pending {
                     Some(existing) => {
@@ -882,9 +990,10 @@ impl WatchRegistry {
                         }));
                     }
                 }
+                changed = true;
             }
         }
-        Vec::new()
+        (Vec::new(), changed)
     }
 
     pub fn tick(&mut self, now_secs: u64) -> Vec<WatchEffect> {
@@ -929,15 +1038,21 @@ impl WatchRegistry {
         pr: &GitHubPullPage,
         reviewed_head: GitOid,
         step: Option<CycleStepReady>,
-    ) {
+    ) -> bool {
         let Some(item) = self.watched.get_mut(&pr_key(pr)) else {
-            return;
+            return false;
         };
+        if !matches!(
+            &item.phase,
+            WatchPhase::RunningCycle { target_head, .. } if *target_head == reviewed_head
+        ) {
+            return false;
+        }
         let WatchPhase::RunningCycle {
             snapshot, pending, ..
         } = std::mem::replace(&mut item.phase, WatchPhase::Quiet)
         else {
-            return;
+            unreachable!("checked RunningCycle above");
         };
         item.baseline = Some(snapshot);
         item.last_reviewed_head = reviewed_head.clone();
@@ -948,7 +1063,7 @@ impl WatchRegistry {
                 latest_snapshot: pending.latest_snapshot,
                 triggers: pending.triggers,
             };
-            return;
+            return true;
         }
         item.phase = match step {
             Some(step) => WatchPhase::CycleReady {
@@ -957,17 +1072,21 @@ impl WatchRegistry {
             },
             None => WatchPhase::Quiet,
         };
+        true
     }
 
-    pub fn on_cycle_failed(&mut self, pr: &GitHubPullPage) {
+    pub fn on_cycle_failed(&mut self, pr: &GitHubPullPage) -> bool {
         let Some(item) = self.watched.get_mut(&pr_key(pr)) else {
-            return;
+            return false;
         };
+        if !item.phase.is_running() {
+            return false;
+        }
         let WatchPhase::RunningCycle {
             snapshot, pending, ..
         } = std::mem::replace(&mut item.phase, WatchPhase::Quiet)
         else {
-            return;
+            unreachable!("checked RunningCycle above");
         };
         item.baseline = Some(snapshot);
         if let Some(pending) = pending {
@@ -980,6 +1099,7 @@ impl WatchRegistry {
         } else {
             item.phase = WatchPhase::Quiet;
         }
+        true
     }
 
     #[must_use]
@@ -1032,12 +1152,18 @@ mod tests {
 
         let mut base = PrActivitySnapshot::open(sha('a'));
         base.user_threads.insert(10, thread(10, false, false, &[]));
-        assert_eq!(reg.observe_snapshot(&page, base.clone(), 1000), Vec::new());
+        assert_eq!(
+            reg.observe_snapshot(&page, base.clone(), 1000),
+            (Vec::new(), true)
+        );
         assert_eq!(reg.get(&page).unwrap().phase(), &WatchPhase::Quiet);
 
         let mut push1 = base.clone();
         push1.head_sha = sha('b');
-        assert_eq!(reg.observe_snapshot(&page, push1.clone(), 1010), Vec::new());
+        assert_eq!(
+            reg.observe_snapshot(&page, push1.clone(), 1010),
+            (Vec::new(), true)
+        );
         assert_eq!(reg.next_deadline_secs(), Some(1190));
 
         let mut push2 = push1.clone();
@@ -1045,10 +1171,16 @@ mod tests {
         push2
             .user_threads
             .insert(10, thread(10, true, false, &[101]));
-        assert_eq!(reg.observe_snapshot(&page, push2.clone(), 1070), Vec::new());
+        assert_eq!(
+            reg.observe_snapshot(&page, push2.clone(), 1070),
+            (Vec::new(), true)
+        );
         assert_eq!(reg.next_deadline_secs(), Some(1250));
 
-        assert_eq!(reg.observe_snapshot(&page, push2.clone(), 1200), Vec::new());
+        assert_eq!(
+            reg.observe_snapshot(&page, push2.clone(), 1200),
+            (Vec::new(), false)
+        );
         assert_eq!(reg.next_deadline_secs(), Some(1250));
         assert_eq!(reg.tick(1249), Vec::new());
 
@@ -1065,7 +1197,7 @@ mod tests {
         assert_eq!(reg.tick(1400), Vec::new());
 
         let step = CycleStepReady::reply(3, 0).unwrap();
-        reg.on_cycle_finished(&page, sha('c'), Some(step));
+        assert!(reg.on_cycle_finished(&page, sha('c'), Some(step)));
         assert_eq!(
             reg.get(&page).unwrap().phase(),
             &WatchPhase::CycleReady {
@@ -1090,17 +1222,20 @@ mod tests {
         reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 100),
-            Vec::new()
+            (Vec::new(), true)
         );
 
         let mut merged = PrActivitySnapshot::open(sha('a'));
         merged.state = PullActivityState::Merged;
         assert_eq!(
             reg.observe_snapshot(&page, merged, 200),
-            vec![WatchEffect::Unwatched {
-                pr: page.clone(),
-                reason: UnwatchReason::Merged,
-            }]
+            (
+                vec![WatchEffect::Unwatched {
+                    pr: page.clone(),
+                    reason: UnwatchReason::Merged,
+                }],
+                true
+            )
         );
         assert!(reg.get(&page).is_none());
 
@@ -1110,10 +1245,13 @@ mod tests {
         closed.state = PullActivityState::Closed;
         assert_eq!(
             reg.observe_snapshot(&page2, closed, 300),
-            vec![WatchEffect::Unwatched {
-                pr: page2.clone(),
-                reason: UnwatchReason::Closed,
-            }]
+            (
+                vec![WatchEffect::Unwatched {
+                    pr: page2.clone(),
+                    reason: UnwatchReason::Closed,
+                }],
+                true
+            )
         );
         assert!(reg.is_empty());
     }
@@ -1126,7 +1264,10 @@ mod tests {
 
         let mut base = PrActivitySnapshot::open(sha('a'));
         base.user_threads.insert(10, thread(10, false, false, &[]));
-        assert_eq!(reg.observe_snapshot(&page, base.clone(), 100), Vec::new());
+        assert_eq!(
+            reg.observe_snapshot(&page, base.clone(), 100),
+            (Vec::new(), true)
+        );
 
         let mut viewer_resolved = base.clone();
         viewer_resolved
@@ -1134,7 +1275,7 @@ mod tests {
             .insert(10, thread(10, true, true, &[]));
         assert_eq!(
             reg.observe_snapshot(&page, viewer_resolved, 200),
-            Vec::new()
+            (Vec::new(), true)
         );
         assert_eq!(reg.get(&page).unwrap().phase(), &WatchPhase::Quiet);
         assert_eq!(reg.tick(1000), Vec::new());
@@ -1147,19 +1288,19 @@ mod tests {
         reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 100),
-            Vec::new()
+            (Vec::new(), true)
         );
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('b')), 200),
-            Vec::new()
+            (Vec::new(), true)
         );
         assert_eq!(reg.tick(380).len(), 1);
 
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('c')), 410),
-            Vec::new()
+            (Vec::new(), true)
         );
-        reg.on_cycle_finished(&page, sha('b'), None);
+        assert!(reg.on_cycle_finished(&page, sha('b'), None));
         assert_eq!(reg.next_deadline_secs(), Some(590));
         assert_eq!(reg.tick(589), Vec::new());
         assert_eq!(
@@ -1180,11 +1321,11 @@ mod tests {
         reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 10),
-            Vec::new()
+            (Vec::new(), true)
         );
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('b')), 20),
-            Vec::new()
+            (Vec::new(), true)
         );
         let _ = reg.tick(200);
         let encoded = reg.to_json().unwrap();
@@ -1194,5 +1335,64 @@ mod tests {
             loaded.get(&page).unwrap().baseline().unwrap().head_sha,
             sha('b')
         );
+    }
+
+    #[test]
+    fn stray_cycle_notifications_preserve_debouncing_and_ready_phases() {
+        let mut reg = WatchRegistry::with_quiet_window(180);
+        let page = pr(77);
+        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        let _ = reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 100);
+        let _ = reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('b')), 200);
+        let debouncing = reg.get(&page).unwrap().phase().clone();
+        assert!(!reg.on_cycle_finished(&page, sha('b'), None));
+        assert!(!reg.on_cycle_failed(&page));
+        assert_eq!(reg.get(&page).unwrap().phase(), &debouncing);
+
+        assert_eq!(reg.tick(380).len(), 1);
+        assert!(!reg.on_cycle_finished(&page, sha('a'), None));
+        assert!(reg.get(&page).unwrap().phase().is_running());
+
+        let step = CycleStepReady::Ack;
+        assert!(reg.on_cycle_finished(&page, sha('b'), Some(step)));
+        let ready = reg.get(&page).unwrap().phase().clone();
+        assert!(!reg.on_cycle_failed(&page));
+        assert!(!reg.on_cycle_finished(&page, sha('b'), None));
+        assert_eq!(reg.get(&page).unwrap().phase(), &ready);
+    }
+
+    #[test]
+    fn head_moved_before_initial_baseline_starts_debouncing() {
+        let mut reg = WatchRegistry::with_quiet_window(180);
+        let page = pr(88);
+        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        assert_eq!(
+            reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('b')), 100),
+            (Vec::new(), true)
+        );
+        assert_eq!(reg.next_deadline_secs(), Some(280));
+        assert_eq!(
+            reg.tick(280),
+            vec![WatchEffect::StartCycle {
+                pr: page.clone(),
+                worktree_dir: None,
+                previous_head: sha('a'),
+                target_head: sha('b'),
+            }]
+        );
+    }
+
+    #[test]
+    fn disk_validation_rejects_empty_pending_triggers_and_zero_reply_counts() {
+        let sha_a = sha('a');
+        let bad_pending = format!(
+            r#"{{"watched":[{{"pr":"https://github.com/cashubtc/cdk/pull/1","last_reviewed_head":"{sha_a}","phase":{{"phase":"running-cycle","target_head":"{sha_a}","snapshot":{{"state":"open","head_sha":"{sha_a}"}},"pending":{{"first_event_at":10,"last_event_at":10,"latest_snapshot":{{"state":"open","head_sha":"{sha_a}"}},"triggers":[]}}}}}}]}}"#
+        );
+        assert!(WatchRegistry::parse_json(&bad_pending).is_err());
+
+        let bad_step = format!(
+            r#"{{"watched":[{{"pr":"https://github.com/cashubtc/cdk/pull/1","last_reviewed_head":"{sha_a}","phase":{{"phase":"cycle-ready","head_sha":"{sha_a}","step":{{"kind":"reply","reply_count":0,"comment_count":0}}}}}}]}}"#
+        );
+        assert!(WatchRegistry::parse_json(&bad_step).is_err());
     }
 }

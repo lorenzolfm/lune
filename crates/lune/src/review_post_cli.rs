@@ -56,23 +56,39 @@ pub fn run(link: &str) -> ExitCode {
         &mut posted_watch,
     );
     if let Some((page, head)) = posted_watch {
-        notify_daemon_watch(&page, &head, cwd.as_ref());
+        let pull_page = page.clone().into_pull_page();
+        let matching_dir = cwd
+            .as_ref()
+            .filter(|dir| {
+                luned::ack::cwd_matches_repo(dir, &pull_page)
+                    .ok()
+                    .unwrap_or(false)
+            })
+            .cloned();
+        if !notify_daemon_watch(&page, &head, matching_dir.as_ref())
+            && let Err(why) =
+                luned::review_watch::record_user_posted_at(&state_dir, page, head, matching_dir)
+        {
+            let _ = writeln!(err, "warning: could not record watched PR: {why}");
+        }
     }
     code
 }
 
-fn notify_daemon_watch(page: &GitHubPullPage, head: &GitOid, cwd: Option<&Dir>) {
-    if let Ok(path) = luned::folder::find()
-        && let Ok(Some(folder)) = luned::folder::open(&path)
-        && folder.socket().exists()
-        && let Ok(mut daemon) = crate::reach::Luned::at(
-            folder.path(),
-            &crate::machines::Machine::Local,
-            crate::reach::ANSWER,
-        )
-    {
-        let _ = daemon.watch_review(page, head, cwd);
-    }
+fn notify_daemon_watch(page: &GitHubPullPage, head: &GitOid, dir: Option<&Dir>) -> bool {
+    luned::folder::find()
+        .ok()
+        .and_then(|path| luned::folder::open(&path).ok().flatten())
+        .filter(|folder| folder.socket().exists())
+        .and_then(|folder| {
+            crate::reach::Luned::at(
+                folder.path(),
+                &crate::machines::Machine::Local,
+                crate::reach::ANSWER,
+            )
+            .ok()
+        })
+        .is_some_and(|mut daemon| daemon.watch_review(page, head, dir).is_ok())
 }
 
 fn run_with_posted(
@@ -107,12 +123,6 @@ fn run_with_posted(
             let outcome =
                 review_post::post_at(state_dir, &page, cwd, reviewed_head, head_policy, digest)?;
             if let PostOutcome::Posted(ref posted) = outcome {
-                let _ = luned::review_watch::record_user_posted_at(
-                    state_dir,
-                    posted.page().clone(),
-                    posted.reviewed_head().clone(),
-                    cwd.cloned(),
-                );
                 *posted_watch = Some((posted.page().clone(), posted.reviewed_head().clone()));
             }
             Ok(outcome)

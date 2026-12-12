@@ -461,6 +461,7 @@ impl Actor {
             wake_github,
             review_watch: None,
             active_review_cycles: BTreeMap::new(),
+            pending_watch_notices: Vec::new(),
             worktrees: Worktrees::default(),
             generations: BTreeMap::new(),
             next_generation: NonZeroU64::MIN,
@@ -561,6 +562,22 @@ fn entry_said(entry: &FlowEntry) -> &'static str {
     }
 }
 
+enum PendingWatchNotice {
+    Finished {
+        pr: GitHubPullPage,
+        head: lune_domain::flows::GitOid,
+    },
+    Stopped {
+        pr: GitHubPullPage,
+    },
+}
+
+fn push_watch_notice(queue: &mut Vec<PendingWatchNotice>, notice: PendingWatchNotice) {
+    if queue.len() < lune_domain::review_watch::WATCHED_PRS_MAX {
+        queue.push(notice);
+    }
+}
+
 struct Actor {
     registry: FlowRegistry,
     store: FlowStore,
@@ -570,6 +587,7 @@ struct Actor {
     wake_github: SyncSender<()>,
     review_watch: Option<SyncSender<crate::review_watch::Command>>,
     active_review_cycles: BTreeMap<WorktreeId, (GitHubPullPage, lune_domain::flows::GitOid)>,
+    pending_watch_notices: Vec<PendingWatchNotice>,
     worktrees: Worktrees,
     generations: BTreeMap<WorktreeId, NonZeroU64>,
     next_generation: NonZeroU64,
@@ -1510,6 +1528,22 @@ impl Actor {
         let Some(watch) = &self.review_watch else {
             return;
         };
+        let mut remaining = Vec::new();
+        for notice in std::mem::take(&mut self.pending_watch_notices) {
+            let sent = match &notice {
+                PendingWatchNotice::Finished { pr, head } => {
+                    crate::review_watch::notify_flow_finished(watch, pr, head.clone())
+                }
+                PendingWatchNotice::Stopped { pr } => {
+                    crate::review_watch::notify_flow_stopped(watch, pr)
+                }
+            };
+            if !sent {
+                push_watch_notice(&mut remaining, notice);
+            }
+        }
+        self.pending_watch_notices = remaining;
+
         let mut live_ids = Vec::new();
         for (worktree, run) in self.registry.iter() {
             let Some(ctx) = run.review() else {
@@ -1519,23 +1553,52 @@ impl Actor {
             match run.phase() {
                 FlowPhase::Done(lune_domain::flows::FlowDone::Reviewed) => {
                     if let Some((pr, head)) = self.active_review_cycles.remove(&worktree) {
-                        assert_eq!(pr, *ctx.pr());
-                        assert_eq!(head, *ctx.head_sha());
-                        crate::review_watch::notify_flow_finished(watch, &pr, head);
+                        if pr == *ctx.pr() && head == *ctx.head_sha() {
+                            if !crate::review_watch::notify_flow_finished(watch, &pr, head.clone())
+                            {
+                                push_watch_notice(
+                                    &mut self.pending_watch_notices,
+                                    PendingWatchNotice::Finished { pr, head },
+                                );
+                            }
+                        } else if !crate::review_watch::notify_flow_stopped(watch, &pr) {
+                            push_watch_notice(
+                                &mut self.pending_watch_notices,
+                                PendingWatchNotice::Stopped { pr },
+                            );
+                        }
                     }
                 }
                 FlowPhase::Paused(_) => {
-                    if let Some((pr, _)) = self.active_review_cycles.remove(&worktree) {
-                        crate::review_watch::notify_flow_stopped(watch, &pr);
+                    if let Some((pr, _)) = self.active_review_cycles.remove(&worktree)
+                        && !crate::review_watch::notify_flow_stopped(watch, &pr)
+                    {
+                        push_watch_notice(
+                            &mut self.pending_watch_notices,
+                            PendingWatchNotice::Stopped { pr },
+                        );
                     }
                 }
                 _ if run.is_active() => {
-                    self.active_review_cycles
-                        .insert(worktree, (ctx.pr().clone(), ctx.head_sha().clone()));
+                    let next = (ctx.pr().clone(), ctx.head_sha().clone());
+                    if let Some((old_pr, _)) = self.active_review_cycles.insert(worktree, next)
+                        && old_pr != *ctx.pr()
+                        && !crate::review_watch::notify_flow_stopped(watch, &old_pr)
+                    {
+                        push_watch_notice(
+                            &mut self.pending_watch_notices,
+                            PendingWatchNotice::Stopped { pr: old_pr },
+                        );
+                    }
                 }
                 _ => {
-                    if let Some((pr, _)) = self.active_review_cycles.remove(&worktree) {
-                        crate::review_watch::notify_flow_stopped(watch, &pr);
+                    if let Some((pr, _)) = self.active_review_cycles.remove(&worktree)
+                        && !crate::review_watch::notify_flow_stopped(watch, &pr)
+                    {
+                        push_watch_notice(
+                            &mut self.pending_watch_notices,
+                            PendingWatchNotice::Stopped { pr },
+                        );
                     }
                 }
             }
@@ -1548,7 +1611,12 @@ impl Actor {
             .collect();
         for (wt, pr) in dropped {
             self.active_review_cycles.remove(&wt);
-            crate::review_watch::notify_flow_stopped(watch, &pr);
+            if !crate::review_watch::notify_flow_stopped(watch, &pr) {
+                push_watch_notice(
+                    &mut self.pending_watch_notices,
+                    PendingWatchNotice::Stopped { pr },
+                );
+            }
         }
     }
 

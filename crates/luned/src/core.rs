@@ -1579,25 +1579,26 @@ impl Known {
         let mut by_hint = None;
         for project in projects.all() {
             for (dir, worktree) in project.placed() {
-                if let Some(found) = self.pull_request(&dir)
-                    && found.page.url() == pr.url()
-                {
-                    return Some((
-                        worktree.id(),
-                        crate::layouts::Rooted {
-                            dir,
-                            revision: self.revision,
-                        },
-                    ));
-                }
-                if hint_dir == Some(&dir) && by_hint.is_none() {
-                    by_hint = Some((
-                        worktree.id(),
-                        crate::layouts::Rooted {
-                            dir,
-                            revision: self.revision,
-                        },
-                    ));
+                match self.pull_request(&dir) {
+                    Some(found) if found.page.url() == pr.url() => {
+                        return Some((
+                            worktree.id(),
+                            crate::layouts::Rooted {
+                                dir,
+                                revision: self.revision,
+                            },
+                        ));
+                    }
+                    None if hint_dir == Some(&dir) && by_hint.is_none() => {
+                        by_hint = Some((
+                            worktree.id(),
+                            crate::layouts::Rooted {
+                                dir,
+                                revision: self.revision,
+                            },
+                        ));
+                    }
+                    Some(_) | None => {}
                 }
             }
         }

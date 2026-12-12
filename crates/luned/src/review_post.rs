@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,8 +12,8 @@ use lune_domain::projects::Dir;
 pub use lune_domain::reviews::ReviewLink;
 use lune_domain::reviews::{
     CommentCounts, DiffSide, FINDINGS_MAX, FindingBody, FindingId, FindingSummary, LineSpan,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReportDigest, ReviewFinding, ReviewPath, ReviewReport,
-    THREAD_REPLIES_MAX, ThreadReply, pr_reviews_dir, review_dir,
+    PendingPost, REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReportDigest, ReviewFinding, ReviewPath,
+    ReviewReport, THREAD_REPLIES_MAX, ThreadReply, pr_reviews_dir, review_dir,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, WorkNumber};
 use lune_protocol::status::RefusalScope;
@@ -446,30 +446,28 @@ impl Inspection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplyCandidate {
     id: FindingId,
-    comment_id: u64,
+    comment_id: NonZeroU64,
     path: Option<ReviewPath>,
     line: Option<NonZeroU32>,
     body: FindingBody,
 }
 
 impl ReplyCandidate {
+    #[must_use]
     pub fn new(
         id: FindingId,
-        comment_id: u64,
+        comment_id: NonZeroU64,
         path: Option<ReviewPath>,
         line: Option<NonZeroU32>,
         body: FindingBody,
-    ) -> Result<ReplyCandidate, String> {
-        if comment_id == 0 {
-            return Err(format!("reply {id}: comment_id must be positive"));
-        }
-        Ok(ReplyCandidate {
+    ) -> ReplyCandidate {
+        ReplyCandidate {
             id,
             comment_id,
             path,
             line,
             body,
-        })
+        }
     }
 
     #[must_use]
@@ -478,7 +476,7 @@ impl ReplyCandidate {
     }
 
     #[must_use]
-    pub const fn comment_id(&self) -> u64 {
+    pub const fn comment_id(&self) -> NonZeroU64 {
         self.comment_id
     }
 
@@ -505,7 +503,7 @@ impl ReplyCandidate {
             .clone();
         ReplyCandidate {
             id: reply.id().clone(),
-            comment_id: reply.comment_id().get(),
+            comment_id: reply.comment_id(),
             path: Some(reply.path().clone()),
             line: reply.line(),
             body,
@@ -516,7 +514,7 @@ impl ReplyCandidate {
     pub fn to_api(&self) -> ReviewReplyCandidate {
         ReviewReplyCandidate {
             id: self.id.as_str().to_owned(),
-            comment_id: self.comment_id,
+            comment_id: self.comment_id.get(),
             path: self
                 .path
                 .as_ref()
@@ -529,9 +527,8 @@ impl ReplyCandidate {
 
     pub fn of_api(raw: &ReviewReplyCandidate) -> Result<ReplyCandidate, String> {
         let id = FindingId::parse(&raw.id)?;
-        if raw.comment_id == 0 {
-            return Err(format!("reply {id}: comment_id must be positive"));
-        }
+        let comment_id = NonZeroU64::new(raw.comment_id)
+            .ok_or_else(|| format!("reply {id}: comment_id must be positive"))?;
         let path = if raw.path.trim().is_empty() {
             None
         } else {
@@ -546,7 +543,7 @@ impl ReplyCandidate {
         let body = FindingBody::parse(&raw.body).map_err(|why| format!("reply {id}: {why}"))?;
         Ok(ReplyCandidate {
             id,
-            comment_id: raw.comment_id,
+            comment_id,
             path,
             line,
             body,
@@ -838,11 +835,18 @@ fn validate_reply_totals(
         ));
     }
     let mut seen = BTreeSet::new();
+    let mut seen_comments = BTreeSet::new();
     for reply in replies {
         if !seen.insert(reply.id().as_str()) {
             return Err(format!(
                 "luned duplicate reply id {:?}",
                 reply.id().as_str()
+            ));
+        }
+        if !seen_comments.insert(reply.comment_id()) {
+            return Err(format!(
+                "luned duplicate reply comment_id {}",
+                reply.comment_id()
             ));
         }
     }
@@ -1458,7 +1462,12 @@ pub fn post_at(
     }
 
     for (reply, payload_file) in postable_replies.iter().zip(&reply_payload_files) {
-        let created = match submit_reply_file(page, dir, reply.comment_id(), payload_file.path()) {
+        let created = match submit_reply_file(
+            page,
+            dir,
+            reply.comment_id().get(),
+            payload_file.path(),
+        ) {
             Ok(created) => created,
             Err(Unposted::Refused(why)) if !any_posted => {
                 report.clear_pending_post();
@@ -1470,15 +1479,38 @@ pub fn post_at(
                 }
                 return Err(Unposted::Refused(why));
             }
-            Err(Unposted::Refused(why) | Unposted::InDoubt(why)) => {
+            Err(Unposted::Refused(why)) => {
+                if let Err(save_err) = persist_posted_items(
+                    &review_path,
+                    page,
+                    reviewed_head,
+                    &matched_findings,
+                    &matched_replies,
+                    None,
+                ) {
+                    log::say(&format!(
+                        "partial review post saved failed after reply {} was refused ({why}): {save_err}",
+                        reply.id()
+                    ));
+                }
+                return Err(Unposted::InDoubt(why));
+            }
+            Err(Unposted::InDoubt(why)) => {
                 if any_posted {
-                    let _ = persist_posted_items(
+                    let remaining = PendingPost::of(Vec::new(), vec![reply.id().clone()]).ok();
+                    if let Err(save_err) = persist_posted_items(
                         &review_path,
                         page,
                         reviewed_head,
                         &matched_findings,
                         &matched_replies,
-                    );
+                        remaining,
+                    ) {
+                        log::say(&format!(
+                            "partial review post save failed while reply {} is in doubt ({why}): {save_err}",
+                            reply.id()
+                        ));
+                    }
                 }
                 return Err(Unposted::InDoubt(why));
             }
@@ -1515,6 +1547,7 @@ pub fn post_at(
         reviewed_head,
         &matched_findings,
         &matched_replies,
+        None,
     ) {
         Ok(()) => None,
         Err(why) => {
@@ -2164,10 +2197,15 @@ fn persist_posted_items(
     expected_head: &GitOid,
     posted_findings: &BTreeMap<FindingId, ReviewLink>,
     posted_replies: &BTreeMap<FindingId, ReviewLink>,
+    remaining_pending: Option<PendingPost>,
 ) -> Result<(), String> {
     assert!(!posted_findings.is_empty() || !posted_replies.is_empty());
     let mut report = read_review_report(path, page, expected_head)?;
-    let updated = report.mark_posted_items(posted_findings, posted_replies)?;
+    let updated = report.mark_posted_items_with_pending(
+        posted_findings,
+        posted_replies,
+        remaining_pending,
+    )?;
     let expected = posted_findings.len().saturating_add(posted_replies.len());
     if updated < expected {
         log::say(&format!(
@@ -2671,12 +2709,12 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(persist_posted_items(&path, &page, &sha, &urls, &BTreeMap::new()).is_err());
+        assert!(persist_posted_items(&path, &page, &sha, &urls, &BTreeMap::new(), None).is_err());
         assert!(!path.exists());
 
         let corrupted = "{ user mid-edit";
         fs::write(&path, corrupted).unwrap();
-        assert!(persist_posted_items(&path, &page, &sha, &urls, &BTreeMap::new()).is_err());
+        assert!(persist_posted_items(&path, &page, &sha, &urls, &BTreeMap::new(), None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupted);
     }
 

@@ -52,6 +52,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_mins(1);
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+const NO_HOOKS: [(&str, &str); 1] = [("core.hooksPath", "/dev/null")];
+
 const GRAPHQL_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
     viewer { login } \
     repository(owner: $owner, name: $name) { \
@@ -81,7 +83,7 @@ const GRAPHQL_QUERY: &str = "query($owner: String!, $name: String!, $number: Int
                     path \
                     line \
                     originalLine \
-                    comments(first: 50) { \
+                    comments(first: 100) { \
                         nodes { \
                             databaseId \
                             author { login } \
@@ -221,34 +223,38 @@ pub fn notify_user_posted(
     }
 }
 
+#[must_use]
 pub fn notify_flow_finished(
     watch: &SyncSender<Command>,
     pr: &GitHubPullPage,
     reviewed_head: GitOid,
-) {
-    if watch
-        .try_send(Command::FlowFinished {
-            pr: pr.clone(),
-            reviewed_head,
-        })
-        .is_err()
-    {
-        log::say(&format!(
-            "review watch could not hear finished review cycle on {}",
-            pr.url()
-        ));
+) -> bool {
+    match watch.try_send(Command::FlowFinished {
+        pr: pr.clone(),
+        reviewed_head,
+    }) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => true,
+        Err(TrySendError::Full(_)) => {
+            log::say(&format!(
+                "review watch command queue full; deferring finished cycle notice for {}",
+                pr.url()
+            ));
+            false
+        }
     }
 }
 
-pub fn notify_flow_stopped(watch: &SyncSender<Command>, pr: &GitHubPullPage) {
-    if watch
-        .try_send(Command::FlowStopped { pr: pr.clone() })
-        .is_err()
-    {
-        log::say(&format!(
-            "review watch could not hear stopped review cycle on {}",
-            pr.url()
-        ));
+#[must_use]
+pub fn notify_flow_stopped(watch: &SyncSender<Command>, pr: &GitHubPullPage) -> bool {
+    match watch.try_send(Command::FlowStopped { pr: pr.clone() }) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => true,
+        Err(TrySendError::Full(_)) => {
+            log::say(&format!(
+                "review watch command queue full; deferring stopped cycle notice for {}",
+                pr.url()
+            ));
+            false
+        }
     }
 }
 
@@ -432,7 +438,9 @@ fn fetch_pull_activity_with(
         &format!("query={GRAPHQL_QUERY}"),
     ]);
     git::local(&mut gh);
-    if let Some(dir) = dir {
+    if let Some(dir) = dir
+        && dir.as_path().is_dir()
+    {
         gh.current_dir(dir.as_str());
     }
     let ran = program::run(&mut gh, github::LIMIT)
@@ -531,10 +539,11 @@ pub fn parse_pull_activity(raw: &[u8], pr: &GitHubPullPage) -> Result<FetchedPul
         if !first_author.eq_ignore_ascii_case(&viewer) {
             continue;
         }
-        let resolved_by_viewer = thread
-            .resolved_by
-            .as_ref()
-            .is_some_and(|actor| actor.login.trim().eq_ignore_ascii_case(&viewer));
+        let resolved_by_viewer = thread.is_resolved
+            && thread
+                .resolved_by
+                .as_ref()
+                .is_some_and(|actor| actor.login.trim().eq_ignore_ascii_case(&viewer));
         let mut other_reply_ids = BTreeSet::new();
         let mut detail_comments = Vec::with_capacity(comments.len());
         for comment in comments {
@@ -556,7 +565,8 @@ pub fn parse_pull_activity(raw: &[u8], pr: &GitHubPullPage) -> Result<FetchedPul
                 body: comment.body,
             });
         }
-        let thread_id: String = thread.id.chars().take(THREAD_ID_BYTES_MAX).collect();
+        let thread_id = truncate_utf8_bytes(&thread.id, THREAD_ID_BYTES_MAX).to_owned();
+        assert!(thread_id.len() <= THREAD_ID_BYTES_MAX);
         user_threads_map.insert(
             root_comment_id,
             ThreadActivity {
@@ -630,6 +640,7 @@ pub fn read_last_flow_harness(state_dir: &Path) -> FlowHarness {
 pub fn update_worktree_to_head(
     dir: &Dir,
     pr: &GitHubPullPage,
+    previous_head: &GitOid,
     target_head: &GitOid,
 ) -> Result<(), String> {
     let current = git::head_oid(dir)?;
@@ -650,7 +661,7 @@ pub fn update_worktree_to_head(
     let remote = matching_github_remote(dir, pr).unwrap_or_else(|| "origin".to_owned());
     let refspec = format!("+refs/pull/{}/head", pr.number().get());
     let mut fetch = Git::at(dir, "fetch");
-    fetch.arg("--no-tags");
+    fetch.configured(&NO_HOOKS).arg("--no-tags");
     let ran = fetch
         .named([remote.as_str(), refspec.as_str()])
         .run_alone(FETCH_TIMEOUT)
@@ -673,16 +684,28 @@ pub fn update_worktree_to_head(
             "fetched {refspec} at {fetched_oid}, expected {target_head}"
         ));
     }
-    if let Ok(Some(branch)) = git::branch(dir)
-        && let Ok(default) = git::default_branch(dir, DEFAULT_BRANCH_TIMEOUT)
-        && default.branch() == branch.as_str()
+    if let Some(branch) = git::branch(dir)? {
+        let default = git::default_branch(dir, DEFAULT_BRANCH_TIMEOUT).map_err(|why| {
+            format!(
+                "{dir} is on branch {branch} and default branch could not be determined ({why}); refusing to reset"
+            )
+        })?;
+        if default.branch() == branch.as_str() {
+            return Err(format!(
+                "{dir} is checked out on default branch {branch}; refusing to reset it to PR head"
+            ));
+        }
+    }
+    if current != *previous_head
+        && !is_ancestor(dir, &current, target_head)
+        && !is_reachable_from_remote(dir, &current)
     {
         return Err(format!(
-            "{dir} is checked out on default branch {branch}; refusing to reset it to PR head"
+            "{dir} is at {current}, which is not on any remote and not {previous_head}; refusing to discard local commits"
         ));
     }
     let mut reset = Git::at(dir, "reset");
-    reset.arg("--hard");
+    reset.configured(&NO_HOOKS).arg("--hard");
     let reset_ran = reset
         .named([target_head.as_str()])
         .run(DEFAULT_BRANCH_TIMEOUT)
@@ -697,6 +720,35 @@ pub fn update_worktree_to_head(
         ));
     }
     Ok(())
+}
+
+fn is_ancestor(dir: &Dir, ancestor: &GitOid, descendant: &GitOid) -> bool {
+    let mut cmd = Git::at(dir, "merge-base");
+    cmd.arg("--is-ancestor");
+    cmd.named([ancestor.as_str(), descendant.as_str()])
+        .run(DEFAULT_BRANCH_TIMEOUT)
+        .is_ok_and(|ran| ran.answer().is_ok())
+}
+
+fn is_reachable_from_remote(dir: &Dir, oid: &GitOid) -> bool {
+    let mut cmd = Git::at(dir, "branch");
+    cmd.args(["-r", "--contains"]);
+    cmd.named([oid.as_str()])
+        .run(DEFAULT_BRANCH_TIMEOUT)
+        .ok()
+        .and_then(|ran| ran.answer().ok())
+        .is_some_and(|out| !String::from_utf8_lossy(&out).trim().is_empty())
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn matching_github_remote(dir: &Dir, pr: &GitHubPullPage) -> Option<String> {
@@ -911,27 +963,25 @@ impl Actor {
             }
             Command::FlowFinished { pr, reviewed_head } => {
                 let step = read_cycle_step(&self.state_dir, &pr, &reviewed_head);
-                self.registry
-                    .on_cycle_finished(&pr, reviewed_head.clone(), step);
-                self.dirty = true;
-                match step {
-                    Some(ready) => log::say(&format!(
-                        "review watch: cycle finished — {}",
-                        ready.notice_text(&pr)
-                    )),
-                    None => log::say(&format!(
-                        "review watch: cycle finished for {} with no step to take",
-                        pr.url()
-                    )),
+                if self
+                    .registry
+                    .on_cycle_finished(&pr, reviewed_head.clone(), step)
+                {
+                    self.dirty = true;
+                    match step {
+                        Some(ready) => log::say(&format!(
+                            "review watch: cycle finished — {}",
+                            ready.notice_text(&pr)
+                        )),
+                        None => log::say(&format!(
+                            "review watch: cycle finished for {} with no step to take",
+                            pr.url()
+                        )),
+                    }
                 }
             }
             Command::FlowStopped { pr } => {
-                if self
-                    .registry
-                    .get(&pr)
-                    .is_some_and(|watched| watched.phase().is_running())
-                {
-                    self.registry.on_cycle_failed(&pr);
+                if self.registry.on_cycle_failed(&pr) {
                     self.dirty = true;
                     log::say(&format!(
                         "review watch: cycle stopped without finishing for {}",
@@ -955,10 +1005,12 @@ impl Actor {
                 self.last_polled.insert(key, Instant::now());
                 match result {
                     Ok(snapshot) => {
-                        let effects =
+                        let (effects, changed) =
                             self.registry
                                 .observe_snapshot(&pr, snapshot, unix_now_secs());
-                        self.dirty = true;
+                        if changed {
+                            self.dirty = true;
+                        }
                         for effect in effects {
                             if let WatchEffect::Unwatched { pr, reason } = effect {
                                 let removed_key = pr.url().to_owned();
@@ -986,8 +1038,9 @@ impl Actor {
                     "review watch could not start cycle for {}: {why}",
                     pr.url()
                 ));
-                self.registry.on_cycle_failed(&pr);
-                self.dirty = true;
+                if self.registry.on_cycle_failed(&pr) {
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -1147,7 +1200,7 @@ fn start_cycle_worker(
         ));
     };
     let dir = folder.dir.clone();
-    update_worktree_to_head(&dir, pr, target_head)?;
+    update_worktree_to_head(&dir, pr, previous_head, target_head)?;
     let harness = read_last_flow_harness(state_dir);
     let review = ReviewContext::follow_up(
         pr.clone(),
@@ -1607,16 +1660,16 @@ mod tests {
             ),
         )
         .unwrap();
-        notify_flow_finished(&watch_tx, &pr, sha2.clone());
+        assert!(notify_flow_finished(&watch_tx, &pr, sha2.clone()));
 
         lune_waits::eventually("core receives ready step with 3 replies", || {
             let updates = watched_updates.lock().unwrap();
             updates.last().and_then(|rows| {
                 let row = rows.first()?;
                 let decoded = lune_domain::review_watch::WatchedReviewRow::of_api(row).ok()?;
-                match decoded.ready_step {
+                match decoded.ready_step() {
                     Some((head, step))
-                        if head == sha2
+                        if *head == sha2
                             && step.notice_text(&pr) == "3 replies drafted on acme/widget#42" =>
                     {
                         Some(())
@@ -1668,5 +1721,66 @@ mod tests {
         drop(wake);
         let _ = core_handle.join();
         let _ = flow_handle.join();
+    }
+
+    #[test]
+    fn parses_multibyte_thread_id_within_byte_limit() {
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = "a".repeat(40);
+        let long_utf8_id = "é".repeat(THREAD_ID_BYTES_MAX);
+        let raw = format!(
+            r#"{{
+              "data": {{
+                "viewer": {{ "login": "lorenzolfm" }},
+                "repository": {{
+                  "pullRequest": {{
+                    "state": "OPEN",
+                    "headRefOid": "{head}",
+                    "reviews": {{ "nodes": [] }},
+                    "comments": {{ "nodes": [] }},
+                    "reviewThreads": {{
+                      "nodes": [{{
+                        "id": "{long_utf8_id}",
+                        "isResolved": false,
+                        "resolvedBy": {{ "login": "lorenzolfm" }},
+                        "path": "lib.rs",
+                        "comments": {{
+                          "nodes": [{{ "databaseId": 100, "author": {{ "login": "lorenzolfm" }}, "body": "hi" }}]
+                        }}
+                      }}]
+                    }}
+                  }}
+                }}
+              }}
+            }}"#
+        );
+        let parsed = parse_pull_activity(raw.as_bytes(), &pr).unwrap();
+        let thread = parsed.snapshot.user_threads.get(&100).unwrap();
+        assert!(thread.thread_id.len() <= THREAD_ID_BYTES_MAX);
+        assert!(!thread.resolved_by_viewer);
+    }
+
+    #[test]
+    fn update_worktree_refuses_default_branch_and_local_unpushed_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (work_dir, sha1, sha2) = make_two_commit_pr_repo(temp.path());
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+
+        std::fs::write(
+            work_dir.as_path().join("lib.rs"),
+            "pub fn v() -> u32 { 99 }\n",
+        )
+        .unwrap();
+        run_git_ok(&work_dir, "add", &["lib.rs"], &[]);
+        run_git_ok(&work_dir, "commit", &["-m", "local unpushed work"], &[]);
+        let local_oid = GitOid::parse(&run_git_ok(&work_dir, "rev-parse", &["HEAD"], &[])).unwrap();
+
+        let err = update_worktree_to_head(&work_dir, &pr, &sha1, &sha2).unwrap_err();
+        assert!(err.contains("refusing to discard local commits"), "{err}");
+        assert_eq!(git::head_oid(&work_dir).unwrap(), local_oid);
+
+        run_git_ok(&work_dir, "checkout", &["main"], &[]);
+        let default_err = update_worktree_to_head(&work_dir, &pr, &sha1, &sha2).unwrap_err();
+        assert!(default_err.contains("default branch main"), "{default_err}");
     }
 }

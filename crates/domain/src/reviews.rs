@@ -2876,13 +2876,23 @@ impl ReviewReport {
     }
 
     pub fn mark_draft_ack_posted(&mut self, link: ReviewLink) -> Result<(), String> {
-        let Some(ack) = &mut self.draft_ack else {
+        let Some(existing) = &self.draft_ack else {
             return Err("review has no drafted ACK".to_owned());
         };
-        if ack.is_posted() {
+        if existing.is_posted() {
             return Err("drafted ACK is already marked posted".to_owned());
         }
-        ack.posted_url = Some(link);
+        let mut candidate = existing.clone();
+        candidate.posted_url = Some(link);
+        validate_report_parts(
+            self.mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &self.findings,
+            &self.thread_replies,
+            Some(&candidate),
+        )?;
+        self.draft_ack = Some(candidate);
         Ok(())
     }
 
@@ -2992,10 +3002,10 @@ impl ReviewReport {
         let comment_count =
             u32::try_from(self.postable_comments().count()).expect("FINDINGS_MAX fits u32");
         if reply_count > 0 || comment_count > 0 {
-            return Some(CycleStepReady::Reply {
-                reply_count,
-                comment_count,
-            });
+            return Some(
+                CycleStepReady::reply(reply_count, comment_count)
+                    .expect("reply_count or comment_count is non-zero"),
+            );
         }
         if self.next_step == Some(ReviewNextStep::Ack)
             && self.draft_ack.as_ref().is_some_and(|ack| !ack.is_posted())
@@ -3125,39 +3135,80 @@ impl ReviewReport {
         posted_findings: &BTreeMap<FindingId, ReviewLink>,
         posted_replies: &BTreeMap<FindingId, ReviewLink>,
     ) -> Result<usize, String> {
+        self.mark_posted_items_with_pending(posted_findings, posted_replies, None)
+    }
+
+    pub fn mark_posted_items_with_pending(
+        &mut self,
+        posted_findings: &BTreeMap<FindingId, ReviewLink>,
+        posted_replies: &BTreeMap<FindingId, ReviewLink>,
+        remaining_pending: Option<PendingPost>,
+    ) -> Result<usize, String> {
         if posted_findings.is_empty() && posted_replies.is_empty() {
             return Err("posted_urls must not be empty".to_owned());
         }
-        for finding in &self.findings {
-            if posted_findings.contains_key(finding.id()) && !finding.is_postable() {
-                return Err(format!(
-                    "finding {} cannot be marked posted in its current state",
-                    finding.id()
-                ));
-            }
-        }
-        for reply in &self.thread_replies {
-            if posted_replies.contains_key(reply.id()) && !reply.is_postable() {
-                return Err(format!(
-                    "reply {} cannot be marked posted in its current state",
-                    reply.id()
-                ));
-            }
-        }
-        self.pending_post = None;
+        let mut candidate_findings = self.findings.clone();
+        let mut candidate_replies = self.thread_replies.clone();
         let mut updated = 0usize;
-        for finding in &mut self.findings {
+        for finding in &mut candidate_findings {
             if let Some(link) = posted_findings.get(finding.id()) {
+                if !finding.is_postable() {
+                    return Err(format!(
+                        "finding {} cannot be marked posted in its current state",
+                        finding.id()
+                    ));
+                }
                 finding.mark_posted(link.clone())?;
                 updated += 1;
             }
         }
-        for reply in &mut self.thread_replies {
+        for reply in &mut candidate_replies {
             if let Some(link) = posted_replies.get(reply.id()) {
+                if !reply.is_postable() {
+                    return Err(format!(
+                        "reply {} cannot be marked posted in its current state",
+                        reply.id()
+                    ));
+                }
                 reply.mark_posted(link.clone())?;
                 updated += 1;
             }
         }
+        if let Some(pending) = &remaining_pending {
+            for id in pending.finding_ids() {
+                if !candidate_findings
+                    .iter()
+                    .any(|f| f.id() == id && f.is_postable())
+                {
+                    return Err(format!(
+                        "remaining pending_post references finding {:?}, which is not postable",
+                        id.as_str()
+                    ));
+                }
+            }
+            for id in pending.reply_ids() {
+                if !candidate_replies
+                    .iter()
+                    .any(|r| r.id() == id && r.is_postable())
+                {
+                    return Err(format!(
+                        "remaining pending_post references reply {:?}, which is not postable",
+                        id.as_str()
+                    ));
+                }
+            }
+        }
+        validate_report_parts(
+            self.mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &candidate_findings,
+            &candidate_replies,
+            self.draft_ack.as_ref(),
+        )?;
+        self.findings = candidate_findings;
+        self.thread_replies = candidate_replies;
+        self.pending_post = remaining_pending;
         Ok(updated)
     }
 }
@@ -3231,9 +3282,16 @@ fn validate_report_parts(
         }
     }
     let mut seen_replies = BTreeSet::new();
+    let mut seen_reply_comments = BTreeSet::new();
     for reply in thread_replies {
         if !seen_replies.insert(reply.id.as_str()) {
             return Err(format!("duplicate reply id {:?}", reply.id.as_str()));
+        }
+        if !seen_reply_comments.insert(reply.comment_id) {
+            return Err(format!(
+                "duplicate reply for thread comment_id {}",
+                reply.comment_id
+            ));
         }
         total_text_bytes = total_text_bytes.saturating_add(reply.text_bytes());
         if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
@@ -3721,26 +3779,22 @@ pub fn preserve_edited_findings(
         merged.push(kept);
         changed = true;
     }
-    validate_report_parts(
-        incoming.mode,
-        incoming.summary.as_ref(),
-        incoming.next_step,
-        &merged,
-        &incoming.thread_replies,
-        incoming.draft_ack.as_ref(),
-    )?;
-    incoming.findings = merged;
-    assert!(incoming.findings.len() <= FINDINGS_MAX);
+    let mut merged_replies = incoming.thread_replies.clone();
+    let same_commit_followup = incoming.previous_head_sha.as_ref() == Some(&incoming.head_sha);
     for previous_reply in &previous.thread_replies {
         if !previous_reply.is_user_curated() {
             continue;
         }
-        if let Some(target) = incoming
-            .thread_replies
+        if let Some(target) = merged_replies
             .iter_mut()
             .find(|candidate| candidate.comment_id == previous_reply.comment_id)
-            && (previous_reply.is_posted() || previous_reply.is_edited())
         {
+            if previous_reply.is_posted()
+                && same_commit_followup
+                && target.body != previous_reply.body
+            {
+                continue;
+            }
             if target.body != previous_reply.body {
                 target.body.clone_from(&previous_reply.body);
                 changed = true;
@@ -3755,13 +3809,27 @@ pub fn preserve_edited_findings(
             }
         }
     }
+    let mut merged_ack = incoming.draft_ack.clone();
     if let Some(previous_ack) = &previous.draft_ack
-        && (previous_ack.is_posted() || previous_ack.is_edited())
-        && incoming.draft_ack.as_ref() != Some(previous_ack)
+        && (previous_ack.is_posted() || (previous_ack.is_edited() && incoming.draft_ack.is_some()))
+        && merged_ack.as_ref() != Some(previous_ack)
     {
-        incoming.draft_ack = Some(previous_ack.clone());
+        merged_ack = Some(previous_ack.clone());
         changed = true;
     }
+    validate_report_parts(
+        incoming.mode,
+        incoming.summary.as_ref(),
+        incoming.next_step,
+        &merged,
+        &merged_replies,
+        merged_ack.as_ref(),
+    )?;
+    incoming.findings = merged;
+    incoming.thread_replies = merged_replies;
+    incoming.draft_ack = merged_ack;
+    assert!(incoming.findings.len() <= FINDINGS_MAX);
+    assert!(incoming.thread_replies.len() <= THREAD_REPLIES_MAX);
     Ok(changed)
 }
 
@@ -4798,10 +4866,7 @@ mod tests {
         let step = report.cycle_step_ready().unwrap();
         assert_eq!(
             step,
-            crate::review_watch::CycleStepReady::Reply {
-                reply_count: 3,
-                comment_count: 0,
-            }
+            crate::review_watch::CycleStepReady::reply(3, 0).unwrap()
         );
         assert_eq!(
             step.notice_text(&page),
@@ -4891,5 +4956,36 @@ mod tests {
         ))
         .unwrap();
         assert!(forged_ack.validate_incoming_posted_urls(None).is_err());
+
+        let dup_comment_id = ReviewReport::parse(&format!(
+            r#"{{
+                "head_sha": "{SHA_B}",
+                "findings": [],
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/a.rs","status":"addressed","reason":"fixed","body":"ty"}},
+                    {{"id":"r2","comment_id":101,"path":"src/a.rs","status":"open","reason":"again","body":"second"}}
+                ]
+            }}"#
+        ));
+        assert!(dup_comment_id.is_err());
+
+        let mut same_commit_followup = ReviewReport::parse(&format!(
+            r#"{{
+                "head_sha": "{SHA_B}",
+                "previous_head_sha": "{SHA_B}",
+                "next_step": "reply",
+                "findings": [],
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/a.rs","status":"open","reason":"author asked a follow-up","body":"yes, please guard overflow"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        assert!(!preserve_edited_findings(&report, &mut same_commit_followup).unwrap());
+        assert!(!same_commit_followup.thread_replies()[0].is_posted());
+        assert_eq!(
+            same_commit_followup.thread_replies()[0].body_str(),
+            Some("yes, please guard overflow")
+        );
     }
 }

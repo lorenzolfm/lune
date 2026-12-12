@@ -569,8 +569,9 @@ impl ReviewPane {
                 };
                 let selected_finding = prev_selected.filter(|id| loaded.finding(id).is_some());
                 let editor_stale = match &prev_editor {
-                    Some(editor) => loaded
-                        .finding(&editor.finding_id)
+                    Some(editor) => editor
+                        .finding_id()
+                        .and_then(|id| loaded.finding(id))
                         .is_none_or(ReviewFinding::is_terminal),
                     None => false,
                 };
@@ -913,7 +914,9 @@ impl ReviewPane {
             }
             EditorOutcome::Cancel => ReviewAction::None,
             EditorOutcome::Save(draft) => {
-                let finding_id = editor.finding_id.clone();
+                let Some(finding_id) = editor.finding_id().cloned() else {
+                    return ReviewAction::None;
+                };
                 let purpose = editor.purpose;
                 let result = match purpose {
                     DraftPurpose::Edit { .. } => self.apply_draft_edit(&finding_id, draft),

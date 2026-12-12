@@ -43,17 +43,35 @@ pub fn run(page: &PullPage) -> ExitCode {
         &mut out,
         &mut posted_watch,
     );
-    if let Some((gh_page, head)) = posted_watch
-        && let Ok(path) = luned::folder::find()
-        && let Ok(Some(folder)) = luned::folder::open(&path)
-        && folder.socket().exists()
-        && let Ok(mut daemon) = crate::reach::Luned::at(
-            folder.path(),
-            &crate::machines::Machine::Local,
-            crate::reach::ANSWER,
-        )
-    {
-        let _ = daemon.watch_review(&gh_page, &head, Some(&cwd));
+    if let Some((gh_page, head)) = posted_watch {
+        let matching_dir = luned::ack::cwd_matches_repo(&cwd, page)
+            .ok()
+            .filter(|&matched| matched)
+            .map(|_| cwd.clone());
+        let notified_daemon = luned::folder::find()
+            .ok()
+            .and_then(|path| luned::folder::open(&path).ok().flatten())
+            .filter(|folder| folder.socket().exists())
+            .and_then(|folder| {
+                crate::reach::Luned::at(
+                    folder.path(),
+                    &crate::machines::Machine::Local,
+                    crate::reach::ANSWER,
+                )
+                .ok()
+            })
+            .is_some_and(|mut daemon| {
+                daemon
+                    .watch_review(&gh_page, &head, matching_dir.as_ref())
+                    .is_ok()
+            });
+        if !notified_daemon
+            && let Ok(state_dir) = luned::state::folder()
+            && let Err(why) =
+                luned::review_watch::record_user_posted_at(&state_dir, gh_page, head, matching_dir)
+        {
+            let _ = writeln!(err, "warning: could not record watched PR: {why}");
+        }
     }
     code
 }
@@ -77,14 +95,6 @@ fn run_ack_with_posted(
         let link = submission.post()?;
         ack::record_draft_ack_posted(submission.page(), submission.head(), &link);
         if let Ok(gh_page) = lune_protocol::github::GitHubPullPage::of(submission.page().clone()) {
-            if let Ok(state_dir) = luned::state::folder() {
-                let _ = luned::review_watch::record_user_posted_at(
-                    &state_dir,
-                    gh_page.clone(),
-                    submission.head().clone(),
-                    cwd.cloned(),
-                );
-            }
             *posted_watch = Some((gh_page, submission.head().clone()));
         }
         Ok(link)

@@ -8892,11 +8892,11 @@ impl App {
         let mut current = WatchedReviewStates::new();
         let mut newly_ready = Vec::new();
         for (machine, worktree_id, row) in self.sidebar.watched_reviews_ready() {
-            let Some((head, step)) = row.ready_step else {
+            let Some((head, step)) = row.ready_step() else {
                 continue;
             };
             let key = (machine.clone(), row.pr.url().to_owned());
-            let next = (head, step);
+            let next = (head.clone(), step);
             if let Some(previous) = self.watched_review_ready.as_ref()
                 && previous.get(&key) != Some(&next)
             {
@@ -9982,7 +9982,11 @@ impl App {
                 lune_domain::reviews::DraftAckKind::Ack => AckKind::Ack,
                 lune_domain::reviews::DraftAckKind::UtAck => AckKind::UtAck,
             };
-            Some((kind, draft_ack.note_str().map(str::to_owned)))
+            Some(crate::ack::AckPrefill {
+                head: saved.head_sha,
+                kind,
+                note: draft_ack.note_str().map(str::to_owned),
+            })
         } else {
             None
         };
@@ -23856,7 +23860,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             now,
         );
         app.post_ack();
-        match app.take_effects().as_slice() {
+        let posted_ack_id = match app.take_effects().as_slice() {
             [Effect::PostAck(submitting)] => {
                 assert_eq!(submitting.kind(), AckKind::UtAck);
                 assert!(
@@ -23865,6 +23869,48 @@ diff --git a/src/lib.rs b/src/lib.rs
                     "unexpected prefilled ACK body: {}",
                     submitting.body()
                 );
+                submitting.number()
+            }
+            other => panic!("expected PostAck, got {other:?}"),
+        };
+        app.handle_at(
+            Event::AckPosted {
+                number: posted_ack_id,
+                page: PullPage::parse(pr_url).unwrap(),
+                kind: AckKind::UtAck,
+                posted: Err(luned::ack::Unposted::Refused(
+                    "cancelled in test".to_owned(),
+                )),
+            },
+            now,
+        );
+        app.over = None;
+
+        let sha_c = lune_domain::flows::GitOid::parse(&"c".repeat(40)).unwrap();
+        let page2 = PullPage::parse(pr_url).unwrap();
+        let dir2 = Dir::parse("/w/cdk/pr-2736").unwrap();
+        app.open_ack(Machine::Local, page2, dir2, now.system);
+        let ack_id2 = match app.take_effects().as_slice() {
+            [Effect::InspectAck(inspecting)] => inspecting.number(),
+            other => panic!("expected InspectAck, got {other:?}"),
+        };
+        app.handle_at(
+            Event::AckInspected {
+                number: ack_id2,
+                inspected: Ok(luned::ack::CheckedWorktree::Matched(sha_c.clone())),
+            },
+            now,
+        );
+        app.post_ack();
+        match app.take_effects().as_slice() {
+            [Effect::PostAck(submitting)] => {
+                assert_eq!(submitting.kind(), AckKind::Ack);
+                assert!(
+                    !submitting.body().contains("reviewed cleanly"),
+                    "stale draft ACK note leaked onto newer commit: {}",
+                    submitting.body()
+                );
+                assert!(submitting.body().contains(&format!("ACK {sha_c}")));
             }
             other => panic!("expected PostAck, got {other:?}"),
         }

@@ -163,9 +163,18 @@ pub enum DraftTarget {
     DraftAck(DraftAckKind),
 }
 
+impl DraftTarget {
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            DraftTarget::Finding(id) | DraftTarget::Reply(id) => id.as_str(),
+            DraftTarget::DraftAck(kind) => kind.tag(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DraftEditor {
-    pub finding_id: FindingId,
     pub target: DraftTarget,
     pub location: String,
     pub summary: String,
@@ -234,12 +243,19 @@ impl DraftEditor {
     }
 
     #[must_use]
+    pub fn finding_id(&self) -> Option<&FindingId> {
+        match &self.target {
+            DraftTarget::Finding(id) => Some(id),
+            DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => None,
+        }
+    }
+
+    #[must_use]
     pub fn edit_reply(reply: &ThreadReply) -> DraftEditor {
         let raw = reply.body_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
         let cursor = text.len();
         DraftEditor {
-            finding_id: reply.id().clone(),
             target: DraftTarget::Reply(reply.id().clone()),
             location: reply.location_label(),
             summary: reply.reason().as_str().to_owned(),
@@ -259,7 +275,6 @@ impl DraftEditor {
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
         let cursor = text.len();
         DraftEditor {
-            finding_id: reply.id().clone(),
             target: DraftTarget::Reply(reply.id().clone()),
             location: reply.location_label(),
             summary: reply.reason().as_str().to_owned(),
@@ -277,7 +292,6 @@ impl DraftEditor {
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
         let cursor = text.len();
         DraftEditor {
-            finding_id: FindingId::parse("ack").expect("ack is a valid id"),
             target: DraftTarget::DraftAck(ack.kind()),
             location: ack.ack_line(head),
             summary: "Optional note included above the ACK line".to_owned(),
@@ -298,7 +312,6 @@ impl DraftEditor {
         assert!(text.len() <= FINDING_BODY_BYTES_MAX);
         assert!(text.is_char_boundary(cursor));
         DraftEditor {
-            finding_id: finding.id().clone(),
             target: DraftTarget::Finding(finding.id().clone()),
             location: finding.location_label(),
             summary: finding.summary().as_str().to_owned(),
@@ -524,15 +537,13 @@ impl DraftEditor {
             DraftPurpose::Edit { .. } => "Edit note / draft",
             DraftPurpose::PickWithDraft => "Draft comment to pick",
         };
-        let right = format!("{} · {}", self.finding_id, self.location);
+        let label = self.target.label();
+        let right = format!("{label} · {}", self.location);
 
         let mut header = Vec::new();
         if matches!(self.purpose, DraftPurpose::PickWithDraft) {
             header.extend(brief::paragraphs(
-                &format!(
-                    "Write the inline comment for {} before picking it:",
-                    self.finding_id
-                ),
+                &format!("Write the inline comment for {label} before picking it:"),
                 inner,
                 Style::new().fg(moonlight::YELLOW),
             ));

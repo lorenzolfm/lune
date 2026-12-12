@@ -63,6 +63,8 @@ const REVIEW_COMMENTS_MAX: usize = 100;
 const REVIEW_COMMENT_PAGES_MAX: usize = 8;
 const REVIEW_COMMENT_BODY_BYTES_MAX: usize = 1536;
 const REVIEW_DIFF_INLINE_BYTES_MAX: usize = 64 * 1024;
+const USER_THREADS_MAX: usize = 64;
+const USER_THREAD_COMMENTS_TOTAL_MAX: usize = 64;
 const REVIEW_CONTEXT_OVERHEAD_BYTES_MAX: usize = 32 * 1024;
 
 const REVIEW_CONTEXT_WORST_CASE_BYTES: usize = REVIEW_CONTEXT_OVERHEAD_BYTES_MAX
@@ -75,8 +77,11 @@ const REVIEW_CONTEXT_WORST_CASE_BYTES: usize = REVIEW_CONTEXT_OVERHEAD_BYTES_MAX
     + REVIEW_COMMENTS_MAX * (REVIEW_META_BYTES_MAX + REVIEW_COMMENT_BODY_BYTES_MAX + 32)
     + REVIEW_COMMENTS_MAX
         * (FINDING_PATH_BYTES_MAX + REVIEW_META_BYTES_MAX * 2 + REVIEW_COMMENT_BODY_BYTES_MAX + 96)
-    + REVIEW_DIFF_INLINE_BYTES_MAX
-    + 3 * REVIEW_ERROR_BYTES_MAX
+    + USER_THREADS_MAX * (FINDING_PATH_BYTES_MAX + lune_domain::reviews::THREAD_ID_BYTES_MAX + 96)
+    + USER_THREAD_COMMENTS_TOTAL_MAX * (REVIEW_META_BYTES_MAX + REVIEW_COMMENT_BODY_BYTES_MAX + 48)
+    + REVIEW_BODY_BYTES_MAX
+    + 2 * REVIEW_DIFF_INLINE_BYTES_MAX
+    + 5 * REVIEW_ERROR_BYTES_MAX
     + FINDINGS_MAX
         * (FINDING_ID_BYTES_MAX + FINDING_PATH_BYTES_MAX + 3 * REVIEW_COMMENT_BODY_BYTES_MAX + 160);
 
@@ -1060,7 +1065,8 @@ fn render_triage_context(
         match threads_result {
             Ok(threads) if !threads.is_empty() => {
                 untrusted.push_str("\n## Threads You Started\n");
-                for thread in threads.iter().take(REVIEW_COMMENTS_MAX) {
+                let mut rendered_comments = 0usize;
+                for thread in threads.iter().take(USER_THREADS_MAX) {
                     let path = clamp_utf8(thread.path.trim(), FINDING_PATH_BYTES_MAX).0;
                     let loc = match thread.line {
                         Some(line) => format!("{path}:{line}"),
@@ -1078,6 +1084,14 @@ fn render_triage_context(
                         thread.root_comment_id, thread.thread_id
                     );
                     for comment in &thread.comments {
+                        if rendered_comments >= USER_THREAD_COMMENTS_TOTAL_MAX {
+                            let _ = writeln!(
+                                untrusted,
+                                "- (remaining thread comments truncated at {USER_THREAD_COMMENTS_TOTAL_MAX} total)"
+                            );
+                            break;
+                        }
+                        rendered_comments += 1;
                         let who = clamp_utf8(comment.author.trim(), REVIEW_META_BYTES_MAX).0;
                         let (body, _) =
                             clamp_utf8(comment.body.trim(), REVIEW_COMMENT_BODY_BYTES_MAX);

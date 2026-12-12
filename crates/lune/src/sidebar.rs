@@ -6771,11 +6771,7 @@ impl SidebarState {
                         pull_requests.get(worktree.folder.as_str()),
                         &worktree.folder,
                     )
-                    .and_then(|row| {
-                        row.ready_step
-                            .as_ref()
-                            .map(|(_, step)| step.sidebar_badge())
-                    });
+                    .and_then(|row| row.ready_step().map(|(_, step)| step.sidebar_badge()));
                     let tally =
                         Tally::of(&by_view, worktree.flow.as_deref(), watch_badge.is_some());
                     counts.waiting += tally.waiting;
@@ -9107,16 +9103,16 @@ impl SidebarState {
                 let Ok(row) = WatchedReviewRow::of_api(raw) else {
                     continue;
                 };
-                if row.ready_step.is_none() {
+                if row.ready_step().is_none() {
                     continue;
                 }
                 let matched_worktree = heard.projects.iter().find_map(|known| {
                     known.worktrees().iter().find_map(|wt| {
-                        let by_pr = pulls
-                            .get(wt.folder.as_str())
-                            .is_some_and(|pr| pr.page.url() == row.pr.url());
-                        let by_dir = row.worktree_dir.as_ref() == Some(&wt.folder);
-                        (by_pr || by_dir).then_some(wt.place.worktree)
+                        let matched = match pulls.get(wt.folder.as_str()) {
+                            Some(pr) => pr.page.url() == row.pr.url(),
+                            None => row.worktree_dir.as_ref() == Some(&wt.folder),
+                        };
+                        matched.then_some(wt.place.worktree)
                     })
                 });
                 out.push((machine.clone(), matched_worktree, row));
@@ -12999,14 +12995,12 @@ fn find_watched_review<'a>(
     pull_request: Option<&PullRequest>,
     folder: &Dir,
 ) -> Option<&'a WatchedReviewRow> {
-    if let Some(pr) = pull_request
-        && let Some(found) = watched.iter().find(|row| row.pr.url() == pr.page.url())
-    {
-        return Some(found);
+    match pull_request {
+        Some(pr) => watched.iter().find(|row| row.pr.url() == pr.page.url()),
+        None => watched
+            .iter()
+            .find(|row| row.worktree_dir.as_ref() == Some(folder)),
     }
-    watched
-        .iter()
-        .find(|row| row.worktree_dir.as_ref() == Some(folder))
 }
 
 fn watch_line(here: bool, badge: &str, width: usize) -> Line<'static> {
