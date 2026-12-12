@@ -7829,7 +7829,7 @@ impl FlowRun {
         let view_name = format!("{stage_label} (takeover)");
         let stopped_view = self.running_headless_view();
         let access = match self.context.kind() {
-            FlowKind::Review => StepAccess::ReviewOnly,
+            FlowKind::Review | FlowKind::ReviewFollowUp => StepAccess::ReviewOnly,
             FlowKind::Ship | FlowKind::ReviewFix => StepAccess::Standard,
         };
         let opens = match &self.phase {
@@ -14061,6 +14061,39 @@ mod tests {
                 ]
             ),
             "review-only flow takeover must keep ReviewOnly access: {effects:?}"
+        );
+
+        let follow_up = ReviewContext::follow_up(
+            pr.clone(),
+            head_sha.clone(),
+            head_sha.clone(),
+            ReviewMode::OthersPr,
+        );
+        let (mut follow_up_run, _) = FlowRun::start_review(
+            wt(3),
+            FlowPolicy::default_policy(),
+            FlowHarness::ClaudeCode,
+            follow_up,
+            &default_review_skills(),
+        )
+        .unwrap();
+        follow_up_run.handle(FlowEvent::ViewOpened { view: view(30) });
+        let effects = follow_up_run.control(FlowControl::TakeOver).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    FlowEffect::StopStep { .. },
+                    FlowEffect::OpenTakeOver {
+                        opens: TakeOverOpens::Agent {
+                            access: StepAccess::ReviewOnly,
+                            ..
+                        },
+                        ..
+                    }
+                ]
+            ),
+            "review follow-up flow takeover must keep ReviewOnly access: {effects:?}"
         );
 
         let f1 = crate::reviews::FindingId::parse("f1").unwrap();
