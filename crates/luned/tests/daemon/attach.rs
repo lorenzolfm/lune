@@ -1408,7 +1408,7 @@ fn new_worktree_in_from_the_palette_picks_another_project_and_makes_its_worktree
 
 #[test]
 fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view() {
-    const LOCK: &str = "\x1b[103;5u";
+    const LOCK: &str = "\x1b[63;5u";
     const CTRL_SPACE: &str = "\x1b[32;5u";
     const CTRL_A: &str = "\x1b[97;5u";
     const CTRL_B: &str = "\x1b[98;5u";
