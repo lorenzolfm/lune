@@ -979,21 +979,21 @@ head_sha=$(cat '{head_file}')
 review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
 case "$prompt" in
   "/make-illegal-states-unrepresentable "*)
-    # Print findings without writing illegal-states.md directly to exercise --text-out fallback.
+    # Print findings without writing audit-make-illegal-states-unrepresentable.md directly to exercise --text-out fallback.
     printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-illegal"}}'
     printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"## Illegal states\n- retry.rs:1 make retry attempt bounded"}}]}}}}'
     printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
     ;;
   "/thermo-nuclear-review "*)
-    # Write thermo-nuclear.md directly to the review folder.
+    # Write audit-thermo-nuclear-review.md directly to the review folder.
     mkdir -p "$review_dir"
-    cat > "$review_dir/thermo-nuclear.md" <<'MD'
+    cat > "$review_dir/audit-thermo-nuclear-review.md" <<'MD'
 ## Thermo nuclear
 - retry.rs:1 shift overflow when n >= 64
 - retry.rs:1 check n == 0
 MD
     printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-thermo"}}'
-    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"Wrote thermo-nuclear.md"}}]}}}}'
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"Wrote audit-thermo-nuclear-review.md"}}]}}}}'
     printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
     ;;
   "/my-voice "*)
@@ -1101,12 +1101,15 @@ esac
         .join("widget")
         .join("42")
         .join(&head1);
-    let illegal_md = fs::read_to_string(review_dir_1.join("illegal-states.md")).unwrap();
+    let illegal_md =
+        fs::read_to_string(review_dir_1.join("audit-make-illegal-states-unrepresentable.md"))
+            .unwrap();
     assert!(
         illegal_md.contains("make retry attempt bounded"),
         "{illegal_md}"
     );
-    let thermo_md = fs::read_to_string(review_dir_1.join("thermo-nuclear.md")).unwrap();
+    let thermo_md =
+        fs::read_to_string(review_dir_1.join("audit-thermo-nuclear-review.md")).unwrap();
     assert!(thermo_md.contains("shift overflow"), "{thermo_md}");
     let findings_md = fs::read_to_string(review_dir_1.join("findings.md")).unwrap();
     assert!(
@@ -1129,11 +1132,21 @@ esac
         "{triage_prompt}"
     );
     assert!(
-        triage_prompt.contains(&review_dir_1.join("illegal-states.md").display().to_string()),
+        triage_prompt.contains(
+            &review_dir_1
+                .join("audit-make-illegal-states-unrepresentable.md")
+                .display()
+                .to_string()
+        ),
         "{triage_prompt}"
     );
     assert!(
-        triage_prompt.contains(&review_dir_1.join("thermo-nuclear.md").display().to_string()),
+        triage_prompt.contains(
+            &review_dir_1
+                .join("audit-thermo-nuclear-review.md")
+                .display()
+                .to_string()
+        ),
         "{triage_prompt}"
     );
 
@@ -1241,10 +1254,10 @@ review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
 mkdir -p "$review_dir"
 case "$prompt" in
   "/make-illegal-states-unrepresentable "*)
-    printf '%s\n' '# Illegal states' > "$review_dir/illegal-states.md"
+    printf '%s\n' '# Illegal states' > "$review_dir/audit-make-illegal-states-unrepresentable.md"
     ;;
   "/thermo-nuclear-review "*)
-    printf '%s\n' '# Thermo nuclear' > "$review_dir/thermo-nuclear.md"
+    printf '%s\n' '# Thermo nuclear' > "$review_dir/audit-thermo-nuclear-review.md"
     ;;
   "/my-voice "*)
     printf '%s\n' '# Findings' > "$review_dir/findings.incoming.md"
@@ -1436,4 +1449,518 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     );
 
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
+}
+
+#[test]
+fn ship_picked_skills_replace_review_stage_skip_when_empty_and_survive_luned_restart() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let bare = clone.join(".bare");
+    let origin_url = "git@github.com:owner/repo.git";
+    git(&bare, &["config", "remote.origin.url", origin_url]);
+    git(
+        &bare,
+        &[
+            "config",
+            "--add",
+            &format!("url.{}.insteadOf", up.display()),
+            origin_url,
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@t"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&bare, &["config", key, value]);
+    }
+    git(&bare, &["fetch", "-q", "origin"]);
+    git(
+        &bare,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let main = clone.join("main");
+
+    let calls = scratch.join("ship-calls.log");
+    let claude_script = format!(
+        r#"prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+printf 'CWD=%s PROMPT=%s\n' "$(pwd)" "$(printf '%s' "$prompt" | tr '\n' ' ')" >> '{calls}'
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-ship"}}'
+printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+"#,
+        calls = calls.display(),
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    let open_draft_pr = |host: &Host, wt: &Path, name: &str, pr_num: u32| {
+        let head = head_oid(wt);
+        host.gh.open(
+            name,
+            &json!({
+                "state": "OPEN",
+                "isDraft": true,
+                "url": format!("https://github.com/owner/repo/pull/{pr_num}"),
+                "baseRefName": "main",
+                "headRefName": name,
+                "headRefOid": head,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [
+                    {
+                        "__typename": "CheckRun",
+                        "name": "ci",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS"
+                    }
+                ]
+            }),
+        );
+    };
+
+    let make_branch = |host: &Host, name: &str| {
+        said(&lune(host, &main, &["start", name]));
+        let wt = clone.join(name);
+        fs::write(wt.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+        git(&wt, &["add", &format!("{name}.txt")]);
+        git(&wt, &["commit", "-q", "-m", name]);
+        git(&wt, &["push", "-q", "-u", "origin", name]);
+        wt
+    };
+
+    let one = make_branch(&owned.host, "ship-one");
+    said(&lune(
+        &owned.host,
+        &one,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "implement one",
+            "--skills",
+            "tigerstyle",
+        ],
+    ));
+    let paused_one = eventually("ship-one pauses after implement with no PR yet", || {
+        let out = said(&lune(&owned.host, &one, &["flow", "status"]));
+        out.contains("status: no pull request").then_some(out)
+    });
+    assert!(paused_one.contains("stage: 1/3 implement"), "{paused_one}");
+
+    owned.stop_daemon();
+    owned.start_daemon();
+    open_draft_pr(&owned.host, &one, "ship-one", 101);
+    said(&lune(&owned.host, &one, &["flow", "skip"]));
+    let landed_one = eventually("ship-one runs 1-skill review and reaches land", || {
+        let out = said(&lune(&owned.host, &one, &["flow", "status"]));
+        (out.contains("stage: 3/3 land") && out.contains("status: pull request is a draft"))
+            .then_some(out)
+    });
+    assert!(landed_one.contains("stage: 3/3 land"), "{landed_one}");
+    let one_log = logged(&owned.host);
+    assert!(
+        one_log.contains("stage 2/3 tigerstyle (skill tigerstyle)"),
+        "single picked skill must survive restart and run in review stage:\n{one_log}"
+    );
+    said(&lune(&owned.host, &one, &["flow", "abort"]));
+
+    let three = make_branch(&owned.host, "ship-three");
+    open_draft_pr(&owned.host, &three, "ship-three", 102);
+    said(&lune(
+        &owned.host,
+        &three,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "implement three",
+            "--skills",
+            "security-audit,tigerstyle,code-review",
+        ],
+    ));
+    let landed_three = eventually(
+        "ship-three finishes 3-skill review and reaches land",
+        || {
+            let out = said(&lune(&owned.host, &three, &["flow", "status"]));
+            (out.contains("stage: 3/3 land") && out.contains("status: pull request is a draft"))
+                .then_some(out)
+        },
+    );
+    assert!(landed_three.contains("stage: 3/3 land"), "{landed_three}");
+    let three_log = logged(&owned.host);
+    assert!(
+        three_log.contains("stage 2/3 review (skills security-audit, tigerstyle, code-review)"),
+        "all three picked skills must appear in stage log:\n{three_log}"
+    );
+    said(&lune(&owned.host, &three, &["flow", "abort"]));
+
+    let zero = make_branch(&owned.host, "ship-zero");
+    open_draft_pr(&owned.host, &zero, "ship-zero", 103);
+    said(&lune(
+        &owned.host,
+        &zero,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "implement zero",
+            "--skills",
+            "",
+        ],
+    ));
+    let zero_status = eventually("ship-zero skips review and reaches 2/2 land", || {
+        let out = said(&lune(&owned.host, &zero, &["flow", "status"]));
+        (out.contains("stage: 2/2 land") && out.contains("status: pull request is a draft"))
+            .then_some(out)
+    });
+    assert!(
+        zero_status.contains("stage: 2/2 land"),
+        "0 picked skills must drop review stage:\n{zero_status}"
+    );
+    said(&lune(&owned.host, &zero, &["flow", "abort"]));
+
+    let def = make_branch(&owned.host, "ship-default");
+    open_draft_pr(&owned.host, &def, "ship-default", 104);
+    said(&lune(
+        &owned.host,
+        &def,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "implement default",
+        ],
+    ));
+    eventually(
+        "ship-default finishes default review and reaches land",
+        || {
+            let out = said(&lune(&owned.host, &def, &["flow", "status"]));
+            (out.contains("stage: 3/3 land") && out.contains("status: pull request is a draft"))
+                .then_some(out)
+        },
+    );
+    let def_log = logged(&owned.host);
+    assert!(
+        def_log.contains(
+            "stage 2/3 review (skills thermo-nuclear-review, tigerstyle, make-illegal-states-unrepresentable)"
+        ),
+        "default config review skills must stay intact:\n{def_log}"
+    );
+    said(&lune(&owned.host, &def, &["flow", "abort"]));
+
+    let log = fs::read_to_string(&calls).unwrap();
+    let one_review = log
+        .lines()
+        .find(|line| line.contains("ship-one") && !line.contains("implement one"))
+        .unwrap_or_else(|| panic!("missing review call for ship-one:\n{log}"));
+    assert!(one_review.contains("tigerstyle"), "{one_review}");
+    assert!(
+        !one_review.contains("thermo-nuclear-review")
+            && !one_review.contains("make-illegal-states-unrepresentable"),
+        "ship-one review must only ask for tigerstyle:\n{one_review}"
+    );
+
+    let three_review = log
+        .lines()
+        .find(|line| line.contains("ship-three") && !line.contains("implement three"))
+        .unwrap_or_else(|| panic!("missing review call for ship-three:\n{log}"));
+    for skill in ["security-audit", "tigerstyle", "code-review"] {
+        assert!(
+            three_review.contains(skill),
+            "{skill} missing:\n{three_review}"
+        );
+    }
+    assert!(
+        !three_review.contains("thermo-nuclear-review"),
+        "ship-three review must replace defaults:\n{three_review}"
+    );
+
+    let zero_calls: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("ship-zero"))
+        .collect();
+    assert_eq!(
+        zero_calls.len(),
+        1,
+        "ship-zero must run only implement and never a review stage:\n{log}"
+    );
+}
+
+#[test]
+fn review_picked_skills_runs_one_or_three_audits_tags_findings_and_refuses_zero() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, _clone, main, head1) = setup_review_pr_repo(&scratch);
+    let state_dir = scratch.join("fake-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let head_file = state_dir.join("head.sha");
+    fs::write(&head_file, &head1).unwrap();
+    install_fake_review_gh(owned.host.bin(), &state_dir);
+
+    let triage_prompts_log = state_dir.join("triage-prompt.txt");
+    let lune_state_dir = owned.host.home.path().join(".local/state/lune");
+    let claude_script = format!(
+        r#"prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+head_sha=$(cat '{head_file}')
+review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
+mkdir -p "$review_dir"
+case "$prompt" in
+  "/tigerstyle "*)
+    printf '%s\n' '## TigerStyle' '- retry.rs:1 bound shift count' > "$review_dir/audit-tigerstyle.md"
+    ;;
+  "/make-illegal-states-unrepresentable "*)
+    printf '%s\n' '## Illegal states' '- retry.rs:1 wrap retry count' > "$review_dir/audit-make-illegal-states-unrepresentable.md"
+    ;;
+  "/thermo-nuclear-review "*)
+    printf '%s\n' '## Thermo nuclear' '- retry.rs:1 shift overflow' > "$review_dir/audit-thermo-nuclear-review.md"
+    ;;
+  "/my-voice "*)
+    printf '%s' "$prompt" > '{triage_prompt}'
+    printf '%s\n' 'Triaged summary.' > "$review_dir/findings.incoming.md"
+    if [ -f "$review_dir/audit-thermo-nuclear-review.md" ]; then
+      cat > "$review_dir/review.incoming.json" <<JSON
+{{
+  "head_sha": "$head_sha",
+  "summary": "Three-skill review summary.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "tigerstyle",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "bound shift count",
+      "body": "should we assert n < 64?"
+    }},
+    {{
+      "id": "f2",
+      "tag": "follow-up",
+      "skill": "thermo-nuclear-review",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "shift overflow",
+      "body": "follow-up: checked_shl"
+    }},
+    {{
+      "id": "f3",
+      "tag": "comment",
+      "skill": "make-illegal-states-unrepresentable, tigerstyle",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "wrap retry count",
+      "body": "introduce RetryAttempt newtype"
+    }}
+  ]
+}}
+JSON
+    else
+      cat > "$review_dir/review.incoming.json" <<JSON
+{{
+  "head_sha": "$head_sha",
+  "summary": "Single-skill review summary.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "tigerstyle",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "bound shift count",
+      "body": "should we assert n < 64?"
+    }}
+  ]
+}}
+JSON
+    fi
+    ;;
+  *)
+    echo "unexpected prompt: $prompt" >&2
+    exit 1
+    ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-rev"}}'
+printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+"#,
+        head_file = head_file.display(),
+        lune_state = lune_state_dir.display(),
+        triage_prompt = triage_prompts_log.display(),
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    let zero_refused = lune(
+        &owned.host,
+        &main,
+        &[
+            "review",
+            "https://github.com/acme/widget/pull/42",
+            "--harness",
+            "claude",
+            "--skills",
+            "",
+        ],
+    );
+    assert!(
+        !zero_refused.status.success(),
+        "review with 0 skills must be refused"
+    );
+    let zero_err = String::from_utf8_lossy(&zero_refused.stderr);
+    assert!(
+        zero_err.contains("at least one skill"),
+        "expected clear refusal message, got: {zero_err}"
+    );
+
+    let out = said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "review",
+            "https://github.com/acme/widget/pull/42",
+            "--harness",
+            "claude",
+            "--skills",
+            "tigerstyle",
+        ],
+    ));
+    let worktree = PathBuf::from(out.trim());
+    let status1 = eventually("1-skill review finishes", || {
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        status.contains("status: reviewed").then_some(status)
+    });
+    assert!(status1.contains("stage: 2/2 triage"), "{status1}");
+
+    let review_dir_1 = lune_state_dir.join("reviews/acme/widget/42").join(&head1);
+    assert!(review_dir_1.join("audit-tigerstyle.md").is_file());
+    assert!(!review_dir_1.join("audit-thermo-nuclear-review.md").exists());
+    let triage_1 = fs::read_to_string(&triage_prompts_log).unwrap();
+    assert!(triage_1.contains("audit-tigerstyle.md"), "{triage_1}");
+    assert!(
+        !triage_1.contains("audit-thermo-nuclear-review.md"),
+        "{triage_1}"
+    );
+    let report1 = lune_domain::reviews::ReviewReport::parse(
+        &fs::read_to_string(review_dir_1.join("review.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report1.findings().len(), 1);
+    assert_eq!(report1.findings()[0].skill().as_str(), "tigerstyle");
+
+    git(&up, &["checkout", "-q", "pr-42"]);
+    fs::write(
+        up.join("retry.rs"),
+        "pub fn retry(n: u32) -> u64 { 1_u64.checked_shl(n).unwrap_or(u64::MAX) }\n",
+    )
+    .unwrap();
+    git(&up, &["add", "retry.rs"]);
+    git(&up, &["commit", "-q", "-m", "Cap retry shift"]);
+    let head2 = head_oid(&up);
+    git(&up, &["update-ref", "refs/pull/42/head", &head2]);
+    git(&up, &["checkout", "-q", "main"]);
+    fs::write(&head_file, &head2).unwrap();
+
+    said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "review",
+            "https://github.com/acme/widget/pull/42",
+            "--harness",
+            "claude",
+            "--skills",
+            "make-illegal-states-unrepresentable,thermo-nuclear-review,tigerstyle",
+        ],
+    ));
+    let status2 = eventually("3-skill review finishes", || {
+        let dir2 = lune_state_dir
+            .join("reviews/acme/widget/42")
+            .join(&head2)
+            .join("review.json");
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        (dir2.is_file() && status.contains("status: reviewed")).then_some(status)
+    });
+    assert!(status2.contains("stage: 4/4 triage"), "{status2}");
+
+    let review_dir_2 = lune_state_dir.join("reviews/acme/widget/42").join(&head2);
+    for file in [
+        "audit-make-illegal-states-unrepresentable.md",
+        "audit-thermo-nuclear-review.md",
+        "audit-tigerstyle.md",
+    ] {
+        assert!(
+            review_dir_2.join(file).is_file(),
+            "missing expected audit artifact {file}"
+        );
+    }
+    let triage_2 = fs::read_to_string(&triage_prompts_log).unwrap();
+    for file in [
+        "audit-make-illegal-states-unrepresentable.md",
+        "audit-thermo-nuclear-review.md",
+        "audit-tigerstyle.md",
+    ] {
+        assert!(
+            triage_2.contains(file),
+            "triage prompt must reference {file}:\n{triage_2}"
+        );
+    }
+    let report2 = lune_domain::reviews::ReviewReport::parse(
+        &fs::read_to_string(review_dir_2.join("review.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report2.findings().len(), 3);
+    assert_eq!(report2.findings()[0].skill().as_str(), "tigerstyle");
+    assert_eq!(
+        report2.findings()[1].skill().as_str(),
+        "thermo-nuclear-review"
+    );
+    assert_eq!(
+        report2.findings()[2].skill().as_str(),
+        "make-illegal-states-unrepresentable, tigerstyle"
+    );
 }

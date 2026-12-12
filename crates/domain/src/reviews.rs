@@ -7,11 +7,13 @@ use lune_protocol::git::GitOid;
 use lune_protocol::github::GitHubPullPage;
 use serde::{Deserialize, Serialize};
 
+use crate::flows::{NAME_BYTES_MAX, STAGE_SKILLS_MAX, SkillName, default_skill_label};
+
 pub const REVIEWS_DIR: &str = "reviews";
 
-pub const ILLEGAL_STATES_FILE: &str = "illegal-states.md";
+pub const AUDIT_FILE_PREFIX: &str = "audit-";
 
-pub const THERMO_NUCLEAR_FILE: &str = "thermo-nuclear.md";
+pub const AUDIT_FILE_SUFFIX: &str = ".md";
 
 pub const FINDINGS_FILE: &str = "findings.md";
 
@@ -32,6 +34,11 @@ pub const MARKDOWN_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub const FINDINGS_MAX: usize = 512;
 
 pub const FINDING_ID_BYTES_MAX: usize = 64;
+
+pub const FINDING_SKILL_BYTES_MAX: usize =
+    STAGE_SKILLS_MAX * NAME_BYTES_MAX + (STAGE_SKILLS_MAX - 1) * 2;
+
+const FINDING_SKILL_RAW_BYTES_MAX: usize = FINDING_SKILL_BYTES_MAX + STAGE_SKILLS_MAX * 4;
 
 pub const FINDING_PATH_BYTES_MAX: usize = 1024;
 
@@ -56,6 +63,9 @@ const _: () = assert!(MARKDOWN_BYTES_MAX > 0);
 const _: () = assert!(FINDINGS_MAX > 0);
 const _: () = assert!(FINDINGS_MAX <= u32::MAX as usize);
 const _: () = assert!(FINDING_ID_BYTES_MAX > 0);
+const _: () = assert!(FINDING_SKILL_BYTES_MAX >= NAME_BYTES_MAX);
+const _: () =
+    assert!(AUDIT_FILE_PREFIX.len() + NAME_BYTES_MAX * 3 + AUDIT_FILE_SUFFIX.len() <= 255);
 const _: () = assert!(FINDING_PATH_BYTES_MAX > 0);
 const _: () = assert!(FINDING_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(FINDING_BODY_BYTES_MAX > 0);
@@ -68,36 +78,100 @@ const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 4 <= MARKDOWN_BYTES_MAX);
 const _: () = assert!(SUMMARY_LINES_MAX > 0);
 const _: () = assert!(FINDING_ID_DEDUPE_ATTEMPTS_MAX > 1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReviewArtifact {
-    IllegalStates,
-    ThermoNuclear,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "ReviewArtifactOnDisk", into = "ReviewArtifactOnDisk")]
+pub struct ReviewArtifact(SkillName);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewArtifactSkillOnDisk {
+    skill: SkillName,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ReviewArtifactOnDisk {
+    Skill(ReviewArtifactSkillOnDisk),
+    Legacy(String),
+}
+
+impl TryFrom<ReviewArtifactOnDisk> for ReviewArtifact {
+    type Error = String;
+
+    fn try_from(raw: ReviewArtifactOnDisk) -> Result<ReviewArtifact, String> {
+        match raw {
+            ReviewArtifactOnDisk::Skill(ReviewArtifactSkillOnDisk { skill }) => {
+                Ok(ReviewArtifact(skill))
+            }
+            ReviewArtifactOnDisk::Legacy(legacy) => match legacy.as_str() {
+                "illegal-states" => Ok(ReviewArtifact(
+                    SkillName::parse("make-illegal-states-unrepresentable")
+                        .expect("built-in review skill name"),
+                )),
+                "thermo-nuclear" => Ok(ReviewArtifact(
+                    SkillName::parse("thermo-nuclear-review").expect("built-in review skill name"),
+                )),
+                other => SkillName::parse(other).map(ReviewArtifact),
+            },
+        }
+    }
+}
+
+impl From<ReviewArtifact> for ReviewArtifactOnDisk {
+    fn from(artifact: ReviewArtifact) -> ReviewArtifactOnDisk {
+        ReviewArtifactOnDisk::Skill(ReviewArtifactSkillOnDisk { skill: artifact.0 })
+    }
 }
 
 impl ReviewArtifact {
     #[must_use]
-    pub const fn file_name(self) -> &'static str {
-        match self {
-            ReviewArtifact::IllegalStates => ILLEGAL_STATES_FILE,
-            ReviewArtifact::ThermoNuclear => THERMO_NUCLEAR_FILE,
+    pub fn new(skill: SkillName) -> ReviewArtifact {
+        ReviewArtifact(skill)
+    }
+
+    #[must_use]
+    pub fn skill(&self) -> &SkillName {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn skill_name(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[must_use]
+    pub fn stage_label(&self) -> &str {
+        default_skill_label(self.0.as_str())
+    }
+
+    #[must_use]
+    pub fn legacy_file_name(&self) -> Option<&'static str> {
+        match self.0.as_str() {
+            "make-illegal-states-unrepresentable" => Some("illegal-states.md"),
+            "thermo-nuclear-review" => Some("thermo-nuclear.md"),
+            _ => None,
         }
     }
 
     #[must_use]
-    pub const fn skill_name(self) -> &'static str {
-        match self {
-            ReviewArtifact::IllegalStates => "make-illegal-states-unrepresentable",
-            ReviewArtifact::ThermoNuclear => "thermo-nuclear-review",
+    pub fn file_name(&self) -> String {
+        let raw = self.0.as_str();
+        let mut out =
+            String::with_capacity(AUDIT_FILE_PREFIX.len() + raw.len() + AUDIT_FILE_SUFFIX.len());
+        out.push_str(AUDIT_FILE_PREFIX);
+        for &byte in raw.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                out.push(char::from(byte));
+            } else {
+                write!(out, "%{byte:02x}").expect("writing to String is infallible");
+            }
         }
-    }
-
-    #[must_use]
-    pub const fn stage_label(self) -> &'static str {
-        match self {
-            ReviewArtifact::IllegalStates => "illegal-states",
-            ReviewArtifact::ThermoNuclear => "thermo-nuclear",
-        }
+        out.push_str(AUDIT_FILE_SUFFIX);
+        assert!(out.starts_with(AUDIT_FILE_PREFIX));
+        assert!(out.ends_with(AUDIT_FILE_SUFFIX));
+        assert!(!out.contains('/') && !out.contains('\\'));
+        assert!(out.len() <= 255);
+        out
     }
 }
 
@@ -173,42 +247,60 @@ impl fmt::Display for NonCommentTag {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub enum FindingSkill {
-    IllegalStates,
-    ThermoNuclear,
-    Both,
-}
+pub struct FindingSkill(String);
 
 impl FindingSkill {
     pub fn parse(raw: &str) -> Result<FindingSkill, String> {
-        if raw.len() > FINDING_ID_BYTES_MAX {
+        if raw.len() > FINDING_SKILL_RAW_BYTES_MAX {
             return Err(format!(
-                "finding skill exceeds {FINDING_ID_BYTES_MAX} bytes"
+                "finding skill exceeds {FINDING_SKILL_RAW_BYTES_MAX} bytes"
             ));
         }
         let trimmed = raw.trim();
-        let normalized = trimmed.strip_prefix('/').unwrap_or(trimmed);
-        match normalized {
-            "illegal-states" | "make-illegal-states-unrepresentable" => {
-                Ok(FindingSkill::IllegalStates)
-            }
-            "thermo-nuclear" | "thermo-nuclear-review" => Ok(FindingSkill::ThermoNuclear),
-            "both" => Ok(FindingSkill::Both),
-            other => Err(format!(
-                "finding skill {other:?} must be \"illegal-states\", \"thermo-nuclear\", or \"both\""
-            )),
+        if trimmed.is_empty() {
+            return Err("finding skill must not be empty".to_owned());
         }
+        let mut items: Vec<SkillName> = Vec::new();
+        for part in trimmed.split(',') {
+            let piece = part.trim();
+            let normalized = piece.strip_prefix('/').unwrap_or(piece);
+            if items.len() >= STAGE_SKILLS_MAX {
+                return Err(format!(
+                    "finding skill lists more than {STAGE_SKILLS_MAX} skills"
+                ));
+            }
+            let parsed = SkillName::parse(normalized)
+                .map_err(|why| format!("finding skill {raw:?}: {why}"))?;
+            if items.contains(&parsed) {
+                return Err(format!(
+                    "finding skill {raw:?} repeats skill {:?}",
+                    parsed.as_str()
+                ));
+            }
+            items.push(parsed);
+        }
+        assert_ne!(items.len(), 0);
+        assert!(items.len() <= STAGE_SKILLS_MAX);
+        let canonical = items
+            .iter()
+            .map(SkillName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(canonical.len() <= FINDING_SKILL_BYTES_MAX);
+        Ok(FindingSkill(canonical))
     }
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            FindingSkill::IllegalStates => "illegal-states",
-            FindingSkill::ThermoNuclear => "thermo-nuclear",
-            FindingSkill::Both => "both",
-        }
+    pub fn from_skill(skill: &SkillName) -> FindingSkill {
+        assert!(!skill.as_str().contains(','));
+        FindingSkill(skill.as_str().to_owned())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -222,13 +314,13 @@ impl TryFrom<String> for FindingSkill {
 
 impl From<FindingSkill> for String {
     fn from(skill: FindingSkill) -> String {
-        skill.as_str().to_owned()
+        skill.0
     }
 }
 
 impl fmt::Display for FindingSkill {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.0)
     }
 }
 
@@ -1030,8 +1122,8 @@ impl ReviewFinding {
     }
 
     #[must_use]
-    pub const fn skill(&self) -> FindingSkill {
-        self.skill
+    pub fn skill(&self) -> &FindingSkill {
+        &self.skill
     }
 
     #[must_use]
@@ -1283,6 +1375,7 @@ impl ReviewFinding {
         self.id
             .as_str()
             .len()
+            .saturating_add(self.skill.as_str().len())
             .saturating_add(self.path.as_str().len())
             .saturating_add(self.summary.as_str().len())
             .saturating_add(self.body_str().map_or(0, str::len))
@@ -2445,12 +2538,54 @@ mod tests {
         assert_eq!(report.revision(), 0);
         assert_eq!(report.findings().len(), 3);
         assert_eq!(report.findings()[0].tag(), FindingTag::Comment);
-        assert_eq!(report.findings()[0].skill(), FindingSkill::ThermoNuclear);
+        assert_eq!(report.findings()[0].skill().as_str(), "thermo-nuclear");
         assert_eq!(report.findings()[1].tag(), FindingTag::FollowUp);
-        assert_eq!(report.findings()[1].skill(), FindingSkill::IllegalStates);
+        assert_eq!(
+            report.findings()[1].skill().as_str(),
+            "make-illegal-states-unrepresentable"
+        );
         assert_eq!(report.findings()[2].tag(), FindingTag::Drop);
-        assert_eq!(report.findings()[2].skill(), FindingSkill::Both);
+        assert_eq!(report.findings()[2].skill().as_str(), "both");
         assert_eq!(report.findings()[2].side(), DiffSide::Left);
+
+        assert_eq!(
+            FindingSkill::parse("/tigerstyle").unwrap().as_str(),
+            "tigerstyle"
+        );
+        assert_eq!(
+            FindingSkill::parse("tigerstyle, /thermo-nuclear-review")
+                .unwrap()
+                .as_str(),
+            "tigerstyle, thermo-nuclear-review"
+        );
+        assert!(FindingSkill::parse("").is_err());
+        assert!(FindingSkill::parse("tigerstyle, ").is_err());
+        assert!(FindingSkill::parse("tigerstyle, tigerstyle").is_err());
+
+        let artifact = ReviewArtifact::new(SkillName::parse("plugin:my-review").unwrap());
+        assert_eq!(artifact.file_name(), "audit-plugin%3amy-review.md");
+        assert_eq!(artifact.legacy_file_name(), None);
+        let legacy: ReviewArtifact = serde_json::from_str("\"illegal-states\"").unwrap();
+        assert_eq!(legacy.skill_name(), "make-illegal-states-unrepresentable");
+        assert_eq!(legacy.stage_label(), "illegal-states");
+        assert_eq!(legacy.legacy_file_name(), Some("illegal-states.md"));
+        let encoded_artifact = serde_json::to_string(&artifact).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReviewArtifact>(&encoded_artifact).unwrap(),
+            artifact
+        );
+        assert!(
+            serde_json::from_value::<ReviewArtifact>(serde_json::json!({
+                "skill": "tigerstyle",
+                "extra": 1
+            }))
+            .is_err()
+        );
+        let from_skill = FindingSkill::from_skill(artifact.skill());
+        assert_eq!(
+            FindingSkill::parse(from_skill.as_str()).unwrap(),
+            from_skill
+        );
 
         let expected = GitOid::parse(SHA_A).unwrap();
         assert_eq!(report.validate_for_head(&expected), Ok(()));
@@ -2882,8 +3017,8 @@ mod tests {
     #[test]
     fn rejects_invalid_skill_summary_posted_url_and_total_payload() {
         assert!(FindingSkill::parse("//////both").is_err());
-        assert!(FindingSkill::parse(&"a".repeat(FINDING_ID_BYTES_MAX + 1)).is_err());
-        assert_eq!(FindingSkill::parse("/both").unwrap(), FindingSkill::Both);
+        assert!(FindingSkill::parse(&"a".repeat(FINDING_SKILL_BYTES_MAX + 1)).is_err());
+        assert_eq!(FindingSkill::parse("/both").unwrap().as_str(), "both");
 
         assert!(FindingSummary::parse("line1\nline2").is_err());
         assert!(FindingBody::parse("bad\x1b[31mred").is_err());
@@ -2911,7 +3046,7 @@ mod tests {
         for index in 0..needed {
             findings.push(ReviewFinding::new(
                 FindingId::parse(&format!("f{index}")).unwrap(),
-                FindingSkill::ThermoNuclear,
+                FindingSkill::parse("thermo-nuclear").unwrap(),
                 ReviewPath::parse("src/lib.rs").unwrap(),
                 LineRange::single(NonZeroU32::new(1).unwrap()),
                 DiffSide::Right,

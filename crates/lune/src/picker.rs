@@ -6,6 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use lune_domain::agent::FlowHarness;
+use lune_domain::flows::{self, FlowMode, FlowSpec, ReviewSkills, ShipReviewSkills, SkillName};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
@@ -33,15 +35,16 @@ use crate::attached;
 use crate::cadence::Cadence;
 use crate::checks;
 use crate::close::{self, Act, Plan};
+use crate::flow::FlowStart;
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
 use crate::host::{Event, Events, NO_LUNED};
 use crate::issue;
 use crate::machines::Machine;
 use crate::menu::{
     self, Chain, ChainOffer, ChainTarget, Context, Done, Focus, Hint, MenuId, Origin, PanelSize,
-    ProjectPurpose, ProjectQuery, Prompt, Prompted, Pull, Pulls, QueryKey, Ran, SkillKeyed,
-    SkillsChain, StartWait, Swept, TYPED_BYTES_MAX, Wait, WaitPruned, WaitingMenu, WaitingWants,
-    WorktreeTarget,
+    ProjectPurpose, ProjectQuery, Prompt, Prompted, Pull, PullTarget, Pulls, QueryKey, Ran,
+    SkillKeyed, SkillsChain, StartWait, Swept, TYPED_BYTES_MAX, Wait, WaitPruned, WaitingMenu,
+    WaitingWants, WorktreeTarget,
 };
 use crate::moonlight;
 use crate::printed::Printed;
@@ -457,6 +460,12 @@ pub enum Heard {
         ask: skills::AskId,
         skills: Result<Vec<skills::Skill>, String>,
     },
+    FlowSkills {
+        agent: agents::Harness,
+        ask: skills::AskId,
+        skills: Result<Vec<skills::Skill>, String>,
+        default_ship_skills: Result<Option<Vec<SkillName>>, String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -483,6 +492,13 @@ pub enum Ask {
         dir: Dir,
         agent: agents::Harness,
         ask: skills::AskId,
+    },
+    FlowSkills {
+        on: Machine,
+        dir: Dir,
+        agent: agents::Harness,
+        ask: skills::AskId,
+        wants_defaults: bool,
     },
 }
 
@@ -514,6 +530,12 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
             ask,
             skills: Err(why),
         },
+        Ask::FlowSkills { agent, ask, .. } => Heard::FlowSkills {
+            agent,
+            ask,
+            skills: Err(why),
+            default_ship_skills: Ok(None),
+        },
     }
 }
 
@@ -530,6 +552,7 @@ pub fn ask(
             | Ask::GitHubRepositories { .. }
             | Ask::List { .. }
             | Ask::Skills { .. }
+            | Ask::FlowSkills { .. }
     ) && luned.is_none()
     {
         return Some(refused_heard(ask, NO_LUNED.to_owned()));
@@ -599,6 +622,35 @@ pub fn ask(
                     agent,
                     ask: ask_id,
                     skills,
+                }
+            })
+        }
+        Ask::FlowSkills {
+            on,
+            dir,
+            agent,
+            ask: ask_id,
+            wants_defaults,
+        } => {
+            let luned = luned
+                .expect("flow skills ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let mut default_ship_skills = Ok(None);
+                let skills = match Luned::at(&luned, &on, reach::ANSWER) {
+                    Ok(mut client) => {
+                        if wants_defaults {
+                            default_ship_skills = client.default_ship_skills();
+                        }
+                        client.skills(&dir, agent)
+                    }
+                    Err(why) => Err(why),
+                };
+                Heard::FlowSkills {
+                    agent,
+                    ask: ask_id,
+                    skills,
+                    default_ship_skills,
                 }
             })
         }
@@ -1238,6 +1290,332 @@ enum CommandStage {
         skills: SkillsChain,
         on: Machine,
     },
+    FlowSkills(Box<FlowSkillsState>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowSkillsKind {
+    Ship,
+    Review,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlowSkillsTarget {
+    StartFlow {
+        on: Machine,
+        worktree: WorktreeId,
+        mode: FlowMode,
+        prompt: Option<String>,
+    },
+    PullLink {
+        on: Machine,
+        target: PullTarget,
+        kind: FlowSkillsKind,
+    },
+    PastedWork {
+        context: Box<Context>,
+        work: Work,
+        kind: FlowSkillsKind,
+    },
+}
+
+impl FlowSkillsTarget {
+    fn kind(&self) -> FlowSkillsKind {
+        match self {
+            FlowSkillsTarget::StartFlow { .. } => FlowSkillsKind::Ship,
+            FlowSkillsTarget::PullLink { kind, .. } | FlowSkillsTarget::PastedWork { kind, .. } => {
+                *kind
+            }
+        }
+    }
+
+    fn machine(&self) -> &Machine {
+        match self {
+            FlowSkillsTarget::StartFlow { on, .. } | FlowSkillsTarget::PullLink { on, .. } => on,
+            FlowSkillsTarget::PastedWork { context, .. } => context.machine(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FlowSkillsPromptBack {
+    prompt: Prompt,
+    on: Machine,
+    aimed: ChainTarget,
+    back: PromptBack,
+}
+
+#[derive(Debug)]
+enum FlowSkillsBack {
+    Search,
+    Prompt(Box<FlowSkillsPromptBack>),
+}
+
+#[derive(Debug)]
+struct FlowSkillsState {
+    target: FlowSkillsTarget,
+    search: skills::Search,
+    defaults: Vec<SkillName>,
+    checked: Vec<SkillName>,
+    touched: bool,
+    error: Option<String>,
+    back: FlowSkillsBack,
+}
+
+impl FlowSkillsState {
+    fn new(
+        target: FlowSkillsTarget,
+        dir: Dir,
+        ask: skills::AskId,
+        agent: agents::Harness,
+        back: FlowSkillsBack,
+    ) -> FlowSkillsState {
+        let defaults = match target.kind() {
+            FlowSkillsKind::Ship => FlowSpec::default_spec().default_review_skills(),
+            FlowSkillsKind::Review => flows::default_review_skills().iter().cloned().collect(),
+        };
+        FlowSkillsState {
+            target,
+            search: skills::Search::new(dir, ask, agent),
+            checked: defaults.clone(),
+            defaults,
+            touched: false,
+            error: None,
+            back,
+        }
+    }
+
+    fn kind(&self) -> FlowSkillsKind {
+        self.target.kind()
+    }
+
+    fn title(&self) -> &'static str {
+        match self.kind() {
+            FlowSkillsKind::Ship => "Ship skills",
+            FlowSkillsKind::Review => "Review skills",
+        }
+    }
+
+    fn enter_label(&self) -> &'static str {
+        match self.kind() {
+            FlowSkillsKind::Ship => {
+                if self.checked.is_empty() {
+                    "Skip review"
+                } else {
+                    "Ship"
+                }
+            }
+            FlowSkillsKind::Review => "Review",
+        }
+    }
+
+    fn found(
+        &mut self,
+        ask: skills::AskId,
+        agent: agents::Harness,
+        skills: Result<Vec<skills::Skill>, String>,
+        default_ship_skills: Result<Option<Vec<SkillName>>, String>,
+    ) {
+        if !self.search.expects(ask, agent) {
+            return;
+        }
+        if self.kind() == FlowSkillsKind::Ship {
+            match default_ship_skills {
+                Ok(Some(configured)) => {
+                    assert!(configured.len() <= flows::STAGE_SKILLS_MAX);
+                    self.defaults = configured;
+                    if !self.touched {
+                        self.checked = self.defaults.clone();
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    if skills.is_ok() {
+                        self.error = Some(format!("using built-in defaults: {why}"));
+                    }
+                }
+            }
+        }
+        assert!(self.defaults.len() <= flows::STAGE_SKILLS_MAX);
+        assert!(self.checked.len() <= flows::STAGE_SKILLS_MAX);
+        let ordered = skills.map(|listed| {
+            let valid: Vec<skills::Skill> = listed
+                .into_iter()
+                .filter(|skill| SkillName::parse(skill.name.as_str()).is_ok())
+                .collect();
+            let mut out = Vec::with_capacity(valid.len() + self.checked.len());
+            for picked in &self.checked {
+                if let Some(found) = valid
+                    .iter()
+                    .find(|skill| skill.name.as_str() == picked.as_str())
+                {
+                    out.push(found.clone());
+                } else if let Some(name) = skills::Name::new(picked.as_str().to_owned()) {
+                    let description = if self.defaults.contains(picked) {
+                        "(configured default)"
+                    } else {
+                        "(not found for this harness)"
+                    };
+                    out.push(skills::Skill {
+                        name,
+                        description: description.to_owned(),
+                        runs: skills::Runs::ForAnyone,
+                    });
+                }
+            }
+            for skill in valid {
+                if !self
+                    .checked
+                    .iter()
+                    .any(|picked| picked.as_str() == skill.name.as_str())
+                {
+                    out.push(skill);
+                }
+            }
+            out
+        });
+        let filled = self.search.fill(ask, agent, ordered);
+        assert!(
+            filled,
+            "search.expects(ask, agent) guaranteed fill succeeds"
+        );
+    }
+
+    fn toggle_skill_name(&mut self, raw: &str) {
+        assert!(self.checked.len() <= flows::STAGE_SKILLS_MAX);
+        self.error = None;
+        let Ok(skill) = SkillName::parse(raw) else {
+            return;
+        };
+        self.touched = true;
+        if let Some(pos) = self.checked.iter().position(|existing| existing == &skill) {
+            self.checked.remove(pos);
+        } else if self.checked.len() >= flows::STAGE_SKILLS_MAX {
+            self.error = Some(format!(
+                "at most {} skills can be picked",
+                flows::STAGE_SKILLS_MAX
+            ));
+        } else {
+            self.checked.push(skill);
+        }
+        assert!(self.checked.len() <= flows::STAGE_SKILLS_MAX);
+    }
+
+    fn toggle_selected(&mut self) {
+        let Some(chosen) = self.search.chosen() else {
+            return;
+        };
+        let name = chosen.name.as_str().to_owned();
+        self.toggle_skill_name(&name);
+    }
+
+    fn click_skill(&mut self, name: &skills::Name) {
+        if self.search.select(name).is_some() {
+            self.toggle_skill_name(name.as_str());
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.touched = true;
+        self.error = None;
+        self.checked.clear();
+    }
+
+    fn confirm(
+        mut self,
+        agent: agents::Harness,
+        use_defaults: bool,
+        origin: Origin,
+    ) -> Result<Picked, Box<FlowSkillsState>> {
+        let harness = match FlowHarness::of(agent) {
+            Ok(harness) => harness,
+            Err(why) => {
+                self.error = Some(why);
+                return Err(Box::new(self));
+            }
+        };
+        if self.kind() == FlowSkillsKind::Review
+            && !use_defaults
+            && self.touched
+            && self.checked.is_empty()
+        {
+            self.error = Some("pick at least one skill to review".to_owned());
+            return Err(Box::new(self));
+        }
+        let to_ship = |checked: Vec<SkillName>, touched: bool| -> ShipReviewSkills {
+            if use_defaults || !touched {
+                ShipReviewSkills::Default
+            } else {
+                ShipReviewSkills::from_list(checked)
+                    .expect("FlowSkillsState keeps checked skills unique and bounded")
+            }
+        };
+        let to_review = |checked: Vec<SkillName>, touched: bool| -> Option<ReviewSkills> {
+            if use_defaults || !touched {
+                None
+            } else {
+                Some(
+                    ReviewSkills::from_list(checked)
+                        .expect("FlowSkillsState keeps checked skills unique and bounded"),
+                )
+            }
+        };
+        let picked = match self.target {
+            FlowSkillsTarget::StartFlow {
+                on,
+                worktree,
+                mode,
+                prompt,
+            } => Picked::Done {
+                done: Done::StartFlow {
+                    on,
+                    worktree,
+                    harness,
+                    start: FlowStart::Ship {
+                        mode,
+                        prompt,
+                        skills: to_ship(self.checked, self.touched),
+                    },
+                    go: None,
+                },
+                origin,
+            },
+            FlowSkillsTarget::PullLink { on, target, kind } => {
+                let pulls = match kind {
+                    FlowSkillsKind::Ship => {
+                        Pulls::ship(harness, to_ship(self.checked, self.touched))
+                    }
+                    FlowSkillsKind::Review => {
+                        Pulls::review(harness, to_review(self.checked, self.touched))
+                    }
+                };
+                Picked::Done {
+                    done: Done::Pull { on, target, pulls },
+                    origin,
+                }
+            }
+            FlowSkillsTarget::PastedWork {
+                context,
+                work,
+                kind,
+            } => {
+                let pulls = match kind {
+                    FlowSkillsKind::Ship => {
+                        Pulls::ship(harness, to_ship(self.checked, self.touched))
+                    }
+                    FlowSkillsKind::Review => {
+                        Pulls::review(harness, to_review(self.checked, self.touched))
+                    }
+                };
+                Picked::Pull {
+                    context: *context,
+                    work,
+                    pulls,
+                }
+            }
+        };
+        Ok(picked)
+    }
 }
 
 impl CommandStage {
@@ -1289,6 +1667,9 @@ enum DrawStage<'a> {
     },
     Skills {
         skills: &'a SkillsChain,
+    },
+    FlowSkills {
+        skills: &'a FlowSkillsState,
     },
     CloseAsk {
         scope: close::Scope,
@@ -1814,6 +2195,28 @@ impl Picker {
                     chain.found(ask, agent, skills);
                 }
             }
+            Heard::FlowSkills {
+                agent,
+                ask,
+                skills,
+                default_ship_skills,
+            } => {
+                assert!(
+                    self.skills_asked.is_some_and(|last| ask <= last),
+                    "a skills reply ({ask}) arrived ahead of skills_asked ({:?})",
+                    self.skills_asked
+                );
+                if self.skills_asked != Some(ask) {
+                    return Picked::Nothing;
+                }
+                if let Mode::Commands {
+                    stage: CommandStage::FlowSkills(state),
+                    ..
+                } = &mut self.mode
+                {
+                    state.found(ask, agent, skills, default_ship_skills);
+                }
+            }
         }
         Picked::Nothing
     }
@@ -1919,6 +2322,7 @@ impl Picker {
             | CommandStage::PickProject { .. }
             | CommandStage::Prompt { .. }
             | CommandStage::Skills { .. }
+            | CommandStage::FlowSkills(_)
                 if (key.code, key.modifiers) == actions::PALETTE =>
             {
                 self.cancel_skills_ask();
@@ -1980,51 +2384,119 @@ impl Picker {
                 on,
                 aimed,
                 back,
-            } => match prompt.key(key, &on, &mut self.palette.agent) {
-                Prompted::Typing(prompt) => {
-                    self.set_command_stage(CommandStage::Prompt {
-                        prompt,
-                        on,
-                        aimed,
-                        back,
-                    });
-                    Picked::Nothing
-                }
-                Prompted::Switched(prompt, harness) => {
-                    self.set_command_stage(CommandStage::Prompt {
-                        prompt,
-                        on,
-                        aimed,
-                        back,
-                    });
-                    Picked::KeepAgent(harness)
-                }
-                Prompted::Back => {
-                    match back {
-                        PromptBack::Search => {}
-                        PromptBack::PickProject {
-                            query,
+            } => {
+                let saved_prompt = prompt.clone();
+                match prompt.key(key, &on, &mut self.palette.agent) {
+                    Prompted::Typing(prompt) => {
+                        self.set_command_stage(CommandStage::Prompt {
+                            prompt,
+                            on,
+                            aimed,
                             back,
-                            selected,
-                        } => {
-                            let (built, aimed) = self.worktree_project_rows(query.as_str());
-                            let mut rows = Rows::default();
-                            rows.replace(built, Some(&selected), aimed.unwrap_or(0));
-                            self.set_command_stage(CommandStage::PickProject {
-                                kind: PickProjectKind::NewWorktree { error: None, rows },
+                        });
+                        Picked::Nothing
+                    }
+                    Prompted::Switched(prompt, harness) => {
+                        self.set_command_stage(CommandStage::Prompt {
+                            prompt,
+                            on,
+                            aimed,
+                            back,
+                        });
+                        Picked::KeepAgent(harness)
+                    }
+                    Prompted::Back => {
+                        match back {
+                            PromptBack::Search => {}
+                            PromptBack::PickProject {
                                 query,
                                 back,
-                            });
+                                selected,
+                            } => {
+                                let (built, aimed) = self.worktree_project_rows(query.as_str());
+                                let mut rows = Rows::default();
+                                rows.replace(built, Some(&selected), aimed.unwrap_or(0));
+                                self.set_command_stage(CommandStage::PickProject {
+                                    kind: PickProjectKind::NewWorktree { error: None, rows },
+                                    query,
+                                    back,
+                                });
+                            }
                         }
+                        Picked::Nothing
                     }
-                    Picked::Nothing
+                    Prompted::Close => Picked::Close,
+                    Prompted::Done(done) => match done {
+                        Done::StartFlow {
+                            on: target_on,
+                            worktree,
+                            start: FlowStart::Ship { mode, prompt, .. },
+                            ..
+                        } => {
+                            self.open_flow_skills(
+                                FlowSkillsTarget::StartFlow {
+                                    on: target_on,
+                                    worktree,
+                                    mode,
+                                    prompt,
+                                },
+                                FlowSkillsBack::Prompt(Box::new(FlowSkillsPromptBack {
+                                    prompt: saved_prompt,
+                                    on,
+                                    aimed,
+                                    back,
+                                })),
+                            );
+                            Picked::Nothing
+                        }
+                        Done::Pull {
+                            on: target_on,
+                            target,
+                            pulls: Pulls::Ship { .. },
+                        } => {
+                            self.open_flow_skills(
+                                FlowSkillsTarget::PullLink {
+                                    on: target_on,
+                                    target,
+                                    kind: FlowSkillsKind::Ship,
+                                },
+                                FlowSkillsBack::Prompt(Box::new(FlowSkillsPromptBack {
+                                    prompt: saved_prompt,
+                                    on,
+                                    aimed,
+                                    back,
+                                })),
+                            );
+                            Picked::Nothing
+                        }
+                        Done::Pull {
+                            on: target_on,
+                            target,
+                            pulls: Pulls::Review { .. },
+                        } => {
+                            self.open_flow_skills(
+                                FlowSkillsTarget::PullLink {
+                                    on: target_on,
+                                    target,
+                                    kind: FlowSkillsKind::Review,
+                                },
+                                FlowSkillsBack::Prompt(Box::new(FlowSkillsPromptBack {
+                                    prompt: saved_prompt,
+                                    on,
+                                    aimed,
+                                    back,
+                                })),
+                            );
+                            Picked::Nothing
+                        }
+                        other => Picked::Done {
+                            done: other,
+                            origin: self.palette.context.origin(),
+                        },
+                    },
                 }
-                Prompted::Close => Picked::Close,
-                Prompted::Done(done) => Picked::Done {
-                    done,
-                    origin: self.palette.context.origin(),
-                },
-            },
+            }
+            CommandStage::FlowSkills(skills) => self.flow_skills_key(key, skills),
             CommandStage::Skills { skills, on } => {
                 let harness = self.palette.agent.harness();
                 match skills.key(key, &on, harness) {
@@ -2301,6 +2773,13 @@ impl Picker {
                 ..
             } => skills.paste(text),
             Mode::Commands {
+                stage: CommandStage::FlowSkills(skills),
+                ..
+            } => {
+                skills.error = None;
+                skills.search.push_str(text);
+            }
+            Mode::Commands {
                 stage:
                     CommandStage::Planning { .. }
                     | CommandStage::Asking { .. }
@@ -2333,6 +2812,10 @@ impl Picker {
                 stage: CommandStage::Skills { skills, .. },
                 ..
             } => skills.scroll(by),
+            Mode::Commands {
+                stage: CommandStage::FlowSkills(skills),
+                ..
+            } => skills.search.move_by(by),
             Mode::Commands {
                 stage:
                     CommandStage::Planning { .. }
@@ -2426,7 +2909,8 @@ impl Picker {
                     | CommandStage::Swept(_)
                     | CommandStage::Waiting { .. }
                     | CommandStage::Prompt { .. }
-                    | CommandStage::Skills { .. }) => {
+                    | CommandStage::Skills { .. }
+                    | CommandStage::FlowSkills(_)) => {
                         self.set_command_stage(other);
                         Picked::Nothing
                     }
@@ -2484,24 +2968,162 @@ impl Picker {
     }
 
     fn pick_skill(&mut self, name: &skills::Name) -> Picked {
-        let Mode::Commands {
-            stage: CommandStage::Skills { skills, on },
-            ..
-        } = &mut self.mode
-        else {
+        let Mode::Commands { stage, .. } = &mut self.mode else {
             return Picked::Nothing;
         };
-        self.aiming = false;
+        match stage {
+            CommandStage::Skills { skills, on } => {
+                self.aiming = false;
+                let harness = self.palette.agent.harness();
+                let Some(done) = skills.pick(name, on, harness) else {
+                    return Picked::Nothing;
+                };
+                self.cancel_skills_ask();
+                self.set_command_stage(CommandStage::search());
+                self.follow();
+                Picked::Done {
+                    done,
+                    origin: self.palette.context.origin(),
+                }
+            }
+            CommandStage::FlowSkills(skills) => {
+                self.aiming = false;
+                skills.click_skill(name);
+                Picked::Nothing
+            }
+            _ => Picked::Nothing,
+        }
+    }
+
+    fn open_flow_skills(&mut self, target: FlowSkillsTarget, back: FlowSkillsBack) {
+        let dir = self
+            .palette
+            .context
+            .link_dir()
+            .unwrap_or_else(|| Dir::parse("/").expect("root dir is valid"));
         let harness = self.palette.agent.harness();
-        let Some(done) = skills.pick(name, on, harness) else {
+        let on = target.machine().clone();
+        let wants_defaults = target.kind() == FlowSkillsKind::Ship;
+        let ask = self.next_skills_ask();
+        self.enqueue_flow_skills(on, dir.clone(), harness, ask, wants_defaults);
+        let state = FlowSkillsState::new(target, dir, ask, harness, back);
+        self.set_command_stage(CommandStage::FlowSkills(Box::new(state)));
+    }
+
+    fn flow_skills_key(&mut self, key: &KeyEvent, mut skills: Box<FlowSkillsState>) -> Picked {
+        let control = key.modifiers == KeyModifiers::CONTROL;
+        if key.code == KeyCode::Tab && plain(key) {
+            self.palette.agent = self.palette.agent.next();
+            let harness = self.palette.agent.harness();
+            skills.error = None;
+            let ask = self.next_skills_ask();
+            skills.search.refind(ask, harness);
+            let on = skills.target.machine().clone();
+            let dir = skills.search.dir().clone();
+            let wants_defaults = skills.kind() == FlowSkillsKind::Ship;
+            self.enqueue_flow_skills(on, dir, harness, ask, wants_defaults);
+            self.set_command_stage(CommandStage::FlowSkills(skills));
+            return Picked::KeepAgent(harness);
+        }
+        if control && key.code == KeyCode::Char('d') {
+            return self.confirm_flow_skills(skills, true);
+        }
+        if control && key.code == KeyCode::Char('x') {
+            skills.clear_all();
+            self.set_command_stage(CommandStage::FlowSkills(skills));
             return Picked::Nothing;
-        };
-        self.cancel_skills_ask();
-        self.set_command_stage(CommandStage::search());
-        self.follow();
-        Picked::Done {
-            done,
-            origin: self.palette.context.origin(),
+        }
+        if control && key.code == KeyCode::Char('n') {
+            skills.search.move_by(1);
+            self.set_command_stage(CommandStage::FlowSkills(skills));
+            return Picked::Nothing;
+        }
+        if control && key.code == KeyCode::Char('p') {
+            skills.search.move_by(-1);
+            self.set_command_stage(CommandStage::FlowSkills(skills));
+            return Picked::Nothing;
+        }
+        if !plain(key) {
+            self.set_command_stage(CommandStage::FlowSkills(skills));
+            return Picked::Nothing;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.cancel_skills_ask();
+                self.restore_flow_skills_back(skills.back);
+                Picked::Nothing
+            }
+            KeyCode::Backspace => {
+                skills.error = None;
+                if skills.search.pop() {
+                    self.set_command_stage(CommandStage::FlowSkills(skills));
+                } else {
+                    self.cancel_skills_ask();
+                    self.restore_flow_skills_back(skills.back);
+                }
+                Picked::Nothing
+            }
+            KeyCode::Down => {
+                skills.search.move_by(1);
+                self.set_command_stage(CommandStage::FlowSkills(skills));
+                Picked::Nothing
+            }
+            KeyCode::Up => {
+                skills.search.move_by(-1);
+                self.set_command_stage(CommandStage::FlowSkills(skills));
+                Picked::Nothing
+            }
+            KeyCode::Char(' ') => {
+                skills.toggle_selected();
+                self.set_command_stage(CommandStage::FlowSkills(skills));
+                Picked::Nothing
+            }
+            KeyCode::Enter => self.confirm_flow_skills(skills, false),
+            KeyCode::Char(c) => {
+                skills.error = None;
+                skills.search.push(c);
+                self.set_command_stage(CommandStage::FlowSkills(skills));
+                Picked::Nothing
+            }
+            _ => {
+                self.set_command_stage(CommandStage::FlowSkills(skills));
+                Picked::Nothing
+            }
+        }
+    }
+
+    fn confirm_flow_skills(&mut self, skills: Box<FlowSkillsState>, use_defaults: bool) -> Picked {
+        let harness = self.palette.agent.harness();
+        let origin = self.palette.context.origin();
+        match skills.confirm(harness, use_defaults, origin) {
+            Ok(picked) => {
+                self.cancel_skills_ask();
+                picked
+            }
+            Err(skills) => {
+                self.set_command_stage(CommandStage::FlowSkills(skills));
+                Picked::Nothing
+            }
+        }
+    }
+
+    fn restore_flow_skills_back(&mut self, back: FlowSkillsBack) {
+        match back {
+            FlowSkillsBack::Search => {}
+            FlowSkillsBack::Prompt(saved) => {
+                let FlowSkillsPromptBack {
+                    prompt,
+                    on,
+                    aimed,
+                    back,
+                } = *saved;
+                self.set_command_stage(CommandStage::Prompt {
+                    prompt,
+                    on,
+                    aimed,
+                    back,
+                });
+            }
         }
     }
 
@@ -2531,13 +3153,39 @@ impl Picker {
         let queued = self
             .asking
             .iter()
-            .filter(|ask| matches!(ask, Ask::Skills { .. }))
+            .filter(|ask| matches!(ask, Ask::Skills { .. } | Ask::FlowSkills { .. }))
+            .count();
+        assert_eq!(queued, 1);
+    }
+
+    fn enqueue_flow_skills(
+        &mut self,
+        on: Machine,
+        dir: Dir,
+        agent: agents::Harness,
+        ask: skills::AskId,
+        wants_defaults: bool,
+    ) {
+        assert_eq!(self.skills_asked, Some(ask));
+        self.cancel_skills_ask();
+        self.asking.push(Ask::FlowSkills {
+            on,
+            dir,
+            agent,
+            ask,
+            wants_defaults,
+        });
+        let queued = self
+            .asking
+            .iter()
+            .filter(|ask| matches!(ask, Ask::Skills { .. } | Ask::FlowSkills { .. }))
             .count();
         assert_eq!(queued, 1);
     }
 
     fn cancel_skills_ask(&mut self) {
-        self.asking.retain(|ask| !matches!(ask, Ask::Skills { .. }));
+        self.asking
+            .retain(|ask| !matches!(ask, Ask::Skills { .. } | Ask::FlowSkills { .. }));
     }
 
     fn palette_asking_key(
@@ -2999,6 +3647,18 @@ impl Picker {
                     cadence,
                 );
             }
+            DrawStage::FlowSkills { skills } => {
+                let aimed = self.aimed_at();
+                let spots = self.draw_flow_skills(buffer, &layout, skills, &aimed);
+                return (
+                    Drawn::Picker {
+                        number: self.number,
+                        area,
+                        spots,
+                    },
+                    cadence,
+                );
+            }
             DrawStage::CloseAsk { scope, asks } => {
                 let aimed = self.aimed_at();
                 let spots = self.draw_panel(
@@ -3114,6 +3774,7 @@ impl Picker {
                     prompt, on, aimed, ..
                 } => DrawStage::Prompt { prompt, on, aimed },
                 CommandStage::Skills { skills, .. } => DrawStage::Skills { skills },
+                CommandStage::FlowSkills(skills) => DrawStage::FlowSkills { skills },
                 CommandStage::Asking { scope, asks, .. } => DrawStage::CloseAsk {
                     scope: *scope,
                     asks,
@@ -3270,7 +3931,7 @@ impl Picker {
                         .any(|row| matches!(row.key, Key::Pasted { .. }))
             }
             CommandStage::Prompt { prompt, .. } => prompt.launches_agent(),
-            CommandStage::Skills { .. } => true,
+            CommandStage::Skills { .. } | CommandStage::FlowSkills(_) => true,
             CommandStage::PickProject { .. }
             | CommandStage::Planning { .. }
             | CommandStage::Asking { .. }
@@ -3386,6 +4047,65 @@ impl Picker {
         };
         let width = usize::from(layout.input.width.saturating_sub(2));
         let prompt = typed(skills.typed(), right_hint, width);
+        let right = agents::name(self.palette.agent.harness());
+        draw_input(buffer, layout, aimed, right, prompt);
+        spots.extend(self.draw_help(buffer, layout.help));
+        spots
+    }
+
+    fn draw_flow_skills(
+        &self,
+        buffer: &mut Buffer,
+        layout: &Layout,
+        skills: &FlowSkillsState,
+        aimed: &str,
+    ) -> Spots<Pick> {
+        let mut spots = Spots::default();
+        let search = &skills.search;
+        if let Some(full) = layout.full {
+            let inner = usize::from(full.width.saturating_sub(2));
+            let rows = usize::from(full.height.saturating_sub(2));
+            let notes: Vec<Line<'static>> = skills
+                .error
+                .as_deref()
+                .map(|why| menu::wrap(why, inner, Style::new().fg(ERROR)))
+                .unwrap_or_default();
+            let body_rows = rows.saturating_sub(notes.len());
+            let (body, picks) = menu::skill_checklist(search, &skills.checked, inner, body_rows);
+            assert!(body.len() <= body_rows);
+            let (lines, body_at) = anchored(notes, body, rows);
+            assert_eq!(lines.len(), rows);
+            assert!(body_at <= rows);
+            let selected_note =
+                if skills.kind() == FlowSkillsKind::Ship && skills.checked.is_empty() {
+                    "skip review".to_owned()
+                } else {
+                    format!("{} selected", skills.checked.len())
+                };
+            let list_count = count(search.selected(), search.count());
+            let right = if list_count.is_empty() {
+                selected_note
+            } else {
+                format!("{selected_note} · {list_count}")
+            };
+            framed(buffer, full, skills.title(), &right, lines);
+            spots.extend(
+                picks
+                    .map(Pick::Skill)
+                    .down(body_at)
+                    .placed(full.inner(Margin::new(1, 1))),
+            );
+        }
+        let right_hint = if skills.kind() == FlowSkillsKind::Review
+            && skills.checked.is_empty()
+            && skills.touched
+        {
+            PromptRight::None
+        } else {
+            PromptRight::Enter(Cow::Borrowed(skills.enter_label()))
+        };
+        let width = usize::from(layout.input.width.saturating_sub(2));
+        let prompt = typed(search.term(), right_hint, width);
         let right = agents::name(self.palette.agent.harness());
         draw_input(buffer, layout, aimed, right, prompt);
         spots.extend(self.draw_help(buffer, layout.help));
@@ -3734,10 +4454,34 @@ impl Picker {
                         return Picked::Nothing;
                     }
                 };
-                Picked::Pull {
-                    context: self.palette.context.clone(),
-                    work: work.clone(),
-                    pulls,
+                match pulls {
+                    Pulls::Ship { .. } => {
+                        self.open_flow_skills(
+                            FlowSkillsTarget::PastedWork {
+                                context: Box::new(self.palette.context.clone()),
+                                work: work.clone(),
+                                kind: FlowSkillsKind::Ship,
+                            },
+                            FlowSkillsBack::Search,
+                        );
+                        Picked::Nothing
+                    }
+                    Pulls::Review { .. } => {
+                        self.open_flow_skills(
+                            FlowSkillsTarget::PastedWork {
+                                context: Box::new(self.palette.context.clone()),
+                                work: work.clone(),
+                                kind: FlowSkillsKind::Review,
+                            },
+                            FlowSkillsBack::Search,
+                        );
+                        Picked::Nothing
+                    }
+                    other => Picked::Pull {
+                        context: self.palette.context.clone(),
+                        work: work.clone(),
+                        pulls: other,
+                    },
                 }
             }
         }
@@ -3799,6 +4543,22 @@ impl Picker {
                     skills: *skills,
                     on,
                 });
+                return Picked::Nothing;
+            }
+            ChainOffer::FlowStartPr { on, worktree, mode } => {
+                if let Err(why) = FlowHarness::of(harness) {
+                    self.set_command_stage(CommandStage::Search { error: Some(why) });
+                    return Picked::Nothing;
+                }
+                self.open_flow_skills(
+                    FlowSkillsTarget::StartFlow {
+                        on,
+                        worktree,
+                        mode,
+                        prompt: None,
+                    },
+                    FlowSkillsBack::Search,
+                );
                 return Picked::Nothing;
             }
             ChainOffer::Close { on, session, scope } => {
@@ -5679,6 +6439,14 @@ impl Picker {
                 CommandStage::Skills { .. } => vec![
                     (Hint::Moves, "Move"),
                     (Hint::Enter, SkillsChain::enter()),
+                    (Hint::Tab, agents::name(self.palette.agent.harness())),
+                    (Hint::Esc, "Back"),
+                ],
+                CommandStage::FlowSkills(skills) => vec![
+                    (Hint::Space, "Toggle"),
+                    (Hint::Enter, skills.enter_label()),
+                    (Hint::Ctrl('d'), "Defaults"),
+                    (Hint::Ctrl('x'), "Clear"),
                     (Hint::Tab, agents::name(self.palette.agent.harness())),
                     (Hint::Esc, "Back"),
                 ],
@@ -9305,11 +10073,24 @@ mod tests {
         let work = Work::parse("https://github.com/lorenzolfm/lune/pull/650", None).unwrap();
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
+            Picked::Nothing,
+            "submitting Ship from link opens the review skills picker"
+        );
+        assert!(
+            said(&picker).contains("─ Ship skills ─"),
+            "Ship skills step is shown: {}",
+            said(&picker)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
             Picked::Done {
                 done: Done::Pull {
                     on: Machine::Local,
                     target: menu::PullTarget::Work(work),
-                    pulls: Pulls::Ship(lune_domain::agent::FlowHarness::Pi),
+                    pulls: Pulls::ship(
+                        lune_domain::agent::FlowHarness::Pi,
+                        ShipReviewSkills::Default,
+                    ),
                 },
                 origin: Origin::Views,
             }
@@ -9518,8 +10299,18 @@ mod tests {
         let review = Picked::Pull {
             context: fix_context(Origin::Sidebar),
             work,
-            pulls: Pulls::Review(lune_domain::agent::FlowHarness::ClaudeCode),
+            pulls: Pulls::review(lune_domain::agent::FlowHarness::ClaudeCode, None),
         };
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Nothing,
+            "selecting pasted Review opens the review skills picker"
+        );
+        assert!(
+            said(&picker).contains("─ Review skills ─"),
+            "Review skills step is shown: {}",
+            said(&picker)
+        );
         assert_eq!(press(&mut picker, KeyCode::Enter), review);
     }
 
@@ -11469,5 +12260,320 @@ mod tests {
             "notes",
             "backing out of branch prompt should keep the previously selected project highlighted"
         );
+    }
+
+    #[test]
+    fn ship_skills_step_supports_defaults_toggling_skip_review_and_back_to_prompt() {
+        let skill = |name: &str, desc: &str| skills::Skill {
+            name: skills::Name::new(name.to_owned()).unwrap(),
+            description: desc.to_owned(),
+            runs: skills::Runs::ForAnyone,
+        };
+        let skill_name = |name: &str| SkillName::parse(name).unwrap();
+
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "ship");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "prompt auto");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "fix race condition");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(
+            said(&picker).contains("─ Ship skills ─"),
+            "Ship prompt enters skills step: {}",
+            said(&picker)
+        );
+        let asks = picker.asks();
+        assert_eq!(asks.len(), 1);
+        let Ask::FlowSkills {
+            ask,
+            agent,
+            wants_defaults,
+            ..
+        } = &asks[0]
+        else {
+            panic!("expected Ask::FlowSkills, got {:?}", asks[0]);
+        };
+        assert!(*wants_defaults);
+        assert_eq!(*agent, agents::Harness::ClaudeCode);
+        let ask_id = *ask;
+
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+        assert!(
+            said(&picker).contains("fix race condition"),
+            "Esc from Ship skills restores typed prompt: {}",
+            said(&picker)
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask: ask_id2, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        assert_ne!(*ask_id2, ask_id);
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::ClaudeCode,
+            ask: *ask_id2,
+            skills: Ok(vec![
+                skill("tigerstyle", "TigerBeetle style"),
+                skill("thermo-nuclear-review", "Deep review"),
+                skill("security-audit", "Security check"),
+            ]),
+            default_ship_skills: Ok(Some(vec![skill_name("tigerstyle")])),
+        });
+        let shown = said(&picker);
+        assert!(shown.contains("[x] /tigerstyle"), "{shown}");
+        assert!(shown.contains("[ ] /security-audit"), "{shown}");
+
+        assert_eq!(
+            picker.click(Pick::Skill(
+                skills::Name::new("security-audit".to_owned()).unwrap()
+            )),
+            Picked::Nothing
+        );
+        let shown = said(&picker);
+        assert!(shown.contains("[x] /security-audit"), "{shown}");
+        assert!(shown.contains("2 selected"), "{shown}");
+
+        press(&mut picker, KeyCode::Up);
+        press(&mut picker, KeyCode::Up);
+        assert_eq!(press(&mut picker, KeyCode::Char(' ')), Picked::Nothing);
+        let shown = said(&picker);
+        assert!(shown.contains("[ ] /tigerstyle"), "{shown}");
+        assert!(shown.contains("1 selected"), "{shown}");
+
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Done {
+                done: Done::StartFlow {
+                    on: Machine::Local,
+                    worktree: fix().worktree,
+                    harness: lune_domain::agent::FlowHarness::ClaudeCode,
+                    start: crate::flow::FlowStart::Ship {
+                        mode: lune_domain::flows::FlowMode::Unattended,
+                        prompt: Some("fix race condition".to_owned()),
+                        skills: ShipReviewSkills::Selected(ReviewSkills::single(skill_name(
+                            "security-audit",
+                        ))),
+                    },
+                    go: None,
+                },
+                origin: Origin::Views,
+            }
+        );
+
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "ship");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "pr auto");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(said(&picker).contains("─ Ship skills ─"));
+        assert_eq!(
+            picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            Picked::Nothing
+        );
+        let shown = said(&picker);
+        assert!(shown.contains("skip review"), "{shown}");
+        assert!(shown.contains("Skip review"), "{shown}");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Done {
+                done: Done::StartFlow {
+                    on: Machine::Local,
+                    worktree: fix().worktree,
+                    harness: lune_domain::agent::FlowHarness::ClaudeCode,
+                    start: crate::flow::FlowStart::Ship {
+                        mode: lune_domain::flows::FlowMode::Unattended,
+                        prompt: None,
+                        skills: ShipReviewSkills::Skip,
+                    },
+                    go: None,
+                },
+                origin: Origin::Views,
+            }
+        );
+
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "ship");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "pr auto");
+        press(&mut picker, KeyCode::Enter);
+        picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(
+            picker.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Picked::Done {
+                done: Done::StartFlow {
+                    on: Machine::Local,
+                    worktree: fix().worktree,
+                    harness: lune_domain::agent::FlowHarness::ClaudeCode,
+                    start: crate::flow::FlowStart::Ship {
+                        mode: lune_domain::flows::FlowMode::Unattended,
+                        prompt: None,
+                        skills: ShipReviewSkills::Default,
+                    },
+                    go: None,
+                },
+                origin: Origin::Views,
+            }
+        );
+    }
+
+    #[test]
+    fn review_skills_step_defaults_to_two_skills_refuses_zero_and_reloads_on_tab() {
+        let skill = |name: &str, desc: &str| skills::Skill {
+            name: skills::Name::new(name.to_owned()).unwrap(),
+            description: desc.to_owned(),
+            runs: skills::Runs::ForAnyone,
+        };
+        let skill_name = |name: &str| SkillName::parse(name).unwrap();
+
+        let pr = "https://github.com/lorenzolfm/lune/pull/650";
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, pr);
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(said(&picker).contains("─ Review skills ─"));
+        let asks = picker.asks();
+        assert_eq!(asks.len(), 1);
+        let Ask::FlowSkills {
+            ask,
+            wants_defaults,
+            ..
+        } = &asks[0]
+        else {
+            panic!("expected Ask::FlowSkills");
+        };
+        assert!(!*wants_defaults);
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::ClaudeCode,
+            ask: *ask,
+            skills: Ok(vec![
+                skill("make-illegal-states-unrepresentable", "Illegal states"),
+                skill("thermo-nuclear-review", "Deep review"),
+                skill("tigerstyle", "TigerStyle"),
+            ]),
+            default_ship_skills: Ok(None),
+        });
+        let shown = said(&picker);
+        assert!(
+            shown.contains("[x] /make-illegal-states-unrepresentable"),
+            "{shown}"
+        );
+        assert!(shown.contains("[x] /thermo-nuclear-review"), "{shown}");
+        assert!(shown.contains("[ ] /tigerstyle"), "{shown}");
+        assert!(shown.contains("2 selected"), "{shown}");
+
+        picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let shown = said(&picker);
+        assert!(
+            shown.contains("pick at least one skill to review"),
+            "{shown}"
+        );
+
+        typed(&mut picker, "tiger");
+        assert_eq!(press(&mut picker, KeyCode::Char(' ')), Picked::Nothing);
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        let asks = picker.asks();
+        assert!(matches!(
+            asks.as_slice(),
+            [Ask::FlowSkills {
+                agent: agents::Harness::Pi,
+                wants_defaults: false,
+                ..
+            }]
+        ));
+        let work = Work::parse(pr, None).unwrap();
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Pull {
+                context: fix_context(Origin::Views),
+                work,
+                pulls: Pulls::review(
+                    lune_domain::agent::FlowHarness::Pi,
+                    Some(ReviewSkills::single(skill_name("tigerstyle"))),
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn flow_skills_surfaces_default_errors_labels_harness_missing_skills_and_keeps_skip_on_tab() {
+        let skill = |name: &str, desc: &str| skills::Skill {
+            name: skills::Name::new(name.to_owned()).unwrap(),
+            description: desc.to_owned(),
+            runs: skills::Runs::ForAnyone,
+        };
+        let skill_name = |name: &str| SkillName::parse(name).unwrap();
+
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "ship");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "pr auto");
+        press(&mut picker, KeyCode::Enter);
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::ClaudeCode,
+            ask: *ask,
+            skills: Ok(vec![skill("claude-only", "Only on Claude")]),
+            default_ship_skills: Err("daemon timed out".to_owned()),
+        });
+        let shown = said(&picker);
+        assert!(
+            shown.contains("using built-in defaults: daemon timed out"),
+            "{shown}"
+        );
+        assert!(shown.contains("[ ] /claude-only"), "{shown}");
+
+        picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        typed(&mut picker, "claude-only");
+        press(&mut picker, KeyCode::Char(' '));
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask: ask_pi, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::Pi,
+            ask: *ask_pi,
+            skills: Ok(vec![skill("tigerstyle", "TigerStyle")]),
+            default_ship_skills: Ok(Some(vec![skill_name("tigerstyle")])),
+        });
+        let shown = said(&picker);
+        assert!(shown.contains("(not found for this harness)"), "{shown}");
+        assert!(!shown.contains("(configured default)"), "{shown}");
+
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "ship");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "pr auto");
+        press(&mut picker, KeyCode::Enter);
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::ClaudeCode,
+            ask: *ask,
+            skills: Ok(vec![skill("tigerstyle", "TigerStyle")]),
+            default_ship_skills: Ok(Some(Vec::new())),
+        });
+        assert!(said(&picker).contains("skip review"));
+        assert!(said(&picker).contains("Skip review"));
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        let shown = said(&picker);
+        assert!(shown.contains("skip review"), "{shown}");
+        assert!(shown.contains("Skip review"), "{shown}");
     }
 }

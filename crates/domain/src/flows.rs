@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,7 @@ const CONTINUE_FIX_CHECKS_PROMPT: &str = "Your previous run stopped because it h
 
 const _: () = assert!(STAGES_MAX >= 5);
 const _: () = assert!(STAGE_SKILLS_MAX >= 3);
+const _: () = assert!(STAGE_SKILLS_MAX < STAGES_MAX);
 const _: () = assert!(FLOWS_MAX > 0);
 const _: () = assert!(REBASE_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
 const _: () = assert!(FIX_CHECKS_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
@@ -335,6 +336,77 @@ impl From<ImplementPrompt> for StepPromptText {
     }
 }
 
+#[must_use]
+pub fn default_skill_label(skill: &str) -> &str {
+    match skill {
+        "make-illegal-states-unrepresentable" => "illegal-states",
+        "thermo-nuclear-review" => "thermo-nuclear",
+        other => other,
+    }
+}
+
+#[must_use]
+pub fn default_review_skills() -> ReviewSkills {
+    let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
+    ReviewSkills::parse(
+        skill("make-illegal-states-unrepresentable"),
+        vec![skill("thermo-nuclear-review")],
+    )
+    .expect("built-in default review skills are unique and bounded")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ShipReviewSkills {
+    #[default]
+    Default,
+    Skip,
+    Selected(ReviewSkills),
+}
+
+impl ShipReviewSkills {
+    pub fn from_list(skills: Vec<SkillName>) -> Result<ShipReviewSkills, String> {
+        if skills.is_empty() {
+            return Ok(ShipReviewSkills::Skip);
+        }
+        ReviewSkills::from_list(skills).map(ShipReviewSkills::Selected)
+    }
+
+    pub fn parse_selection(raw: &[String]) -> Result<ShipReviewSkills, String> {
+        let parsed = parse_skill_selection(raw)?;
+        ShipReviewSkills::from_list(parsed)
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> Option<api::ReviewSkillSelection> {
+        match self {
+            ShipReviewSkills::Default => None,
+            ShipReviewSkills::Skip => Some(api::ReviewSkillSelection { skills: Vec::new() }),
+            ShipReviewSkills::Selected(skills) => Some(api::ReviewSkillSelection {
+                skills: skills.to_api(),
+            }),
+        }
+    }
+}
+
+pub fn parse_skill_selection(raw: &[String]) -> Result<Vec<SkillName>, String> {
+    if raw.len() > STAGE_SKILLS_MAX {
+        return Err(format!(
+            "review skills lists {} entries, exceeding limit of {STAGE_SKILLS_MAX}",
+            raw.len()
+        ));
+    }
+    let mut parsed = Vec::with_capacity(raw.len());
+    for item in raw {
+        let skill = SkillName::parse(item)?;
+        if parsed.contains(&skill) {
+            return Err(format!("duplicate review skill {:?}", skill.as_str()));
+        }
+        parsed.push(skill);
+    }
+    assert!(parsed.len() <= STAGE_SKILLS_MAX);
+    Ok(parsed)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct SkillName(String);
@@ -352,10 +424,10 @@ impl SkillName {
         }
         if raw
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '`' | '\'' | '"'))
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '`' | '\'' | '"'))
         {
             return Err(
-                "review skill must not contain whitespace, control characters, backticks, or quotes"
+                "review skill must not contain whitespace, control characters, commas, backticks, or quotes"
                     .to_owned(),
             );
         }
@@ -460,6 +532,14 @@ impl ReviewSkills {
             return Err("review stage must list at least one skill".to_owned());
         };
         ReviewSkills::parse(primary, iter.collect())
+    }
+
+    pub fn parse_selection(raw: &[String]) -> Result<ReviewSkills, String> {
+        let parsed = parse_skill_selection(raw)?;
+        if parsed.is_empty() {
+            return Err("review flow requires at least one skill".to_owned());
+        }
+        ReviewSkills::from_list(parsed)
     }
 
     #[must_use]
@@ -839,6 +919,106 @@ impl FlowSpec {
         self.policy.validate(&self.name)
     }
 
+    #[must_use]
+    pub fn default_review_skills(&self) -> Vec<SkillName> {
+        let mut out = Vec::new();
+        for stage in &self.stages {
+            if let StageKind::ReviewSkill(skills) = &stage.kind {
+                for skill in skills.iter() {
+                    if !out.contains(skill) && out.len() < STAGE_SKILLS_MAX {
+                        out.push(skill.clone());
+                    }
+                }
+            }
+        }
+        assert!(out.len() <= STAGE_SKILLS_MAX);
+        out
+    }
+
+    pub fn with_review_skills(&self, picked: &ShipReviewSkills) -> Result<FlowSpec, String> {
+        self.validate()?;
+        let mut stages = Vec::with_capacity(self.stages.len() + 1);
+        match picked {
+            ShipReviewSkills::Default => return Ok(self.clone()),
+            ShipReviewSkills::Skip => {
+                for stage in &self.stages {
+                    if !matches!(stage.kind, StageKind::ReviewSkill(_)) {
+                        stages.push(stage.clone());
+                    }
+                }
+                if stages.is_empty() {
+                    return Err(format!(
+                        "flow {}: has no stages left after skipping review",
+                        self.name
+                    ));
+                }
+            }
+            ShipReviewSkills::Selected(skills) => {
+                let label = if skills.is_single() {
+                    default_skill_label(skills.primary().as_str()).to_owned()
+                } else {
+                    "review".to_owned()
+                };
+                let replacement = StageSpec {
+                    label,
+                    kind: StageKind::ReviewSkill(skills.clone()),
+                };
+                let mut inserted = false;
+                for stage in &self.stages {
+                    match &stage.kind {
+                        StageKind::ReviewSkill(_) => {
+                            if !inserted {
+                                stages.push(replacement.clone());
+                                inserted = true;
+                            }
+                        }
+                        StageKind::Land => {
+                            if !inserted {
+                                stages.push(replacement.clone());
+                                inserted = true;
+                            }
+                            stages.push(stage.clone());
+                        }
+                        StageKind::Implement => stages.push(stage.clone()),
+                    }
+                }
+                if !inserted {
+                    stages.push(replacement);
+                }
+            }
+        }
+        let updated = FlowSpec {
+            name: self.name.clone(),
+            stages,
+            policy: self.policy.clone(),
+        };
+        updated.validate()?;
+        match picked {
+            ShipReviewSkills::Default => unreachable!("returned early above"),
+            ShipReviewSkills::Skip => {
+                assert!(
+                    !updated
+                        .stages
+                        .iter()
+                        .any(|stage| matches!(stage.kind, StageKind::ReviewSkill(_))),
+                    "skipping review leaves no review stages"
+                );
+            }
+            ShipReviewSkills::Selected(skills) => {
+                let review_stages: Vec<&ReviewSkills> = updated
+                    .stages
+                    .iter()
+                    .filter_map(|stage| match &stage.kind {
+                        StageKind::ReviewSkill(s) => Some(s),
+                        StageKind::Implement | StageKind::Land => None,
+                    })
+                    .collect();
+                assert_eq!(review_stages, vec![skills]);
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn effective_stages(&self, entry: FlowEntry) -> Result<Vec<RunStage>, String> {
         self.validate()?;
         let (implement, rest) = match self.stages.split_first() {
@@ -918,22 +1098,24 @@ fn validate_stages(flow_name: &str, stages: &[StageSpec]) -> Result<(), String> 
 }
 
 #[must_use]
-pub fn review_stages() -> Vec<RunStage> {
-    let label = |raw: &str| FlowLabel::parse("stage label", raw).expect("built-in stage label");
-    vec![
-        RunStage {
-            label: label(ReviewArtifact::IllegalStates.stage_label()),
-            kind: RunStageKind::Review(ReviewStage::Audit(ReviewArtifact::IllegalStates)),
-        },
-        RunStage {
-            label: label(ReviewArtifact::ThermoNuclear.stage_label()),
-            kind: RunStageKind::Review(ReviewStage::Audit(ReviewArtifact::ThermoNuclear)),
-        },
-        RunStage {
-            label: label("triage"),
-            kind: RunStageKind::Review(ReviewStage::Triage),
-        },
-    ]
+pub fn review_stages(skills: &ReviewSkills) -> Vec<RunStage> {
+    let mut stages = Vec::with_capacity(skills.len() + 1);
+    for skill in skills.iter() {
+        let artifact = ReviewArtifact::new(skill.clone());
+        let label = FlowLabel::parse("stage label", artifact.stage_label())
+            .expect("valid skill name yields valid stage label");
+        stages.push(RunStage {
+            label,
+            kind: RunStageKind::Review(ReviewStage::Audit(artifact)),
+        });
+    }
+    stages.push(RunStage {
+        label: FlowLabel::parse("stage label", "triage").expect("built-in stage label"),
+        kind: RunStageKind::Review(ReviewStage::Triage),
+    });
+    assert_eq!(stages.len(), skills.len() + 1);
+    assert!(stages.len() <= STAGES_MAX);
+    stages
 }
 
 fn validate_run_stages(
@@ -953,8 +1135,7 @@ fn validate_run_stages(
     }
     assert_ne!(stages.len(), 0);
     assert!(stages.len() <= STAGES_MAX);
-    let mut seen_illegal_states = false;
-    let mut seen_thermo_nuclear = false;
+    let mut seen_audits: BTreeSet<SkillName> = BTreeSet::new();
     let mut saw_triage = false;
     for (index, stage) in stages.iter().enumerate() {
         let last = index + 1 == stages.len();
@@ -986,26 +1167,34 @@ fn validate_run_stages(
             RunStageKind::Review(ReviewStage::Triage) => {
                 saw_triage = true;
             }
-            RunStageKind::Review(ReviewStage::Audit(output_file)) => {
-                let seen = match output_file {
-                    ReviewArtifact::IllegalStates => &mut seen_illegal_states,
-                    ReviewArtifact::ThermoNuclear => &mut seen_thermo_nuclear,
-                };
-                if *seen {
+            RunStageKind::Review(ReviewStage::Audit(artifact)) => {
+                if !seen_audits.insert(artifact.skill().clone()) {
                     return Err(format!(
-                        "flow {flow_name}: duplicate review audit artifact {:?}",
-                        output_file.file_name()
+                        "flow {flow_name}: duplicate review audit skill {:?}",
+                        artifact.skill_name()
                     ));
                 }
-                *seen = true;
             }
             RunStageKind::Agent(_) | RunStageKind::Land => {}
         }
     }
-    if is_review && !saw_triage {
-        return Err(format!(
-            "flow {flow_name}: pull request review flow must end with a triage stage"
-        ));
+    if is_review {
+        if seen_audits.is_empty() {
+            return Err(format!(
+                "flow {flow_name}: pull request review flow must include at least one audit stage"
+            ));
+        }
+        if seen_audits.len() > STAGE_SKILLS_MAX {
+            return Err(format!(
+                "flow {flow_name}: pull request review flow lists {} audit stages, exceeding {STAGE_SKILLS_MAX}",
+                seen_audits.len()
+            ));
+        }
+        if !saw_triage {
+            return Err(format!(
+                "flow {flow_name}: pull request review flow must end with a triage stage"
+            ));
+        }
     }
     Ok(())
 }
@@ -1064,9 +1253,9 @@ impl RunStage {
     pub fn skills(&self) -> Option<ReviewSkills> {
         match &self.kind {
             RunStageKind::Agent(AgentStage::ReviewSkill(skills)) => Some(skills.clone()),
-            RunStageKind::Review(ReviewStage::Audit(artifact)) => Some(ReviewSkills::single(
-                SkillName::parse(artifact.skill_name()).expect("built-in review skill name"),
-            )),
+            RunStageKind::Review(ReviewStage::Audit(artifact)) => {
+                Some(ReviewSkills::single(artifact.skill().clone()))
+            }
             RunStageKind::Agent(AgentStage::Implement { .. })
             | RunStageKind::Review(ReviewStage::Triage)
             | RunStageKind::Land => None,
@@ -1088,7 +1277,7 @@ pub enum AgentStage {
     ReviewSkill(ReviewSkills),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewStage {
     Audit(ReviewArtifact),
     Triage,
@@ -1102,26 +1291,117 @@ pub enum AuditOutcome {
     Skipped,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "ReviewAuditOutcomesOnDisk",
+    into = "ReviewAuditOutcomesOnDisk"
+)]
 pub struct ReviewAuditOutcomes {
-    pub illegal_states: AuditOutcome,
-    pub thermo_nuclear: AuditOutcome,
+    by_skill: BTreeMap<SkillName, AuditOutcome>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewAuditOutcomesBySkillOnDisk {
+    by_skill: BTreeMap<SkillName, AuditOutcome>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewAuditOutcomesLegacyOnDisk {
+    #[serde(default)]
+    illegal_states: AuditOutcome,
+    #[serde(default)]
+    thermo_nuclear: AuditOutcome,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ReviewAuditOutcomesOnDisk {
+    BySkill(ReviewAuditOutcomesBySkillOnDisk),
+    Legacy(ReviewAuditOutcomesLegacyOnDisk),
+}
+
+impl TryFrom<ReviewAuditOutcomesOnDisk> for ReviewAuditOutcomes {
+    type Error = String;
+
+    fn try_from(disk: ReviewAuditOutcomesOnDisk) -> Result<ReviewAuditOutcomes, String> {
+        match disk {
+            ReviewAuditOutcomesOnDisk::BySkill(ReviewAuditOutcomesBySkillOnDisk {
+                mut by_skill,
+            }) => {
+                if by_skill.len() > STAGE_SKILLS_MAX {
+                    return Err(format!(
+                        "review audit outcomes lists {} entries, exceeding {STAGE_SKILLS_MAX}",
+                        by_skill.len()
+                    ));
+                }
+                by_skill.retain(|_, outcome| *outcome != AuditOutcome::Pending);
+                assert!(by_skill.len() <= STAGE_SKILLS_MAX);
+                Ok(ReviewAuditOutcomes { by_skill })
+            }
+            ReviewAuditOutcomesOnDisk::Legacy(ReviewAuditOutcomesLegacyOnDisk {
+                illegal_states,
+                thermo_nuclear,
+            }) => {
+                let mut by_skill = BTreeMap::new();
+                if illegal_states != AuditOutcome::Pending {
+                    by_skill.insert(
+                        SkillName::parse("make-illegal-states-unrepresentable")
+                            .expect("built-in review skill name"),
+                        illegal_states,
+                    );
+                }
+                if thermo_nuclear != AuditOutcome::Pending {
+                    by_skill.insert(
+                        SkillName::parse("thermo-nuclear-review")
+                            .expect("built-in review skill name"),
+                        thermo_nuclear,
+                    );
+                }
+                assert!(by_skill.len() <= STAGE_SKILLS_MAX);
+                Ok(ReviewAuditOutcomes { by_skill })
+            }
+        }
+    }
+}
+
+impl From<ReviewAuditOutcomes> for ReviewAuditOutcomesOnDisk {
+    fn from(outcomes: ReviewAuditOutcomes) -> ReviewAuditOutcomesOnDisk {
+        ReviewAuditOutcomesOnDisk::BySkill(ReviewAuditOutcomesBySkillOnDisk {
+            by_skill: outcomes.by_skill,
+        })
+    }
 }
 
 impl ReviewAuditOutcomes {
-    fn set(&mut self, artifact: ReviewArtifact, outcome: AuditOutcome) {
-        match artifact {
-            ReviewArtifact::IllegalStates => self.illegal_states = outcome,
-            ReviewArtifact::ThermoNuclear => self.thermo_nuclear = outcome,
+    fn set(&mut self, artifact: &ReviewArtifact, outcome: AuditOutcome) {
+        if outcome == AuditOutcome::Pending {
+            self.by_skill.remove(artifact.skill());
+        } else {
+            self.by_skill.insert(artifact.skill().clone(), outcome);
         }
     }
 
     #[must_use]
-    pub const fn get(self, artifact: ReviewArtifact) -> AuditOutcome {
-        match artifact {
-            ReviewArtifact::IllegalStates => self.illegal_states,
-            ReviewArtifact::ThermoNuclear => self.thermo_nuclear,
-        }
+    pub fn get(&self, artifact: &ReviewArtifact) -> AuditOutcome {
+        self.by_skill
+            .get(artifact.skill())
+            .copied()
+            .unwrap_or(AuditOutcome::Pending)
+    }
+
+    #[must_use]
+    pub fn ordered_for(&self, stages: &[RunStage]) -> Vec<(ReviewArtifact, AuditOutcome)> {
+        stages
+            .iter()
+            .filter_map(|stage| match &stage.kind {
+                RunStageKind::Review(ReviewStage::Audit(artifact)) => {
+                    Some((artifact.clone(), self.get(artifact)))
+                }
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -1210,8 +1490,8 @@ impl ReviewRun {
     }
 
     #[must_use]
-    pub const fn outcomes(&self) -> ReviewAuditOutcomes {
-        self.outcomes
+    pub fn outcomes(&self) -> &ReviewAuditOutcomes {
+        &self.outcomes
     }
 }
 
@@ -1221,7 +1501,7 @@ pub enum UnattendedStage {
     Review {
         review: ReviewContext,
         stage: ReviewStage,
-        inputs: ReviewAuditOutcomes,
+        audits: Vec<(ReviewArtifact, AuditOutcome)>,
     },
 }
 
@@ -1258,6 +1538,7 @@ pub fn start_request(
     harness: FlowHarness,
     flow_name: Option<String>,
     prompt: Option<String>,
+    review_skills: &ShipReviewSkills,
 ) -> api::StartFlowRequest {
     let entry = match prompt {
         Some(prompt) => api::start_flow_request::Entry::ImplementPrompt(prompt),
@@ -1270,6 +1551,7 @@ pub fn start_request(
         mode: mode.to_api().into(),
         harness: harness.harness().to_api().into(),
         entry: Some(entry),
+        review_skills: review_skills.to_api(),
     }
 }
 
@@ -1279,6 +1561,7 @@ pub fn start_review_request(
     harness: FlowHarness,
     pr: &GitHubPullPage,
     expected_head_sha: Option<&GitOid>,
+    review_skills: Option<&ReviewSkills>,
 ) -> api::StartReviewFlowRequest {
     api::StartReviewFlowRequest {
         on: None,
@@ -1286,6 +1569,9 @@ pub fn start_review_request(
         harness: harness.harness().to_api().into(),
         pr_url: pr.url().to_owned(),
         expected_head_sha: expected_head_sha.map(|oid| oid.as_str().to_owned()),
+        review_skills: review_skills.map(|skills| api::ReviewSkillSelection {
+            skills: skills.to_api(),
+        }),
     }
 }
 
@@ -4673,8 +4959,8 @@ impl Entering<'_> {
                     harness: self.harness,
                     stage: UnattendedStage::Review {
                         review: review.context().clone(),
-                        stage: *review_stage,
-                        inputs: review.outcomes(),
+                        stage: review_stage.clone(),
+                        audits: review.outcomes().ordered_for(self.stages),
                     },
                     limits: self.policy.step_limits(),
                     resume_session: None,
@@ -4760,9 +5046,10 @@ impl FlowRun {
         policy: FlowPolicy,
         harness: FlowHarness,
         review: ReviewContext,
+        skills: &ReviewSkills,
     ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
         policy.validate(FLOW_NAME_REVIEW)?;
-        let stages = review_stages();
+        let stages = review_stages(skills);
         validate_run_stages(FLOW_NAME_REVIEW, &stages, true)?;
         let flow_name = FlowLabel::parse("flow name", FLOW_NAME_REVIEW)?;
         let review_run = ReviewRun::new(review);
@@ -4848,7 +5135,7 @@ impl FlowRun {
     pub fn validate(&self) -> Result<(), String> {
         self.policy.validate(self.flow_name.as_str())?;
         validate_run_stages(self.flow_name.as_str(), &self.stages, self.review.is_some())?;
-        if self.review.is_some() {
+        if let Some(review) = &self.review {
             if self.flow_name.as_str() != FLOW_NAME_REVIEW {
                 return Err(format!(
                     "a pull request review flow must be named {FLOW_NAME_REVIEW:?}, not {:?}",
@@ -4872,6 +5159,26 @@ impl FlowRun {
                     "a pull request review flow cannot carry ship landing attempt counters"
                         .to_owned(),
                 );
+            }
+            if review.outcomes.by_skill.len() > STAGE_SKILLS_MAX {
+                return Err(format!(
+                    "a pull request review flow records {} audit outcomes, exceeding {STAGE_SKILLS_MAX}",
+                    review.outcomes.by_skill.len()
+                ));
+            }
+            for skill in review.outcomes.by_skill.keys() {
+                let known = self.stages.iter().any(|stage| {
+                    matches!(
+                        &stage.kind,
+                        RunStageKind::Review(ReviewStage::Audit(artifact)) if artifact.skill() == skill
+                    )
+                });
+                if !known {
+                    return Err(format!(
+                        "a pull request review flow records outcome for unknown audit skill {:?}",
+                        skill.as_str()
+                    ));
+                }
             }
         }
         let offset = usize::try_from(self.stage_index)
@@ -6165,10 +6472,12 @@ impl FlowRun {
         let (reason, detail) = match result {
             Ok(()) => {
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
-                    self.current_stage().kind
-                    && let Some(review) = self.review.as_mut()
+                    &self.current_stage().kind
                 {
-                    review.outcomes.set(artifact, AuditOutcome::Produced);
+                    let artifact = artifact.clone();
+                    if let Some(review) = self.review.as_mut() {
+                        review.outcomes.set(&artifact, AuditOutcome::Produced);
+                    }
                 }
                 self.enter_stage(self.stage_index + 1, effects);
                 return;
@@ -6930,10 +7239,12 @@ impl FlowRun {
                     self.fix_checks_attempts = 0;
                 }
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
-                    self.current_stage().kind
-                    && let Some(review) = self.review.as_mut()
+                    &self.current_stage().kind
                 {
-                    review.outcomes.set(artifact, AuditOutcome::Pending);
+                    let artifact = artifact.clone();
+                    if let Some(review) = self.review.as_mut() {
+                        review.outcomes.set(&artifact, AuditOutcome::Pending);
+                    }
                 }
                 self.enter_stage(self.stage_index, effects);
             }
@@ -6946,15 +7257,17 @@ impl FlowRun {
                     "triage stage cannot be skipped"
                 );
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
-                    self.current_stage().kind
-                    && let Some(review) = self.review.as_mut()
+                    &self.current_stage().kind
                 {
-                    review.outcomes.set(artifact, AuditOutcome::Skipped);
-                    effects.push(FlowEffect::ClearReviewArtifact {
-                        worktree: self.worktree,
-                        review: review.context().clone(),
-                        artifact,
-                    });
+                    let artifact = artifact.clone();
+                    if let Some(review) = self.review.as_mut() {
+                        review.outcomes.set(&artifact, AuditOutcome::Skipped);
+                        effects.push(FlowEffect::ClearReviewArtifact {
+                            worktree: self.worktree,
+                            review: review.context().clone(),
+                            artifact,
+                        });
+                    }
                 }
                 self.enter_stage(self.stage_index + 1, effects);
             }
@@ -6994,7 +7307,7 @@ impl FlowRun {
                 FlowEffect::CheckReviewStage {
                     worktree: self.worktree,
                     review,
-                    stage: *stage,
+                    stage: stage.clone(),
                 }
             }
             RunStageKind::Agent(AgentStage::Implement { .. }) => {
@@ -7282,7 +7595,7 @@ impl FlowRun {
                             UnattendedStage::Review {
                                 review: review.context().clone(),
                                 stage: review_stage,
-                                inputs: review.outcomes(),
+                                audits: review.outcomes().ordered_for(&self.stages),
                             }
                         }
                         RunStageKind::Land => {
@@ -7751,6 +8064,7 @@ impl FlowRegistry {
         policy: FlowPolicy,
         harness: FlowHarness,
         review: ReviewContext,
+        skills: &ReviewSkills,
     ) -> Result<Vec<FlowEffect>, String> {
         if self.flows.get(&worktree).is_some_and(FlowRun::is_active) {
             return Err("worktree already has an active flow".to_owned());
@@ -7770,7 +8084,7 @@ impl FlowRegistry {
                 review.head_sha()
             ));
         }
-        let (run, effects) = FlowRun::start_review(worktree, policy, harness, review)?;
+        let (run, effects) = FlowRun::start_review(worktree, policy, harness, review, skills)?;
         self.flows.insert(worktree, run);
         assert!(self.flows.len() <= FLOWS_MAX);
         assert_eq!(self.validate_active_reviews(), Ok(()));
@@ -12237,12 +12551,17 @@ mod tests {
         let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr.clone(), head_sha);
+        let default_skills = default_review_skills();
+        let illegal =
+            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
+        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
 
         let (mut run, effects) = FlowRun::start_review(
             wt(1),
             FlowPolicy::default_policy(),
             FlowHarness::ClaudeCode,
             ctx.clone(),
+            &default_skills,
         )
         .unwrap();
         assert_eq!(run.flow_name.as_str(), FLOW_NAME_REVIEW);
@@ -12254,11 +12573,11 @@ mod tests {
             [FlowEffect::OpenUnattendedStage {
                 view_name,
                 stage: UnattendedStage::Review {
-                    stage: ReviewStage::Audit(ReviewArtifact::IllegalStates),
+                    stage: ReviewStage::Audit(artifact),
                     ..
                 },
                 ..
-            }] if view_name == "illegal-states"
+            }] if view_name == "illegal-states" && *artifact == illegal
         ));
         assert_eq!(run.summary().badge, "1/3 illegal-states");
 
@@ -12273,7 +12592,7 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(ReviewArtifact::IllegalStates),
+                stage: ReviewStage::Audit(illegal.clone()),
             }]
         );
 
@@ -12283,16 +12602,16 @@ mod tests {
             [FlowEffect::OpenUnattendedStage {
                 view_name,
                 stage: UnattendedStage::Review {
-                    stage: ReviewStage::Audit(ReviewArtifact::ThermoNuclear),
-                    inputs,
+                    stage: ReviewStage::Audit(artifact),
+                    audits,
                     ..
                 },
                 replaces: Some(replaced),
                 ..
             }] if view_name == "thermo-nuclear"
+                && *artifact == thermo
                 && *replaced == view(10)
-                && inputs.illegal_states == AuditOutcome::Produced
-                && inputs.thermo_nuclear == AuditOutcome::Pending
+                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Pending)]
         ));
         assert_eq!(run.summary().badge, "2/3 thermo-nuclear");
 
@@ -12307,7 +12626,7 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(ReviewArtifact::ThermoNuclear),
+                stage: ReviewStage::Audit(thermo.clone()),
             }]
         );
 
@@ -12318,15 +12637,14 @@ mod tests {
                 view_name,
                 stage: UnattendedStage::Review {
                     stage: ReviewStage::Triage,
-                    inputs,
+                    audits,
                     ..
                 },
                 replaces: Some(replaced),
                 ..
             }] if view_name == "triage"
                 && *replaced == view(11)
-                && inputs.illegal_states == AuditOutcome::Produced
-                && inputs.thermo_nuclear == AuditOutcome::Produced
+                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Produced)]
         ));
         assert_eq!(run.summary().badge, "3/3 triage");
 
@@ -12392,11 +12710,16 @@ mod tests {
         let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr, head_sha);
+        let default_skills = default_review_skills();
+        let illegal =
+            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
+        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
         let (mut run, _) = FlowRun::start_review(
             wt(1),
             FlowPolicy::default_policy(),
             FlowHarness::ClaudeCode,
             ctx.clone(),
+            &default_skills,
         )
         .unwrap();
 
@@ -12407,36 +12730,44 @@ mod tests {
             effect,
             FlowEffect::ClearReviewArtifact {
                 review,
-                artifact: ReviewArtifact::IllegalStates,
+                artifact,
                 ..
-            } if *review == ctx
+            } if *review == ctx && *artifact == illegal
         )));
         assert!(skipped.iter().any(|effect| matches!(
             effect,
             FlowEffect::OpenUnattendedStage {
                 stage: UnattendedStage::Review {
-                    stage: ReviewStage::Audit(ReviewArtifact::ThermoNuclear),
-                    inputs,
+                    stage: ReviewStage::Audit(artifact),
+                    audits,
                     ..
                 },
                 ..
-            } if inputs.illegal_states == AuditOutcome::Skipped
+            } if *artifact == thermo
+                && audits == &[(illegal.clone(), AuditOutcome::Skipped), (thermo.clone(), AuditOutcome::Pending)]
         )));
     }
 
     #[test]
     fn review_validation_rejects_illegal_states_and_concurrent_same_head() {
-        let mut bad_triage_order = review_stages();
+        let default_skills = default_review_skills();
+        let mut bad_triage_order = review_stages(&default_skills);
         bad_triage_order.swap(0, 2);
         assert!(validate_run_stages(FLOW_NAME_REVIEW, &bad_triage_order, true).is_err());
 
-        let mut missing_triage = review_stages();
+        let mut missing_triage = review_stages(&default_skills);
         missing_triage.pop();
         assert!(validate_run_stages(FLOW_NAME_REVIEW, &missing_triage, true).is_err());
 
-        let mut duplicate_audit = review_stages();
+        let mut duplicate_audit = review_stages(&default_skills);
         duplicate_audit[1] = duplicate_audit[0].clone();
         assert!(validate_run_stages(FLOW_NAME_REVIEW, &duplicate_audit, true).is_err());
+
+        let triage_only = vec![RunStage {
+            label: FlowLabel::parse("stage label", "triage").unwrap(),
+            kind: RunStageKind::Review(ReviewStage::Triage),
+        }];
+        assert!(validate_run_stages(FLOW_NAME_REVIEW, &triage_only, true).is_err());
 
         let non_github = serde_json::json!({
             "pr": "https://ghe.example.com/acme/widget/pull/42",
@@ -12452,6 +12783,7 @@ mod tests {
             FlowPolicy::default_policy(),
             FlowHarness::ClaudeCode,
             review.clone(),
+            &default_skills,
         )
         .unwrap();
         review_run.phase = FlowPhase::Done(FlowDone::ReadyToMerge);
@@ -12494,6 +12826,7 @@ mod tests {
                 FlowPolicy::default_policy(),
                 FlowHarness::ClaudeCode,
                 review.clone(),
+                &default_skills,
             )
             .unwrap();
         assert!(
@@ -12503,9 +12836,122 @@ mod tests {
                     FlowPolicy::default_policy(),
                     FlowHarness::ClaudeCode,
                     review,
+                    &default_skills,
                 )
                 .is_err(),
             "two worktrees cannot concurrently review the same PR head"
+        );
+    }
+
+    #[test]
+    fn flow_spec_with_review_skills_replaces_or_skips_review_stage() {
+        let skill = |raw: &str| SkillName::parse(raw).unwrap();
+        let default = FlowSpec::default_spec();
+        assert_eq!(
+            default.default_review_skills(),
+            vec![
+                skill("thermo-nuclear-review"),
+                skill("tigerstyle"),
+                skill("make-illegal-states-unrepresentable"),
+            ]
+        );
+
+        let unchanged = default
+            .with_review_skills(&ShipReviewSkills::Default)
+            .unwrap();
+        assert_eq!(unchanged, default);
+
+        let skipped = default.with_review_skills(&ShipReviewSkills::Skip).unwrap();
+        assert_eq!(skipped.stages.len(), 2);
+        assert_eq!(skipped.stages[0].kind, StageKind::Implement);
+        assert_eq!(skipped.stages[1].kind, StageKind::Land);
+
+        let one = default
+            .with_review_skills(&ShipReviewSkills::Selected(ReviewSkills::single(skill(
+                "tigerstyle",
+            ))))
+            .unwrap();
+        assert_eq!(one.stages.len(), 3);
+        assert_eq!(one.stages[1].label, "tigerstyle");
+        assert_eq!(
+            one.stages[1].kind,
+            StageKind::ReviewSkill(ReviewSkills::single(skill("tigerstyle")))
+        );
+
+        let two_skills = ReviewSkills::parse(skill("tigerstyle"), vec![skill("simplify")]).unwrap();
+        let two = default
+            .with_review_skills(&ShipReviewSkills::Selected(two_skills.clone()))
+            .unwrap();
+        assert_eq!(two.stages.len(), 3);
+        assert_eq!(two.stages[1].label, "review");
+        assert_eq!(two.stages[1].kind, StageKind::ReviewSkill(two_skills));
+
+        assert!(SkillName::parse("a,b").is_err());
+        assert!(SkillName::parse("a,").is_err());
+
+        let three_review = ReviewSkills::from_list(vec![
+            skill("make-illegal-states-unrepresentable"),
+            skill("thermo-nuclear-review"),
+            skill("tigerstyle"),
+        ])
+        .unwrap();
+        let stages = review_stages(&three_review);
+        assert_eq!(stages.len(), 4);
+        assert_eq!(stages[0].label.as_str(), "illegal-states");
+        assert_eq!(stages[1].label.as_str(), "thermo-nuclear");
+        assert_eq!(stages[2].label.as_str(), "tigerstyle");
+        assert_eq!(stages[3].label.as_str(), "triage");
+
+        let legacy_outcomes: ReviewAuditOutcomes = serde_json::from_value(serde_json::json!({
+            "illegal_states": "Produced",
+            "thermo_nuclear": "Skipped",
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_outcomes.get(&ReviewArtifact::new(skill(
+                "make-illegal-states-unrepresentable"
+            ))),
+            AuditOutcome::Produced
+        );
+        assert_eq!(
+            legacy_outcomes.get(&ReviewArtifact::new(skill("thermo-nuclear-review"))),
+            AuditOutcome::Skipped
+        );
+
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": { "bad skill": "Produced" }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": "corrupt"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": {},
+                "extra": true
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "illegal_states": "Produced",
+                "extra": true
+            }))
+            .is_err()
+        );
+        let too_many: BTreeMap<String, &str> = (0..=STAGE_SKILLS_MAX)
+            .map(|i| (format!("skill-{i}"), "Produced"))
+            .collect();
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": too_many
+            }))
+            .is_err()
         );
     }
 

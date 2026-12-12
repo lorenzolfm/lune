@@ -16507,6 +16507,7 @@ mod tests {
                 FlowStart::Ship {
                     mode: lune_domain::flows::FlowMode::Unattended,
                     prompt: None,
+                    skills: lune_domain::flows::ShipReviewSkills::Default,
                 },
             );
             app.control_flow(Machine::Local, worktree, FlowControl::Pause);

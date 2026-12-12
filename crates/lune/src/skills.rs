@@ -270,6 +270,17 @@ impl Search {
         self.state = State::Finding { ask, agent };
     }
 
+    #[must_use]
+    pub fn expects(&self, ask: AskId, agent: Harness) -> bool {
+        matches!(
+            self.state,
+            State::Finding {
+                ask: expected_ask,
+                agent: expected_agent,
+            } if expected_ask == ask && expected_agent == agent
+        )
+    }
+
     pub fn fill(&mut self, ask: AskId, agent: Harness, skills: Result<Vec<Skill>, String>) -> bool {
         let State::Finding {
             ask: expected_ask,

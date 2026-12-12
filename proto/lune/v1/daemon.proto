@@ -1772,6 +1772,14 @@ message FlowPastStep {
   string session_id = 2;
 }
 
+message ReviewSkillSelection {
+  repeated string skills = 1;
+}
+
+message FlowDefaults {
+  repeated string ship_review_skills = 1;
+}
+
 message StartFlowRequest {
   On on = 1;
   fixed64 worktree = 2;
@@ -1782,6 +1790,7 @@ message StartFlowRequest {
     string implement_prompt = 6;
     google.protobuf.Empty pull_request = 7;
   }
+  optional ReviewSkillSelection review_skills = 8;
 }
 
 message StartReviewFlowRequest {
@@ -1790,6 +1799,7 @@ message StartReviewFlowRequest {
   Harness harness = 3;
   string pr_url = 4;
   optional string expected_head_sha = 5;
+  optional ReviewSkillSelection review_skills = 6;
 }
 
 message ControlFlowRequest {
@@ -1834,6 +1844,7 @@ message ListFlowsResponse {
   repeated FlowSummary flows = 1;
   repeated string defined_flows = 2;
   repeated string config_warnings = 3;
+  optional FlowDefaults flow_defaults = 4;
 }
 
 message HardwareRequest {

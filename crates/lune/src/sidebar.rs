@@ -19832,7 +19832,7 @@ mod tests {
         let work = Work::parse(page, None).expect("a pull request's link");
         let harness = FlowHarness::of(picked.kept_harness()).unwrap();
         let pull = |sidebar: &mut Sidebar| {
-            sidebar.pull_in_menu(context.clone(), work.clone(), Pulls::Review(harness))
+            sidebar.pull_in_menu(context.clone(), work.clone(), Pulls::review(harness, None))
         };
         assert_eq!(pull(&mut picked), keyed);
         assert_eq!(
