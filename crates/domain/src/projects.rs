@@ -1251,6 +1251,12 @@ pub enum Closing {
     Project(ProjectId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseTarget {
+    Terminal(TerminalKey),
+    NonTerminal(ViewId),
+}
+
 #[derive(Debug)]
 pub enum Ask {
     Change(Change),
@@ -1267,7 +1273,7 @@ pub enum Ask {
         worktree: WorktreeId,
         from: TerminalKey,
     },
-    CloseView(TerminalKey),
+    CloseView(CloseTarget),
     ReviveView,
     SleepView(ViewId),
     WakeView(ViewId),
@@ -1418,11 +1424,21 @@ impl Ask {
                 let from = TerminalKey::of(&from).map_err(field("from"))?;
                 return Ok(Ask::Bring { worktree, from });
             }
-            Asked::CloseView(asked::CloseView { terminal }) => {
-                let terminal = terminal.ok_or("close_view: it names no terminal")?;
-                return TerminalKey::of(&terminal)
-                    .map_err(field("terminal"))
-                    .map(Ask::CloseView);
+            Asked::CloseView(asked::CloseView { terminal, view }) => {
+                return match (terminal, view) {
+                    (Some(terminal), None) => TerminalKey::of(&terminal)
+                        .map_err(field("terminal"))
+                        .map(CloseTarget::Terminal)
+                        .map(Ask::CloseView),
+                    (None, Some(view)) => id("view", view)
+                        .map(ViewId)
+                        .map(CloseTarget::NonTerminal)
+                        .map(Ask::CloseView),
+                    (Some(_), Some(_)) => {
+                        Err("close_view: it names both a terminal and a view".to_owned())
+                    }
+                    (None, None) => Err("close_view: it names no view".to_owned()),
+                };
             }
             Asked::RenameTerminal(asked::RenameTerminal { terminal, to }) => {
                 Change::RenameTerminal {
@@ -1762,8 +1778,8 @@ impl Projects {
             }
             Change::ReorderTerminals { worktree, seen, .. } => {
                 let (_, worktree) = self.find(*worktree)?;
-                let terminals = worktree.layout().terminals().map(|it| it.id().view());
-                stale(terminals, seen, "terminals")
+                let views = worktree.layout().views().map(layout::Leaf::id);
+                stale(views, seen, "views")
             }
             _ => None,
         }
@@ -4250,67 +4266,75 @@ mod tests {
             terminals: terminals.to_vec(),
         };
 
-        (projects, _) = change(&projects, reorder(&[one, two, three], &[one, three, two])).unwrap();
+        (projects, _) = change(
+            &projects,
+            reorder(&[one, two, three, welcome], &[one, three, two, welcome]),
+        )
+        .unwrap();
         assert_eq!(
             tabs(&projects),
             [vec![one], vec![three, two], vec![welcome]],
-            "terminals reordered in one tab trade panes"
+            "views reordered in one tab trade panes"
         );
         assert_eq!(
             layout(&projects, main).full(),
             Some(three),
-            "and a tab that holds the same terminals stays filled"
+            "and a tab that holds the same views stays filled"
         );
 
-        (projects, _) = change(&projects, reorder(&[one, three, two], &[three, one, two])).unwrap();
+        (projects, _) = change(
+            &projects,
+            reorder(&[one, three, two, welcome], &[three, welcome, one, two]),
+        )
+        .unwrap();
         assert_eq!(
             tabs(&projects),
-            [vec![three], vec![one, two], vec![welcome]],
-            "a terminal moved past a tab's edge trades tabs, and the welcome keeps its slot"
+            [vec![three], vec![welcome, one], vec![two]],
+            "any view moved past a tab's edge trades tabs, welcome included"
         );
         let laid = layout(&projects, main).laid().unwrap();
         assert_eq!(
             laid.last_focus(),
             three,
-            "the terminal shown stays shown in its new tab"
+            "the view shown stays shown in its new tab"
         );
         assert_eq!(laid.active(), 0);
         let split = laid.tab_of(one).unwrap();
         assert_eq!(
             split.full(),
             None,
-            "a tab whose terminals change is filled by none"
+            "a tab whose views change is filled by none"
         );
         assert_eq!(
             split.focus(),
-            one,
-            "and focuses the terminal in its focus's slot"
+            welcome,
+            "and focuses the view in its focus's slot"
         );
 
         let is_stale = |it| matches!(it, Err(Refused::Stale(why)) if why.contains("since"));
-        for seen in [vec![one, three, two], vec![three, one], vec![]] {
+        for seen in [
+            vec![one, three, two, welcome],
+            vec![three, welcome, one],
+            vec![],
+        ] {
             assert!(is_stale(refused(
                 &projects,
-                reorder(&seen, &[one, two, three])
+                reorder(&seen, &[one, two, three, welcome])
             )));
         }
         let gone = ViewId::of(99).unwrap();
         for wanted in [
             vec![one, two],
-            vec![one, two, two],
-            vec![one, two, three, gone],
+            vec![one, two, two, welcome],
+            vec![one, two, three, welcome, gone],
         ] {
-            let unlike = change(&projects, reorder(&[three, one, two], &wanted)).unwrap_err();
+            let unlike =
+                change(&projects, reorder(&[three, welcome, one, two], &wanted)).unwrap_err();
             assert!(
-                unlike.contains("asked for are not the terminals laid"),
+                unlike.contains("asked for are not the views laid"),
                 "{unlike}"
             );
         }
-        let with_welcome = change(
-            &projects,
-            reorder(&[three, one, two], &[welcome, three, one]),
-        );
-        assert!(with_welcome.is_err(), "a welcome is no terminal to reorder");
         let nowhere = Change::ReorderTerminals {
             worktree: WorktreeId::of(99).unwrap(),
             seen: vec![],
@@ -4319,7 +4343,7 @@ mod tests {
         assert!(change(&projects, nowhere).is_err());
         assert_eq!(
             tabs(&projects),
-            [vec![three], vec![one, two], vec![welcome]],
+            [vec![three], vec![welcome, one], vec![two]],
             "a reorder refused moves nothing"
         );
     }
@@ -5421,7 +5445,7 @@ mod tests {
     }
 
     #[test]
-    fn close_view_parses_its_terminal_and_refuses_none() {
+    fn close_view_parses_its_terminal_or_view_and_refuses_neither_or_both() {
         use api::change_projects_request::{Change as Asked, CloseView};
 
         let key = api::TerminalKey {
@@ -5430,18 +5454,48 @@ mod tests {
         };
         let terminal = Asked::CloseView(CloseView {
             terminal: Some(key),
+            view: None,
         });
         let ask = Ask::of_api(terminal, |_| panic!("spot must not run")).unwrap();
         assert!(matches!(
             ask,
-            Ask::CloseView(k) if k == TerminalKey::of(&key).unwrap()
+            Ask::CloseView(CloseTarget::Terminal(k)) if k == TerminalKey::of(&key).unwrap()
         ));
 
-        let missing = Asked::CloseView(CloseView { terminal: None });
+        let by_view = Asked::CloseView(CloseView {
+            terminal: None,
+            view: Some(9),
+        });
+        let ask = Ask::of_api(by_view, |_| panic!("spot must not run")).unwrap();
+        assert!(matches!(
+            ask,
+            Ask::CloseView(CloseTarget::NonTerminal(v)) if v == ViewId::of(9).unwrap()
+        ));
+
+        let both = Asked::CloseView(CloseView {
+            terminal: Some(key),
+            view: Some(9),
+        });
+        assert!(
+            Ask::of_api(both, |_| panic!("spot must not run"))
+                .unwrap_err()
+                .contains("both")
+        );
+
+        let zero = Asked::CloseView(CloseView {
+            terminal: None,
+            view: Some(0),
+        });
+        assert!(Ask::of_api(zero, |_| panic!("spot must not run")).is_err());
+
+        let missing = Asked::CloseView(CloseView {
+            terminal: None,
+            view: None,
+        });
         assert!(
             Ask::of_api(missing, |_| panic!("spot must not run"))
                 .unwrap_err()
-                .contains("names no terminal")
+                .contains("names no view")
         );
     }
 

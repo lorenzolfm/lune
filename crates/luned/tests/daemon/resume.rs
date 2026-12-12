@@ -1345,6 +1345,7 @@ fn revive_view_resumes_a_closed_trusted_agent_session() {
         &owned.host,
         Change::CloseView(CloseView {
             terminal: Some(key),
+            view: None,
         }),
     )
     .unwrap();

@@ -7,9 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
+use lune_domain::projects::layout::Leaf as _;
 use lune_domain::projects::{
     Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen, Stage,
-    Subfolder, Tab, Terminal, VIEWS_MAX, ViewId, WORKTREES_MAX, Worktree, WorktreeId, WorktreeRef,
+    Subfolder, Tab, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, Worktree, WorktreeId,
+    WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
@@ -1588,6 +1590,32 @@ impl Known {
             let terminals = self.built_terminals(worktree);
             let layout = worktree.layout();
             let tabs = layout.tabs().iter().map(Tab::to_listed).collect();
+            let listed_views: Vec<api::ListedView> = layout
+                .views()
+                .map(|view| {
+                    let kind = match view {
+                        View::Terminal(_) => api::listed_view::Kind::Terminal(()),
+                        View::Welcome(_) => api::listed_view::Kind::Welcome(()),
+                        View::Review(_) => api::listed_view::Kind::Review(()),
+                    };
+                    api::ListedView {
+                        id: view.id().get(),
+                        kind: Some(kind),
+                    }
+                })
+                .collect();
+            assert!(
+                listed_views.len() <= LAYOUT_VIEWS_MAX,
+                "a worktree layout holds at most {LAYOUT_VIEWS_MAX} views"
+            );
+            assert!(
+                listed_views
+                    .iter()
+                    .filter(|view| matches!(view.kind, Some(api::listed_view::Kind::Terminal(()))))
+                    .map(|view| view.id)
+                    .eq(terminals.iter().map(|terminal| terminal.id)),
+                "listed terminal views match terminals in order"
+            );
             api::Worktree {
                 id: worktree.id().get(),
                 name: renamed.unwrap_or(given).to_owned(),
@@ -1597,6 +1625,7 @@ impl Known {
                 terminals,
                 used_at: worktree.used().map(|used| used.time().into()),
                 tabs,
+                listed_views,
                 flow: self.flows.get(&worktree.id()).cloned(),
             }
         };

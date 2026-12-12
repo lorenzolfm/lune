@@ -3929,6 +3929,11 @@ impl Picker {
                 let named = in_project(project, &worktree.name);
                 format!("{named} · sleeping {}", view.get())
             }
+            Focus::NonTerminal { worktree, kind, .. } => {
+                let project = worktree.place.project.listed().name();
+                let named = in_project(project, &worktree.name);
+                format!("{named} · {}", kind.label())
+            }
             Focus::Worktree { worktree, .. } => {
                 in_project(worktree.place.project.listed().name(), &worktree.name)
             }

@@ -1222,6 +1222,114 @@ fn a_review_view_opens_in_its_own_tab_persists_and_reads_the_worktree_diff() {
 }
 
 #[test]
+fn a_review_view_is_listed_reordered_and_closed_through_change_projects() {
+    use luned::api::listed_view::Kind;
+
+    let owned = Owned::new();
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::new(&owned, worktree, 120, 30);
+    let terminal = shown.open();
+    shown.ask(Event::Review(()));
+    let reviews = |view: &View| matches!(view.found, Some(Found::Review(())));
+    let laid = shown.until("a review view", |laid| laid.views.len() == 2);
+    let review = laid
+        .views
+        .iter()
+        .find(|view| reviews(view))
+        .expect("a review")
+        .id;
+
+    let listed = || {
+        projects_of(&owned)
+            .into_iter()
+            .flat_map(|project| project.worktrees().unwrap_or_default().to_vec())
+            .find(|wt| wt.id == worktree)
+            .map(|wt| {
+                wt.listed_views
+                    .into_iter()
+                    .map(|lv| (lv.id, lv.kind))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    eventually(
+        "watch lists both terminal and review in layout order",
+        || {
+            let views = listed();
+            (views
+                == [
+                    (terminal, Some(Kind::Terminal(()))),
+                    (review, Some(Kind::Review(()))),
+                ])
+            .then_some(())
+        },
+    );
+
+    asked(
+        &owned.host,
+        Change::ReorderTerminals(ReorderTerminals {
+            worktree,
+            seen: vec![terminal, review],
+            terminals: vec![review, terminal],
+        }),
+    )
+    .unwrap();
+    eventually("watch lists review before terminal after reorder", || {
+        let views = listed();
+        (views
+            == [
+                (review, Some(Kind::Review(()))),
+                (terminal, Some(Kind::Terminal(()))),
+            ])
+        .then_some(())
+    });
+
+    let terminal_refused = asked(
+        &owned.host,
+        Change::CloseView(CloseView {
+            terminal: None,
+            view: Some(terminal),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        terminal_refused.code(),
+        Code::InvalidArgument,
+        "CloseView.view refuses to close a terminal without its TerminalKey: {terminal_refused:?}"
+    );
+
+    asked(
+        &owned.host,
+        Change::CloseView(CloseView {
+            terminal: None,
+            view: Some(review),
+        }),
+    )
+    .unwrap();
+    let laid = shown.until("review closed through ChangeProjects", |laid| {
+        laid.views.len() == 1
+    });
+    assert_eq!(
+        (laid.views[0].id, focused_of(&laid)),
+        (terminal, Some(terminal))
+    );
+    eventually("watch drops the closed review view", || {
+        (listed() == [(terminal, Some(Kind::Terminal(())))]).then_some(())
+    });
+
+    let missing = asked(
+        &owned.host,
+        Change::CloseView(CloseView {
+            terminal: None,
+            view: Some(review),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound, "{missing:?}");
+}
+
+#[test]
 fn a_worktree_stays_when_its_layout_s_last_terminal_closes_and_the_mux_takes_the_next() {
     let owned = Owned::new();
     let staying = worktree_in_home(&owned);
@@ -1781,8 +1889,12 @@ fn a_view_closes_by_its_terminal_s_whole_key_and_the_last_takes_its_worktree() {
     let [stays] = beside.terminals()[..] else {
         panic!("the other holds its first alone")
     };
-    let close =
-        |terminal: Option<luned::api::TerminalKey>| Change::CloseView(CloseView { terminal });
+    let close = |terminal: Option<luned::api::TerminalKey>| {
+        Change::CloseView(CloseView {
+            terminal,
+            view: None,
+        })
+    };
 
     let mut before = second_key;
     before
@@ -1979,6 +2091,7 @@ fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
         let close = match closing {
             "view" => Change::CloseView(CloseView {
                 terminal: Some(key),
+                view: None,
             }),
             "worktree" => Change::CloseWorktree(CloseWorktree {
                 worktree,
@@ -4034,6 +4147,7 @@ fn revive_view_reopens_closed_views_in_lifo_order_preserving_kind_name_and_cwd()
         &owned.host,
         Change::CloseView(CloseView {
             terminal: Some(terminal_key),
+            view: None,
         }),
     )
     .unwrap();
