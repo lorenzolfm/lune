@@ -140,11 +140,51 @@ pub struct Worktree {
     pub name: Said,
     pub folder: Dir,
     pub tab: u32,
-    pub terminals: Vec<Terminal>,
+    pub views: Vec<View>,
     pub used: Option<Used>,
     pub seen: Seen,
     pub arranged: Option<Grouped>,
     pub flow: Option<Box<FlowRow>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NonTerminalKind {
+    Welcome,
+    Review,
+}
+
+impl NonTerminalKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            NonTerminalKind::Welcome => "Welcome",
+            NonTerminalKind::Review => "Diff",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum View {
+    Terminal(Terminal),
+    NonTerminal { id: ViewId, kind: NonTerminalKind },
+}
+
+impl View {
+    #[must_use]
+    pub fn id(&self) -> ViewId {
+        match self {
+            View::Terminal(terminal) => terminal.id,
+            View::NonTerminal { id, .. } => *id,
+        }
+    }
+
+    #[must_use]
+    pub fn terminal(&self) -> Option<&Terminal> {
+        match self {
+            View::Terminal(terminal) => Some(terminal),
+            View::NonTerminal { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,9 +287,18 @@ impl Terminal {
 }
 
 impl Worktree {
+    pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
+        self.views.iter().filter_map(View::terminal)
+    }
+
     #[must_use]
     pub fn terminal(&self, view: ViewId) -> Option<&Terminal> {
-        self.terminals.iter().find(|it| it.id == view)
+        self.terminals().find(|it| it.id == view)
+    }
+
+    #[must_use]
+    pub fn view(&self, view: ViewId) -> Option<&View> {
+        self.views.iter().find(|it| it.id() == view)
     }
 }
 
@@ -268,23 +317,20 @@ impl Project {
 
     #[must_use]
     pub fn terminal_key(&self, view: ViewId) -> Option<TerminalKey> {
-        let mut held = self.worktrees().iter().flat_map(|it| &it.terminals);
+        let mut held = self.worktrees().iter().flat_map(Worktree::terminals);
         held.find(|it| it.id == view)?.key()
     }
 
     #[must_use]
     pub fn first_keyed(&self) -> Option<TerminalKey> {
-        let mut held = self.worktrees().iter().flat_map(|it| &it.terminals);
+        let mut held = self.worktrees().iter().flat_map(Worktree::terminals);
         held.find_map(Terminal::key)
     }
 
     #[must_use]
     pub fn view_of(&self, terminal: TerminalKey) -> Option<(WorktreeId, ViewId)> {
         self.worktrees().iter().find_map(|worktree| {
-            let held = worktree
-                .terminals
-                .iter()
-                .find(|it| it.key() == Some(terminal))?;
+            let held = worktree.terminals().find(|it| it.key() == Some(terminal))?;
             Some((worktree.id, held.id))
         })
     }
@@ -304,14 +350,18 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
             ));
         }
         for row in worktrees {
-            if row.terminals.len() > LAYOUT_VIEWS_MAX {
+            let row_views = if row.listed_views.is_empty() {
+                row.terminals.len()
+            } else {
+                row.listed_views.len()
+            };
+            if row_views > LAYOUT_VIEWS_MAX {
                 return Err(format!(
-                    "worktree {} holds {} terminals, over the {LAYOUT_VIEWS_MAX} a layout holds",
-                    row.name,
-                    row.terminals.len()
+                    "worktree {} holds {row_views} views, over the {LAYOUT_VIEWS_MAX} a layout holds",
+                    row.name
                 ));
             }
-            view_count = view_count.saturating_add(row.terminals.len());
+            view_count = view_count.saturating_add(row_views);
             if view_count > VIEWS_MAX {
                 return Err(format!(
                     "they hold {view_count} views, over the {VIEWS_MAX} kept"
@@ -329,7 +379,7 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
         worktree_count,
         "parsed worktrees match the counted bound"
     );
-    let views: usize = worktrees.iter().map(|it| it.terminals.len()).sum();
+    let views: usize = worktrees.iter().map(|it| it.views.len()).sum();
     assert_eq!(views, view_count, "parsed views match the counted bound");
     let mut seen_projects = BTreeSet::new();
     let mut seen_worktrees = BTreeSet::new();
@@ -342,9 +392,9 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
             if !seen_worktrees.insert(worktree.id) {
                 return Err(format!("two worktrees share id {}", worktree.id));
             }
-            for terminal in &worktree.terminals {
-                if !seen_views.insert(terminal.id) {
-                    return Err(format!("two views have id {}", terminal.id));
+            for view in &worktree.views {
+                if !seen_views.insert(view.id()) {
+                    return Err(format!("two views have id {}", view.id()));
                 }
             }
         }
@@ -363,7 +413,7 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
     let mut keyed = BTreeSet::new();
     for key in worktrees
         .iter()
-        .flat_map(|it| &it.terminals)
+        .flat_map(|it| it.terminals())
         .filter_map(Terminal::key)
     {
         if !keyed.insert(key) {
@@ -484,38 +534,91 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
     Ok(Terminal { id, cwd, found })
 }
 
-fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, String> {
-    assert!(
-        worktree.terminals.len() <= LAYOUT_VIEWS_MAX,
-        "a layout holds at most {LAYOUT_VIEWS_MAX} terminals"
+fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, String> {
+    let mut view_ids = BTreeSet::new();
+    let views = if worktree.listed_views.is_empty() {
+        assert!(
+            worktree.terminals.len() <= LAYOUT_VIEWS_MAX,
+            "a layout holds at most {LAYOUT_VIEWS_MAX} views"
+        );
+        let mut views = Vec::with_capacity(worktree.terminals.len());
+        for terminal in &worktree.terminals {
+            let parsed = parse_terminal(terminal, named)?;
+            if !view_ids.insert(parsed.id) {
+                return Err(format!(
+                    "worktree {named} has two views with id {}",
+                    parsed.id
+                ));
+            }
+            views.push(View::Terminal(parsed));
+        }
+        views
+    } else {
+        assert!(
+            worktree.listed_views.len() <= LAYOUT_VIEWS_MAX,
+            "a layout holds at most {LAYOUT_VIEWS_MAX} views"
+        );
+        let mut views = Vec::with_capacity(worktree.listed_views.len());
+        let mut terminals = worktree.terminals.iter();
+        for listed_view in &worktree.listed_views {
+            let id = ViewId::of(listed_view.id)
+                .ok_or_else(|| format!("a view of worktree {named} has id 0"))?;
+            let parsed = match listed_view.kind {
+                Some(api::listed_view::Kind::Terminal(())) => {
+                    let terminal = terminals.next().ok_or_else(|| {
+                        format!("worktree {named} lists terminal {id} missing from terminals")
+                    })?;
+                    let parsed = parse_terminal(terminal, named)?;
+                    if parsed.id != id {
+                        return Err(format!(
+                            "worktree {named} lists terminal {id} where terminals has {}",
+                            parsed.id
+                        ));
+                    }
+                    View::Terminal(parsed)
+                }
+                Some(api::listed_view::Kind::Welcome(())) => View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Welcome,
+                },
+                Some(api::listed_view::Kind::Review(())) => View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Review,
+                },
+                None => {
+                    return Err(format!("view {id} of worktree {named} says no view kind"));
+                }
+            };
+            if !view_ids.insert(parsed.id()) {
+                return Err(format!(
+                    "worktree {named} has two views with id {}",
+                    parsed.id()
+                ));
+            }
+            views.push(parsed);
+        }
+        if terminals.next().is_some() {
+            return Err(format!(
+                "worktree {named} has terminals unlisted in listed_views"
+            ));
+        }
+        views
+    };
+    assert_eq!(
+        view_ids.len(),
+        views.len(),
+        "every view in a worktree has a distinct id"
     );
+    Ok(views)
+}
+
+fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, String> {
     let id = WorktreeId::of(worktree.id);
     let id = id.ok_or_else(|| format!("worktree {} of project {of} has id 0", worktree.name))?;
     let name = Said::new(worktree.name.clone())
         .ok_or_else(|| format!("worktree {id} of project {of} has an empty name"))?;
     let named = name.as_str();
-    let mut terminals = Vec::with_capacity(worktree.terminals.len());
-    let mut view_ids = BTreeSet::new();
-    for terminal in &worktree.terminals {
-        let parsed = parse_terminal(terminal, named)?;
-        if !view_ids.insert(parsed.id) {
-            return Err(format!(
-                "worktree {named} has two views with id {}",
-                parsed.id
-            ));
-        }
-        terminals.push(parsed);
-    }
-    assert_eq!(
-        terminals.len(),
-        worktree.terminals.len(),
-        "every terminal said is read"
-    );
-    assert_eq!(
-        view_ids.len(),
-        terminals.len(),
-        "every view in a worktree has a distinct id"
-    );
+    let views = parse_views(worktree, named)?;
     let folder = Dir::parse(&worktree.folder);
     let folder = folder.map_err(|why| format!("worktree {named}'s folder: {why}"))?;
     let used = worktree.used_at.map(Used::of_api).transpose();
@@ -535,7 +638,7 @@ fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, St
         name,
         folder,
         tab,
-        terminals,
+        views,
         used,
         seen,
         arranged,
@@ -885,7 +988,7 @@ mod tests {
             },
         ];
         let project = read(&typed).unwrap();
-        let terminals: Vec<&Terminal> = project.worktrees()[0].terminals.iter().collect();
+        let terminals: Vec<&Terminal> = project.worktrees()[0].terminals().collect();
         assert!(matches!(
             &terminals[0].found,
             Found::Running {
@@ -1426,5 +1529,111 @@ mod tests {
             }),
         });
         assert!(read(&valid).is_ok());
+    }
+
+    #[test]
+    fn listed_views_preserves_layout_order_for_terminals_and_non_terminals_and_refuses_mismatches()
+    {
+        use api::listed_view::Kind;
+
+        let lv = |id: u64, kind: Option<Kind>| api::ListedView { id, kind };
+        let mut mixed = kept();
+        rows(&mut mixed)[0].listed_views = vec![
+            lv(21, Some(Kind::Terminal(()))),
+            lv(90, Some(Kind::Review(()))),
+            lv(91, Some(Kind::Welcome(()))),
+            lv(22, Some(Kind::Terminal(()))),
+        ];
+        let project = read(&mixed).unwrap();
+        let wt = &project.worktrees()[0];
+        let summary: Vec<(u64, &str)> = wt
+            .views
+            .iter()
+            .map(|view| match view {
+                View::Terminal(t) => (t.id.get(), "terminal"),
+                View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Review,
+                } => (id.get(), "review"),
+                View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Welcome,
+                } => (id.get(), "welcome"),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (21, "terminal"),
+                (90, "review"),
+                (91, "welcome"),
+                (22, "terminal"),
+            ]
+        );
+        let terminal_ids: Vec<u64> = wt.terminals().map(|t| t.id.get()).collect();
+        assert_eq!(terminal_ids, [21, 22]);
+
+        let mut zero_id = kept();
+        rows(&mut zero_id)[0].listed_views = vec![lv(0, Some(Kind::Review(())))];
+        assert!(read(&zero_id).unwrap_err().contains("has id 0"));
+
+        let mut missing_kind = kept();
+        rows(&mut missing_kind)[0].listed_views = vec![lv(90, None)];
+        assert!(read(&missing_kind).unwrap_err().contains("no view kind"));
+
+        let mut wrong_terminal_id = kept();
+        rows(&mut wrong_terminal_id)[0].listed_views = vec![
+            lv(22, Some(Kind::Terminal(()))),
+            lv(21, Some(Kind::Terminal(()))),
+        ];
+        assert!(
+            read(&wrong_terminal_id)
+                .unwrap_err()
+                .contains("where terminals has")
+        );
+
+        let mut extra_terminal_listed = kept();
+        rows(&mut extra_terminal_listed)[0].listed_views = vec![
+            lv(21, Some(Kind::Terminal(()))),
+            lv(22, Some(Kind::Terminal(()))),
+            lv(29, Some(Kind::Terminal(()))),
+        ];
+        assert!(
+            read(&extra_terminal_listed)
+                .unwrap_err()
+                .contains("missing from terminals")
+        );
+
+        let mut unlisted_terminal = kept();
+        rows(&mut unlisted_terminal)[0].listed_views = vec![lv(21, Some(Kind::Terminal(())))];
+        assert!(
+            read(&unlisted_terminal)
+                .unwrap_err()
+                .contains("unlisted in listed_views")
+        );
+
+        let mut dup_with_review = kept();
+        rows(&mut dup_with_review)[0].listed_views = vec![
+            lv(21, Some(Kind::Terminal(()))),
+            lv(21, Some(Kind::Review(()))),
+            lv(22, Some(Kind::Terminal(()))),
+        ];
+        assert!(
+            read(&dup_with_review)
+                .unwrap_err()
+                .contains("two views with id")
+        );
+
+        let mut dup_across_worktrees = kept();
+        rows(&mut dup_across_worktrees)[0].listed_views = vec![
+            lv(21, Some(Kind::Terminal(()))),
+            lv(23, Some(Kind::Review(()))),
+            lv(22, Some(Kind::Terminal(()))),
+        ];
+        assert!(
+            read(&dup_across_worktrees)
+                .unwrap_err()
+                .contains("two views have id")
+        );
     }
 }

@@ -240,8 +240,11 @@ fn commands_of(held: &mut Held) -> Vec<Vec<Option<String>>> {
         for worktree in worktrees {
             let terminals = std::mem::take(&mut worktree.terminals);
             let tabs = std::mem::take(&mut worktree.tabs);
+            let listed_views = std::mem::take(&mut worktree.listed_views);
             let mut laid: Vec<u64> = tabs.into_iter().flat_map(|tab| tab.views).collect();
             let mut ids: Vec<u64> = terminals.iter().map(|it| it.id).collect();
+            let listed_ids: Vec<u64> = listed_views.into_iter().map(|it| it.id).collect();
+            assert_eq!(listed_ids, ids, "listed_views lists the worktree's views");
             laid.sort_unstable();
             ids.sort_unstable();
             assert_eq!(laid, ids, "the tabs lay out the worktree's terminals");
@@ -291,6 +294,7 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
                         terminals: Vec::new(),
                         used_at: None,
                         tabs: Vec::new(),
+                        listed_views: Vec::new(),
                         flow: None,
                     }],
                     listing: Some(Listing::Unopened(project::Unopened {
@@ -312,6 +316,7 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
                     terminals: Vec::new(),
                     used_at: None,
                     tabs: Vec::new(),
+                    listed_views: Vec::new(),
                     flow: None,
                 })),
             },

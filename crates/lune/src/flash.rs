@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::fuzzy::SingleLine;
 use crate::machines::Machine;
 use crate::moonlight;
-use crate::sidebar::{ViewPlace, WorktreePlace};
+use crate::sidebar::{SidebarViewPlace, WorktreePlace};
 
 pub const KEY: char = 's';
 pub const TARGETS_MAX: usize = 512;
@@ -125,7 +125,7 @@ pub enum FocusTarget {
     },
     SidebarView {
         on: Machine,
-        place: ViewPlace,
+        place: SidebarViewPlace,
         view: ViewId,
     },
     Tile {

@@ -11,7 +11,7 @@ use lune_domain::names::SessionName;
 use lune_domain::projects::{
     self, Argv, Arranged, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
-use lune_domain::rows::FlowRow;
+use lune_domain::rows::{FlowRow, NonTerminalKind};
 use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
@@ -1734,11 +1734,14 @@ impl Chain {
                 on: on.clone(),
                 aimed: ChainTarget::Palette,
             })),
-            Offer::CloseView(at) => ChainOffer::Close {
-                on: on.clone(),
-                session: at.listed().clone(),
-                scope: Scope::View(at.view_key()),
-            },
+            Offer::CloseView(target) => {
+                let (listed, scope) = target.into_scope();
+                ChainOffer::Close {
+                    on: on.clone(),
+                    session: listed.clone(),
+                    scope,
+                }
+            }
             Offer::CloseWorktree(row) => ChainOffer::Close {
                 on: on.clone(),
                 session: row.place.project.listed().clone(),
@@ -2004,6 +2007,12 @@ pub enum Focus {
         worktree: WorktreeRow,
         view: ViewId,
     },
+    NonTerminal {
+        project_dir: Dir,
+        worktree: WorktreeRow,
+        view: ViewId,
+        kind: NonTerminalKind,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2113,6 +2122,21 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
     }
 }
 
+#[derive(Clone, Copy)]
+enum CloseViewOffer<'t> {
+    Terminal(ViewAt<'t>),
+    NonTerminal(&'t Listed, ViewId),
+}
+
+impl<'t> CloseViewOffer<'t> {
+    fn into_scope(self) -> (&'t Listed, Scope) {
+        match self {
+            CloseViewOffer::Terminal(at) => (at.listed(), Scope::View(at.view_key())),
+            CloseViewOffer::NonTerminal(listed, view) => (listed, Scope::NonTerminal(view)),
+        }
+    }
+}
+
 enum Offer<'t> {
     SearchSkills(SkillsIn<'t>),
     Skill(OpenPlace<'t>, NameRef<'static>),
@@ -2133,7 +2157,7 @@ enum Offer<'t> {
     RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
     Typed(Typing),
-    CloseView(ViewAt<'t>),
+    CloseView(CloseViewOffer<'t>),
     CloseWorktree(&'t WorktreeRow),
     CloseProject(&'t Listed),
     ForgetMachine(&'t Destination),
@@ -2298,6 +2322,28 @@ impl Context {
     }
 
     #[must_use]
+    pub fn of_non_terminal(
+        machine: Machine,
+        project_dir: Dir,
+        worktree: WorktreeRow,
+        view: ViewId,
+        kind: NonTerminalKind,
+        origin: Origin,
+    ) -> Context {
+        Context {
+            machine,
+            focus: Focus::NonTerminal {
+                project_dir,
+                worktree,
+                view,
+                kind,
+            },
+            origin,
+            review_findings: ReviewFindingsContext::None,
+        }
+    }
+
+    #[must_use]
     pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
         if self.worktree_row().is_some() {
             self.review_findings = findings;
@@ -2344,7 +2390,8 @@ impl Context {
         match &self.focus {
             Focus::Worktree { worktree, .. }
             | Focus::View { worktree, .. }
-            | Focus::Sleeping { worktree, .. } => Some(worktree),
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => Some(worktree),
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2356,7 +2403,8 @@ impl Context {
             Focus::Machine
             | Focus::Project(_)
             | Focus::Worktree { .. }
-            | Focus::Sleeping { .. } => None,
+            | Focus::Sleeping { .. }
+            | Focus::NonTerminal { .. } => None,
         }
     }
 
@@ -2368,7 +2416,8 @@ impl Context {
             Focus::Machine
             | Focus::Project(_)
             | Focus::Worktree { .. }
-            | Focus::Sleeping { .. } => None,
+            | Focus::Sleeping { .. }
+            | Focus::NonTerminal { .. } => None,
         }
     }
 
@@ -2378,14 +2427,17 @@ impl Context {
             Focus::Machine
             | Focus::Project(_)
             | Focus::Worktree { .. }
-            | Focus::Sleeping { .. } => None,
+            | Focus::Sleeping { .. }
+            | Focus::NonTerminal { .. } => None,
         }
     }
 
     fn open_place(&self) -> Option<OpenPlace<'_>> {
         match &self.focus {
             Focus::View { worktree, view, .. } => Some(OpenPlace::View(ViewAt { worktree, view })),
-            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+            Focus::Worktree { worktree, .. }
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => {
                 Some(OpenPlace::Worktree(worktree.place.worktree))
             }
             Focus::Machine | Focus::Project(_) => None,
@@ -2398,7 +2450,8 @@ impl Context {
             Focus::Project(target) => Some(&target.project),
             Focus::Worktree { worktree, .. }
             | Focus::View { worktree, .. }
-            | Focus::Sleeping { worktree, .. } => Some(&worktree.place.project),
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => Some(&worktree.place.project),
         }
     }
 
@@ -2408,7 +2461,8 @@ impl Context {
             Focus::Project(target) => Some(&target.dir),
             Focus::Worktree { project_dir, .. }
             | Focus::View { project_dir, .. }
-            | Focus::Sleeping { project_dir, .. } => Some(project_dir),
+            | Focus::Sleeping { project_dir, .. }
+            | Focus::NonTerminal { project_dir, .. } => Some(project_dir),
         }
     }
 
@@ -2456,7 +2510,18 @@ impl Context {
         let offer = match action {
             Action::SplitTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Split),
             Action::TabTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Tab),
-            Action::CloseTerminal => Offer::CloseView(self.view_at()?),
+            Action::CloseTerminal => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::CloseView(CloseViewOffer::Terminal(ViewAt { worktree, view }))
+                }
+                Focus::NonTerminal { worktree, view, .. } => Offer::CloseView(
+                    CloseViewOffer::NonTerminal(worktree.place.project.listed(), *view),
+                ),
+                Focus::Machine
+                | Focus::Project(_)
+                | Focus::Worktree { .. }
+                | Focus::Sleeping { .. } => return None,
+            },
             Action::RenameTerminal => match &self.focus {
                 Focus::View { view, .. }
                     if let ViewRow {
@@ -2476,7 +2541,9 @@ impl Context {
                 Focus::View { worktree, view, .. } => {
                     Offer::NewWelcome(worktree.place.worktree, Some(view.view()))
                 }
-                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                Focus::Worktree { worktree, .. }
+                | Focus::Sleeping { worktree, .. }
+                | Focus::NonTerminal { worktree, .. } => {
                     Offer::NewWelcome(worktree.place.worktree, None)
                 }
                 Focus::Machine | Focus::Project(_) => return None,
@@ -2572,7 +2639,9 @@ impl Context {
                 Focus::View { worktree, view, .. } => {
                     Offer::NewReview(worktree.place.worktree, Some(view.view()))
                 }
-                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                Focus::Worktree { worktree, .. }
+                | Focus::Sleeping { worktree, .. }
+                | Focus::NonTerminal { worktree, .. } => {
                     Offer::NewReview(worktree.place.worktree, None)
                 }
                 Focus::Machine | Focus::Project(_) => return None,
@@ -2580,7 +2649,8 @@ impl Context {
             Action::DiffPanel => match &self.focus {
                 Focus::View { worktree, .. }
                 | Focus::Worktree { worktree, .. }
-                | Focus::Sleeping { worktree, .. } => Offer::DiffPanel(worktree.place.worktree),
+                | Focus::Sleeping { worktree, .. }
+                | Focus::NonTerminal { worktree, .. } => Offer::DiffPanel(worktree.place.worktree),
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::Review | Action::IllegalStates | Action::TigerStyle => {
@@ -2656,14 +2726,17 @@ impl Context {
                 Focus::Machine
                 | Focus::Project(_)
                 | Focus::Worktree { .. }
-                | Focus::View { .. } => return None,
+                | Focus::View { .. }
+                | Focus::NonTerminal { .. } => return None,
             },
             Action::Agents => Offer::Shortcut(Shortcut::Agents),
             Action::SearchSkills => match &self.focus {
                 Focus::View { worktree, view, .. } => {
                     Offer::SearchSkills(SkillsIn::View(ViewAt { worktree, view }))
                 }
-                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                Focus::Worktree { worktree, .. }
+                | Focus::Sleeping { worktree, .. }
+                | Focus::NonTerminal { worktree, .. } => {
                     Offer::SearchSkills(SkillsIn::Worktree(worktree))
                 }
                 Focus::Machine | Focus::Project(_) => return None,
@@ -2686,7 +2759,8 @@ impl Context {
                 Focus::Machine
                 | Focus::Project(_)
                 | Focus::Worktree { .. }
-                | Focus::Sleeping { .. } => Offer::Brief(self.brief_session()),
+                | Focus::Sleeping { .. }
+                | Focus::NonTerminal { .. } => Offer::Brief(self.brief_session()),
             },
             Action::NewMachine => Offer::Typed(Typing::Machine),
             Action::ForgetMachine => match &self.machine {
@@ -2715,7 +2789,9 @@ impl Context {
                 Focus::View { worktree, view, .. } => {
                     Offer::FixChecks(ChecksIn::View(ViewAt { worktree, view }))
                 }
-                Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+                Focus::Worktree { worktree, .. }
+                | Focus::Sleeping { worktree, .. }
+                | Focus::NonTerminal { worktree, .. } => {
                     Offer::FixChecks(ChecksIn::Worktree(worktree))
                 }
                 Focus::Machine | Focus::Project(_) => return None,
@@ -2810,9 +2886,9 @@ impl Context {
                 .cwd()
                 .and_then(|folder| folder.pull_request.as_ref())
                 .or(worktree.pull_request.as_ref()),
-            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
-                worktree.pull_request.as_ref()
-            }
+            Focus::Worktree { worktree, .. }
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => worktree.pull_request.as_ref(),
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2828,7 +2904,9 @@ impl Context {
                     (worktree.pull_request.as_ref()?, &worktree.folder)
                 }
             }
-            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
+            Focus::Worktree { worktree, .. }
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => {
                 (worktree.pull_request.as_ref()?, &worktree.folder)
             }
             Focus::Machine | Focus::Project(_) => return None,
@@ -2842,9 +2920,9 @@ impl Context {
                 .cwd()
                 .and_then(|folder| folder.issue.as_ref())
                 .or(worktree.issue.as_ref()),
-            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
-                worktree.issue.as_ref()
-            }
+            Focus::Worktree { worktree, .. }
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => worktree.issue.as_ref(),
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2858,9 +2936,9 @@ impl Context {
     pub fn cwd(&self) -> Option<&Dir> {
         match &self.focus {
             Focus::View { view, .. } => view.cwd().map(|folder| &folder.dir),
-            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
-                Some(&worktree.folder)
-            }
+            Focus::Worktree { worktree, .. }
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => Some(&worktree.folder),
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -2909,9 +2987,9 @@ impl Context {
     pub fn branch(&self) -> Option<&str> {
         match &self.focus {
             Focus::View { view, .. } => view.cwd()?.branch.as_ref().map(Said::as_str),
-            Focus::Worktree { worktree, .. } | Focus::Sleeping { worktree, .. } => {
-                worktree.branch.as_ref().map(Said::as_str)
-            }
+            Focus::Worktree { worktree, .. }
+            | Focus::Sleeping { worktree, .. }
+            | Focus::NonTerminal { worktree, .. } => worktree.branch.as_ref().map(Said::as_str),
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -3949,7 +4027,10 @@ impl InteractiveMenu {
                 InteractiveWants::Nothing,
                 skills_asked,
             ),
-            Offer::CloseView(at) => closing(keys, at.listed(), Scope::View(at.view_key())),
+            Offer::CloseView(target) => {
+                let (listed, scope) = target.into_scope();
+                closing(keys, listed, scope)
+            }
             Offer::CloseWorktree(row) => {
                 let scope = Scope::Worktree(row.place.worktree);
                 closing(keys, row.place.project.listed(), scope)

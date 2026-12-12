@@ -673,6 +673,7 @@ impl Core {
     ) -> Result<(), Unanswered> {
         let change = Change::CloseView(CloseView {
             terminal: Some(terminal.to_api()),
+            view: None,
         });
         self.changed(self::on(on), change).await
     }

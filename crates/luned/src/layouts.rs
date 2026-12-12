@@ -14,8 +14,8 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
 use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
-    Ask, Change, CloneTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed,
-    ReviveWorktree, Subfolder,
+    Ask, Change, CloneTarget, CloseTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name,
+    Placed, ReviveWorktree, Subfolder,
 };
 use lune_domain::projects::{Holds, ProjectName, Tab, WorktreeRef};
 use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
@@ -2764,16 +2764,30 @@ impl Layouts {
         self.forget_closed(&terminals);
     }
 
-    fn close_view(&mut self, key: TerminalKey) -> Result<Changing, Failed> {
-        let held = self.known.iter().find(|(_, known)| known.key == key);
-        let Some((&terminal, _)) = held else {
-            let id = key.id;
-            return Err(Failed::Gone(format!(
-                "no view holds terminal {id} made then"
-            )));
-        };
-        let closing = self.close_terminal(terminal, Recall::Kept)?;
-        Ok(Changing::ClosingView(closing))
+    fn close_view(&mut self, target: CloseTarget) -> Result<Changing, Failed> {
+        match target {
+            CloseTarget::Terminal(key) => {
+                let held = self.known.iter().find(|(_, known)| known.key == key);
+                let Some((&terminal, _)) = held else {
+                    let id = key.id;
+                    return Err(Failed::Gone(format!(
+                        "no view holds terminal {id} made then"
+                    )));
+                };
+                let closing = self.close_terminal(terminal, Recall::Kept)?;
+                Ok(Changing::ClosingView(closing))
+            }
+            CloseTarget::View(view) => {
+                let projects = self.kept().map_err(Failed::NotKept)?;
+                if projects.holding_view(view).is_none() {
+                    return Err(Failed::Gone(format!("no layout holds the view {view}")));
+                }
+                match self.close(view)? {
+                    Closes::Now => Ok(Changing::Done(Outcome::Done)),
+                    Closes::Later(closing) => Ok(Changing::ClosingView(closing)),
+                }
+            }
+        }
     }
 
     fn shut_of(&self, terminal: TerminalViewId) -> Shut {

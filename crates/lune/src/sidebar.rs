@@ -19,7 +19,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Used, ViewId};
 use lune_domain::projects::{Arranged, Grouped, ProjectName, WorktreeId};
-use lune_domain::rows::{self, FlowRow, Told};
+use lune_domain::rows::{self, FlowRow, NonTerminalKind, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
@@ -285,6 +285,7 @@ pub enum Place {
     Worktree(WorktreePlace),
     View(ViewPlace),
     Sleeping(SleepingPlace),
+    NonTerminal(NonTerminalPlace),
 }
 
 impl Place {
@@ -298,6 +299,7 @@ impl Place {
             Place::Worktree(place) => place.project.listed(),
             Place::View(place) => place.listed(),
             Place::Sleeping(place) => place.worktree.project.listed(),
+            Place::NonTerminal(place) => place.worktree.project.listed(),
         }
     }
 
@@ -308,6 +310,37 @@ impl Place {
             Place::Worktree(a) => matches!(other, Place::Worktree(b) if a.same(b)),
             Place::View(a) => matches!(other, Place::View(b) if a.same(b)),
             Place::Sleeping(a) => matches!(other, Place::Sleeping(b) if a.same(b)),
+            Place::NonTerminal(a) => matches!(other, Place::NonTerminal(b) if a.same(b)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NonTerminalPlace {
+    pub worktree: WorktreePlace,
+    pub view: ViewId,
+    pub kind: NonTerminalKind,
+}
+
+impl NonTerminalPlace {
+    #[must_use]
+    pub fn same(&self, other: &NonTerminalPlace) -> bool {
+        self.worktree.same(&other.worktree) && self.view == other.view && self.kind == other.kind
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SidebarViewPlace {
+    Terminal(ViewPlace),
+    NonTerminal(NonTerminalPlace),
+}
+
+impl SidebarViewPlace {
+    #[must_use]
+    pub fn into_place(self) -> Place {
+        match self {
+            SidebarViewPlace::Terminal(place) => Place::View(place),
+            SidebarViewPlace::NonTerminal(place) => Place::NonTerminal(place),
         }
     }
 }
@@ -494,13 +527,19 @@ pub struct Seat {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatedView {
+    Terminal(ViewKey),
+    NonTerminal(ViewId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatedLayout {
     Unlaid,
-    Disconnected(ViewKey),
+    Disconnected(SeatedView),
     Live {
         arranged: Grouped,
         version: Option<api::Version>,
-        view: Option<ViewKey>,
+        view: Option<SeatedView>,
     },
 }
 
@@ -521,7 +560,7 @@ impl Seat {
         }
     }
 
-    fn view(&self) -> Option<ViewKey> {
+    fn view(&self) -> Option<SeatedView> {
         match self.at {
             Sitting::Worktree {
                 layout: SeatedLayout::Live { view, .. },
@@ -657,6 +696,10 @@ impl Spot {
                 &self.machine(),
                 Place::Worktree(place.worktree.clone()),
             )),
+            Place::NonTerminal(place) => Some(Spot::on(
+                &self.machine(),
+                Place::Worktree(place.worktree.clone()),
+            )),
         }
     }
 
@@ -667,6 +710,7 @@ impl Spot {
             Some(Place::Worktree(place)) => Folding::Worktree(place.worktree),
             Some(Place::View(place)) => Folding::Worktree(place.worktree.worktree),
             Some(Place::Sleeping(place)) => Folding::Worktree(place.worktree.worktree),
+            Some(Place::NonTerminal(place)) => Folding::Worktree(place.worktree.worktree),
         }
     }
 
@@ -1228,6 +1272,13 @@ enum Row {
         since: SystemTime,
         hits: Vec<usize>,
     },
+    NonTerminal {
+        machine: Machine,
+        place: NonTerminalPlace,
+        kind: NonTerminalKind,
+        here: bool,
+        hits: Vec<usize>,
+    },
     Making {
         machine: Machine,
         menu: MenuId,
@@ -1472,6 +1523,9 @@ impl Row {
             Row::Sleeping { machine, place, .. } => {
                 Spot::on(machine, Place::Sleeping(place.clone()))
             }
+            Row::NonTerminal { machine, place, .. } => {
+                Spot::on(machine, Place::NonTerminal(place.clone()))
+            }
             Row::Making { machine, menu, .. } => Spot::Making(machine.clone(), *menu),
         }
     }
@@ -1488,6 +1542,15 @@ impl Row {
                 Some((machine, worktree.project.id(), worktree.worktree, *view_id))
             }
             Row::Sleeping { machine, place, .. } => {
+                let worktree = &place.worktree;
+                Some((
+                    machine,
+                    worktree.project.id(),
+                    worktree.worktree,
+                    place.view,
+                ))
+            }
+            Row::NonTerminal { machine, place, .. } => {
                 let worktree = &place.worktree;
                 Some((
                     machine,
@@ -1526,6 +1589,10 @@ impl Row {
                 spot.is_on(machine)
                     && matches!(spot.place(), Some(Place::Sleeping(other)) if other.same(place))
             }
+            Row::NonTerminal { machine, place, .. } => {
+                spot.is_on(machine)
+                    && matches!(spot.place(), Some(Place::NonTerminal(other)) if other.same(place))
+            }
             Row::Making { machine, menu, .. } => {
                 matches!(spot, Spot::Making(on, of) if on == machine && of == menu)
             }
@@ -1539,6 +1606,7 @@ impl Row {
             | Row::Project { .. }
             | Row::View { .. }
             | Row::Sleeping { .. }
+            | Row::NonTerminal { .. }
             | Row::Making { .. } => 1,
         }
     }
@@ -1556,7 +1624,8 @@ impl Row {
                 heads: Heads::Nothing,
                 ..
             }
-            | Row::Sleeping { .. } => false,
+            | Row::Sleeping { .. }
+            | Row::NonTerminal { .. } => false,
             Row::View { marked, .. } => marked
                 .as_ref()
                 .is_some_and(|marked| marked.mark == Mark::Busy),
@@ -1574,7 +1643,8 @@ impl Row {
                 heads: Heads::Nothing,
                 ..
             }
-            | Row::Sleeping { .. } => false,
+            | Row::Sleeping { .. }
+            | Row::NonTerminal { .. } => false,
             Row::Project { under, .. } => under.hidden().is_some_and(Look::needs_you),
             Row::Worktree { under, flow, .. } => {
                 under.hidden().is_some_and(Look::needs_you)
@@ -1592,7 +1662,10 @@ impl Row {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
             Row::View { marked, .. } => marked.as_ref().and_then(|marked| marked.since),
             Row::Sleeping { since, .. } => Some(*since),
-            Row::Project { .. } | Row::Worktree { .. } | Row::Making { .. } => None,
+            Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::NonTerminal { .. }
+            | Row::Making { .. } => None,
         }
     }
 }
@@ -1693,22 +1766,79 @@ struct KnownWorktree {
     folder: Dir,
     seen: projects::Seen,
     used: Option<Used>,
-    terminals: Vec<KnownTerminal>,
+    views: Vec<KnownView>,
     arranged: Option<Grouped>,
     flow: Option<Box<FlowRow>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KnownView {
+    Terminal(KnownTerminal),
+    NonTerminal { id: ViewId, kind: NonTerminalKind },
+}
+
+impl KnownView {
+    fn of<'a>(
+        view: &rows::View,
+        was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
+    ) -> Self {
+        match view {
+            rows::View::Terminal(terminal) => {
+                KnownView::Terminal(KnownTerminal::of(terminal, was_asleep))
+            }
+            rows::View::NonTerminal { id, kind } => KnownView::NonTerminal {
+                id: *id,
+                kind: *kind,
+            },
+        }
+    }
+
+    fn id(&self) -> ViewId {
+        match self {
+            KnownView::Terminal(terminal) => terminal.id(),
+            KnownView::NonTerminal { id, .. } => *id,
+        }
+    }
+
+    fn terminal(&self) -> Option<&KnownTerminal> {
+        match self {
+            KnownView::Terminal(terminal) => Some(terminal),
+            KnownView::NonTerminal { .. } => None,
+        }
+    }
+}
+
 impl KnownWorktree {
     fn found(&self) -> impl Iterator<Item = &FoundTerminal> {
-        self.terminals.iter().filter_map(KnownTerminal::found)
+        self.views
+            .iter()
+            .filter_map(KnownView::terminal)
+            .filter_map(KnownTerminal::found)
     }
 
     fn sleeping(&self) -> impl Iterator<Item = &SleepingTerminal> {
-        self.terminals.iter().filter_map(KnownTerminal::sleeping)
+        self.views
+            .iter()
+            .filter_map(KnownView::terminal)
+            .filter_map(KnownTerminal::sleeping)
+    }
+
+    fn non_terminal(&self, id: ViewId) -> Option<NonTerminalKind> {
+        self.views.iter().find_map(|view| match view {
+            KnownView::NonTerminal { id: held, kind } if *held == id => Some(*kind),
+            KnownView::Terminal(_) | KnownView::NonTerminal { .. } => None,
+        })
     }
 
     fn terminal_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
-        self.terminals.iter().map(KnownTerminal::id)
+        self.views
+            .iter()
+            .filter_map(KnownView::terminal)
+            .map(KnownTerminal::id)
+    }
+
+    fn view_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
+        self.views.iter().map(KnownView::id)
     }
 }
 
@@ -1879,10 +2009,10 @@ impl Known {
             folder: worktree.folder.clone(),
             seen: worktree.seen,
             used: worktree.used,
-            terminals: worktree
-                .terminals
+            views: worktree
+                .views
                 .iter()
-                .map(|terminal| KnownTerminal::of(terminal, was_asleep))
+                .map(|view| KnownView::of(view, was_asleep))
                 .collect(),
             arranged: worktree.arranged,
             flow: worktree.flow.clone(),
@@ -1962,6 +2092,20 @@ impl Known {
     }
 }
 
+enum FlashViewPlace<'a> {
+    Terminal(&'a ViewPlace),
+    NonTerminal(&'a NonTerminalPlace),
+}
+
+impl FlashViewPlace<'_> {
+    fn to_owned(&self) -> SidebarViewPlace {
+        match self {
+            FlashViewPlace::Terminal(place) => SidebarViewPlace::Terminal((*place).clone()),
+            FlashViewPlace::NonTerminal(place) => SidebarViewPlace::NonTerminal((*place).clone()),
+        }
+    }
+}
+
 enum FlashRow<'a> {
     Project {
         on: &'a Machine,
@@ -1974,7 +2118,7 @@ enum FlashRow<'a> {
     },
     View {
         on: &'a Machine,
-        place: &'a ViewPlace,
+        place: FlashViewPlace<'a>,
         view: ViewId,
         name: &'a str,
     },
@@ -2010,9 +2154,20 @@ impl<'a> FlashRow<'a> {
                 ..
             } => Some(FlashRow::View {
                 on: machine,
-                place,
+                place: FlashViewPlace::Terminal(place),
                 view: *view_id,
                 name: label,
+            }),
+            Row::NonTerminal {
+                machine,
+                place,
+                kind,
+                ..
+            } => Some(FlashRow::View {
+                on: machine,
+                place: FlashViewPlace::NonTerminal(place),
+                view: place.view,
+                name: kind.label(),
             }),
             Row::Machine { .. }
             | Row::Project { .. }
@@ -2056,7 +2211,7 @@ impl<'a> FlashRow<'a> {
                 on, place, view, ..
             } => flash::LandTarget::Focus(flash::FocusTarget::SidebarView {
                 on: (*on).clone(),
-                place: (*place).clone(),
+                place: place.to_owned(),
                 view: *view,
             }),
         }
@@ -2183,12 +2338,9 @@ impl Shelf {
             Order::Worktrees { project, worktrees } => self
                 .known(*project)
                 .is_some_and(|known| permutes(&known.order(), worktrees)),
-            Order::Terminals {
-                worktree,
-                terminals,
-            } => self.known_worktree(*worktree).is_some_and(|known| {
-                permutes(&known.terminal_ids().collect::<Vec<_>>(), terminals)
-            }),
+            Order::Views { worktree, views } => self
+                .known_worktree(*worktree)
+                .is_some_and(|known| permutes(&known.view_ids().collect::<Vec<_>>(), views)),
         }
     }
 
@@ -2211,10 +2363,7 @@ impl Shelf {
                 let at = |worktree: &KnownWorktree| position(worktrees, worktree.place.worktree);
                 known.worktrees_mut().sort_by_key(at);
             }
-            Order::Terminals {
-                worktree,
-                terminals,
-            } => {
+            Order::Views { worktree, views } => {
                 let mut known = self.projects_mut().iter_mut();
                 let known = known.find_map(|known| {
                     known
@@ -2223,9 +2372,7 @@ impl Shelf {
                         .find(|known| known.place.worktree == *worktree)
                 });
                 let known = known.expect("the worktree reordered is shelved");
-                known
-                    .terminals
-                    .sort_by_key(|terminal| position(terminals, terminal.id()));
+                known.views.sort_by_key(|view| position(views, view.id()));
             }
         }
     }
@@ -3506,7 +3653,10 @@ mod row_list {
             Row::Machine { .. } => usize::from(above.is_some()),
             Row::Project { under, .. } if under.folded() && above.is_some_and(folded_project) => 0,
             Row::Project { .. } | Row::Making { .. } => 1,
-            Row::Worktree { .. } | Row::View { .. } | Row::Sleeping { .. } => 0,
+            Row::Worktree { .. }
+            | Row::View { .. }
+            | Row::Sleeping { .. }
+            | Row::NonTerminal { .. } => 0,
         }
     }
 
@@ -3715,6 +3865,7 @@ enum ChordWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closes {
     View(ViewKey),
+    NonTerminal(ViewId),
     Worktree(WorktreeId),
 }
 
@@ -3728,6 +3879,7 @@ impl Closable {
     fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
         let closes = match focus {
             Focus::View { view, .. } => Closes::View(view.view()),
+            Focus::NonTerminal { view, .. } => Closes::NonTerminal(*view),
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
             Focus::Machine | Focus::Project(_) | Focus::Sleeping { .. } => return None,
         };
@@ -3741,6 +3893,7 @@ impl Closable {
     fn action(&self) -> Action {
         let scope = match self.closes {
             Closes::View(view) => Scope::View(view),
+            Closes::NonTerminal(view) => Scope::NonTerminal(view),
             Closes::Worktree(worktree) => Scope::Worktree(worktree),
         };
         scope.action()
@@ -3768,7 +3921,7 @@ impl Lead {
             Lead::Go => (GO, &GO_KEYS),
             Lead::Fold => (FOLD, &FOLD_KEYS),
             Lead::Close(closable) => match closable.closes {
-                Closes::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
+                Closes::View(_) | Closes::NonTerminal(_) => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
             },
         }
@@ -3834,7 +3987,7 @@ static EMPTY_ALOUD_BUTTONS: Spots<aloud::Button> = Spots::empty();
 #[derive(Debug)]
 enum Viewport {
     Collapsed { area: Rect, top: usize },
-    Expanded { laid: Layout, moving: Moving },
+    Expanded { laid: Layout, moving: Box<Moving> },
 }
 
 impl Viewport {
@@ -3945,27 +4098,30 @@ impl Layout {
 enum Movable {
     Project(Machine, ProjectRow),
     Worktree(Machine, WorktreePlace),
-    Terminal(Machine, TerminalRow),
+    View(Machine, MovableView),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TerminalRow {
+enum MovableView {
     Live(ViewPlace),
     Asleep(SleepingPlace),
+    NonTerminal(NonTerminalPlace),
 }
 
-impl TerminalRow {
+impl MovableView {
     fn worktree(&self) -> &WorktreePlace {
         match self {
-            TerminalRow::Live(place) => &place.worktree,
-            TerminalRow::Asleep(place) => &place.worktree,
+            MovableView::Live(place) => &place.worktree,
+            MovableView::Asleep(place) => &place.worktree,
+            MovableView::NonTerminal(place) => &place.worktree,
         }
     }
 
     fn place(&self) -> Place {
         match self {
-            TerminalRow::Live(place) => Place::View(place.clone()),
-            TerminalRow::Asleep(place) => Place::Sleeping(place.clone()),
+            MovableView::Live(place) => Place::View(place.clone()),
+            MovableView::Asleep(place) => Place::Sleeping(place.clone()),
+            MovableView::NonTerminal(place) => Place::NonTerminal(place.clone()),
         }
     }
 }
@@ -3978,9 +4134,10 @@ impl Movable {
             Spot::Local(place) | Spot::Remote(_, place) => match place {
                 Place::Session(session) => Some(Movable::Project(machine, ProjectRow::of(session))),
                 Place::Worktree(place) => Some(Movable::Worktree(machine, place)),
-                Place::View(place) => Some(Movable::Terminal(machine, TerminalRow::Live(place))),
-                Place::Sleeping(place) => {
-                    Some(Movable::Terminal(machine, TerminalRow::Asleep(place)))
+                Place::View(place) => Some(Movable::View(machine, MovableView::Live(place))),
+                Place::Sleeping(place) => Some(Movable::View(machine, MovableView::Asleep(place))),
+                Place::NonTerminal(place) => {
+                    Some(Movable::View(machine, MovableView::NonTerminal(place)))
                 }
             },
         }
@@ -3992,7 +4149,7 @@ impl Movable {
             Movable::Worktree(machine, place) => {
                 Some(Movable::Project(machine.clone(), place.project.clone()))
             }
-            Movable::Terminal(machine, row) => {
+            Movable::View(machine, row) => {
                 Some(Movable::Worktree(machine.clone(), row.worktree().clone()))
             }
         }
@@ -4004,7 +4161,7 @@ impl Movable {
                 Spot::on(machine, Place::Session(project.listed().clone()))
             }
             Movable::Worktree(machine, place) => Spot::on(machine, Place::Worktree(place.clone())),
-            Movable::Terminal(machine, row) => Spot::on(machine, row.place()),
+            Movable::View(machine, row) => Spot::on(machine, row.place()),
         }
     }
 }
@@ -4013,7 +4170,7 @@ impl Movable {
 enum Spans {
     Projects(Machine, Vec<(ProjectId, Range<usize>)>),
     Worktrees(Machine, ProjectRow, Vec<(WorktreeId, Range<usize>)>),
-    Terminals(Machine, WorktreePlace, Vec<(ViewId, Range<usize>)>),
+    Views(Machine, WorktreePlace, Vec<(ViewId, Range<usize>)>),
 }
 
 impl Spans {
@@ -4021,7 +4178,7 @@ impl Spans {
         match self {
             Spans::Projects(_, projects) => projects.len(),
             Spans::Worktrees(_, _, worktrees) => worktrees.len(),
-            Spans::Terminals(_, _, terminals) => terminals.len(),
+            Spans::Views(_, _, views) => views.len(),
         }
     }
 
@@ -4029,7 +4186,7 @@ impl Spans {
         match self {
             Spans::Projects(_, projects) => spanned_rows(projects),
             Spans::Worktrees(_, _, worktrees) => spanned_rows(worktrees),
-            Spans::Terminals(_, _, terminals) => spanned_rows(terminals),
+            Spans::Views(_, _, views) => spanned_rows(views),
         }
     }
 
@@ -4043,11 +4200,9 @@ impl Spans {
                 project.clone(),
                 moved(worktrees, taken, to),
             ),
-            Spans::Terminals(machine, worktree, terminals) => Spans::Terminals(
-                machine.clone(),
-                worktree.clone(),
-                moved(terminals, taken, to),
-            ),
+            Spans::Views(machine, worktree, views) => {
+                Spans::Views(machine.clone(), worktree.clone(), moved(views, taken, to))
+            }
         }
     }
 }
@@ -4074,7 +4229,7 @@ pub enum Reorder {
         seen: Vec<WorktreeId>,
         wanted: Vec<WorktreeId>,
     },
-    Terminals {
+    Views {
         worktree: WorktreeId,
         seen: Vec<ViewId>,
         wanted: Vec<ViewId>,
@@ -4089,9 +4244,9 @@ impl Reorder {
                 project: *project,
                 worktrees: seen.clone(),
             },
-            Reorder::Terminals { worktree, seen, .. } => Order::Terminals {
+            Reorder::Views { worktree, seen, .. } => Order::Views {
                 worktree: *worktree,
-                terminals: seen.clone(),
+                views: seen.clone(),
             },
         }
     }
@@ -4105,11 +4260,11 @@ impl Reorder {
                 project: *project,
                 worktrees: wanted.clone(),
             },
-            Reorder::Terminals {
+            Reorder::Views {
                 worktree, wanted, ..
-            } => Order::Terminals {
+            } => Order::Views {
                 worktree: *worktree,
-                terminals: wanted.clone(),
+                views: wanted.clone(),
             },
         }
     }
@@ -4122,9 +4277,9 @@ enum Order {
         project: ProjectId,
         worktrees: Vec<WorktreeId>,
     },
-    Terminals {
+    Views {
         worktree: WorktreeId,
-        terminals: Vec<ViewId>,
+        views: Vec<ViewId>,
     },
 }
 
@@ -4133,7 +4288,7 @@ impl Order {
         match self {
             Order::Projects(_) => Ordered::Projects,
             Order::Worktrees { project, .. } => Ordered::Worktrees(*project),
-            Order::Terminals { worktree, .. } => Ordered::Terminals(*worktree),
+            Order::Views { worktree, .. } => Ordered::Views(*worktree),
         }
     }
 }
@@ -4142,7 +4297,7 @@ impl Order {
 enum Ordered {
     Projects,
     Worktrees(ProjectId),
-    Terminals(WorktreeId),
+    Views(WorktreeId),
 }
 
 pub const MOVES_MAX: usize = 64;
@@ -5262,6 +5417,9 @@ impl SidebarState {
             Place::Sleeping(place) => {
                 format!("menu: {session}:{} has it; nobody went", place.view.get())
             }
+            Place::NonTerminal(place) => {
+                format!("menu: {session}:{} has it; nobody went", place.view.get())
+            }
             Place::Session(_) | Place::Worktree(_) => {
                 format!("menu: {session} has it; nobody went")
             }
@@ -5358,12 +5516,18 @@ impl SidebarState {
         had
     }
 
-    fn unfold_home(&mut self, project: ProjectId, view: ViewKey) {
-        if let Some(place) = self.view_place(project, view) {
+    fn unfold_home(&mut self, project: ProjectId, view: SeatedView) {
+        let worktree = match view {
+            SeatedView::Terminal(view) => self
+                .view_place(project, view)
+                .map(|place| place.worktree.worktree),
+            SeatedView::NonTerminal(view) => self
+                .non_terminal_place(project, view)
+                .map(|place| place.worktree.worktree),
+        };
+        if let Some(worktree) = worktree {
             let on = self.on().clone();
-            let _ = self
-                .folds
-                .set(Fold::Worktree(&on, place.worktree.worktree), false);
+            let _ = self.folds.set(Fold::Worktree(&on, worktree), false);
         }
     }
 
@@ -5497,6 +5661,33 @@ impl SidebarState {
                         age: Some(age(*since, wall)),
                     });
                 }
+                Row::NonTerminal {
+                    machine,
+                    place,
+                    kind,
+                    ..
+                } => {
+                    let worktree = worktrees
+                        .last_mut()
+                        .expect("a view row comes after its worktree's row");
+                    assert_eq!(worktree.on, *machine, "a view row follows its machine's");
+                    assert_eq!(
+                        worktree.project,
+                        place.worktree.project.id(),
+                        "a view row follows its project's"
+                    );
+                    assert_eq!(
+                        worktree.id, place.worktree.worktree,
+                        "a view row follows its own worktree's row"
+                    );
+                    worktree.views.push(tray::View {
+                        id: place.view,
+                        mark: None,
+                        new: false,
+                        label: kind.label().to_owned(),
+                        age: None,
+                    });
+                }
             }
         }
         let waiting: usize = worktrees.iter().map(|worktree| worktree.waiting).sum();
@@ -5538,10 +5729,17 @@ impl SidebarState {
                 ViewKey::of(shown.key),
             )));
         }
-        let sleeping = worktree.sleeping().find(|shown| shown.id == view)?;
-        Some(Place::Sleeping(SleepingPlace {
+        if let Some(sleeping) = worktree.sleeping().find(|shown| shown.id == view) {
+            return Some(Place::Sleeping(SleepingPlace {
+                worktree: worktree.place.clone(),
+                view: sleeping.id,
+            }));
+        }
+        let kind = worktree.non_terminal(view)?;
+        Some(Place::NonTerminal(NonTerminalPlace {
             worktree: worktree.place.clone(),
-            view: sleeping.id,
+            view,
+            kind,
         }))
     }
 
@@ -5558,6 +5756,20 @@ impl SidebarState {
         let mut placed = self.known_of(project)?.placed_terminals();
         let (worktree, _) = placed.find(|(_, shown)| ViewKey::of(shown.key) == view)?;
         Some(ViewPlace::of(worktree, view))
+    }
+
+    fn non_terminal_place(&self, project: ProjectId, view: ViewId) -> Option<NonTerminalPlace> {
+        self.known_of(project)?
+            .worktrees()
+            .iter()
+            .find_map(|worktree| {
+                let kind = worktree.non_terminal(view)?;
+                Some(NonTerminalPlace {
+                    worktree: worktree.place.clone(),
+                    view,
+                    kind,
+                })
+            })
     }
 
     fn here_worktree(&self) -> Option<WorktreePlace> {
@@ -5587,8 +5799,18 @@ impl SidebarState {
 
     fn here_place(&self) -> Option<ViewPlace> {
         let seat = self.seat.as_ref()?;
-        let view = seat.view()?;
+        let SeatedView::Terminal(view) = seat.view()? else {
+            return None;
+        };
         self.view_place(seat.project, view)
+    }
+
+    fn here_non_terminal(&self) -> Option<NonTerminalPlace> {
+        let seat = self.seat.as_ref()?;
+        let SeatedView::NonTerminal(view) = seat.view()? else {
+            return None;
+        };
+        self.non_terminal_place(seat.project, view)
     }
 
     fn here_spot(&self) -> Option<Spot> {
@@ -5601,6 +5823,10 @@ impl SidebarState {
             Sitting::Worktree { .. } => self
                 .here_place()
                 .map(|place| Spot::on(&seat.on, Place::View(place)))
+                .or_else(|| {
+                    self.here_non_terminal()
+                        .map(|place| Spot::on(&seat.on, Place::NonTerminal(place)))
+                })
                 .or_else(|| {
                     self.here_worktree()
                         .map(|place| Spot::on(&seat.on, Place::Worktree(place)))
@@ -6116,7 +6342,7 @@ impl SidebarState {
             "the sidebar's laid-out room matches its state before diffing"
         );
         notes.truncate(height);
-        let all = matches!(moving, Moving::Lifted(_) | Moving::Swept(..))
+        let all = matches!(moving.as_ref(), Moving::Lifted(_) | Moving::Swept(..))
             || matches!(self.modes.mode(), Mode::Reorder(_));
         let top = laid.top;
         let shown = top..top + laid.room;
@@ -6163,6 +6389,7 @@ impl SidebarState {
             self.seat_name = Some(listed.name.to_string());
         }
         let here_view = self.here_place();
+        let here_non_terminal = self.here_non_terminal();
         let here_worktree = self.here_worktree();
         let Some(host) = &self.host else {
             return Rebuilt::Done;
@@ -6267,7 +6494,7 @@ impl SidebarState {
                 let agent = |view: &FoundTerminal| agents.get(&view.key).copied();
                 let mut worktrees = Vec::with_capacity(known.worktrees().len());
                 for worktree in known.worktrees() {
-                    let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.terminals.len());
+                    let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.views.len());
                     for terminal in worktree.found() {
                         counts.views += 1;
                         let key = listed.key(terminal.id);
@@ -6353,6 +6580,11 @@ impl SidebarState {
                             "each view in a worktree has a distinct id"
                         );
                     }
+                    counts.views += worktree
+                        .views
+                        .iter()
+                        .filter(|view| matches!(view, KnownView::NonTerminal { .. }))
+                        .count();
                     let replaced = machine_titles.insert(worktree.place.worktree, titles);
                     assert!(
                         replaced.is_none(),
@@ -6397,12 +6629,12 @@ impl SidebarState {
                             .as_ref()
                             .and_then(|finder| finder.worktree(&worktree.name, branch, dir))
                             .unzip();
-                        let mut shown = Vec::with_capacity(worktree.terminals.len());
+                        let mut shown = Vec::with_capacity(worktree.views.len());
                         let mut by_view = by_view.into_iter();
-                        let terminals = worktree.terminals.iter();
-                        for known in terminals.filter(|_| !worktree_folded) {
+                        let views = worktree.views.iter();
+                        for known in views.filter(|_| !worktree_folded) {
                             match known {
-                                KnownTerminal::Found(live) => {
+                                KnownView::Terminal(KnownTerminal::Found(live)) => {
                                     let next = by_view.next();
                                     let Shows {
                                         terminal,
@@ -6453,7 +6685,7 @@ impl SidebarState {
                                     };
                                     shown.push((row, found));
                                 }
-                                KnownTerminal::Sleeping(sleeping) => {
+                                KnownView::Terminal(KnownTerminal::Sleeping(sleeping)) => {
                                     let label = sleeping.label();
                                     let dir = sleeping.cwd.as_str();
                                     let (found, hits) = finder
@@ -6487,7 +6719,40 @@ impl SidebarState {
                                     };
                                     shown.push((row, found));
                                 }
-                                KnownTerminal::Unfound(_) => {}
+                                KnownView::Terminal(KnownTerminal::Unfound(_)) => {}
+                                KnownView::NonTerminal { id, kind } => {
+                                    let label = kind.label();
+                                    let (found, hits) = finder
+                                        .as_ref()
+                                        .and_then(|finder| {
+                                            finder.view(label, None, &worktree.name, dir)
+                                        })
+                                        .unzip();
+                                    if finder.is_some()
+                                        && found.is_none()
+                                        && worktree_found.is_none()
+                                        && named.is_none()
+                                    {
+                                        continue;
+                                    }
+                                    let place = NonTerminalPlace {
+                                        worktree: worktree.place.clone(),
+                                        view: *id,
+                                        kind: *kind,
+                                    };
+                                    let here = on && here_non_terminal.as_ref() == Some(&place);
+                                    let found = found.map(|fit| {
+                                        (Spot::on(&machine, Place::NonTerminal(place.clone())), fit)
+                                    });
+                                    let row = Row::NonTerminal {
+                                        machine: machine.clone(),
+                                        place,
+                                        kind: *kind,
+                                        here,
+                                        hits: hits.unwrap_or_default(),
+                                    };
+                                    shown.push((row, found));
+                                }
                             }
                         }
                         assert!(
@@ -6679,8 +6944,10 @@ impl SidebarState {
         let Some(Lit::On(spot) | Lit::AwaitingWorktree { spot, .. }) = &self.lit else {
             return None;
         };
-        let Some(Place::View(gone)) = spot.place() else {
-            return None;
+        let gone_worktree = match spot.place() {
+            Some(Place::View(gone)) => &gone.worktree,
+            Some(Place::NonTerminal(gone)) => &gone.worktree,
+            _ => return None,
         };
         let listed = |spot: &Spot| rows.iter().any(|row| row.is_spot(spot));
         if listed(spot) {
@@ -6688,9 +6955,17 @@ impl SidebarState {
         }
         let at = self.row_of(spot)?;
         let machine = spot.machine();
-        let kin = |row: &&Row| {
-            matches!(row, Row::View { machine: of, place, .. }
-                if *of == machine && place.worktree.same(&gone.worktree))
+        let kin = |row: &&Row| match row {
+            Row::View {
+                machine: of, place, ..
+            } => *of == machine && place.worktree.same(gone_worktree),
+            Row::NonTerminal {
+                machine: of, place, ..
+            } => *of == machine && place.worktree.same(gone_worktree),
+            Row::Sleeping {
+                machine: of, place, ..
+            } => *of == machine && place.worktree.same(gone_worktree),
+            _ => false,
         };
         let (above, below) = (self.rows[..at].iter().rev(), self.rows[at + 1..].iter());
         below.chain(above).filter(kin).map(Row::spot).find(listed)
@@ -6736,13 +7011,17 @@ impl SidebarState {
             | Row::Worktree { .. }
             | Row::View { .. }
             | Row::Sleeping { .. }
+            | Row::NonTerminal { .. }
             | Row::Making { .. } => None,
         })
     }
 
     fn home_row(&self, at: usize) -> Option<usize> {
         let row = &self.rows[at];
-        if !matches!(row, Row::View { .. } | Row::Sleeping { .. }) {
+        if !matches!(
+            row,
+            Row::View { .. } | Row::Sleeping { .. } | Row::NonTerminal { .. }
+        ) {
             return None;
         }
         let home = self.row_of(&row.spot().worktree()?)?;
@@ -6785,11 +7064,14 @@ impl SidebarState {
                 Row::Worktree { machine, place, .. }
                     if machine == of && place.project.id() == held.project.id()
             ),
-            Mode::Reorder(Movable::Terminal(of, held)) => match row {
+            Mode::Reorder(Movable::View(of, held)) => match row {
                 Row::View { machine, place, .. } => {
                     machine == of && place.worktree.same(held.worktree())
                 }
                 Row::Sleeping { machine, place, .. } => {
+                    machine == of && place.worktree.same(held.worktree())
+                }
+                Row::NonTerminal { machine, place, .. } => {
                     machine == of && place.worktree.same(held.worktree())
                 }
                 _ => false,
@@ -6814,6 +7096,7 @@ impl SidebarState {
                     }
                     | Row::View { .. }
                     | Row::Sleeping { .. }
+                    | Row::NonTerminal { .. }
                     | Row::Making { .. } => true,
                 }
             }
@@ -6837,6 +7120,7 @@ impl SidebarState {
             Place::Worktree(place) => place.worktree,
             Place::View(place) => place.worktree.worktree,
             Place::Sleeping(place) => place.worktree.worktree,
+            Place::NonTerminal(place) => place.worktree.worktree,
         };
         Some((machine, worktree))
     }
@@ -6887,6 +7171,9 @@ impl SidebarState {
             Place::Worktree(place) => here.machine() == *on && place.worktree == worktree,
             Place::View(place) => here.machine() == *on && place.worktree.worktree == worktree,
             Place::Sleeping(place) => here.machine() == *on && place.worktree.worktree == worktree,
+            Place::NonTerminal(place) => {
+                here.machine() == *on && place.worktree.worktree == worktree
+            }
             Place::Session(_) => false,
         };
         if !same_worktree {
@@ -6924,6 +7211,16 @@ impl SidebarState {
                 changed |= self
                     .folds
                     .set(Fold::Worktree(on, sleeping.worktree.worktree), false)
+                    == FoldSet::Changed;
+            }
+            Place::NonTerminal(non_terminal) => {
+                changed |= self
+                    .folds
+                    .set(Fold::Project(on, non_terminal.worktree.project.id()), false)
+                    == FoldSet::Changed;
+                changed |= self
+                    .folds
+                    .set(Fold::Worktree(on, non_terminal.worktree.worktree), false)
                     == FoldSet::Changed;
             }
         }
@@ -7089,7 +7386,7 @@ impl SidebarState {
             Row::Worktree {
                 under: Under::Rows, ..
             } => match self.rows.get(at + 1) {
-                Some(Row::View { .. } | Row::Sleeping { .. }) => at + 1,
+                Some(Row::View { .. } | Row::Sleeping { .. } | Row::NonTerminal { .. }) => at + 1,
                 below => {
                     assert!(
                         below.is_none() && self.rows.len() == ROWS_MAX,
@@ -7104,6 +7401,7 @@ impl SidebarState {
             | Row::Worktree { .. }
             | Row::View { .. }
             | Row::Sleeping { .. }
+            | Row::NonTerminal { .. }
             | Row::Making { .. } => at,
         };
         assert!(self.stops(stop), "a row that needs you leads to a stop");
@@ -7555,7 +7853,10 @@ impl SidebarState {
                     let after = self.rows.iter().enumerate().skip(start + 1);
                     let mut after = after.filter(|(_, row)| match row {
                         Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => true,
-                        Row::Worktree { .. } | Row::View { .. } | Row::Sleeping { .. } => false,
+                        Row::Worktree { .. }
+                        | Row::View { .. }
+                        | Row::Sleeping { .. }
+                        | Row::NonTerminal { .. } => false,
                     });
                     after.next().map_or(self.rows.len(), |(at, _)| at)
                 };
@@ -7569,7 +7870,10 @@ impl SidebarState {
                 let first = self.row_of(&project).map_or(self.rows.len(), |at| at + 1);
                 let rows = self.rows.iter().enumerate().skip(first);
                 let rows = rows.take_while(|(_, row)| match row {
-                    Row::Worktree { .. } | Row::View { .. } | Row::Sleeping { .. } => true,
+                    Row::Worktree { .. }
+                    | Row::View { .. }
+                    | Row::Sleeping { .. }
+                    | Row::NonTerminal { .. } => true,
                     Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => false,
                 });
                 let rows: Vec<(usize, &Row)> = rows.collect();
@@ -7588,7 +7892,7 @@ impl SidebarState {
                     .map(|((start, id), end)| (*id, *start..end));
                 Spans::Worktrees(machine.clone(), held.project.clone(), spans.collect())
             }
-            Movable::Terminal(machine, held) => {
+            Movable::View(machine, held) => {
                 let worktree = held.worktree();
                 let rows = self.rows.iter().enumerate();
                 let rows = rows.filter_map(|(at, row)| match row {
@@ -7605,6 +7909,11 @@ impl SidebarState {
                     } if of == machine && place.worktree.same(worktree) => {
                         Some((place.view, at..at + 1))
                     }
+                    Row::NonTerminal {
+                        machine: of, place, ..
+                    } if of == machine && place.worktree.same(worktree) => {
+                        Some((place.view, at..at + 1))
+                    }
                     _ => None,
                 });
                 let spans: Vec<(ViewId, Range<usize>)> = rows.collect();
@@ -7614,7 +7923,7 @@ impl SidebarState {
                         .all(|pair| pair[0].1.end == pair[1].1.start),
                     "a worktree's views are listed together"
                 );
-                Spans::Terminals(machine.clone(), worktree.clone(), spans)
+                Spans::Views(machine.clone(), worktree.clone(), spans)
             }
         }
     }
@@ -7657,7 +7966,7 @@ impl SidebarState {
                     },
                 )
             }
-            Spans::Terminals(machine, worktree, spans) => {
+            Spans::Views(machine, worktree, spans) => {
                 let known = shelf(&self.shelves, machine).iter();
                 let known = known.flat_map(Known::worktrees);
                 let mut known = known.filter(|known| known.place.worktree == worktree.worktree);
@@ -7669,14 +7978,14 @@ impl SidebarState {
                     return Asked::Nothing;
                 };
                 let listed: Vec<ViewId> = spans.iter().map(|(id, _)| *id).collect();
-                let seen: Vec<ViewId> = known.terminal_ids().collect();
+                let seen: Vec<ViewId> = known.view_ids().collect();
                 let wanted = wanted(&seen, &listed);
                 if wanted == seen {
                     return Asked::Nothing;
                 }
                 (
                     machine.clone(),
-                    Reorder::Terminals {
+                    Reorder::Views {
                         worktree: worktree.worktree,
                         seen,
                         wanted,
@@ -7789,7 +8098,7 @@ impl SidebarState {
     }
 
     fn alone(&self, movable: &Movable) -> bool {
-        matches!(movable, Movable::Terminal(..)) && self.spans(movable).len() < 2
+        matches!(movable, Movable::View(..)) && self.spans(movable).len() < 2
     }
 
     fn lit_closable(&self) -> Option<(Closable, Context)> {
@@ -7930,6 +8239,18 @@ impl SidebarState {
                     project.dir,
                     worktree,
                     place.view,
+                    origin,
+                ))
+            }
+            Place::NonTerminal(place) => {
+                let project = self.project_target_of(machine, place.worktree.project.listed())?;
+                let worktree = self.worktree_row_of(machine, &place.worktree)?;
+                Some(Context::of_non_terminal(
+                    machine.clone(),
+                    project.dir,
+                    worktree,
+                    place.view,
+                    place.kind,
                     origin,
                 ))
             }
@@ -9102,6 +9423,7 @@ impl SidebarState {
         }
         let act = match scope {
             Scope::View(view) => Act::View(view),
+            Scope::NonTerminal(view) => Act::NonTerminal(view),
             Scope::Worktree(worktree) => self.worktree_closes(on, worktree)?,
             Scope::Project => self.project_closes(on, listed)?,
         };
@@ -9649,7 +9971,7 @@ impl SidebarState {
                         mode: flash::LandMode::Normal,
                     } => Asked::Show {
                         on,
-                        place: Place::View(place),
+                        place: place.into_place(),
                     },
                     flash::Land::Focus {
                         target: flash::FocusTarget::Worktree { on, place },
@@ -9663,7 +9985,7 @@ impl SidebarState {
                         mode: flash::LandMode::Insert,
                     } => Asked::Go {
                         on,
-                        place: Place::View(place),
+                        place: place.into_place(),
                     },
                     flash::Land::Focus {
                         target: flash::FocusTarget::Tile { on, worktree, view },
@@ -9832,7 +10154,7 @@ impl SidebarState {
         let Viewport::Expanded { moving, .. } = &mut self.viewport else {
             unreachable!("only an expanded sidebar holds pointer motion");
         };
-        *moving = next;
+        **moving = next;
     }
 
     fn drag(&mut self, mouse: MouseEvent, area: Rect) -> Asked {
@@ -9936,9 +10258,11 @@ impl SidebarState {
         let triangle = match row {
             Row::Project { .. } => Some(2),
             Row::Worktree { .. } => Some(3),
-            Row::Machine { .. } | Row::View { .. } | Row::Sleeping { .. } | Row::Making { .. } => {
-                None
-            }
+            Row::Machine { .. }
+            | Row::View { .. }
+            | Row::Sleeping { .. }
+            | Row::NonTerminal { .. }
+            | Row::Making { .. } => None,
         };
         if let Spot::Making(_, menu) = spot {
             self.close_search(wall);
@@ -10010,11 +10334,10 @@ impl SidebarState {
     }
 
     fn pull(&self) -> isize {
-        let Viewport::Expanded {
-            laid,
-            moving: Moving::Lifted(lift),
-        } = &self.viewport
-        else {
+        let Viewport::Expanded { laid, moving } = &self.viewport else {
+            return 0;
+        };
+        let Moving::Lifted(lift) = moving.as_ref() else {
             return 0;
         };
         if !lift.over {
@@ -10029,11 +10352,10 @@ impl SidebarState {
 
     fn hold(&mut self, at: Instant) -> bool {
         let by = self.pull();
-        let Viewport::Expanded {
-            laid,
-            moving: Moving::Lifted(lift),
-        } = &mut self.viewport
-        else {
+        let Viewport::Expanded { laid, moving } = &mut self.viewport else {
+            return false;
+        };
+        let Moving::Lifted(lift) = moving.as_mut() else {
             return false;
         };
         if by == 0 {
@@ -10172,15 +10494,15 @@ impl SidebarState {
         }
         let laid = self.layout_with(area, top, geometry, landed.as_deref(), notes, buttons);
         let mut moving = match &mut self.viewport {
-            Viewport::Collapsed { .. } => Moving::Still,
+            Viewport::Collapsed { .. } => Box::new(Moving::Still),
             Viewport::Expanded { moving, .. } => std::mem::take(moving),
         };
-        if matches!(&moving, Moving::Swept(sweep, under) if !under.keeps(*sweep, &laid)) {
-            moving = Moving::Still;
+        if matches!(moving.as_ref(), Moving::Swept(sweep, under) if !under.keeps(*sweep, &laid)) {
+            *moving = Moving::Still;
         }
         assert_eq!(laid.area, area, "relayout keeps the requested area");
         assert!(
-            !matches!(&moving, Moving::Swept(sweep, under) if !under.keeps(*sweep, &laid)),
+            !matches!(moving.as_ref(), Moving::Swept(sweep, under) if !under.keeps(*sweep, &laid)),
             "relayout clears any stale sweep"
         );
         self.viewport = Viewport::Expanded { laid, moving };
@@ -10750,10 +11072,12 @@ impl SidebarState {
         let (term, counted) = match search.term() {
             None => ("", String::new()),
             Some(term) => {
-                let found = self
-                    .rows
-                    .iter()
-                    .filter(|row| matches!(row, Row::View { .. } | Row::Sleeping { .. }));
+                let found = self.rows.iter().filter(|row| {
+                    matches!(
+                        row,
+                        Row::View { .. } | Row::Sleeping { .. } | Row::NonTerminal { .. }
+                    )
+                });
                 (
                     term.as_str(),
                     format!("{}/{}", found.count(), self.counts.views),
@@ -10915,7 +11239,7 @@ impl SidebarState {
                 let (title, keys) = lead.keys();
                 Bottom::Keys(title, keys)
             }
-            Mode::Reorder(Movable::Terminal(..)) => {
+            Mode::Reorder(Movable::View(..)) => {
                 Bottom::Keys(Action::Reorder.name(), &SELECTED_TERMINAL_KEYS)
             }
             Mode::Reorder(Movable::Project(..) | Movable::Worktree(..)) => {
@@ -11817,6 +12141,13 @@ fn machine_label(name: &str, shown: &str) -> String {
     label
 }
 
+const fn non_terminal_icon(kind: NonTerminalKind) -> Option<&'static str> {
+    match kind {
+        NonTerminalKind::Welcome => None,
+        NonTerminalKind::Review => Some(icons::GIT),
+    }
+}
+
 struct RowLines {
     lines: Vec<Line<'static>>,
     numbers: Vec<NumberAt>,
@@ -12214,6 +12545,42 @@ fn row_lines(
                 numbers: Vec::new(),
                 cuts,
                 spinner_visible,
+            }
+        }
+        Row::NonTerminal {
+            kind, here, hits, ..
+        } => {
+            let label = kind.label();
+            let label_style = Look::Plain.label();
+            let mut spans = vec![margin(*here)];
+            if let Some(badge) = flash_badge {
+                spans.extend(flash::gutter_spans(badge));
+            } else {
+                spans.push(Span::raw(INDENT));
+                spans.push(Span::raw(" "));
+                spans.push(Span::raw(" ".repeat(MARK)));
+            }
+            spans.push(Span::raw(" "));
+            match non_terminal_icon(*kind) {
+                Some(icon) => spans.push(Span::styled(icon, label_style)),
+                None => spans.push(Span::raw(" ".repeat(icons::WIDTH))),
+            }
+            spans.push(Span::raw(" "));
+            let prefix_width: usize = spans.iter().map(Span::width).sum();
+            assert_eq!(
+                prefix_width, LABEL,
+                "non-terminal view row prefix matches LABEL column"
+            );
+            let room = width.saturating_sub(LABEL + 1);
+            let active_hits = flash_hits.as_deref().unwrap_or(hits.as_slice());
+            let (shown, _wide) = lit(label, room, Keep::Start, active_hits, label_style);
+            let cuts: Vec<CutAt> = cut_at(0, LABEL, label, room).into_iter().collect();
+            spans.extend(shown);
+            RowLines {
+                lines: vec![Line::from(spans)],
+                numbers: Vec::new(),
+                cuts,
+                spinner_visible: false,
             }
         }
         Row::Making {
@@ -13451,7 +13818,7 @@ mod tests {
         let project = worktree.project.id();
         let at = Sitting::Worktree {
             worktree: worktree.worktree,
-            layout: SeatedLayout::Disconnected(*view),
+            layout: SeatedLayout::Disconnected(SeatedView::Terminal(*view)),
         };
         sidebar.sit(
             Seat {
@@ -13465,7 +13832,7 @@ mod tests {
 
     fn seat_in(project: u64, view: Option<u32>) -> Seat {
         let layout = view.map_or(SeatedLayout::Unlaid, |view| {
-            SeatedLayout::Disconnected(view_key(project, view))
+            SeatedLayout::Disconnected(SeatedView::Terminal(view_key(project, view)))
         });
         let (worktree, project) = (tab_of(project, 0), ProjectId::of(project).unwrap());
         let at = Sitting::Worktree { worktree, layout };
@@ -16337,6 +16704,7 @@ mod tests {
                 rest: Rest::Waking,
                 ..
             } => Some((view(place.view), "waking")),
+            Row::NonTerminal { place, .. } => Some((view(place.view), "non-terminal")),
             Row::Machine { .. }
             | Row::Project { .. }
             | Row::Worktree { .. }
@@ -19932,7 +20300,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -20003,7 +20371,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -20060,7 +20428,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -20638,7 +21006,7 @@ mod tests {
             layout: SeatedLayout::Live {
                 arranged: Grouped::Tabs,
                 version: None,
-                view: Some(older.view),
+                view: Some(SeatedView::Terminal(older.view)),
             },
         };
         let project = older.worktree.project.id();
@@ -20705,7 +21073,7 @@ mod tests {
             seat_with(SeatedLayout::Live {
                 arranged: Grouped::Tabs,
                 version: Some(version(11)),
-                view: Some(older.view),
+                view: Some(SeatedView::Terminal(older.view)),
             }),
             test_wall(),
         );
@@ -20719,7 +21087,7 @@ mod tests {
             seat_with(SeatedLayout::Live {
                 arranged: Grouped::Tabs,
                 version: Some(version(9)),
-                view: Some(older.view),
+                view: Some(SeatedView::Terminal(older.view)),
             }),
             test_wall(),
         );
@@ -20730,7 +21098,7 @@ mod tests {
         );
 
         sidebar.sit(
-            seat_with(SeatedLayout::Disconnected(older.view)),
+            seat_with(SeatedLayout::Disconnected(SeatedView::Terminal(older.view))),
             test_wall(),
         );
         assert_eq!(
@@ -23691,7 +24059,7 @@ mod tests {
             beside.mouse_rows(up, area, test_wall()),
             Asked::Move {
                 on: Machine::Local,
-                order: Reorder::Terminals {
+                order: Reorder::Views {
                     worktree: tab_of(10, 0),
                     seen: ids(&[1, 2]),
                     wanted: ids(&[2, 1]),
@@ -23736,7 +24104,7 @@ mod tests {
         };
         let moved = |seen: &[u32], wanted: &[u32]| Asked::Move {
             on: Machine::Local,
-            order: Reorder::Terminals {
+            order: Reorder::Views {
                 worktree: tab_of(10, 0),
                 seen: ids(seen),
                 wanted: ids(wanted),
@@ -26589,7 +26957,7 @@ mod tests {
                     layout: SeatedLayout::Live {
                         arranged: Grouped::Tabs,
                         version: None,
-                        view: Some(ViewKey::terminal(999)),
+                        view: Some(SeatedView::Terminal(ViewKey::terminal(999))),
                     },
                 },
             },
@@ -26659,5 +27027,252 @@ mod tests {
         assert!(pasted.open().is_some(), "pasting a PR link opens a menu");
         assert_eq!(pasted.pending_worktree_focus(), None);
         assert_eq!(lit_place(&pasted), lit_before_paste);
+    }
+
+    #[test]
+    fn a_review_view_shows_as_a_row_in_layout_order_focuses_reorders_flashes_searches_and_closes() {
+        use luned::api::listed_view::Kind;
+
+        let wall = test_wall();
+        let review_id = ViewId::of(10_000_099).unwrap();
+        let make_host = |include_review: bool, review_first: bool| {
+            let mut built = host(
+                vec![session(
+                    "older",
+                    10,
+                    vec![view(1, 0, "/w/a", "claude"), view(2, 0, "/w/a", "htop")],
+                )],
+                vec![agent("older", 1, Status::Busy, Some("claude"))],
+            );
+            let Some(api::Projects {
+                held: Some(api::projects::Held::Kept(kept)),
+            }) = &mut built.projects
+            else {
+                panic!("kept projects");
+            };
+            let wt = &mut rows_mut(&mut kept.projects[0])[0];
+            let t1 = wt.terminals[0].id;
+            let t2 = wt.terminals[1].id;
+            let lv = |id, kind| api::ListedView {
+                id,
+                kind: Some(kind),
+            };
+            wt.listed_views = match (include_review, review_first) {
+                (false, _) => vec![lv(t1, Kind::Terminal(())), lv(t2, Kind::Terminal(()))],
+                (true, false) => vec![
+                    lv(t1, Kind::Terminal(())),
+                    lv(review_id.get(), Kind::Review(())),
+                    lv(t2, Kind::Terminal(())),
+                ],
+                (true, true) => vec![
+                    lv(review_id.get(), Kind::Review(())),
+                    lv(t1, Kind::Terminal(())),
+                    lv(t2, Kind::Terminal(())),
+                ],
+            };
+            built
+        };
+
+        let mut sidebar = fresh();
+        sidebar.hear(make_host(true, false));
+        sidebar.focus(Keys::Sidebar, wall);
+
+        let rows = rows_shown(&mut sidebar);
+        let at_claude = rows
+            .iter()
+            .position(|line| line.contains("claude"))
+            .unwrap();
+        let at_diff = rows.iter().position(|line| line.contains("Diff")).unwrap();
+        let at_htop = rows.iter().position(|line| line.contains("htop")).unwrap();
+        assert!(
+            at_claude < at_diff && at_diff < at_htop,
+            "review view sits in its layout order between terminals: {rows:?}"
+        );
+        assert!(
+            rows[at_diff].contains(icons::GIT),
+            "review row shows its git icon: {:?}",
+            rows[at_diff]
+        );
+        assert!(
+            !rows[at_diff].contains(NEW),
+            "review row never shows an unread dot: {:?}",
+            rows[at_diff]
+        );
+
+        let worktree = WorktreePlace {
+            project: ProjectRow::new("older", 10),
+            worktree: tab_of(10, 0),
+        };
+        let review_place = NonTerminalPlace {
+            worktree: worktree.clone(),
+            view: review_id,
+            kind: NonTerminalKind::Review,
+        };
+        let review_spot = Spot::Local(Place::NonTerminal(review_place.clone()));
+
+        sidebar.sit(
+            Seat {
+                on: Machine::Local,
+                project: ProjectId::of(10).unwrap(),
+                at: Sitting::Worktree {
+                    worktree: tab_of(10, 0),
+                    layout: SeatedLayout::Live {
+                        arranged: Grouped::Tabs,
+                        version: None,
+                        view: Some(SeatedView::NonTerminal(review_id)),
+                    },
+                },
+            },
+            wall,
+        );
+        let seated_rows = rows_shown(&mut sidebar);
+        let seated_diff = seated_rows
+            .iter()
+            .find(|line| line.contains("Diff"))
+            .unwrap();
+        assert!(
+            seated_diff.starts_with(HERE_MARK),
+            "focused review row carries the here mark: {seated_diff:?}"
+        );
+
+        sidebar.light(review_spot.clone());
+        assert_eq!(
+            sidebar.key(&char('u'), moment(160_000)),
+            Asked::Nothing,
+            "pressing u on a review row does nothing"
+        );
+        let after_u = rows_shown(&mut sidebar);
+        assert!(
+            !after_u
+                .iter()
+                .find(|line| line.contains("Diff"))
+                .unwrap()
+                .contains(NEW),
+            "review row stays un-dotted after u"
+        );
+
+        let ctx = sidebar.row_context();
+        assert!(ctx.fits(Action::CloseTerminal));
+        assert!(!ctx.fits(Action::RenameTerminal));
+        assert!(!ctx.fits(Action::UnreadTerminal));
+        assert!(!ctx.fits(Action::SleepAgent));
+        assert!(!ctx.fits(Action::WakeAgent));
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(
+            sidebar.key(&enter, moment(160_000)),
+            Asked::Go {
+                on: Machine::Local,
+                place: Place::NonTerminal(review_place.clone()),
+            }
+        );
+
+        let area = Rect::new(0, 0, 32, 16);
+        let _ = drawn(&mut sidebar, true, area.width, area.height);
+        let row_y = area.y
+            + u16::try_from(HEADER + sidebar.rows.line_of(sidebar.row_of(&review_spot).unwrap()))
+                .unwrap();
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 8,
+            row: row_y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: area.x + 8,
+            row: row_y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = sidebar.mouse_rows(down, area, wall);
+        assert_eq!(
+            sidebar.mouse_rows(up, area, wall),
+            Asked::Show {
+                on: Machine::Local,
+                place: Place::NonTerminal(review_place.clone()),
+            }
+        );
+
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
+        let review_target = flash::TargetId::View(Machine::Local, review_id);
+        let Some(flash::Badge::One(diff_key)) = sidebar.flash().unwrap().label_of(&review_target)
+        else {
+            panic!("review row gets a flash label");
+        };
+        assert_eq!(
+            sidebar.key(&char(diff_key.as_char()), moment(160_000)),
+            Asked::Show {
+                on: Machine::Local,
+                place: Place::NonTerminal(review_place.clone()),
+            },
+            "flash lands on the review row"
+        );
+
+        type_in(&mut sidebar, "/diff");
+        assert_eq!(sidebar.lit_spot(), Some(&review_spot));
+        assert_eq!(
+            sidebar.key(&enter, moment(160_000)),
+            Asked::Go {
+                on: Machine::Local,
+                place: Place::NonTerminal(review_place.clone()),
+            }
+        );
+
+        sidebar.light(review_spot.clone());
+        type_in(&mut sidebar, "v");
+        let t1 = view_id_in(10, 1);
+        let t2 = view_id_in(10, 2);
+        assert_eq!(
+            sidebar.key(&char('K'), moment(160_000)),
+            Asked::Move {
+                on: Machine::Local,
+                order: Reorder::Views {
+                    worktree: tab_of(10, 0),
+                    seen: vec![t1, review_id, t2],
+                    wanted: vec![review_id, t1, t2],
+                },
+                ticket: 1,
+            }
+        );
+        let moved_rows = rows_shown(&mut sidebar);
+        let at_diff_moved = moved_rows
+            .iter()
+            .position(|line| line.contains("Diff"))
+            .unwrap();
+        let at_claude_moved = moved_rows
+            .iter()
+            .position(|line| line.contains("claude"))
+            .unwrap();
+        assert!(
+            at_diff_moved < at_claude_moved,
+            "reordering moves Diff above claude: {moved_rows:?}"
+        );
+        let _ = sidebar.key(&esc, moment(160_000));
+        sidebar.hear(make_host(true, true));
+
+        sidebar.light(review_spot.clone());
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(
+            sidebar.key(&char('d'), moment(160_050)),
+            Asked::Close {
+                on: Machine::Local,
+                act: Act::NonTerminal(review_id),
+                ticket: 2,
+            },
+            "d d closes a review view without prompting even when a sibling agent is working"
+        );
+
+        sidebar.hear(make_host(false, false));
+        let closed_rows = rows_shown(&mut sidebar);
+        assert!(
+            !closed_rows.iter().any(|line| line.contains("Diff")),
+            "closed review view leaves the sidebar: {closed_rows:?}"
+        );
+        assert_eq!(
+            sidebar.lit_spot(),
+            Some(&Spot::Local(view_of("older", 10, 1))),
+            "after closing Diff, the highlight lands on the next view"
+        );
     }
 }

@@ -109,8 +109,8 @@ use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverla
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sidebar::{
     self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
-    RightTarget, Room, Seat, SeatedLayout, Sidebar, SidebarDisplay, SidebarView, Sitting,
-    SpinnerFrame, ViewKey,
+    RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay, SidebarView,
+    Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Speech, Spoken};
@@ -3557,6 +3557,7 @@ impl Runner {
         self.keep_change(slot.run(move || {
             let asked = || match &act {
                 Act::View(view) => worktrees::closed_view(&luned, &on, view.key()),
+                Act::NonTerminal(view) => worktrees::closed_non_terminal(&luned, &on, *view),
                 Act::Worktree { worktree, seen, .. } => {
                     worktrees::closed(&luned, &on, *worktree, seen)
                 }
@@ -9860,6 +9861,17 @@ impl App {
                 }
                 self.go_worktree(machine, place.worktree.worktree, Some(place.view), now);
             }
+            Place::NonTerminal(place) => {
+                let held = project
+                    .worktrees()
+                    .iter()
+                    .find(|it| it.id == place.worktree.worktree)
+                    .is_some_and(|it| it.view(place.view).is_some());
+                if !held {
+                    return Err(format!("luned lists no view {} in {session}", place.view));
+                }
+                self.go_worktree(machine, place.worktree.worktree, Some(place.view), now);
+            }
         }
         Ok(())
     }
@@ -9931,7 +9943,7 @@ impl App {
         let held = |machine: &Machine| {
             let projects = self.projected.projects(machine).iter();
             let worktrees = projects.flat_map(rows::Project::worktrees);
-            let open = worktrees.filter(|it| !it.terminals.is_empty());
+            let open = worktrees.filter(|it| !it.views.is_empty());
             let others = open.filter(|it| machine != on || Some(it.id) != left);
             projects::last_used(others.map(|it| (it.id, it.used)))
         };
@@ -9980,8 +9992,12 @@ impl App {
         };
         let view = right
             .focused()
-            .and_then(|focused| shown_worktree.terminal(focused)?.key())
-            .map(ViewKey::of);
+            .and_then(|focused| match shown_worktree.view(focused)? {
+                rows::View::Terminal(terminal) => {
+                    terminal.key().map(ViewKey::of).map(SeatedView::Terminal)
+                }
+                rows::View::NonTerminal { id, .. } => Some(SeatedView::NonTerminal(*id)),
+            });
         let layout = match (right.arranged(), view) {
             (Some((arranged, version)), view) => SeatedLayout::Live {
                 arranged,
@@ -12753,7 +12769,7 @@ mod tests {
                 project: ProjectId::of(1).unwrap(),
                 at: Sitting::Worktree {
                     worktree: WorktreeId::of(100).unwrap(),
-                    layout: SeatedLayout::Disconnected(ViewKey::terminal(1)),
+                    layout: SeatedLayout::Disconnected(SeatedView::Terminal(ViewKey::terminal(1))),
                 },
             },
             now.system,
@@ -16610,7 +16626,7 @@ mod tests {
                     layout: SeatedLayout::Live {
                         arranged: Grouped::Tabs,
                         version: None,
-                        view: Some(ViewKey::terminal(1)),
+                        view: Some(SeatedView::Terminal(ViewKey::terminal(1))),
                     },
                 },
             },
@@ -20929,7 +20945,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                     layout: SeatedLayout::Live {
                         arranged: Grouped::Tabs,
                         version: None,
-                        view: Some(ViewKey::terminal(2)),
+                        view: Some(SeatedView::Terminal(ViewKey::terminal(2))),
                     },
                 },
             },
@@ -21190,7 +21206,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
                     layout: SeatedLayout::Live {
                         arranged: Grouped::Tabs,
                         version: None,
-                        view: Some(ViewKey::terminal(2)),
+                        view: Some(SeatedView::Terminal(ViewKey::terminal(2))),
                     },
                 },
             },

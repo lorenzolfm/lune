@@ -1394,6 +1394,10 @@ fn highlighted(context: &Context) -> String {
             let name = worktree.place.project.listed().name();
             format!("sleeping view {name}:{}", view.get())
         }
+        Focus::NonTerminal { worktree, kind, .. } => {
+            let name = worktree.place.project.listed().name();
+            format!("{} view in {name}", kind.label())
+        }
         Focus::Worktree { worktree, .. } => format!(
             "worktree {} of project {}",
             worktree.name,

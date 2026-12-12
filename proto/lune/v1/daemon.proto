@@ -984,8 +984,18 @@ message Worktree {
   google.protobuf.Timestamp used_at = 9;
   optional FlowSummary flow = 12;
   repeated ListedTab tabs = 13;
+  repeated ListedView listed_views = 14;
   reserved 10, 11;
   reserved "views", "arranged";
+}
+
+message ListedView {
+  fixed64 id = 1;
+  oneof kind {
+    google.protobuf.Empty terminal = 2;
+    google.protobuf.Empty welcome = 3;
+    google.protobuf.Empty review = 4;
+  }
 }
 
 message ListedTab {
@@ -1183,6 +1193,7 @@ message ChangeProjectsRequest {
 
   message CloseView {
     TerminalKey terminal = 1;
+    optional fixed64 view = 2;
   }
 
   message ReviveView {}
