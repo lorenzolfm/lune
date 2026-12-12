@@ -97,6 +97,8 @@ use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
+use crate::toasts;
+use crate::told::{self, Telling};
 use crate::tray;
 use crate::viewed::{FocusedView, Placing};
 
@@ -133,8 +135,6 @@ const SELECTED_TERMINAL_KEYS: [(Label, &str); 4] = [
     (Label::code(KeyCode::Esc), "Done"),
 ];
 
-const COPIED_SHOWS: Duration = Duration::from_secs(3);
-
 pub const NARROWEST: u16 = 16;
 
 const COLLAPSED_ROWS: u16 = 4;
@@ -164,7 +164,6 @@ pub const SPIN: Duration = Duration::from_millis(100);
 pub const SCROLL: Duration = Duration::from_millis(60);
 pub const ROWS_MAX: usize = 8192;
 const FILING_MAX: usize = 64;
-const PAUSED_NOTES_MAX: usize = 3;
 pub(crate) const WORKING_MAX: usize = 64;
 
 const _: () = assert!(WORKING_MAX > 0, "sidebar accepts at least one waiting task");
@@ -1740,6 +1739,19 @@ impl Away {
             Away::Unreached { since, word, .. } => (word, *since),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Topic {
+    Luned,
+    Projects(Machine),
+    Unlisted,
+    Unread,
+    UnreadHosts,
+    Reach(Destination),
+    Flow(Machine, WorktreeId),
+    Folds,
+    News,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3559,6 +3571,7 @@ mod sealed {
         pub(super) fn edit<R>(&mut self, change: impl FnOnce(&mut SidebarState) -> R) -> R {
             let result = change(&mut self.state);
             self.state.relayout();
+            self.state.tell();
             result
         }
 
@@ -3566,6 +3579,7 @@ mod sealed {
             let changed = change(&mut self.state);
             if changed {
                 self.state.relayout();
+                self.state.tell();
             }
             changed
         }
@@ -3805,8 +3819,6 @@ pub struct SidebarState {
     view_titles_revision: u64,
     rows: Rows,
     counts: Counts,
-    refused: Vec<String>,
-    unlisted_machines: usize,
     keys: Keys,
     here_row: Option<Spot>,
     lit: Option<Lit>,
@@ -3814,13 +3826,12 @@ pub struct SidebarState {
     viewport: Viewport,
     revealed: Option<Spot>,
     notices: Notices,
-    copied: Option<(Copied, Instant)>,
+    told: told::Told<Topic>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
     filing: BTreeMap<u64, String>,
-    filed: Option<String>,
     due: Option<SystemTime>,
     anomalies: Troubles,
 }
@@ -4779,8 +4790,8 @@ impl Sidebar {
         self.edit(|state| state.number_clicked(link))
     }
 
-    pub fn copied(&mut self, copied: Copied, steady: Instant) {
-        self.edit(|state| state.copied(copied, steady));
+    pub fn copied(&mut self, copied: &Copied) {
+        self.edit_without_layout(|state| state.copied(copied));
     }
 
     pub fn float_menu(&mut self, context: Context) {
@@ -5042,8 +5053,6 @@ impl SidebarState {
             view_titles_revision: 0,
             rows: Rows::default(),
             counts: Counts::default(),
-            refused: Vec::new(),
-            unlisted_machines: 0,
             keys: Keys::default(),
             here_row: None,
             lit: None,
@@ -5054,13 +5063,12 @@ impl SidebarState {
             },
             revealed: None,
             notices: Notices::new(now),
-            copied: None,
+            told: told::Told::default(),
             image_going: None,
             aloud: None,
             making: BTreeMap::new(),
             making_here: None,
             filing: BTreeMap::new(),
-            filed: None,
             due: None,
             anomalies: Troubles::default(),
         };
@@ -5279,26 +5287,14 @@ impl SidebarState {
     }
 
     fn advance_timers(&mut self, steady: Instant) -> bool {
-        let mut changed = false;
-        let over = |then: Instant| {
-            steady
-                .checked_duration_since(then)
-                .expect("steady clock does not move backwards")
-                >= COPIED_SHOWS
-        };
-        if self.copied.take_if(|(_, then)| over(*then)).is_some() {
-            changed = true;
-        }
         let has_keys = self.has_keys();
-        changed |= self.modes.advance_chord_timer(steady, has_keys);
-        changed
+        self.modes.advance_chord_timer(steady, has_keys)
     }
 
     fn lost(&mut self, why: String) -> bool {
         if self.away.as_ref() == Some(&why) {
             return false;
         }
-        log::say(&format!("luned: {why}"));
         self.away = Some(why);
         self.live_lists = None;
         true
@@ -6242,6 +6238,126 @@ impl SidebarState {
         log::say_at(notice.text(), notice.at().system);
     }
 
+    fn tell(&mut self) {
+        for (level, said) in self.told.tell(self.standing()) {
+            self.notify_said(level, said);
+        }
+    }
+
+    fn standing(&self) -> Vec<(Topic, Telling)> {
+        let mut standing = Vec::new();
+        if let Some(away) = &self.away {
+            says(
+                &mut standing,
+                Topic::Luned,
+                Level::Error,
+                format!("luned: {away}"),
+            );
+        }
+        for shelf in &self.shelves {
+            if let Some(refused) = shelf.refused() {
+                says(
+                    &mut standing,
+                    Topic::Projects(shelf.machine.clone()),
+                    Level::Error,
+                    refused,
+                );
+            }
+        }
+        if let Some(host) = &self.host {
+            let listed = machines(host, &self.shelves);
+            if listed.left_out > 0 {
+                let count = listed.left_out;
+                let machines = if count == 1 { "machine" } else { "machines" };
+                let unlisted = format!(
+                    "luned: {count} {machines} with a destination lune does not read, or named \
+                     twice, not listed"
+                );
+                says(&mut standing, Topic::Unlisted, Level::Warn, unlisted);
+            }
+            if let Some(unread) = host.unread_count() {
+                says(
+                    &mut standing,
+                    Topic::Unread,
+                    Level::Error,
+                    unread.to_string(),
+                );
+            }
+            if host.unread_hosts.is_some_and(|it| it > 0) {
+                let unread = "luned could not read all of lune's hosts file: its log says why";
+                says(
+                    &mut standing,
+                    Topic::UnreadHosts,
+                    Level::Error,
+                    unread.to_owned(),
+                );
+            }
+            for (destination, seen) in listed.others {
+                let topic = Topic::Reach(destination.clone());
+                match seen {
+                    Ok(_) => {}
+                    Err(Away::Reaching) => standing.push((topic, Telling::Holds)),
+                    Err(Away::Here) => {
+                        let here = format!("{destination}: {}", luned::THIS_MACHINE);
+                        says(&mut standing, topic, Level::Info, here);
+                    }
+                    Err(Away::Unreached { why, ssh_said, .. }) => {
+                        let unreached = match ssh_said {
+                            Some(said) => format!("{destination}: {why}; ssh said \"{said}\""),
+                            None => format!("{destination}: {why}"),
+                        };
+                        says(&mut standing, topic, Level::Error, unreached);
+                    }
+                }
+            }
+        }
+        for shelf in &self.shelves {
+            for worktree in shelf.projects().iter().flat_map(Known::worktrees) {
+                let Some(flow) = worktree.flow.as_deref() else {
+                    continue;
+                };
+                let level = match flow.status {
+                    FlowStatus::Paused {
+                        notice_dismissed: false,
+                        ..
+                    } => Level::Warn,
+                    FlowStatus::ConfirmMerge => Level::Info,
+                    FlowStatus::Paused {
+                        notice_dismissed: true,
+                        ..
+                    }
+                    | FlowStatus::Running
+                    | FlowStatus::WaitingInteractive
+                    | FlowStatus::StoppingForTakeOver
+                    | FlowStatus::Merged
+                    | FlowStatus::ReadyToMerge
+                    | FlowStatus::Reviewed => continue,
+                };
+                let detail = flow.detail.as_deref().unwrap_or("waiting for you");
+                let said = format!("{} {}: {detail}", worktree.name.as_str(), flow.badge);
+                let topic = Topic::Flow(shelf.machine.clone(), worktree.place.worktree);
+                says(&mut standing, topic, level, said);
+            }
+        }
+        if let Some(lost) = self.folds.lost() {
+            says(
+                &mut standing,
+                Topic::Folds,
+                Level::Error,
+                format!("folds stay in this lune: {lost}"),
+            );
+        }
+        if let Some(lost) = self.news.lost() {
+            says(
+                &mut standing,
+                Topic::News,
+                Level::Error,
+                format!("dots stay in this lune: {lost}"),
+            );
+        }
+        standing
+    }
+
     fn dismiss_notice(&mut self) {
         if !self.notices.dismiss() {
             self.notify(Level::Info, NOTHING_TO_DISMISS.to_owned());
@@ -6262,9 +6378,10 @@ impl SidebarState {
             Ok(filed) => {
                 log::say(&format!("issue: filed {}", filed.link().url()));
                 let (number, title) = (filed.number(), filed.title());
-                self.filed = Some(format!(
-                    "filed {number} in {repository}: {title}; link copied"
-                ));
+                self.notify(
+                    Level::Info,
+                    format!("filed {number} in {repository}: {title}; link copied"),
+                );
             }
             Err(Unfiled::Refused(why)) => {
                 self.notify(
@@ -6316,7 +6433,7 @@ impl SidebarState {
         let Viewport::Expanded { laid, moving } = &self.viewport else {
             return SidebarView::Collapsed {
                 away: self.away.is_some(),
-                tinted: self.image_going.is_some() || self.copied.is_some(),
+                tinted: self.image_going.is_some(),
                 tallies: (self.counts.new, self.counts.busy, self.counts.shell),
                 paused: self.aloud.as_ref().is_some_and(aloud::Shown::paused),
                 title: self.seat_name.clone(),
@@ -6390,8 +6507,6 @@ impl SidebarState {
             .map(|key| (sits_on.clone(), key));
         let mut due: Option<SystemTime> = None;
         let listed = machines(host, &self.shelves);
-        let unlisted_machines = listed.left_out;
-        let refused = self.shelves.iter().filter_map(Shelf::refused).collect();
         let finder = match self.modes.mode() {
             Mode::Search(search) => search.term().map(|term| Finder::of_term(term, typos)),
             Mode::Idle | Mode::Pending(_) | Mode::Flash(_) | Mode::Reorder(_) | Mode::Menu(..) => {
@@ -6859,8 +6974,6 @@ impl SidebarState {
             self.view_titles_revision = self.view_titles_revision.wrapping_add(1);
         }
         self.counts = counts;
-        self.refused = refused;
-        self.unlisted_machines = unlisted_machines;
         self.here_key = here_key;
         self.finished = finished;
         self.here_row = self.here_spot().and_then(|spot| self.row_for(&spot));
@@ -7474,51 +7587,32 @@ impl SidebarState {
             Came::Read => ChordWait::Shown,
             Came::Typed => ChordWait::Until(now.steady + PAUSE),
         };
-        let clear = |this: &mut SidebarState| {
-            this.copied = None;
-            this.filed = None;
-        };
         match self.modes.mode() {
             Mode::Menu(placed, menu) => match (placed, menu.as_ref()) {
                 (Placed::Sidebar, Menu::Waiting(_)) => {
                     self.waiting_sidebar_menu_key(key, now.system, wait)
                 }
                 (Placed::Afloat, Menu::Waiting(_)) => {
-                    clear(self);
                     if key.kind != KeyEventKind::Repeat && menu::closes(key) {
                         self.end_mode();
                     }
                     Asked::Nothing
                 }
-                (_, Menu::Interactive(_)) => {
-                    clear(self);
-                    self.interactive_menu_key(key, now.system)
-                }
+                (_, Menu::Interactive(_)) => self.interactive_menu_key(key, now.system),
             },
-            Mode::Search(_) => {
-                clear(self);
-                match BareKey::parse(key) {
-                    Some(bare) => self.search_key(bare, now.system),
-                    None => Asked::Nothing,
-                }
-            }
-            Mode::Flash(_) => {
-                clear(self);
-                self.flash_key(key, now.system)
-            }
-            Mode::Pending(Pending::AllKeys(_)) => {
-                clear(self);
-                self.all_keys_key(key, now.system, wait)
-            }
+            Mode::Search(_) => match BareKey::parse(key) {
+                Some(bare) => self.search_key(bare, now.system),
+                None => Asked::Nothing,
+            },
+            Mode::Flash(_) => self.flash_key(key, now.system),
+            Mode::Pending(Pending::AllKeys(_)) => self.all_keys_key(key, now.system, wait),
             Mode::Pending(Pending::Chord(..)) => {
-                clear(self);
                 let Some((lead, idle)) = self.modes.take_chord() else {
                     unreachable!("matched an active chord mode");
                 };
                 self.chord_key(lead, idle, key, now.system, wait)
             }
             Mode::Reorder(_) => {
-                clear(self);
                 let Some(bare) = BareKey::parse(key) else {
                     return Asked::Nothing;
                 };
@@ -7533,7 +7627,6 @@ impl SidebarState {
                 }
             }
             Mode::Idle => {
-                clear(self);
                 let Some(bare) = BareKey::parse(key) else {
                     return Asked::Nothing;
                 };
@@ -7555,8 +7648,6 @@ impl SidebarState {
             return Asked::Nothing;
         }
         if menu::closes(key) {
-            self.copied = None;
-            self.filed = None;
             self.end_mode();
             return Asked::Nothing;
         }
@@ -7564,8 +7655,6 @@ impl SidebarState {
             && !matches!(bare.code(), KeyCode::Modifier(_))
         {
             let idle = self.modes.clear_to_idle();
-            self.copied = None;
-            self.filed = None;
             self.top_key(idle, bare, wall, wait)
         } else {
             Asked::Nothing
@@ -7697,13 +7786,12 @@ impl SidebarState {
                 "a paused chord stays hidden while due"
             );
         }
-        let copied = self.copied.as_ref().map(|(_, then)| *then + COPIED_SHOWS);
         let shell = self.due.and_then(|at| {
             now.steady
                 .checked_add(at.duration_since(now.system).unwrap_or(Duration::ZERO))
         });
         let fades = self.notices.due();
-        [shows, copied, shell, fades].into_iter().flatten().min()
+        [shows, shell, fades].into_iter().flatten().min()
     }
 
     fn all_keys_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
@@ -7735,8 +7823,8 @@ impl SidebarState {
         Asked::Copy(link)
     }
 
-    fn copied(&mut self, copied: Copied, steady: Instant) {
-        self.copied = Some((copied, steady));
+    fn copied(&mut self, copied: &Copied) {
+        self.notify(Level::Info, copied.said(toasts::LINE_MAX));
     }
 
     fn selected_key(&mut self, key: BareKey, wall: SystemTime) -> SelectedKey {
@@ -8675,7 +8763,7 @@ impl SidebarState {
     }
 
     fn fail_in_view_of(&mut self, menu: MenuId, making: Making, why: String) {
-        log::say(&why);
+        self.notify(Level::Error, why.clone());
         let why = match why.strip_prefix(SAID_BY_MENU) {
             Some(said) => said.to_owned(),
             None => why,
@@ -10796,7 +10884,7 @@ impl SidebarState {
         let width = usize::from(area.width.saturating_sub(1));
         let rule = if self.away.is_some() {
             Style::new().fg(ERROR)
-        } else if self.image_going.is_some() || self.copied.is_some() {
+        } else if self.image_going.is_some() {
             Style::new().fg(NAME)
         } else {
             Style::new().fg(moonlight::MUTE)
@@ -10844,7 +10932,9 @@ impl SidebarState {
     fn title(&self, width: usize, spinner_frame: SpinnerFrame) -> Line<'static> {
         let focused = self.has_keys();
         let dim = Style::new().fg(moonlight::MUTE);
-        let moon = if focused {
+        let moon = if self.away.is_some() {
+            Style::new().fg(ERROR)
+        } else if focused {
             Style::new().fg(ACCENT)
         } else {
             dim
@@ -10907,51 +10997,6 @@ impl SidebarState {
         spinner_frame: SpinnerFrame,
     ) -> (Notes, Spots<aloud::Button>) {
         let mut notes = Notes::default();
-        let error = Style::new().fg(ERROR);
-        if let Some(away) = &self.away {
-            notes.say(&format!("luned: {away}"), width, error);
-        }
-        for refused in &self.refused {
-            notes.say(refused, width, error);
-        }
-        if self.unlisted_machines > 0 {
-            let count = self.unlisted_machines;
-            let machines = if count == 1 { "machine" } else { "machines" };
-            let unlisted = format!(
-                "luned: {count} {machines} with a destination lune does not read, or named \
-                 twice, not listed"
-            );
-            notes.say(&unlisted, width, error);
-        }
-        if let Some(unread) = self.host.as_ref().and_then(Host::unread_count) {
-            notes.say(&unread.to_string(), width, error);
-        }
-        if self
-            .host
-            .as_ref()
-            .is_some_and(|host| host.unread_hosts.is_some_and(|it| it > 0))
-        {
-            let unread = "luned could not read all of lune's hosts file: its log says why";
-            notes.say(unread, width, error);
-        }
-        if let Some(why) = self.unreached() {
-            notes.say(&why, width, error);
-        }
-        for flow_note in self.waiting_flow_notes() {
-            notes.say(&flow_note, width, error);
-        }
-        if let Some(lost) = self.folds.lost() {
-            notes.say(&format!("folds stay in this lune: {lost}"), width, error);
-        }
-        if let Some(lost) = self.news.lost() {
-            notes.say(&format!("dots stay in this lune: {lost}"), width, error);
-        }
-        if let Some((copied, _)) = &self.copied {
-            notes.say(&copied.said(note_room(width)), width, Style::new().fg(NAME));
-        }
-        if let Some(filed) = &self.filed {
-            notes.say(filed, width, Style::new().fg(NAME));
-        }
         for repository in self.filing.values().take(FILING_MAX) {
             let filing = format!("Filing an issue in {repository}…");
             notes.wait(&filing, width, Style::new().fg(NAME), spinner_frame);
@@ -11122,100 +11167,6 @@ impl SidebarState {
         (lines, spots.down(at))
     }
 
-    fn unreached(&self) -> Option<String> {
-        if !self.has_keys() {
-            return None;
-        }
-        let machine = self.lit_spot()?.machine();
-        match self.listed_machine_row(&machine)? {
-            (
-                name,
-                Some(Away::Unreached {
-                    why,
-                    ssh_said: Some(said),
-                    ..
-                }),
-                _,
-            ) => Some(format!("{name}: {why}; ssh said \"{said}\"")),
-            (
-                name,
-                Some(Away::Unreached {
-                    why,
-                    ssh_said: None,
-                    ..
-                }),
-                _,
-            ) => Some(format!("{name}: {why}")),
-            (name, Some(Away::Here), _) => Some(format!("{name}: {}", luned::THIS_MACHINE)),
-            (_, None | Some(Away::Reaching), _) => None,
-        }
-    }
-
-    fn waiting_flow_notes(&self) -> Vec<String> {
-        let context = self.row_context();
-        let keyed = self.has_keys();
-        let selected = context
-            .worktree_row()
-            .map(|row| (context.machine(), row.place.worktree));
-        let mut notes = Vec::new();
-        if keyed
-            && let Some(flow) = context.flow()
-            && flow.status == FlowStatus::ConfirmMerge
-        {
-            let detail = flow.detail.as_deref().unwrap_or("waiting for you");
-            let merge = menu::spelled(Action::FlowAdvance, Origin::Sidebar);
-            let abort = menu::spelled(Action::FlowAbort, Origin::Sidebar);
-            notes.push(format!(
-                "ship ({}): {detail} · {merge} merge, {abort} abort",
-                flow.stage_label
-            ));
-        }
-        let mut paused: Vec<(bool, &Said, &FlowRow)> = self
-            .shelves
-            .iter()
-            .flat_map(|shelf| {
-                shelf
-                    .projects()
-                    .iter()
-                    .flat_map(Known::worktrees)
-                    .map(move |worktree| (&shelf.machine, worktree))
-            })
-            .filter_map(|(machine, worktree)| {
-                let flow = worktree.flow.as_deref()?;
-                let here = selected == Some((machine, worktree.place.worktree));
-                matches!(
-                    flow.status,
-                    FlowStatus::Paused {
-                        notice_dismissed: false,
-                        ..
-                    }
-                )
-                .then_some((here, &worktree.name, flow))
-            })
-            .collect();
-        paused.sort_by_key(|(here, _, _)| !here);
-        for (here, name, flow) in paused.iter().take(PAUSED_NOTES_MAX) {
-            let detail = flow.detail.as_deref().unwrap_or("waiting for you");
-            let mut note = format!("{} {}: {detail}", name.as_str(), flow.badge);
-            let keys = flow_keys(flow);
-            if *here && keyed && !keys.is_empty() {
-                note.push_str(" · ");
-                note.push_str(&keys);
-            }
-            notes.push(note);
-        }
-        let more = paused.len().saturating_sub(PAUSED_NOTES_MAX);
-        if more > 0 {
-            let noun = if more == 1 { "flow" } else { "flows" };
-            notes.push(format!("…and {more} more {noun} paused"));
-        }
-        assert!(
-            notes.len() <= PAUSED_NOTES_MAX + 2,
-            "a merge note, the paused flows' notes and a count at most"
-        );
-        notes
-    }
-
     fn bottom(&self) -> Bottom<'_> {
         match self.modes.mode() {
             Mode::Menu(Placed::Sidebar, menu) => Bottom::Menu(menu),
@@ -11236,6 +11187,12 @@ impl SidebarState {
             Mode::Idle | Mode::Pending(Pending::Chord(_, ChordWait::Until(_))) => Bottom::Hint,
             Mode::Menu(Placed::Afloat, _) => Bottom::Nothing,
         }
+    }
+}
+
+fn says(standing: &mut Vec<(Topic, Telling)>, topic: Topic, level: Level, text: String) {
+    if let Some(text) = Said::new(text) {
+        standing.push((topic, Telling::Says(level, text)));
     }
 }
 
@@ -12859,27 +12816,6 @@ fn checkout_line(
     (Line::from(spans), numbers, room)
 }
 
-fn flow_keys(flow: &FlowRow) -> String {
-    let first = flow.controls.first().copied();
-    let offered = first
-        .into_iter()
-        .chain(
-            Some(FlowControl::Resume)
-                .filter(|resume| first != Some(*resume) && flow.has_control(*resume)),
-        )
-        .chain(
-            Some(FlowControl::DismissNotice)
-                .filter(|dismiss| first != Some(*dismiss) && flow.has_control(*dismiss)),
-        );
-    let keys: Vec<String> = offered
-        .map(|control| {
-            let spelled = menu::spelled(Action::of_flow_control(control), Origin::Sidebar);
-            format!("{spelled} {}", control.label().to_lowercase())
-        })
-        .collect();
-    keys.join(", ")
-}
-
 fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
     match kind {
         FlowBadgeKind::Running => ("▸ ", false),
@@ -13399,6 +13335,17 @@ mod tests {
 
     fn test_wall() -> SystemTime {
         moment(160_000).system
+    }
+
+    fn toasted(sidebar: &Sidebar) -> Vec<(Level, String)> {
+        let toasts = sidebar.notices().toasts();
+        toasts
+            .map(|toast| (toast.level(), toast.text().to_owned()))
+            .collect()
+    }
+
+    fn drawn_whole(sidebar: &mut Sidebar, width: u16, height: u16) -> String {
+        screen(sidebar, true, width, height).join("\n")
     }
 
     fn fresh() -> Sidebar {
@@ -14451,18 +14398,22 @@ mod tests {
         );
         let buffer = drawn(&mut sidebar, false, 32, 15);
         assert_eq!([buffer[(10, 8)].fg, buffer[(13, 8)].fg], [ERROR, ERROR]);
-        sidebar.focus(Keys::Sidebar, test_wall());
         let why = "it ended before it reached luned (exit status: 255)";
         let said = format!("nixos: {why}; ssh said \"ssh: Could not resolve hostname vps\"");
+        assert_eq!(toasted(&sidebar), [(Level::Error, said)]);
+        sidebar.focus(Keys::Sidebar, test_wall());
         for spot in [
             Spot::Machine(Machine::Remote(nixos())),
             Spot::Remote(nixos(), Place::Session(listed("main", 20))),
         ] {
             sidebar.light(spot);
-            assert_eq!(sidebar.unreached(), Some(said.clone()));
+            let drawn = drawn_whole(&mut sidebar, 80, 24);
+            assert!(
+                !drawn.contains("ssh said") && !drawn.contains(why),
+                "{drawn}"
+            );
         }
-        sidebar.light(Spot::Local(Place::Session(listed("here", 10))));
-        assert_eq!(sidebar.unreached(), None);
+        assert_eq!(toasted(&sidebar).len(), 1, "a reason is told once");
     }
 
     #[test]
@@ -14651,7 +14602,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_the_sidebar_reddens_its_rule_while_luned_does_not_answer() {
+    fn while_luned_does_not_answer_the_moon_and_the_rule_redden_and_a_toast_says_why() {
         let mut sidebar = fresh();
         sidebar.hear(idle_agent());
         let look = |buffer: &Buffer, x: u16, y: u16| {
@@ -14659,16 +14610,30 @@ mod tests {
             (cell.fg, cell.modifier.contains(Modifier::DIM))
         };
         let rule = |sidebar: &mut Sidebar| look(&collapsed(sidebar, 3, moment(160_000)), 0, 0);
-        let open = look(&drawn(&mut sidebar, false, COLUMNS, 6), 1, 0);
+        let moon = |sidebar: &mut Sidebar| look(&drawn(sidebar, false, COLUMNS, 6), 1, 0);
+        let open = moon(&mut sidebar);
         assert_eq!(rule(&mut sidebar), open);
-        let _ = sidebar.lost("gone".to_owned());
-        let buffer = drawn(&mut sidebar, false, COLUMNS, 6);
-        assert_eq!(buffer[(1, 5)].symbol(), "l");
-        let note = look(&buffer, 1, 5);
-        assert_ne!(note, open);
-        assert_eq!(rule(&mut sidebar), note);
+        assert!(sidebar.lost("gone".to_owned()));
+        assert!(!sidebar.lost("gone".to_owned()));
+        assert_eq!(moon(&mut sidebar), (ERROR, false));
+        assert_eq!(rule(&mut sidebar), (ERROR, false));
+        assert_eq!(
+            toasted(&sidebar),
+            [(Level::Error, "luned: gone".to_owned())]
+        );
+        let drawn = drawn_whole(&mut sidebar, COLUMNS, 12);
+        assert!(!drawn.contains("gone"), "{drawn}");
         sidebar.hear(idle_agent());
         assert_eq!(rule(&mut sidebar), open);
+        assert_eq!(moon(&mut sidebar), open);
+        assert!(sidebar.lost("gone".to_owned()));
+        let told = toasted(&sidebar);
+        assert_eq!(
+            told.len(),
+            1,
+            "luned lost again moves its toast up: {told:?}"
+        );
+        assert_eq!(sidebar.notices().log().len(), 2, "each loss is logged");
     }
 
     #[test]
@@ -14696,7 +14661,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_the_sidebar_tints_its_rule_while_a_copy_s_note_shows() {
+    fn a_copy_is_said_in_an_info_toast_and_not_in_the_sidebar() {
         let mut sidebar = fresh();
         sidebar.hear(idle_agent());
         let now = moment(160_000);
@@ -14706,11 +14671,14 @@ mod tests {
             (cell.fg, cell.modifier.contains(Modifier::DIM))
         };
         let resting = rule(&mut sidebar, now);
-        sidebar.copied(Copied::text(&excerpt("cargo")), now.steady);
-        assert_eq!(rule(&mut sidebar, now), (NAME, false));
-        let gone = now + COPIED_SHOWS;
-        let _ = sidebar.ticked(gone, true);
-        assert_eq!(rule(&mut sidebar, gone), resting);
+        sidebar.copied(&Copied::text(&excerpt("cargo")));
+        assert_eq!(rule(&mut sidebar, now), resting);
+        assert_eq!(
+            toasted(&sidebar),
+            [(Level::Info, "copied \"cargo\"".to_owned())]
+        );
+        let drawn = drawn_whole(&mut sidebar, COLUMNS, 12);
+        assert!(!drawn.contains("copied"), "{drawn}");
     }
 
     #[test]
@@ -14824,8 +14792,9 @@ mod tests {
                 " ▸ \u{f108} NIXOS · no projects",
             ];
             assert_eq!(lines[2..5], rows);
-            assert_eq!(lines[7], format!(" luned's projects: {why}"));
-            assert_eq!(lines[8], format!(" nixos's projects: {why}"));
+            assert!(!lines.iter().any(|line| line.contains(why)), "{lines:#?}");
+            let refused = |on: &str| (Level::Error, format!("{on}'s projects: {why}"));
+            assert_eq!(toasted(&sidebar), [refused("nixos"), refused("luned")]);
         }
     }
 
@@ -15274,15 +15243,20 @@ mod tests {
     #[test]
     fn a_click_on_the_notes_goes_nowhere() {
         let mut sidebar = two_sessions();
-        sidebar.edit(|state| state.filed = Some("a word".to_owned()));
+        let _ = sidebar.image_going(Some("far".parse().unwrap()));
         let area = Rect::new(0, 0, 32, 7);
         let lines = screen(&mut sidebar, true, area.width, area.height);
         let at = |said: &str| {
             let at = lines.iter().position(|line| line.contains(said));
             u16::try_from(at.expect("drawn")).unwrap()
         };
-        assert_eq!(lines[usize::from(at("a word"))], " a word", "{lines:?}");
-        assert_eq!(click(&mut sidebar, 10, at("a word"), area), Asked::Take);
+        let going = "image on its way to far";
+        assert_eq!(
+            lines[usize::from(at(going))],
+            format!(" {going}"),
+            "{lines:?}"
+        );
+        assert_eq!(click(&mut sidebar, 10, at(going), area), Asked::Take);
         let older = Place::Session(listed("older", 10));
         assert_eq!(click(&mut sidebar, 10, at("older"), area), show_here(older));
     }
@@ -18381,33 +18355,21 @@ mod tests {
         );
         assert!(!sidebar.turning());
         let later = moment(3_600_000);
-        let buffer = drawn_at(&mut sidebar, false, 32, 16, later);
-        let lines = notes(&mut sidebar, later);
+        assert_eq!(notes(&mut sidebar, later), Vec::<String>::new());
+        let refused = "issue in zed: gh: no GitHub remote; i has your words again";
         assert_eq!(
-            lines,
-            [" filed #355 in lune: A red but", " ton; link copied"]
+            toasted(&sidebar),
+            [
+                (Level::Error, refused.to_owned()),
+                (
+                    Level::Info,
+                    "filed #355 in lune: A red button; link copied".to_owned()
+                ),
+            ]
         );
-        let refused = sidebar.notices().toasts().next();
-        assert_eq!(
-            refused.map(|toast| (toast.level(), toast.text())),
-            Some((
-                Level::Error,
-                "issue in zed: gh: no GitHub remote; i has your words again"
-            ))
-        );
-        let note = u16::try_from(16 - 2).unwrap();
-        assert_eq!(buffer[(1, note)].fg, NAME);
         sidebar.focus(Keys::Sidebar, test_wall());
-        sidebar.key(&char('j'), later);
-        assert_eq!(
-            (sidebar.filed.as_ref(), sidebar.notices.newest()),
-            (
-                None,
-                Some("issue in zed: gh: no GitHub remote; i has your words again")
-            )
-        );
         sidebar.key(&char('x'), later);
-        assert_eq!(sidebar.notices.newest(), None);
+        assert_ne!(sidebar.notices.newest(), Some(refused));
         sidebar.filing(3, "lune");
         let stuck = Unfiled::InDoubt("gh: it did not answer in time".to_owned());
         sidebar.filed(3, "lune", &Err(stuck));
@@ -18446,69 +18408,36 @@ mod tests {
             "the git menu goes"
         );
         assert!(lines[0].starts_with(" ☾ lune"), "the title stays");
-        assert_eq!(sidebar.copied, None, "the note waits for the copy");
+        assert!(toasted(&sidebar).is_empty(), "the toast waits for the copy");
     }
 
     #[test]
-    fn a_copy_s_note_names_what_went_until_three_seconds_pass_or_a_key() {
+    fn a_copy_s_toast_names_what_went_on_one_line() {
         let mut sidebar = pulls();
-        let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().label()), now.steady);
-        let buffer = drawn_at(&mut sidebar, true, 32, 24, now);
-        let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
-        let note = lines
-            .iter()
-            .position(|line| line == " copied !246")
-            .expect("the note");
-        assert_eq!(buffer[(1, u16::try_from(note).unwrap())].fg, NAME);
-
-        let shown = |sidebar: &mut Sidebar, millis| {
-            let at = moment(millis);
-            let _ = sidebar.ticked(at, true);
-            seen_at(sidebar, false, 32, 24, at)
-                .0
-                .contains(&" copied !246".to_owned())
-        };
-        assert!(shown(&mut sidebar, 162_999));
-        assert!(!shown(&mut sidebar, 163_000));
-
-        sidebar.copied(
-            Copied::text(&excerpt("cargo nextest run --workspace\nmore")),
-            now.steady,
+        sidebar.copied(&Copied::Link(link().label()));
+        sidebar.copied(&Copied::text(&excerpt(
+            "cargo nextest run --workspace\nmore",
+        )));
+        assert_eq!(
+            toasted(&sidebar),
+            [
+                (
+                    Level::Info,
+                    "copied 2 lines \"cargo nextest run --worksp…\"".to_owned()
+                ),
+                (Level::Info, "copied !246".to_owned()),
+            ]
         );
-        let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
-        let said = " copied 2 lines \"cargo nexte…\"";
         assert!(
-            lines.iter().any(|line| line == said),
-            "the note fits on one line: {lines:#?}"
+            toasted(&sidebar)
+                .iter()
+                .all(|(_, said)| cells(said) <= toasts::LINE_MAX)
         );
-        sidebar.key(&char('j'), now);
-        assert_eq!(sidebar.copied, None);
-    }
-
-    #[test]
-    fn a_copy_s_note_goes_after_three_seconds_though_the_wall_clock_steps_back() {
-        let mut sidebar = pulls();
-        let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().label()), now.steady);
-        let shown = |sidebar: &mut Sidebar, at: Moment| {
-            let _ = sidebar.ticked(at, true);
-            seen_at(sidebar, false, 32, 24, at)
-                .0
-                .contains(&" copied !246".to_owned())
-        };
-        let gone = stepped_back(now, COPIED_SHOWS);
-        assert!(shown(&mut sidebar, gone - Duration::from_millis(1)));
-        assert!(!shown(&mut sidebar, gone));
-    }
-
-    #[test]
-    #[should_panic(expected = "steady clock does not move backwards")]
-    fn ticking_before_a_copy_s_steady_time_panics() {
-        let mut sidebar = pulls();
-        let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().label()), now.steady);
-        let _ = sidebar.ticked(now - Duration::from_millis(1), true);
+        let (lines, _) = seen_at(&mut sidebar, true, 32, 24, moment(160_000));
+        assert!(
+            !lines.iter().any(|line| line.contains("copied")),
+            "{lines:#?}"
+        );
     }
 
     #[test]
@@ -18583,7 +18512,11 @@ mod tests {
             type_in(&mut sidebar, " g");
             assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing, "{note}");
             assert_eq!(sidebar.notices.newest(), Some(note));
-            assert_eq!(sidebar.copied, None);
+            assert!(
+                toasted(&sidebar)
+                    .iter()
+                    .all(|(_, said)| !said.starts_with("copied"))
+            );
             sidebar.dismiss_every_notice();
             assert_eq!(open_pull(&mut sidebar, now), Asked::Nothing, "{note}");
             assert_eq!(sidebar.notices.newest(), Some(note));
@@ -18633,7 +18566,11 @@ mod tests {
         type_in(&mut sidebar, " g");
         assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), Some(note));
-        assert_eq!(sidebar.copied, None);
+        assert!(
+            toasted(&sidebar)
+                .iter()
+                .all(|(_, said)| !said.starts_with("copied"))
+        );
         assert_eq!(open_pull(&mut sidebar, now), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), Some(note));
     }
@@ -18664,7 +18601,7 @@ mod tests {
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
         let now = moment(160_000);
         assert_eq!(open_pull(&mut sidebar, now), Asked::Browse(link()));
-        assert_eq!(sidebar.copied, None, "what opens shows");
+        assert!(toasted(&sidebar).is_empty(), "what opens shows");
 
         let far = "https://github.com/owner/repo/pull/8";
         let far_link = PageLink::GitHub(Link::parse(far).expect("a link"));
@@ -18843,12 +18780,12 @@ mod tests {
         assert_eq!((0..8).flat_map(|y| number_spot(&drawn, y)).count(), 0);
 
         sidebar.set_top(0);
-        sidebar.edit(|state| state.filed = Some("something went wrong".to_owned()));
+        let _ = sidebar.image_going(Some("far".parse().unwrap()));
         let short = Rect::new(0, 0, 32, 7);
         sidebar.place_rows(short);
         let drawn = sidebar.draw_rows(&mut Buffer::empty(short), short, test_wall());
         assert_eq!(number_spot(&drawn, 6), [] as [u16; 0]);
-        sidebar.edit(|state| state.filed = None);
+        let _ = sidebar.image_going(None);
 
         let area = Rect::new(0, 0, 32, 24);
         let left = MouseButton::Left;
@@ -20031,7 +19968,7 @@ mod tests {
     }
 
     #[test]
-    fn every_paused_flow_says_why_and_the_selected_one_offers_its_remedy_first() {
+    fn every_paused_flow_toasts_why_once_and_its_row_keeps_only_its_state() {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
             flow_name: label("default"),
@@ -20083,32 +20020,33 @@ mod tests {
                 }
             }
         });
-        let unkeyed = sidebar.state().waiting_flow_notes();
-        assert_eq!(
-            unkeyed.len(),
-            2,
-            "unselected, unfocused flows still say why"
-        );
-        assert!(
-            unkeyed.iter().all(|note| !note.contains("Space s ")),
-            "no keys without the sidebar's keys: {unkeyed:?}"
-        );
-
+        let no_pull = "no pull request: implement ended without opening a pull request; take over";
+        let blocked = "pull request blocked: GitHub blocks the merge; resume once it is met";
+        let warned = |sidebar: &Sidebar| {
+            let toasts = toasted(sidebar);
+            assert!(
+                toasts.iter().all(|(level, _)| *level == Level::Warn),
+                "{toasts:?}"
+            );
+            let mut said: Vec<String> = toasts.into_iter().map(|(_, said)| said).collect();
+            said.sort();
+            said
+        };
+        let told = warned(&sidebar);
+        assert_eq!(told.len(), 2, "unselected, unfocused flows still say why");
+        assert!(told.iter().any(|said| said.ends_with(no_pull)), "{told:?}");
+        assert!(told.iter().any(|said| said.ends_with(blocked)), "{told:?}");
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(own_view_of("older", 1, 1)));
-        let notes = sidebar.state().waiting_flow_notes();
-        assert_eq!(notes.len(), 2);
-        assert!(
-            notes[0].ends_with(
-                "no pull request: implement ended without opening a pull request; take over \
-                 · Space s o take over, Space s r resume, Space s d dismiss notice"
-            ),
-            "the selected flow comes first with its remedy's keys: {notes:?}"
+        assert_eq!(
+            warned(&sidebar),
+            told,
+            "lighting a flow tells nothing again"
         );
+        let drawn = drawn_whole(&mut sidebar, 120, 30);
         assert!(
-            notes[1]
-                .ends_with("pull request blocked: GitHub blocks the merge; resume once it is met"),
-            "another flow says why without keys: {notes:?}"
+            !drawn.contains("take over") && !drawn.contains("GitHub blocks"),
+            "{drawn}"
         );
 
         sidebar.edit(|state| {
@@ -20129,17 +20067,29 @@ mod tests {
                 }
             }
         });
-        let remaining = sidebar.state().waiting_flow_notes();
         assert_eq!(
-            remaining.len(),
-            1,
-            "a dismissed paused flow leaves the sidebar notes: {remaining:?}"
+            warned(&sidebar),
+            told,
+            "a dismissed notice tells nothing new"
         );
-        assert!(
-            remaining[0]
-                .ends_with("pull request blocked: GitHub blocks the merge; resume once it is met"),
-            "{remaining:?}"
-        );
+        sidebar.edit(|state| {
+            for shelf in &mut state.shelves {
+                for known in shelf.projects_mut() {
+                    if known.project.listed().name().as_str() == "older"
+                        && let Some(worktree) = known.worktrees_mut().first_mut()
+                        && let Some(flow) = worktree.flow.as_deref_mut()
+                    {
+                        flow.status = FlowStatus::ConfirmMerge;
+                        flow.badge = "confirm merge".to_owned();
+                        flow.detail = Some("checks passed".to_owned());
+                    }
+                }
+            }
+        });
+        let newest = toasted(&sidebar).into_iter().next();
+        let (level, said) = newest.expect("a flow waiting to merge says so");
+        assert_eq!(level, Level::Info);
+        assert!(said.ends_with("confirm merge: checks passed"), "{said}");
         let quiet = FlowRow {
             status: FlowStatus::Paused {
                 reason: PauseReason::NoPullRequest,
@@ -21641,7 +21591,8 @@ mod tests {
             let lines = screen(&mut sidebar, true, 160, 16);
             let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
             let asks = format!("Close the view? lune cannot tell which agents it ends: {why}");
-            assert!(lines.contains(&note), "{lines:#?}");
+            assert!(!lines.contains(&note), "{lines:#?}");
+            assert!(toasted(&sidebar).contains(&(Level::Error, note.to_owned())));
             assert!(lines.contains(&asks.as_str()), "{lines:#?}");
             let act = Act::View(view_key(20, 1));
             assert_eq!(sidebar.key(&char('y'), moment(160_000)), close_here(act, 1));
@@ -21683,7 +21634,8 @@ mod tests {
             let lines = screen(&mut sidebar, true, 120, 16);
             let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
             let note = format!("luned cannot read 1 of {files}");
-            assert!(lines.contains(&note.as_str()), "{lines:#?}");
+            assert!(!lines.contains(&note.as_str()), "{lines:#?}");
+            assert!(toasted(&sidebar).contains(&(Level::Error, note)));
             let asked = lines.contains(&"Close the view? 1 agent, 1 unknown");
             assert_eq!(
                 (went == close_here(act, 1), asked),
@@ -22323,6 +22275,10 @@ mod tests {
         )
     }
 
+    fn noted(sidebar: &mut Sidebar, to: &str) {
+        let _ = sidebar.image_going(Some(to.parse().expect("a destination")));
+    }
+
     fn excerpt(text: &str) -> Excerpt {
         Excerpt::of(text.to_owned()).expect("a test excerpts some text")
     }
@@ -22465,7 +22421,7 @@ mod tests {
                 sidebar.hear(first_view_is(9, "other"));
             },
             &|sidebar| {
-                sidebar.edit(|state| state.filed = Some("other word ".repeat(60)));
+                noted(sidebar, &"other".repeat(120));
             },
             &|sidebar| {
                 sidebar.hear(branch_too());
@@ -22480,7 +22436,7 @@ mod tests {
         ];
         for (case, moved) in moves.iter().enumerate() {
             let mut sidebar = searched();
-            sidebar.edit(|state| state.filed = Some("first word".to_owned()));
+            noted(&mut sidebar, "first");
             framed(&mut sidebar, area);
             assert_eq!(swept(&mut sidebar, area, (7, 6), (9, 6)), copied("a-p"));
             moved(&mut sidebar);
@@ -22492,21 +22448,18 @@ mod tests {
     fn a_sweep_stays_while_only_the_notes_below_it_change() {
         let area = Rect::new(0, 0, 32, 26);
         let mut sidebar = searched();
-        sidebar.edit(|state| state.filed = Some("first word".to_owned()));
+        noted(&mut sidebar, "first");
         framed(&mut sidebar, area);
         assert_eq!(swept(&mut sidebar, area, (7, 6), (9, 6)), copied("a-p"));
         let cells = [(7, 6), (8, 6), (9, 6)];
         let now = moment(160_000);
-        sidebar.copied(Copied::text(&excerpt("a-p")), now.steady);
+        sidebar.copied(&Copied::text(&excerpt("a-p")));
         assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
-        sidebar.edit(|state| state.filed = Some("other word".to_owned()));
-        assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
-        let gone = now + COPIED_SHOWS;
-        let _ = sidebar.ticked(gone, true);
+        noted(&mut sidebar, "other");
         assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
         sidebar.focus(Keys::Sidebar, test_wall());
-        sidebar.key(&char(' '), gone);
-        sidebar.key(&char('t'), gone);
+        sidebar.key(&char(' '), now);
+        sidebar.key(&char('t'), now);
         assert_eq!(
             reversed(&framed(&mut sidebar, area)),
             cells,
@@ -22518,11 +22471,11 @@ mod tests {
     fn a_sweep_over_a_note_goes_once_another_note_moves_it() {
         let area = Rect::new(0, 0, 32, 26);
         let mut sidebar = searched();
-        sidebar.edit(|state| state.filed = Some("first word".to_owned()));
+        noted(&mut sidebar, "first");
         framed(&mut sidebar, area);
-        assert_eq!(swept(&mut sidebar, area, (1, 25), (5, 25)), copied("first"));
+        assert_eq!(swept(&mut sidebar, area, (1, 25), (5, 25)), copied("image"));
         assert_eq!(reversed(&framed(&mut sidebar, area)).len(), 5);
-        sidebar.copied(Copied::text(&excerpt("first")), moment(160_000).steady);
+        sidebar.filing(1, "lune");
         assert_eq!(reversed(&framed(&mut sidebar, area)), []);
     }
 
@@ -22540,12 +22493,12 @@ mod tests {
         ];
         for (case, let_go) in lets_go.iter().enumerate() {
             let mut sidebar = searched();
-            sidebar.edit(|state| state.filed = Some("a note".to_owned()));
+            noted(&mut sidebar, "far");
             framed(&mut sidebar, area);
             dragged(&mut sidebar, area, (7, 6), (9, 6));
             let_go(&mut sidebar);
             assert!(!sidebar.pressed(), "case {case}");
-            assert_eq!(sidebar.filed.as_deref(), Some("a note"), "case {case}");
+            assert!(sidebar.image_going.is_some(), "case {case}");
             assert_eq!(reversed(&framed(&mut sidebar, area)), [], "case {case}");
             let up = sidebar.mouse_rows(
                 mouse(MouseEventKind::Up(MouseButton::Left), 9, 6),
@@ -22560,15 +22513,11 @@ mod tests {
     fn a_sweep_has_each_note_as_it_was_said() {
         let mut sidebar = searched();
         let area = Rect::new(0, 0, 32, 26);
-        let (why, notice) = (
-            "the daemon stopped answering a while ago",
-            "something went wrong with what you asked for just now",
-        );
-        let _ = sidebar.lost(why.to_owned());
-        sidebar.edit(|state| state.filed = Some(notice.to_owned()));
+        let far = "a-machine-whose-name-runs-on-past-the-sidebar-s-edge";
+        noted(&mut sidebar, far);
         framed(&mut sidebar, area);
-        let said = format!(" luned: {why}\n {notice}");
-        assert_eq!(swept(&mut sidebar, area, (0, 22), (30, 25)), copied(&said));
+        let said = format!(" image on its way to {far}");
+        assert_eq!(swept(&mut sidebar, area, (0, 23), (30, 25)), copied(&said));
     }
 
     #[test]
@@ -23838,20 +23787,42 @@ mod tests {
     }
 
     #[test]
-    fn an_unreached_machine_says_why_in_the_notes_while_highlighted() {
+    fn an_unreached_machine_says_why_in_an_error_toast_and_its_row_keeps_a_word() {
         let mut sidebar = fresh();
         sidebar.hear(machines());
+        let why = "me@vps: it ended before it reached luned (exit status: 255); ssh said \"ssh: \
+                   Could not resolve hostname vps\"";
+        assert_eq!(toasted(&sidebar), [(Level::Error, why.to_owned())]);
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "Gk");
-        let why = " me@vps: it ended before it reached luned (exit status: 255); ssh said \"ssh: \
-                   Could not resolve hostname vps\"";
-        let says = |sidebar: &mut Sidebar| screen(sidebar, true, 128, 24).contains(&why.to_owned());
-        assert!(says(&mut sidebar));
-        type_in(&mut sidebar, "j");
-        assert!(!says(&mut sidebar));
-        type_in(&mut sidebar, "k");
-        sidebar.focus(Keys::Terminal, test_wall());
-        assert!(!screen(&mut sidebar, false, 128, 24).contains(&why.to_owned()));
+        let lines = screen(&mut sidebar, true, 128, 24);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("ME@VPS · unreachable")),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("ssh said")),
+            "{lines:#?}"
+        );
+        sidebar.hear(machines());
+        assert_eq!(toasted(&sidebar).len(), 1, "the same why is told once");
+        let mut reaching = machines();
+        reaching.remotes[1] = remote("me@vps", Reached::Reaching(()));
+        sidebar.hear(reaching);
+        sidebar.hear(machines());
+        assert_eq!(toasted(&sidebar).len(), 1, "reaching again is no news");
+        let mut reached = machines();
+        reached.remotes[1] = remote("me@vps", up(Vec::new(), Vec::new()));
+        sidebar.hear(reached);
+        sidebar.dismiss_every_notice();
+        sidebar.hear(machines());
+        assert_eq!(
+            toasted(&sidebar),
+            [(Level::Error, why.to_owned())],
+            "lost once more, it is told once more"
+        );
     }
 
     #[test]
@@ -23862,10 +23833,13 @@ mod tests {
         sidebar.hear(host);
         let lines = screen(&mut sidebar, false, 32, 16);
         assert_eq!(lines[14], " ▸ \u{f108} ME@MAC · this machine", "{lines:?}");
-        sidebar.focus(Keys::Sidebar, test_wall());
-        sidebar.light(Spot::Machine(Machine::Remote("me@mac".parse().unwrap())));
         let said = format!("me@mac: {}", luned::THIS_MACHINE);
-        assert_eq!(sidebar.unreached(), Some(said));
+        let toasts = toasted(&sidebar);
+        assert!(toasts.contains(&(Level::Info, said)), "{toasts:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("lists first")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -23882,13 +23856,16 @@ mod tests {
             .count();
         assert_eq!(headers, 1);
         assert!(!lines.iter().any(|line| line.contains("ProxyCommand")));
-        assert_eq!(
-            lines[15..],
-            [
-                " luned: 2 machines with a dest",
-                " ination lune does not read, o",
-                " r named twice, not listed",
-            ]
+        assert!(
+            !lines.iter().any(|line| line.contains("not listed")),
+            "{lines:?}"
+        );
+        let unlisted = "luned: 2 machines with a destination lune does not read, or named \
+                        twice, not listed";
+        let toasts = toasted(&sidebar);
+        assert!(
+            toasts.contains(&(Level::Warn, unlisted.to_owned())),
+            "{toasts:?}"
         );
     }
 
@@ -25104,14 +25081,13 @@ mod tests {
         assert!(!sidebar.ticked(moment(161_500), true));
 
         let now = moment(170_000);
-        sidebar.copied(
-            Copied::text(&Excerpt::of("copied".to_owned()).unwrap()),
-            now.steady,
-        );
-        assert_eq!(sidebar.due(now), Some(now.steady + COPIED_SHOWS));
-        assert!(!sidebar.ticked(now + COPIED_SHOWS - Duration::from_millis(1), true));
-        assert!(sidebar.ticked(now + COPIED_SHOWS, true));
-        assert!(!sidebar.ticked(now + COPIED_SHOWS + Duration::from_secs(1), true));
+        sidebar.clock(now);
+        sidebar.copied(&Copied::text(&Excerpt::of("copied".to_owned()).unwrap()));
+        let fades = Level::Info.shows();
+        assert_eq!(sidebar.due(now), Some(now.steady + fades));
+        assert!(!sidebar.ticked(now + fades - Duration::from_millis(1), true));
+        assert!(sidebar.ticked(now + fades, true));
+        assert!(!sidebar.ticked(now + fades + Duration::from_secs(1), true));
 
         let pressed = moment(180_000);
         sidebar.focus(Keys::Sidebar, pressed.system);
@@ -25161,19 +25137,16 @@ mod tests {
         );
 
         sidebar.key(&KeyEvent::from(KeyCode::Esc), jumped_back);
-        sidebar.copied(
-            Copied::text(&Excerpt::of("link".to_owned()).unwrap()),
-            jumped_back.steady,
-        );
+        sidebar.copied(&Copied::text(&Excerpt::of("link".to_owned()).unwrap()));
         let expired = Moment {
-            steady: jumped_back.steady + COPIED_SHOWS,
+            steady: jumped_back.steady + Level::Info.shows(),
             system: jumped_back.system - Duration::from_secs(30),
         };
         assert!(
             sidebar.ticked(expired, true),
             "copied toast expires monotonically"
         );
-        assert!(sidebar.copied.is_none());
+        assert_eq!(sidebar.notices().toasts().len(), 0);
     }
 
     #[test]
@@ -25187,12 +25160,9 @@ mod tests {
         let _ = sidebar.draw(&mut buffer, area, t0.system);
 
         let before = sidebar.view();
-        sidebar.copied(
-            Copied::text(&Excerpt::of("copied".to_owned()).unwrap()),
-            t0.steady,
-        );
-        assert_ne!(sidebar.view(), before, "SidebarView reflects copied toast");
-        sidebar.edit(|state| state.copied = None);
+        noted(&mut sidebar, "far");
+        assert_ne!(sidebar.view(), before, "SidebarView reflects a note");
+        let _ = sidebar.image_going(None);
         assert_eq!(sidebar.view(), before);
 
         sidebar.key(&char('g'), t0);
@@ -25250,13 +25220,11 @@ mod tests {
             "overflowing shell deadline degrades to None"
         );
 
-        sidebar.copied(
-            Copied::text(&Excerpt::of("copied".to_owned()).unwrap()),
-            steady_now,
-        );
+        sidebar.clock(now);
+        sidebar.copied(&Copied::text(&Excerpt::of("copied".to_owned()).unwrap()));
         assert_eq!(
             sidebar.due(now),
-            Some(steady_now + COPIED_SHOWS),
+            Some(steady_now + Level::Info.shows()),
             "overflowing shell deadline does not suppress other timers"
         );
     }

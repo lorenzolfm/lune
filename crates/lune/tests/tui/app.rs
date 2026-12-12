@@ -48,11 +48,11 @@ fn column_of(screen: &[String], text: &str) -> usize {
 }
 
 #[test]
-fn an_app_opened_with_no_luned_says_why_beside_no_worktree() {
+fn an_app_opened_with_no_luned_toasts_why_over_the_views_and_not_in_the_sidebar() {
     let state = tempfile::tempdir().unwrap();
     let shown = screen(state.path(), Err("none runs"));
     let edge = column_of(&shown, SIDEBAR_EDGE);
-    assert!(column_of(&shown, LOST) < edge);
+    assert!(column_of(&shown, LOST) > edge);
     assert!(column_of(&shown, UNSHOWN) > edge);
 }
 

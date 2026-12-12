@@ -18,6 +18,10 @@ const PADDING: usize = 2;
 
 const TITLE_CHROME: usize = 3;
 
+pub const LINE_MAX: usize = WIDTH_MAX as usize - BORDERS as usize - PADDING;
+
+const _: () = assert!(LINE_MAX > 0, "a toast's line holds some words");
+
 pub fn draw<'n>(
     buffer: &mut Buffer,
     over: Rect,
