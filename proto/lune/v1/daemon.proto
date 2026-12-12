@@ -1001,6 +1001,7 @@ message ListedView {
     google.protobuf.Empty welcome = 3;
     google.protobuf.Empty review = 4;
     google.protobuf.Empty findings = 5;
+    google.protobuf.Empty dashboard = 6;
   }
 }
 
@@ -1320,6 +1321,7 @@ message ShowRequest {
     google.protobuf.Empty review = 12;
     fixed64 take_back = 17;
     google.protobuf.Empty findings = 18;
+    google.protobuf.Empty dashboard = 19;
   }
   fixed64 asked = 16;
   reserved 13 to 15;
@@ -1475,6 +1477,7 @@ message ShowResponse {
       google.protobuf.Empty review = 7;
       Sleeping sleeping = 10;
       google.protobuf.Empty findings = 11;
+      google.protobuf.Empty dashboard = 12;
     }
     optional ShowRequest.Size phone_size = 9;
     reserved 8;

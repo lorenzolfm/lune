@@ -18,6 +18,7 @@ mod close;
 mod commands;
 mod copied;
 mod daemon;
+mod dashboard;
 mod desktop;
 mod dictation;
 mod diff_panel;

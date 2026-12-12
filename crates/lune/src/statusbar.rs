@@ -1190,7 +1190,7 @@ fn render_usage(
 }
 
 #[must_use]
-fn pressure_style(used: UsedPermille) -> Style {
+pub(crate) fn pressure_style(used: UsedPermille) -> Style {
     let permille = used.get();
     if permille >= HIGH_PERMILLE {
         Style::new().fg(moonlight::RED).add_modifier(Modifier::BOLD)
@@ -1202,7 +1202,7 @@ fn pressure_style(used: UsedPermille) -> Style {
 }
 
 #[must_use]
-fn format_percent(used: UsedPermille, decimal_below_ten: bool) -> String {
+pub(crate) fn format_percent(used: UsedPermille, decimal_below_ten: bool) -> String {
     let permille = used.get();
     if decimal_below_ten && permille < 100 && !permille.is_multiple_of(10) {
         format!("{}.{}%", permille / 10, permille % 10)
@@ -1241,7 +1241,7 @@ fn format_context(context: &ContextWindow) -> String {
 }
 
 #[must_use]
-fn format_cost(micro_usd: u64) -> String {
+pub(crate) fn format_cost(micro_usd: u64) -> String {
     if micro_usd == 0 {
         return "$0.00".to_owned();
     }
@@ -1254,7 +1254,10 @@ fn format_cost(micro_usd: u64) -> String {
 }
 
 #[must_use]
-fn format_countdown(resets_at: SystemTime, wall: SystemTime) -> Option<(String, SystemTime)> {
+pub(crate) fn format_countdown(
+    resets_at: SystemTime,
+    wall: SystemTime,
+) -> Option<(String, SystemTime)> {
     let remaining = resets_at.duration_since(wall).ok()?;
     if remaining.is_zero() {
         return None;

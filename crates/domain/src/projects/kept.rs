@@ -14,7 +14,7 @@ use crate::agent::Harness;
 
 const VERSION_FIRST: u32 = UnrootedVersion::V1 as u32;
 
-const VERSION: u32 = LaidVersion::V16 as u32;
+const VERSION: u32 = LaidVersion::V17 as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SchemaVersion {
@@ -52,6 +52,7 @@ enum LaidVersion {
     V14 = 14,
     V15 = 15,
     V16 = 16,
+    V17 = 17,
 }
 
 impl SchemaVersion {
@@ -73,6 +74,7 @@ impl SchemaVersion {
             14 => Ok(SchemaVersion::Laid(LaidVersion::V14)),
             15 => Ok(SchemaVersion::Laid(LaidVersion::V15)),
             16 => Ok(SchemaVersion::Laid(LaidVersion::V16)),
+            17 => Ok(SchemaVersion::Laid(LaidVersion::V17)),
             _ => {
                 let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
                 Err(format!("it is of version {version}, and {read}"))
@@ -126,6 +128,7 @@ impl SchemaVersion {
                     | LaidVersion::V14
                     | LaidVersion::V15
                     | LaidVersion::V16
+                    | LaidVersion::V17
             )
         )
     }
@@ -139,12 +142,20 @@ impl SchemaVersion {
                     | LaidVersion::V14
                     | LaidVersion::V15
                     | LaidVersion::V16
+                    | LaidVersion::V17
             )
         )
     }
 
     fn allows_findings(self) -> bool {
-        matches!(self, SchemaVersion::Laid(LaidVersion::V16))
+        matches!(
+            self,
+            SchemaVersion::Laid(LaidVersion::V16 | LaidVersion::V17)
+        )
+    }
+
+    fn allows_dashboards(self) -> bool {
+        matches!(self, SchemaVersion::Laid(LaidVersion::V17))
     }
 }
 
@@ -392,6 +403,7 @@ enum KeptNode {
     Welcome(KeptWelcome),
     Review(KeptReview),
     Findings(KeptFindings),
+    Dashboard(KeptDashboard),
 }
 
 #[derive(Deserialize)]
@@ -410,6 +422,7 @@ enum BrowsedNode {
     Browser(KeptBrowser),
     Review(KeptReview),
     Findings(KeptFindings),
+    Dashboard(KeptDashboard),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -435,6 +448,12 @@ struct KeptReview {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptFindings {
+    id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptDashboard {
     id: String,
 }
 
@@ -505,6 +524,9 @@ pub fn parse(
         }
         SchemaVersion::Laid(LaidVersion::V16) => {
             read_laid(LaidVersion::V16, parsed::<Current>(text, version)?)
+        }
+        SchemaVersion::Laid(LaidVersion::V17) => {
+            read_laid(LaidVersion::V17, parsed::<Current>(text, version)?)
         }
         SchemaVersion::Laid(laid @ (LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V14)) => {
             read_laid(laid, parsed::<Shaped>(text, version)?)
@@ -693,6 +715,7 @@ impl BrowsedNode {
             BrowsedNode::Welcome(welcome) => Ok(KeptNode::Welcome(welcome)),
             BrowsedNode::Review(review) => Ok(KeptNode::Review(review)),
             BrowsedNode::Findings(findings) => Ok(KeptNode::Findings(findings)),
+            BrowsedNode::Dashboard(dashboard) => Ok(KeptNode::Dashboard(dashboard)),
             BrowsedNode::Browser(browser) => Err(browser),
         }
     }
@@ -730,7 +753,8 @@ fn without_browsers(
             KeptNode::Terminal(KeptTerminal { id: ref view, .. })
             | KeptNode::Welcome(KeptWelcome { id: ref view })
             | KeptNode::Review(KeptReview { id: ref view })
-            | KeptNode::Findings(KeptFindings { id: ref view }) => {
+            | KeptNode::Findings(KeptFindings { id: ref view })
+            | KeptNode::Dashboard(KeptDashboard { id: ref view }) => {
                 let id = view.parse()?;
                 let at = kept.len();
                 kept.push(Some(node));
@@ -930,6 +954,11 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     }
     if !version.allows_reviews() && nodes().any(|it| matches!(it, KeptNode::Review(_))) {
         return Err(format!("it is of version {number}, which holds no review"));
+    }
+    if !version.allows_dashboards() && nodes().any(|it| matches!(it, KeptNode::Dashboard(_))) {
+        return Err(format!(
+            "it is of version {number}, which holds no dashboard"
+        ));
     }
     if !version.allows_findings() && nodes().any(|it| matches!(it, KeptNode::Findings(_))) {
         return Err(format!(
@@ -1532,6 +1561,9 @@ fn read_tree(tree: Vec<KeptNode>) -> Result<Vec<Preordered<View>>, String> {
         KeptNode::Findings(KeptFindings { id }) => {
             id.parse().map(|id| Preordered::View(View::Findings(id)))
         }
+        KeptNode::Dashboard(KeptDashboard { id }) => {
+            id.parse().map(|id| Preordered::View(View::Dashboard(id)))
+        }
     });
     tree.collect()
 }
@@ -1582,6 +1614,9 @@ impl KeptLayout {
                     }
                     Preordered::View(View::Findings(id)) => {
                         KeptNode::Findings(KeptFindings { id: id.to_string() })
+                    }
+                    Preordered::View(View::Dashboard(id)) => {
+                        KeptNode::Dashboard(KeptDashboard { id: id.to_string() })
                     }
                 })
                 .collect(),
@@ -1973,7 +2008,7 @@ mod tests {
 }
 "#;
         let want = r#"{
-  "version": 16,
+  "version": 17,
   "projects": [
     {
       "id": "0000000000000001",
@@ -2262,7 +2297,7 @@ mod tests {
 }
 "#;
         let want = r#"{
-  "version": 16,
+  "version": 17,
   "projects": [
     {
       "id": "0000000000000001",
@@ -2515,6 +2550,28 @@ mod tests {
         assert_eq!(parse(&text(15)), Err(refused.to_owned()));
     }
 
+    #[test]
+    fn a_dashboard_view_is_kept_by_its_id_alone_and_only_from_version_17() {
+        let text = |version: u32| {
+            format!(
+                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+                "dir": "/a", "holds": {{"clone": [{{"id": "0000000000000002", "worktree": "b",
+                "layout": {{"tabs": [{{"focus": {{"last": "0000000000000003"}},
+                "tree": [{{"terminal": {{"id": "0000000000000003", "folder": "/a/b", "runs": "shell"}}}}]}},
+                {{"focus": {{"last": "0000000000000004"}},
+                "tree": [{{"dashboard": {{"id": "0000000000000004"}}}}]}}]}}}}]}}}}]}}"#
+            )
+        };
+        let projects = parse(&text(17)).unwrap();
+        let (_, worktree) = projects.find(WorktreeId::of(2).unwrap()).unwrap();
+        let views: Vec<&View> = worktree.layout().views().collect();
+        assert!(matches!(views[..], [View::Terminal(_), View::Dashboard(id)] if id.get() == 4));
+        assert_eq!(parse(&written(&projects)), Ok(projects.clone()));
+        assert!(written(&projects).contains(r#""dashboard": {"#));
+        let refused = "it is of version 16, which holds no dashboard";
+        assert_eq!(parse(&text(16)), Err(refused.to_owned()));
+    }
+
     fn kept_of(version: u32, holds: &str) -> String {
         format!(
             r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
@@ -2568,7 +2625,7 @@ mod tests {
                 "a version 14 file is written anew only on a change"
             );
             let rewritten = written(&projects);
-            assert!(rewritten.contains(r#""version": 16"#), "{rewritten}");
+            assert!(rewritten.contains(r#""version": 17"#), "{rewritten}");
             assert_eq!(parse(&rewritten), Ok(projects.clone()), "{rewritten}");
             let (_, worktree) = projects.find(WorktreeId::of(2).unwrap()).unwrap();
             worktree.layout().laid().unwrap().clone()
@@ -2653,7 +2710,7 @@ mod tests {
         assert_eq!(views(7), [view(9), view(10)]);
         let rewritten = written(&projects);
         assert!(!rewritten.contains("browser"), "{rewritten}");
-        assert!(rewritten.contains(r#""version": 16"#), "{rewritten}");
+        assert!(rewritten.contains(r#""version": 17"#), "{rewritten}");
         assert_eq!(parse(&rewritten), Ok(projects.clone()));
 
         let unbrowsed = row_of(2, "b", r#"{"tabs": {}}"#, &[&shell(3, "/a/b")]);

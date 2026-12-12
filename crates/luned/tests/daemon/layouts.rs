@@ -368,6 +368,7 @@ fn key(view: &View) -> Option<TerminalKey> {
             | Found::Welcome(())
             | Found::Review(())
             | Found::Findings(())
+            | Found::Dashboard(())
             | Found::Sleeping(_),
         )
         | None => None,
@@ -1223,6 +1224,78 @@ fn a_review_view_opens_in_its_own_tab_persists_and_reads_the_worktree_diff() {
 }
 
 #[test]
+fn the_dashboard_opens_once_in_its_own_tab_is_kept_listed_and_closed() {
+    use luned::api::listed_view::Kind;
+
+    let owned = Owned::new();
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::new(&owned, worktree, 120, 30);
+    let terminal = shown.open();
+    shown.ask(Event::Dashboard(()));
+    let dashboards = |view: &View| matches!(view.found, Some(Found::Dashboard(())));
+    let laid = shown.until("a dashboard view", |laid| laid.views.len() == 2);
+    let dashboard = laid
+        .views
+        .iter()
+        .find(|view| dashboards(view))
+        .expect("a dashboard")
+        .id;
+    assert_eq!(focused_of(&laid), Some(dashboard));
+    assert_eq!(tabs_of(&laid), [vec![terminal], vec![dashboard]]);
+    assert_eq!(
+        owned.listing().terminals.len(),
+        1,
+        "the mux holds no dashboard"
+    );
+    eventually("the dashboard is kept within a sweep", || {
+        fs::read_to_string(kept(&owned.host))
+            .unwrap()
+            .contains(r#""dashboard": {"#)
+            .then_some(())
+    });
+    eventually("watch lists the dashboard as a view", || {
+        let listed = projects_of(&owned)
+            .into_iter()
+            .flat_map(|project| project.worktrees().unwrap_or_default().to_vec())
+            .find(|wt| wt.id == worktree)
+            .map(|wt| wt.listed_views.into_iter().map(|lv| (lv.id, lv.kind)))
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        (listed
+            == [
+                (terminal, Some(Kind::Terminal(()))),
+                (dashboard, Some(Kind::Dashboard(()))),
+            ])
+        .then_some(())
+    });
+
+    shown.ask(Event::Focus(show_request::Focus {
+        to: Some(focus::To::View(terminal)),
+        step: 0,
+    }));
+    shown.until("the terminal focused", |laid| {
+        focused_of(laid) == Some(terminal)
+    });
+    shown.ask(Event::Dashboard(()));
+    let laid = shown.until("the dashboard focused again", |laid| {
+        focused_of(laid) == Some(dashboard)
+    });
+    assert_eq!(
+        laid.views.len(),
+        2,
+        "a second ask focuses the dashboard it has"
+    );
+
+    shown.ask(Event::Close(dashboard));
+    let laid = shown.until("the dashboard closed", |laid| laid.views.len() == 1);
+    assert_eq!(
+        (laid.views[0].id, focused_of(&laid)),
+        (terminal, Some(terminal))
+    );
+}
+
+#[test]
 fn a_review_view_is_listed_reordered_and_closed_through_change_projects() {
     use luned::api::listed_view::Kind;
 
@@ -1367,7 +1440,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 16,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 17,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();

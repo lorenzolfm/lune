@@ -2700,6 +2700,10 @@ pub enum Asked {
         on: Machine,
         worktree: WorktreeId,
     },
+    Dashboard {
+        on: Machine,
+        worktree: Option<WorktreeId>,
+    },
     Arrange {
         asking: Held,
         on: Machine,
@@ -9233,6 +9237,7 @@ impl SidebarState {
             Done::PastReviews => Asked::PastReviews,
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
+            Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
             Done::Arrange {
                 on,
                 worktree,
@@ -11652,6 +11657,10 @@ fn build_view_status(
     let focused = focused?;
     match focused {
         FocusedView::Welcome => Some(statusbar::ViewInfo::plain("welcome".to_owned())),
+        FocusedView::Dashboard => Some(statusbar::ViewInfo::labeled(
+            Some(icons::DASHBOARD),
+            crate::dashboard::TAB.to_owned(),
+        )),
         FocusedView::Review { title } | FocusedView::Findings { title } => Some(
             statusbar::ViewInfo::labeled(Some(icons::GIT), title.clone()),
         ),
@@ -12225,6 +12234,7 @@ const fn non_terminal_icon(kind: NonTerminalKind) -> Option<&'static str> {
     match kind {
         NonTerminalKind::Welcome => None,
         NonTerminalKind::Review | NonTerminalKind::Findings => Some(icons::GIT),
+        NonTerminalKind::Dashboard => Some(icons::DASHBOARD),
     }
 }
 

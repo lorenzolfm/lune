@@ -169,6 +169,7 @@ pub enum ReviewAction {
     AckPull {
         pr: Option<lune_protocol::github::GitHubPullPage>,
     },
+    Jump(crate::dashboard::Jump),
 }
 
 enum SaveResult {

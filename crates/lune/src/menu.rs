@@ -1830,6 +1830,7 @@ impl Chain {
             | Offer::PastReviews
             | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
+            | Offer::Dashboard(_)
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -2188,6 +2189,7 @@ enum Offer<'t> {
     PastReviews,
     ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
+    Dashboard(Option<WorktreeId>),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2877,6 +2879,7 @@ impl Context {
             Action::Swap => Offer::Shortcut(Shortcut::Swap),
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
+            Action::Dashboard => Offer::Dashboard(self.worktree_id()),
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3477,6 +3480,10 @@ pub enum Done {
         on: Machine,
         worktree: WorktreeId,
     },
+    Dashboard {
+        on: Machine,
+        worktree: Option<WorktreeId>,
+    },
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -4004,6 +4011,10 @@ impl InteractiveMenu {
             }),
             Offer::PastReviews => InteractiveDid::Closed(Done::PastReviews),
             Offer::ReviewCommand(command) => InteractiveDid::Closed(Done::ReviewCommand(command)),
+            Offer::Dashboard(worktree) => InteractiveDid::Closed(Done::Dashboard {
+                on: context.machine().clone(),
+                worktree,
+            }),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,

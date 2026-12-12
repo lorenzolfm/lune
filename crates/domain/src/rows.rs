@@ -152,6 +152,7 @@ pub enum NonTerminalKind {
     Welcome,
     Review,
     Findings,
+    Dashboard,
 }
 
 impl NonTerminalKind {
@@ -161,6 +162,7 @@ impl NonTerminalKind {
             NonTerminalKind::Welcome => "Welcome",
             NonTerminalKind::Review => "Diff",
             NonTerminalKind::Findings => "Findings",
+            NonTerminalKind::Dashboard => "Dashboard",
         }
     }
 }
@@ -590,6 +592,10 @@ fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, Strin
                 Some(api::listed_view::Kind::Findings(())) => View::NonTerminal {
                     id,
                     kind: NonTerminalKind::Findings,
+                },
+                Some(api::listed_view::Kind::Dashboard(())) => View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Dashboard,
                 },
                 None => {
                     return Err(format!("view {id} of worktree {named} says no view kind"));
@@ -1549,6 +1555,7 @@ mod tests {
             lv(90, Some(Kind::Review(()))),
             lv(91, Some(Kind::Welcome(()))),
             lv(22, Some(Kind::Terminal(()))),
+            lv(92, Some(Kind::Dashboard(()))),
         ];
         let project = read(&mixed).unwrap();
         let wt = &project.worktrees()[0];
@@ -1569,6 +1576,10 @@ mod tests {
                     id,
                     kind: NonTerminalKind::Findings,
                 } => (id.get(), "findings"),
+                View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Dashboard,
+                } => (id.get(), "dashboard"),
             })
             .collect();
         assert_eq!(
@@ -1578,6 +1589,7 @@ mod tests {
                 (90, "review"),
                 (91, "welcome"),
                 (22, "terminal"),
+                (92, "dashboard"),
             ]
         );
         let terminal_ids: Vec<u64> = wt.terminals().map(|t| t.id.get()).collect();
