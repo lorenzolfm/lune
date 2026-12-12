@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -11,14 +12,26 @@ use crate::reach::{self, Luned};
 
 pub const EVERY: Duration = Duration::from_secs(3);
 
+pub const SAMPLES_MAX: usize = 60;
+
+pub const MACHINES_MAX: usize = 64;
+
 const _: () = assert!(EVERY.as_secs() >= 1);
+const _: () = assert!(SAMPLES_MAX >= 2);
+const _: () = assert!(MACHINES_MAX >= 1);
 
 #[derive(Debug, Default)]
 pub struct Poll {
-    on: Machine,
+    gauges: HashMap<Machine, Gauge>,
+}
+
+#[derive(Debug, Default)]
+struct Gauge {
     heard: Heard,
     asking: bool,
+    wanted: bool,
     logged: Option<String>,
+    samples: VecDeque<Use>,
 }
 
 #[derive(Debug, Default)]
@@ -50,56 +63,97 @@ impl Heard {
     }
 }
 
+impl Gauge {
+    fn due(&self, now: Instant) -> bool {
+        !self.asking && self.heard.next().is_none_or(|next| next <= now)
+    }
+}
+
 impl Poll {
     #[must_use]
-    pub fn ask(&mut self, on: &Machine, now: Instant) -> bool {
-        if self.on != *on {
-            self.on = on.clone();
-            self.heard = Heard::Nothing;
+    pub fn ask<'a>(
+        &mut self,
+        wanted: impl IntoIterator<Item = &'a Machine>,
+        now: Instant,
+    ) -> Vec<Machine> {
+        for gauge in self.gauges.values_mut() {
+            gauge.wanted = false;
         }
-        if self.asking {
-            return false;
+        for on in wanted {
+            if !self.gauges.contains_key(on) && self.gauges.len() >= MACHINES_MAX {
+                continue;
+            }
+            self.gauges.entry(on.clone()).or_default().wanted = true;
         }
-        if self.heard.next().is_some_and(|next| now < next) {
-            return false;
+        self.gauges.retain(|_, gauge| gauge.wanted || gauge.asking);
+        assert!(self.gauges.len() <= MACHINES_MAX);
+        let mut asked = Vec::new();
+        for (on, gauge) in &mut self.gauges {
+            if gauge.wanted && gauge.due(now) {
+                gauge.asking = true;
+                asked.push(on.clone());
+            }
         }
-        self.asking = true;
-        true
+        asked
     }
 
     #[must_use]
     pub fn heard(&mut self, on: &Machine, read: Result<Use, String>, now: Instant) -> bool {
-        assert!(self.asking, "a reading is heard only once it was asked");
-        self.asking = false;
-        if self.on != *on {
+        let gauge = self
+            .gauges
+            .get_mut(on)
+            .expect("a reading is heard only for a machine asked");
+        assert!(gauge.asking, "a reading is heard only once it was asked");
+        gauge.asking = false;
+        if !gauge.wanted {
+            self.gauges.remove(on);
             return false;
         }
-        let before = self.heard.used();
+        let before = gauge.heard.used();
         let next = now + EVERY;
-        self.heard = match read {
+        gauge.heard = match read {
             Ok(used) => {
-                self.logged = None;
+                gauge.logged = None;
+                if gauge.samples.len() == SAMPLES_MAX {
+                    gauge.samples.pop_front();
+                }
+                gauge.samples.push_back(used);
                 Heard::Read { used, next }
             }
             Err(why) => {
-                if self.logged.as_ref() != Some(&why) {
-                    log::say(&format!("the hardware in use is unread: {why}"));
+                if gauge.logged.as_ref() != Some(&why) {
+                    let machine = on
+                        .destination()
+                        .map_or_else(|| "this machine".to_owned(), ToString::to_string);
+                    log::say(&format!(
+                        "the hardware in use on {machine} is unread: {why}"
+                    ));
                 }
-                self.logged = Some(why);
+                gauge.logged = Some(why);
                 Heard::Unread { next }
             }
         };
-        before != self.heard.used()
+        assert!(gauge.samples.len() <= SAMPLES_MAX);
+        before != gauge.heard.used()
     }
 
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
-        if self.asking { None } else { self.heard.next() }
+        let waiting = self.gauges.values().filter(|gauge| !gauge.asking);
+        waiting.filter_map(|gauge| gauge.heard.next()).min()
     }
 
     #[must_use]
     pub fn used(&self, on: &Machine) -> Option<Use> {
-        self.heard.used().filter(|_| self.on == *on)
+        self.gauges.get(on).and_then(|gauge| gauge.heard.used())
+    }
+
+    #[must_use]
+    pub fn samples(&self, on: &Machine) -> Vec<Use> {
+        self.gauges
+            .get(on)
+            .map(|gauge| gauge.samples.iter().copied().collect())
+            .unwrap_or_default()
     }
 }
 
@@ -135,47 +189,83 @@ mod tests {
         Machine::Remote("me@my-vps".parse().unwrap())
     }
 
+    fn asked(poll: &mut Poll, wanted: &[Machine], now: Instant) -> Vec<Machine> {
+        let mut asked = poll.ask(wanted, now);
+        asked.sort_by_key(|on| format!("{on:?}"));
+        asked
+    }
+
     #[test]
     fn a_machine_is_asked_at_once_then_again_only_once_the_last_answer_is_old() {
         let start = Instant::now();
         let mut poll = Poll::default();
-        assert!(poll.ask(&Machine::Local, start));
-        assert!(!poll.ask(&Machine::Local, start));
+        let here = [Machine::Local];
+        assert_eq!(asked(&mut poll, &here, start), here);
+        assert_eq!(asked(&mut poll, &here, start), []);
         assert_eq!(poll.due(), None);
         assert!(poll.heard(&Machine::Local, Ok(used(100, 200)), start));
         assert_eq!(poll.due(), Some(start + EVERY));
-        assert!(!poll.ask(&Machine::Local, start + EVERY / 2));
-        assert!(poll.ask(&Machine::Local, start + EVERY));
+        assert_eq!(asked(&mut poll, &here, start + EVERY / 2), []);
+        assert_eq!(asked(&mut poll, &here, start + EVERY), here);
         assert!(!poll.heard(&Machine::Local, Ok(used(100, 200)), start + EVERY));
     }
 
     #[test]
-    fn what_is_shown_is_of_the_machine_asked_last_and_none_once_it_fails() {
+    fn what_is_shown_is_of_the_machines_wanted_and_none_once_it_fails() {
         let start = Instant::now();
         let mut poll = Poll::default();
-        assert!(poll.ask(&Machine::Local, start));
+        assert_eq!(asked(&mut poll, &[Machine::Local], start), [Machine::Local]);
         assert!(poll.heard(&Machine::Local, Ok(used(100, 200)), start));
         assert_eq!(poll.used(&Machine::Local), Some(used(100, 200)));
         assert_eq!(poll.used(&far()), None);
 
-        assert!(poll.ask(&far(), start));
+        assert_eq!(asked(&mut poll, &[far()], start), [far()]);
         assert_eq!(poll.used(&Machine::Local), None);
         assert!(!poll.heard(&far(), Err("luned does not reach it".to_owned()), start));
         assert_eq!(poll.used(&far()), None);
-        assert!(poll.ask(&far(), start + EVERY));
+        assert_eq!(asked(&mut poll, &[far()], start + EVERY), [far()]);
         assert!(poll.heard(&far(), Ok(used(900, 50)), start + EVERY));
         assert_eq!(poll.used(&far()), Some(used(900, 50)));
     }
 
     #[test]
-    fn an_answer_for_a_machine_left_is_dropped_and_the_new_one_is_asked_next() {
+    fn an_answer_for_a_machine_no_longer_wanted_is_dropped() {
         let start = Instant::now();
         let mut poll = Poll::default();
-        assert!(poll.ask(&Machine::Local, start));
-        assert!(!poll.ask(&far(), start));
+        assert_eq!(asked(&mut poll, &[Machine::Local], start), [Machine::Local]);
+        assert_eq!(asked(&mut poll, &[far()], start), [far()]);
         assert!(!poll.heard(&Machine::Local, Ok(used(100, 200)), start));
         assert_eq!(poll.used(&Machine::Local), None);
         assert_eq!(poll.due(), None);
-        assert!(poll.ask(&far(), start));
+        assert_eq!(asked(&mut poll, &[Machine::Local], start), [Machine::Local]);
+    }
+
+    #[test]
+    fn every_machine_wanted_is_asked_and_keeps_its_last_samples_up_to_a_bound() {
+        let start = Instant::now();
+        let mut poll = Poll::default();
+        let both = [Machine::Local, far()];
+        let mut now = start;
+        for round in 0..SAMPLES_MAX + 3 {
+            assert_eq!(asked(&mut poll, &both, now).len(), 2, "round {round}");
+            let cpu = u16::try_from(round % 1000).unwrap();
+            let _ = poll.heard(&Machine::Local, Ok(used(cpu, 1)), now);
+            let _ = poll.heard(&far(), Err("lost".to_owned()), now);
+            now += EVERY;
+        }
+        let samples = poll.samples(&Machine::Local);
+        assert_eq!(samples.len(), SAMPLES_MAX);
+        assert_eq!(
+            samples[0],
+            used(3, 1),
+            "the oldest samples are let go first"
+        );
+        assert_eq!(poll.samples(&far()), []);
+        assert_eq!(asked(&mut poll, &[far()], now), [far()]);
+        assert_eq!(
+            poll.samples(&Machine::Local),
+            [],
+            "a machine let go forgets its samples"
+        );
     }
 }

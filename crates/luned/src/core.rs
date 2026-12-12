@@ -1656,6 +1656,7 @@ impl Known {
                         View::Welcome(_) => api::listed_view::Kind::Welcome(()),
                         View::Review(_) => api::listed_view::Kind::Review(()),
                         View::Findings(_) => api::listed_view::Kind::Findings(()),
+                        View::Dashboard(_) => api::listed_view::Kind::Dashboard(()),
                     };
                     api::ListedView {
                         id: view.id().get(),

@@ -23,6 +23,8 @@ const PYTHON: &str = "\u{e73c}";
 
 pub const GIT: &str = "\u{e702}";
 
+pub const DASHBOARD: &str = "\u{f0e4}";
+
 const ICONS: [(&str, &str); 14] = [
     ("claude", CLAUDE),
     ("pi", PI),

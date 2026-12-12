@@ -412,6 +412,7 @@ actions! {
     Swap,
     Grow,
     Shrink,
+    Dashboard,
     Quit,
     Search,
     NeedsYou,
@@ -1010,6 +1011,15 @@ impl Action {
                 ChordScope::Normal,
                 "Shrink",
                 &["resize", "smaller"],
+            ),
+            Action::Dashboard => sub(
+                Domain::Layout,
+                'd',
+                "Dashboard",
+                &[
+                    "work", "hardware", "tokens", "usage", "cost", "cpu", "memory", "machines",
+                    "overview",
+                ],
             ),
             Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
             Action::Search => spec(

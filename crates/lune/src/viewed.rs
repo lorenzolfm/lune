@@ -38,6 +38,7 @@ use crate::attached::{
     within,
 };
 use crate::copied::Excerpt;
+use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, NO_LUNED, RuntimeFolder};
 use crate::machines::Machine;
@@ -145,6 +146,7 @@ pub enum FocusedView {
     Findings {
         title: String,
     },
+    Dashboard,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -471,6 +473,7 @@ struct Layout {
     screens: BTreeMap<TerminalKey, Screen>,
     reviews: BTreeMap<ViewId, ReviewPane>,
     findings: BTreeMap<ViewId, FindingsPane>,
+    dashboards: BTreeMap<ViewId, DashboardPane>,
     pointer: Pointer,
     visual: Option<VisualSession>,
     worktree_tabs: Option<WorktreeTabs>,
@@ -487,6 +490,7 @@ pub enum FocusedKind {
     Welcome,
     Review { searching: bool },
     Findings { capturing: bool },
+    Dashboard,
     Sleeping,
     Unlaid,
 }
@@ -701,6 +705,7 @@ impl Layout {
             screens: BTreeMap::new(),
             reviews: BTreeMap::new(),
             findings: BTreeMap::new(),
+            dashboards: BTreeMap::new(),
             pointer: Pointer::Free,
             visual: None,
             worktree_tabs: None,
@@ -752,6 +757,14 @@ impl Layout {
                 .is_some_and(|view| view.found == Found::Findings)
     }
 
+    fn showing_dashboard(&self) -> bool {
+        self.awaiting.is_none()
+            && self
+                .laid()
+                .and_then(Laid::focused)
+                .is_some_and(|view| view.found == Found::Dashboard)
+    }
+
     fn has_review(&self) -> bool {
         !self.reviews.is_empty()
     }
@@ -798,17 +811,21 @@ impl Layout {
                     .get(&view.id)
                     .is_some_and(FindingsPane::is_capturing_keys),
             },
+            Found::Dashboard => FocusedKind::Dashboard,
         }
     }
 
     fn closes(&mut self, key: &KeyEvent, input: u64) -> Option<ViewId> {
         assert!(
-            self.welcomes() || self.reviews() || self.showing_findings(),
-            "only a welcome, review, or findings view is closed by its keys"
+            self.welcomes()
+                || self.reviews()
+                || self.showing_findings()
+                || self.showing_dashboard(),
+            "only a welcome, review, findings or dashboard view is closed by its keys"
         );
         let focused = self
             .focused()
-            .expect("a welcome, review, or findings view is focused");
+            .expect("a welcome, review, findings or dashboard view is focused");
         let closing = std::mem::replace(&mut self.closing, Closing::Unarmed);
         let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if !pressed || key.code != KeyCode::Char(CLOSE) {
@@ -866,7 +883,8 @@ impl Layout {
             | Found::Sleeping { .. }
             | Found::Welcome
             | Found::Review
-            | Found::Findings => None,
+            | Found::Findings
+            | Found::Dashboard => None,
         }
     }
 
@@ -896,7 +914,8 @@ impl Layout {
             | Found::Sleeping { .. }
             | Found::Welcome
             | Found::Review
-            | Found::Findings => Typing::Never,
+            | Found::Findings
+            | Found::Dashboard => Typing::Never,
         }
     }
 
@@ -1122,6 +1141,15 @@ impl Layout {
         self.findings.retain(|id, _| findings_ids.contains(id));
         for id in findings_ids {
             self.findings.entry(id).or_insert_with(FindingsPane::empty);
+        }
+        let dashboard_ids: BTreeSet<ViewId> = laid
+            .views()
+            .filter(|view| view.found == Found::Dashboard)
+            .map(|view| view.id)
+            .collect();
+        self.dashboards.retain(|id, _| dashboard_ids.contains(id));
+        for id in dashboard_ids {
+            self.dashboards.entry(id).or_default();
         }
         self.laid = Some(laid);
         let wanted = self.wanted();
@@ -1405,6 +1433,7 @@ impl Layout {
     fn view_title(&self, view: &View) -> String {
         match &view.found {
             Found::Welcome => WELCOME_TAB.to_owned(),
+            Found::Dashboard => dashboard::TAB.to_owned(),
             Found::Review => self
                 .titles
                 .get(&view.id)
@@ -1671,6 +1700,7 @@ impl Layout {
             };
             let tabs = self.view_tabs(view_id, outer);
             let titled = match &view_found {
+                Found::Dashboard => dashboard::TAB.to_owned(),
                 Found::Review => self
                     .titles
                     .get(&view_id)
@@ -1781,6 +1811,12 @@ impl Layout {
                 Found::Findings => {
                     if let Some(pane) = self.findings.get_mut(&view_id) {
                         pane.draw(buffer, seen);
+                    }
+                    continue;
+                }
+                Found::Dashboard => {
+                    if let Some(pane) = self.dashboards.get_mut(&view_id) {
+                        pane.draw(buffer, seen, mine);
                     }
                     continue;
                 }
@@ -2314,6 +2350,10 @@ impl Viewed {
         self.layout.showing_findings()
     }
 
+    pub fn showing_dashboard(&self) -> bool {
+        self.layout.showing_dashboard()
+    }
+
     pub fn has_review(&self) -> bool {
         self.layout.has_review()
     }
@@ -2524,6 +2564,7 @@ impl Viewed {
                     FindingsPane::status_title,
                 ),
             },
+            Found::Dashboard => FocusedView::Dashboard,
         })
     }
 
@@ -2777,9 +2818,10 @@ impl Viewed {
         }
         let wait_kind = match &asked {
             FocusAsked::Step { step, .. } => WaitKind::Step(*step),
-            FocusAsked::Welcome | FocusAsked::Review | FocusAsked::Findings => {
-                WaitKind::NonTerminal
-            }
+            FocusAsked::Welcome
+            | FocusAsked::Review
+            | FocusAsked::Findings
+            | FocusAsked::Dashboard => WaitKind::NonTerminal,
             FocusAsked::Go(_)
             | FocusAsked::Tab(_)
             | FocusAsked::Open { .. }
@@ -2883,6 +2925,22 @@ impl Viewed {
     pub fn findings(&mut self) {
         self.mark_opening();
         self.ask_focus(FocusAsked::Findings);
+    }
+
+    pub fn dashboard(&mut self) {
+        self.mark_opening();
+        self.ask_focus(FocusAsked::Dashboard);
+    }
+
+    #[must_use]
+    pub fn has_dashboard(&self) -> bool {
+        !self.layout.dashboards.is_empty()
+    }
+
+    pub fn show_board(&mut self, board: &Board) {
+        for pane in self.layout.dashboards.values_mut() {
+            pane.show(board.clone());
+        }
     }
 
     #[must_use]
@@ -3010,6 +3068,22 @@ impl Viewed {
                 self.ask_focus(FocusAsked::Close(view));
             }
             return (plain, ReviewAction::None);
+        }
+        if self.layout.showing_dashboard() {
+            if let Some(view) = self.layout.closes(key, input) {
+                self.ask_focus(FocusAsked::Close(view));
+                return (plain, ReviewAction::None);
+            }
+            let action = self
+                .layout
+                .focused()
+                .and_then(|view| self.layout.dashboards.get_mut(&view))
+                .map_or(DashboardAction::None, |pane| pane.key(key));
+            return match action {
+                DashboardAction::None => (plain, ReviewAction::None),
+                DashboardAction::Redraw => (Heeded::Changed, ReviewAction::None),
+                DashboardAction::Jump(jump) => (Heeded::Changed, ReviewAction::Jump(jump)),
+            };
         }
         if self.layout.showing_findings() {
             let Some(view) = self.layout.focused() else {

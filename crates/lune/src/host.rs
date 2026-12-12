@@ -76,6 +76,7 @@ use crate::checks;
 use crate::clock::Moment;
 use crate::close::Act;
 use crate::copied::{self, Clip, Copies, Excerpt};
+use crate::dashboard;
 use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
@@ -1420,6 +1421,7 @@ impl Right {
             | viewed::FocusedKind::Welcome
             | viewed::FocusedKind::Review { .. }
             | viewed::FocusedKind::Findings { .. }
+            | viewed::FocusedKind::Dashboard
             | viewed::FocusedKind::Sleeping => None,
         }
     }
@@ -2244,6 +2246,8 @@ pub struct App {
     drawn_bar_links: Spots<pull::PageLink>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
     hardware: hardware::Poll,
+    work: dashboard::Work,
+    here_name: String,
     pointer: Option<Position>,
     clip_pending: Option<Clip>,
     cursor: Option<CursorStyle>,
@@ -4135,6 +4139,8 @@ impl App {
             drawn_bar_links: Spots::default(),
             last_usage: None,
             hardware: hardware::Poll::default(),
+            work: dashboard::Work::default(),
+            here_name: machines::local_name(),
             pointer: None,
             clip_pending: None,
             cursor: None,
@@ -5279,6 +5285,7 @@ impl App {
                 }
                 self.configured_remotes = configured;
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
+                self.work = dashboard::Work::of(&host, &self.projected, &self.here_name);
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
@@ -5497,7 +5504,10 @@ impl App {
                 }
                 true
             }
-            Event::Hardware { on, used } => self.hardware.heard(&on, used, now.steady),
+            Event::Hardware { on, used } => {
+                let changed = self.hardware.heard(&on, used, now.steady);
+                changed || self.viewed().is_some_and(Viewed::has_dashboard)
+            }
             Event::ListeningPorts { on, token, ports } => {
                 if let Some(Over::Forwards(modal)) = &mut self.over {
                     modal.heard_ports(&on, token, ports);
@@ -6406,9 +6416,13 @@ impl App {
 
     fn ask_hardware(&mut self, now: Instant) {
         let target = self.right_target();
-        let on = target.machine();
-        if self.hardware.ask(on, now) {
-            self.queue_effect(Effect::Hardware { on: on.clone() });
+        let mut wanted = vec![target.machine().clone()];
+        if self.viewed().is_some_and(Viewed::has_dashboard) {
+            let reached = self.work.reached().into_iter();
+            wanted.extend(reached.filter(|on| on != target.machine()));
+        }
+        for on in self.hardware.ask(&wanted, now) {
+            self.queue_effect(Effect::Hardware { on });
         }
     }
 
@@ -6888,10 +6902,11 @@ impl App {
                 {
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
-                if self
-                    .viewed()
-                    .is_some_and(|right| right.welcomes() || right.focused_sleeping().is_some())
-                    || matches!(self.pane.right(), Some(Right::Making(_)))
+                if self.viewed().is_some_and(|right| {
+                    right.welcomes()
+                        || right.showing_dashboard()
+                        || right.focused_sleeping().is_some()
+                }) || matches!(self.pane.right(), Some(Right::Making(_)))
                 {
                     if key.modifiers.is_empty() && key.code == KeyCode::Char(flash::KEY) {
                         self.open_flash(now.system);
@@ -7199,7 +7214,7 @@ impl App {
                         } else {
                             ctx
                         }
-                    } else if viewed.welcomes() {
+                    } else if viewed.welcomes() || viewed.showing_dashboard() {
                         self.sidebar.worktree_context()
                     } else if let Some(view) = viewed.focused_sleeping() {
                         self.sidebar.sleeping_context(view)
@@ -7363,6 +7378,57 @@ impl App {
             ReviewAction::AckPull { pr } => {
                 self.open_ack_from_view(pr, now);
                 true
+            }
+            ReviewAction::Jump(jump) => {
+                self.dashboard_jump(jump, now);
+                true
+            }
+        }
+    }
+
+    fn show_board(&mut self, wall: SystemTime) {
+        if !self.viewed().is_some_and(Viewed::has_dashboard) {
+            return;
+        }
+        let board = dashboard::Board::new(self.work.clone(), &self.hardware, wall);
+        let _ = self.pane.with_viewed_mut(|right| right.show_board(&board));
+    }
+
+    fn dashboard_jump(&mut self, jump: dashboard::Jump, now: SystemTime) {
+        let gone = |on: &Machine| match on {
+            Machine::Local => "this machine holds it no more".to_owned(),
+            Machine::Remote(destination) => format!("{destination} holds it no more"),
+        };
+        match jump {
+            dashboard::Jump::View { on, worktree, view } => {
+                if self.projected.holding(&on, worktree).is_none() {
+                    return self.sidebar.notify(Level::Error, gone(&on));
+                }
+                self.go_worktree(&on, worktree, Some(view), now);
+            }
+            dashboard::Jump::Worktree { on, worktree } => {
+                if self.projected.holding(&on, worktree).is_none() {
+                    return self.sidebar.notify(Level::Error, gone(&on));
+                }
+                self.go_worktree(&on, worktree, None, now);
+            }
+            dashboard::Jump::Machine(on) => {
+                let open = self
+                    .projected
+                    .projects(&on)
+                    .iter()
+                    .flat_map(rows::Project::worktrees)
+                    .find(|it| !it.views.is_empty())
+                    .map(|it| it.id);
+                if let Some(worktree) = open {
+                    self.go_worktree(&on, worktree, None, now);
+                } else {
+                    let name = on
+                        .destination()
+                        .map_or_else(|| self.here_name.clone(), ToString::to_string);
+                    self.sidebar
+                        .notify(Level::Info, format!("no worktree is open on {name}"));
+                }
             }
         }
     }
@@ -8497,6 +8563,9 @@ impl App {
             Asked::DiffPanel { on, worktree } => {
                 self.toggle_diff_panel(on, worktree, wall);
             }
+            Asked::Dashboard { on, worktree } => {
+                self.open_dashboard(&on, worktree, wall);
+            }
             Asked::Arrange {
                 asking,
                 on,
@@ -9392,6 +9461,33 @@ impl App {
         self.with_shown(Viewed::findings);
         self.give(self.pane.side().session(ViewMode::Normal), None, wall);
         let _ = self.sync_review_findings(true);
+    }
+
+    fn open_dashboard(&mut self, on: &Machine, worktree: Option<WorktreeId>, wall: SystemTime) {
+        let shown = self
+            .viewed()
+            .map(|right| (right.machine().clone(), right.worktree()));
+        let open_on = |machine: &Machine| {
+            self.projected
+                .projects(machine)
+                .iter()
+                .flat_map(rows::Project::worktrees)
+                .find(|it| !it.views.is_empty())
+                .map(|it| (machine.clone(), it.id))
+        };
+        let held = worktree
+            .map(|worktree| (on.clone(), worktree))
+            .or(shown)
+            .or_else(|| open_on(on))
+            .or_else(|| open_on(&Machine::Local));
+        let Some((on, worktree)) = held else {
+            let why = "the dashboard opens in a worktree, and none is open";
+            return self.sidebar.notify(Level::Info, why.to_owned());
+        };
+        self.go_worktree(&on, worktree, None, wall);
+        self.with_shown(Viewed::dashboard);
+        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+        self.show_board(wall);
     }
 
     fn open_findings_shortcut(
@@ -11440,6 +11536,7 @@ impl App {
             frame_area, self.frame,
             "the app's layout matches the frame it paints"
         );
+        self.show_board(now.system);
         let layout = self.layout();
         let flash_tiles = self.sync_flash_tiles(layout.views);
         let (top_clean, bar) = attached::Clean::of_frame(frame).trim_bottom(layout.bar.height);
@@ -20947,6 +21044,163 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.pane.side(),
             SplitSide::Session(ViewMode::Normal),
             "moving between views with Ctrl h keeps focus on the right view in Normal"
+        );
+    }
+
+    #[test]
+    fn the_dashboard_opens_from_the_menu_shows_who_waits_and_enter_jumps_there() {
+        use crate::actions::Action;
+        use luned::api::{self, show_request, show_response};
+
+        let (mut terminal, _written) = test_terminal(140, 30);
+        let (mut app, _inbox, _state) = test_app(140, 30);
+        let now = Moment::now();
+        let mut host = busy_host(2, "work");
+        let made_at = Some(prost_types::Timestamp::default());
+        let Some(api::Projects {
+            held: Some(api::projects::Held::Kept(kept)),
+        }) = &mut host.projects
+        else {
+            panic!("busy_host keeps its projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("busy_host's project is a clone");
+        };
+        clone.worktrees.push(api::Worktree {
+            id: 200,
+            name: "issue-7".to_owned(),
+            folder: "/w/lune-issue-7".to_owned(),
+            seen: Some(api::worktree::Seen::Unread(())),
+            terminals: vec![api::Terminal {
+                id: 3,
+                found: Some(api::terminal::Found::Key(api::TerminalKey {
+                    id: 3,
+                    made_at,
+                })),
+                folder: "/w/lune-issue-7".to_owned(),
+                command: Some("claude".to_owned()),
+                ..api::Terminal::default()
+            }],
+            ..api::Worktree::default()
+        });
+        host.agents.push(api::Agent {
+            pid: 7,
+            harness: Some(api::Harness::ClaudeCode.into()),
+            cwd: "/w/lune-issue-7".to_owned(),
+            status: Some(api::agent::Status::KnownStatus(api::Status::Waiting.into())),
+            terminal: Some(api::TerminalKey { id: 3, made_at }),
+            topic: Some("asks first".to_owned()),
+            ..api::Agent::default()
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::Dashboard, agent, now.system);
+        assert_eq!(
+            asked,
+            Asked::Dashboard {
+                on: Machine::Local,
+                worktree: Some(worktree),
+            }
+        );
+        app.follow(asked, now);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
+
+        let shown_number = app.viewed().unwrap().number();
+        let laid = luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: vec![show_response::View {
+                id: 9,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 100,
+                    rows: 28,
+                }),
+                found: Some(show_response::view::Found::Dashboard(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(9)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert!(app.viewed().is_some_and(Viewed::showing_dashboard));
+        let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
+        assert!(shown.contains("Needs you (1)"), "{shown}");
+        assert!(
+            shown.contains("● asks first · lune/issue-7 · blocked (input)"),
+            "{shown}"
+        );
+        assert!(shown.contains("● work · lune/main · working"), "{shown}");
+        assert!(shown.contains("hardware not read yet"), "{shown}");
+        let _ = app.take_effects();
+        app.tick(now);
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Hardware { on: Machine::Local })),
+            "the dashboard reads this machine's hardware: {effects:?}"
+        );
+        let permille = |value| lune_protocol::telemetry::UsedPermille::try_new(value).unwrap();
+        let used = luned::hardware::Use {
+            cpu: permille(430),
+            memory: permille(610),
+            disk: Some(permille(300)),
+        };
+        app.handle_at(
+            Event::Hardware {
+                on: Machine::Local,
+                used: Ok(used),
+            },
+            now,
+        );
+        let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
+        let gauge = |label: &str| {
+            let line = shown.lines().find(|line| line.contains(label));
+            let line = line.unwrap_or_else(|| panic!("no {label} gauge: {shown}"));
+            let read = line.split_once(label).expect("the label is on its line").1;
+            read.split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(gauge(" cpu "), "43%");
+        assert_eq!(gauge(" mem "), "61%");
+        assert_eq!(gauge(" disk "), "30%");
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.viewed().map(Viewed::worktree),
+            WorktreeId::of(200),
+            "Enter on the waiting agent goes to its worktree"
         );
     }
 

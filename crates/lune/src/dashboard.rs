@@ -1,0 +1,1571 @@
+use std::collections::BTreeMap;
+use std::time::SystemTime;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use lune_domain::agent::Harness;
+use lune_domain::flows::FlowStatus;
+use lune_domain::mux::TerminalKey;
+use lune_domain::projects::{ViewId, WorktreeId};
+use lune_domain::rows::{self, FlowRow};
+use lune_protocol::agent_status::{AgentStatus, BlockedReason};
+use lune_protocol::telemetry::{self, AgentUsage, UsageWindow, UsedPermille};
+use luned::api::{self, Host};
+use luned::hardware::Use;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::agents;
+use crate::hardware;
+use crate::machines::{self, Machine};
+use crate::moonlight;
+use crate::projected::Projected;
+use crate::sidebar;
+use crate::statusbar;
+
+pub const TAB: &str = "Dashboard";
+
+pub const ENTRIES_MAX: usize = 2048;
+
+const GAUGE_CELLS: usize = 20;
+const SPARK_CELLS: usize = hardware::SAMPLES_MAX / 2;
+const STACK_CELLS: usize = 24;
+const INDENT: &str = "  ";
+const DOT: &str = " · ";
+const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+const BRAILLE_BASE: u32 = 0x2800;
+const BRAILLE_LEFT: [u32; 4] = [0x40, 0x04, 0x02, 0x01];
+const BRAILLE_RIGHT: [u32; 4] = [0x80, 0x20, 0x10, 0x08];
+
+const _: () = assert!(GAUGE_CELLS > 0);
+const _: () = assert!(SPARK_CELLS * 2 == hardware::SAMPLES_MAX);
+const _: () = assert!(STACK_CELLS >= State::ALL.len());
+const _: () = assert!(ENTRIES_MAX >= 64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Jump {
+    View {
+        on: Machine,
+        worktree: WorktreeId,
+        view: ViewId,
+    },
+    Worktree {
+        on: Machine,
+        worktree: WorktreeId,
+    },
+    Machine(Machine),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum State {
+    Blocked,
+    Error,
+    Working,
+    Idle,
+    Done,
+    Stopped,
+    Other,
+}
+
+impl State {
+    pub const ALL: [State; 7] = [
+        State::Blocked,
+        State::Error,
+        State::Working,
+        State::Idle,
+        State::Done,
+        State::Stopped,
+        State::Other,
+    ];
+
+    fn of(status: &AgentStatus) -> Option<State> {
+        Some(match status {
+            AgentStatus::Blocked { .. } => State::Blocked,
+            AgentStatus::Error { .. } => State::Error,
+            AgentStatus::Working => State::Working,
+            AgentStatus::Idle => State::Idle,
+            AgentStatus::Done { .. } => State::Done,
+            AgentStatus::Stopped => State::Stopped,
+            AgentStatus::Other(_) | AgentStatus::Unreported => State::Other,
+            AgentStatus::Shell => return None,
+        })
+    }
+
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            State::Blocked => "blocked",
+            State::Error => "error",
+            State::Working => "working",
+            State::Idle => "idle",
+            State::Done => "done",
+            State::Stopped => "stopped",
+            State::Other => "unknown",
+        }
+    }
+
+    const fn colour(self) -> Color {
+        match self {
+            State::Blocked => moonlight::YELLOW,
+            State::Error => moonlight::RED,
+            State::Working => moonlight::BLUE,
+            State::Idle => moonlight::CYAN,
+            State::Done => moonlight::GREEN,
+            State::Stopped | State::Other => moonlight::MUTE,
+        }
+    }
+
+    const fn waits(self) -> bool {
+        matches!(self, State::Blocked | State::Error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cost {
+    Reported(u64),
+    Unreported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentLine {
+    pub name: String,
+    pub place: Option<Place>,
+    pub harness: Option<Harness>,
+    pub state: State,
+    pub reason: Option<String>,
+    pub since: Option<SystemTime>,
+    pub context: Option<UsedPermille>,
+    pub cost: Cost,
+    pub usage: Option<AgentUsage>,
+    pub jump: Option<Jump>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub project: String,
+    pub worktree: String,
+    pub flow: Option<String>,
+}
+
+impl Place {
+    fn named(&self) -> String {
+        format!("{}/{}", self.project, self.worktree)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowLine {
+    pub name: String,
+    pub place: Place,
+    pub step: String,
+    pub stage: String,
+    pub badge: String,
+    pub status: FlowStatus,
+    pub jump: Jump,
+}
+
+impl FlowLine {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        matches!(
+            self.status,
+            FlowStatus::Paused { .. } | FlowStatus::WaitingInteractive | FlowStatus::ConfirmMerge
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checks {
+    pub pending: u32,
+    pub failed: u32,
+    pub passed: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullLine {
+    pub number: String,
+    pub place: Option<Place>,
+    pub draft: bool,
+    pub checks: Checks,
+    pub jump: Option<Jump>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewLine {
+    pub number: String,
+    pub place: Option<Place>,
+    pub jump: Option<Jump>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Here,
+    Reached,
+    Reaching,
+    Unreached(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineWork {
+    pub on: Machine,
+    pub name: String,
+    pub reach: Reach,
+    pub jump: Option<Jump>,
+    pub agents: Vec<AgentLine>,
+    pub flows: Vec<FlowLine>,
+    pub pulls: Vec<PullLine>,
+    pub reviews: Vec<ReviewLine>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    pub machines: Vec<MachineWork>,
+}
+
+struct Held<'a> {
+    agents: &'a [api::Agent],
+    pulls: &'a [api::PullRequest],
+    watched: &'a [api::WatchedReview],
+}
+
+impl Work {
+    #[must_use]
+    pub fn of(host: &Host, projected: &Projected, here: &str) -> Work {
+        let mut machines = vec![machine_work(
+            &Machine::Local,
+            here.to_owned(),
+            Reach::Here,
+            &Held {
+                agents: &host.agents,
+                pulls: &host.pull_requests,
+                watched: &host.watched_reviews,
+            },
+            projected,
+        )];
+        let named = machines::named_once(&host.remotes);
+        for (remote, destination) in host.remotes.iter().zip(named) {
+            let Some(destination) = destination else {
+                continue;
+            };
+            let on = Machine::Remote(destination.clone());
+            let name = destination.to_string();
+            let empty = Held {
+                agents: &[],
+                pulls: &[],
+                watched: &[],
+            };
+            let work = match &remote.reached {
+                Some(api::remote::Reached::Here(())) => continue,
+                Some(api::remote::Reached::Host(far)) => {
+                    let held = Held {
+                        agents: &far.agents,
+                        pulls: &far.pull_requests,
+                        watched: &far.watched_reviews,
+                    };
+                    machine_work(&on, name, Reach::Reached, &held, projected)
+                }
+                Some(api::remote::Reached::Unreached(unreached)) => {
+                    let why = unreached.why.trim();
+                    let why = if why.is_empty() { "unreached" } else { why };
+                    machine_work(
+                        &on,
+                        name,
+                        Reach::Unreached(why.to_owned()),
+                        &empty,
+                        projected,
+                    )
+                }
+                Some(api::remote::Reached::Reaching(())) | None => {
+                    machine_work(&on, name, Reach::Reaching, &empty, projected)
+                }
+            };
+            machines.push(work);
+            if machines.len() >= hardware::MACHINES_MAX {
+                break;
+            }
+        }
+        assert!(
+            !machines.is_empty(),
+            "the dashboard always shows this machine"
+        );
+        Work { machines }
+    }
+
+    #[must_use]
+    pub fn reached(&self) -> Vec<Machine> {
+        let reached = self
+            .machines
+            .iter()
+            .filter(|it| matches!(it.reach, Reach::Here | Reach::Reached));
+        reached.map(|it| it.on.clone()).collect()
+    }
+}
+
+fn machine_work(
+    on: &Machine,
+    name: String,
+    reach: Reach,
+    held: &Held<'_>,
+    projected: &Projected,
+) -> MachineWork {
+    let projects = projected.projects(on);
+    let place_of_folder = |folder: &str| {
+        projects.iter().find_map(|project| {
+            let worktree = project
+                .worktrees()
+                .iter()
+                .find(|it| it.folder.as_str() == folder)?;
+            Some((place(project, worktree), worktree.id))
+        })
+    };
+    let mut agents: Vec<AgentLine> = held
+        .agents
+        .iter()
+        .filter_map(|agent| agent_line(on, agent, projects))
+        .collect();
+    agents.sort_by_key(|agent| (agent.state, agent.since));
+    let mut flows = Vec::new();
+    for project in projects {
+        for worktree in project.worktrees() {
+            let Some(flow) = &worktree.flow else {
+                continue;
+            };
+            flows.push(flow_line(on, project, worktree, flow));
+        }
+    }
+    let pulls = held
+        .pulls
+        .iter()
+        .filter_map(|pull| {
+            let open = pull_open(pull)?;
+            let found = place_of_folder(&pull.dir);
+            Some(PullLine {
+                number: pull_number(&pull.url),
+                place: found.as_ref().map(|(place, _)| place.clone()),
+                draft: open.0,
+                checks: open.1,
+                jump: found.map(|(_, worktree)| Jump::Worktree {
+                    on: on.clone(),
+                    worktree,
+                }),
+            })
+        })
+        .collect();
+    let ready = i32::from(api::WatchedReviewState::Ready);
+    let reviews = held
+        .watched
+        .iter()
+        .filter(|watched| watched.state == ready)
+        .map(|watched| {
+            let found = watched.worktree_dir.as_deref().and_then(place_of_folder);
+            ReviewLine {
+                number: pull_number(&watched.pr_url),
+                place: found.as_ref().map(|(place, _)| place.clone()),
+                jump: found.map(|(_, worktree)| Jump::Worktree {
+                    on: on.clone(),
+                    worktree,
+                }),
+            }
+        })
+        .collect();
+    let jump = matches!(reach, Reach::Here | Reach::Reached).then(|| Jump::Machine(on.clone()));
+    MachineWork {
+        on: on.clone(),
+        name,
+        reach,
+        jump,
+        agents,
+        flows,
+        pulls,
+        reviews,
+    }
+}
+
+fn place(project: &rows::Project, worktree: &rows::Worktree) -> Place {
+    Place {
+        project: project.name.to_string(),
+        worktree: worktree.name.to_string(),
+        flow: worktree
+            .flow
+            .as_ref()
+            .map(|flow| flow.flow_name.to_string()),
+    }
+}
+
+fn agent_line(on: &Machine, agent: &api::Agent, projects: &[rows::Project]) -> Option<AgentLine> {
+    let status = AgentStatus::of_api(agent);
+    let state = State::of(&status)?;
+    let reason = match &status {
+        AgentStatus::Blocked { reason, .. } => Some(blocked_word(reason)),
+        AgentStatus::Working
+        | AgentStatus::Idle
+        | AgentStatus::Stopped
+        | AgentStatus::Done { .. }
+        | AgentStatus::Error { .. }
+        | AgentStatus::Shell
+        | AgentStatus::Other(_)
+        | AgentStatus::Unreported => None,
+    };
+    let key = agent
+        .terminal
+        .as_ref()
+        .and_then(|key| TerminalKey::of(key).ok());
+    let found = key.and_then(|key| {
+        projects.iter().find_map(|project| {
+            let (worktree, view) = project.view_of(key)?;
+            let held = project.worktrees().iter().find(|it| it.id == worktree)?;
+            Some((place(project, held), worktree, view))
+        })
+    });
+    let telemetry = agent.parsed_telemetry();
+    let usage = telemetry.as_ref().and_then(|it| it.usage().cloned());
+    let cost = usage
+        .as_ref()
+        .and_then(AgentUsage::session_cost_micro_usd)
+        .map_or(Cost::Unreported, Cost::Reported);
+    let harness = agents::of(agent);
+    let name = agent_name(agent, harness);
+    let since = agent
+        .status_since
+        .and_then(|at| SystemTime::try_from(at).ok());
+    Some(AgentLine {
+        name,
+        place: found.as_ref().map(|(place, _, _)| place.clone()),
+        harness,
+        state,
+        reason,
+        since,
+        context: telemetry
+            .as_ref()
+            .and_then(telemetry::AgentTelemetry::context)
+            .map(|context| context.used_permille),
+        cost,
+        usage,
+        jump: found.map(|(_, worktree, view)| Jump::View {
+            on: on.clone(),
+            worktree,
+            view,
+        }),
+    })
+}
+
+fn agent_name(agent: &api::Agent, harness: Option<Harness>) -> String {
+    let named = agent.name.as_ref();
+    let given = named.and_then(|name| name.given());
+    let auto = named.and_then(|name| name.auto());
+    let topic = agent.live_topic();
+    let program = harness.map_or("agent", Harness::program);
+    given
+        .or(topic)
+        .or(auto)
+        .map_or_else(|| program.to_owned(), str::to_owned)
+}
+
+fn blocked_word(reason: &BlockedReason) -> String {
+    match reason {
+        BlockedReason::Permission => "permission".to_owned(),
+        BlockedReason::Question => "question".to_owned(),
+        BlockedReason::Auth => "sign-in".to_owned(),
+        BlockedReason::Dialog => "dialog".to_owned(),
+        BlockedReason::Other(word) => word.as_str().to_owned(),
+        BlockedReason::Unspecified => "input".to_owned(),
+    }
+}
+
+fn flow_line(
+    on: &Machine,
+    project: &rows::Project,
+    worktree: &rows::Worktree,
+    flow: &FlowRow,
+) -> FlowLine {
+    let jump = match flow.active_view {
+        Some(view) if worktree.view(view).is_some() => Jump::View {
+            on: on.clone(),
+            worktree: worktree.id,
+            view,
+        },
+        Some(_) | None => Jump::Worktree {
+            on: on.clone(),
+            worktree: worktree.id,
+        },
+    };
+    FlowLine {
+        name: flow.flow_name.to_string(),
+        place: place(project, worktree),
+        step: flow.step.to_string(),
+        stage: flow.stage_label.to_string(),
+        badge: flow.badge.clone(),
+        status: flow.status,
+        jump,
+    }
+}
+
+fn pull_open(pull: &api::PullRequest) -> Option<(bool, Checks)> {
+    let checks = |said: Option<&api::Checks>| {
+        said.map_or_else(Checks::default, |said| Checks {
+            pending: said.pending,
+            failed: said.failed,
+            passed: said.passed,
+        })
+    };
+    match &pull.detail {
+        Some(api::pull_request::Detail::Open(open)) => Some((
+            open.draft,
+            checks(open.checks.as_ref().or(pull.checks.as_ref())),
+        )),
+        Some(api::pull_request::Detail::Merged(()) | api::pull_request::Detail::Closed(())) => None,
+        None => match api::PullRequestState::try_from(pull.state) {
+            Ok(api::PullRequestState::Open) => Some((false, checks(pull.checks.as_ref()))),
+            Ok(api::PullRequestState::Draft) => Some((true, checks(pull.checks.as_ref()))),
+            Ok(
+                api::PullRequestState::Merged
+                | api::PullRequestState::Closed
+                | api::PullRequestState::Unspecified,
+            )
+            | Err(_) => None,
+        },
+    }
+}
+
+fn pull_number(url: &str) -> String {
+    let tail = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit()) {
+        format!("#{tail}")
+    } else {
+        url.to_owned()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gauges {
+    pub used: Option<Use>,
+    pub samples: Vec<Use>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Board {
+    work: Work,
+    gauges: BTreeMap<usize, Gauges>,
+    wall: SystemTime,
+}
+
+impl Board {
+    #[must_use]
+    pub fn new(work: Work, poll: &hardware::Poll, wall: SystemTime) -> Board {
+        let gauges = work
+            .machines
+            .iter()
+            .enumerate()
+            .map(|(at, machine)| {
+                let gauges = Gauges {
+                    used: poll.used(&machine.on),
+                    samples: poll.samples(&machine.on),
+                };
+                (at, gauges)
+            })
+            .collect();
+        Board { work, gauges, wall }
+    }
+
+    #[must_use]
+    pub fn jumps(&self) -> Vec<Jump> {
+        self.entries()
+            .iter()
+            .filter_map(Entry::jump)
+            .cloned()
+            .collect()
+    }
+
+    fn entries(&self) -> Vec<Entry<'_>> {
+        let mut entries = Vec::new();
+        self.needs_you(&mut entries);
+        entries.push(Entry::Blank);
+        for (at, machine) in self.work.machines.iter().enumerate() {
+            Self::machine(&mut entries, machine, self.gauges.get(&at));
+            entries.push(Entry::Blank);
+        }
+        self.usage(&mut entries);
+        entries.truncate(ENTRIES_MAX);
+        entries
+    }
+
+    fn needs_you<'a>(&'a self, entries: &mut Vec<Entry<'a>>) {
+        let start = entries.len();
+        entries.push(Entry::Heading("Needs you", None));
+        let many = self.work.machines.len() > 1;
+        for machine in &self.work.machines {
+            let on = many.then_some(machine.name.as_str());
+            for agent in machine.agents.iter().filter(|it| it.state.waits()) {
+                entries.push(Entry::Agent { agent, on });
+            }
+            for flow in machine.flows.iter().filter(|it| it.waits()) {
+                entries.push(Entry::Flow { flow, on });
+            }
+            for pull in machine.pulls.iter().filter(|it| it.checks.failed > 0) {
+                entries.push(Entry::Pull { pull, on });
+            }
+            for review in &machine.reviews {
+                entries.push(Entry::Review { review, on });
+            }
+        }
+        let waiting = entries.len() - start - 1;
+        entries[start] = Entry::Heading("Needs you", Some(waiting));
+        if waiting == 0 {
+            entries.push(Entry::Quiet("nothing waits on you"));
+        }
+    }
+
+    fn machine<'a>(
+        entries: &mut Vec<Entry<'a>>,
+        machine: &'a MachineWork,
+        gauges: Option<&'a Gauges>,
+    ) {
+        entries.push(Entry::Machine(machine));
+        match &machine.reach {
+            Reach::Here | Reach::Reached => {}
+            Reach::Reaching => {
+                entries.push(Entry::Quiet("reaching…"));
+                return;
+            }
+            Reach::Unreached(why) => {
+                entries.push(Entry::Unreached(why));
+                return;
+            }
+        }
+        match gauges.and_then(|it| it.used.map(|used| (used, &it.samples))) {
+            Some((used, samples)) => {
+                entries.push(Entry::Gauge {
+                    label: "cpu",
+                    used: used.cpu,
+                    samples: samples.iter().map(|it| it.cpu).collect(),
+                });
+                entries.push(Entry::Gauge {
+                    label: "mem",
+                    used: used.memory,
+                    samples: samples.iter().map(|it| it.memory).collect(),
+                });
+                if let Some(disk) = used.disk {
+                    entries.push(Entry::Gauge {
+                        label: "disk",
+                        used: disk,
+                        samples: Vec::new(),
+                    });
+                }
+            }
+            None => entries.push(Entry::Quiet("hardware not read yet")),
+        }
+        if machine.agents.is_empty() {
+            entries.push(Entry::Quiet("no agents"));
+        } else {
+            entries.push(Entry::States(&machine.agents));
+            for agent in &machine.agents {
+                entries.push(Entry::Agent { agent, on: None });
+            }
+        }
+        for flow in &machine.flows {
+            entries.push(Entry::Flow { flow, on: None });
+        }
+        for pull in &machine.pulls {
+            entries.push(Entry::Pull { pull, on: None });
+        }
+    }
+
+    fn usage<'a>(&'a self, entries: &mut Vec<Entry<'a>>) {
+        entries.push(Entry::Heading("Tokens and money", None));
+        let agents: Vec<&AgentLine> = self
+            .work
+            .machines
+            .iter()
+            .flat_map(|machine| &machine.agents)
+            .collect();
+        if agents.is_empty() {
+            entries.push(Entry::Quiet("no agents run now"));
+            return;
+        }
+        for harness in Harness::ALL {
+            let of_harness: Vec<&AgentLine> = agents
+                .iter()
+                .copied()
+                .filter(|it| it.harness == Some(harness))
+                .collect();
+            if of_harness.is_empty() {
+                continue;
+            }
+            let windows = telemetry::freshest_windows(
+                of_harness.iter().filter_map(|agent| agent.usage.as_ref()),
+            );
+            let running: Vec<UsageWindow> = windows
+                .into_iter()
+                .filter(|window| window.resets_at.is_none_or(|at| at > self.wall))
+                .collect();
+            entries.push(Entry::Subscription {
+                harness,
+                windows: running,
+            });
+        }
+        entries.push(Entry::Spend(Spent::Total(spent(agents.iter().copied()))));
+        for harness in Harness::ALL {
+            let of_harness = agents
+                .iter()
+                .copied()
+                .filter(|it| it.harness == Some(harness));
+            let mut of_harness = of_harness.peekable();
+            if of_harness.peek().is_some() {
+                entries.push(Entry::Spend(Spent::Harness(harness, spent(of_harness))));
+            }
+        }
+        let mut projects: BTreeMap<&str, Vec<&AgentLine>> = BTreeMap::new();
+        let mut flows: BTreeMap<&str, Vec<&AgentLine>> = BTreeMap::new();
+        for agent in &agents {
+            let Some(place) = &agent.place else {
+                continue;
+            };
+            projects
+                .entry(place.project.as_str())
+                .or_default()
+                .push(agent);
+            if let Some(flow) = &place.flow {
+                flows.entry(flow.as_str()).or_default().push(agent);
+            }
+        }
+        for (project, held) in projects {
+            entries.push(Entry::Spend(Spent::Project(project, spent(held))));
+        }
+        for (flow, held) in flows {
+            entries.push(Entry::Spend(Spent::Flow(flow, spent(held))));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spend {
+    micro_usd: u64,
+    reported: usize,
+    unreported: usize,
+}
+
+fn spent<'a>(agents: impl IntoIterator<Item = &'a AgentLine>) -> Spend {
+    let mut spend = Spend {
+        micro_usd: 0,
+        reported: 0,
+        unreported: 0,
+    };
+    for agent in agents {
+        match agent.cost {
+            Cost::Reported(micro_usd) => {
+                spend.micro_usd = spend.micro_usd.saturating_add(micro_usd);
+                spend.reported += 1;
+            }
+            Cost::Unreported => spend.unreported += 1,
+        }
+    }
+    spend
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spent<'a> {
+    Total(Spend),
+    Harness(Harness, Spend),
+    Project(&'a str, Spend),
+    Flow(&'a str, Spend),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Entry<'a> {
+    Blank,
+    Heading(&'static str, Option<usize>),
+    Quiet(&'static str),
+    Unreached(&'a str),
+    Machine(&'a MachineWork),
+    Gauge {
+        label: &'static str,
+        used: UsedPermille,
+        samples: Vec<UsedPermille>,
+    },
+    States(&'a [AgentLine]),
+    Agent {
+        agent: &'a AgentLine,
+        on: Option<&'a str>,
+    },
+    Flow {
+        flow: &'a FlowLine,
+        on: Option<&'a str>,
+    },
+    Pull {
+        pull: &'a PullLine,
+        on: Option<&'a str>,
+    },
+    Review {
+        review: &'a ReviewLine,
+        on: Option<&'a str>,
+    },
+    Subscription {
+        harness: Harness,
+        windows: Vec<UsageWindow>,
+    },
+    Spend(Spent<'a>),
+}
+
+impl Entry<'_> {
+    fn jump(&self) -> Option<&Jump> {
+        match self {
+            Entry::Machine(machine) => machine.jump.as_ref(),
+            Entry::Agent { agent, .. } => agent.jump.as_ref(),
+            Entry::Flow { flow, .. } => Some(&flow.jump),
+            Entry::Pull { pull, .. } => pull.jump.as_ref(),
+            Entry::Review { review, .. } => review.jump.as_ref(),
+            Entry::Blank
+            | Entry::Heading(..)
+            | Entry::Quiet(_)
+            | Entry::Unreached(_)
+            | Entry::Gauge { .. }
+            | Entry::States(_)
+            | Entry::Subscription { .. }
+            | Entry::Spend(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Seg {
+    text: String,
+    style: Style,
+    kept: bool,
+}
+
+fn kept(text: impl Into<String>, style: Style) -> Seg {
+    Seg {
+        text: text.into(),
+        style,
+        kept: true,
+    }
+}
+
+fn shed(text: impl Into<String>, style: Style) -> Seg {
+    Seg {
+        text: text.into(),
+        style,
+        kept: false,
+    }
+}
+
+fn mute() -> Style {
+    Style::new().fg(moonlight::MUTE)
+}
+
+fn text() -> Style {
+    Style::new().fg(moonlight::TEXT)
+}
+
+fn fitted(mut segs: Vec<Seg>, width: usize) -> Vec<Seg> {
+    let cells = |segs: &[Seg]| segs.iter().map(|seg| seg.text.width()).sum::<usize>();
+    while cells(&segs) > width {
+        let Some(last) = segs.iter().rposition(|seg| !seg.kept) else {
+            break;
+        };
+        segs.remove(last);
+    }
+    segs
+}
+
+fn gauge(used: UsedPermille, cells: usize) -> Vec<Seg> {
+    assert!(cells > 0);
+    let eighths = usize::from(used.get()) * cells * 8 / 1000;
+    let full = (eighths / 8).min(cells);
+    let part = eighths % 8;
+    let colour = statusbar::pressure_style(used)
+        .fg
+        .unwrap_or(moonlight::GREEN);
+    let track = Style::new().fg(moonlight::LIFTED);
+    let mut segs = vec![kept("█".repeat(full), Style::new().fg(colour))];
+    let mut left = cells - full;
+    if left > 0 && part > 0 {
+        let style = Style::new().fg(colour).bg(moonlight::LIFTED);
+        segs.push(kept(EIGHTHS[part].to_string(), style));
+        left -= 1;
+    }
+    segs.push(kept("█".repeat(left), track));
+    let drawn: usize = segs.iter().map(|seg| seg.text.chars().count()).sum();
+    assert_eq!(drawn, cells, "a gauge fills exactly its cells");
+    segs
+}
+
+#[must_use]
+pub fn spark(samples: &[UsedPermille], cells: usize) -> String {
+    let taken = samples.len().min(cells * 2);
+    let shown = &samples[samples.len() - taken..];
+    let height = |used: UsedPermille| {
+        let permille = usize::from(used.get());
+        if permille == 0 {
+            0
+        } else {
+            (permille * 4).div_ceil(1000).clamp(1, 4)
+        }
+    };
+    let dots = |column: &[u32; 4], high: usize| column[..high].iter().sum::<u32>();
+    let spark: String = shown
+        .chunks(2)
+        .map(|pair| {
+            let left = dots(&BRAILLE_LEFT, height(pair[0]));
+            let right = pair
+                .get(1)
+                .map_or(0, |used| dots(&BRAILLE_RIGHT, height(*used)));
+            char::from_u32(BRAILLE_BASE + left + right).expect("braille is a char")
+        })
+        .collect();
+    assert!(spark.chars().count() <= cells);
+    spark
+}
+
+fn stacked(agents: &[AgentLine], cells: usize) -> Vec<Seg> {
+    assert!(cells >= State::ALL.len());
+    let total = agents.len();
+    assert!(total > 0, "a stack is drawn for some agents");
+    let mut segs = Vec::new();
+    let mut drawn = 0;
+    let counts: Vec<(State, usize)> = State::ALL
+        .iter()
+        .map(|state| {
+            (
+                *state,
+                agents.iter().filter(|it| it.state == *state).count(),
+            )
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    let last = counts.len().saturating_sub(1);
+    for (at, (state, count)) in counts.iter().enumerate() {
+        let share = if at == last {
+            cells - drawn
+        } else {
+            (count * cells / total)
+                .max(1)
+                .min(cells - drawn - (last - at))
+        };
+        drawn += share;
+        segs.push(kept("█".repeat(share), Style::new().fg(state.colour())));
+    }
+    assert_eq!(drawn, cells, "the stack fills exactly its cells");
+    for (state, count) in counts {
+        segs.push(shed(DOT, mute()));
+        segs.push(shed(
+            format!("{count} {}", state.word()),
+            Style::new().fg(state.colour()),
+        ));
+    }
+    segs
+}
+
+fn on_seg(on: Option<&str>) -> Option<Seg> {
+    on.map(|name| shed(format!("{DOT}{name}"), mute()))
+}
+
+fn agent_segs(agent: &AgentLine, on: Option<&str>, wall: SystemTime) -> Vec<Seg> {
+    let colour = Style::new().fg(agent.state.colour());
+    let mut segs = vec![
+        kept("● ", colour),
+        kept(agent.name.clone(), text().add_modifier(Modifier::BOLD)),
+    ];
+    if let Some(place) = &agent.place {
+        segs.push(kept(DOT, mute()));
+        segs.push(kept(place.named(), text()));
+    }
+    let word = match &agent.reason {
+        Some(reason) => format!("{DOT}{} ({reason})", agent.state.word()),
+        None => format!("{DOT}{}", agent.state.word()),
+    };
+    segs.push(kept(word, colour));
+    if let Some(since) = agent.since {
+        segs.push(shed(format!(" {}", sidebar::age(since, wall)), mute()));
+    }
+    if let Some(harness) = agent.harness {
+        segs.push(shed(format!("{DOT}{}", harness.program()), mute()));
+    }
+    if let Some(context) = agent.context {
+        segs.push(shed(format!("{DOT}ctx "), mute()));
+        let mut bar = gauge(context, 8);
+        for seg in &mut bar {
+            seg.kept = false;
+        }
+        segs.extend(bar);
+        segs.push(shed(
+            format!(" {}", statusbar::format_percent(context, false)),
+            statusbar::pressure_style(context),
+        ));
+    }
+    match agent.cost {
+        Cost::Reported(micro_usd) => segs.push(shed(
+            format!("{DOT}{}", statusbar::format_cost(micro_usd)),
+            Style::new().fg(moonlight::PEACH),
+        )),
+        Cost::Unreported => segs.push(shed(format!("{DOT}cost not reported"), mute())),
+    }
+    segs.extend(on_seg(on));
+    segs
+}
+
+fn flow_segs(flow: &FlowLine, on: Option<&str>) -> Vec<Seg> {
+    let hue = moonlight::colour_of(flow.status.hue());
+    vec![
+        kept("◆ ", Style::new().fg(hue)),
+        kept(
+            format!("flow {}", flow.name),
+            text().add_modifier(Modifier::BOLD),
+        ),
+        kept(DOT, mute()),
+        kept(flow.place.named(), text()),
+        kept(format!("{DOT}{}", flow.badge), Style::new().fg(hue)),
+        shed(format!("{DOT}step {} {}", flow.step, flow.stage), mute()),
+    ]
+    .into_iter()
+    .chain(on_seg(on))
+    .collect()
+}
+
+fn checks_segs(checks: Checks) -> Vec<Seg> {
+    let mut segs = Vec::new();
+    let mut said = |count: u32, word: &str, colour: Color| {
+        if count > 0 {
+            segs.push(kept(
+                format!("{DOT}{count} {word}"),
+                Style::new().fg(colour),
+            ));
+        }
+    };
+    said(checks.failed, "failed", moonlight::RED);
+    said(checks.pending, "pending", moonlight::YELLOW);
+    said(checks.passed, "green", moonlight::GREEN);
+    if segs.is_empty() {
+        segs.push(shed(format!("{DOT}no checks"), mute()));
+    }
+    segs
+}
+
+fn pull_segs(pull: &PullLine, on: Option<&str>) -> Vec<Seg> {
+    let colour = if pull.checks.failed > 0 {
+        moonlight::RED
+    } else if pull.checks.pending > 0 {
+        moonlight::YELLOW
+    } else {
+        moonlight::GREEN
+    };
+    let mut segs = vec![
+        kept("⇡ ", Style::new().fg(colour)),
+        kept(
+            format!("PR {}", pull.number),
+            text().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(place) = &pull.place {
+        segs.push(kept(DOT, mute()));
+        segs.push(kept(place.named(), text()));
+    }
+    if pull.draft {
+        segs.push(shed(format!("{DOT}draft"), mute()));
+    }
+    segs.extend(checks_segs(pull.checks));
+    segs.extend(on_seg(on));
+    segs
+}
+
+fn review_segs(review: &ReviewLine, on: Option<&str>) -> Vec<Seg> {
+    let mut segs = vec![
+        kept("✎ ", Style::new().fg(moonlight::MAUVE)),
+        kept(
+            format!("review {}", review.number),
+            text().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(place) = &review.place {
+        segs.push(kept(DOT, mute()));
+        segs.push(kept(place.named(), text()));
+    }
+    segs.push(kept(
+        format!("{DOT}findings to act on"),
+        Style::new().fg(moonlight::MAUVE),
+    ));
+    segs.extend(on_seg(on));
+    segs
+}
+
+fn spend_segs(row: Spent<'_>) -> Vec<Seg> {
+    let (label, spend) = match row {
+        Spent::Total(spend) => ("running now".to_owned(), spend),
+        Spent::Harness(harness, spend) => (harness.program().to_owned(), spend),
+        Spent::Project(project, spend) => (format!("project {project}"), spend),
+        Spent::Flow(flow, spend) => (format!("flow {flow}"), spend),
+    };
+    let bold = matches!(row, Spent::Total(_));
+    let named = if bold {
+        text().add_modifier(Modifier::BOLD)
+    } else {
+        text()
+    };
+    let mut segs = vec![
+        kept("$ ", Style::new().fg(moonlight::PEACH)),
+        kept(label, named),
+    ];
+    if spend.reported > 0 {
+        segs.push(kept(
+            format!("{DOT}{}", statusbar::format_cost(spend.micro_usd)),
+            Style::new().fg(moonlight::PEACH),
+        ));
+    }
+    if spend.unreported > 0 {
+        let word = if spend.reported == 0 {
+            "not reported".to_owned()
+        } else {
+            format!("{} not reported", spend.unreported)
+        };
+        segs.push(kept(format!("{DOT}{word}"), mute()));
+    }
+    segs
+}
+
+fn subscription_segs(harness: Harness, windows: &[UsageWindow], wall: SystemTime) -> Vec<Seg> {
+    let mut segs = vec![kept(
+        format!("{:<7}", harness.program()),
+        text().add_modifier(Modifier::BOLD),
+    )];
+    if windows.is_empty() {
+        segs.push(kept("usage windows not reported", mute()));
+        return segs;
+    }
+    for (at, window) in windows.iter().enumerate() {
+        if at > 0 {
+            segs.push(kept(DOT, mute()));
+        }
+        segs.push(kept(format!("{} ", window.label.as_str()), mute()));
+        segs.extend(gauge(window.used_permille, 10));
+        segs.push(kept(
+            format!(
+                " {}",
+                statusbar::format_percent(window.used_permille, false)
+            ),
+            statusbar::pressure_style(window.used_permille),
+        ));
+        if let Some(resets_at) = window.resets_at
+            && let Some((countdown, _)) = statusbar::format_countdown(resets_at, wall)
+        {
+            segs.push(shed(format!(" resets in {countdown}"), mute()));
+        }
+    }
+    segs
+}
+
+fn machine_segs(machine: &MachineWork) -> Vec<Seg> {
+    let reach = match &machine.reach {
+        Reach::Here => "here",
+        Reach::Reached => "reached",
+        Reach::Reaching => "reaching",
+        Reach::Unreached(_) => "unreached",
+    };
+    let colour = match &machine.reach {
+        Reach::Here | Reach::Reached => moonlight::GREEN,
+        Reach::Reaching => moonlight::YELLOW,
+        Reach::Unreached(_) => moonlight::RED,
+    };
+    vec![
+        kept("▣ ", Style::new().fg(colour)),
+        kept(
+            machine.name.clone(),
+            Style::new()
+                .fg(moonlight::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        shed(format!("{DOT}{reach}"), Style::new().fg(colour)),
+    ]
+}
+
+fn gauge_segs(label: &str, used: UsedPermille, samples: &[UsedPermille], width: usize) -> Vec<Seg> {
+    let mut segs = vec![kept(format!("{label:<7}"), mute())];
+    segs.extend(gauge(used, GAUGE_CELLS));
+    segs.push(kept(
+        format!(" {:>4}", statusbar::format_percent(used, false)),
+        statusbar::pressure_style(used),
+    ));
+    let fixed: usize = segs.iter().map(|seg| seg.text.width()).sum::<usize>() + 2;
+    let room = width.saturating_sub(fixed).min(SPARK_CELLS);
+    if samples.len() >= 2 && room > 0 {
+        segs.push(shed("  ", mute()));
+        segs.push(shed(spark(samples, room), Style::new().fg(moonlight::BLUE)));
+    }
+    segs
+}
+
+struct Drawn {
+    segs: Vec<Seg>,
+    item: Option<usize>,
+    indent: usize,
+}
+
+fn drawn(entries: &[Entry<'_>], width: usize, wall: SystemTime) -> Vec<Drawn> {
+    let mut item = 0;
+    entries
+        .iter()
+        .map(|entry| {
+            let (segs, indent) = match entry {
+                Entry::Blank => (Vec::new(), 0),
+                Entry::Heading(name, count) => {
+                    let style = Style::new()
+                        .fg(moonlight::ACCENT)
+                        .add_modifier(Modifier::BOLD);
+                    let mut segs = vec![kept(*name, style)];
+                    if let Some(count) = count {
+                        segs.push(kept(format!(" ({count})"), mute()));
+                    }
+                    (segs, 0)
+                }
+                Entry::Quiet(said) => (vec![kept(*said, mute())], 1),
+                Entry::Unreached(why) => (
+                    vec![kept(
+                        format!("unreached: {why}"),
+                        Style::new().fg(moonlight::RED),
+                    )],
+                    1,
+                ),
+                Entry::Machine(machine) => (machine_segs(machine), 0),
+                Entry::Gauge {
+                    label,
+                    used,
+                    samples,
+                } => (
+                    gauge_segs(label, *used, samples, width.saturating_sub(INDENT.len())),
+                    1,
+                ),
+                Entry::States(agents) => {
+                    let mut segs = vec![kept(format!("{:<7}", "agents"), mute())];
+                    segs.extend(stacked(agents, STACK_CELLS));
+                    (segs, 1)
+                }
+                Entry::Agent { agent, on } => (agent_segs(agent, *on, wall), 1),
+                Entry::Flow { flow, on } => (flow_segs(flow, *on), 1),
+                Entry::Pull { pull, on } => (pull_segs(pull, *on), 1),
+                Entry::Review { review, on } => (review_segs(review, *on), 1),
+                Entry::Subscription { harness, windows } => {
+                    (subscription_segs(*harness, windows, wall), 1)
+                }
+                Entry::Spend(spent) => (spend_segs(*spent), 1),
+            };
+            let selectable = entry.jump().is_some();
+            let at = selectable.then(|| {
+                item += 1;
+                item - 1
+            });
+            let room = width.saturating_sub(indent * INDENT.len() + 2);
+            Drawn {
+                segs: fitted(segs, room),
+                item: at,
+                indent,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DashboardAction {
+    None,
+    Redraw,
+    Jump(Jump),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DashboardPane {
+    cursor: usize,
+    top: usize,
+    board: Option<Board>,
+}
+
+impl DashboardPane {
+    pub fn show(&mut self, board: Board) {
+        let items = board.jumps().len();
+        self.cursor = self.cursor.min(items.saturating_sub(1));
+        self.board = Some(board);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn board(&self) -> Option<&Board> {
+        self.board.as_ref()
+    }
+
+    #[must_use]
+    pub fn key(&mut self, key: &KeyEvent) -> DashboardAction {
+        if key.kind == KeyEventKind::Release {
+            return DashboardAction::None;
+        }
+        if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            return DashboardAction::None;
+        }
+        let Some(board) = &self.board else {
+            return DashboardAction::None;
+        };
+        let jumps = board.jumps();
+        if jumps.is_empty() {
+            return DashboardAction::None;
+        }
+        let last = jumps.len() - 1;
+        let before = self.cursor;
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.cursor = (self.cursor + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => self.cursor = last,
+            KeyCode::Enter => {
+                let jump = jumps[self.cursor.min(last)].clone();
+                return DashboardAction::Jump(jump);
+            }
+            _ => return DashboardAction::None,
+        }
+        if self.cursor == before {
+            DashboardAction::None
+        } else {
+            DashboardAction::Redraw
+        }
+    }
+
+    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, focused: bool) {
+        if area.is_empty() {
+            return;
+        }
+        let Some(board) = &self.board else {
+            let style = mute();
+            buffer.set_stringn(area.x, area.y, "reading…", usize::from(area.width), style);
+            return;
+        };
+        let entries = board.entries();
+        let lines = drawn(&entries, usize::from(area.width), board.wall);
+        let selected = lines.iter().position(|line| line.item == Some(self.cursor));
+        let height = usize::from(area.height);
+        if let Some(selected) = selected {
+            if selected < self.top {
+                self.top = selected;
+            } else if selected >= self.top + height {
+                self.top = selected + 1 - height;
+            }
+        }
+        self.top = self.top.min(lines.len().saturating_sub(height));
+        for (row, line) in lines.iter().skip(self.top).take(height).enumerate() {
+            let y = area.y + u16::try_from(row).expect("a row fits the area's height");
+            let mine = line.item.is_some() && line.item == Some(self.cursor);
+            let marker = if mine {
+                Span::styled(
+                    "▸ ",
+                    Style::new().fg(if focused {
+                        moonlight::ACCENT
+                    } else {
+                        moonlight::MUTE
+                    }),
+                )
+            } else {
+                Span::raw("  ")
+            };
+            let mut spans = vec![marker, Span::raw(INDENT.repeat(line.indent))];
+            spans.extend(
+                line.segs
+                    .iter()
+                    .map(|seg| Span::styled(seg.text.clone(), seg.style)),
+            );
+            let mut drawn = Line::from(spans);
+            if mine && focused {
+                drawn = drawn.style(Style::new().bg(moonlight::SURFACE));
+                let fill = Rect::new(area.x, y, area.width, 1);
+                buffer.set_style(fill, Style::new().bg(moonlight::SURFACE));
+            }
+            buffer.set_line(area.x, y, &drawn, area.width);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn wall() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_hours(500_000)
+    }
+
+    fn permille(value: u16) -> UsedPermille {
+        UsedPermille::try_new(value).unwrap()
+    }
+
+    fn agent(name: &str, state: State, cost: Cost) -> AgentLine {
+        AgentLine {
+            name: name.to_owned(),
+            place: Some(Place {
+                project: "lune".to_owned(),
+                worktree: "issue-1".to_owned(),
+                flow: None,
+            }),
+            harness: Some(Harness::ClaudeCode),
+            state,
+            reason: None,
+            since: Some(wall() - Duration::from_secs(300)),
+            context: Some(permille(420)),
+            cost,
+            usage: None,
+            jump: Some(Jump::View {
+                on: Machine::Local,
+                worktree: WorktreeId::of(2).unwrap(),
+                view: ViewId::of(3).unwrap(),
+            }),
+        }
+    }
+
+    fn board(agents: Vec<AgentLine>) -> Board {
+        let work = Work {
+            machines: vec![MachineWork {
+                on: Machine::Local,
+                name: "box".to_owned(),
+                reach: Reach::Here,
+                jump: Some(Jump::Machine(Machine::Local)),
+                agents,
+                flows: Vec::new(),
+                pulls: Vec::new(),
+                reviews: Vec::new(),
+            }],
+        };
+        Board::new(work, &hardware::Poll::default(), wall())
+    }
+
+    fn screen(pane: &mut DashboardPane, width: u16, height: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, true);
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_gauge_fills_its_cells_by_eighths() {
+        let cells = |used| -> String {
+            gauge(permille(used), 4)
+                .iter()
+                .map(|seg| seg.text.clone())
+                .collect()
+        };
+        assert_eq!(cells(0), "████");
+        assert_eq!(cells(500), "████");
+        assert_eq!(gauge(permille(500), 4)[0].text, "██");
+        assert_eq!(gauge(permille(1000), 4)[0].text, "████");
+        assert_eq!(gauge(permille(62), 4)[1].text, "▏");
+    }
+
+    #[test]
+    fn a_sparkline_draws_two_samples_a_cell_from_the_bottom_up() {
+        let samples = [permille(0), permille(1000), permille(250), permille(500)];
+        assert_eq!(spark(&samples, 2), "⢸⣠");
+        assert_eq!(spark(&samples, 1), "⣠", "only the newest samples fit");
+        assert_eq!(spark(&[permille(1000)], 3), "⡇");
+    }
+
+    #[test]
+    fn what_waits_on_the_user_comes_first_and_every_agent_is_a_jump() {
+        let board = board(vec![
+            agent("builder", State::Working, Cost::Reported(1_230_000)),
+            agent("asker", State::Blocked, Cost::Unreported),
+        ]);
+        let mut pane = DashboardPane::default();
+        pane.show(board);
+        let shown = screen(&mut pane, 120, 30);
+        assert_eq!(shown[0].trim_start(), "Needs you (1)");
+        assert!(
+            shown[1].starts_with("▸   ● asker · lune/issue-1 · blocked 5m"),
+            "{shown:#?}"
+        );
+        let jumps = pane.board().unwrap().jumps();
+        assert_eq!(
+            jumps.len(),
+            4,
+            "the waiting agent, then the machine and both its agents"
+        );
+        assert_eq!(jumps[1], Jump::Machine(Machine::Local));
+    }
+
+    #[test]
+    fn names_are_kept_whole_and_details_are_shed_on_a_narrow_view() {
+        let board = board(vec![agent(
+            "a-rather-long-agent-name",
+            State::Working,
+            Cost::Reported(5_000_000),
+        )]);
+        let mut pane = DashboardPane::default();
+        pane.show(board);
+        let mut agent_line = |width| {
+            let shown = screen(&mut pane, width, 30);
+            let line = shown.iter().find(|line| line.contains("● a-rather"));
+            line.expect("the agent has a line").clone()
+        };
+        let wide = agent_line(140);
+        assert!(wide.contains("5m · claude · ctx"), "{wide}");
+        assert!(wide.ends_with("42% · $5.00"), "{wide}");
+        let narrow = agent_line(60);
+        assert_eq!(
+            narrow.trim(),
+            "● a-rather-long-agent-name · lune/issue-1 · working 5m"
+        );
+    }
+
+    #[test]
+    fn spend_is_summed_by_harness_and_project_and_unreported_cost_is_said() {
+        let board = board(vec![
+            agent("one", State::Working, Cost::Reported(1_000_000)),
+            agent("two", State::Idle, Cost::Reported(2_500_000)),
+            agent("three", State::Idle, Cost::Unreported),
+        ]);
+        let mut pane = DashboardPane::default();
+        pane.show(board);
+        let shown = screen(&mut pane, 120, 40).join("\n");
+        assert!(
+            shown.contains("$ running now · $3.50 · 1 not reported"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("$ project lune · $3.50 · 1 not reported"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("claude usage windows not reported"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_cursor_moves_over_jumps_and_enter_gives_the_one_under_it() {
+        let board = board(vec![
+            agent("one", State::Working, Cost::Unreported),
+            agent("two", State::Idle, Cost::Unreported),
+        ]);
+        let mut pane = DashboardPane::default();
+        pane.show(board);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(pane.key(&press(KeyCode::Char('k'))), DashboardAction::None);
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('j'))),
+            DashboardAction::Redraw
+        );
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('j'))),
+            DashboardAction::Redraw
+        );
+        assert_eq!(pane.key(&press(KeyCode::Char('j'))), DashboardAction::None);
+        let DashboardAction::Jump(jump) = pane.key(&press(KeyCode::Enter)) else {
+            panic!("Enter jumps");
+        };
+        assert!(matches!(jump, Jump::View { .. }));
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('g'))),
+            DashboardAction::Redraw
+        );
+    }
+}
