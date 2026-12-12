@@ -13,7 +13,7 @@
   };
 
   outputs =
-    {
+    inputs@{
       self,
       nixpkgs,
       rust-overlay,
@@ -42,12 +42,21 @@
 
       ciRunners = nixpkgs.lib.mapAttrs (_: cfg: cfg.runner) systemConfigs;
       systems = builtins.attrNames systemConfigs;
-      flakeInputPaths = [
-        nixpkgs.outPath
-        rust-overlay.outPath
-        crane.outPath
-        ghostty.outPath
-      ];
+      flakeLock = builtins.fromJSON (builtins.readFile ./flake.lock);
+      directFlakeInputs = removeAttrs inputs [ "self" ];
+      flakeLockNodes = builtins.sort builtins.lessThan (
+        builtins.attrNames (removeAttrs flakeLock.nodes [ "root" ])
+      );
+      directFlakeInputNames = builtins.sort builtins.lessThan (builtins.attrNames directFlakeInputs);
+      flakeInputPaths =
+        nixpkgs.lib.throwIfNot (directFlakeInputNames != [ ] && flakeLockNodes == directFlakeInputNames)
+          "flake.nix: flake.lock nodes ${builtins.toJSON flakeLockNodes} do not match direct flake inputs ${builtins.toJSON directFlakeInputNames}"
+          (map (input: input.outPath) (builtins.attrValues directFlakeInputs));
+      isStoreOutputPath =
+        path:
+        builtins.isString path
+        && builtins.match "/nix/store/[0-9a-df-np-sv-z]{32}-[^/ \t\r\n]+" path != null
+        && !(nixpkgs.lib.hasSuffix ".drv" path);
 
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       cargoLock = builtins.fromTOML (builtins.readFile ./Cargo.lock);
@@ -730,7 +739,13 @@
           '';
 
           ciCacheHelper = import ./nix/ci-cache.nix {
-            inherit pkgs system cachedArtifactPaths;
+            inherit
+              pkgs
+              system
+              cachedArtifactPaths
+              atticPush
+              flakeInputPaths
+              ;
             root = ./.;
             groupsBySystem = ciCacheGroupsBySystem;
             allSystemsCiCache = allCiCache;
@@ -921,24 +936,39 @@
             name = "attic-push";
             runtimeInputs = [ pkgs.attic-client ];
             text = ''
-              if [[ -z "''${ATTIC_TOKEN:-}" ]]; then
-                echo "No ATTIC_TOKEN secret, so nothing is pushed."
-                exit 0
-              fi
               if (( $# == 0 || $# > ${toString cachedPathsMax} )); then
                 echo "attic-push: expected 1..${toString cachedPathsMax} store paths, got $#" >&2
                 exit 2
               fi
+              forbidden_inputs=(${pkgs.lib.escapeShellArgs (map builtins.unsafeDiscardStringContext flakeInputPaths)})
+              seen=()
               built=()
               for path in "$@"; do
-                if [[ ! $path =~ ^/nix/store/[^[:space:]]+$ || $path == *.drv ]]; then
+                if [[ ! $path =~ ^/nix/store/[0-9a-df-np-sv-z]{32}-[^/[:space:]]+$ || $path == *.drv ]]; then
                   echo "attic-push: invalid store output path: $path" >&2
                   exit 2
                 fi
+                for forbidden in "''${forbidden_inputs[@]}"; do
+                  if [[ $path == "$forbidden" ]]; then
+                    echo "attic-push: refusing to push flake input source path: $path" >&2
+                    exit 2
+                  fi
+                done
+                for prev in ''${seen[@]+"''${seen[@]}"}; do
+                  if [[ $path == "$prev" ]]; then
+                    echo "attic-push: duplicate store path: $path" >&2
+                    exit 2
+                  fi
+                done
+                seen+=("$path")
                 if [[ -e "$path" ]]; then
                   built+=("$path")
                 fi
               done
+              if [[ -z "''${ATTIC_TOKEN:-}" ]]; then
+                echo "No ATTIC_TOKEN secret, so nothing is pushed."
+                exit 0
+              fi
               if (( ''${#built[@]} == 0 )); then
                 echo "This job built nothing the cache keeps."
                 exit 0
@@ -1031,9 +1061,7 @@
                   message = "atticTargets.${system}.${scopeName} contains duplicate store paths";
                 }
                 {
-                  ok = builtins.all (
-                    path: nixpkgs.lib.hasPrefix "/nix/store/" path && !(nixpkgs.lib.hasSuffix ".drv" path)
-                  ) paths;
+                  ok = builtins.all isStoreOutputPath paths;
                   message = "atticTargets.${system}.${scopeName} contains a non-output store path";
                 }
                 {
@@ -1067,9 +1095,7 @@
               message = "cached.${system} contains duplicate store paths";
             }
             {
-              ok = builtins.all (
-                path: nixpkgs.lib.hasPrefix "/nix/store/" path && !(nixpkgs.lib.hasSuffix ".drv" path)
-              ) rawCachedPaths;
+              ok = builtins.all isStoreOutputPath rawCachedPaths;
               message = "cached.${system} contains a non-output store path";
             }
             {

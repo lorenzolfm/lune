@@ -9,12 +9,19 @@
   allSystemsCiCache,
   atticExemptGroups ? [ ],
   atticScopes ? [ ],
+  atticPush,
+  flakeInputPaths ? [ ],
 }:
 let
   inherit (pkgs) lib;
   ciPath = ".github/workflows/ci.yml";
   groupPathsMax = 8;
   groupNamePattern = "[a-z][a-z0-9-]*";
+  isStoreOutputPath =
+    path:
+    builtins.isString path
+    && builtins.match "/nix/store/[0-9a-df-np-sv-z]{32}-[^/ \t\r\n]+" path != null
+    && !(lib.hasSuffix ".drv" path);
   sharedGroupNames = builtins.attrNames rawSharedGroups;
   overlappingGroups = builtins.filter (name: rawGroups ? ${name}) sharedGroupNames;
 
@@ -46,7 +53,7 @@ let
           message = "ciCache.${system}.${groupName}: contains duplicate store paths";
         }
         {
-          ok = builtins.all (path: lib.hasPrefix "/nix/store/" path && !(lib.hasSuffix ".drv" path)) paths;
+          ok = builtins.all isStoreOutputPath paths;
           message = "ciCache.${system}.${groupName}: contains a non-output store path";
         }
         {
@@ -83,7 +90,7 @@ let
           message = "ciCache.${system}.${groupName}: contains duplicate store paths";
         }
         {
-          ok = builtins.all (path: lib.hasPrefix "/nix/store/" path && !(lib.hasSuffix ".drv" path)) paths;
+          ok = builtins.all isStoreOutputPath paths;
           message = "ciCache.${system}.${groupName}: contains a non-output store path";
         }
         {
@@ -205,7 +212,7 @@ let
         fi
 
         for path in "''${paths[@]}"; do
-          if [[ ! $path =~ ^/nix/store/[^[:space:]]+$ || $path == *.drv ]]; then
+          if [[ ! $path =~ ^/nix/store/[0-9a-df-np-sv-z]{32}-[^/[:space:]]+$ || $path == *.drv ]]; then
             echo "${name}: invalid store output path for $group: $path" >&2
             exit 1
           fi
@@ -316,7 +323,7 @@ let
         builtins.attrNames allSystemsCiCache
       );
     in
-    if builtins.length (lib.unique values) != 1 || builtins.head values == null then
+    if values == [ ] || builtins.length (lib.unique values) != 1 || builtins.head values == null then
       [ "ciCache shared group ${groupName} differs across systems" ]
     else
       [ ]
@@ -518,6 +525,13 @@ let
                           []
                         end
                       )
+                      + (
+                        if is_shared($g) and ($c.cmd | test("--substitute|export_args")) then
+                          ["${ciPath}: job \($c.job): shared/local-only group \($g) must not pass --substitute"]
+                        else
+                          []
+                        end
+                      )
                   end
               )
           ] | flatten
@@ -563,48 +577,81 @@ let
             job: $job_name,
             scope: ((.env.ATTIC_SCOPE? // $job.env.ATTIC_SCOPE? // "") | tostring),
             system: ((.env.ATTIC_SYSTEM? // $job.env.ATTIC_SYSTEM? // "") | tostring),
-            has_matrix: (($job.strategy.matrix? // null) != null)
+            has_matrix: (($job.strategy.matrix? // null) != null),
+            matrix_systems: job_systems($job)
           }
       ] as $attic_steps
     | (
-        [
-          $attic_steps[]
-          | . as $a
-          | (
-              if ($atticScopes | index($a.scope)) == null then
-                ["${ciPath}: job \($a.job): attic-push ATTIC_SCOPE \($a.scope | tojson) is not in atticTargets scopes"]
-              else
-                []
-              end
-            )
-            + (
-              if $a.system == "''${{ matrix.system }}" then
-                if $a.has_matrix then
+        (if ($atticScopes | length) == 0 then ["${ciPath}: atticScopes must be non-empty"] else [] end)
+        + (
+          [
+            $attic_steps[]
+            | . as $a
+            | (
+                if ($atticScopes | index($a.scope)) == null then
+                  ["${ciPath}: job \($a.job): attic-push ATTIC_SCOPE \($a.scope | tojson) is not in atticTargets scopes"]
+                else
+                  []
+                end
+              )
+              + (
+                if $a.system == "''${{ matrix.system }}" then
+                  if $a.has_matrix then
+                    if $a.matrix_systems != null then
+                      ($a.matrix_systems | map(. as $ms | select(($groupsBySystem | has($ms)) | not) | "${ciPath}: job \($a.job): attic-push matrix system \($ms) is not a known system"))
+                    else
+                      []
+                    end
+                  else
+                    ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM uses matrix.system without a strategy.matrix"]
+                  end
+                elif ($groupsBySystem | has($a.system)) then
                   []
                 else
-                  ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM uses matrix.system without a strategy.matrix"]
+                  ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM \($a.system | tojson) is not a known system"]
                 end
-              elif ($groupsBySystem | has($a.system)) then
-                []
-              else
-                ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM \($a.system | tojson) is not a known system"]
-              end
-            )
-        ] | flatten
-      )
-      + (
-        [$attic_steps[].scope] | unique as $used_scopes
-        | [$atticScopes[] | select(($used_scopes | index(.)) == null) | "${ciPath}: atticTargets scope \(.) is not pushed by any job"]
+              )
+          ] | flatten
+        )
+        + (
+          ([$attic_steps[].scope] | unique) as $used_scopes
+          | [
+              $atticScopes[]
+              | . as $scope
+              | select(($used_scopes | index($scope)) == null)
+              | "${ciPath}: atticTargets scope \($scope) is not pushed by any job"
+            ]
+        )
       ) as $attic_errors
     | [
         $root.jobs | to_entries[]
         | .key as $job_name
         | .value as $job
         | (($job.steps // [])[])
-        | select((.run // "") | contains("prefetch-inputs"))
-        | select(((.run // "") | contains("--option substituters")) | not)
-        | "${ciPath}: job \($job_name): nix flake prefetch-inputs must override --option substituters so Attic is never queried"
-      ] as $prefetch_errors
+        | select((.run // "") | contains("nix flake prefetch-inputs"))
+        | {
+            job: $job_name,
+            run: (.run // "")
+          }
+      ] as $prefetch_steps
+    | (
+        (if ($prefetch_steps | length) == 0 then ["${ciPath}: no nix flake prefetch-inputs steps found"] else [] end)
+        + [
+          $prefetch_steps[]
+          | select(((.run | contains("--option substituters")) and (.run | test("--option extra-substituters (\"\"|\\x27\\x27)"))) | not)
+          | "${ciPath}: job \(.job): nix flake prefetch-inputs must override --option substituters and clear --option extra-substituters so Attic is never queried"
+        ]
+        + (
+          ([$valid_steps[] | select(.action == "restore" and is_shared(.group)) | .job] | unique) as $shared_restore_jobs
+          | ([$prefetch_steps[].job] | unique) as $prefetch_jobs
+          | [
+              $shared_restore_jobs[]
+              | . as $job
+              | select(($prefetch_jobs | index($job)) == null)
+              | "${ciPath}: job \($job) restores a shared cache without running nix flake prefetch-inputs"
+            ]
+        )
+      ) as $prefetch_errors
     | {
         errors: ($step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $attic_errors + $prefetch_errors),
         hash_patterns: [$hash_file_tokens[] | select(test("^'[^']+'$")) | .[1:-1]]
@@ -806,6 +853,31 @@ let
             [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
             leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
             (( ''${#leftovers[@]} == 0 ))
+
+            if ATTIC_TOKEN="" ${lib.getExe atticPush} 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} /nix/store/../../etc/passwd 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}/bin" 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "/nix/store/00000000000000000000000000000000-lune.drv" 2>/dev/null; then
+              exit 1
+            fi
+            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}" "${pkgs.coreutils.outPath}" 2>/dev/null; then
+              exit 1
+            fi
+            for forbidden_input in ${lib.escapeShellArgs (map builtins.unsafeDiscardStringContext flakeInputPaths)}; do
+              if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "$forbidden_input" 2>/dev/null; then
+                exit 1
+              fi
+            done
+            no_token_out="$(ATTIC_TOKEN="" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}")"
+            [[ $no_token_out == *"No ATTIC_TOKEN"* ]]
+            nothing_out="$(ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing")"
+            [[ $nothing_out == *"built nothing"* ]]
             EOF
             touch "$out"
           ''
