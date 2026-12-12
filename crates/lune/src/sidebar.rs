@@ -98,7 +98,7 @@ use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
 use crate::toasts;
-use crate::told::{self, Telling};
+use crate::told;
 use crate::tray;
 use crate::viewed::{FocusedView, Placing};
 
@@ -1752,6 +1752,24 @@ enum Topic {
     Flow(Machine, WorktreeId),
     Folds,
     News,
+}
+
+impl Topic {
+    fn on(&self) -> Option<&Destination> {
+        match self {
+            Topic::Projects(Machine::Remote(on))
+            | Topic::Reach(on)
+            | Topic::Flow(Machine::Remote(on), _) => Some(on),
+            Topic::Projects(Machine::Local)
+            | Topic::Flow(Machine::Local, _)
+            | Topic::Luned
+            | Topic::Unlisted
+            | Topic::Unread
+            | Topic::UnreadHosts
+            | Topic::Folds
+            | Topic::News => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6239,13 +6257,16 @@ impl SidebarState {
     }
 
     fn tell(&mut self) {
-        for (level, said) in self.told.tell(self.standing()) {
+        let (standing, reaching) = self.standing();
+        let unseen = |topic: &Topic| topic.on().is_some_and(|on| reaching.contains(on));
+        for (level, said) in self.told.tell(standing, unseen) {
             self.notify_said(level, said);
         }
     }
 
-    fn standing(&self) -> Vec<(Topic, Telling)> {
+    fn standing(&self) -> (Vec<(Topic, Level, Said)>, Vec<Destination>) {
         let mut standing = Vec::new();
+        let mut reaching = Vec::new();
         if let Some(away) = &self.away {
             says(
                 &mut standing,
@@ -6296,7 +6317,7 @@ impl SidebarState {
                 let topic = Topic::Reach(destination.clone());
                 match seen {
                     Ok(_) => {}
-                    Err(Away::Reaching) => standing.push((topic, Telling::Holds)),
+                    Err(Away::Reaching) => reaching.push(destination),
                     Err(Away::Here) => {
                         let here = format!("{destination}: {}", luned::THIS_MACHINE);
                         says(&mut standing, topic, Level::Info, here);
@@ -6355,7 +6376,7 @@ impl SidebarState {
                 format!("dots stay in this lune: {lost}"),
             );
         }
-        standing
+        (standing, reaching)
     }
 
     fn dismiss_notice(&mut self) {
@@ -11190,9 +11211,9 @@ impl SidebarState {
     }
 }
 
-fn says(standing: &mut Vec<(Topic, Telling)>, topic: Topic, level: Level, text: String) {
+fn says(standing: &mut Vec<(Topic, Level, Said)>, topic: Topic, level: Level, text: String) {
     if let Some(text) = Said::new(text) {
-        standing.push((topic, Telling::Says(level, text)));
+        standing.push((topic, level, text));
     }
 }
 
@@ -14413,7 +14434,7 @@ mod tests {
                 "{drawn}"
             );
         }
-        assert_eq!(toasted(&sidebar).len(), 1, "a reason is told once");
+        assert_eq!(sidebar.notices().log().len(), 1, "a reason is told once");
     }
 
     #[test]
@@ -20036,11 +20057,12 @@ mod tests {
         assert_eq!(told.len(), 2, "unselected, unfocused flows still say why");
         assert!(told.iter().any(|said| said.ends_with(no_pull)), "{told:?}");
         assert!(told.iter().any(|said| said.ends_with(blocked)), "{told:?}");
+        let logged = sidebar.notices().log().len();
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(own_view_of("older", 1, 1)));
         assert_eq!(
-            warned(&sidebar),
-            told,
+            (warned(&sidebar), sidebar.notices().log().len()),
+            (told.clone(), logged),
             "lighting a flow tells nothing again"
         );
         let drawn = drawn_whole(&mut sidebar, 120, 30);
@@ -20068,8 +20090,8 @@ mod tests {
             }
         });
         assert_eq!(
-            warned(&sidebar),
-            told,
+            (warned(&sidebar), sidebar.notices().log().len()),
+            (told, logged),
             "a dismissed notice tells nothing new"
         );
         sidebar.edit(|state| {
@@ -23787,6 +23809,41 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_luned_reaching_a_machine_again_tells_nothing_new_of_its_flows() {
+        let merging = || {
+            let mut host = machines();
+            let Some(Reached::Host(nixos)) = &mut host.remotes[0].reached else {
+                panic!("nixos is reached");
+            };
+            merge_waits_in(nixos.projects.as_mut(), 20, 0);
+            host
+        };
+        let told = |sidebar: &Sidebar| {
+            let log = sidebar.notices().log();
+            log.filter(|notice| notice.text().contains("4/4 merge"))
+                .count()
+        };
+        let mut sidebar = fresh();
+        sidebar.hear(merging());
+        assert_eq!(told(&sidebar), 1, "a merge waiting on nixos is told");
+        assert!(sidebar.lost("luned stopped".to_owned()));
+        let mut reaching = merging();
+        reaching.remotes[0] = remote("nixos", Reached::Reaching(()));
+        sidebar.hear(reaching);
+        sidebar.hear(merging());
+        assert_eq!(told(&sidebar), 1, "reaching nixos again is no news");
+        let mut merged = merging();
+        merged.remotes[0] = remote("nixos", up(Vec::new(), Vec::new()));
+        sidebar.hear(merged);
+        sidebar.hear(merging());
+        assert_eq!(
+            told(&sidebar),
+            2,
+            "a merge that waits once more is told again"
+        );
+    }
+
+    #[test]
     fn an_unreached_machine_says_why_in_an_error_toast_and_its_row_keeps_a_word() {
         let mut sidebar = fresh();
         sidebar.hear(machines());
@@ -23806,13 +23863,17 @@ mod tests {
             !lines.iter().any(|line| line.contains("ssh said")),
             "{lines:#?}"
         );
+        let logged = |sidebar: &Sidebar| {
+            let log = sidebar.notices().log();
+            log.filter(|notice| notice.text() == why).count()
+        };
         sidebar.hear(machines());
-        assert_eq!(toasted(&sidebar).len(), 1, "the same why is told once");
+        assert_eq!(logged(&sidebar), 1, "the same why is told once");
         let mut reaching = machines();
         reaching.remotes[1] = remote("me@vps", Reached::Reaching(()));
         sidebar.hear(reaching);
         sidebar.hear(machines());
-        assert_eq!(toasted(&sidebar).len(), 1, "reaching again is no news");
+        assert_eq!(logged(&sidebar), 1, "reaching again is no news");
         let mut reached = machines();
         reached.remotes[1] = remote("me@vps", up(Vec::new(), Vec::new()));
         sidebar.hear(reached);
@@ -23823,6 +23884,7 @@ mod tests {
             [(Level::Error, why.to_owned())],
             "lost once more, it is told once more"
         );
+        assert_eq!(logged(&sidebar), 2);
     }
 
     #[test]

@@ -5,12 +5,6 @@ use lune_protocol::said::Said;
 
 use crate::notices::Level;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Telling {
-    Says(Level, Said),
-    Holds,
-}
-
 #[derive(Debug)]
 pub struct Told<T> {
     said: HashMap<T, (Level, Said)>,
@@ -25,25 +19,27 @@ impl<T> Default for Told<T> {
 }
 
 impl<T: Hash + Eq> Told<T> {
-    pub fn tell(&mut self, standing: impl IntoIterator<Item = (T, Telling)>) -> Vec<(Level, Said)> {
+    pub fn tell(
+        &mut self,
+        standing: impl IntoIterator<Item = (T, Level, Said)>,
+        unseen: impl Fn(&T) -> bool,
+    ) -> Vec<(Level, Said)> {
         let mut was = std::mem::take(&mut self.said);
         let mut news = Vec::new();
-        for (topic, telling) in standing {
-            let kept = match telling {
-                Telling::Says(level, text) => {
-                    let same = was.get(&topic).is_some_and(|(was_level, was_text)| {
-                        (*was_level, was_text) == (level, &text)
-                    });
-                    if !same {
-                        news.push((level, text.clone()));
-                    }
-                    Some((level, text))
-                }
-                Telling::Holds => was.remove(&topic),
-            };
-            if let Some(kept) = kept {
+        for (topic, level, text) in standing {
+            let same = was
+                .remove(&topic)
+                .is_some_and(|(was_level, was_text)| was_level == level && was_text == text);
+            if !same {
+                news.push((level, text.clone()));
+            }
+            let twice = self.said.insert(topic, (level, text));
+            assert!(twice.is_none(), "a topic is told once a turn");
+        }
+        for (topic, kept) in was {
+            if unseen(&topic) {
                 let twice = self.said.insert(topic, kept);
-                assert!(twice.is_none(), "a topic is told once a turn");
+                assert!(twice.is_none(), "an unseen topic did not stand this turn");
             }
         }
         assert!(
@@ -63,14 +59,16 @@ impl<T: Hash + Eq> Told<T> {
 mod tests {
     use super::*;
 
-    fn says(level: Level, text: &str) -> Telling {
-        Telling::Says(
-            level,
-            Said::new(text.to_owned()).expect("a test says something"),
-        )
+    fn says(topic: u8, level: Level, text: &str) -> (u8, Level, Said) {
+        let text = Said::new(text.to_owned()).expect("a test says something");
+        (topic, level, text)
     }
 
     const NOTHING: [(Level, &str); 0] = [];
+
+    fn seen(_: &u8) -> bool {
+        false
+    }
 
     fn texts(news: &[(Level, Said)]) -> Vec<(Level, &str)> {
         news.iter()
@@ -81,10 +79,10 @@ mod tests {
     #[test]
     fn what_arises_is_told_once_while_it_stands() {
         let mut told = Told::default();
-        let first = told.tell([(1, says(Level::Error, "gone"))]);
+        let first = told.tell([says(1, Level::Error, "gone")], seen);
         assert_eq!(texts(&first), [(Level::Error, "gone")]);
         assert_eq!(
-            texts(&told.tell([(1, says(Level::Error, "gone"))])),
+            texts(&told.tell([says(1, Level::Error, "gone")], seen)),
             NOTHING
         );
     }
@@ -92,40 +90,41 @@ mod tests {
     #[test]
     fn new_words_or_a_new_level_are_told_again() {
         let mut told = Told::default();
-        let _ = told.tell([(1, says(Level::Warn, "far"))]);
-        let worded = told.tell([(1, says(Level::Warn, "farther"))]);
+        let _ = told.tell([says(1, Level::Warn, "far")], seen);
+        let worded = told.tell([says(1, Level::Warn, "farther")], seen);
         assert_eq!(texts(&worded), [(Level::Warn, "farther")]);
-        let levelled = told.tell([(1, says(Level::Error, "farther"))]);
+        let levelled = told.tell([says(1, Level::Error, "farther")], seen);
         assert_eq!(texts(&levelled), [(Level::Error, "farther")]);
     }
 
     #[test]
     fn what_ends_and_comes_back_is_told_again() {
         let mut told = Told::default();
-        let _ = told.tell([
-            (1, says(Level::Error, "gone")),
-            (2, says(Level::Info, "here")),
-        ]);
-        assert_eq!(texts(&told.tell([(2, says(Level::Info, "here"))])), NOTHING);
+        let both = [says(1, Level::Error, "gone"), says(2, Level::Info, "here")];
+        let _ = told.tell(both.clone(), seen);
+        assert_eq!(
+            texts(&told.tell([says(2, Level::Info, "here")], seen)),
+            NOTHING
+        );
         assert_eq!(told.holds(), 1);
-        let back = told.tell([
-            (1, says(Level::Error, "gone")),
-            (2, says(Level::Info, "here")),
-        ]);
+        let back = told.tell(both, seen);
         assert_eq!(texts(&back), [(Level::Error, "gone")]);
     }
 
     #[test]
-    fn a_topic_that_holds_keeps_its_words_without_telling_them() {
+    fn an_unseen_topic_keeps_its_words_without_telling_them() {
         let mut told = Told::default();
-        let _ = told.tell([(1, says(Level::Error, "unreachable"))]);
-        assert_eq!(texts(&told.tell([(1, Telling::Holds)])), NOTHING);
+        let _ = told.tell([says(1, Level::Error, "unreachable")], seen);
+        let unseen = |topic: &u8| *topic == 1;
+        assert_eq!(texts(&told.tell([], unseen)), NOTHING);
         assert_eq!(told.holds(), 1);
         assert_eq!(
-            texts(&told.tell([(1, says(Level::Error, "unreachable"))])),
+            texts(&told.tell([says(1, Level::Error, "unreachable")], seen)),
             NOTHING
         );
-        assert_eq!(texts(&told.tell([(2, Telling::Holds)])), NOTHING);
+        let _ = told.tell([], seen);
+        assert_eq!(told.holds(), 0, "a seen topic that no longer stands goes");
+        assert_eq!(texts(&told.tell([], |_: &u8| true)), NOTHING);
         assert_eq!(told.holds(), 0, "a topic never told holds nothing");
     }
 }
