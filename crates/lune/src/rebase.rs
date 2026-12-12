@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use lune_domain::projects::{Argv, Dir, Opens};
+use lune_domain::projects::{Access, Argv, Dir, Opens};
 use lune_protocol::said::Said;
 use luned::rebases::{self, Came, Rebased, Stopped, Unrebased};
 
@@ -37,17 +37,25 @@ pub fn run(dir: Option<&Path>, path: &Path) -> ExitCode {
         return ExitCode::SUCCESS;
     };
     eprintln!("lune: {}", said(&rebased));
-    let words = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
-    let agent = Argv::on_words(
+    let agent = rebase_agent_argv(
         Kept::shared(&state::Folder::of_user()).0.harness(),
-        words,
-        &[],
+        &rebased,
+        stopped,
     );
     match agent.and_then(|agent| handed(path, &dir, agent)) {
         Ok(()) => eprintln!("lune: an agent resolves it, in a view of the worktree"),
         Err(why) => eprintln!("lune: no agent started, and the rebase waits for you: {why}"),
     }
     ExitCode::from(UNFINISHED)
+}
+
+fn rebase_agent_argv(
+    harness: lune_domain::agent::Harness,
+    rebased: &Rebased,
+    stopped: &Stopped,
+) -> Result<Argv, String> {
+    let words = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
+    Argv::on_words(harness, words, Access::Prompted(&[]))
 }
 
 fn handed(path: &Path, dir: &Dir, agent: Argv) -> Result<(), String> {
@@ -155,5 +163,30 @@ mod tests {
                 "the rebase of issue-429 onto origin/main stopped on conflicts in 2 files",
             ]
         );
+    }
+
+    #[test]
+    fn rebase_conflict_agent_stays_prompted_on_every_harness() {
+        use lune_domain::agent::Harness;
+        let stopped = Stopped {
+            at: None,
+            conflicted: Conflicted::of(vec!["src/lib.rs".to_owned()]),
+        };
+        let rebased = rebased(Came::Stopped(stopped.clone()));
+        let prompt = rebases::prompt(&rebased.branch, &rebased.onto, &stopped);
+        for (harness, expected) in [
+            (Harness::ClaudeCode, ["claude", "--", prompt.as_str()]),
+            (Harness::Antigravity, ["agy", "-i", prompt.as_str()]),
+            (Harness::Codex, ["codex", "--", prompt.as_str()]),
+            (Harness::Pi, ["pi", "--", prompt.as_str()]),
+        ] {
+            assert_eq!(
+                rebase_agent_argv(harness, &rebased, &stopped)
+                    .unwrap()
+                    .words(),
+                expected,
+                "{harness:?}"
+            );
+        }
     }
 }

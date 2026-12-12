@@ -9,7 +9,7 @@ use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
-    self, Argv, Arranged, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
+    self, Access, Argv, Arranged, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::{FlowRow, NonTerminalKind};
 use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
@@ -4886,7 +4886,7 @@ fn finish_printed(
     }
     let prompt = printed::prompt(&printed, last.asks(), ended);
     let files: Vec<&str> = printed.file().into_iter().collect();
-    let opens = match Argv::on_words(harness, prompt, &files) {
+    let opens = match Argv::on_words(harness, prompt, Access::Prompted(&files)) {
         Ok(argv) => Opens::Command(argv),
         Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
     };
@@ -4925,7 +4925,7 @@ fn finish_checks(
     }
     let prompt = checks::prompt(page, &failing);
     let files = checks::files(&failing);
-    let opens = match Argv::on_words(harness, prompt, &files) {
+    let opens = match Argv::on_words(harness, prompt, Access::Prompted(&files)) {
         Ok(argv) => Opens::Command(argv),
         Err(why) => return unstarted(format!("the checks of {pull}"), &why),
     };
@@ -4968,7 +4968,7 @@ fn finish_rebased(
         return Done::Said(format!("menu: {}", rebase::said(&rebased)));
     };
     let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
-    let command = match Argv::on_words(harness, prompt, &[]) {
+    let command = match Argv::on_words(harness, prompt, Access::Prompted(&[])) {
         Ok(argv) => argv,
         Err(why) => return unstarted(branch.as_str(), &why),
     };
@@ -5331,17 +5331,17 @@ impl PullingMenu {
                 Some(Argv::on_words(
                     agent,
                     format!("{TACKLE} {}", link.url()),
-                    &[],
+                    Access::Unprompted,
                 ))
             }
             (Pulls::Agent(agent), Readied::Linear(page)) => Some(Argv::on_words(
                 agent,
                 format!("{TACKLE} {}", page.url()),
-                &[],
+                Access::Unprompted,
             )),
             (Pulls::Agent(agent), Readied::File { real }) => {
                 let words = format!("{TACKLE} {real}");
-                Some(Argv::on_words(agent, words, &[real.as_str()]))
+                Some(Argv::on_words(agent, words, Access::Unprompted))
             }
         };
         let argv = match argv.transpose() {
@@ -7517,6 +7517,28 @@ mod tests {
         let command = vec!["pi".to_owned(), "--".to_owned(), prompt.to_owned()];
         assert_eq!(done, beside_row(command));
 
+        for (harness, flag) in [(Harness::Antigravity, "-i"), (Harness::Codex, "--")] {
+            let picked = Picked::ByView(harness);
+            let (menu, _) = stays(open_menu(ended_row(), Some('c'), picked));
+            let (menu, _) = waits(menu.key(&char('e')));
+            let kept = Kept {
+                file: "/run/lune/printed/1.txt".to_owned(),
+                lines: 3,
+                left_out: 0,
+            };
+            let done = menu
+                .into_reading()
+                .ok()
+                .unwrap()
+                .printed(Ok(Printed::After(kept)), &current);
+            let command = vec![
+                harness.program().to_owned(),
+                flag.to_owned(),
+                prompt.to_owned(),
+            ];
+            assert_eq!(done, beside_row(command), "{harness:?}");
+        }
+
         let (menu, _) = stays(opened(ended_row(), Some('c')));
         let (menu, _) = waits(menu.key(&char('f')));
         let done = menu
@@ -7728,7 +7750,7 @@ mod tests {
             unreachable!("on_conflicts() is a stopped rebase");
         };
         let prompt = rebases::prompt("feat/menu", "origin/main", &stopped);
-        let command = vec!["claude".to_owned(), "--".to_owned(), prompt];
+        let command = vec!["claude".to_owned(), "--".to_owned(), prompt.clone()];
 
         let done = rebasing(view_row())
             .into_rebasing()
@@ -7736,6 +7758,29 @@ mod tests {
             .unwrap()
             .rebased(Ok(rebased(on_conflicts())));
         assert_eq!(done, beside_row(command.clone()));
+
+        for (harness, flag) in [
+            (Harness::Antigravity, "-i"),
+            (Harness::Codex, "--"),
+            (Harness::Pi, "--"),
+        ] {
+            let (menu, _) = stays(open_menu(view_row(), Some('g'), Picked::ByView(harness)));
+            let (menu, _) = waits(menu.key(&char('r')));
+            let done = menu
+                .into_rebasing()
+                .ok()
+                .unwrap()
+                .rebased(Ok(rebased(on_conflicts())));
+            assert_eq!(
+                done,
+                beside_row(vec![
+                    harness.program().to_owned(),
+                    flag.to_owned(),
+                    prompt.clone(),
+                ]),
+                "{harness:?}"
+            );
+        }
 
         let worktree_row = worktree_on(Machine::Local);
         let done = rebasing(worktree_row)
@@ -9405,12 +9450,70 @@ mod tests {
         );
         let tackle = [
             "claude",
+            "--dangerously-skip-permissions",
             "--",
             "Tackle https://github.com/cashubtc/cdk/issues/2736",
         ];
         let agent = Some(argv(tackle.map(str::to_owned).to_vec()));
         let (cwd, name) = (directory(&folder), "#2736".to_owned());
         assert_eq!(wants, MakingWants::Make { cwd, name, agent });
+
+        for (harness, expected) in [
+            (
+                Harness::Antigravity,
+                vec![
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "-i",
+                    "Tackle https://github.com/cashubtc/cdk/issues/2736",
+                ],
+            ),
+            (
+                Harness::Codex,
+                vec![
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--",
+                    "Tackle https://github.com/cashubtc/cdk/issues/2736",
+                ],
+            ),
+            (
+                Harness::Pi,
+                vec![
+                    "pi",
+                    "--",
+                    "Tackle https://github.com/cashubtc/cdk/issues/2736",
+                ],
+            ),
+        ] {
+            let link = Link::parse("https://github.com/cashubtc/cdk/issues/2736").expect("a link");
+            let ready = Ready {
+                at: At::Unopened,
+                folder: directory(&folder),
+                branch: Said::new("issue-2736".to_owned()),
+                moved_off: false,
+                head_sha: None,
+                work: Readied::Link(link.clone()),
+            };
+            let (menu, _) = pulls(
+                InteractiveMenu::pull(id(), view_row(), Work::Link(link), harness).key(&char('t')),
+            );
+            let (_, wants) = pulled_opens(
+                menu.into_pulling()
+                    .ok()
+                    .unwrap()
+                    .pulled(Ok(here(ready)), Watched::Shown),
+            );
+            assert_eq!(
+                wants,
+                MakingWants::Make {
+                    cwd: directory(&folder),
+                    name: "#2736".to_owned(),
+                    agent: Some(argv(expected.into_iter().map(str::to_owned).collect())),
+                },
+                "{harness:?}"
+            );
+        }
     }
 
     #[test]
@@ -9625,8 +9728,7 @@ mod tests {
         );
         let command = [
             "claude",
-            "--allowedTools",
-            "Read(//w/cdk/main/docs/plans/sync-rework.md)",
+            "--dangerously-skip-permissions",
             "--",
             "Tackle /w/cdk/main/docs/plans/sync-rework.md",
         ]
@@ -9637,6 +9739,47 @@ mod tests {
             MakingWants::Make { cwd, name, agent }
         };
         assert_eq!(wants, made(Some(argv(command))));
+
+        for (harness, expected) in [
+            (
+                Harness::Antigravity,
+                vec![
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "-i",
+                    "Tackle /w/cdk/main/docs/plans/sync-rework.md",
+                ],
+            ),
+            (
+                Harness::Codex,
+                vec![
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--",
+                    "Tackle /w/cdk/main/docs/plans/sync-rework.md",
+                ],
+            ),
+            (
+                Harness::Pi,
+                vec!["pi", "--", "Tackle /w/cdk/main/docs/plans/sync-rework.md"],
+            ),
+        ] {
+            let (menu, _) =
+                pulls(InteractiveMenu::pull(id(), view_row(), file(), harness).key(&char('t')));
+            let (_, wants) = pulled_opens(
+                menu.into_pulling()
+                    .ok()
+                    .unwrap()
+                    .pulled(Ok(here(ready())), Watched::Shown),
+            );
+            assert_eq!(
+                wants,
+                made(Some(argv(
+                    expected.into_iter().map(str::to_owned).collect()
+                ))),
+                "{harness:?}"
+            );
+        }
 
         let pressed = |key: char| {
             pulls(InteractiveMenu::pull(id(), view_row(), file(), CLAUDE).key(&char(key)))
@@ -10243,28 +10386,54 @@ mod tests {
                 },
             })
         };
-        let tackle_menu = PullingMenu {
-            number: MenuId::of(1),
-            context: Context::of_machine(Machine::Local, Origin::Sidebar),
-            work: work.clone(),
-            pulls: Pulls::Agent(Harness::ClaudeCode),
-        };
-        let PulledDid::Opening(_, MakingWants::Make { name, agent, .. }) =
-            tackle_menu.pulled(found(), Watched::Shown)
-        else {
-            panic!("expected MakingWants::Make for Linear tackle");
-        };
-        assert_eq!(name, "ENG-123");
-        let argv = agent.expect("tackle opens an agent");
-        assert_eq!(
-            argv,
-            Argv::on_words(
+        for (harness, expected) in [
+            (
                 Harness::ClaudeCode,
-                "Tackle https://linear.app/acme/issue/ENG-123".to_owned(),
-                &[]
-            )
-            .unwrap()
-        );
+                vec![
+                    "claude",
+                    "--dangerously-skip-permissions",
+                    "--",
+                    "Tackle https://linear.app/acme/issue/ENG-123",
+                ],
+            ),
+            (
+                Harness::Antigravity,
+                vec![
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "-i",
+                    "Tackle https://linear.app/acme/issue/ENG-123",
+                ],
+            ),
+            (
+                Harness::Codex,
+                vec![
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--",
+                    "Tackle https://linear.app/acme/issue/ENG-123",
+                ],
+            ),
+            (
+                Harness::Pi,
+                vec!["pi", "--", "Tackle https://linear.app/acme/issue/ENG-123"],
+            ),
+        ] {
+            let tackle_menu = PullingMenu {
+                number: MenuId::of(1),
+                context: Context::of_machine(Machine::Local, Origin::Sidebar),
+                work: work.clone(),
+                pulls: Pulls::Agent(harness),
+            };
+            let PulledDid::Opening(_, MakingWants::Make { name, agent, .. }) =
+                tackle_menu.pulled(found(), Watched::Shown)
+            else {
+                panic!("expected MakingWants::Make for Linear tackle");
+            };
+            assert_eq!(name, "ENG-123");
+            let argv = agent.expect("tackle opens an agent");
+            assert_eq!(argv.words(), expected, "{harness:?}");
+        }
 
         let ship_menu = PullingMenu {
             number: MenuId::of(2),

@@ -498,7 +498,10 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
     let told = eventually("claude starts in the worktree", || {
         fs::read_to_string(&asked).ok()
     });
-    assert!(told.ends_with(&format!("{words}\n")), "{told}");
+    assert_eq!(
+        told,
+        format!("--dangerously-skip-permissions\n--\n{words}\n")
+    );
     let model = phone.sees("the agent's view runs", |model| {
         started_view(model, worktree).is_some()
     });

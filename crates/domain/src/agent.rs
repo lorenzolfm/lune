@@ -115,6 +115,15 @@ impl Harness {
     }
 
     #[must_use]
+    pub const fn skip_permissions(self) -> Option<&'static str> {
+        match self {
+            Harness::ClaudeCode | Harness::Antigravity => Some("--dangerously-skip-permissions"),
+            Harness::Codex => Some("--dangerously-bypass-approvals-and-sandbox"),
+            Harness::Pi => None,
+        }
+    }
+
+    #[must_use]
     pub const fn ladder(self) -> &'static Ladder {
         match self {
             Harness::ClaudeCode => &CLAUDE_CODE,
@@ -252,6 +261,11 @@ impl FlowHarness {
     #[must_use]
     pub const fn program(self) -> &'static str {
         self.harness().program()
+    }
+
+    #[must_use]
+    pub const fn skip_permissions(self) -> Option<&'static str> {
+        self.harness().skip_permissions()
     }
 
     const fn is(self, other: FlowHarness) -> bool {

@@ -375,7 +375,10 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
     let agent = eventually("an agent starts on the issue", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/7\n");
+    assert_eq!(
+        agent,
+        "--dangerously-skip-permissions\n--\nTackle https://github.com/o/n/issues/7\n"
+    );
     let kept = |branch: &str| {
         let key = format!("branch.{branch}.lune-issue");
         let mut asked = std::process::Command::new("git");
@@ -431,7 +434,10 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
     let agent = eventually("an agent starts in one not open", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/9\n");
+    assert_eq!(
+        agent,
+        "--dangerously-skip-permissions\n--\nTackle https://github.com/o/n/issues/9\n"
+    );
     assert_eq!(
         kept("issue-9"),
         "https://github.com/o/n/issues/9",
@@ -516,7 +522,10 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
     let agent = eventually("codex starts on the issue", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/11\n");
+    assert_eq!(
+        agent,
+        "--dangerously-bypass-approvals-and-sandbox\n--\nTackle https://github.com/o/n/issues/11\n"
+    );
     assert_eq!(
         fs::read_to_string(&agent_file).unwrap(),
         "claude\n",
@@ -644,7 +653,10 @@ fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it()
     let agent = eventually("an agent starts on the Linear issue", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(agent, format!("--\nTackle {canonical}\n"));
+    assert_eq!(
+        agent,
+        format!("--dangerously-skip-permissions\n--\nTackle {canonical}\n")
+    );
 
     let key = "branch.eng-123.lune-issue";
     let mut kept = std::process::Command::new("git");

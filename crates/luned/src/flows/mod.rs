@@ -2374,7 +2374,8 @@ impl Actor {
                         harness,
                         session_id,
                         after_stopping,
-                    } => match ops::takeover_argv(harness, session_id.as_ref()) {
+                        access,
+                    } => match ops::takeover_argv(harness, session_id.as_ref(), access) {
                         Ok(argv) => {
                             let terminal = TakeOverTerminal {
                                 view_name,

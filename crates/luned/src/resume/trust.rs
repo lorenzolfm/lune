@@ -813,6 +813,77 @@ mod tests {
     }
 
     #[test]
+    fn built_in_resume_rules_keep_skip_permissions_flags_for_ship_and_tackle_launches() {
+        let state = parse_config_toml("", None, Some(Path::new("/home/u")));
+        let cases: [(&str, &[&str], &[&str]); 6] = [
+            (
+                "claude",
+                &[
+                    "claude",
+                    "--dangerously-skip-permissions",
+                    "--",
+                    "Tackle #1141",
+                ],
+                &["claude", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
+                "claude",
+                &[
+                    "claude",
+                    "--dangerously-skip-permissions",
+                    "/tigerstyle main..HEAD",
+                ],
+                &["claude", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
+                "claude",
+                &["claude", "--dangerously-skip-permissions", "--resume", UUID],
+                &["claude", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
+                "agy",
+                &[
+                    "agy",
+                    "--dangerously-skip-permissions",
+                    "-i",
+                    "Tackle #1141",
+                ],
+                &["agy", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
+                "agy",
+                &["agy", "--dangerously-skip-permissions", "--resume", UUID],
+                &["agy", "--resume", UUID, "--dangerously-skip-permissions"],
+            ),
+            (
+                "codex",
+                &[
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--",
+                    "Tackle #1141",
+                ],
+                &[
+                    "codex",
+                    "resume",
+                    UUID,
+                    "--dangerously-bypass-approvals-and-sandbox",
+                ],
+            ),
+        ];
+        for (rule, launch, resumed) in cases {
+            let record = sample_record(rule, None, Some(launch), resumed, Some("/home/u/code"));
+            assert_eq!(
+                evaluate(&record, &state, false, None, false),
+                TrustVerdict::Trusted {
+                    rule: rule.to_owned()
+                },
+                "rule={rule} launch={launch:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reports_all_nine_untrusted_reasons_and_root_denial() {
         let restricted = r#"
 [resume.trust.claude]

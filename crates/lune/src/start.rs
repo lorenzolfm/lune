@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowMode;
-use lune_domain::projects::{Argv, Cwd, Dir, Opens, WorktreeId};
+use lune_domain::projects::{Access, Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
 use luned::links::{self, Branch, Link, Of, Pasted, Unready, Wanted, Worked};
 use luned::mux::own::terminal_here;
@@ -659,6 +659,14 @@ fn start_ship_flow(
     }
 }
 
+fn open_issue_argv(harness: Harness, link: &IssueLink) -> Result<Argv, String> {
+    Argv::on_words(
+        harness,
+        format!("{TACKLE} {}", link.url()),
+        Access::Unprompted,
+    )
+}
+
 fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, String> {
     let resolved = ResolvedLink::resolve(plan)?;
     let cwd = Cwd::parse(utf8(cwd)?)?;
@@ -693,7 +701,7 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         .then(|| work.off_branch(ready.branch.as_deref()));
     let agent = match (&resolved, &off) {
         (ResolvedLink::OpenIssue { link, harness }, None) => {
-            let agent = Argv::on_words(*harness, format!("{TACKLE} {}", link.url()), &[]);
+            let agent = open_issue_argv(*harness, link);
             let unstarted = |why| format!("no agent starts on {}: {why}", link.tab());
             Opens::Command(agent.map_err(unstarted)?)
         }
@@ -1030,5 +1038,40 @@ mod tests {
                 options: ship_options,
             }))
         );
+    }
+
+    #[test]
+    fn open_issue_argv_skips_permissions_on_every_harness() {
+        let issue = Link::parse("https://github.com/lorenzolfm/lune/issues/1141").unwrap();
+        let TypedLink::Issue(link) = TypedLink::of(issue) else {
+            panic!("expected issue link");
+        };
+        let prompt = "Tackle https://github.com/lorenzolfm/lune/issues/1141";
+        for (harness, expected) in [
+            (
+                Harness::ClaudeCode,
+                vec!["claude", "--dangerously-skip-permissions", "--", prompt],
+            ),
+            (
+                Harness::Antigravity,
+                vec!["agy", "--dangerously-skip-permissions", "-i", prompt],
+            ),
+            (
+                Harness::Codex,
+                vec![
+                    "codex",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "--",
+                    prompt,
+                ],
+            ),
+            (Harness::Pi, vec!["pi", "--", prompt]),
+        ] {
+            assert_eq!(
+                open_issue_argv(harness, &link).unwrap().words(),
+                expected,
+                "{harness:?}"
+            );
+        }
     }
 }
