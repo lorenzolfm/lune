@@ -42,6 +42,12 @@
 
       ciRunners = nixpkgs.lib.mapAttrs (_: cfg: cfg.runner) systemConfigs;
       systems = builtins.attrNames systemConfigs;
+      flakeInputPaths = [
+        nixpkgs.outPath
+        rust-overlay.outPath
+        crane.outPath
+        ghostty.outPath
+      ];
 
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       cargoLock = builtins.fromTOML (builtins.readFile ./Cargo.lock);
@@ -729,18 +735,29 @@
             groupsBySystem = ciCacheGroupsBySystem;
             allSystemsCiCache = allCiCache;
             atticExemptGroups = [ "ios" ];
+            atticScopes = builtins.attrNames atticScopeDrvs;
+            rawSharedGroups = {
+              inputs = flakeInputPaths;
+            };
             rawGroups = {
               toolchain = [
                 toolchain
                 libghosttyVt.dev
               ];
-              checks = [ checksDeps ];
-              release = [ releaseDeps ];
+              checks = [
+                cargoVendorDir
+                checksDeps
+              ];
+              release = [
+                cargoVendorDir
+                releaseDeps
+              ];
               lint-linux = [
                 clippyReleaseDeps
                 tla.everystate
               ];
               lint-cross = [
+                cargoVendorDir
                 cross.toolchain
                 clippyCrossDeps
                 clippyCrossReleaseDeps
@@ -900,7 +917,42 @@
               "flake.nix: crossLintChecks overlaps linuxLintChecks: ${pkgs.lib.concatStringsSep ", " crossLintOverlap}"
               (linuxLintChecks // crossLintChecks);
 
+          atticPush = pkgs.writeShellApplication {
+            name = "attic-push";
+            runtimeInputs = [ pkgs.attic-client ];
+            text = ''
+              if [[ -z "''${ATTIC_TOKEN:-}" ]]; then
+                echo "No ATTIC_TOKEN secret, so nothing is pushed."
+                exit 0
+              fi
+              if (( $# == 0 || $# > ${toString cachedPathsMax} )); then
+                echo "attic-push: expected 1..${toString cachedPathsMax} store paths, got $#" >&2
+                exit 2
+              fi
+              built=()
+              for path in "$@"; do
+                if [[ ! $path =~ ^/nix/store/[^[:space:]]+$ || $path == *.drv ]]; then
+                  echo "attic-push: invalid store output path: $path" >&2
+                  exit 2
+                fi
+                if [[ -e "$path" ]]; then
+                  built+=("$path")
+                fi
+              done
+              if (( ''${#built[@]} == 0 )); then
+                echo "This job built nothing the cache keeps."
+                exit 0
+              fi
+              attic login homelab https://attic.tail174781.ts.net "$ATTIC_TOKEN"
+              printf '%s\n' "''${built[@]}"
+              attic push homelab:main "''${built[@]}"
+            '';
+          };
+
+          outputsOf = artifact: map (output: artifact.${output}.outPath) artifact.outputs;
+
           cachedArtifacts = [
+            atticPush
             cargoVendorDir
             checksDeps
             releaseDeps
@@ -914,20 +966,89 @@
             tla.everystate
           ];
 
-          cachedArtifactPaths = nixpkgs.lib.concatMap (
-            artifact: map (output: artifact.${output}.outPath) artifact.outputs
-          ) cachedArtifacts;
+          cachedArtifactPaths = nixpkgs.lib.concatMap outputsOf cachedArtifacts;
 
           cachedChecks = lintChecks // {
             luned = tested;
           };
 
+          atticScopeDrvs = {
+            daemon = [
+              atticPush
+              cargoVendorDir
+              checksDeps
+              libghosttyVt
+              toolchain
+              tested
+            ];
+            release = [
+              atticPush
+              cargoVendorDir
+              releaseDeps
+              luned
+              libghosttyVt
+              toolchain
+            ];
+            lint-linux = [
+              atticPush
+              cargoVendorDir
+              checksDeps
+              clippyReleaseDeps
+              libghosttyVt
+              toolchain
+              tla.everystate
+            ]
+            ++ builtins.attrValues linuxLintChecks;
+            lint-cross = [
+              atticPush
+              cargoVendorDir
+              cross.toolchain
+              clippyCrossDeps
+              clippyCrossReleaseDeps
+            ]
+            ++ builtins.attrValues crossLintChecks;
+          };
+
+          atticTargets = nixpkgs.lib.mapAttrs (
+            scopeName: drvs:
+            let
+              paths = nixpkgs.lib.concatMap outputsOf drvs;
+              checks = [
+                {
+                  ok = builtins.all nixpkgs.lib.isDerivation drvs;
+                  message = "atticTargets.${system}.${scopeName} contains a non-derivation";
+                }
+                {
+                  ok = paths != [ ];
+                  message = "atticTargets.${system}.${scopeName} is empty";
+                }
+                {
+                  ok = builtins.length paths <= cachedPathsMax;
+                  message = "atticTargets.${system}.${scopeName} has ${toString (builtins.length paths)} paths, exceeding ${toString cachedPathsMax}";
+                }
+                {
+                  ok = builtins.length paths == builtins.length (nixpkgs.lib.unique paths);
+                  message = "atticTargets.${system}.${scopeName} contains duplicate store paths";
+                }
+                {
+                  ok = builtins.all (
+                    path: nixpkgs.lib.hasPrefix "/nix/store/" path && !(nixpkgs.lib.hasSuffix ".drv" path)
+                  ) paths;
+                  message = "atticTargets.${system}.${scopeName} contains a non-output store path";
+                }
+                {
+                  ok = builtins.all (path: !(builtins.elem path flakeInputPaths)) paths;
+                  message = "atticTargets.${system}.${scopeName} must not include flake input source paths";
+                }
+              ];
+            in
+            nixpkgs.lib.foldr (check: next: nixpkgs.lib.throwIfNot check.ok check.message next) paths checks
+          ) atticScopeDrvs;
+
           cachedDerivations = cachedArtifacts ++ builtins.attrValues cachedChecks;
           rawCachedPaths =
-            cachedArtifactPaths
-            ++ nixpkgs.lib.concatMap (artifact: map (output: artifact.${output}.outPath) artifact.outputs) (
-              builtins.attrValues cachedChecks
-            );
+            cachedArtifactPaths ++ nixpkgs.lib.concatMap outputsOf (builtins.attrValues cachedChecks);
+          atticUnion = nixpkgs.lib.unique (nixpkgs.lib.concatLists (builtins.attrValues atticTargets));
           cachedChecksList = [
             {
               ok = builtins.all nixpkgs.lib.isDerivation cachedDerivations;
@@ -950,6 +1071,15 @@
                 path: nixpkgs.lib.hasPrefix "/nix/store/" path && !(nixpkgs.lib.hasSuffix ".drv" path)
               ) rawCachedPaths;
               message = "cached.${system} contains a non-output store path";
+            }
+            {
+              ok = builtins.all (path: !(builtins.elem path rawCachedPaths)) flakeInputPaths;
+              message = "cached.${system} must not include flake input source paths";
+            }
+            {
+              ok =
+                nixpkgs.lib.sort builtins.lessThan atticUnion == nixpkgs.lib.sort builtins.lessThan rawCachedPaths;
+              message = "atticTargets.${system} union does not match cached.${system}";
             }
           ];
           cachedPaths = nixpkgs.lib.foldr (
@@ -981,31 +1111,6 @@
           checks = cachedChecks // {
             cached = cachedCheck;
             inherit lints lints-linux lints-cross;
-          };
-
-          atticPush = pkgs.writeShellApplication {
-            name = "attic-push";
-            runtimeInputs = [ pkgs.attic-client ];
-            text = ''
-              if [[ -z "''${ATTIC_TOKEN:-}" ]]; then
-                echo "No ATTIC_TOKEN secret, so nothing is pushed."
-                exit 0
-              fi
-              attic login homelab https://attic.tail174781.ts.net "$ATTIC_TOKEN"
-              paths=(${pkgs.lib.escapeShellArgs (map builtins.unsafeDiscardStringContext cachedPaths)})
-              built=()
-              for path in "''${paths[@]}"; do
-                if [[ -e "$path" ]]; then
-                  built+=("$path")
-                fi
-              done
-              if (( ''${#built[@]} == 0 )); then
-                echo "This job built nothing the cache keeps."
-                exit 0
-              fi
-              printf '%s\n' "''${built[@]}"
-              attic push homelab:main "''${built[@]}"
-            '';
           };
 
           dev = import ./nix/dev {
@@ -1041,6 +1146,7 @@
             luned
             checks
             cachedPaths
+            atticTargets
             ciCache
             ;
           shell = pkgs.mkShell (
@@ -1089,6 +1195,8 @@
       }) ciRunners;
 
       cached = nixpkgs.lib.mapAttrs (_: built: built.cachedPaths) bySystem;
+
+      atticTargets = nixpkgs.lib.mapAttrs (_: built: built.atticTargets) bySystem;
 
       ciCache = allCiCache;
     };

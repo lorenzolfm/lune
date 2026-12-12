@@ -156,6 +156,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      ATTIC_SYSTEM: x86_64-linux
+      ATTIC_SCOPE: lint-linux
 
     steps:
       - &checkout-head
@@ -163,6 +166,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - &restore-inputs-cache
+        name: actions/cache/restore v6.1.0, Nix flake inputs cache
+        id: cache-inputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-inputs
+          key: nix-inputs-v1-shared-${{ hashFiles('flake.lock') }}
 
       - name: actions/cache/restore v6.1.0, Nix toolchain cache
         id: cache-toolchain
@@ -227,6 +238,7 @@ jobs:
             exit 1
           fi
           urls=()
+          prefetch_urls=()
           priority=1
           if (( ${#cache_dirs[@]} > 0 )); then
             for dir in "${cache_dirs[@]}"; do
@@ -236,12 +248,14 @@ jobs:
               fi
               if [[ -f $dir/nix-cache-info ]]; then
                 urls+=("file://$dir?trusted=1&priority=$priority")
+                prefetch_urls+=("file://$dir?trusted=1&priority=$priority")
                 priority=$((priority + 1))
               else
                 echo "::warning::collect-nix-caches: skipping $dir without nix-cache-info"
               fi
             done
           fi
+          prefetch_urls+=("https://cache.nixos.org")
           if [[ ${USE_ATTIC:-true} == true && ${IS_FORK:-} != true ]]; then
             urls+=("https://attic.tail174781.ts.net/main")
           fi
@@ -250,6 +264,7 @@ jobs:
           else
             printf 'extra-substituters=\n' >> "$GITHUB_OUTPUT"
           fi
+          printf 'prefetch-substituters=%s\n' "${prefetch_urls[*]}" >> "$GITHUB_OUTPUT"
 
       - &install-nix
         name: cachix/install-nix-action v31
@@ -266,8 +281,16 @@ jobs:
             ${{ !github.event.pull_request.head.repo.fork && 'extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=' || '' }}
 
       - &prefetch-inputs
-        name: Prefetch flake inputs from GitHub and cache.nixos.org
-        run: nix flake prefetch-inputs --option extra-substituters ""
+        name: Prefetch flake inputs from local cache, cache.nixos.org, and GitHub
+        env:
+          PREFETCH_SUBSTITUTERS: ${{ steps.nix-caches.outputs.prefetch-substituters }}
+        run: |
+          set -euo pipefail
+          if [[ -z ${PREFETCH_SUBSTITUTERS:-} ]]; then
+            echo "prefetch-inputs: PREFETCH_SUBSTITUTERS must be set" >&2
+            exit 1
+          fi
+          nix flake prefetch-inputs --option substituters "$PREFETCH_SUBSTITUTERS" --option extra-substituters ""
 
       - &tailscale
         name: tailscale/github-action v4.4.0, to reach the attic cache
@@ -304,17 +327,19 @@ jobs:
         id: export-caches
         if: >-
           ${{ !cancelled() && success()
-          && (steps.cache-toolchain.outputs.cache-hit != 'true'
+          && (steps.cache-inputs.outputs.cache-hit != 'true'
+          || steps.cache-toolchain.outputs.cache-hit != 'true'
           || steps.cache-checks.outputs.cache-hit != 'true'
           || steps.cache-lint-linux.outputs.cache-hit != 'true') }}
         env:
+          HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
           HIT_LINT: ${{ steps.cache-lint-linux.outputs.cache-hit }}
           TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
-          for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}" "${HIT_LINT:-}"; do
+          for hit in "${HIT_INPUTS:-}" "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}" "${HIT_LINT:-}"; do
             case "$hit" in
               "" | true | false) ;;
               *)
@@ -334,6 +359,9 @@ jobs:
           if [[ ${TAILSCALE:-} == success ]]; then
             export_args=(--substitute)
           fi
+          if [[ ${HIT_INPUTS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group inputs
+          fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
           fi
@@ -343,6 +371,15 @@ jobs:
           if [[ ${HIT_LINT:-} != true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group lint-linux ${export_args[@]+"${export_args[@]}"}
           fi
+
+      - &save-inputs-cache
+        name: actions/cache/save v6.1.0, Nix flake inputs cache
+        if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_inputs == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-inputs
+          key: nix-inputs-v1-shared-${{ hashFiles('flake.lock') }}
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_toolchain == 'true' }}
@@ -373,7 +410,21 @@ jobs:
         if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-        run: nix run .#dev.commands.attic-push
+        run: |
+          set -euo pipefail
+          if [[ -z ${ATTIC_TOKEN:-} ]]; then
+            echo "No ATTIC_TOKEN secret, so nothing is pushed."
+            exit 0
+          fi
+          if [[ -z ${ATTIC_SYSTEM:-} || -z ${ATTIC_SCOPE:-} ]]; then
+            echo "attic-push: ATTIC_SYSTEM and ATTIC_SCOPE must be set" >&2
+            exit 1
+          fi
+          paths=()
+          while IFS= read -r path; do
+            paths+=("$path")
+          done < <(nix eval --json ".#atticTargets.$ATTIC_SYSTEM.$ATTIC_SCOPE" | jq -er 'if type == "array" and length > 0 then .[] else error("atticTargets scope must be a non-empty array") end')
+          nix run .#dev.commands.attic-push -- "${paths[@]}"
 
   lint-cross:
     needs: code
@@ -384,9 +435,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      ATTIC_SYSTEM: x86_64-linux
+      ATTIC_SCOPE: lint-cross
 
     steps:
       - *checkout-head
+
+      - *restore-inputs-cache
 
       - name: actions/cache/restore v6.1.0, Nix cross lint deps cache
         id: cache-lint-cross
@@ -408,11 +464,25 @@ jobs:
 
       - name: Export missing cross lint cache
         id: export-caches
-        if: ${{ !cancelled() && success() && steps.cache-lint-cross.outputs.cache-hit != 'true' }}
+        if: >-
+          ${{ !cancelled() && success()
+          && (steps.cache-inputs.outputs.cache-hit != 'true'
+          || steps.cache-lint-cross.outputs.cache-hit != 'true') }}
         env:
+          HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
+          HIT_LINT_CROSS: ${{ steps.cache-lint-cross.outputs.cache-hit }}
           TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
+          for hit in "${HIT_INPUTS:-}" "${HIT_LINT_CROSS:-}"; do
+            case "$hit" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected cache-hit value: $hit" >&2
+                exit 1
+                ;;
+            esac
+          done
           case "${TAILSCALE:-}" in
             "" | success | failure | cancelled | skipped) ;;
             *)
@@ -424,7 +494,14 @@ jobs:
           if [[ ${TAILSCALE:-} == success ]]; then
             export_args=(--substitute)
           fi
-          nix run .#dev.commands.ci-cache-export -- --group lint-cross ${export_args[@]+"${export_args[@]}"}
+          if [[ ${HIT_INPUTS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group inputs
+          fi
+          if [[ ${HIT_LINT_CROSS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group lint-cross ${export_args[@]+"${export_args[@]}"}
+          fi
+
+      - *save-inputs-cache
 
       - name: actions/cache/save v6.1.0, Nix cross lint deps cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_lint_cross == 'true' }}
@@ -494,23 +571,21 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      USE_ATTIC: "false"
     outputs:
       untested: ${{ steps.tested.outputs.untested }}
 
     steps:
       - *checkout-head
 
-      - name: cachix/install-nix-action v31
-        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            connect-timeout = 5
-            stalled-download-timeout = 30
-            download-attempts = 3
-            fallback = true
-            access-tokens = github.com=${{ github.token }}
-            extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=
+      - *restore-inputs-cache
+
+      - *collect-nix-caches
+
+      - *install-nix
+
+      - *prefetch-inputs
 
       - *tailscale
 
@@ -520,22 +595,79 @@ jobs:
           TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
+          runners_json="$(nix eval --json .#ciRunners)"
+          all_untested="$(jq -ce 'if type == "object" and length > 0 then to_entries | map(if (.key | type == "string" and length > 0) and (.value | type == "string" and length > 0) then {runner: .value, system: .key} else error("invalid ciRunners entry") end) else error("ciRunners must be a non-empty object") end' <<<"$runners_json")"
           if [[ $TAILSCALE != success ]]; then
-            untested="$(nix eval --json .#ciRunners | jq -ce 'if type == "object" and length > 0 then to_entries | map(if (.key | type == "string" and length > 0) and (.value | type == "string" and length > 0) then {runner: .value, system: .key} else error("invalid ciRunners entry") end) else error("ciRunners must be a non-empty object") end')"
-            echo "untested=$untested" | tee -a "$GITHUB_OUTPUT"
+            echo "untested=$all_untested" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
-          targets="$(nix eval --json .#testedTargets)"
-          rows="$(jq -er 'to_entries | if length > 0 then .[] | [.key, .value.runner, .value.path] | @tsv else error("testedTargets must be non-empty") end' <<<"$targets")"
-          untested='[]'
-          while IFS=$'\t' read -r system runner check; do
-            if nix store verify --no-contents --store https://attic.tail174781.ts.net/main "$check"; then
-              echo "attic holds $system's tested $check"
-            else
-              untested="$(jq -cn --argjson list "$untested" --arg runner "$runner" --arg system "$system" '$list + [{runner: $runner, system: $system}]')"
+          rows="$(jq -er 'to_entries | .[] | [.key, .value] | @tsv' <<<"$runners_json")"
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$work_dir"' EXIT
+          systems=()
+          runners=()
+          pids=()
+          while IFS=$'\t' read -r system runner; do
+            if [[ ! $system =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "tested: invalid system name: $system" >&2
+              exit 1
             fi
+            systems+=("$system")
+            runners+=("$runner")
+            (
+              check="$(nix eval --no-eval-cache --raw ".#testedTargets.$system.path")"
+              if [[ ! $check =~ ^/nix/store/[^[:space:]]+$ || $check == *.drv ]]; then
+                echo "tested: invalid store path for $system: $check" >&2
+                exit 1
+              fi
+              printf '%s\n' "$check" > "$work_dir/$system.path"
+              if nix store verify --no-contents --store https://attic.tail174781.ts.net/main "$check"; then
+                printf 'hit\n' > "$work_dir/$system.status"
+              else
+                printf 'miss\n' > "$work_dir/$system.status"
+              fi
+            ) >"$work_dir/$system.log" 2>&1 &
+            pids+=("$!")
           done <<<"$rows"
+          failed=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              failed=1
+            fi
+            cat "$work_dir/${systems[$i]}.log"
+          done
+          if (( failed != 0 )); then
+            exit 1
+          fi
+          untested='[]'
+          for i in "${!systems[@]}"; do
+            system="${systems[$i]}"
+            runner="${runners[$i]}"
+            check="$(cat "$work_dir/$system.path")"
+            status="$(cat "$work_dir/$system.status")"
+            case "$status" in
+              hit)
+                echo "attic holds $system's tested $check"
+                ;;
+              miss)
+                untested="$(jq -cn --argjson list "$untested" --arg runner "$runner" --arg system "$system" '$list + [{runner: $runner, system: $system}]')"
+                ;;
+              *)
+                echo "tested: unexpected verification status for $system: $status" >&2
+                exit 1
+                ;;
+            esac
+          done
           echo "untested=$untested" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Export missing flake inputs cache
+        id: export-caches
+        if: ${{ !cancelled() && success() && steps.cache-inputs.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          nix run .#dev.commands.ci-cache-export -- --group inputs
+
+      - *save-inputs-cache
 
   daemon:
     needs: [code, tested]
@@ -556,9 +688,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      ATTIC_SYSTEM: ${{ matrix.system }}
+      ATTIC_SCOPE: daemon
 
     steps:
       - *checkout-head
+
+      - *restore-inputs-cache
 
       - name: actions/cache/restore v6.1.0, Nix toolchain cache
         id: cache-toolchain
@@ -619,15 +756,17 @@ jobs:
         id: export-caches
         if: >-
           ${{ !cancelled() && success()
-          && (steps.cache-toolchain.outputs.cache-hit != 'true'
+          && (steps.cache-inputs.outputs.cache-hit != 'true'
+          || steps.cache-toolchain.outputs.cache-hit != 'true'
           || steps.cache-checks.outputs.cache-hit != 'true') }}
         env:
+          HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
           TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
-          for hit in "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}"; do
+          for hit in "${HIT_INPUTS:-}" "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}"; do
             case "$hit" in
               "" | true | false) ;;
               *)
@@ -647,12 +786,17 @@ jobs:
           if [[ ${TAILSCALE:-} == success ]]; then
             export_args=(--substitute)
           fi
+          if [[ ${HIT_INPUTS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group inputs
+          fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
           fi
           if [[ ${HIT_CHECKS:-} != true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group checks ${export_args[@]+"${export_args[@]}"}
           fi
+
+      - *save-inputs-cache
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_toolchain == 'true' }}
@@ -696,9 +840,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      ATTIC_SYSTEM: ${{ matrix.system }}
+      ATTIC_SCOPE: release
 
     steps:
       - *checkout-head
+
+      - *restore-inputs-cache
 
       - name: actions/cache/restore v6.1.0, Nix toolchain cache
         id: cache-toolchain
@@ -740,17 +889,19 @@ jobs:
         id: export-caches
         if: >-
           ${{ !cancelled() && success()
-          && (steps.cache-toolchain.outputs.cache-hit != 'true'
+          && (steps.cache-inputs.outputs.cache-hit != 'true'
+          || steps.cache-toolchain.outputs.cache-hit != 'true'
           || steps.cache-release.outputs.cache-hit != 'true'
           || (github.ref == 'refs/heads/main' && steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true')) }}
         env:
+          HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_RELEASE: ${{ steps.cache-release.outputs.cache-hit }}
           WARM_CHECKS: ${{ github.ref == 'refs/heads/main' && steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true' }}
           TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
-          for flag in "${HIT_TOOLCHAIN:-}" "${HIT_RELEASE:-}" "${WARM_CHECKS:-}"; do
+          for flag in "${HIT_INPUTS:-}" "${HIT_TOOLCHAIN:-}" "${HIT_RELEASE:-}" "${WARM_CHECKS:-}"; do
             case "$flag" in
               "" | true | false) ;;
               *)
@@ -770,6 +921,9 @@ jobs:
           if [[ ${TAILSCALE:-} == success ]]; then
             export_args=(--substitute)
           fi
+          if [[ ${HIT_INPUTS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group inputs
+          fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
           fi
@@ -779,6 +933,8 @@ jobs:
           if [[ ${WARM_CHECKS:-} == true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group checks --substitute
           fi
+
+      - *save-inputs-cache
 
       - name: actions/cache/save v6.1.0, Nix toolchain cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_toolchain == 'true' }}
@@ -820,6 +976,8 @@ jobs:
     steps:
       - *checkout-head
 
+      - *restore-inputs-cache
+
       - name: actions/cache/restore v6.1.0, Nix iOS tools cache
         id: cache-ios-nix
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -838,6 +996,8 @@ jobs:
             fallback = true
             access-tokens = github.com=${{ github.token }}
             ${{ steps.nix-caches.outputs.extra-substituters != '' && format('extra-substituters = {0}', steps.nix-caches.outputs.extra-substituters) || '' }}
+
+      - *prefetch-inputs
 
       - name: Select the Xcode the app is built with
         run: |
@@ -872,10 +1032,32 @@ jobs:
 
       - name: Export missing iOS Nix cache
         id: export-caches
-        if: ${{ !cancelled() && success() && steps.cache-ios-nix.outputs.cache-hit != 'true' }}
+        if: >-
+          ${{ !cancelled() && success()
+          && (steps.cache-inputs.outputs.cache-hit != 'true'
+          || steps.cache-ios-nix.outputs.cache-hit != 'true') }}
+        env:
+          HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
+          HIT_IOS: ${{ steps.cache-ios-nix.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          nix run .#dev.commands.ci-cache-export -- --group ios
+          for hit in "${HIT_INPUTS:-}" "${HIT_IOS:-}"; do
+            case "$hit" in
+              "" | true | false) ;;
+              *)
+                echo "export-caches: unexpected cache-hit value: $hit" >&2
+                exit 1
+                ;;
+            esac
+          done
+          if [[ ${HIT_INPUTS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group inputs
+          fi
+          if [[ ${HIT_IOS:-} != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group ios
+          fi
+
+      - *save-inputs-cache
 
       - name: actions/cache/save v6.1.0, Nix iOS tools cache
         if: ${{ !cancelled() && success() && steps.export-caches.outputs.save_ios == 'true' }}
