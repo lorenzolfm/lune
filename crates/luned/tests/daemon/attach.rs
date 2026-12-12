@@ -1456,7 +1456,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         "{CTRL_SPACE}{CTRL_A}{CTRL_B}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
     ));
     window.send(LOCK);
-    eventually("Ctrl g locks the view", || {
+    eventually("Ctrl ? locks the view", || {
         window.shows("☾ LOCKED").then_some(())
     });
     window.send(&format!("{CTRL_SPACE}{ESC}{ALT_R}{ALT_U}{CTRL_V}"));
@@ -1476,11 +1476,11 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     assert!(!window.shows(MENU_SHOWS), "Alt a does nothing in Locked");
 
     window.send(LOCK);
-    eventually("Ctrl g unlocks back to INSERT", || {
+    eventually("Ctrl ? unlocks back to INSERT", || {
         window.shows("☾ INSERT").then_some(())
     });
     window.send(LOCK);
-    eventually("Ctrl g locks the right pane again", || {
+    eventually("Ctrl ? locks the right pane again", || {
         window.shows("☾ LOCKED").then_some(())
     });
 

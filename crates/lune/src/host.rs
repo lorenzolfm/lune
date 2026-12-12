@@ -19262,7 +19262,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
             painted_bar_row(&mut app, 120, 24, now).contains("☾ LOCKED"),
-            "Ctrl g shows LOCKED"
+            "Ctrl ? shows LOCKED"
         );
     }
 
@@ -20177,7 +20177,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.mode(),
             statusbar::Mode::Insert,
-            "Ctrl g after dismissing waiting menu unlocks the locked view"
+            "Ctrl ? after dismissing waiting menu unlocks the locked view"
         );
     }
 

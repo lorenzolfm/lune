@@ -71,7 +71,7 @@ impl PressedKey {
 
 pub const NORMAL: Chord = (KeyCode::Esc, KeyModifiers::NONE);
 
-pub const LOCK: Chord = (KeyCode::Char('g'), KeyModifiers::CONTROL);
+pub const LOCK: Chord = (KeyCode::Char('?'), KeyModifiers::empty());
 
 pub const LEADER: Chord = (KeyCode::Char(' '), KeyModifiers::NONE);
 
