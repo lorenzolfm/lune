@@ -259,7 +259,7 @@ fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back()
     eventually("g T shows the tab before", || {
         (!window.shows(PRINTED)).then_some(())
     });
-    window.send("gt");
+    window.send(&format!("{NORMAL}gt"));
     eventually("g t shows the tab after", || {
         window.shows(PRINTED).then_some(())
     });
