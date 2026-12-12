@@ -131,7 +131,7 @@ pub enum Cost {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentLine {
     pub name: String,
-    pub place: Option<Place>,
+    pub spot: Option<Spot>,
     pub harness: Option<Harness>,
     pub state: State,
     pub reason: Option<String>,
@@ -139,7 +139,6 @@ pub struct AgentLine {
     pub context: Option<UsedPermille>,
     pub cost: Cost,
     pub usage: Option<AgentUsage>,
-    pub jump: Option<Jump>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +155,12 @@ impl Place {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub place: Place,
+    pub jump: Jump,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowLine {
     pub name: String,
     pub place: Place,
@@ -169,10 +174,7 @@ pub struct FlowLine {
 impl FlowLine {
     #[must_use]
     pub fn waits(&self) -> bool {
-        matches!(
-            self.status,
-            FlowStatus::Paused { .. } | FlowStatus::WaitingInteractive | FlowStatus::ConfirmMerge
-        )
+        self.status.needs_you()
     }
 }
 
@@ -186,17 +188,15 @@ pub struct Checks {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullLine {
     pub number: String,
-    pub place: Option<Place>,
+    pub spot: Option<Spot>,
     pub draft: bool,
     pub checks: Checks,
-    pub jump: Option<Jump>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewLine {
     pub number: String,
-    pub place: Option<Place>,
-    pub jump: Option<Jump>,
+    pub spot: Option<Spot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,7 +212,6 @@ pub struct MachineWork {
     pub on: Machine,
     pub name: String,
     pub reach: Reach,
-    pub jump: Option<Jump>,
     pub agents: Vec<AgentLine>,
     pub flows: Vec<FlowLine>,
     pub pulls: Vec<PullLine>,
@@ -222,6 +221,15 @@ pub struct MachineWork {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     pub machines: Vec<MachineWork>,
+}
+
+impl MachineWork {
+    fn jump(&self) -> Option<Jump> {
+        match self.reach {
+            Reach::Here | Reach::Reached => Some(Jump::Machine(self.on.clone())),
+            Reach::Reaching | Reach::Unreached(_) => None,
+        }
+    }
 }
 
 struct Held<'a> {
@@ -311,13 +319,19 @@ fn machine_work(
     projected: &Projected,
 ) -> MachineWork {
     let projects = projected.projects(on);
-    let place_of_folder = |folder: &str| {
+    let spot_of_folder = |folder: &str| {
         projects.iter().find_map(|project| {
             let worktree = project
                 .worktrees()
                 .iter()
                 .find(|it| it.folder.as_str() == folder)?;
-            Some((place(project, worktree), worktree.id))
+            Some(Spot {
+                place: place(project, worktree),
+                jump: Jump::Worktree {
+                    on: on.clone(),
+                    worktree: worktree.id,
+                },
+            })
         })
     };
     let mut agents: Vec<AgentLine> = held
@@ -340,16 +354,11 @@ fn machine_work(
         .iter()
         .filter_map(|pull| {
             let open = pull_open(pull)?;
-            let found = place_of_folder(&pull.dir);
             Some(PullLine {
                 number: pull_number(&pull.url),
-                place: found.as_ref().map(|(place, _)| place.clone()),
+                spot: spot_of_folder(&pull.dir),
                 draft: open.0,
                 checks: open.1,
-                jump: found.map(|(_, worktree)| Jump::Worktree {
-                    on: on.clone(),
-                    worktree,
-                }),
             })
         })
         .collect();
@@ -358,24 +367,15 @@ fn machine_work(
         .watched
         .iter()
         .filter(|watched| watched.state == ready)
-        .map(|watched| {
-            let found = watched.worktree_dir.as_deref().and_then(place_of_folder);
-            ReviewLine {
-                number: pull_number(&watched.pr_url),
-                place: found.as_ref().map(|(place, _)| place.clone()),
-                jump: found.map(|(_, worktree)| Jump::Worktree {
-                    on: on.clone(),
-                    worktree,
-                }),
-            }
+        .map(|watched| ReviewLine {
+            number: pull_number(&watched.pr_url),
+            spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),
         })
         .collect();
-    let jump = matches!(reach, Reach::Here | Reach::Reached).then(|| Jump::Machine(on.clone()));
     MachineWork {
         on: on.clone(),
         name,
         reach,
-        jump,
         agents,
         flows,
         pulls,
@@ -412,11 +412,18 @@ fn agent_line(on: &Machine, agent: &api::Agent, projects: &[rows::Project]) -> O
         .terminal
         .as_ref()
         .and_then(|key| TerminalKey::of(key).ok());
-    let found = key.and_then(|key| {
+    let spot = key.and_then(|key| {
         projects.iter().find_map(|project| {
             let (worktree, view) = project.view_of(key)?;
             let held = project.worktrees().iter().find(|it| it.id == worktree)?;
-            Some((place(project, held), worktree, view))
+            Some(Spot {
+                place: place(project, held),
+                jump: Jump::View {
+                    on: on.clone(),
+                    worktree,
+                    view,
+                },
+            })
         })
     });
     let telemetry = agent.parsed_telemetry();
@@ -432,7 +439,7 @@ fn agent_line(on: &Machine, agent: &api::Agent, projects: &[rows::Project]) -> O
         .and_then(|at| SystemTime::try_from(at).ok());
     Some(AgentLine {
         name,
-        place: found.as_ref().map(|(place, _, _)| place.clone()),
+        spot,
         harness,
         state,
         reason,
@@ -443,11 +450,6 @@ fn agent_line(on: &Machine, agent: &api::Agent, projects: &[rows::Project]) -> O
             .map(|context| context.used_permille),
         cost,
         usage,
-        jump: found.map(|(_, worktree, view)| Jump::View {
-            on: on.clone(),
-            worktree,
-            view,
-        }),
     })
 }
 
@@ -546,44 +548,42 @@ pub struct Gauges {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
-    work: Work,
-    gauges: BTreeMap<usize, Gauges>,
+    machines: Vec<(MachineWork, Gauges)>,
     wall: SystemTime,
 }
 
 impl Board {
     #[must_use]
     pub fn new(work: Work, poll: &hardware::Poll, wall: SystemTime) -> Board {
-        let gauges = work
+        let machines = work
             .machines
-            .iter()
-            .enumerate()
-            .map(|(at, machine)| {
+            .into_iter()
+            .map(|machine| {
                 let gauges = Gauges {
                     used: poll.used(&machine.on),
                     samples: poll.samples(&machine.on),
                 };
-                (at, gauges)
+                (machine, gauges)
             })
             .collect();
-        Board { work, gauges, wall }
+        Board { machines, wall }
+    }
+
+    fn work(&self) -> impl Iterator<Item = &MachineWork> {
+        self.machines.iter().map(|(machine, _)| machine)
     }
 
     #[must_use]
     pub fn jumps(&self) -> Vec<Jump> {
-        self.entries()
-            .iter()
-            .filter_map(Entry::jump)
-            .cloned()
-            .collect()
+        self.entries().iter().filter_map(Entry::jump).collect()
     }
 
     fn entries(&self) -> Vec<Entry<'_>> {
         let mut entries = Vec::new();
         self.needs_you(&mut entries);
         entries.push(Entry::Blank);
-        for (at, machine) in self.work.machines.iter().enumerate() {
-            Self::machine(&mut entries, machine, self.gauges.get(&at));
+        for (machine, gauges) in &self.machines {
+            Self::machine(&mut entries, machine, gauges);
             entries.push(Entry::Blank);
         }
         self.usage(&mut entries);
@@ -594,8 +594,8 @@ impl Board {
     fn needs_you<'a>(&'a self, entries: &mut Vec<Entry<'a>>) {
         let start = entries.len();
         entries.push(Entry::Heading("Needs you", None));
-        let many = self.work.machines.len() > 1;
-        for machine in &self.work.machines {
+        let many = self.machines.len() > 1;
+        for machine in self.work() {
             let on = many.then_some(machine.name.as_str());
             for agent in machine.agents.iter().filter(|it| it.state.waits()) {
                 entries.push(Entry::Agent { agent, on });
@@ -617,11 +617,7 @@ impl Board {
         }
     }
 
-    fn machine<'a>(
-        entries: &mut Vec<Entry<'a>>,
-        machine: &'a MachineWork,
-        gauges: Option<&'a Gauges>,
-    ) {
+    fn machine<'a>(entries: &mut Vec<Entry<'a>>, machine: &'a MachineWork, gauges: &'a Gauges) {
         entries.push(Entry::Machine(machine));
         match &machine.reach {
             Reach::Here | Reach::Reached => {}
@@ -634,8 +630,9 @@ impl Board {
                 return;
             }
         }
-        match gauges.and_then(|it| it.used.map(|used| (used, &it.samples))) {
-            Some((used, samples)) => {
+        match gauges.used {
+            Some(used) => {
+                let samples = &gauges.samples;
                 entries.push(Entry::Gauge {
                     label: "cpu",
                     used: used.cpu,
@@ -674,12 +671,7 @@ impl Board {
 
     fn usage<'a>(&'a self, entries: &mut Vec<Entry<'a>>) {
         entries.push(Entry::Heading("Tokens and money", None));
-        let agents: Vec<&AgentLine> = self
-            .work
-            .machines
-            .iter()
-            .flat_map(|machine| &machine.agents)
-            .collect();
+        let agents: Vec<&AgentLine> = self.work().flat_map(|machine| &machine.agents).collect();
         if agents.is_empty() {
             entries.push(Entry::Quiet("no agents run now"));
             return;
@@ -719,7 +711,7 @@ impl Board {
         let mut projects: BTreeMap<&str, Vec<&AgentLine>> = BTreeMap::new();
         let mut flows: BTreeMap<&str, Vec<&AgentLine>> = BTreeMap::new();
         for agent in &agents {
-            let Some(place) = &agent.place else {
+            let Some(Spot { place, .. }) = &agent.spot else {
                 continue;
             };
             projects
@@ -809,13 +801,14 @@ enum Entry<'a> {
 }
 
 impl Entry<'_> {
-    fn jump(&self) -> Option<&Jump> {
+    fn jump(&self) -> Option<Jump> {
+        let spot = |spot: &Option<Spot>| spot.as_ref().map(|it| it.jump.clone());
         match self {
-            Entry::Machine(machine) => machine.jump.as_ref(),
-            Entry::Agent { agent, .. } => agent.jump.as_ref(),
-            Entry::Flow { flow, .. } => Some(&flow.jump),
-            Entry::Pull { pull, .. } => pull.jump.as_ref(),
-            Entry::Review { review, .. } => review.jump.as_ref(),
+            Entry::Machine(machine) => machine.jump(),
+            Entry::Agent { agent, .. } => spot(&agent.spot),
+            Entry::Flow { flow, .. } => Some(flow.jump.clone()),
+            Entry::Pull { pull, .. } => spot(&pull.spot),
+            Entry::Review { review, .. } => spot(&review.spot),
             Entry::Blank
             | Entry::Heading(..)
             | Entry::Quiet(_)
@@ -968,7 +961,7 @@ fn agent_segs(agent: &AgentLine, on: Option<&str>, wall: SystemTime) -> Vec<Seg>
         kept("● ", colour),
         kept(agent.name.clone(), text().add_modifier(Modifier::BOLD)),
     ];
-    if let Some(place) = &agent.place {
+    if let Some(Spot { place, .. }) = &agent.spot {
         segs.push(kept(DOT, mute()));
         segs.push(kept(place.named(), text()));
     }
@@ -1058,7 +1051,7 @@ fn pull_segs(pull: &PullLine, on: Option<&str>) -> Vec<Seg> {
             text().add_modifier(Modifier::BOLD),
         ),
     ];
-    if let Some(place) = &pull.place {
+    if let Some(Spot { place, .. }) = &pull.spot {
         segs.push(kept(DOT, mute()));
         segs.push(kept(place.named(), text()));
     }
@@ -1078,7 +1071,7 @@ fn review_segs(review: &ReviewLine, on: Option<&str>) -> Vec<Seg> {
             text().add_modifier(Modifier::BOLD),
         ),
     ];
-    if let Some(place) = &review.place {
+    if let Some(Spot { place, .. }) = &review.spot {
         segs.push(kept(DOT, mute()));
         segs.push(kept(place.named(), text()));
     }
@@ -1271,17 +1264,55 @@ pub enum DashboardAction {
     Jump(Jump),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Chosen {
+    jump: Jump,
+    at: usize,
+}
+
+impl Chosen {
+    fn again(self, jumps: &[Jump]) -> Option<Chosen> {
+        let last = jumps.len().checked_sub(1)?;
+        if jumps.get(self.at) == Some(&self.jump) {
+            return Some(self);
+        }
+        let nearest = jumps
+            .iter()
+            .enumerate()
+            .filter(|(_, jump)| **jump == self.jump)
+            .min_by_key(|(at, _)| at.abs_diff(self.at))
+            .map(|(at, _)| at);
+        let at = nearest.unwrap_or(self.at.min(last));
+        Some(Chosen {
+            jump: jumps[at].clone(),
+            at,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DashboardPane {
-    cursor: usize,
+    chosen: Option<Chosen>,
     top: usize,
     board: Option<Board>,
 }
 
 impl DashboardPane {
     pub fn show(&mut self, board: Board) {
-        let items = board.jumps().len();
-        self.cursor = self.cursor.min(items.saturating_sub(1));
+        let jumps = board.jumps();
+        let first = jumps.first().map(|jump| Chosen {
+            jump: jump.clone(),
+            at: 0,
+        });
+        self.chosen = match self.chosen.take() {
+            Some(chosen) => chosen.again(&jumps),
+            None => first,
+        };
+        if let Some(chosen) = &self.chosen {
+            assert_eq!(jumps.get(chosen.at), Some(&chosen.jump));
+        } else {
+            assert!(jumps.is_empty(), "a board with jumps has one chosen");
+        }
         self.board = Some(board);
     }
 
@@ -1299,31 +1330,32 @@ impl DashboardPane {
         if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return DashboardAction::None;
         }
-        let Some(board) = &self.board else {
+        let (Some(board), Some(chosen)) = (&self.board, &mut self.chosen) else {
             return DashboardAction::None;
         };
         let jumps = board.jumps();
-        if jumps.is_empty() {
+        assert_eq!(
+            jumps.get(chosen.at),
+            Some(&chosen.jump),
+            "the chosen jump is on the board shown"
+        );
+        let last = jumps.len() - 1;
+        let at = match key.code {
+            KeyCode::Char('j') | KeyCode::Down => (chosen.at + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => chosen.at.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => 0,
+            KeyCode::Char('G') | KeyCode::End => last,
+            KeyCode::Enter => return DashboardAction::Jump(chosen.jump.clone()),
+            _ => return DashboardAction::None,
+        };
+        if at == chosen.at {
             return DashboardAction::None;
         }
-        let last = jumps.len() - 1;
-        let before = self.cursor;
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.cursor = (self.cursor + 1).min(last),
-            KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => self.cursor = 0,
-            KeyCode::Char('G') | KeyCode::End => self.cursor = last,
-            KeyCode::Enter => {
-                let jump = jumps[self.cursor.min(last)].clone();
-                return DashboardAction::Jump(jump);
-            }
-            _ => return DashboardAction::None,
-        }
-        if self.cursor == before {
-            DashboardAction::None
-        } else {
-            DashboardAction::Redraw
-        }
+        *chosen = Chosen {
+            jump: jumps[at].clone(),
+            at,
+        };
+        DashboardAction::Redraw
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, focused: bool) {
@@ -1337,7 +1369,10 @@ impl DashboardPane {
         };
         let entries = board.entries();
         let lines = drawn(&entries, usize::from(area.width), board.wall);
-        let selected = lines.iter().position(|line| line.item == Some(self.cursor));
+        let cursor = self.chosen.as_ref().map(|chosen| chosen.at);
+        let selected = lines
+            .iter()
+            .position(|line| line.item.is_some() && line.item == cursor);
         let height = usize::from(area.height);
         if let Some(selected) = selected {
             if selected < self.top {
@@ -1349,7 +1384,7 @@ impl DashboardPane {
         self.top = self.top.min(lines.len().saturating_sub(height));
         for (row, line) in lines.iter().skip(self.top).take(height).enumerate() {
             let y = area.y + u16::try_from(row).expect("a row fits the area's height");
-            let mine = line.item.is_some() && line.item == Some(self.cursor);
+            let mine = line.item.is_some() && line.item == cursor;
             let marker = if mine {
                 Span::styled(
                     "▸ ",
@@ -1393,13 +1428,28 @@ mod tests {
         UsedPermille::try_new(value).unwrap()
     }
 
+    fn place() -> Place {
+        Place {
+            project: "lune".to_owned(),
+            worktree: "issue-1".to_owned(),
+            flow: None,
+        }
+    }
+
+    fn view_jump(view: u64) -> Jump {
+        Jump::View {
+            on: Machine::Local,
+            worktree: WorktreeId::of(2).unwrap(),
+            view: ViewId::of(view).unwrap(),
+        }
+    }
+
     fn agent(name: &str, state: State, cost: Cost) -> AgentLine {
         AgentLine {
             name: name.to_owned(),
-            place: Some(Place {
-                project: "lune".to_owned(),
-                worktree: "issue-1".to_owned(),
-                flow: None,
+            spot: Some(Spot {
+                place: place(),
+                jump: view_jump(3),
             }),
             harness: Some(Harness::ClaudeCode),
             state,
@@ -1408,28 +1458,35 @@ mod tests {
             context: Some(permille(420)),
             cost,
             usage: None,
-            jump: Some(Jump::View {
-                on: Machine::Local,
-                worktree: WorktreeId::of(2).unwrap(),
-                view: ViewId::of(3).unwrap(),
-            }),
         }
     }
 
-    fn board(agents: Vec<AgentLine>) -> Board {
+    fn agent_at(name: &str, state: State, view: u64) -> AgentLine {
+        let mut agent = agent(name, state, Cost::Unreported);
+        agent.spot = Some(Spot {
+            place: place(),
+            jump: view_jump(view),
+        });
+        agent
+    }
+
+    fn board_with(agents: Vec<AgentLine>, flows: Vec<FlowLine>) -> Board {
         let work = Work {
             machines: vec![MachineWork {
                 on: Machine::Local,
                 name: "box".to_owned(),
                 reach: Reach::Here,
-                jump: Some(Jump::Machine(Machine::Local)),
                 agents,
-                flows: Vec::new(),
+                flows,
                 pulls: Vec::new(),
                 reviews: Vec::new(),
             }],
         };
         Board::new(work, &hardware::Poll::default(), wall())
+    }
+
+    fn board(agents: Vec<AgentLine>) -> Board {
+        board_with(agents, Vec::new())
     }
 
     fn screen(pane: &mut DashboardPane, width: u16, height: u16) -> Vec<String> {
@@ -1567,5 +1624,61 @@ mod tests {
             pane.key(&press(KeyCode::Char('g'))),
             DashboardAction::Redraw
         );
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_agent_when_the_board_reorders_under_it() {
+        let mut pane = DashboardPane::default();
+        pane.show(board(vec![
+            agent_at("one", State::Working, 3),
+            agent_at("two", State::Working, 4),
+        ]));
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(pane.key(&press(KeyCode::End)), DashboardAction::Redraw);
+
+        pane.show(board(vec![
+            agent_at("one", State::Blocked, 3),
+            agent_at("two", State::Working, 4),
+        ]));
+        assert_eq!(
+            pane.key(&press(KeyCode::Enter)),
+            DashboardAction::Jump(view_jump(4)),
+            "an agent that came to need the user above does not move the cursor"
+        );
+        let shown = screen(&mut pane, 120, 30);
+        let marked: Vec<&String> = shown.iter().filter(|line| line.starts_with('▸')).collect();
+        assert_eq!(marked.len(), 1, "{shown:#?}");
+        assert!(marked[0].contains("● two"), "{shown:#?}");
+
+        pane.show(board(vec![agent_at("one", State::Blocked, 3)]));
+        assert_eq!(
+            pane.key(&press(KeyCode::Enter)),
+            DashboardAction::Jump(view_jump(3)),
+            "a gone agent leaves the cursor on a jump still there"
+        );
+    }
+
+    #[test]
+    fn a_paused_flow_waits_on_the_user_until_its_notice_is_dismissed() {
+        let flow = |notice_dismissed| FlowLine {
+            name: "ship".to_owned(),
+            place: place(),
+            step: "2".to_owned(),
+            stage: "review".to_owned(),
+            badge: "paused".to_owned(),
+            status: FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::StepFailed,
+                taken_over: false,
+                notice_dismissed,
+            },
+            jump: view_jump(3),
+        };
+        let needs_you = |notice_dismissed| {
+            let mut pane = DashboardPane::default();
+            pane.show(board_with(Vec::new(), vec![flow(notice_dismissed)]));
+            screen(&mut pane, 120, 30)[0].trim_start().to_owned()
+        };
+        assert_eq!(needs_you(false), "Needs you (1)");
+        assert_eq!(needs_you(true), "Needs you (0)");
     }
 }
