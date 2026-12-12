@@ -16,10 +16,11 @@ use luned::ack::{
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
     AskResponse, ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest,
-    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
-    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On,
-    StartFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
+    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest, ListFlowsRequest,
+    ListFlowsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
+    ListListeningPortsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -608,6 +609,24 @@ impl Luned {
         let reply = self
             .ask(|daemon, patience| async move { daemon.control_flow(patience, request).await })?;
         Ok(reply.flow)
+    }
+
+    pub fn list_flows(&mut self) -> Result<ListFlowsResponse, String> {
+        let request = ListFlowsRequest {
+            on: self.asked_on(),
+        };
+        self.ask(|daemon, patience| async move { daemon.list_flows(patience, request).await })
+    }
+
+    pub fn default_ship_skills(
+        &mut self,
+    ) -> Result<Option<Vec<lune_domain::flows::SkillName>>, String> {
+        let listed = self.list_flows()?;
+        let Some(defaults) = listed.flow_defaults else {
+            return Ok(None);
+        };
+        let parsed = lune_domain::flows::parse_skill_selection(&defaults.ship_review_skills)?;
+        Ok(Some(parsed))
     }
 
     fn answer_of<T, F>(

@@ -952,7 +952,8 @@ fn format_finding_list_row(
     }
     let marker = if active { " ▸ " } else { "   " };
     let loc = format!("{}  {}", finding.id(), finding.location_label());
-    let prefix_width = marker.width() + loc.width() + badges.width() + 2;
+    let skill_label = format!(" · {}", finding.skill());
+    let prefix_width = marker.width() + loc.width() + skill_label.width() + badges.width() + 2;
     let summary_room = inner.saturating_sub(prefix_width);
     let summary = if summary_room > 0 {
         format!(
@@ -980,6 +981,7 @@ fn format_finding_list_row(
                     Modifier::empty()
                 }),
         ),
+        Span::styled(skill_label, Style::new().fg(moonlight::MAUVE).bg(bg)),
     ];
     if off_diff {
         spans.push(Span::styled(
@@ -1231,7 +1233,7 @@ mod tests {
     fn sample_finding(body: &str) -> ReviewFinding {
         ReviewFinding::new(
             FindingId::parse("f1").unwrap(),
-            FindingSkill::ThermoNuclear,
+            FindingSkill::parse("thermo-nuclear-review").unwrap(),
             ReviewPath::parse("src/lib.rs").unwrap(),
             LineRange::single(NonZeroU32::new(10).unwrap()),
             DiffSide::Right,

@@ -20,10 +20,11 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl,
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
-    FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
-    ReportStepEffect, ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_STAMP_ENV, SessionId,
-    StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
-    TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, step_and_skill,
+    FlowSpec, FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewSkills, ReviewStage,
+    STEP_STAMP_ENV, SessionId, SkillName, StepFailure, StepLimits, StepLimitsUpdate,
+    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
+    UnattendedStage, default_review_skills, review_stages, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -153,6 +154,7 @@ pub enum Command {
         mode: FlowMode,
         harness: FlowHarness,
         entry: FlowEntry,
+        review_skills: Option<Vec<SkillName>>,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     StartReview {
@@ -160,6 +162,7 @@ pub enum Command {
         folder: Rooted,
         harness: FlowHarness,
         review: ReviewContext,
+        review_skills: Option<ReviewSkills>,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     Control {
@@ -607,7 +610,7 @@ enum StepWork {
         dir: Dir,
         review: Box<(ReviewContext, PathBuf)>,
         stage: ReviewStage,
-        inputs: ReviewAuditOutcomes,
+        audits: Vec<(ReviewArtifact, AuditOutcome)>,
     },
     FreshHelper(String),
     Continue {
@@ -628,7 +631,7 @@ enum StepPrompt {
         dir: Dir,
         review: Box<(ReviewContext, PathBuf)>,
         stage: ReviewStage,
-        inputs: ReviewAuditOutcomes,
+        audits: Vec<(ReviewArtifact, AuditOutcome)>,
     },
     Helper(String),
     Continue(String),
@@ -650,13 +653,13 @@ impl StepPrompt {
                 dir,
                 review,
                 stage,
-                inputs,
+                audits,
             } => {
                 let (context, review_dir) = *review;
-                ops::prepare_fresh_review_stage(&review_dir, stage, &context)?;
+                ops::prepare_fresh_review_stage(&review_dir, &stage, &context)?;
                 if stage == ReviewStage::Triage {
-                    for artifact in [ReviewArtifact::IllegalStates, ReviewArtifact::ThermoNuclear] {
-                        if inputs.get(artifact) == AuditOutcome::Skipped {
+                    for (artifact, outcome) in &audits {
+                        if *outcome == AuditOutcome::Skipped {
                             ops::clear_review_artifact(&review_dir, artifact)?;
                         }
                     }
@@ -666,8 +669,8 @@ impl StepPrompt {
                     harness,
                     &context,
                     &review_dir,
-                    stage,
-                    inputs,
+                    &stage,
+                    &audits,
                 )?)?;
                 (prompt, ops::StepLimitsRun::Fresh)
             }
@@ -1016,6 +1019,7 @@ impl Actor {
         mode: FlowMode,
         harness: FlowHarness,
         entry: FlowEntry,
+        review_skills: Option<&[SkillName]>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         if self.saw(worktree, folder) == Seen::Gone {
@@ -1028,8 +1032,12 @@ impl Actor {
             return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
         }
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
-        let Some(spec) = self.config.get(name).cloned() else {
+        let Some(base_spec) = self.config.get(name) else {
             return Err(format!("unknown flow {name:?}"));
+        };
+        let spec = match review_skills {
+            Some(picked) => base_spec.with_review_skills(picked)?,
+            None => base_spec.clone(),
         };
         let stage_labels: Vec<&str> = spec
             .stages
@@ -1056,6 +1064,7 @@ impl Actor {
         folder: Rooted,
         harness: FlowHarness,
         review: ReviewContext,
+        review_skills: Option<ReviewSkills>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         if self.saw(worktree, folder) == Seen::Gone {
@@ -1072,7 +1081,8 @@ impl Actor {
             .config
             .get(FLOW_NAME_DEFAULT)
             .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
-        let stage_labels: Vec<String> = lune_domain::flows::review_stages()
+        let skills = review_skills.unwrap_or_else(default_review_skills);
+        let stage_labels: Vec<String> = review_stages(&skills)
             .into_iter()
             .map(|stage| stage.label.as_str().to_owned())
             .collect();
@@ -1088,7 +1098,7 @@ impl Actor {
         );
         let effects = self
             .registry
-            .start_review(worktree, policy, harness, review)?;
+            .start_review(worktree, policy, harness, review, &skills)?;
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
@@ -1430,6 +1440,7 @@ impl Actor {
                 mode,
                 harness,
                 entry,
+                review_skills,
                 answer,
             } => {
                 self.config = config::load();
@@ -1441,6 +1452,7 @@ impl Actor {
                     mode,
                     harness,
                     entry,
+                    review_skills.as_deref(),
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -1453,11 +1465,19 @@ impl Actor {
                 folder,
                 harness,
                 review,
+                review_skills,
                 answer,
             } => {
                 self.config = config::load();
                 log_config_warnings(&self.config.warnings);
-                let result = self.start_review_flow(worktree, folder, harness, review, worker_tx);
+                let result = self.start_review_flow(
+                    worktree,
+                    folder,
+                    harness,
+                    review,
+                    review_skills,
+                    worker_tx,
+                );
                 if let Err(why) = &result {
                     self.say(worktree, &format!("does not start: {why}"));
                 }
@@ -1521,10 +1541,19 @@ impl Actor {
                     .values()
                     .map(summary_to_api)
                     .collect();
+                let ship_review_skills = self
+                    .config
+                    .get(FLOW_NAME_DEFAULT)
+                    .map(FlowSpec::default_review_skills)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|skill| skill.as_str().to_owned())
+                    .collect();
                 let response = api::ListFlowsResponse {
                     flows,
                     defined_flows: self.config.names(),
                     config_warnings: self.warnings(),
+                    flow_defaults: Some(api::FlowDefaults { ship_review_skills }),
                 };
                 let _ = answer.send(response);
             }
@@ -2008,13 +2037,13 @@ impl Actor {
                         UnattendedStage::Review {
                             review,
                             stage: review_stage,
-                            inputs,
+                            audits,
                         } => match self.store.review_dir_path(review.pr(), review.head_sha()) {
                             Ok(review_dir) => StepWork::FreshReviewStage {
                                 dir,
                                 review: Box::new((review, review_dir)),
                                 stage: review_stage,
-                                inputs,
+                                audits,
                             },
                             Err(why) => {
                                 self.close_step_view(replaces);
@@ -2173,7 +2202,7 @@ impl Actor {
                                     &dir,
                                     review.head_sha(),
                                     &review_dir,
-                                    artifact,
+                                    &artifact,
                                     &text_outs,
                                 ),
                                 ReviewStage::Triage => {
@@ -2194,7 +2223,7 @@ impl Actor {
                 artifact,
             } => {
                 if let Ok(review_dir) = self.store.review_dir_path(review.pr(), review.head_sha())
-                    && let Err(why) = ops::clear_review_artifact(&review_dir, artifact)
+                    && let Err(why) = ops::clear_review_artifact(&review_dir, &artifact)
                 {
                     self.say(
                         worktree,
@@ -2459,13 +2488,13 @@ impl Actor {
                 dir,
                 review,
                 stage,
-                inputs,
+                audits,
             } => (
                 StepPrompt::ReviewStage {
                     dir,
                     review,
                     stage,
-                    inputs,
+                    audits,
                 },
                 OwnedStepRunner::fresh(harness, &self.store, &stamp),
             ),
@@ -3140,6 +3169,7 @@ mod tests {
                 mode,
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
+                None,
                 &self.worker_tx,
             )
         }
@@ -4115,6 +4145,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::Pi,
                 FlowEntry::PullRequest,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -4430,6 +4461,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -4459,6 +4491,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
+                None,
                 &paused_h.worker_tx,
             )
             .unwrap();
@@ -4717,6 +4750,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -4846,6 +4880,7 @@ mod tests {
                 FlowEntry::Implement {
                     prompt: "Implement the widget".to_owned(),
                 },
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -4950,11 +4985,14 @@ mod tests {
         let review_dir = h.folder.path().join("review-run");
         let dir = Dir::parse(&h.dir()).unwrap();
 
+        let illegal =
+            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
+        let audits = vec![(illegal.clone(), AuditOutcome::Pending)];
         let audit_prompt = StepPrompt::ReviewStage {
             dir: dir.clone(),
             review: Box::new((review_context.clone(), review_dir.clone())),
-            stage: ReviewStage::Audit(ReviewArtifact::IllegalStates),
-            inputs: ReviewAuditOutcomes::default(),
+            stage: ReviewStage::Audit(illegal),
+            audits: audits.clone(),
         }
         .text(FlowHarness::ClaudeCode, non_default, || started)
         .unwrap();
@@ -4962,7 +5000,7 @@ mod tests {
             dir,
             review: Box::new((review_context, review_dir)),
             stage: ReviewStage::Triage,
-            inputs: ReviewAuditOutcomes::default(),
+            audits,
         }
         .text(FlowHarness::ClaudeCode, non_default, || started)
         .unwrap();
@@ -5049,11 +5087,14 @@ mod tests {
             review_prompt.as_str()
         );
 
+        let illegal =
+            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
+        let audits = vec![(illegal.clone(), AuditOutcome::Pending)];
         let audit_prompt = StepPrompt::ReviewStage {
             dir: dir.clone(),
             review: Box::new((review.clone(), review_dir.clone())),
-            stage: ReviewStage::Audit(ReviewArtifact::IllegalStates),
-            inputs: ReviewAuditOutcomes::default(),
+            stage: ReviewStage::Audit(illegal),
+            audits: audits.clone(),
         }
         .text(FlowHarness::ClaudeCode, limits, || started)
         .unwrap();
@@ -5067,7 +5108,7 @@ mod tests {
             dir: dir.clone(),
             review: Box::new((review, review_dir)),
             stage: ReviewStage::Triage,
-            inputs: ReviewAuditOutcomes::default(),
+            audits,
         }
         .text(FlowHarness::ClaudeCode, limits, || started)
         .unwrap();

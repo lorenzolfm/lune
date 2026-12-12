@@ -48,17 +48,18 @@ pub struct Args {
     pub flow: Option<String>,
     pub interactive: bool,
     pub harness: Option<StepHarness>,
+    pub skills: Option<String>,
     pub timeout_secs: Option<u64>,
     pub idle_secs: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
 struct StartArgs<'a> {
     dir: Option<&'a Path>,
     mode: flows::FlowMode,
     harness: Option<StepHarness>,
     flow_name: Option<&'a str>,
     prompt: Option<&'a str>,
+    skills: PickedSkills,
 }
 
 enum ResolvedAction<'a> {
@@ -100,7 +101,7 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
     let result = match resolved {
         ResolvedAction::List => list(&tasks, &daemon, folder),
         ResolvedAction::Status { dir } => status(&tasks, &daemon, folder, dir),
-        ResolvedAction::Start(start_args) => start(&tasks, &daemon, folder, start_args),
+        ResolvedAction::Start(start_args) => start(&tasks, &daemon, folder, &start_args),
         ResolvedAction::Control { dir, control: kind } => {
             control(&tasks, &daemon, folder, dir, kind)
         }
@@ -126,10 +127,12 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         && (args.prompt.is_some()
             || args.flow.is_some()
             || args.interactive
-            || args.harness.is_some())
+            || args.harness.is_some()
+            || args.skills.is_some())
     {
         return Err(
-            "--prompt, --flow, --interactive and --harness apply to `lune flow start`".to_owned(),
+            "--prompt, --flow, --interactive, --harness and --skills apply to `lune flow start`"
+                .to_owned(),
         );
     }
     match action {
@@ -160,17 +163,24 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             ResolvedAction::List
         }
         Action::Status => ResolvedAction::Status { dir },
-        Action::Start => ResolvedAction::Start(StartArgs {
-            dir,
-            mode: if args.interactive {
-                flows::FlowMode::Interactive
-            } else {
-                flows::FlowMode::Unattended
-            },
-            harness: args.harness,
-            flow_name: args.flow.as_deref(),
-            prompt: args.prompt.as_deref(),
-        }),
+        Action::Start => {
+            let skills = match args.skills.as_deref() {
+                Some(raw) => PickedSkills::Selected(parse_cli_skills(raw)?),
+                None => PickedSkills::Default,
+            };
+            ResolvedAction::Start(StartArgs {
+                dir,
+                mode: if args.interactive {
+                    flows::FlowMode::Interactive
+                } else {
+                    flows::FlowMode::Unattended
+                },
+                harness: args.harness,
+                flow_name: args.flow.as_deref(),
+                prompt: args.prompt.as_deref(),
+                skills,
+            })
+        }
         Action::Advance => ResolvedAction::Control {
             dir,
             control: FlowControl::Advance,
@@ -261,15 +271,58 @@ fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUp
     Ok((dir, update))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PickedSkills {
+    #[default]
+    Default,
+    Selected(Vec<flows::SkillName>),
+}
+
+impl PickedSkills {
+    #[must_use]
+    pub fn as_override(&self) -> Option<&[flows::SkillName]> {
+        match self {
+            PickedSkills::Default => None,
+            PickedSkills::Selected(skills) => Some(skills.as_slice()),
+        }
+    }
+}
+
+pub fn parse_cli_skills(raw: &str) -> Result<Vec<flows::SkillName>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parsed = Vec::new();
+    for part in trimmed.split(',') {
+        let piece = part.trim();
+        let normalized = piece.strip_prefix('/').unwrap_or(piece);
+        if parsed.len() >= flows::STAGE_SKILLS_MAX {
+            return Err(format!(
+                "--skills lists more than {} skills",
+                flows::STAGE_SKILLS_MAX
+            ));
+        }
+        let skill = flows::SkillName::parse(normalized)?;
+        if parsed.contains(&skill) {
+            return Err(format!("duplicate skill {:?} in --skills", skill.as_str()));
+        }
+        parsed.push(skill);
+    }
+    Ok(parsed)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowStart {
     Ship {
         mode: flows::FlowMode,
         prompt: Option<String>,
+        skills: PickedSkills,
     },
     Review {
         pr: Box<GitHubPullPage>,
         expected_head: Option<GitOid>,
+        skills: PickedSkills,
     },
 }
 
@@ -281,16 +334,32 @@ impl FlowStart {
         harness: FlowHarness,
     ) -> Result<Option<FlowSummary>, String> {
         match self {
-            FlowStart::Ship { mode, prompt } => {
-                let request = flows::start_request(worktree, *mode, harness, None, prompt.clone());
+            FlowStart::Ship {
+                mode,
+                prompt,
+                skills,
+            } => {
+                let request = flows::start_request(
+                    worktree,
+                    *mode,
+                    harness,
+                    None,
+                    prompt.clone(),
+                    skills.as_override(),
+                );
                 client.start_flow(request)
             }
-            FlowStart::Review { pr, expected_head } => {
+            FlowStart::Review {
+                pr,
+                expected_head,
+                skills,
+            } => {
                 let request = flows::start_review_request(
                     worktree,
                     harness,
                     pr.as_ref(),
                     expected_head.as_ref(),
+                    skills.as_override(),
                 );
                 client.start_review_flow(request)
             }
@@ -305,8 +374,16 @@ pub fn start_on(
     harness: FlowHarness,
     flow_name: Option<String>,
     prompt: Option<String>,
+    skills: &PickedSkills,
 ) -> Result<Option<FlowSummary>, String> {
-    let request = flows::start_request(worktree, mode, harness, flow_name, prompt);
+    let request = flows::start_request(
+        worktree,
+        mode,
+        harness,
+        flow_name,
+        prompt,
+        skills.as_override(),
+    );
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
 }
 
@@ -316,8 +393,10 @@ pub fn start_review_on(
     harness: FlowHarness,
     pr: &GitHubPullPage,
     expected_head: Option<&GitOid>,
+    skills: &PickedSkills,
 ) -> Result<Option<FlowSummary>, String> {
-    let request = flows::start_review_request(worktree, harness, pr, expected_head);
+    let request =
+        flows::start_review_request(worktree, harness, pr, expected_head, skills.as_override());
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_review_flow(request)
 }
 
@@ -441,7 +520,7 @@ fn start(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
     folder: &Path,
-    start_args: StartArgs<'_>,
+    start_args: &StartArgs<'_>,
 ) -> Result<(), String> {
     let projects = worktrees::kept(folder)?;
     let worktree = resolve_worktree(&projects, start_args.dir)?;
@@ -456,6 +535,7 @@ fn start(
         harness,
         start_args.flow_name.map(str::to_owned),
         start_args.prompt.map(str::to_owned),
+        start_args.skills.as_override(),
     );
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
@@ -777,6 +857,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            skills: None,
             timeout_secs,
             idle_secs,
         }
@@ -839,6 +920,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            skills: None,
             timeout_secs: None,
             idle_secs: None,
         };
@@ -852,6 +934,7 @@ mod tests {
             flow: Some("quick".to_owned()),
             interactive: true,
             harness: Some(StepHarness::Pi),
+            skills: Some("tigerstyle, thermo-nuclear-review".to_owned()),
             timeout_secs: None,
             idle_secs: None,
         };
@@ -863,6 +946,26 @@ mod tests {
         assert_eq!(resolved.harness, Some(StepHarness::Pi));
         assert_eq!(resolved.flow_name, Some("quick"));
         assert_eq!(resolved.prompt, Some("fix bug"));
+        assert_eq!(
+            resolved.skills,
+            PickedSkills::Selected(vec![
+                flows::SkillName::parse("tigerstyle").unwrap(),
+                flows::SkillName::parse("thermo-nuclear-review").unwrap(),
+            ])
+        );
+
+        assert_eq!(
+            parse_cli_skills("").unwrap(),
+            Vec::<flows::SkillName>::new(),
+            "empty --skills selects zero skills"
+        );
+        assert_eq!(
+            parse_cli_skills("  ").unwrap(),
+            Vec::<flows::SkillName>::new(),
+            "whitespace-only --skills selects zero skills"
+        );
+        assert!(parse_cli_skills("tigerstyle,tigerstyle").is_err());
+        assert!(parse_cli_skills("bad skill").is_err());
     }
 
     #[test]
@@ -875,6 +978,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            skills: None,
             timeout_secs: None,
             idle_secs: None,
         };
@@ -908,6 +1012,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            skills: None,
             timeout_secs: None,
             idle_secs: None,
         };

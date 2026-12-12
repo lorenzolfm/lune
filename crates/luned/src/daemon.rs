@@ -2160,6 +2160,7 @@ impl Daemon for Host {
             mode,
             harness,
             entry,
+            review_skills,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
@@ -2185,6 +2186,11 @@ impl Daemon for Host {
                 .into());
             }
         };
+        let parsed_review_skills = review_skills
+            .as_ref()
+            .map(|selection| lune_domain::flows::parse_skill_selection(&selection.skills))
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("review_skills: {why}")))?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_flow(StartFlowRequest {
@@ -2194,6 +2200,7 @@ impl Daemon for Host {
                     mode,
                     harness,
                     entry,
+                    review_skills,
                 })
                 .await;
         }
@@ -2210,6 +2217,7 @@ impl Daemon for Host {
                 mode: parsed_mode,
                 harness: flow_harness,
                 entry: parsed_entry,
+                review_skills: parsed_review_skills,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -2230,6 +2238,7 @@ impl Daemon for Host {
             harness,
             pr_url,
             expected_head_sha,
+            review_skills,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
@@ -2248,6 +2257,17 @@ impl Daemon for Host {
             .map(lune_domain::flows::GitOid::parse)
             .transpose()
             .map_err(|why| InvalidRequest::new(format!("expected_head_sha: {why}")))?;
+        let parsed_review_skills = review_skills
+            .as_ref()
+            .map(|selection| {
+                let parsed = lune_domain::flows::parse_skill_selection(&selection.skills)?;
+                if parsed.is_empty() {
+                    return Err("review flow requires at least one skill".to_owned());
+                }
+                lune_domain::flows::ReviewSkills::from_list(parsed)
+            })
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("review_skills: {why}")))?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_review_flow(StartReviewFlowRequest {
@@ -2256,6 +2276,7 @@ impl Daemon for Host {
                     harness,
                     pr_url,
                     expected_head_sha,
+                    review_skills,
                 })
                 .await;
         }
@@ -2271,6 +2292,7 @@ impl Daemon for Host {
                 folder,
                 harness: flow_harness,
                 review,
+                review_skills: parsed_review_skills,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -3939,6 +3961,7 @@ mod tests {
                     mode: api::FlowMode::Interactive.into(),
                     harness: api::Harness::ClaudeCode.into(),
                     entry: Some(api::start_flow_request::Entry::PullRequest(())),
+                    review_skills: None,
                 }))
                 .await
                 .unwrap_err();

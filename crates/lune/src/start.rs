@@ -88,15 +88,21 @@ impl Mode {
         flow: Option<String>,
         mode: FlowMode,
         harness: Option<StartHarness>,
+        skills: Option<&str>,
     ) -> Result<Mode, String> {
         let harness = match harness {
             Some(named) => FlowHarness::of(named.into_harness())?,
             None => flow::picked()?,
         };
+        let skills = match skills {
+            Some(raw) => flow::PickedSkills::Selected(flow::parse_cli_skills(raw)?),
+            None => flow::PickedSkills::Default,
+        };
         Ok(Mode::Ship(ShipOptions {
             flow,
             mode,
             harness,
+            skills,
         }))
     }
 }
@@ -106,6 +112,7 @@ pub struct ShipOptions {
     flow: Option<String>,
     mode: FlowMode,
     harness: FlowHarness,
+    skills: flow::PickedSkills,
 }
 
 mod typed_link {
@@ -225,6 +232,7 @@ enum LinkedPlan<'a> {
     Review {
         link: PullLink,
         harness: FlowHarness,
+        skills: flow::PickedSkills,
     },
 }
 
@@ -259,6 +267,7 @@ enum ResolvedLink<'a> {
     Review {
         link: PullLink,
         harness: FlowHarness,
+        skills: flow::PickedSkills,
     },
 }
 
@@ -274,7 +283,15 @@ impl<'a> ResolvedLink<'a> {
             }
             LinkedPlan::OpenPull(link) => Ok(ResolvedLink::OpenPull(link)),
             LinkedPlan::Ship { link, options } => Ok(ResolvedLink::Ship { link, options }),
-            LinkedPlan::Review { link, harness } => Ok(ResolvedLink::Review { link, harness }),
+            LinkedPlan::Review {
+                link,
+                harness,
+                skills,
+            } => Ok(ResolvedLink::Review {
+                link,
+                harness,
+                skills,
+            }),
         }
     }
 
@@ -448,8 +465,13 @@ pub fn run(what: &str, how: &Mode, path: &Path) -> ExitCode {
     finish_started(started(what, how, path), path)
 }
 
-pub fn review(link: &str, harness: Option<StepHarness>, path: &Path) -> ExitCode {
-    finish_started(started_review(link, harness, path), path)
+pub fn review(
+    link: &str,
+    harness: Option<StepHarness>,
+    skills: Option<&str>,
+    path: &Path,
+) -> ExitCode {
+    finish_started(started_review(link, harness, skills, path), path)
 }
 
 fn finish_started(result: Result<Started, String>, path: &Path) -> ExitCode {
@@ -497,6 +519,7 @@ fn finish_started(result: Result<Started, String>, path: &Path) -> ExitCode {
 fn started_review(
     link: &str,
     harness: Option<StepHarness>,
+    skills: Option<&str>,
     path: &Path,
 ) -> Result<Started, String> {
     let trimmed = link.trim();
@@ -514,6 +537,16 @@ fn started_review(
         Some(named) => named.flow(),
         None => flow::picked()?,
     };
+    let skills = match skills {
+        Some(raw) => {
+            let parsed = flow::parse_cli_skills(raw)?;
+            if parsed.is_empty() {
+                return Err("review flow requires at least one skill".to_owned());
+            }
+            flow::PickedSkills::Selected(parsed)
+        }
+        None => flow::PickedSkills::Default,
+    };
     let cwd = env::current_dir().map_err(|error| format!("no directory to start from: {error}"))?;
     let cwd = worktrees::real(&cwd)?;
     assert!(
@@ -527,6 +560,7 @@ fn started_review(
         LinkedPlan::Review {
             link: pull,
             harness,
+            skills,
         },
     )
 }
@@ -627,6 +661,7 @@ fn start_ship_flow(
         options.harness,
         options.flow.clone(),
         prompt,
+        &options.skills,
     ) {
         Ok(_) => Left::Done,
         Err(why) => Left::Unfinished(format!("no flow started on {label}: {why}")),
@@ -691,7 +726,11 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
                 start_ship_flow(path, worktree, options, prompt, &tab)
             }
         }
-        ResolvedLink::Review { link, harness } => {
+        ResolvedLink::Review {
+            link,
+            harness,
+            skills,
+        } => {
             if let Some(off) = off {
                 Left::Unfinished(format!(
                     "{} is {off}, so no review starts there",
@@ -699,8 +738,14 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
                 ))
             } else {
                 let pr = link.pull_page();
-                match flow::start_review_on(path, worktree, *harness, &pr, ready.head_sha.as_ref())
-                {
+                match flow::start_review_on(
+                    path,
+                    worktree,
+                    *harness,
+                    &pr,
+                    ready.head_sha.as_ref(),
+                    skills,
+                ) {
                     Ok(_) => Left::Done,
                     Err(why) => Left::Unfinished(format!("no review started on {tab}: {why}")),
                 }
@@ -859,15 +904,16 @@ mod tests {
     #[test]
     fn mode_and_target_validate_harness_rules() {
         assert_eq!(
-            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Agy)),
+            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Agy), None),
             Ok(Mode::Ship(ShipOptions {
                 flow: None,
                 mode: FlowMode::Unattended,
                 harness: FlowHarness::Antigravity,
+                skills: flow::PickedSkills::Default,
             }))
         );
         let codex_ship =
-            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Codex)).unwrap_err();
+            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Codex), None).unwrap_err();
         assert!(
             codex_ship.starts_with("no flow runs on codex: "),
             "{codex_ship}"
@@ -947,7 +993,7 @@ mod tests {
             Ok(LinkedPlan::OpenPull(typed_pull))
         );
 
-        let ship = Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Pi)).unwrap();
+        let ship = Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Pi), None).unwrap();
         let Mode::Ship(ref ship_options) = ship else {
             panic!("expected Mode::Ship");
         };

@@ -43,11 +43,11 @@ gh pr view          # the pull request of the branch you run on
 ```sh
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] <folder|branch|'#issue'|issue or PR link>
-lune review [--harness <claude|pi|agy>] <PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
+lune review [--harness <claude|pi|agy>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -65,11 +65,13 @@ lune info
 - `start` starts a worktree, with an agent on an issue (or a worktree flow with
   `--ship`), and takes the user there: see [Start a worktree](#start-a-worktree).
 - `review` opens a pull request's worktree synced to its head, takes the user
-  there, and runs `/make-illegal-states-unrepresentable`,
-  `/thermo-nuclear-review`, and a `/my-voice` triage pass unattended, saving
-  `illegal-states.md`, `thermo-nuclear.md`, `findings.md`, and `review.json`
+  there, and runs one audit step per picked skill (defaulting to
+  `/make-illegal-states-unrepresentable` and `/thermo-nuclear-review`, or a
+  comma-separated list via `--skills`) followed by a `/my-voice` triage pass
+  unattended, saving `audit-<skill>.md`, `findings.md`, and `review.json`
   under lune's state directory (`reviews/<owner>/<repo>/<number>/<head sha>/`).
-  It never edits the worktree, commits, pushes, or posts to GitHub.
+  It refuses an empty `--skills` list and never edits the worktree, commits,
+  pushes, or posts to GitHub.
 - `review --ack <PR link>` reads the pull request's current head commit from
   GitHub (`gh pr view --json headRefOid`), warns if this worktree is checked out
   on a different commit, asks for `ACK` or `utACK` plus an optional note and
@@ -84,7 +86,9 @@ lune info
   **Review => Post comments** (`r c`) does the same on a worktree whose branch
   has an open PR and lets you yank the review link.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
-  CI fixes, rebases, and PR merge). Without an action it prints the flow on the
+  CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
+  (or `start --ship`) to replace the flow's review skills for that run only
+  (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
   the branch's pull request open. A control the flow does not offer at that moment (its `controls:` line) is

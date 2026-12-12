@@ -11,17 +11,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
-    MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
-    ReviewAuditOutcomes, ReviewContext, ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
-    StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
+    MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome, ReviewContext,
+    ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StageGateFailure, StepLimits,
+    StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
-    FINDINGS_MAX, ILLEGAL_STATES_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewReport,
-    THERMO_NUCLEAR_FILE,
+    FINDINGS_MAX, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE, REVIEW_JSON_BYTES_MAX,
+    REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewReport,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, State};
 use lune_protocol::said::Said;
@@ -743,7 +742,7 @@ fn prepare_triage_stage(
     harness: FlowHarness,
     review: &ReviewContext,
     review_dir: &Path,
-    inputs: ReviewAuditOutcomes,
+    audits: &[(ReviewArtifact, AuditOutcome)],
 ) -> Result<String, String> {
     let context = fetch_review_context(dir, review);
     let curated = review_store::read_curated_findings(review_dir)?;
@@ -754,7 +753,7 @@ fn prepare_triage_stage(
         harness,
         review,
         review_dir,
-        inputs,
+        audits,
         !curated.is_empty(),
     ))
 }
@@ -1004,12 +1003,14 @@ fn render_triage_prompt(
     harness: FlowHarness,
     review: &ReviewContext,
     review_dir: &Path,
-    inputs: ReviewAuditOutcomes,
+    audits: &[(ReviewArtifact, AuditOutcome)],
     has_curated: bool,
 ) -> String {
+    assert!(
+        !audits.is_empty(),
+        "triage always follows at least one audit"
+    );
     let my_voice = spelled_skill(harness, "my-voice");
-    let illegal_path = review_dir.join(ILLEGAL_STATES_FILE);
-    let thermo_path = review_dir.join(THERMO_NUCLEAR_FILE);
     let context_path = review_dir.join(CONTEXT_FILE);
     let findings_path = review_dir.join(FINDINGS_INCOMING_FILE);
     let json_path = review_dir.join(REVIEW_INCOMING_JSON_FILE);
@@ -1034,18 +1035,16 @@ fn render_triage_prompt(
         "- PR context (title, description, closing issues, comments, inline threads, pinned diff): {}",
         context_path.display()
     );
-    let _ = writeln!(
-        prompt,
-        "- illegal-states findings: {} ({})",
-        illegal_path.display(),
-        audit_outcome_label(inputs.illegal_states, illegal_path.is_file())
-    );
-    let _ = writeln!(
-        prompt,
-        "- thermo-nuclear findings: {} ({})",
-        thermo_path.display(),
-        audit_outcome_label(inputs.thermo_nuclear, thermo_path.is_file())
-    );
+    for (artifact, outcome) in audits {
+        let audit_path = review_dir.join(artifact.file_name());
+        let _ = writeln!(
+            prompt,
+            "- {} findings: {} ({})",
+            artifact.skill_name(),
+            audit_path.display(),
+            audit_outcome_label(*outcome, audit_path.is_file())
+        );
+    }
     prompt.push('\n');
 
     let _ = writeln!(prompt, "## Output files to write");
@@ -1053,25 +1052,58 @@ fn render_triage_prompt(
     let _ = writeln!(prompt, "- Structured JSON: {}", json_path.display());
     prompt.push('\n');
 
-    prompt.push_str(
+    let findings_files_phrase = if audits.len() == 1 {
+        "the findings file above"
+    } else {
+        "all findings files above"
+    };
+    let skill_names_quoted: Vec<String> = audits
+        .iter()
+        .map(|(artifact, _)| format!("`{}`", artifact.skill_name()))
+        .collect();
+    let skill_names_json: Vec<String> = audits
+        .iter()
+        .map(|(artifact, _)| format!("\"{}\"", artifact.skill_name()))
+        .collect();
+    let example_skill = audits[0].0.skill_name();
+
+    let _ = write!(
+        prompt,
         "## Instructions\n\
-         Read the PR context file and both findings files above, and evaluate every finding against \
+         Read the PR context file and {findings_files_phrase}, and evaluate every finding against \
          what this PR sets out to do (its title, description, closing issue(s), diff, and existing \
          review threads).\n\n\
          Tag each finding with exactly one of:\n\
          - `comment`: in scope for this PR and worth saying. Draft the inline comment in `/my-voice` \
            (short, lowercase, mostly a question pointing at the fix, anchored to a diff hunk line on `RIGHT` or `LEFT`).\n\
-         - `follow-up`: real, but outside what this PR sets out to do (the illegal-states skill often \
-           proposes these). Write a one-line follow-up suggestion, not a review comment.\n\
-         - `drop`: wrong, already raised by someone else on the PR, or noise. Write one line on why.\n\n",
+         - `follow-up`: real, but outside what this PR sets out to do. Write a one-line follow-up \
+           suggestion, not a review comment.\n\
+         - `drop`: wrong, already raised by someone else on the PR, or noise. Write one line on why.\n\n"
     );
+
+    let skill_rule_md = if audits.len() == 1 {
+        format!("skill ({})", skill_names_quoted[0])
+    } else {
+        format!(
+            "skill ({}, or a comma-separated list when multiple audits raised the same finding)",
+            skill_names_quoted.join(", ")
+        )
+    };
+    let skill_rule_json = if audits.len() == 1 {
+        format!("`skill` must be `{}`.", skill_names_json[0])
+    } else {
+        format!(
+            "`skill` must name the skill that raised the finding ({}), or a comma-separated list of those skill names when multiple audits raised the same finding.",
+            skill_names_json.join(", ")
+        )
+    };
 
     let _ = writeln!(
         prompt,
         "1. Write `{}` for human reading: start with a few lines on what the PR does, then list \
-         every finding with its `path:line`, one-line summary, skill (`illegal-states`, \
-         `thermo-nuclear`, or `both`), tag (`comment`, `follow-up`, or `drop`), and its draft \
-         comment / one-line follow-up suggestion / one-line drop reason.",
+         every finding with its `path:line`, one-line summary, {skill_rule_md}, tag (`comment`, \
+         `follow-up`, or `drop`), and its draft comment / one-line follow-up suggestion / one-line \
+         drop reason.",
         findings_path.display()
     );
     let _ = writeln!(
@@ -1089,7 +1121,7 @@ fn render_triage_prompt(
              {{\n\
                \"id\": \"f1\",\n\
                \"tag\": \"comment\",\n\
-               \"skill\": \"thermo-nuclear\",\n\
+               \"skill\": \"{example_skill}\",\n\
                \"path\": \"relative/path/to/file.rs\",\n\
                \"line\": 42,\n\
                \"side\": \"RIGHT\",\n\
@@ -1103,7 +1135,7 @@ fn render_triage_prompt(
          - `head_sha` must be exactly `{}`.\n\
          - `id` must be unique and non-empty (e.g. `f1`, `f2`, ...).\n\
          - `tag` must be `\"comment\"`, `\"follow-up\"`, or `\"drop\"`.\n\
-         - `skill` must be `\"illegal-states\"`, `\"thermo-nuclear\"`, or `\"both\"`.\n\
+         - {skill_rule_json}\n\
          - `path` must be a relative POSIX path from the repo root (no leading `/`, no `..`).\n\
          - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
          - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
@@ -1136,7 +1168,7 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn clear_review_artifact(review_dir: &Path, artifact: ReviewArtifact) -> Result<(), String> {
+pub fn clear_review_artifact(review_dir: &Path, artifact: &ReviewArtifact) -> Result<(), String> {
     assert!(!review_dir.as_os_str().is_empty());
     remove_if_exists(&review_dir.join(artifact.file_name()))
 }
@@ -1152,7 +1184,7 @@ fn lock_review_dir_for_flow(review_dir: &Path) -> Result<File, String> {
 
 pub fn prepare_fresh_review_stage(
     review_dir: &Path,
-    stage: ReviewStage,
+    stage: &ReviewStage,
     review: &ReviewContext,
 ) -> Result<(), String> {
     assert!(!review_dir.as_os_str().is_empty());
@@ -1262,7 +1294,7 @@ pub fn check_review_audit(
     dir: &Dir,
     expected_head: &GitOid,
     review_dir: &Path,
-    artifact: ReviewArtifact,
+    artifact: &ReviewArtifact,
     text_outs: &[PathBuf],
 ) -> Result<(), StageGateFailure> {
     assert!(!review_dir.as_os_str().is_empty());
@@ -1864,8 +1896,8 @@ pub fn review_stage_prompt(
     harness: FlowHarness,
     review: &ReviewContext,
     review_dir: &Path,
-    stage: ReviewStage,
-    inputs: ReviewAuditOutcomes,
+    stage: &ReviewStage,
+    audits: &[(ReviewArtifact, AuditOutcome)],
 ) -> Result<String, String> {
     match stage {
         ReviewStage::Audit(output_file) => {
@@ -1887,7 +1919,7 @@ pub fn review_stage_prompt(
                 target.display()
             ))
         }
-        ReviewStage::Triage => prepare_triage_stage(dir, harness, review, review_dir, inputs),
+        ReviewStage::Triage => prepare_triage_stage(dir, harness, review, review_dir, audits),
     }
 }
 
@@ -2843,6 +2875,10 @@ mod tests {
         (dir, head)
     }
 
+    fn test_artifact(skill: &str) -> ReviewArtifact {
+        ReviewArtifact::new(SkillName::parse(skill).unwrap())
+    }
+
     #[test]
     fn check_review_audit_prefers_written_file_combines_text_and_rejects_worktree_edits() {
         let dir = tempfile::tempdir().unwrap();
@@ -2851,16 +2887,11 @@ mod tests {
         std::fs::create_dir_all(&review_dir).unwrap();
         let fallback1 = dir.path().join("text-1.md");
         let fallback2 = dir.path().join("text-2.md");
+        let illegal = test_artifact("make-illegal-states-unrepresentable");
+        let thermo = test_artifact("thermo-nuclear-review");
 
         assert!(
-            check_review_audit(
-                &worktree,
-                &head,
-                &review_dir,
-                ReviewArtifact::IllegalStates,
-                &[]
-            )
-            .is_err(),
+            check_review_audit(&worktree, &head, &review_dir, &illegal, &[]).is_err(),
             "missing file and no fallback fails"
         );
 
@@ -2871,17 +2902,17 @@ mod tests {
                 &worktree,
                 &head,
                 &review_dir,
-                ReviewArtifact::IllegalStates,
+                &illegal,
                 &[fallback1.clone(), fallback2.clone()]
             ),
             Ok(())
         );
         assert_eq!(
-            std::fs::read_to_string(review_dir.join(ILLEGAL_STATES_FILE)).unwrap(),
+            std::fs::read_to_string(review_dir.join(illegal.file_name())).unwrap(),
             "# Findings\n- src/lib.rs:10 bug\n- src/lib.rs:20 second\n"
         );
 
-        fs::remove_file(review_dir.join(ILLEGAL_STATES_FILE)).unwrap();
+        fs::remove_file(review_dir.join(illegal.file_name())).unwrap();
         let half = MARKDOWN_BYTES_MAX / 2;
         std::fs::write(&fallback1, "a".repeat(half)).unwrap();
         std::fs::write(&fallback2, "b".repeat(MARKDOWN_BYTES_MAX - half)).unwrap();
@@ -2889,7 +2920,7 @@ mod tests {
             &worktree,
             &head,
             &review_dir,
-            ReviewArtifact::IllegalStates,
+            &illegal,
             &[fallback1.clone(), fallback2],
         )
         .unwrap_err();
@@ -2898,7 +2929,7 @@ mod tests {
             "joining two chunks totaling MARKDOWN_BYTES_MAX with a newline must fail, not panic: {over_err:?}"
         );
 
-        let direct = review_dir.join(THERMO_NUCLEAR_FILE);
+        let direct = review_dir.join(thermo.file_name());
         std::fs::write(&direct, "# Direct report\n").unwrap();
         std::fs::write(&fallback1, "# Fallback text\n").unwrap();
         assert_eq!(
@@ -2906,7 +2937,7 @@ mod tests {
                 &worktree,
                 &head,
                 &review_dir,
-                ReviewArtifact::ThermoNuclear,
+                &thermo,
                 std::slice::from_ref(&fallback1)
             ),
             Ok(())
@@ -2918,14 +2949,8 @@ mod tests {
         );
 
         fs::write(worktree.as_path().join("dirty.rs"), "pub fn oops() {}\n").unwrap();
-        let dirty_err = check_review_audit(
-            &worktree,
-            &head,
-            &review_dir,
-            ReviewArtifact::ThermoNuclear,
-            &[],
-        )
-        .unwrap_err();
+        let dirty_err =
+            check_review_audit(&worktree, &head, &review_dir, &thermo, &[]).unwrap_err();
         assert!(
             matches!(dirty_err, StageGateFailure::Failed(ref why) if why.contains("uncommitted changes")),
             "worktree edits during an audit step must fail the gate: {dirty_err:?}"
@@ -2933,14 +2958,8 @@ mod tests {
         fs::remove_file(worktree.as_path().join("dirty.rs")).unwrap();
 
         let other_head = GitOid::parse(&"b".repeat(40)).unwrap();
-        let moved_err = check_review_audit(
-            &worktree,
-            &other_head,
-            &review_dir,
-            ReviewArtifact::ThermoNuclear,
-            &[],
-        )
-        .unwrap_err();
+        let moved_err =
+            check_review_audit(&worktree, &other_head, &review_dir, &thermo, &[]).unwrap_err();
         assert!(
             matches!(moved_err, StageGateFailure::Failed(ref why) if why.contains("moved HEAD")),
             "{moved_err:?}"
@@ -2980,7 +2999,7 @@ mod tests {
             r#"{{"head_sha":"{head}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"overflow","body":"checked_add?","posted_url":"https://github.com/acme/widget/pull/42#discussion_r1"}}]}}"#
         );
         std::fs::write(review_dir.join(REVIEW_JSON_FILE), &prior_json).unwrap();
-        prepare_fresh_review_stage(&review_dir, ReviewStage::Triage, &ctx).unwrap();
+        prepare_fresh_review_stage(&review_dir, &ReviewStage::Triage, &ctx).unwrap();
         assert!(
             review_dir.join(REVIEW_JSON_FILE).exists(),
             "live review.json stays intact until staged triage output is committed"
@@ -2988,7 +3007,7 @@ mod tests {
         assert!(!review_dir.join(FINDINGS_INCOMING_FILE).exists());
         assert!(!review_dir.join(REVIEW_INCOMING_JSON_FILE).exists());
 
-        prepare_fresh_review_stage(&review_dir, ReviewStage::Triage, &ctx).unwrap();
+        prepare_fresh_review_stage(&review_dir, &ReviewStage::Triage, &ctx).unwrap();
         std::fs::write(review_dir.join(FINDINGS_INCOMING_FILE), "# Fresh summary\n").unwrap();
         std::fs::write(review_dir.join(REVIEW_INCOMING_JSON_FILE), &valid).unwrap();
         assert_eq!(check_review_triage(&worktree, &review_dir, &ctx), Ok(()));
@@ -3008,7 +3027,7 @@ mod tests {
         );
         std::fs::write(review_dir.join(REVIEW_JSON_FILE), &with_pending).unwrap();
         assert!(
-            prepare_fresh_review_stage(&review_dir, ReviewStage::Triage, &ctx).is_err(),
+            prepare_fresh_review_stage(&review_dir, &ReviewStage::Triage, &ctx).is_err(),
             "prepare_fresh_review_stage refuses to overwrite pending_post"
         );
         std::fs::write(review_dir.join(FINDINGS_INCOMING_FILE), "# Fresh summary\n").unwrap();
@@ -3041,16 +3060,10 @@ mod tests {
         std::fs::write(&outside, "secret").unwrap();
         let review_dir = dir.path().join("review");
         std::fs::create_dir_all(&review_dir).unwrap();
-        std::os::unix::fs::symlink(&outside, review_dir.join(ILLEGAL_STATES_FILE)).unwrap();
+        let illegal = test_artifact("make-illegal-states-unrepresentable");
+        std::os::unix::fs::symlink(&outside, review_dir.join(illegal.file_name())).unwrap();
 
-        let err = check_review_audit(
-            &worktree,
-            &head,
-            &review_dir,
-            ReviewArtifact::IllegalStates,
-            &[],
-        )
-        .unwrap_err();
+        let err = check_review_audit(&worktree, &head, &review_dir, &illegal, &[]).unwrap_err();
         assert!(
             matches!(err, StageGateFailure::Failed(ref why) if why.contains("symlink")),
             "expected symlink refusal, got {err:?}"
@@ -3169,22 +3182,27 @@ mod tests {
         );
         assert!(context_md.contains("GitHub PR head moved"), "{context_md}");
 
-        let inputs = ReviewAuditOutcomes {
-            illegal_states: AuditOutcome::Produced,
-            thermo_nuclear: AuditOutcome::Skipped,
-        };
+        let illegal = test_artifact("make-illegal-states-unrepresentable");
+        let thermo = test_artifact("thermo-nuclear-review");
+        let audits = vec![
+            (illegal.clone(), AuditOutcome::Produced),
+            (thermo.clone(), AuditOutcome::Skipped),
+        ];
         let review_dir = Path::new(
             "/state/lune/reviews/acme/widget/42/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         );
         let prompt =
-            render_triage_prompt(FlowHarness::ClaudeCode, &review, review_dir, inputs, false);
+            render_triage_prompt(FlowHarness::ClaudeCode, &review, review_dir, &audits, false);
         assert!(
             prompt.len() <= TRIAGE_PROMPT_ARGV_BYTES_MAX,
             "compact triage prompt must stay well under Linux MAX_ARG_STRLEN: {}",
             prompt.len()
         );
         assert!(prompt.contains("context.md"), "{prompt}");
-        assert!(prompt.contains("thermo-nuclear.md (not present (step skipped))"));
+        assert!(prompt.contains(&format!(
+            "{} (not present (step skipped))",
+            thermo.file_name()
+        )));
     }
 
     #[test]
@@ -3195,15 +3213,20 @@ mod tests {
         let review = ReviewContext::new(pr, head);
         let review_dir = tmp.path().join("review");
         fs::create_dir_all(&review_dir).unwrap();
-        let inputs = ReviewAuditOutcomes::default();
+        let illegal = test_artifact("make-illegal-states-unrepresentable");
+        let thermo = test_artifact("thermo-nuclear-review");
+        let audits = vec![
+            (illegal.clone(), AuditOutcome::Pending),
+            (thermo.clone(), AuditOutcome::Pending),
+        ];
 
         let illegal_prompt = review_stage_prompt(
             &dir,
             FlowHarness::ClaudeCode,
             &review,
             &review_dir,
-            ReviewStage::Audit(ReviewArtifact::IllegalStates),
-            inputs,
+            &ReviewStage::Audit(illegal),
+            &audits,
         )
         .unwrap();
         let thermo_prompt = review_stage_prompt(
@@ -3211,17 +3234,17 @@ mod tests {
             FlowHarness::Antigravity,
             &review,
             &review_dir,
-            ReviewStage::Audit(ReviewArtifact::ThermoNuclear),
-            inputs,
+            &ReviewStage::Audit(thermo.clone()),
+            &audits,
         )
         .unwrap();
         let triage_prompt =
-            render_triage_prompt(FlowHarness::Pi, &review, &review_dir, inputs, false);
+            render_triage_prompt(FlowHarness::Pi, &review, &review_dir, &audits, false);
         let continue_audit = continue_stage_prompt(
             &UnattendedStage::Review {
                 review: review.clone(),
-                stage: ReviewStage::Audit(ReviewArtifact::ThermoNuclear),
-                inputs,
+                stage: ReviewStage::Audit(thermo),
+                audits: audits.clone(),
             },
             Some(&review_dir),
         );
@@ -3229,7 +3252,7 @@ mod tests {
             &UnattendedStage::Review {
                 review,
                 stage: ReviewStage::Triage,
-                inputs,
+                audits,
             },
             Some(&review_dir),
         );
@@ -3284,8 +3307,10 @@ mod tests {
     #[test]
     fn prepare_fresh_review_stage_removes_stale_files() {
         let dir = tempfile::tempdir().unwrap();
-        let illegal = dir.path().join("illegal-states.md");
-        let thermo = dir.path().join("thermo-nuclear.md");
+        let illegal_artifact = test_artifact("make-illegal-states-unrepresentable");
+        let thermo_artifact = test_artifact("thermo-nuclear-review");
+        let illegal = dir.path().join(illegal_artifact.file_name());
+        let thermo = dir.path().join(thermo_artifact.file_name());
         let context = dir.path().join("context.md");
         let findings = dir.path().join("findings.md");
         let review_json = dir.path().join("review.json");
@@ -3302,12 +3327,8 @@ mod tests {
         fs::write(&findings_incoming, "stale incoming findings").unwrap();
         fs::write(&review_incoming, "{}").unwrap();
 
-        prepare_fresh_review_stage(
-            dir.path(),
-            ReviewStage::Audit(ReviewArtifact::IllegalStates),
-            &ctx,
-        )
-        .unwrap();
+        prepare_fresh_review_stage(dir.path(), &ReviewStage::Audit(illegal_artifact), &ctx)
+            .unwrap();
         assert!(!illegal.exists());
         assert!(thermo.exists());
         assert!(context.exists());
@@ -3316,7 +3337,7 @@ mod tests {
         assert!(findings_incoming.exists());
         assert!(review_incoming.exists());
 
-        prepare_fresh_review_stage(dir.path(), ReviewStage::Triage, &ctx).unwrap();
+        prepare_fresh_review_stage(dir.path(), &ReviewStage::Triage, &ctx).unwrap();
         assert!(thermo.exists());
         assert!(!context.exists());
         assert!(findings.exists());

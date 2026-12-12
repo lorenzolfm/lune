@@ -139,6 +139,14 @@ pub enum Command {
                     not run on codex). Applies to this run only"
         )]
         harness: Option<start::StartHarness>,
+        #[arg(
+            long,
+            value_name = "SKILLS",
+            requires = "ship",
+            help = "Comma-separated review skills for `--ship` (replaces the review stage's \
+                    skills for this run only; pass an empty string to skip review)"
+        )]
+        skills: Option<String>,
     },
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
@@ -179,6 +187,14 @@ pub enum Command {
                     lune's menu; codex is not supported). Applies to this run only"
         )]
         harness: Option<crate::step::StepHarness>,
+        #[arg(
+            long,
+            value_name = "SKILLS",
+            conflicts_with_all = ["ack", "post"],
+            help = "Comma-separated review skills to audit before triage (defaults to \
+                    make-illegal-states-unrepresentable,thermo-nuclear-review)"
+        )]
+        skills: Option<String>,
     },
     #[command(
         about = "Hand a task to an agent of another harness, in a view of its own, and say its \
@@ -278,6 +294,13 @@ pub enum Command {
             help = "Agent harness for `lune flow start`: claude, pi, or agy"
         )]
         harness: Option<crate::step::StepHarness>,
+        #[arg(
+            long,
+            value_name = "SKILLS",
+            help = "Comma-separated review skills for `lune flow start` (replaces the review \
+                    stage's skills for this run only; pass an empty string to skip review)"
+        )]
+        skills: Option<String>,
         #[arg(
             long,
             value_name = "SECS",
@@ -469,6 +492,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             flow,
             interactive,
             harness,
+            skills,
         } => {
             let mode = if *ship {
                 let flow_mode = if *interactive {
@@ -476,9 +500,9 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 } else {
                     lune_domain::flows::FlowMode::Unattended
                 };
-                start::Mode::ship(flow.clone(), flow_mode, *harness)
-            } else if flow.is_some() || *interactive {
-                Err("--flow and --interactive require --ship".to_owned())
+                start::Mode::ship(flow.clone(), flow_mode, *harness, skills.as_deref())
+            } else if flow.is_some() || *interactive || skills.is_some() {
+                Err("--flow, --interactive and --skills require --ship".to_owned())
             } else {
                 Ok(start::Mode::open(*harness))
             };
@@ -495,13 +519,14 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             link,
             post,
             harness,
+            skills,
         } => {
             if *ack {
                 review_cli::run(link)
             } else if *post {
                 review_post_cli::run(link.url())
             } else {
-                start::review(link.url(), *harness, folder)
+                start::review(link.url(), *harness, skills.as_deref(), folder)
             }
         }
         Command::Ask {
@@ -528,6 +553,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             flow,
             interactive,
             harness,
+            skills,
             timeout_secs,
             idle_secs,
         } => flow::run(
@@ -539,6 +565,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 flow: flow.clone(),
                 interactive: *interactive,
                 harness: *harness,
+                skills: skills.clone(),
                 timeout_secs: *timeout_secs,
                 idle_secs: *idle_secs,
             },

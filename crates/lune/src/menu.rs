@@ -31,7 +31,7 @@ use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
 use crate::flash;
-use crate::flow::FlowStart;
+use crate::flow::{FlowStart, PickedSkills};
 use crate::fuzzy::SingleLine;
 use crate::icons;
 use crate::issue::Repository;
@@ -401,12 +401,18 @@ pub enum Pull {
     Ship,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pulls {
     Worktree,
     Agent(Harness),
-    Review(FlowHarness),
-    Ship(FlowHarness),
+    Review {
+        harness: FlowHarness,
+        skills: PickedSkills,
+    },
+    Ship {
+        harness: FlowHarness,
+        skills: PickedSkills,
+    },
 }
 
 impl Pulls {
@@ -414,25 +420,41 @@ impl Pulls {
         match pull {
             Pull::Worktree => Ok(Pulls::Worktree),
             Pull::Agent => Ok(Pulls::Agent(agent)),
-            Pull::Review => FlowHarness::of(agent).map(Pulls::Review),
-            Pull::Ship => FlowHarness::of(agent).map(Pulls::Ship),
+            Pull::Review => FlowHarness::of(agent).map(|harness| Pulls::Review {
+                harness,
+                skills: PickedSkills::Default,
+            }),
+            Pull::Ship => FlowHarness::of(agent).map(|harness| Pulls::Ship {
+                harness,
+                skills: PickedSkills::Default,
+            }),
         }
     }
 
-    const fn pull(self) -> Pull {
+    #[must_use]
+    pub fn ship(harness: FlowHarness, skills: PickedSkills) -> Pulls {
+        Pulls::Ship { harness, skills }
+    }
+
+    #[must_use]
+    pub fn review(harness: FlowHarness, skills: PickedSkills) -> Pulls {
+        Pulls::Review { harness, skills }
+    }
+
+    const fn pull(&self) -> Pull {
         match self {
             Pulls::Worktree => Pull::Worktree,
             Pulls::Agent(_) => Pull::Agent,
-            Pulls::Review(_) => Pull::Review,
-            Pulls::Ship(_) => Pull::Ship,
+            Pulls::Review { .. } => Pull::Review,
+            Pulls::Ship { .. } => Pull::Ship,
         }
     }
 
-    const fn agent(self) -> Option<Harness> {
+    const fn agent(&self) -> Option<Harness> {
         match self {
             Pulls::Worktree => None,
-            Pulls::Agent(agent) => Some(agent),
-            Pulls::Review(flow) | Pulls::Ship(flow) => Some(flow.harness()),
+            Pulls::Agent(agent) => Some(*agent),
+            Pulls::Review { harness, .. } | Pulls::Ship { harness, .. } => Some(harness.harness()),
         }
     }
 }
@@ -1016,6 +1038,7 @@ impl Typing {
                             start: FlowStart::Ship {
                                 mode,
                                 prompt: Some(prompt.to_owned()),
+                                skills: PickedSkills::Default,
                             },
                             go: None,
                         }),
@@ -1448,6 +1471,11 @@ pub enum ChainOffer {
         dir: Dir,
         ask: skills::AskId,
     },
+    FlowStartPr {
+        on: Machine,
+        worktree: WorktreeId,
+        mode: FlowMode,
+    },
     Close {
         on: Machine,
         session: Listed,
@@ -1785,8 +1813,12 @@ impl Chain {
                     branch,
                 })))
             }
-            Offer::FlowStartPr { .. }
-            | Offer::FlowControl(..)
+            Offer::FlowStartPr { worktree, mode } => ChainOffer::FlowStartPr {
+                on: on.clone(),
+                worktree: *worktree,
+                mode: *mode,
+            },
+            Offer::FlowControl(..)
             | Offer::Skill(..)
             | Offer::OpenTerminal(..)
             | Offer::NewAgent(_)
@@ -4003,7 +4035,11 @@ impl InteractiveMenu {
                     on: context.machine().clone(),
                     worktree,
                     harness,
-                    start: FlowStart::Ship { mode, prompt: None },
+                    start: FlowStart::Ship {
+                        mode,
+                        prompt: None,
+                        skills: PickedSkills::Default,
+                    },
                     go: None,
                 }),
                 Err(why) => wrong(format!("ship: {why}")),
@@ -5147,17 +5183,17 @@ impl PullingMenu {
                 skills_asked: None,
             }));
         }
-        let at = match (at, watched, pulls) {
+        let at = match (at, watched, &pulls) {
             (
                 At::There(_),
                 Watched::Behind,
-                Pulls::Agent(_) | Pulls::Review(_) | Pulls::Ship(_),
+                Pulls::Agent(_) | Pulls::Review { .. } | Pulls::Ship { .. },
             ) => At::Unopened,
             (at, Watched::Shown | Watched::Behind, _) => at,
         };
         let origin = context.origin;
-        let flow_start = match pulls {
-            Pulls::Ship(harness) => {
+        let flow_start = match &pulls {
+            Pulls::Ship { harness, skills } => {
                 let prompt = match &readied {
                     Readied::Link(link) => match link.kind() {
                         Kind::Issue => Some(format!("{TACKLE} {}", link.url())),
@@ -5167,14 +5203,15 @@ impl PullingMenu {
                     Readied::File { real } => Some(format!("{TACKLE} {real}")),
                 };
                 Some((
-                    harness,
+                    *harness,
                     FlowStart::Ship {
                         mode: FlowMode::Unattended,
                         prompt,
+                        skills: skills.clone(),
                     },
                 ))
             }
-            Pulls::Review(harness) => {
+            Pulls::Review { harness, skills } => {
                 let pr = match &readied {
                     Readied::Link(link) => link.pull_page(),
                     Readied::Linear(_) | Readied::File { .. } => None,
@@ -5185,10 +5222,11 @@ impl PullingMenu {
                     )));
                 };
                 Some((
-                    harness,
+                    *harness,
                     FlowStart::Review {
                         pr: Box::new(pr),
                         expected_head: head_sha,
+                        skills: skills.clone(),
                     },
                 ))
             }
@@ -5230,7 +5268,7 @@ impl PullingMenu {
         }
         let argv = match (pulls, &readied) {
             (Pulls::Worktree, _) => None,
-            (Pulls::Review(_) | Pulls::Ship(_), _) => {
+            (Pulls::Review { .. } | Pulls::Ship { .. }, _) => {
                 unreachable!("flow pulls returned early above")
             }
             (Pulls::Agent(agent), Readied::Link(link)) => {
@@ -6319,6 +6357,94 @@ pub fn skill_list(
     assert_ne!(lines.len(), 0);
     assert!(lines.len() <= rows_max);
     (lines, spots)
+}
+
+#[must_use]
+pub fn skill_checklist(
+    search: &Search,
+    checked: &[lune_domain::flows::SkillName],
+    width: usize,
+    rows_max: usize,
+) -> (Vec<Line<'static>>, Spots<Name>) {
+    let mut spots = Spots::default();
+    if rows_max == 0 {
+        return (Vec::new(), spots);
+    }
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let note_line = |note: &str, style: Style| {
+        let inner = width.saturating_sub(1);
+        let note = Line::styled(format!(" {}", sidebar::cut(note, inner)), style);
+        (vec![note], Spots::default())
+    };
+    let matched = match search.listing() {
+        Listing::Finding => return note_line("finding skills…", dim),
+        Listing::Failed(why) => return note_line(why, Style::new().fg(moonlight::RED)),
+        Listing::Empty => return note_line("no skills here", dim),
+        Listing::NoMatch => return note_line("no match", dim),
+        Listing::Matched(matched) => matched,
+    };
+    let selected_index = matched.selected();
+    let start_index = (selected_index + 1).saturating_sub(rows_max);
+    let shown = matched.iter().enumerate().skip(start_index).take(rows_max);
+    let mut lines = Vec::with_capacity(rows_max.min(matched.count()));
+    for (at_index, (skill, hits)) in shown {
+        spots.add(lines.len(), 0..width, skill.name.clone());
+        let is_checked = checked
+            .iter()
+            .any(|picked| picked.as_str() == skill.name.as_str());
+        lines.push(skill_check_line(
+            skill.name.as_str(),
+            &skill.description,
+            hits,
+            is_checked,
+            at_index == selected_index,
+            width,
+        ));
+    }
+    assert_ne!(lines.len(), 0);
+    assert!(lines.len() <= rows_max);
+    (lines, spots)
+}
+
+fn skill_check_line(
+    name: &str,
+    description: &str,
+    hits: &[usize],
+    checked: bool,
+    selected: bool,
+    width: usize,
+) -> Line<'static> {
+    let prefix = if checked { " [x] " } else { " [ ] " };
+    let prefix_style = if checked {
+        Style::new()
+            .fg(moonlight::GREEN)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::DIM)
+    };
+    let inner = width.saturating_sub(prefix.width());
+    let name = sidebar::cut(&format!("/{name}"), inner);
+    let lit = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let mut spans = vec![Span::styled(prefix, prefix_style)];
+    for (at, c) in name.chars().enumerate() {
+        let hit = at > 0 && hits.contains(&(at - 1));
+        spans.push(Span::styled(
+            c.to_string(),
+            if hit { lit } else { Style::new().fg(NAME) },
+        ));
+    }
+    let room = inner.saturating_sub(name.width() + GAP);
+    if room > 0 && !description.is_empty() {
+        spans.push(Span::raw(" ".repeat(GAP)));
+        let dim = Style::new().add_modifier(Modifier::DIM);
+        spans.push(Span::styled(sidebar::cut(description, room), dim));
+    }
+    let line = Line::from(spans);
+    if selected {
+        line.patch_style(Style::new().bg(LIT))
+    } else {
+        line
+    }
 }
 
 fn search_lines(
@@ -9107,6 +9233,7 @@ mod tests {
                 start: FlowStart::Review {
                     pr: Box::new(pr_page.clone()),
                     expected_head: None,
+                    skills: PickedSkills::Default,
                 },
             }
         );
@@ -9129,6 +9256,7 @@ mod tests {
                 start: FlowStart::Review {
                     pr: Box::new(pr_page),
                     expected_head: None,
+                    skills: PickedSkills::Default,
                 },
                 go: Some(place),
             }
@@ -9180,6 +9308,7 @@ mod tests {
                 start: FlowStart::Review {
                     pr: Box::new(pull_request().pull_page().unwrap()),
                     expected_head: None,
+                    skills: PickedSkills::Default,
                 },
             }
         );
@@ -9352,6 +9481,7 @@ mod tests {
                 start: FlowStart::Ship {
                     mode: FlowMode::Unattended,
                     prompt: None,
+                    skills: PickedSkills::Default,
                 },
             }
         );
@@ -9614,6 +9744,7 @@ mod tests {
                 start: FlowStart::Ship {
                     mode: FlowMode::Unattended,
                     prompt: None,
+                    skills: PickedSkills::Default,
                 },
                 go: None,
             }
@@ -9737,7 +9868,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::Review(FlowHarness::Pi),
+                pulls: Pulls::review(FlowHarness::Pi, PickedSkills::Default),
             }
         );
 
@@ -9790,7 +9921,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::Ship(FlowHarness::ClaudeCode),
+                pulls: Pulls::ship(FlowHarness::ClaudeCode, PickedSkills::Default),
             }
         );
     }
@@ -9822,7 +9953,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::Review(FlowHarness::ClaudeCode),
+                pulls: Pulls::review(FlowHarness::ClaudeCode, PickedSkills::Default),
             }
         );
 
@@ -9886,7 +10017,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::Ship(FlowHarness::ClaudeCode),
+                pulls: Pulls::ship(FlowHarness::ClaudeCode, PickedSkills::Default),
             }
         );
     }
@@ -10085,7 +10216,7 @@ mod tests {
             number: MenuId::of(2),
             context: Context::of_machine(Machine::Local, Origin::Sidebar),
             work,
-            pulls: Pulls::Ship(FlowHarness::ClaudeCode),
+            pulls: Pulls::ship(FlowHarness::ClaudeCode, PickedSkills::Default),
         };
         let PulledDid::Opening(
             _,

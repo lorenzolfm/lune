@@ -174,6 +174,7 @@ fn luned_starts_no_flow_on_codex_and_says_why() {
             mode: api::FlowMode::Unattended.into(),
             harness: harness.into(),
             entry: Some(api::start_flow_request::Entry::PullRequest(())),
+            review_skills: None,
         };
         owned.block_on(async move {
             let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();

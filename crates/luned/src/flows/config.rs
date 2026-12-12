@@ -9,7 +9,7 @@ use lune_domain::flows::{
     CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FlowPolicy,
     FlowSpec, InteractiveLandPolicy, MergeMethod, REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills,
     STAGE_SKILLS_MAX, STAGES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName,
-    StageKind, StageSpec, StepIdle, StepTimeout,
+    StageKind, StageSpec, StepIdle, StepTimeout, default_skill_label,
 };
 use serde::Deserialize;
 use toml::Value;
@@ -334,14 +334,6 @@ fn stage_from_shorthand(raw: &str) -> Result<StageSpec, String> {
                 kind: StageKind::ReviewSkill(ReviewSkills::single(skill)),
             })
         }
-    }
-}
-
-fn default_skill_label(skill: &str) -> &str {
-    match skill {
-        "make-illegal-states-unrepresentable" => "illegal-states",
-        "thermo-nuclear-review" => "thermo-nuclear",
-        other => other,
     }
 }
 
