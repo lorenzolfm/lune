@@ -25,7 +25,8 @@ use crate::api::{
     ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
     SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
     StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, WaitingRequest, WaitingResponse,
+    TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest, UnwatchReviewResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -207,6 +208,17 @@ impl Daemon for OverTailnet {
         _: Request<PostReviewCommentsRequest>,
     ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
         Err(unserved("PostReviewComments").into())
+    }
+
+    async fn watch_review(&self, _: Request<WatchReviewRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("WatchReview").into())
+    }
+
+    async fn unwatch_review(
+        &self,
+        _: Request<UnwatchReviewRequest>,
+    ) -> Result<Response<UnwatchReviewResponse>, Status> {
+        Err(unserved("UnwatchReview").into())
     }
 
     async fn list_work(
@@ -667,6 +679,7 @@ mod tests {
             let (core, questions) = mpsc::sync_channel(1);
             let (layouts, laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
+            let (review_watch, _review_watch) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
             let bridges = Arc::default();
             let forwards = Arc::new(crate::forwards::Forwards::new(
@@ -683,6 +696,7 @@ mod tests {
                 bridges,
                 layouts,
                 flows,
+                review_watch,
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
@@ -830,6 +844,20 @@ mod tests {
                     "PostReviewComments",
                     device
                         .post_review_comments(api::PostReviewCommentsRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "WatchReview",
+                    device
+                        .watch_review(api::WatchReviewRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "UnwatchReview",
+                    device
+                        .unwatch_review(api::UnwatchReviewRequest::default())
                         .await
                         .map(drop),
                 ),
@@ -1204,6 +1232,18 @@ mod tests {
             ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn watch_review(
+                &self,
+                _: Request<api::WatchReviewRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn unwatch_review(
+                &self,
+                _: Request<api::UnwatchReviewRequest>,
+            ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn list_work(
                 &self,
                 _: Request<ListWorkRequest>,
@@ -1470,6 +1510,7 @@ mod tests {
                 let (core, _questions) = mpsc::sync_channel(1);
                 let (layouts, _laid) = mpsc::sync_channel(1);
                 let (flows, _flows) = mpsc::sync_channel(1);
+                let (review_watch, _review_watch) = mpsc::sync_channel(1);
                 let forwards = Arc::new(crate::forwards::Forwards::new(
                     Arc::clone(&bridges),
                     core.clone(),
@@ -1484,6 +1525,7 @@ mod tests {
                     bridges: Arc::clone(&bridges),
                     layouts,
                     flows,
+                    review_watch,
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),

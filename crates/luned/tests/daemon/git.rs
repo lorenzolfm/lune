@@ -1527,6 +1527,7 @@ const LISTENED: &str = "--follow --resource https://github.com/owner/repo/pull/7
     com.github.pull_request.check_suite.status.changed.v1,\
     com.github.pull_request.head.changed.v1,\
     com.github.pull_request.merge_conflict.v1,\
+    com.github.pull_request.review.submitted.v1,\
     com.github.pull_request.state.changed.v1 --timeout 3600s";
 
 fn shown_pull(host: &Host, dir: &str) -> Option<lune_protocol::github::PullRequest> {

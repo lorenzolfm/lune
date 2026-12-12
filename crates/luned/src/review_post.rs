@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,8 +12,8 @@ use lune_domain::projects::Dir;
 pub use lune_domain::reviews::ReviewLink;
 use lune_domain::reviews::{
     CommentCounts, DiffSide, FINDINGS_MAX, FindingBody, FindingId, FindingSummary, LineSpan,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReportDigest, ReviewFinding, ReviewPath, ReviewReport,
-    pr_reviews_dir, review_dir,
+    PendingPost, REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReportDigest, ReviewFinding, ReviewPath,
+    ReviewReport, THREAD_REPLIES_MAX, ThreadReply, pr_reviews_dir, review_dir,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, WorkNumber};
 use lune_protocol::status::RefusalScope;
@@ -25,7 +25,7 @@ use tonic::Code;
 use crate::api::{
     InspectReviewPostRequest, InspectReviewPostResponse, On, PostHeadPolicy as ApiPostHeadPolicy,
     PostReviewCommentsRequest, PostReviewCommentsResponse, ReviewDiffSide, ReviewPostCandidate,
-    post_review_comments_response,
+    ReviewReplyCandidate, post_review_comments_response,
 };
 use crate::flows::store;
 use crate::links::Link;
@@ -325,6 +325,15 @@ impl PostCandidates {
         if candidates.is_empty() {
             return Err("candidates must not be empty".to_owned());
         }
+        PostCandidates::from_vec(candidates)
+    }
+
+    #[must_use]
+    pub fn empty() -> PostCandidates {
+        PostCandidates(Vec::new())
+    }
+
+    pub fn from_vec(candidates: Vec<PostCandidate>) -> Result<PostCandidates, String> {
         if candidates.len() > FINDINGS_MAX {
             return Err(format!(
                 "listed {} candidates, exceeding {FINDINGS_MAX}",
@@ -435,12 +444,122 @@ impl Inspection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyCandidate {
+    id: FindingId,
+    comment_id: NonZeroU64,
+    path: Option<ReviewPath>,
+    line: Option<NonZeroU32>,
+    body: FindingBody,
+}
+
+impl ReplyCandidate {
+    #[must_use]
+    pub fn new(
+        id: FindingId,
+        comment_id: NonZeroU64,
+        path: Option<ReviewPath>,
+        line: Option<NonZeroU32>,
+        body: FindingBody,
+    ) -> ReplyCandidate {
+        ReplyCandidate {
+            id,
+            comment_id,
+            path,
+            line,
+            body,
+        }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &FindingId {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn comment_id(&self) -> NonZeroU64 {
+        self.comment_id
+    }
+
+    #[must_use]
+    pub fn path(&self) -> Option<&ReviewPath> {
+        self.path.as_ref()
+    }
+
+    #[must_use]
+    pub const fn line(&self) -> Option<NonZeroU32> {
+        self.line
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &FindingBody {
+        &self.body
+    }
+
+    fn from_postable(reply: &ThreadReply) -> ReplyCandidate {
+        assert!(reply.is_postable());
+        let body = reply
+            .body()
+            .expect("every postable reply has a body")
+            .clone();
+        ReplyCandidate {
+            id: reply.id().clone(),
+            comment_id: reply.comment_id(),
+            path: Some(reply.path().clone()),
+            line: reply.line(),
+            body,
+        }
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> ReviewReplyCandidate {
+        ReviewReplyCandidate {
+            id: self.id.as_str().to_owned(),
+            comment_id: self.comment_id.get(),
+            path: self
+                .path
+                .as_ref()
+                .map(|path| path.as_str().to_owned())
+                .unwrap_or_default(),
+            line: self.line.map(NonZeroU32::get),
+            body: self.body.as_str().to_owned(),
+        }
+    }
+
+    pub fn of_api(raw: &ReviewReplyCandidate) -> Result<ReplyCandidate, String> {
+        let id = FindingId::parse(&raw.id)?;
+        let comment_id = NonZeroU64::new(raw.comment_id)
+            .ok_or_else(|| format!("reply {id}: comment_id must be positive"))?;
+        let path = if raw.path.trim().is_empty() {
+            None
+        } else {
+            Some(ReviewPath::parse(&raw.path).map_err(|why| format!("reply {id}: {why}"))?)
+        };
+        let line = raw
+            .line
+            .map(|line| {
+                NonZeroU32::new(line).ok_or_else(|| format!("reply {id}: line must be positive"))
+            })
+            .transpose()?;
+        let body = FindingBody::parse(&raw.body).map_err(|why| format!("reply {id}: {why}"))?;
+        Ok(ReplyCandidate {
+            id,
+            comment_id,
+            path,
+            line,
+            body,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyToPost {
     page: GitHubPullPage,
     head: HeadState,
     digest: ReportDigest,
     candidates: PostCandidates,
+    replies: Vec<ReplyCandidate>,
     counts: CommentCounts,
+    already_posted_replies: u32,
 }
 
 impl ReadyToPost {
@@ -451,13 +570,31 @@ impl ReadyToPost {
         candidates: PostCandidates,
         counts: CommentCounts,
     ) -> Result<ReadyToPost, String> {
+        ReadyToPost::with_replies(page, head, digest, candidates, Vec::new(), counts, 0)
+    }
+
+    pub fn with_replies(
+        page: GitHubPullPage,
+        head: HeadState,
+        digest: ReportDigest,
+        candidates: PostCandidates,
+        replies: Vec<ReplyCandidate>,
+        counts: CommentCounts,
+        already_posted_replies: u32,
+    ) -> Result<ReadyToPost, String> {
         validate_comment_totals(candidates.len(), counts)?;
+        validate_reply_totals(&replies, already_posted_replies)?;
+        if candidates.is_empty() && replies.is_empty() {
+            return Err("candidates and replies must not both be empty".to_owned());
+        }
         Ok(ReadyToPost {
             page,
             head,
             digest,
             candidates,
+            replies,
             counts,
+            already_posted_replies,
         })
     }
 
@@ -497,8 +634,23 @@ impl ReadyToPost {
     }
 
     #[must_use]
+    pub fn replies(&self) -> &[ReplyCandidate] {
+        &self.replies
+    }
+
+    #[must_use]
     pub const fn counts(&self) -> CommentCounts {
         self.counts
+    }
+
+    #[must_use]
+    pub const fn already_posted_replies(&self) -> u32 {
+        self.already_posted_replies
+    }
+
+    #[must_use]
+    pub fn total_items(&self) -> usize {
+        self.candidates.len() + self.replies.len()
     }
 
     #[must_use]
@@ -532,6 +684,7 @@ pub enum InspectedReviewPost {
         head: HeadState,
         digest: ReportDigest,
         counts: CommentCounts,
+        already_posted_replies: u32,
     },
     Ready(ReadyToPost),
 }
@@ -576,6 +729,7 @@ impl InspectedReviewPost {
                 head,
                 digest,
                 counts,
+                already_posted_replies,
                 ..
             } => InspectReviewPostResponse {
                 reviewed_head: head.reviewed_head().to_string(),
@@ -584,6 +738,8 @@ impl InspectedReviewPost {
                 already_posted_count: counts.already_posted,
                 skipped_count: counts.skipped,
                 report_digest: digest.to_string(),
+                replies: Vec::new(),
+                already_posted_replies_count: already_posted_replies,
             },
             InspectedReviewPost::Ready(ready) => InspectReviewPostResponse {
                 reviewed_head: ready.reviewed_head().to_string(),
@@ -592,6 +748,8 @@ impl InspectedReviewPost {
                 already_posted_count: ready.counts.already_posted,
                 skipped_count: ready.counts.skipped,
                 report_digest: ready.digest.to_string(),
+                replies: ready.replies.iter().map(ReplyCandidate::to_api).collect(),
+                already_posted_replies_count: ready.already_posted_replies,
             },
         }
     }
@@ -611,21 +769,36 @@ impl InspectedReviewPost {
             already_posted: response.already_posted_count,
             skipped: response.skipped_count,
         };
+        let already_posted_replies = response.already_posted_replies_count;
         validate_comment_totals(response.candidates.len(), counts)?;
-        if response.candidates.is_empty() {
+        let mut decoded_replies = Vec::with_capacity(response.replies.len());
+        for raw in &response.replies {
+            decoded_replies.push(ReplyCandidate::of_api(raw)?);
+        }
+        validate_reply_totals(&decoded_replies, already_posted_replies)?;
+        if response.candidates.is_empty() && decoded_replies.is_empty() {
             return Ok(InspectedReviewPost::NothingToPost {
                 page,
                 head,
                 digest,
                 counts,
+                already_posted_replies,
             });
         }
         let mut decoded = Vec::with_capacity(response.candidates.len());
         for raw in &response.candidates {
             decoded.push(PostCandidate::of_api(raw)?);
         }
-        let candidates = PostCandidates::new(decoded).map_err(|why| format!("luned {why}"))?;
-        let ready = ReadyToPost::new(page, head, digest, candidates, counts)?;
+        let candidates = PostCandidates::from_vec(decoded).map_err(|why| format!("luned {why}"))?;
+        let ready = ReadyToPost::with_replies(
+            page,
+            head,
+            digest,
+            candidates,
+            decoded_replies,
+            counts,
+            already_posted_replies,
+        )?;
         Ok(InspectedReviewPost::Ready(ready))
     }
 }
@@ -646,6 +819,43 @@ fn validate_comment_totals(candidates_len: usize, counts: CommentCounts) -> Resu
     if total_comments > FINDINGS_MAX {
         return Err(format!(
             "luned reported {total_comments} comment findings, exceeding {FINDINGS_MAX}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_reply_totals(
+    replies: &[ReplyCandidate],
+    already_posted_replies: u32,
+) -> Result<(), String> {
+    if replies.len() > THREAD_REPLIES_MAX {
+        return Err(format!(
+            "luned listed {} replies, exceeding {THREAD_REPLIES_MAX}",
+            replies.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut seen_comments = BTreeSet::new();
+    for reply in replies {
+        if !seen.insert(reply.id().as_str()) {
+            return Err(format!(
+                "luned duplicate reply id {:?}",
+                reply.id().as_str()
+            ));
+        }
+        if !seen_comments.insert(reply.comment_id()) {
+            return Err(format!(
+                "luned duplicate reply comment_id {}",
+                reply.comment_id()
+            ));
+        }
+    }
+    let already = usize::try_from(already_posted_replies)
+        .map_err(|_| "already_posted_replies_count out of range".to_owned())?;
+    let total = replies.len().saturating_add(already);
+    if total > THREAD_REPLIES_MAX {
+        return Err(format!(
+            "luned reported {total} thread replies, exceeding {THREAD_REPLIES_MAX}"
         ));
     }
     Ok(())
@@ -681,6 +891,11 @@ impl Submission {
     #[must_use]
     pub fn page(&self) -> &GitHubPullPage {
         &self.page
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> Option<&Dir> {
+        self.dir.as_ref()
     }
 
     #[must_use]
@@ -750,11 +965,12 @@ impl PostedCount {
     pub fn of(count: u32) -> Result<PostedCount, String> {
         let non_zero =
             NonZeroU32::new(count).ok_or_else(|| "luned reported 0 posted comments".to_owned())?;
-        if usize::try_from(count).is_ok_and(|n| n <= FINDINGS_MAX) {
+        if usize::try_from(count).is_ok_and(|n| n <= FINDINGS_MAX + THREAD_REPLIES_MAX) {
             Ok(PostedCount(non_zero))
         } else {
             Err(format!(
-                "luned reported {count} posted comments, exceeding {FINDINGS_MAX}"
+                "luned reported {count} posted items, exceeding {}",
+                FINDINGS_MAX + THREAD_REPLIES_MAX
             ))
         }
     }
@@ -814,6 +1030,8 @@ pub struct PostedReview {
     page: GitHubPullPage,
     reviewed_head: GitOid,
     review_url: ReviewLink,
+    comments_count: u32,
+    replies_count: u32,
     posted_count: PostedCount,
     save_warning: Option<SaveWarning>,
 }
@@ -832,9 +1050,45 @@ impl PostedReview {
             page,
             reviewed_head,
             review_url,
+            comments_count: posted_count.get(),
+            replies_count: 0,
             posted_count,
             save_warning,
         }
+    }
+
+    pub fn with_counts(
+        page: GitHubPullPage,
+        reviewed_head: GitOid,
+        review_url: ReviewLink,
+        comments_count: u32,
+        replies_count: u32,
+        save_warning: Option<SaveWarning>,
+    ) -> Result<PostedReview, String> {
+        assert!(review_url.belongs_to(&page));
+        if usize::try_from(comments_count).map_or(true, |n| n > FINDINGS_MAX) {
+            return Err(format!(
+                "luned reported {comments_count} posted comments, exceeding {FINDINGS_MAX}"
+            ));
+        }
+        if usize::try_from(replies_count).map_or(true, |n| n > THREAD_REPLIES_MAX) {
+            return Err(format!(
+                "luned reported {replies_count} posted replies, exceeding {THREAD_REPLIES_MAX}"
+            ));
+        }
+        let total = comments_count
+            .checked_add(replies_count)
+            .ok_or_else(|| "posted count overflow".to_owned())?;
+        let posted_count = PostedCount::of(total)?;
+        Ok(PostedReview {
+            page,
+            reviewed_head,
+            review_url,
+            comments_count,
+            replies_count,
+            posted_count,
+            save_warning,
+        })
     }
 
     #[must_use]
@@ -858,6 +1112,16 @@ impl PostedReview {
     }
 
     #[must_use]
+    pub const fn comments_count(&self) -> u32 {
+        self.comments_count
+    }
+
+    #[must_use]
+    pub const fn replies_count(&self) -> u32 {
+        self.replies_count
+    }
+
+    #[must_use]
     pub fn save_warning(&self) -> Option<&SaveWarning> {
         self.save_warning.as_ref()
     }
@@ -878,8 +1142,9 @@ impl PostOutcome {
                 outcome: Some(post_review_comments_response::Outcome::Posted(
                     post_review_comments_response::Posted {
                         review_url: posted.review_url.url().to_owned(),
-                        posted_count: posted.posted_count.get(),
+                        posted_count: posted.comments_count,
                         save_warning: posted.save_warning.map(|w| w.as_str().to_owned()),
+                        posted_replies_count: posted.replies_count,
                     },
                 )),
             },
@@ -906,19 +1171,20 @@ impl PostOutcome {
         match response.outcome {
             Some(post_review_comments_response::Outcome::Posted(posted)) => {
                 let review_url = ReviewLink::parse_for_pull(&posted.review_url, &page)?;
-                let posted_count = PostedCount::of(posted.posted_count)?;
                 let save_warning = posted
                     .save_warning
                     .as_deref()
                     .map(SaveWarning::parse)
                     .transpose()?;
-                Ok(PostOutcome::Posted(PostedReview::new(
+                let review = PostedReview::with_counts(
                     page,
                     reviewed_head,
                     review_url,
-                    posted_count,
+                    posted.posted_count,
+                    posted.posted_replies_count,
                     save_warning,
-                )))
+                )?;
+                Ok(PostOutcome::Posted(review))
             }
             Some(post_review_comments_response::Outcome::HeadMoved(moved)) => {
                 if head_policy == PostHeadPolicy::AllowOutdated {
@@ -1007,23 +1273,37 @@ pub fn inspect_at_while(
     let head = HeadState::of(reviewed_head, live_head);
     let digest = report.postable_digest();
     let counts = report.comment_counts();
+    let already_posted_replies = report.already_posted_replies_count();
     let candidates: Vec<PostCandidate> = report
         .postable_comments()
         .map(PostCandidate::from_postable)
         .collect();
-    if candidates.is_empty() {
+    let replies: Vec<ReplyCandidate> = report
+        .postable_replies()
+        .map(ReplyCandidate::from_postable)
+        .collect();
+    if candidates.is_empty() && replies.is_empty() {
         return Some(Ok(InspectedReviewPost::NothingToPost {
             page: page.clone(),
             head,
             digest,
             counts,
+            already_posted_replies,
         }));
     }
-    let candidates = match PostCandidates::new(candidates) {
+    let candidates = match PostCandidates::from_vec(candidates) {
         Ok(candidates) => candidates,
         Err(why) => return Some(Err(why)),
     };
-    match ReadyToPost::new(page.clone(), head, digest, candidates, counts) {
+    match ReadyToPost::with_replies(
+        page.clone(),
+        head,
+        digest,
+        candidates,
+        replies,
+        counts,
+        already_posted_replies,
+    ) {
         Ok(ready) => Some(Ok(InspectedReviewPost::Ready(ready))),
         Err(why) => Some(Err(why)),
     }
@@ -1060,13 +1340,21 @@ pub fn post_at(
         .postable_comments()
         .map(PostCandidate::from_postable)
         .collect();
-    if postable.is_empty() {
+    let postable_replies: Vec<ReplyCandidate> = report
+        .postable_replies()
+        .map(ReplyCandidate::from_postable)
+        .collect();
+    if postable.is_empty() && postable_replies.is_empty() {
         let CommentCounts { already_posted, .. } = report.comment_counts();
+        let already_replies = report.already_posted_replies_count();
         let target = format!("{}{}", page.repository(), page.number());
-        let why = if already_posted > 0 {
-            format!("all {already_posted} comment finding(s) on {target} are already posted")
+        let why = if already_posted > 0 || already_replies > 0 {
+            format!(
+                "all {} item(s) on {target} are already posted",
+                already_posted.saturating_add(already_replies)
+            )
         } else {
-            format!("no unposted comment findings to post for {target}")
+            format!("no unposted comments or replies to post for {target}")
         };
         return Err(Unposted::Refused(why));
     }
@@ -1078,65 +1366,189 @@ pub fn post_at(
         }
     }
 
-    let payload = build_review_payload(reviewed_head, &postable);
-    let payload_bytes = serde_json::to_vec(&payload)
-        .map_err(|error| Unposted::Refused(format!("could not encode review payload: {error}")))?;
-    let mut payload_file = TempFileBuilder::new()
-        .prefix("lune-review-post-")
-        .suffix(".json")
-        .tempfile()
-        .map_err(|error| {
-            Unposted::Refused(format!("could not create temporary payload file: {error}"))
+    let review_payload_file = if postable.is_empty() {
+        None
+    } else {
+        let payload = build_review_payload(reviewed_head, &postable);
+        let payload_bytes = serde_json::to_vec(&payload).map_err(|error| {
+            Unposted::Refused(format!("could not encode review payload: {error}"))
         })?;
-    payload_file
-        .write_all(&payload_bytes)
-        .and_then(|()| payload_file.flush())
-        .map_err(|error| {
-            Unposted::Refused(format!("could not write review payload file: {error}"))
+        let mut payload_file = TempFileBuilder::new()
+            .prefix("lune-review-post-")
+            .suffix(".json")
+            .tempfile()
+            .map_err(|error| {
+                Unposted::Refused(format!("could not create temporary payload file: {error}"))
+            })?;
+        payload_file
+            .write_all(&payload_bytes)
+            .and_then(|()| payload_file.flush())
+            .map_err(|error| {
+                Unposted::Refused(format!("could not write review payload file: {error}"))
+            })?;
+        Some(payload_file)
+    };
+
+    let mut reply_payload_files = Vec::with_capacity(postable_replies.len());
+    for reply in &postable_replies {
+        let payload = ReplyPayload {
+            body: reply.body().as_str(),
+        };
+        let payload_bytes = serde_json::to_vec(&payload).map_err(|error| {
+            Unposted::Refused(format!("could not encode reply payload: {error}"))
         })?;
+        let mut payload_file = TempFileBuilder::new()
+            .prefix("lune-review-reply-")
+            .suffix(".json")
+            .tempfile()
+            .map_err(|error| {
+                Unposted::Refused(format!("could not create temporary reply file: {error}"))
+            })?;
+        payload_file
+            .write_all(&payload_bytes)
+            .and_then(|()| payload_file.flush())
+            .map_err(|error| {
+                Unposted::Refused(format!("could not write reply payload file: {error}"))
+            })?;
+        reply_payload_files.push(payload_file);
+    }
 
     let finding_ids: Vec<FindingId> = postable.iter().map(|c| c.id().clone()).collect();
-    report.begin_post(finding_ids).map_err(Unposted::Refused)?;
+    let reply_ids: Vec<FindingId> = postable_replies.iter().map(|r| r.id().clone()).collect();
+    report
+        .begin_post_items(finding_ids, reply_ids)
+        .map_err(Unposted::Refused)?;
     write_review_report(&review_path, &report).map_err(Unposted::Refused)?;
 
-    let created = match submit_review_file(page, dir, payload_file.path()) {
-        Ok(created) => created,
-        Err(Unposted::Refused(why)) => {
-            report.clear_pending_post();
-            if let Err(clear_err) = write_review_report(&review_path, &report) {
-                log::say(&format!(
-                    "review post was refused ({why}), and clearing pending_post in {} failed: {clear_err}",
-                    review_path.display()
-                ));
+    let mut first_review_url: Option<ReviewLink> = None;
+    let mut matched_findings = BTreeMap::new();
+    let mut matched_replies = BTreeMap::new();
+    let mut any_posted = false;
+
+    if let Some(payload_file) = review_payload_file.as_ref() {
+        let created = match submit_review_file(page, dir, payload_file.path()) {
+            Ok(created) => created,
+            Err(Unposted::Refused(why)) => {
+                report.clear_pending_post();
+                if let Err(clear_err) = write_review_report(&review_path, &report) {
+                    log::say(&format!(
+                        "review post was refused ({why}), and clearing pending_post in {} failed: {clear_err}",
+                        review_path.display()
+                    ));
+                }
+                return Err(Unposted::Refused(why));
             }
-            return Err(Unposted::Refused(why));
+            Err(Unposted::InDoubt(why)) => return Err(Unposted::InDoubt(why)),
+        };
+
+        let review_url =
+            ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
+        matched_findings = match created.id {
+            Some(review_id) => match fetch_review_comments(page, dir, review_id) {
+                Ok(comments) => match_comment_urls(&postable, &comments, page, &review_url),
+                Err(why) => {
+                    log::say(&format!(
+                        "review posted at {}, but fetching comment URLs failed: {why}",
+                        review_url.url()
+                    ));
+                    fallback_urls(&postable, &review_url)
+                }
+            },
+            None => fallback_urls(&postable, &review_url),
+        };
+        assert_eq!(matched_findings.len(), postable.len());
+        first_review_url = Some(review_url);
+        any_posted = true;
+    }
+
+    for (reply, payload_file) in postable_replies.iter().zip(&reply_payload_files) {
+        let created = match submit_reply_file(
+            page,
+            dir,
+            reply.comment_id().get(),
+            payload_file.path(),
+        ) {
+            Ok(created) => created,
+            Err(Unposted::Refused(why)) if !any_posted => {
+                report.clear_pending_post();
+                if let Err(clear_err) = write_review_report(&review_path, &report) {
+                    log::say(&format!(
+                        "reply post was refused ({why}), and clearing pending_post in {} failed: {clear_err}",
+                        review_path.display()
+                    ));
+                }
+                return Err(Unposted::Refused(why));
+            }
+            Err(Unposted::Refused(why)) => {
+                if let Err(save_err) = persist_posted_items(
+                    &review_path,
+                    page,
+                    reviewed_head,
+                    &matched_findings,
+                    &matched_replies,
+                    None,
+                ) {
+                    log::say(&format!(
+                        "partial review post saved failed after reply {} was refused ({why}): {save_err}",
+                        reply.id()
+                    ));
+                }
+                return Err(Unposted::InDoubt(why));
+            }
+            Err(Unposted::InDoubt(why)) => {
+                if any_posted {
+                    let remaining = PendingPost::of(Vec::new(), vec![reply.id().clone()]).ok();
+                    if let Err(save_err) = persist_posted_items(
+                        &review_path,
+                        page,
+                        reviewed_head,
+                        &matched_findings,
+                        &matched_replies,
+                        remaining,
+                    ) {
+                        log::say(&format!(
+                            "partial review post save failed while reply {} is in doubt ({why}): {save_err}",
+                            reply.id()
+                        ));
+                    }
+                }
+                return Err(Unposted::InDoubt(why));
+            }
+        };
+
+        let reply_url = match ReviewLink::parse_for_pull(&created.html_url, page) {
+            Ok(link) => link,
+            Err(why) => match first_review_url.clone() {
+                Some(fallback) => {
+                    log::say(&format!(
+                        "ignoring invalid posted reply URL for {}: {why}",
+                        reply.id()
+                    ));
+                    fallback
+                }
+                None => return Err(Unposted::InDoubt(why)),
+            },
+        };
+        if first_review_url.is_none() {
+            first_review_url = Some(reply_url.clone());
         }
-        Err(Unposted::InDoubt(why)) => return Err(Unposted::InDoubt(why)),
-    };
+        matched_replies.insert(reply.id().clone(), reply_url);
+        any_posted = true;
+    }
 
-    let review_url =
-        ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
+    let review_url = first_review_url.expect("at least one comment or reply was posted");
+    let comments_count = u32::try_from(postable.len()).expect("FINDINGS_MAX fits in u32");
+    let replies_count =
+        u32::try_from(postable_replies.len()).expect("THREAD_REPLIES_MAX fits in u32");
 
-    let matched_urls = match created.id {
-        Some(review_id) => match fetch_review_comments(page, dir, review_id) {
-            Ok(comments) => match_comment_urls(&postable, &comments, page, &review_url),
-            Err(why) => {
-                log::say(&format!(
-                    "review posted at {}, but fetching comment URLs failed: {why}",
-                    review_url.url()
-                ));
-                fallback_urls(&postable, &review_url)
-            }
-        },
-        None => fallback_urls(&postable, &review_url),
-    };
-
-    assert_eq!(matched_urls.len(), postable.len());
-    let posted_count =
-        PostedCount::of(u32::try_from(postable.len()).expect("FINDINGS_MAX fits in u32"))
-            .expect("postable is non-empty and bounded by FINDINGS_MAX");
-
-    let save_warning = match persist_posted_urls(&review_path, page, reviewed_head, &matched_urls) {
+    let save_warning = match persist_posted_items(
+        &review_path,
+        page,
+        reviewed_head,
+        &matched_findings,
+        &matched_replies,
+        None,
+    ) {
         Ok(()) => None,
         Err(why) => {
             log::say(&format!(
@@ -1150,13 +1562,17 @@ pub fn post_at(
         }
     };
 
-    Ok(PostOutcome::Posted(PostedReview::new(
+    let posted = PostedReview::with_counts(
         page.clone(),
         reviewed_head.clone(),
         review_url,
-        posted_count,
+        comments_count,
+        replies_count,
         save_warning,
-    )))
+    )
+    .expect("posted counts are bounded and non-zero");
+
+    Ok(PostOutcome::Posted(posted))
 }
 
 fn acquire_review_lock(review_folder: &Path) -> Result<File, Unposted> {
@@ -1227,6 +1643,16 @@ fn build_review_payload<'a>(
         body,
         comments,
     }
+}
+
+#[derive(Serialize)]
+struct ReplyPayload<'a> {
+    body: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RawCreatedReply {
+    html_url: String,
 }
 
 #[derive(Deserialize)]
@@ -1365,6 +1791,68 @@ fn submit_review_file(
     serde_json::from_slice(&stdout).map_err(|error| {
         Unposted::InDoubt(format!(
             "gh api returned unreadable review response: {error}"
+        ))
+    })
+}
+
+fn submit_reply_file(
+    page: &GitHubPullPage,
+    dir: Option<&Dir>,
+    comment_id: u64,
+    payload_path: &Path,
+) -> Result<RawCreatedReply, Unposted> {
+    let endpoint = format!(
+        "repos/{}/{}/pulls/{}/comments/{comment_id}/replies",
+        page.repository().owner(),
+        page.repository().name(),
+        page.number().get()
+    );
+    let mut gh = gh_command(dir);
+    gh.args([
+        "api",
+        "--hostname",
+        GH_HOSTNAME,
+        &endpoint,
+        "--method",
+        "POST",
+        "--input",
+    ])
+    .arg(payload_path);
+    let ran = program::run(&mut gh, GH).map_err(|error| {
+        let why = unrun("gh", &gh, &error);
+        match error.kind() {
+            io::ErrorKind::NotFound => Unposted::Refused(why),
+            _ => Unposted::InDoubt(why),
+        }
+    })?;
+    let stdout = match ran {
+        Ran::Stuck => {
+            return Err(Unposted::InDoubt(
+                "gh api did not answer in time".to_owned(),
+            ));
+        }
+        Ran::Ended { status, stdout, .. } if status.success() => stdout,
+        Ran::Ended {
+            status,
+            stdout,
+            stderr,
+        } => {
+            let why = gh_error_detail(GhOutput {
+                stdout: &stdout,
+                stderr: &stderr,
+                status,
+            });
+            let said = format!("gh api: {why}");
+            return Err(if posted_none(&stderr, status) {
+                Unposted::Refused(said)
+            } else {
+                Unposted::InDoubt(said)
+            });
+        }
+    };
+    serde_json::from_slice(&stdout).map_err(|error| {
+        Unposted::InDoubt(format!(
+            "gh api returned unreadable reply response: {error}"
         ))
     })
 }
@@ -1703,20 +2191,26 @@ fn write_review_report(path: &Path, report: &ReviewReport) -> Result<(), String>
     )
 }
 
-fn persist_posted_urls(
+fn persist_posted_items(
     path: &Path,
     page: &GitHubPullPage,
     expected_head: &GitOid,
-    posted_urls: &BTreeMap<FindingId, ReviewLink>,
+    posted_findings: &BTreeMap<FindingId, ReviewLink>,
+    posted_replies: &BTreeMap<FindingId, ReviewLink>,
+    remaining_pending: Option<PendingPost>,
 ) -> Result<(), String> {
-    assert!(!posted_urls.is_empty());
+    assert!(!posted_findings.is_empty() || !posted_replies.is_empty());
     let mut report = read_review_report(path, page, expected_head)?;
-    let updated = report.mark_posted(posted_urls)?;
-    if updated < posted_urls.len() {
+    let updated = report.mark_posted_items_with_pending(
+        posted_findings,
+        posted_replies,
+        remaining_pending,
+    )?;
+    let expected = posted_findings.len().saturating_add(posted_replies.len());
+    if updated < expected {
         log::say(&format!(
-            "{}: updated {updated} of {} posted findings (some ids were removed concurrently)",
+            "{}: updated {updated} of {expected} posted items (some ids were removed concurrently)",
             path.display(),
-            posted_urls.len()
         ));
     }
     report.validate_for_pull(page, expected_head)?;
@@ -2092,6 +2586,8 @@ mod tests {
             already_posted_count: 0,
             skipped_count: 0,
             report_digest: DIGEST_A.to_owned(),
+            replies: Vec::new(),
+            already_posted_replies_count: 0,
         };
         assert!(InspectedReviewPost::of(page.clone(), &dup).is_err());
 
@@ -2104,6 +2600,8 @@ mod tests {
             already_posted_count: u32::try_from(FINDINGS_MAX).unwrap(),
             skipped_count: 0,
             report_digest: DIGEST_A.to_owned(),
+            replies: Vec::new(),
+            already_posted_replies_count: 0,
         };
         assert!(InspectedReviewPost::of(page.clone(), &overflow_counts).is_err());
 
@@ -2114,6 +2612,7 @@ mod tests {
                         .to_owned(),
                     posted_count: u32::try_from(FINDINGS_MAX + 1).unwrap(),
                     save_warning: None,
+                    posted_replies_count: 0,
                 },
             )),
         };
@@ -2134,6 +2633,7 @@ mod tests {
                         .to_owned(),
                     posted_count: 1,
                     save_warning: Some("   ".to_owned()),
+                    posted_replies_count: 0,
                 },
             )),
         };
@@ -2209,12 +2709,12 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(persist_posted_urls(&path, &page, &sha, &urls).is_err());
+        assert!(persist_posted_items(&path, &page, &sha, &urls, &BTreeMap::new(), None).is_err());
         assert!(!path.exists());
 
         let corrupted = "{ user mid-edit";
         fs::write(&path, corrupted).unwrap();
-        assert!(persist_posted_urls(&path, &page, &sha, &urls).is_err());
+        assert!(persist_posted_items(&path, &page, &sha, &urls, &BTreeMap::new(), None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), corrupted);
     }
 

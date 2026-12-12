@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 
 use lune_protocol::git::GitOid;
@@ -8,6 +8,7 @@ use lune_protocol::github::GitHubPullPage;
 use serde::{Deserialize, Serialize};
 
 use crate::flows::{NAME_BYTES_MAX, STAGE_SKILLS_MAX, SkillName, default_skill_label};
+use crate::review_watch::CycleStepReady;
 
 pub const REVIEWS_DIR: &str = "reviews";
 
@@ -34,6 +35,10 @@ pub const REVIEW_JSON_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub const MARKDOWN_BYTES_MAX: usize = 4 * 1024 * 1024;
 
 pub const FINDINGS_MAX: usize = 512;
+
+pub const THREAD_REPLIES_MAX: usize = 256;
+
+pub const THREAD_ID_BYTES_MAX: usize = 128;
 
 pub const FINDING_ID_BYTES_MAX: usize = 64;
 
@@ -64,6 +69,9 @@ const _: () = assert!(REVIEW_JSON_BYTES_MAX > 0);
 const _: () = assert!(MARKDOWN_BYTES_MAX > 0);
 const _: () = assert!(FINDINGS_MAX > 0);
 const _: () = assert!(FINDINGS_MAX <= u32::MAX as usize);
+const _: () = assert!(THREAD_REPLIES_MAX > 0);
+const _: () = assert!(THREAD_REPLIES_MAX <= u32::MAX as usize);
+const _: () = assert!(THREAD_ID_BYTES_MAX > 0);
 const _: () = assert!(FINDING_ID_BYTES_MAX > 0);
 const _: () = assert!(FINDING_SKILL_BYTES_MAX >= NAME_BYTES_MAX);
 const _: () =
@@ -1514,35 +1522,563 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewNextStep {
+    Reply,
+    Ack,
+    Nothing,
+}
+
+impl ReviewNextStep {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReviewNextStep::Reply => "reply",
+            ReviewNextStep::Ack => "ack",
+            ReviewNextStep::Nothing => "nothing",
+        }
+    }
+}
+
+impl fmt::Display for ReviewNextStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThreadStatus {
+    Addressed,
+    Answered,
+    Ignored,
+    Open,
+}
+
+impl ThreadStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ThreadStatus::Addressed => "addressed",
+            ThreadStatus::Answered => "answered",
+            ThreadStatus::Ignored => "ignored",
+            ThreadStatus::Open => "open",
+        }
+    }
+}
+
+impl fmt::Display for ThreadStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadReplyState {
+    Pending { picked: bool },
+    Posted { url: ReviewLink },
+}
+
+impl ThreadReplyState {
+    #[must_use]
+    pub const fn is_picked(&self) -> bool {
+        matches!(self, ThreadReplyState::Pending { picked: true })
+    }
+
+    #[must_use]
+    pub const fn is_posted(&self) -> bool {
+        matches!(self, ThreadReplyState::Posted { .. })
+    }
+
+    #[must_use]
+    pub fn posted_url(&self) -> Option<&ReviewLink> {
+        match self {
+            ThreadReplyState::Posted { url } => Some(url),
+            ThreadReplyState::Pending { .. } => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadReplyOnDisk {
+    id: FindingId,
+    comment_id: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    path: ReviewPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<NonZeroU32>,
+    status: ThreadStatus,
+    reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picked: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posted_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ThreadReplyOnDisk", into = "ThreadReplyOnDisk")]
+pub struct ThreadReply {
+    id: FindingId,
+    comment_id: NonZeroU64,
+    thread_id: Option<String>,
+    path: ReviewPath,
+    line: Option<NonZeroU32>,
+    status: ThreadStatus,
+    reason: FindingSummary,
+    body: Option<FindingBody>,
+    edited: bool,
+    state: ThreadReplyState,
+}
+
+impl TryFrom<ThreadReplyOnDisk> for ThreadReply {
+    type Error = String;
+
+    fn try_from(raw: ThreadReplyOnDisk) -> Result<ThreadReply, String> {
+        let id = raw.id;
+        let thread_id = match raw.thread_id {
+            Some(tid) => {
+                let trimmed = tid.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > THREAD_ID_BYTES_MAX {
+                    return Err(format!(
+                        "reply {id}: thread_id exceeds {THREAD_ID_BYTES_MAX} bytes"
+                    ));
+                } else if trimmed.chars().any(char::is_control) {
+                    return Err(format!(
+                        "reply {id}: thread_id must not contain control characters"
+                    ));
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => None,
+        };
+        let reason =
+            FindingSummary::parse(&raw.reason).map_err(|why| format!("reply {id}: {why}"))?;
+        let body = match raw.body {
+            Some(text) => parse_optional_draft(&id, &text)?,
+            None => None,
+        };
+        let posted_url = match raw.posted_url {
+            Some(url) => Some(ReviewLink::parse(&url).map_err(|why| format!("reply {id}: {why}"))?),
+            None => None,
+        };
+        let state = if let Some(url) = posted_url {
+            if body.is_none() {
+                return Err(format!(
+                    "reply {id}: posted reply must include a non-empty body"
+                ));
+            }
+            if raw.picked == Some(true) {
+                return Err(format!(
+                    "reply {id}: posted reply cannot also be marked picked"
+                ));
+            }
+            ThreadReplyState::Posted { url }
+        } else {
+            let picked = raw.picked.unwrap_or_else(|| body.is_some());
+            if picked && body.is_none() {
+                return Err(format!(
+                    "reply {id}: picked reply must include a non-empty draft body"
+                ));
+            }
+            ThreadReplyState::Pending { picked }
+        };
+        Ok(ThreadReply {
+            id,
+            comment_id: raw.comment_id,
+            thread_id,
+            path: raw.path,
+            line: raw.line,
+            status: raw.status,
+            reason,
+            body,
+            edited: raw.edited,
+            state,
+        })
+    }
+}
+
+impl From<ThreadReply> for ThreadReplyOnDisk {
+    fn from(reply: ThreadReply) -> ThreadReplyOnDisk {
+        let (picked, posted_url) = match reply.state {
+            ThreadReplyState::Pending { picked } => (Some(picked), None),
+            ThreadReplyState::Posted { url } => (None, Some(url.0)),
+        };
+        ThreadReplyOnDisk {
+            id: reply.id,
+            comment_id: reply.comment_id,
+            thread_id: reply.thread_id,
+            path: reply.path,
+            line: reply.line,
+            status: reply.status,
+            reason: reply.reason.0,
+            body: reply.body.map(|b| b.0),
+            picked,
+            edited: reply.edited,
+            posted_url,
+        }
+    }
+}
+
+impl ThreadReply {
+    #[must_use]
+    pub fn id(&self) -> &FindingId {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn comment_id(&self) -> NonZeroU64 {
+        self.comment_id
+    }
+
+    #[must_use]
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &ReviewPath {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn line(&self) -> Option<NonZeroU32> {
+        self.line
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> ThreadStatus {
+        self.status
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> &FindingSummary {
+        &self.reason
+    }
+
+    #[must_use]
+    pub fn body(&self) -> Option<&FindingBody> {
+        self.body.as_ref()
+    }
+
+    #[must_use]
+    pub fn body_str(&self) -> Option<&str> {
+        self.body.as_ref().map(FindingBody::as_str)
+    }
+
+    #[must_use]
+    pub const fn is_edited(&self) -> bool {
+        self.edited
+    }
+
+    #[must_use]
+    pub const fn is_picked(&self) -> bool {
+        self.state.is_picked()
+    }
+
+    #[must_use]
+    pub const fn is_posted(&self) -> bool {
+        self.state.is_posted()
+    }
+
+    #[must_use]
+    pub fn posted_url(&self) -> Option<&ReviewLink> {
+        self.state.posted_url()
+    }
+
+    #[must_use]
+    pub fn is_postable(&self) -> bool {
+        self.state.is_picked() && self.body.is_some()
+    }
+
+    #[must_use]
+    pub const fn is_user_curated(&self) -> bool {
+        self.edited || self.state.is_posted() || (self.state.is_picked() != self.body.is_some())
+    }
+
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        match self.line {
+            Some(line) => format!("{}:{line}", self.path),
+            None => self.path.as_str().to_owned(),
+        }
+    }
+
+    pub fn set_draft(&mut self, draft: &str) -> Result<(), String> {
+        if self.is_posted() {
+            return Err(format!(
+                "reply {}: already posted to GitHub and cannot be edited",
+                self.id
+            ));
+        }
+        let parsed = parse_optional_draft(&self.id, draft)?;
+        if parsed.is_none() && self.is_picked() {
+            self.state = ThreadReplyState::Pending { picked: false };
+        }
+        self.body = parsed;
+        self.edited = true;
+        Ok(())
+    }
+
+    pub fn pick_with_draft(&mut self, draft: &str) -> Result<(), String> {
+        if self.is_posted() {
+            return Err(format!(
+                "reply {}: already posted to GitHub and cannot be edited",
+                self.id
+            ));
+        }
+        let parsed =
+            FindingBody::parse(draft).map_err(|why| format!("reply {}: {why}", self.id))?;
+        self.body = Some(parsed);
+        self.edited = true;
+        self.state = ThreadReplyState::Pending { picked: true };
+        Ok(())
+    }
+
+    pub fn toggle_picked(&mut self) -> Result<bool, String> {
+        match &mut self.state {
+            ThreadReplyState::Posted { .. } => Err(format!(
+                "reply {}: already posted to GitHub and cannot change picked state",
+                self.id
+            )),
+            ThreadReplyState::Pending { picked } => {
+                let next = !*picked;
+                if next && self.body.is_none() {
+                    return Err(format!(
+                        "reply {}: must include a non-empty draft reply before picking",
+                        self.id
+                    ));
+                }
+                *picked = next;
+                Ok(next)
+            }
+        }
+    }
+
+    fn mark_posted(&mut self, link: ReviewLink) -> Result<(), String> {
+        if !self.is_postable() {
+            return Err(format!(
+                "reply {} is not a postable reply and cannot be marked posted",
+                self.id
+            ));
+        }
+        self.state = ThreadReplyState::Posted { url: link };
+        Ok(())
+    }
+
+    fn text_bytes(&self) -> usize {
+        self.id
+            .as_str()
+            .len()
+            .saturating_add(self.thread_id.as_deref().map_or(0, str::len))
+            .saturating_add(self.path.as_str().len())
+            .saturating_add(self.reason.as_str().len())
+            .saturating_add(self.body_str().map_or(0, str::len))
+            .saturating_add(self.posted_url().map_or(0, |url| url.as_str().len()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DraftAckKind {
+    #[default]
+    Ack,
+    #[serde(rename = "utack")]
+    UtAck,
+}
+
+impl DraftAckKind {
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            DraftAckKind::Ack => "ACK",
+            DraftAckKind::UtAck => "utACK",
+        }
+    }
+
+    #[must_use]
+    pub const fn toggle(self) -> DraftAckKind {
+        match self {
+            DraftAckKind::Ack => DraftAckKind::UtAck,
+            DraftAckKind::UtAck => DraftAckKind::Ack,
+        }
+    }
+}
+
+impl fmt::Display for DraftAckKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.tag())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftAckOnDisk {
+    #[serde(default)]
+    kind: DraftAckKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posted_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DraftAckOnDisk", into = "DraftAckOnDisk")]
+pub struct DraftAck {
+    kind: DraftAckKind,
+    note: Option<FindingBody>,
+    edited: bool,
+    posted_url: Option<ReviewLink>,
+}
+
+impl TryFrom<DraftAckOnDisk> for DraftAck {
+    type Error = String;
+
+    fn try_from(raw: DraftAckOnDisk) -> Result<DraftAck, String> {
+        let note = match raw.note {
+            Some(text) if !text.trim().is_empty() => {
+                Some(FindingBody::parse(&text).map_err(|why| format!("draft_ack note: {why}"))?)
+            }
+            Some(_) | None => None,
+        };
+        let posted_url = match raw.posted_url {
+            Some(url) => Some(
+                ReviewLink::parse(&url).map_err(|why| format!("draft_ack posted_url: {why}"))?,
+            ),
+            None => None,
+        };
+        Ok(DraftAck {
+            kind: raw.kind,
+            note,
+            edited: raw.edited,
+            posted_url,
+        })
+    }
+}
+
+impl From<DraftAck> for DraftAckOnDisk {
+    fn from(ack: DraftAck) -> DraftAckOnDisk {
+        DraftAckOnDisk {
+            kind: ack.kind,
+            note: ack.note.map(|n| n.0),
+            edited: ack.edited,
+            posted_url: ack.posted_url.map(|u| u.0),
+        }
+    }
+}
+
+impl DraftAck {
+    #[must_use]
+    pub fn new(kind: DraftAckKind, note: Option<FindingBody>) -> DraftAck {
+        DraftAck {
+            kind,
+            note,
+            edited: false,
+            posted_url: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> DraftAckKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub fn note(&self) -> Option<&FindingBody> {
+        self.note.as_ref()
+    }
+
+    #[must_use]
+    pub fn note_str(&self) -> Option<&str> {
+        self.note.as_ref().map(FindingBody::as_str)
+    }
+
+    #[must_use]
+    pub const fn is_edited(&self) -> bool {
+        self.edited
+    }
+
+    #[must_use]
+    pub const fn is_posted(&self) -> bool {
+        self.posted_url.is_some()
+    }
+
+    #[must_use]
+    pub fn posted_url(&self) -> Option<&ReviewLink> {
+        self.posted_url.as_ref()
+    }
+
+    #[must_use]
+    pub fn ack_line(&self, head: &GitOid) -> String {
+        format!("{} {}", self.kind.tag(), head.as_str())
+    }
+
+    fn text_bytes(&self) -> usize {
+        self.note_str()
+            .map_or(0, str::len)
+            .saturating_add(self.posted_url().map_or(0, |url| url.as_str().len()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingPostOnDisk {
+    #[serde(default)]
     finding_ids: Vec<FindingId>,
+    #[serde(default)]
+    reply_ids: Vec<FindingId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PendingPostOnDisk")]
 pub struct PendingPost {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     finding_ids: Vec<FindingId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reply_ids: Vec<FindingId>,
 }
 
 impl TryFrom<PendingPostOnDisk> for PendingPost {
     type Error = String;
 
     fn try_from(raw: PendingPostOnDisk) -> Result<PendingPost, String> {
-        PendingPost::new(raw.finding_ids)
+        PendingPost::of(raw.finding_ids, raw.reply_ids)
     }
 }
 
 impl PendingPost {
     pub fn new(finding_ids: Vec<FindingId>) -> Result<PendingPost, String> {
-        if finding_ids.is_empty() {
-            return Err("pending_post must name at least one finding".to_owned());
+        PendingPost::of(finding_ids, Vec::new())
+    }
+
+    pub fn of(
+        finding_ids: Vec<FindingId>,
+        reply_ids: Vec<FindingId>,
+    ) -> Result<PendingPost, String> {
+        if finding_ids.is_empty() && reply_ids.is_empty() {
+            return Err("pending_post must name at least one finding or reply".to_owned());
         }
         if finding_ids.len() > FINDINGS_MAX {
             return Err(format!(
                 "pending_post lists {} findings, exceeding limit of {FINDINGS_MAX}",
                 finding_ids.len()
+            ));
+        }
+        if reply_ids.len() > THREAD_REPLIES_MAX {
+            return Err(format!(
+                "pending_post lists {} replies, exceeding limit of {THREAD_REPLIES_MAX}",
+                reply_ids.len()
             ));
         }
         let mut seen = BTreeSet::new();
@@ -1554,12 +2090,29 @@ impl PendingPost {
                 ));
             }
         }
-        Ok(PendingPost { finding_ids })
+        let mut seen_replies = BTreeSet::new();
+        for id in &reply_ids {
+            if !seen_replies.insert(id.as_str()) {
+                return Err(format!(
+                    "pending_post contains duplicate reply id {:?}",
+                    id.as_str()
+                ));
+            }
+        }
+        Ok(PendingPost {
+            finding_ids,
+            reply_ids,
+        })
     }
 
     #[must_use]
     pub fn finding_ids(&self) -> &[FindingId] {
         &self.finding_ids
+    }
+
+    #[must_use]
+    pub fn reply_ids(&self) -> &[FindingId] {
+        &self.reply_ids
     }
 }
 
@@ -1576,13 +2129,21 @@ fn is_others_pr(mode: &ReviewMode) -> bool {
 struct ReviewReportOnDisk {
     #[serde(with = "crate::flows::git_oid")]
     head_sha: GitOid,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "git_oid_opt")]
+    previous_head_sha: Option<GitOid>,
     #[serde(default, skip_serializing_if = "is_others_pr")]
     mode: ReviewMode,
     #[serde(default, skip_serializing_if = "is_zero")]
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_step: Option<ReviewNextStep>,
     findings: Vec<ReviewFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    thread_replies: Vec<ThreadReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft_ack: Option<DraftAck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_post: Option<PendingPost>,
 }
@@ -1591,10 +2152,14 @@ struct ReviewReportOnDisk {
 #[serde(try_from = "ReviewReportOnDisk", into = "ReviewReportOnDisk")]
 pub struct ReviewReport {
     head_sha: GitOid,
+    previous_head_sha: Option<GitOid>,
     mode: ReviewMode,
     revision: u64,
     summary: Option<ReportSummary>,
+    next_step: Option<ReviewNextStep>,
     findings: Vec<ReviewFinding>,
+    thread_replies: Vec<ThreadReply>,
+    draft_ack: Option<DraftAck>,
     pending_post: Option<PendingPost>,
 }
 
@@ -1609,10 +2174,14 @@ impl TryFrom<ReviewReportOnDisk> for ReviewReport {
             .transpose()?;
         ReviewReport::build(
             raw.head_sha,
+            raw.previous_head_sha,
             raw.mode,
             raw.revision,
             summary,
+            raw.next_step,
             raw.findings,
+            raw.thread_replies,
+            raw.draft_ack,
             raw.pending_post,
         )
     }
@@ -1622,10 +2191,14 @@ impl From<ReviewReport> for ReviewReportOnDisk {
     fn from(report: ReviewReport) -> ReviewReportOnDisk {
         ReviewReportOnDisk {
             head_sha: report.head_sha,
+            previous_head_sha: report.previous_head_sha,
             mode: report.mode,
             revision: report.revision,
             summary: report.summary.map(|summary| summary.0),
+            next_step: report.next_step,
             findings: report.findings,
+            thread_replies: report.thread_replies,
+            draft_ack: report.draft_ack,
             pending_post: report.pending_post,
         }
     }
@@ -1718,7 +2291,18 @@ impl ReviewReport {
         summary: Option<ReportSummary>,
         findings: Vec<ReviewFinding>,
     ) -> Result<ReviewReport, String> {
-        ReviewReport::build(head_sha, ReviewMode::OthersPr, 0, summary, findings, None)
+        ReviewReport::build(
+            head_sha,
+            None,
+            ReviewMode::OthersPr,
+            0,
+            summary,
+            None,
+            findings,
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
     pub fn new_with_mode(
@@ -1727,25 +2311,48 @@ impl ReviewReport {
         summary: Option<ReportSummary>,
         findings: Vec<ReviewFinding>,
     ) -> Result<ReviewReport, String> {
-        ReviewReport::build(head_sha, mode, 0, summary, findings, None)
+        ReviewReport::build(
+            head_sha,
+            None,
+            mode,
+            0,
+            summary,
+            None,
+            findings,
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal validated constructor")]
     fn build(
         head_sha: GitOid,
+        previous_head_sha: Option<GitOid>,
         mode: ReviewMode,
         revision: u64,
         summary: Option<ReportSummary>,
+        next_step: Option<ReviewNextStep>,
         findings: Vec<ReviewFinding>,
+        thread_replies: Vec<ThreadReply>,
+        draft_ack: Option<DraftAck>,
         pending_post: Option<PendingPost>,
     ) -> Result<ReviewReport, String> {
-        validate_report_parts(mode, summary.as_ref(), &findings)?;
+        validate_report_parts(
+            mode,
+            summary.as_ref(),
+            next_step,
+            &findings,
+            &thread_replies,
+            draft_ack.as_ref(),
+        )?;
         let pending_post = match pending_post {
             None => None,
             Some(pending) => {
                 if mode != ReviewMode::OthersPr {
                     return Err("pending_post is not valid for own-PR reviews".to_owned());
                 }
-                let validated = PendingPost::new(pending.finding_ids)?;
+                let validated = PendingPost::of(pending.finding_ids, pending.reply_ids)?;
                 for id in validated.finding_ids() {
                     let matched = findings.iter().find(|finding| finding.id() == id);
                     match matched {
@@ -1764,15 +2371,37 @@ impl ReviewReport {
                         }
                     }
                 }
+                for id in validated.reply_ids() {
+                    let matched = thread_replies.iter().find(|reply| reply.id() == id);
+                    match matched {
+                        Some(reply) if reply.is_postable() => {}
+                        Some(_) => {
+                            return Err(format!(
+                                "pending_post references reply {:?}, which is not an unposted reply",
+                                id.as_str()
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "pending_post references unknown reply {:?}",
+                                id.as_str()
+                            ));
+                        }
+                    }
+                }
                 Some(validated)
             }
         };
         Ok(ReviewReport {
             head_sha,
+            previous_head_sha,
             mode,
             revision,
             summary,
+            next_step,
             findings,
+            thread_replies,
+            draft_ack,
             pending_post,
         })
     }
@@ -1800,12 +2429,44 @@ impl ReviewReport {
     }
 
     #[must_use]
+    pub fn previous_head_sha(&self) -> Option<&GitOid> {
+        self.previous_head_sha.as_ref()
+    }
+
+    #[must_use]
+    pub const fn next_step(&self) -> Option<ReviewNextStep> {
+        self.next_step
+    }
+
+    #[must_use]
+    pub fn thread_replies(&self) -> &[ThreadReply] {
+        &self.thread_replies
+    }
+
+    #[must_use]
+    pub fn thread_reply(&self, id: &FindingId) -> Option<&ThreadReply> {
+        self.thread_replies.iter().find(|reply| reply.id == *id)
+    }
+
+    #[must_use]
+    pub fn draft_ack(&self) -> Option<&DraftAck> {
+        self.draft_ack.as_ref()
+    }
+
+    #[must_use]
     pub const fn mode(&self) -> ReviewMode {
         self.mode
     }
 
     pub fn set_mode(&mut self, mode: ReviewMode) -> Result<(), String> {
-        validate_report_parts(mode, self.summary.as_ref(), &self.findings)?;
+        validate_report_parts(
+            mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &self.findings,
+            &self.thread_replies,
+            self.draft_ack.as_ref(),
+        )?;
         if mode != ReviewMode::OthersPr && self.pending_post.is_some() {
             return Err("pending_post is not valid for own-PR reviews".to_owned());
         }
@@ -1865,8 +2526,24 @@ impl ReviewReport {
         })
     }
 
+    fn is_reply_in_pending_post(&self, id: &FindingId) -> bool {
+        self.pending_post.as_ref().is_some_and(|pending| {
+            pending
+                .reply_ids()
+                .iter()
+                .any(|pending_id| pending_id == id)
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        validate_report_parts(self.mode, self.summary.as_ref(), &self.findings)
+        validate_report_parts(
+            self.mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &self.findings,
+            &self.thread_replies,
+            self.draft_ack.as_ref(),
+        )
     }
 
     pub fn validate_for_head(&self, expected_head: &GitOid) -> Result<(), String> {
@@ -1898,6 +2575,28 @@ impl ReviewReport {
                 ));
             }
         }
+        for reply in &self.thread_replies {
+            if let Some(link) = reply.posted_url()
+                && !link.belongs_to(page)
+            {
+                return Err(format!(
+                    "reply {}: posted_url {:?} does not belong to {}",
+                    reply.id(),
+                    link.url(),
+                    page.url()
+                ));
+            }
+        }
+        if let Some(ack) = &self.draft_ack
+            && let Some(link) = ack.posted_url()
+            && !link.belongs_to(page)
+        {
+            return Err(format!(
+                "draft_ack: posted_url {:?} does not belong to {}",
+                link.url(),
+                page.url()
+            ));
+        }
         Ok(())
     }
 
@@ -1919,6 +2618,34 @@ impl ReviewReport {
                     "finding {}: triage output cannot mark unposted finding with posted_url",
                     finding.id
                 ));
+            }
+        }
+        for reply in &self.thread_replies {
+            let Some(url) = reply.posted_url() else {
+                continue;
+            };
+            let matches_previous = previous.is_some_and(|prev| {
+                prev.thread_replies.iter().any(|existing| {
+                    existing.comment_id == reply.comment_id && existing.posted_url() == Some(url)
+                })
+            });
+            if !matches_previous {
+                return Err(format!(
+                    "reply {}: triage output cannot mark unposted reply with posted_url",
+                    reply.id
+                ));
+            }
+        }
+        if let Some(ack) = &self.draft_ack
+            && let Some(url) = ack.posted_url()
+        {
+            let matches_previous = previous.is_some_and(|prev| {
+                prev.draft_ack.as_ref().and_then(DraftAck::posted_url) == Some(url)
+            });
+            if !matches_previous {
+                return Err(
+                    "draft_ack: triage output cannot mark unposted ACK with posted_url".to_owned(),
+                );
             }
         }
         Ok(())
@@ -2055,10 +2782,146 @@ impl ReviewReport {
             finding.apply_fix_outcome(entry.outcome.clone())?;
             updated += 1;
         }
-        validate_report_parts(self.mode, self.summary.as_ref(), &candidates)?;
+        validate_report_parts(
+            self.mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &candidates,
+            &self.thread_replies,
+            self.draft_ack.as_ref(),
+        )?;
         self.findings = candidates;
         assert_eq!(updated, expected_set.len());
         Ok(updated)
+    }
+
+    pub fn edit_reply_draft(&mut self, id: &FindingId, draft: &str) -> Result<(), String> {
+        if self.is_reply_in_pending_post(id) {
+            return Err(format!(
+                "reply {id}: cannot edit while a review post is pending verification"
+            ));
+        }
+        let index = self
+            .thread_replies
+            .iter()
+            .position(|reply| reply.id == *id)
+            .ok_or_else(|| format!("reply {id}: not found"))?;
+        let mut candidate = self.thread_replies[index].clone();
+        candidate.set_draft(draft)?;
+        self.check_reply_replacement_budget(index, &candidate)?;
+        self.thread_replies[index] = candidate;
+        Ok(())
+    }
+
+    pub fn toggle_reply_picked(&mut self, id: &FindingId) -> Result<bool, String> {
+        if self.is_reply_in_pending_post(id) {
+            return Err(format!(
+                "reply {id}: cannot change picked state while a review post is pending verification"
+            ));
+        }
+        let index = self
+            .thread_replies
+            .iter()
+            .position(|reply| reply.id == *id)
+            .ok_or_else(|| format!("reply {id}: not found"))?;
+        self.thread_replies[index].toggle_picked()
+    }
+
+    pub fn pick_reply_with_draft(&mut self, id: &FindingId, draft: &str) -> Result<(), String> {
+        if self.is_reply_in_pending_post(id) {
+            return Err(format!(
+                "reply {id}: cannot edit while a review post is pending verification"
+            ));
+        }
+        let index = self
+            .thread_replies
+            .iter()
+            .position(|reply| reply.id == *id)
+            .ok_or_else(|| format!("reply {id}: not found"))?;
+        let mut candidate = self.thread_replies[index].clone();
+        candidate.pick_with_draft(draft)?;
+        self.check_reply_replacement_budget(index, &candidate)?;
+        self.thread_replies[index] = candidate;
+        Ok(())
+    }
+
+    pub fn edit_draft_ack(&mut self, kind: DraftAckKind, note: &str) -> Result<(), String> {
+        let Some(existing) = &self.draft_ack else {
+            return Err("review has no drafted ACK to edit".to_owned());
+        };
+        if existing.is_posted() {
+            return Err("drafted ACK is already posted and cannot be edited".to_owned());
+        }
+        let parsed_note = if note.trim().is_empty() {
+            None
+        } else {
+            Some(FindingBody::parse(note).map_err(|why| format!("draft_ack note: {why}"))?)
+        };
+        let candidate = DraftAck {
+            kind,
+            note: parsed_note,
+            edited: true,
+            posted_url: None,
+        };
+        validate_report_parts(
+            self.mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &self.findings,
+            &self.thread_replies,
+            Some(&candidate),
+        )?;
+        self.draft_ack = Some(candidate);
+        Ok(())
+    }
+
+    pub fn mark_draft_ack_posted(&mut self, link: ReviewLink) -> Result<(), String> {
+        let Some(existing) = &self.draft_ack else {
+            return Err("review has no drafted ACK".to_owned());
+        };
+        if existing.is_posted() {
+            return Err("drafted ACK is already marked posted".to_owned());
+        }
+        let mut candidate = existing.clone();
+        candidate.posted_url = Some(link);
+        validate_report_parts(
+            self.mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &self.findings,
+            &self.thread_replies,
+            Some(&candidate),
+        )?;
+        self.draft_ack = Some(candidate);
+        Ok(())
+    }
+
+    fn check_reply_replacement_budget(
+        &self,
+        replace_index: usize,
+        replacement: &ThreadReply,
+    ) -> Result<(), String> {
+        let mut total = self.summary.as_ref().map_or(0, |s| s.as_str().len());
+        for finding in &self.findings {
+            total = total.saturating_add(finding.text_bytes());
+        }
+        for (idx, reply) in self.thread_replies.iter().enumerate() {
+            let bytes = if idx == replace_index {
+                replacement.text_bytes()
+            } else {
+                reply.text_bytes()
+            };
+            total = total.saturating_add(bytes);
+        }
+        if let Some(ack) = &self.draft_ack {
+            total = total.saturating_add(ack.text_bytes());
+        }
+        if total > REPORT_TEXT_BYTES_TOTAL_MAX {
+            return Err(format!(
+                "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
+            ));
+        }
+        Ok(())
     }
 
     fn check_replacement_budget(
@@ -2077,11 +2940,17 @@ impl ReviewReport {
                 finding.text_bytes()
             };
             total_text_bytes = total_text_bytes.saturating_add(bytes);
-            if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
-                return Err(format!(
-                    "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
-                ));
-            }
+        }
+        for reply in &self.thread_replies {
+            total_text_bytes = total_text_bytes.saturating_add(reply.text_bytes());
+        }
+        if let Some(ack) = &self.draft_ack {
+            total_text_bytes = total_text_bytes.saturating_add(ack.text_bytes());
+        }
+        if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
+            return Err(format!(
+                "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
+            ));
         }
         Ok(())
     }
@@ -2102,6 +2971,50 @@ impl ReviewReport {
             .filter(move |finding| is_others && finding.is_postable())
     }
 
+    pub fn postable_replies(&self) -> impl Iterator<Item = &ThreadReply> {
+        let is_others = self.mode == ReviewMode::OthersPr;
+        self.thread_replies
+            .iter()
+            .filter(move |reply| is_others && reply.is_postable())
+    }
+
+    #[must_use]
+    pub fn already_posted_replies_count(&self) -> u32 {
+        assert!(self.thread_replies.len() <= THREAD_REPLIES_MAX);
+        let count = self
+            .thread_replies
+            .iter()
+            .filter(|reply| reply.is_posted())
+            .count();
+        u32::try_from(count).expect("THREAD_REPLIES_MAX fits u32")
+    }
+
+    #[must_use]
+    pub fn cycle_step_ready(&self) -> Option<CycleStepReady> {
+        if self.mode != ReviewMode::OthersPr {
+            return None;
+        }
+        if self.next_step == Some(ReviewNextStep::Nothing) {
+            return None;
+        }
+        let reply_count =
+            u32::try_from(self.postable_replies().count()).expect("THREAD_REPLIES_MAX fits u32");
+        let comment_count =
+            u32::try_from(self.postable_comments().count()).expect("FINDINGS_MAX fits u32");
+        if reply_count > 0 || comment_count > 0 {
+            return Some(
+                CycleStepReady::reply(reply_count, comment_count)
+                    .expect("reply_count or comment_count is non-zero"),
+            );
+        }
+        if self.next_step == Some(ReviewNextStep::Ack)
+            && self.draft_ack.as_ref().is_some_and(|ack| !ack.is_posted())
+        {
+            return Some(CycleStepReady::Ack);
+        }
+        None
+    }
+
     #[must_use]
     pub fn postable_digest(&self) -> ReportDigest {
         let mut hasher = Sha256::new();
@@ -2118,6 +3031,13 @@ impl ReviewReport {
             }
             hasher.update_field(&finding.line().get().to_be_bytes());
             hasher.update_field(finding.side().as_str().as_bytes());
+            hasher.update_field(body.as_str().as_bytes());
+        }
+        for reply in self.postable_replies() {
+            let body = reply.body().expect("every postable reply has a body");
+            hasher.update_field(b"reply");
+            hasher.update_field(reply.id().as_str().as_bytes());
+            hasher.update_field(&reply.comment_id().get().to_be_bytes());
             hasher.update_field(body.as_str().as_bytes());
         }
         ReportDigest(hasher.finish_hex())
@@ -2148,6 +3068,14 @@ impl ReviewReport {
     }
 
     pub fn begin_post(&mut self, finding_ids: Vec<FindingId>) -> Result<(), String> {
+        self.begin_post_items(finding_ids, Vec::new())
+    }
+
+    pub fn begin_post_items(
+        &mut self,
+        finding_ids: Vec<FindingId>,
+        reply_ids: Vec<FindingId>,
+    ) -> Result<(), String> {
         if self.mode != ReviewMode::OthersPr {
             return Err("cannot post comments on an own-PR review".to_owned());
         }
@@ -2156,7 +3084,7 @@ impl ReviewReport {
                 "a previous review post is still pending verification on GitHub".to_owned(),
             );
         }
-        let pending = PendingPost::new(finding_ids)?;
+        let pending = PendingPost::of(finding_ids, reply_ids)?;
         for id in pending.finding_ids() {
             let matched = self.findings.iter().find(|finding| finding.id() == id);
             match matched {
@@ -2172,6 +3100,21 @@ impl ReviewReport {
                 }
             }
         }
+        for id in pending.reply_ids() {
+            let matched = self.thread_replies.iter().find(|reply| reply.id() == id);
+            match matched {
+                Some(reply) if reply.is_postable() => {}
+                Some(_) => {
+                    return Err(format!(
+                        "reply {:?} is not an unposted picked reply",
+                        id.as_str()
+                    ));
+                }
+                None => {
+                    return Err(format!("unknown reply {:?}", id.as_str()));
+                }
+            }
+        }
         self.pending_post = Some(pending);
         Ok(())
     }
@@ -2184,25 +3127,88 @@ impl ReviewReport {
         &mut self,
         posted_urls: &BTreeMap<FindingId, ReviewLink>,
     ) -> Result<usize, String> {
-        if posted_urls.is_empty() {
+        self.mark_posted_items(posted_urls, &BTreeMap::new())
+    }
+
+    pub fn mark_posted_items(
+        &mut self,
+        posted_findings: &BTreeMap<FindingId, ReviewLink>,
+        posted_replies: &BTreeMap<FindingId, ReviewLink>,
+    ) -> Result<usize, String> {
+        self.mark_posted_items_with_pending(posted_findings, posted_replies, None)
+    }
+
+    pub fn mark_posted_items_with_pending(
+        &mut self,
+        posted_findings: &BTreeMap<FindingId, ReviewLink>,
+        posted_replies: &BTreeMap<FindingId, ReviewLink>,
+        remaining_pending: Option<PendingPost>,
+    ) -> Result<usize, String> {
+        if posted_findings.is_empty() && posted_replies.is_empty() {
             return Err("posted_urls must not be empty".to_owned());
         }
-        for finding in &self.findings {
-            if posted_urls.contains_key(finding.id()) && !finding.is_postable() {
-                return Err(format!(
-                    "finding {} cannot be marked posted in its current state",
-                    finding.id()
-                ));
-            }
-        }
-        self.pending_post = None;
+        let mut candidate_findings = self.findings.clone();
+        let mut candidate_replies = self.thread_replies.clone();
         let mut updated = 0usize;
-        for finding in &mut self.findings {
-            if let Some(link) = posted_urls.get(finding.id()) {
+        for finding in &mut candidate_findings {
+            if let Some(link) = posted_findings.get(finding.id()) {
+                if !finding.is_postable() {
+                    return Err(format!(
+                        "finding {} cannot be marked posted in its current state",
+                        finding.id()
+                    ));
+                }
                 finding.mark_posted(link.clone())?;
                 updated += 1;
             }
         }
+        for reply in &mut candidate_replies {
+            if let Some(link) = posted_replies.get(reply.id()) {
+                if !reply.is_postable() {
+                    return Err(format!(
+                        "reply {} cannot be marked posted in its current state",
+                        reply.id()
+                    ));
+                }
+                reply.mark_posted(link.clone())?;
+                updated += 1;
+            }
+        }
+        if let Some(pending) = &remaining_pending {
+            for id in pending.finding_ids() {
+                if !candidate_findings
+                    .iter()
+                    .any(|f| f.id() == id && f.is_postable())
+                {
+                    return Err(format!(
+                        "remaining pending_post references finding {:?}, which is not postable",
+                        id.as_str()
+                    ));
+                }
+            }
+            for id in pending.reply_ids() {
+                if !candidate_replies
+                    .iter()
+                    .any(|r| r.id() == id && r.is_postable())
+                {
+                    return Err(format!(
+                        "remaining pending_post references reply {:?}, which is not postable",
+                        id.as_str()
+                    ));
+                }
+            }
+        }
+        validate_report_parts(
+            self.mode,
+            self.summary.as_ref(),
+            self.next_step,
+            &candidate_findings,
+            &candidate_replies,
+            self.draft_ack.as_ref(),
+        )?;
+        self.findings = candidate_findings;
+        self.thread_replies = candidate_replies;
+        self.pending_post = remaining_pending;
         Ok(updated)
     }
 }
@@ -2216,7 +3222,10 @@ pub struct CommentCounts {
 fn validate_report_parts(
     mode: ReviewMode,
     summary: Option<&ReportSummary>,
+    next_step: Option<ReviewNextStep>,
     findings: &[ReviewFinding],
+    thread_replies: &[ThreadReply],
+    draft_ack: Option<&DraftAck>,
 ) -> Result<(), String> {
     let mut total_text_bytes = summary.map_or(0, |text| text.as_str().len());
     if findings.len() > FINDINGS_MAX {
@@ -2224,6 +3233,18 @@ fn validate_report_parts(
             "review lists {} findings, exceeding limit of {FINDINGS_MAX}",
             findings.len()
         ));
+    }
+    if thread_replies.len() > THREAD_REPLIES_MAX {
+        return Err(format!(
+            "review lists {} thread replies, exceeding limit of {THREAD_REPLIES_MAX}",
+            thread_replies.len()
+        ));
+    }
+    if mode != ReviewMode::OthersPr && (!thread_replies.is_empty() || draft_ack.is_some()) {
+        return Err("thread replies and draft ACK are only valid for others-PR reviews".to_owned());
+    }
+    if next_step == Some(ReviewNextStep::Ack) && draft_ack.is_none() {
+        return Err("next_step \"ack\" requires a draft_ack entry".to_owned());
     }
     let mut seen = BTreeSet::new();
     for finding in findings {
@@ -2260,7 +3281,35 @@ fn validate_report_parts(
             ));
         }
     }
+    let mut seen_replies = BTreeSet::new();
+    let mut seen_reply_comments = BTreeSet::new();
+    for reply in thread_replies {
+        if !seen_replies.insert(reply.id.as_str()) {
+            return Err(format!("duplicate reply id {:?}", reply.id.as_str()));
+        }
+        if !seen_reply_comments.insert(reply.comment_id) {
+            return Err(format!(
+                "duplicate reply for thread comment_id {}",
+                reply.comment_id
+            ));
+        }
+        total_text_bytes = total_text_bytes.saturating_add(reply.text_bytes());
+        if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
+            return Err(format!(
+                "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
+            ));
+        }
+    }
+    if let Some(ack) = draft_ack {
+        total_text_bytes = total_text_bytes.saturating_add(ack.text_bytes());
+        if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
+            return Err(format!(
+                "review findings exceed total payload limit of {REPORT_TEXT_BYTES_TOTAL_MAX} bytes"
+            ));
+        }
+    }
     assert!(findings.len() <= FINDINGS_MAX);
+    assert!(thread_replies.len() <= THREAD_REPLIES_MAX);
     assert!(total_text_bytes <= REPORT_TEXT_BYTES_TOTAL_MAX);
     Ok(())
 }
@@ -2545,6 +3594,77 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
         }
         markdown.push('\n');
     }
+    if let Some(ack) = &report.draft_ack {
+        markdown.push_str("## Draft ACK\n\n");
+        let mut flags = String::new();
+        if ack.is_edited() {
+            flags.push_str(" [edited]");
+        }
+        if ack.is_posted() {
+            flags.push_str(" [posted]");
+        }
+        writeln!(
+            markdown,
+            "- **`{}`**{}",
+            ack.ack_line(&report.head_sha),
+            flags
+        )
+        .expect("writing to String is infallible");
+        if let Some(note) = ack.note_str() {
+            for line in note.lines() {
+                if line.is_empty() {
+                    markdown.push_str("  >\n");
+                } else {
+                    writeln!(markdown, "  > {line}").expect("writing to String is infallible");
+                }
+            }
+        }
+        if let Some(url) = ack.posted_url() {
+            writeln!(markdown, "  - Posted: {url}").expect("writing to String is infallible");
+        }
+        markdown.push('\n');
+    }
+
+    if !report.thread_replies.is_empty() {
+        markdown.push_str("## Thread Replies\n\n");
+        for reply in &report.thread_replies {
+            let mut flags = String::new();
+            if reply.is_picked() {
+                flags.push_str(" [picked]");
+            }
+            if reply.is_edited() {
+                flags.push_str(" [edited]");
+            }
+            if reply.is_posted() {
+                flags.push_str(" [posted]");
+            }
+            writeln!(
+                markdown,
+                "- **`{}`** (`{}`, comment `{}`, `{}`){} — {}",
+                reply.id,
+                reply.location_label(),
+                reply.comment_id,
+                reply.status,
+                flags,
+                reply.reason.as_str().trim(),
+            )
+            .expect("writing to String is infallible");
+            if let Some(body) = reply.body_str() {
+                for line in body.lines() {
+                    if line.is_empty() {
+                        markdown.push_str("  >\n");
+                    } else {
+                        writeln!(markdown, "  > {line}").expect("writing to String is infallible");
+                    }
+                }
+            }
+            if let Some(url) = reply.posted_url() {
+                writeln!(markdown, "  - Posted: {url}").expect("writing to String is infallible");
+            }
+        }
+        markdown.push('\n');
+    }
+
     markdown
 }
 
@@ -2659,9 +3779,57 @@ pub fn preserve_edited_findings(
         merged.push(kept);
         changed = true;
     }
-    validate_report_parts(incoming.mode, incoming.summary.as_ref(), &merged)?;
+    let mut merged_replies = incoming.thread_replies.clone();
+    let same_commit_followup = incoming.previous_head_sha.as_ref() == Some(&incoming.head_sha);
+    for previous_reply in &previous.thread_replies {
+        if !previous_reply.is_user_curated() {
+            continue;
+        }
+        if let Some(target) = merged_replies
+            .iter_mut()
+            .find(|candidate| candidate.comment_id == previous_reply.comment_id)
+        {
+            if previous_reply.is_posted()
+                && same_commit_followup
+                && target.body != previous_reply.body
+            {
+                continue;
+            }
+            if target.body != previous_reply.body {
+                target.body.clone_from(&previous_reply.body);
+                changed = true;
+            }
+            if target.edited != previous_reply.edited {
+                target.edited = previous_reply.edited;
+                changed = true;
+            }
+            if target.state != previous_reply.state {
+                target.state = previous_reply.state.clone();
+                changed = true;
+            }
+        }
+    }
+    let mut merged_ack = incoming.draft_ack.clone();
+    if let Some(previous_ack) = &previous.draft_ack
+        && (previous_ack.is_posted() || (previous_ack.is_edited() && incoming.draft_ack.is_some()))
+        && merged_ack.as_ref() != Some(previous_ack)
+    {
+        merged_ack = Some(previous_ack.clone());
+        changed = true;
+    }
+    validate_report_parts(
+        incoming.mode,
+        incoming.summary.as_ref(),
+        incoming.next_step,
+        &merged,
+        &merged_replies,
+        merged_ack.as_ref(),
+    )?;
     incoming.findings = merged;
+    incoming.thread_replies = merged_replies;
+    incoming.draft_ack = merged_ack;
     assert!(incoming.findings.len() <= FINDINGS_MAX);
+    assert!(incoming.thread_replies.len() <= THREAD_REPLIES_MAX);
     Ok(changed)
 }
 
@@ -3672,6 +4840,152 @@ mod tests {
         assert_eq!(
             incoming_no_body.finding(&f1).unwrap().body_str(),
             Some("kept body")
+        );
+    }
+
+    #[test]
+    fn follow_up_thread_replies_and_draft_ack_lifecycle_and_forged_url_rejection() {
+        let page = GitHubPullPage::parse("https://github.com/cashubtc/cdk/pull/2736").unwrap();
+        let raw_replies = format!(
+            r#"{{
+                "head_sha": "{SHA_B}",
+                "previous_head_sha": "{SHA_A}",
+                "next_step": "reply",
+                "findings": [],
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/a.rs","line":10,"status":"addressed","reason":"fixed in commit","body":"ty"}},
+                    {{"id":"r2","comment_id":102,"path":"src/b.rs","line":20,"status":"answered","reason":"author explained","body":"makes sense, ty"}},
+                    {{"id":"r3","comment_id":103,"path":"src/c.rs","status":"ignored","reason":"still missing check","body":"still hits overflow?"}}
+                ]
+            }}"#
+        );
+        let mut report = ReviewReport::parse(&raw_replies).unwrap();
+        assert_eq!(report.next_step(), Some(ReviewNextStep::Reply));
+        assert_eq!(report.previous_head_sha().map(GitOid::as_str), Some(SHA_A));
+        assert_eq!(report.postable_replies().count(), 3);
+        let step = report.cycle_step_ready().unwrap();
+        assert_eq!(
+            step,
+            crate::review_watch::CycleStepReady::reply(3, 0).unwrap()
+        );
+        assert_eq!(
+            step.notice_text(&page),
+            "3 replies drafted on cashubtc/cdk#2736"
+        );
+
+        let before_digest = report.postable_digest();
+        let r1 = FindingId::parse("r1").unwrap();
+        let r2 = FindingId::parse("r2").unwrap();
+        let r3 = FindingId::parse("r3").unwrap();
+        report.edit_reply_draft(&r1, "thanks!").unwrap();
+        assert_ne!(report.postable_digest(), before_digest);
+        assert!(report.thread_replies()[0].is_edited());
+
+        assert!(!report.toggle_reply_picked(&r3).unwrap());
+        assert_eq!(report.postable_replies().count(), 2);
+        report.pick_reply_with_draft(&r3, "follow-up?").unwrap();
+        assert_eq!(report.postable_replies().count(), 3);
+
+        let mut posted_replies = BTreeMap::new();
+        for (idx, id) in [r1.clone(), r2.clone(), r3.clone()].into_iter().enumerate() {
+            posted_replies.insert(
+                id,
+                ReviewLink::parse_for_pull(
+                    &format!(
+                        "https://github.com/cashubtc/cdk/pull/2736#discussion_r{}",
+                        200 + idx
+                    ),
+                    &page,
+                )
+                .unwrap(),
+            );
+        }
+        report
+            .begin_post_items(Vec::new(), vec![r1.clone(), r2.clone(), r3.clone()])
+            .unwrap();
+        assert_eq!(
+            report
+                .mark_posted_items(&BTreeMap::new(), &posted_replies)
+                .unwrap(),
+            3
+        );
+        assert_eq!(report.postable_replies().count(), 0);
+        assert_eq!(report.already_posted_replies_count(), 3);
+        assert_eq!(report.cycle_step_ready(), None);
+
+        let mut incoming_recheck = ReviewReport::parse(&raw_replies).unwrap();
+        assert!(preserve_edited_findings(&report, &mut incoming_recheck).unwrap());
+        assert!(incoming_recheck.thread_replies()[0].is_posted());
+
+        let raw_ack = format!(
+            r#"{{
+                "head_sha": "{SHA_B}",
+                "previous_head_sha": "{SHA_A}",
+                "next_step": "ack",
+                "findings": [],
+                "draft_ack": {{"kind":"ack","note":"tested locally"}}
+            }}"#
+        );
+        let mut ack_report = ReviewReport::parse(&raw_ack).unwrap();
+        let ack_step = ack_report.cycle_step_ready().unwrap();
+        assert_eq!(ack_step, crate::review_watch::CycleStepReady::Ack);
+        assert_eq!(
+            ack_step.notice_text(&page),
+            "ready to ACK cashubtc/cdk#2736"
+        );
+        ack_report
+            .edit_draft_ack(DraftAckKind::UtAck, "code review only")
+            .unwrap();
+        assert_eq!(ack_report.draft_ack().unwrap().kind(), DraftAckKind::UtAck);
+        let ack_link = ReviewLink::parse_for_pull(
+            "https://github.com/cashubtc/cdk/pull/2736#pullrequestreview-99",
+            &page,
+        )
+        .unwrap();
+        ack_report.mark_draft_ack_posted(ack_link).unwrap();
+        assert_eq!(ack_report.cycle_step_ready(), None);
+
+        let forged_reply = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_B}","findings":[],"thread_replies":[{{"id":"r1","comment_id":101,"path":"src/a.rs","status":"addressed","reason":"fixed","body":"ty","posted_url":"https://github.com/cashubtc/cdk/pull/2736#discussion_r1"}}]}}"#
+        ))
+        .unwrap();
+        assert!(forged_reply.validate_incoming_posted_urls(None).is_err());
+
+        let forged_ack = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_B}","findings":[],"draft_ack":{{"kind":"ack","posted_url":"https://github.com/cashubtc/cdk/pull/2736#pullrequestreview-1"}}}}"#
+        ))
+        .unwrap();
+        assert!(forged_ack.validate_incoming_posted_urls(None).is_err());
+
+        let dup_comment_id = ReviewReport::parse(&format!(
+            r#"{{
+                "head_sha": "{SHA_B}",
+                "findings": [],
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/a.rs","status":"addressed","reason":"fixed","body":"ty"}},
+                    {{"id":"r2","comment_id":101,"path":"src/a.rs","status":"open","reason":"again","body":"second"}}
+                ]
+            }}"#
+        ));
+        assert!(dup_comment_id.is_err());
+
+        let mut same_commit_followup = ReviewReport::parse(&format!(
+            r#"{{
+                "head_sha": "{SHA_B}",
+                "previous_head_sha": "{SHA_B}",
+                "next_step": "reply",
+                "findings": [],
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/a.rs","status":"open","reason":"author asked a follow-up","body":"yes, please guard overflow"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        assert!(!preserve_edited_findings(&report, &mut same_commit_followup).unwrap());
+        assert!(!same_commit_followup.thread_replies()[0].is_posted());
+        assert_eq!(
+            same_commit_followup.thread_replies()[0].body_str(),
+            Some("yes, please guard overflow")
         );
     }
 }

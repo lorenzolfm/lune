@@ -166,6 +166,9 @@ pub enum ReviewAction {
     PostComments {
         pr: Option<lune_protocol::github::GitHubPullPage>,
     },
+    AckPull {
+        pr: Option<lune_protocol::github::GitHubPullPage>,
+    },
 }
 
 enum SaveResult {
@@ -566,8 +569,9 @@ impl ReviewPane {
                 };
                 let selected_finding = prev_selected.filter(|id| loaded.finding(id).is_some());
                 let editor_stale = match &prev_editor {
-                    Some(editor) => loaded
-                        .finding(&editor.finding_id)
+                    Some(editor) => editor
+                        .finding_id()
+                        .and_then(|id| loaded.finding(id))
                         .is_none_or(ReviewFinding::is_terminal),
                     None => false,
                 };
@@ -910,7 +914,9 @@ impl ReviewPane {
             }
             EditorOutcome::Cancel => ReviewAction::None,
             EditorOutcome::Save(draft) => {
-                let finding_id = editor.finding_id.clone();
+                let Some(finding_id) = editor.finding_id().cloned() else {
+                    return ReviewAction::None;
+                };
                 let purpose = editor.purpose;
                 let result = match purpose {
                     DraftPurpose::Edit { .. } => self.apply_draft_edit(&finding_id, draft),
@@ -1045,19 +1051,32 @@ impl ReviewPane {
             .picked_findings()
             .map(|finding| finding.id().clone())
             .collect();
-        if picked_ids.is_empty() {
-            return ReviewAction::Notice(
-                "No findings picked — press x on findings to pick them first".to_owned(),
-            );
-        }
         if state.loaded.report.mode().is_own_pr() {
-            ReviewAction::StartFix {
+            if picked_ids.is_empty() {
+                return ReviewAction::Notice(
+                    "No findings picked — press x on findings to pick them first".to_owned(),
+                );
+            }
+            return ReviewAction::StartFix {
                 pr: None,
                 reviewed_head: state.loaded.report.head_sha().clone(),
                 finding_ids: picked_ids,
-            }
-        } else {
+            };
+        }
+        let picked_replies = state.loaded.report.postable_replies().count();
+        if !picked_ids.is_empty() || picked_replies > 0 {
             ReviewAction::PostComments { pr: None }
+        } else if state
+            .loaded
+            .report
+            .draft_ack()
+            .is_some_and(|ack| !ack.is_posted())
+        {
+            ReviewAction::AckPull { pr: None }
+        } else {
+            ReviewAction::Notice(
+                "No findings or replies picked — press x on findings to pick them first".to_owned(),
+            )
         }
     }
 
@@ -1413,7 +1432,38 @@ impl ReviewPane {
                 };
                 (format!(" {text}"), color)
             }),
-            FindingsState::Absent { .. } | FindingsState::Loaded(_) => None,
+            FindingsState::Absent { .. } => None,
+            FindingsState::Loaded(state) => {
+                let report = &state.loaded.report;
+                let replies = report.postable_replies().count();
+                let comments = report.postable_comments().count();
+                if replies > 0 {
+                    let reply_word = if replies == 1 { "reply" } else { "replies" };
+                    let text = if comments > 0 {
+                        let comment_word = if comments == 1 { "comment" } else { "comments" };
+                        format!(
+                            " {replies} {reply_word} and {comments} {comment_word} drafted — press a to post, F to edit"
+                        )
+                    } else {
+                        format!(" {replies} {reply_word} drafted — press a to post, F to edit")
+                    };
+                    Some((text, moonlight::CYAN))
+                } else {
+                    report
+                        .draft_ack()
+                        .filter(|ack| !ack.is_posted())
+                        .map(|ack| {
+                            (
+                                format!(
+                                    " Ready to {} {} — press a to ACK, F for details",
+                                    ack.kind().tag(),
+                                    crate::review_findings::short_sha(report.head_sha())
+                                ),
+                                moonlight::GREEN,
+                            )
+                        })
+                }
+            }
         }
     }
 

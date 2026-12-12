@@ -1027,6 +1027,28 @@ impl Shared {
         .await
     }
 
+    pub async fn watch_review(
+        &self,
+        answer: Answer,
+        request: api::WatchReviewRequest,
+    ) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.watch_review(request).await
+        })
+        .await
+    }
+
+    pub async fn unwatch_review(
+        &self,
+        answer: Answer,
+        request: api::UnwatchReviewRequest,
+    ) -> Result<api::UnwatchReviewResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.unwatch_review(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -2457,6 +2479,20 @@ mod tests {
             &self,
             _: GrpcRequest<api::PostReviewCommentsRequest>,
         ) -> Result<GrpcResponse<Self::PostReviewCommentsStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn watch_review(
+            &self,
+            _: GrpcRequest<api::WatchReviewRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn unwatch_review(
+            &self,
+            _: GrpcRequest<api::UnwatchReviewRequest>,
+        ) -> Result<GrpcResponse<api::UnwatchReviewResponse>, Status> {
             Err(unserved())
         }
 

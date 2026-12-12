@@ -193,6 +193,7 @@ enum Stage {
     NothingToPost {
         reviewed_head: GitOid,
         counts: CommentCounts,
+        already_posted_replies: u32,
     },
     Confirm {
         ready: ReadyToPost,
@@ -255,12 +256,17 @@ impl ReviewPost {
         };
         self.stage = match inspected {
             Ok(InspectedReviewPost::NothingToPost {
-                page, head, counts, ..
+                page,
+                head,
+                counts,
+                already_posted_replies,
+                ..
             }) => {
                 assert_eq!(page, self.page);
                 Stage::NothingToPost {
                     reviewed_head: head.reviewed_head().clone(),
                     counts,
+                    already_posted_replies,
                 }
             }
             Ok(InspectedReviewPost::Ready(ready)) => {
@@ -338,7 +344,7 @@ impl ReviewPost {
         let Stage::Confirm { ready, scroll } = &mut self.stage else {
             return;
         };
-        let count = ready.candidates().len();
+        let count = ready.total_items();
         assert!(*scroll < count);
         let scroll_max = count - 1;
         *scroll = scroll.saturating_add_signed(by).min(scroll_max);
@@ -427,16 +433,19 @@ impl ReviewPost {
             Stage::NothingToPost {
                 reviewed_head,
                 counts,
+                already_posted_replies,
             } => {
                 let header = menu::wrap(
                     &format!("{right}  ({})", short_sha(reviewed_head)),
                     inner,
                     accent_bold,
                 );
-                let message = if counts.already_posted > 0 {
+                let total_already = counts
+                    .already_posted
+                    .saturating_add(*already_posted_replies);
+                let message = if total_already > 0 {
                     format!(
-                        "All {} comment finding(s) on {target} are already posted.",
-                        counts.already_posted
+                        "All {total_already} comment/reply item(s) on {target} are already posted."
                     )
                 } else if counts.skipped > 0 {
                     format!(
@@ -444,7 +453,7 @@ impl ReviewPost {
                         counts.skipped
                     )
                 } else {
-                    format!("No unposted comment findings to post for {target}.")
+                    format!("No unposted comments or replies to post for {target}.")
                 };
                 let mut body = Vec::new();
                 body.push(Line::default());
@@ -453,12 +462,12 @@ impl ReviewPost {
                 (vec![(Hint::Esc, "Close")], false)
             }
             Stage::Confirm { ready, scroll } => {
-                let count = ready.candidates().len();
+                let count = ready.total_items();
                 assert!(*scroll < count);
-                let noun = if count == 1 { "comment" } else { "comments" };
+                let phrase = items_phrase(ready.candidates().len(), ready.replies().len());
                 let mut header = menu::wrap(
                     &format!(
-                        "Post {count} {noun} on {right}  ({})",
+                        "Post {phrase} on {right}  ({})",
                         short_sha(ready.reviewed_head())
                     ),
                     inner,
@@ -480,10 +489,13 @@ impl ReviewPost {
                 let body_room = content_room.saturating_sub(header.len());
                 let mut body = Vec::new();
                 let counts = ready.counts();
-                if counts.already_posted > 0 || counts.skipped > 0 {
+                let already = counts
+                    .already_posted
+                    .saturating_add(ready.already_posted_replies());
+                if already > 0 || counts.skipped > 0 {
                     let mut parts = Vec::new();
-                    if counts.already_posted > 0 {
-                        parts.push(format!("{} already posted", counts.already_posted));
+                    if already > 0 {
+                        parts.push(format!("{already} already posted"));
                     }
                     if counts.skipped > 0 {
                         parts.push(format!("{} skipped", counts.skipped));
@@ -491,24 +503,36 @@ impl ReviewPost {
                     body.extend(menu::wrap(&parts.join(" · "), inner, dim));
                 }
                 body.push(Line::default());
-                for (index, candidate) in ready.candidates().iter().enumerate().skip(*scroll) {
-                    if body.len() >= body_room {
-                        break;
-                    }
+                let mut entries: Vec<String> = Vec::with_capacity(count);
+                for candidate in ready.candidates() {
                     let location = match candidate.start_line() {
                         Some(start) => format!("{}:{start}-{}", candidate.path(), candidate.line()),
                         None => format!("{}:{}", candidate.path(), candidate.line()),
                     };
-                    body.extend(brief::paragraphs(
-                        &format!(
-                            "{}. {location} [{}] — {}",
-                            index + 1,
-                            candidate.side(),
-                            candidate.summary()
-                        ),
-                        inner,
-                        Style::new(),
+                    entries.push(format!(
+                        "{}. {location} [{}] — {}",
+                        entries.len() + 1,
+                        candidate.side(),
+                        candidate.summary()
                     ));
+                }
+                for reply in ready.replies() {
+                    let location = match (reply.path(), reply.line()) {
+                        (Some(path), Some(line)) => format!("{path}:{line}"),
+                        (Some(path), None) => path.to_string(),
+                        (None, _) => format!("comment #{}", reply.comment_id()),
+                    };
+                    entries.push(format!(
+                        "{}. reply {location} — {}",
+                        entries.len() + 1,
+                        reply.body()
+                    ));
+                }
+                for entry in entries.iter().skip(*scroll) {
+                    if body.len() >= body_room {
+                        break;
+                    }
+                    body.extend(brief::paragraphs(entry, inner, Style::new()));
                 }
                 append_fitted(&mut lines, header, body, content_room);
                 let confirm_label = if ready.head_moved() {
@@ -522,14 +546,13 @@ impl ReviewPost {
                 )
             }
             Stage::Posting { ready } => {
-                let count = ready.candidates().len();
-                let noun = if count == 1 { "comment" } else { "comments" };
+                let phrase = items_phrase(ready.candidates().len(), ready.replies().len());
                 let header = menu::wrap(
                     &format!("{right}  ({})", short_sha(ready.reviewed_head())),
                     inner,
                     accent_bold,
                 );
-                let message = format!("Posting {count} {noun} on {target}…");
+                let message = format!("Posting {phrase} on {target}…");
                 let body = menu::waiting(&message, inner, dim, sidebar::frame(wall));
                 let visible =
                     is_spinner_visible(inner, &body, content_room.saturating_sub(header.len()));
@@ -537,10 +560,12 @@ impl ReviewPost {
                 (vec![(Hint::Esc, "Close")], visible)
             }
             Stage::Posted { posted, yanked } => {
-                let count = posted.posted_count().get();
-                let noun = if count == 1 { "comment" } else { "comments" };
+                let phrase = items_phrase(
+                    usize::try_from(posted.comments_count()).unwrap_or(0),
+                    usize::try_from(posted.replies_count()).unwrap_or(0),
+                );
                 let header = menu::wrap(
-                    &format!("Posted {count} {noun} on {target}"),
+                    &format!("Posted {phrase} on {target}"),
                     inner,
                     ok_style.add_modifier(Modifier::BOLD),
                 );
@@ -574,6 +599,18 @@ impl ReviewPost {
             cadence.spin();
         }
         cadence
+    }
+}
+
+fn items_phrase(comments: usize, replies: usize) -> String {
+    match (comments, replies) {
+        (0, r) => format!("{r} {}", if r == 1 { "reply" } else { "replies" }),
+        (c, 0) => format!("{c} {}", if c == 1 { "comment" } else { "comments" }),
+        (c, r) => format!(
+            "{c} {} and {r} {}",
+            if c == 1 { "comment" } else { "comments" },
+            if r == 1 { "reply" } else { "replies" }
+        ),
     }
 }
 
@@ -694,6 +731,7 @@ mod tests {
                 head,
                 digest,
                 counts,
+                already_posted_replies: 0,
             };
         }
         let candidates: Vec<PostCandidate> = (0..count)
@@ -843,6 +881,7 @@ mod tests {
                 already_posted: 3,
                 skipped: 0,
             },
+            already_posted_replies: 0,
         };
         assert!(modal.inspected(Ok(empty)));
         let screen = rendered(&modal);

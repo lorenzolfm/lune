@@ -71,7 +71,8 @@ use crate::api::{
     ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
     ShowResponse, StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest,
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    WaitingRequest, WaitingResponse,
+    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -98,7 +99,7 @@ use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agy, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
     github, keeps, log, machine, owns, pi, ports, printed, program, projects, release, remote,
-    repositories, skills, state, tailnet, topics, watch, work,
+    repositories, review_watch, skills, state, tailnet, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -319,13 +320,20 @@ pub async fn serve(
     let git_refresher = git::follow(core.clone(), wake_git, git_woken, GIT_STATUS_SWEEP)?;
     let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
+    let wake_github_watch = wake_github.clone();
+    let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
+    let (review_watch, watch_wake) =
+        review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
+    flows
+        .send(flows::Command::AttachReviewWatch(review_watch.clone()))
+        .map_err(|_| io::Error::other("flows stopped before attaching review watch"))?;
     let listeners = github::follow(
         core.clone(),
         (wake_github, github_woken),
         PULL_REQUEST_RESTS,
         wake_fetches,
+        Some(watch_wake),
     )?;
-    let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     core.send(Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("core stopped before attaching flows"))?;
     layouts
@@ -369,6 +377,7 @@ pub async fn serve(
         bridges,
         layouts,
         flows,
+        review_watch,
         listings,
         git_refresher,
         ask_sessions,
@@ -764,6 +773,7 @@ struct Host {
     bridges: Arc<Bridges>,
     layouts: SyncSender<layouts::Command>,
     flows: SyncSender<flows::Command>,
+    review_watch: SyncSender<review_watch::Command>,
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
@@ -1558,9 +1568,22 @@ impl Daemon for Host {
         }
         let guard = PostingAckGuard::try_acquire(&self.ack_posts, submission.post_key())
             .map_err(DaemonError::from)?;
+        let review_watch = self.review_watch.clone();
         let answer = late(move || {
             let _guard = guard;
-            Ok::<_, Unposted>(submission.post()?.answer())
+            let link = submission.post()?;
+            ack::record_draft_ack_posted(submission.page(), submission.head(), &link);
+            if let Ok(gh_page) =
+                lune_protocol::github::GitHubPullPage::of(submission.page().clone())
+            {
+                review_watch::notify_user_posted(
+                    &review_watch,
+                    &gh_page,
+                    submission.head().clone(),
+                    None,
+                );
+            }
+            Ok::<_, Unposted>(link.answer())
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1606,9 +1629,89 @@ impl Daemon for Host {
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let answer =
-            late(move || Ok::<_, crate::review_post::Unposted>(submission.post()?.answer()));
+        let review_watch = self.review_watch.clone();
+        let answer = late(move || {
+            let outcome = submission.post()?;
+            if let crate::review_post::PostOutcome::Posted(ref posted) = outcome {
+                review_watch::notify_user_posted(
+                    &review_watch,
+                    posted.page(),
+                    posted.reviewed_head().clone(),
+                    submission.dir().cloned(),
+                );
+            }
+            Ok::<_, crate::review_post::Unposted>(outcome.answer())
+        });
         Ok(Response::new(self.counted(answer)))
+    }
+
+    async fn watch_review(
+        &self,
+        request: Request<WatchReviewRequest>,
+    ) -> Result<Response<()>, Status> {
+        let WatchReviewRequest {
+            on,
+            url,
+            reviewed_head,
+            dir,
+        } = request.into_inner();
+        let pr = lune_protocol::github::GitHubPullPage::parse(&url)
+            .map_err(|why| InvalidRequest::new(format!("url: {why}")))?;
+        let head = lune_domain::flows::GitOid::parse(&reviewed_head)
+            .map_err(|why| InvalidRequest::new(format!("reviewed_head: {why}")))?;
+        let parsed_dir = dir
+            .as_deref()
+            .map(Dir::parse)
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("dir: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .watch_review(WatchReviewRequest {
+                    on: None,
+                    url,
+                    reviewed_head,
+                    dir,
+                })
+                .await;
+        }
+        let review_watch = self.review_watch.clone();
+        blocking(move || -> Result<(), DaemonError> {
+            let result =
+                review_watch::ask(&review_watch, |answer| review_watch::Command::UserPosted {
+                    pr,
+                    reviewed_head: head,
+                    dir: parsed_dir,
+                    answer,
+                })
+                .map_err(PreconditionFailed::new)?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(()))
+    }
+
+    async fn unwatch_review(
+        &self,
+        request: Request<UnwatchReviewRequest>,
+    ) -> Result<Response<UnwatchReviewResponse>, Status> {
+        let UnwatchReviewRequest { on, url } = request.into_inner();
+        let pr = lune_protocol::github::GitHubPullPage::parse(&url)
+            .map_err(|why| InvalidRequest::new(format!("url: {why}")))?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .unwatch_review(UnwatchReviewRequest { on: None, url })
+                .await;
+        }
+        let review_watch = self.review_watch.clone();
+        let removed = blocking(move || -> Result<bool, DaemonError> {
+            review_watch::ask(&review_watch, |answer| review_watch::Command::Unwatch {
+                pr,
+                answer,
+            })
+            .map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(UnwatchReviewResponse { removed }))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -2242,6 +2345,7 @@ impl Daemon for Host {
             pr_url,
             expected_head_sha,
             review_skills,
+            since_head_sha,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
@@ -2260,6 +2364,11 @@ impl Daemon for Host {
             .map(lune_domain::flows::GitOid::parse)
             .transpose()
             .map_err(|why| InvalidRequest::new(format!("expected_head_sha: {why}")))?;
+        let since_head = since_head_sha
+            .as_deref()
+            .map(lune_domain::flows::GitOid::parse)
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("since_head_sha: {why}")))?;
         let parsed_review_skills = review_skills
             .as_ref()
             .map(|selection| lune_domain::flows::ReviewSkills::parse_selection(&selection.skills))
@@ -2274,6 +2383,7 @@ impl Daemon for Host {
                     pr_url,
                     expected_head_sha,
                     review_skills,
+                    since_head_sha,
                 })
                 .await;
         }
@@ -2282,8 +2392,17 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            let review = flows::ops::prepare_review_start(&folder.dir, pr, expected_head.as_ref())
+            let base = flows::ops::prepare_review_start(&folder.dir, pr, expected_head.as_ref())
                 .map_err(PreconditionFailed::new)?;
+            let review = match since_head {
+                Some(since) => lune_domain::flows::ReviewContext::follow_up(
+                    base.pr().clone(),
+                    base.head_sha().clone(),
+                    since,
+                    base.mode(),
+                ),
+                None => base,
+            };
             let result = flows::ask(&flows, |answer| flows::Command::StartReview {
                 worktree: worktree_id,
                 folder,
@@ -3613,6 +3732,7 @@ mod tests {
         let host_with = |core: std::sync::mpsc::SyncSender<super::Command>| {
             let (layouts, _laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
+            let (review_watch, _review_watch) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
             let bridges = Arc::default();
             let forwards = Arc::new(crate::forwards::Forwards::new(
@@ -3629,6 +3749,7 @@ mod tests {
                 bridges,
                 layouts,
                 flows,
+                review_watch,
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
@@ -3976,6 +4097,7 @@ mod tests {
         let (core, _core_rx) = mpsc::sync_channel(1);
         let (layouts, _layouts_rx) = mpsc::sync_channel(1);
         let (flows, _flows_rx) = mpsc::sync_channel(1);
+        let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
         let bridges = Arc::default();
         let forwards = Arc::new(crate::forwards::Forwards::new(
             Arc::clone(&bridges),
@@ -3991,6 +4113,7 @@ mod tests {
             bridges,
             layouts,
             flows,
+            review_watch,
             listings: Arc::default(),
             git_refresher: crate::git::Refresher::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),

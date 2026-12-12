@@ -451,3 +451,107 @@ fn refused_post_reports_reason_and_leaves_every_finding_unposted() {
         );
     }
 }
+
+#[test]
+fn posts_thread_replies_registers_watch_and_never_double_posts() {
+    let tmp = TempDir::new().unwrap();
+    let fake_bin = tmp.path().join("bin");
+    let state_home = tmp.path().join("state");
+    let log_dir = tmp.path().join("logs");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let payloads_log = log_dir.join("replies.log");
+    let gh_script = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n\
+  printf '{{\"headRefOid\":\"{SHA_2}\"}}\\n'\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"api\" ]; then\n\
+  prev=\"\"\n\
+  endpoint=\"\"\n\
+  input_file=\"\"\n\
+  for arg in \"$@\"; do\n\
+    if [ \"$prev\" = \"--input\" ]; then\n\
+      input_file=\"$arg\"\n\
+    fi\n\
+    case \"$arg\" in\n\
+      repos/*) endpoint=\"$arg\" ;;\n\
+    esac\n\
+    prev=\"$arg\"\n\
+  done\n\
+  if [ -n \"$input_file\" ]; then\n\
+    printf '%s => %s\\n' \"$endpoint\" \"$(cat \"$input_file\")\" >> \"{}\"\n\
+  fi\n\
+  printf '{{\"html_url\":\"https://github.com/acme/widget/pull/42#discussion_r999\"}}\\n'\n\
+  exit 0\n\
+fi\n\
+exit 1\n",
+        payloads_log.display()
+    );
+    write_fake_gh(&fake_bin, &gh_script);
+
+    let review_json = format!(
+        r#"{{
+            "head_sha": "{SHA_2}",
+            "previous_head_sha": "{SHA_1}",
+            "next_step": "reply",
+            "findings": [],
+            "thread_replies": [
+                {{"id":"r1","comment_id":101,"path":"src/a.rs","line":10,"status":"addressed","reason":"fixed","body":"ty"}},
+                {{"id":"r2","comment_id":102,"path":"src/b.rs","line":20,"status":"answered","reason":"explained","body":"makes sense, ty"}},
+                {{"id":"r3","comment_id":103,"path":"src/c.rs","status":"open","reason":"missing check","body":"still missing check?"}}
+            ]
+        }}"#
+    );
+    let review_path = write_review_json(&state_home, SHA_2, &review_json);
+
+    let declined = run_lune_review_post(&fake_bin, &state_home, &work_dir, PR_URL, "n\n");
+    assert!(!declined.status.success());
+    assert!(!payloads_log.exists());
+
+    let confirmed = run_lune_review_post(&fake_bin, &state_home, &work_dir, PR_URL, "y\n");
+    assert!(
+        confirmed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&confirmed.stderr)
+    );
+    let payloads = fs::read_to_string(&payloads_log).unwrap();
+    assert!(
+        payloads.contains("repos/acme/widget/pulls/42/comments/101/replies => {\"body\":\"ty\"}")
+    );
+    assert!(payloads.contains(
+        "repos/acme/widget/pulls/42/comments/102/replies => {\"body\":\"makes sense, ty\"}"
+    ));
+    assert!(payloads.contains(
+        "repos/acme/widget/pulls/42/comments/103/replies => {\"body\":\"still missing check?\"}"
+    ));
+
+    let after = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
+    assert!(
+        after
+            .thread_replies()
+            .iter()
+            .all(lune_domain::reviews::ThreadReply::is_posted)
+    );
+    assert_eq!(after.cycle_step_ready(), None);
+
+    let watch_file = state_home
+        .join("lune")
+        .join(lune_domain::review_watch::WATCHED_REVIEWS_FILE);
+    let watched_raw = fs::read_to_string(&watch_file).unwrap();
+    assert!(watched_raw.contains(PR_URL), "{watched_raw}");
+    assert!(watched_raw.contains(SHA_2), "{watched_raw}");
+
+    let repeat = run_lune_review_post(&fake_bin, &state_home, &work_dir, PR_URL, "y\n");
+    assert!(repeat.status.success());
+    let repeat_err = String::from_utf8_lossy(&repeat.stderr);
+    assert!(repeat_err.contains("already posted"), "{repeat_err}");
+    assert_eq!(
+        fs::read_to_string(&payloads_log).unwrap().lines().count(),
+        3
+    );
+}

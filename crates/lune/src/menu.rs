@@ -1839,6 +1839,7 @@ impl Chain {
             | Offer::YankIssue(_)
             | Offer::AckPull(..)
             | Offer::PostReviewComments(..)
+            | Offer::UnwatchReview(..)
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
@@ -2021,6 +2022,7 @@ pub struct Context {
     focus: Focus,
     origin: Origin,
     review_findings: ReviewFindingsContext,
+    watched_pr: Option<GitHubPullPage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2205,6 +2207,7 @@ enum Offer<'t> {
     YankIssue(Option<&'t Issue>),
     AckPull(&'t PullPage, &'t Dir),
     PostReviewComments(GitHubPullPage, &'t Dir),
+    UnwatchReview(&'t GitHubPullPage),
     FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -2286,6 +2289,7 @@ impl Context {
             focus: Focus::Machine,
             origin,
             review_findings: ReviewFindingsContext::None,
+            watched_pr: None,
         }
     }
 
@@ -2296,6 +2300,7 @@ impl Context {
             focus: Focus::Project(project),
             origin,
             review_findings: ReviewFindingsContext::None,
+            watched_pr: None,
         }
     }
 
@@ -2314,6 +2319,7 @@ impl Context {
             },
             origin,
             review_findings: ReviewFindingsContext::None,
+            watched_pr: None,
         }
     }
 
@@ -2334,6 +2340,7 @@ impl Context {
             },
             origin,
             review_findings: ReviewFindingsContext::None,
+            watched_pr: None,
         }
     }
 
@@ -2354,6 +2361,7 @@ impl Context {
             },
             origin,
             review_findings: ReviewFindingsContext::None,
+            watched_pr: None,
         }
     }
 
@@ -2376,6 +2384,7 @@ impl Context {
             },
             origin,
             review_findings: ReviewFindingsContext::None,
+            watched_pr: None,
         }
     }
 
@@ -2383,6 +2392,14 @@ impl Context {
     pub fn with_review_findings(mut self, findings: ReviewFindingsContext) -> Context {
         if self.worktree_row().is_some() {
             self.review_findings = findings;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_watched_pr(mut self, watched_pr: Option<GitHubPullPage>) -> Context {
+        if self.worktree_row().is_some() {
+            self.watched_pr = watched_pr;
         }
         self
     }
@@ -2744,6 +2761,10 @@ impl Context {
                 let (page, dir) = self.open_pull_target()?;
                 let page = GitHubPullPage::of(page.clone()).ok()?;
                 Offer::PostReviewComments(page, dir)
+            }
+            Action::UnwatchReview => {
+                let page = self.watched_pr.as_ref()?;
+                Offer::UnwatchReview(page)
             }
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue,
@@ -3411,6 +3432,10 @@ pub enum Done {
         page: GitHubPullPage,
         dir: Dir,
     },
+    UnwatchReview {
+        on: Machine,
+        page: GitHubPullPage,
+    },
     Ssh(Destination),
     Forget(Destination),
     Worktree(Machine, ProjectId, Branch),
@@ -4051,6 +4076,10 @@ impl InteractiveMenu {
                     dir: dir.clone(),
                 })
             }
+            Offer::UnwatchReview(page) => InteractiveDid::Closed(Done::UnwatchReview {
+                on: context.machine().clone(),
+                page: page.clone(),
+            }),
             Offer::Shortcut(shortcut) => InteractiveDid::Closed(Done::Shortcut(shortcut)),
             Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => InteractiveDid::Closed(Done::StartFlow {
@@ -7218,7 +7247,10 @@ mod tests {
             directory("/w/lune"),
             with_open_pr,
             Origin::Sidebar,
-        );
+        )
+        .with_watched_pr(Some(
+            GitHubPullPage::parse("https://github.com/owner/repo/pull/42").unwrap(),
+        ));
         let contexts = [
             own_view(),
             view_row(),
@@ -10483,8 +10515,29 @@ mod tests {
             closed(did),
             Done::PostReviewComments {
                 on: Machine::Local,
-                page: GitHubPullPage::of(open_pr.page).unwrap(),
+                page: GitHubPullPage::of(open_pr.page.clone()).unwrap(),
                 dir: directory("/w/lune/feat"),
+            }
+        );
+
+        let watched_page = GitHubPullPage::of(open_pr.page).unwrap();
+        assert!(!make_ctx(None).fits(Action::UnwatchReview));
+        let watched_ctx = make_ctx(None).with_watched_pr(Some(watched_page.clone()));
+        assert!(watched_ctx.fits(Action::UnwatchReview));
+        let menu = InteractiveMenu::new(
+            MenuId::first(),
+            watched_ctx,
+            Picked::ByYou(Harness::ClaudeCode),
+        );
+        let InteractiveDid::Interactive(menu, _) = menu.key(&char('r')) else {
+            panic!("r opens Review group");
+        };
+        let did = menu.key(&char('u'));
+        assert_eq!(
+            closed(did),
+            Done::UnwatchReview {
+                on: Machine::Local,
+                page: watched_page,
             }
         );
     }

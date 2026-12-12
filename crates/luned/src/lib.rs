@@ -49,6 +49,7 @@ mod remote;
 pub mod repositories;
 pub mod resume;
 pub mod review_post;
+pub mod review_watch;
 pub mod sayings;
 pub mod screens;
 pub mod seats;

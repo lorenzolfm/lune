@@ -1103,26 +1103,33 @@ fn validate_stages(flow_name: &str, stages: &[StageSpec]) -> Result<(), String> 
 enum FlowKind {
     Ship,
     Review,
+    ReviewFollowUp,
     ReviewFix,
 }
 
 #[must_use]
 pub fn review_stages(skills: &ReviewSkills) -> Vec<RunStage> {
-    let mut stages = Vec::with_capacity(skills.len() + 1);
-    for skill in skills.iter() {
-        let artifact = ReviewArtifact::new(skill.clone());
-        let label = FlowLabel::parse("stage label", artifact.stage_label())
-            .expect("valid skill name yields valid stage label");
-        stages.push(RunStage {
-            label,
-            kind: RunStageKind::Review(ReviewStage::Audit(artifact)),
-        });
+    review_stages_for(skills, true)
+}
+
+#[must_use]
+pub fn review_stages_for(skills: &ReviewSkills, include_audits: bool) -> Vec<RunStage> {
+    let mut stages = Vec::with_capacity(if include_audits { skills.len() + 1 } else { 1 });
+    if include_audits {
+        for skill in skills.iter() {
+            let artifact = ReviewArtifact::new(skill.clone());
+            let label = FlowLabel::parse("stage label", artifact.stage_label())
+                .expect("valid skill name yields valid stage label");
+            stages.push(RunStage {
+                label,
+                kind: RunStageKind::Review(ReviewStage::Audit(artifact)),
+            });
+        }
     }
     stages.push(RunStage {
         label: FlowLabel::parse("stage label", "triage").expect("built-in stage label"),
         kind: RunStageKind::Review(ReviewStage::Triage),
     });
-    assert_eq!(stages.len(), skills.len() + 1);
     assert!(stages.len() <= STAGES_MAX);
     stages
 }
@@ -1155,7 +1162,9 @@ fn validate_run_stages(flow_name: &str, stages: &[RunStage], kind: FlowKind) -> 
     for (index, stage) in stages.iter().enumerate() {
         let last = index + 1 == stages.len();
         match &stage.kind {
-            RunStageKind::Review(_) if kind != FlowKind::Review => {
+            RunStageKind::Review(_)
+                if !matches!(kind, FlowKind::Review | FlowKind::ReviewFollowUp) =>
+            {
                 return Err(format!(
                     "flow {flow_name}: review stage requires a pull request review context"
                 ));
@@ -1206,8 +1215,8 @@ fn validate_run_stages(flow_name: &str, stages: &[RunStage], kind: FlowKind) -> 
             RunStageKind::Agent(_) | RunStageKind::Land => {}
         }
     }
-    if kind == FlowKind::Review {
-        if seen_audits.is_empty() {
+    if matches!(kind, FlowKind::Review | FlowKind::ReviewFollowUp) {
+        if kind == FlowKind::Review && seen_audits.is_empty() {
             return Err(format!(
                 "flow {flow_name}: pull request review flow must include at least one audit stage"
             ));
@@ -1440,11 +1449,37 @@ impl ReviewAuditOutcomes {
     }
 }
 
+mod git_oid_opt {
+    use lune_protocol::git::GitOid;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(clippy::ref_option, reason = "serde with requires &Option<T>")]
+    pub fn serialize<S>(oid: &Option<GitOid>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match oid {
+            Some(oid) => serializer.serialize_some(oid.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<GitOid>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        raw.map(|value| GitOid::parse(&value).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ReviewContextOnDisk", into = "ReviewContextOnDisk")]
 pub struct ReviewContext {
     pr: GitHubPullPage,
     head_sha: GitOid,
+    since_head_sha: Option<GitOid>,
     mode: ReviewMode,
 }
 
@@ -1454,6 +1489,8 @@ struct ReviewContextOnDisk {
     pr: String,
     #[serde(with = "git_oid")]
     head_sha: GitOid,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "git_oid_opt")]
+    since_head_sha: Option<GitOid>,
     #[serde(default, skip_serializing_if = "is_others_review_mode")]
     mode: ReviewMode,
 }
@@ -1474,6 +1511,7 @@ impl TryFrom<ReviewContextOnDisk> for ReviewContext {
         Ok(ReviewContext {
             pr,
             head_sha: raw.head_sha,
+            since_head_sha: raw.since_head_sha,
             mode: raw.mode,
         })
     }
@@ -1484,6 +1522,7 @@ impl From<ReviewContext> for ReviewContextOnDisk {
         ReviewContextOnDisk {
             pr: ctx.pr.url().to_owned(),
             head_sha: ctx.head_sha,
+            since_head_sha: ctx.since_head_sha,
             mode: ctx.mode,
         }
     }
@@ -1495,13 +1534,34 @@ impl ReviewContext {
         ReviewContext {
             pr,
             head_sha,
+            since_head_sha: None,
             mode: ReviewMode::OthersPr,
         }
     }
 
     #[must_use]
     pub fn with_mode(pr: GitHubPullPage, head_sha: GitOid, mode: ReviewMode) -> ReviewContext {
-        ReviewContext { pr, head_sha, mode }
+        ReviewContext {
+            pr,
+            head_sha,
+            since_head_sha: None,
+            mode,
+        }
+    }
+
+    #[must_use]
+    pub fn follow_up(
+        pr: GitHubPullPage,
+        head_sha: GitOid,
+        since_head_sha: GitOid,
+        mode: ReviewMode,
+    ) -> ReviewContext {
+        ReviewContext {
+            pr,
+            head_sha,
+            since_head_sha: Some(since_head_sha),
+            mode,
+        }
     }
 
     #[must_use]
@@ -1512,6 +1572,23 @@ impl ReviewContext {
     #[must_use]
     pub fn head_sha(&self) -> &GitOid {
         &self.head_sha
+    }
+
+    #[must_use]
+    pub fn since_head_sha(&self) -> Option<&GitOid> {
+        self.since_head_sha.as_ref()
+    }
+
+    #[must_use]
+    pub const fn is_follow_up(&self) -> bool {
+        self.since_head_sha.is_some()
+    }
+
+    #[must_use]
+    pub fn has_new_commits(&self) -> bool {
+        self.since_head_sha
+            .as_ref()
+            .is_none_or(|prev| *prev != self.head_sha)
     }
 
     #[must_use]
@@ -1729,6 +1806,7 @@ pub fn start_review_request(
         review_skills: review_skills.map(|skills| api::ReviewSkillSelection {
             skills: skills.to_api(),
         }),
+        since_head_sha: None,
     }
 }
 
@@ -4678,10 +4756,11 @@ enum FlowContext {
 }
 
 impl FlowContext {
-    const fn kind(&self) -> FlowKind {
+    fn kind(&self) -> FlowKind {
         match self {
             FlowContext::Ship => FlowKind::Ship,
-            FlowContext::Review(_) => FlowKind::Review,
+            FlowContext::Review(review) if review.context().has_new_commits() => FlowKind::Review,
+            FlowContext::Review(_) => FlowKind::ReviewFollowUp,
             FlowContext::ReviewFix(_) => FlowKind::ReviewFix,
         }
     }
@@ -5311,8 +5390,14 @@ impl FlowRun {
         skills: &ReviewSkills,
     ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
         policy.validate(FLOW_NAME_REVIEW)?;
-        let stages = review_stages(skills);
-        validate_run_stages(FLOW_NAME_REVIEW, &stages, FlowKind::Review)?;
+        let include_audits = review.has_new_commits();
+        let stages = review_stages_for(skills, include_audits);
+        let kind = if include_audits {
+            FlowKind::Review
+        } else {
+            FlowKind::ReviewFollowUp
+        };
+        validate_run_stages(FLOW_NAME_REVIEW, &stages, kind)?;
         let flow_name = FlowLabel::parse("flow name", FLOW_NAME_REVIEW)?;
         let context = FlowContext::Review(ReviewRun::new(review));
         let mut effects = Vec::new();
@@ -5452,7 +5537,7 @@ impl FlowRun {
         validate_run_stages(self.flow_name.as_str(), &self.stages, kind)?;
         let expected_name = match kind {
             FlowKind::Ship => None,
-            FlowKind::Review => Some(FLOW_NAME_REVIEW),
+            FlowKind::Review | FlowKind::ReviewFollowUp => Some(FLOW_NAME_REVIEW),
             FlowKind::ReviewFix => Some(FLOW_NAME_FIX),
         };
         if let Some(expected_name) = expected_name {

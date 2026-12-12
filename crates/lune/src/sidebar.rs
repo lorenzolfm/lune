@@ -19,12 +19,13 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Used, ViewId};
 use lune_domain::projects::{Arranged, Grouped, ProjectName, WorktreeId};
+use lune_domain::review_watch::WatchedReviewRow;
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
-    self, Issue, IssueKind, IssueState, Mergeability, ParsedIssues, ParsedPullRequests,
-    PullRequest, State, Verdict,
+    self, GitHubPullPage, Issue, IssueKind, IssueState, Mergeability, ParsedIssues,
+    ParsedPullRequests, PullRequest, State, Verdict,
 };
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
@@ -1082,16 +1083,17 @@ struct Tally {
 }
 
 impl Tally {
-    fn of(by_view: &[Shows<'_>], flow: Option<&FlowRow>) -> Tally {
+    fn of(by_view: &[Shows<'_>], flow: Option<&FlowRow>, watch_ready: bool) -> Tally {
         let marks = || by_view.iter().filter_map(Shows::mark);
         let flow_waits = flow.is_some_and(|flow| flow.status.needs_you());
         Tally {
-            waiting: marks().filter(|mark| mark.needs_you()).count(),
+            waiting: marks().filter(|mark| mark.needs_you()).count() + usize::from(watch_ready),
             dots: by_view.iter().filter(|shows| shows.dotted()).count(),
             loudest: by_view
                 .iter()
                 .map(Shows::look)
                 .chain(flow_waits.then_some(Look::Waiting))
+                .chain(watch_ready.then_some(Look::Waiting))
                 .max()
                 .unwrap_or_default(),
             busy: marks().filter(|mark| **mark == Mark::Busy).count(),
@@ -1250,6 +1252,7 @@ enum Row {
         badge: Option<Badge>,
         tally: Tally,
         flow: Option<Box<FlowRow>>,
+        watch_badge: Option<String>,
     },
     View {
         machine: Machine,
@@ -1599,7 +1602,12 @@ impl Row {
 
     fn own(&self) -> usize {
         match self {
-            Row::Worktree { named, flow, .. } => named.height() + usize::from(flow.is_some()),
+            Row::Worktree {
+                named,
+                flow,
+                watch_badge,
+                ..
+            } => named.height() + usize::from(flow.is_some()) + usize::from(watch_badge.is_some()),
             Row::Machine { .. }
             | Row::Project { .. }
             | Row::View { .. }
@@ -1644,9 +1652,15 @@ impl Row {
             | Row::Sleeping { .. }
             | Row::NonTerminal { .. } => false,
             Row::Project { under, .. } => under.hidden().is_some_and(Look::needs_you),
-            Row::Worktree { under, flow, .. } => {
+            Row::Worktree {
+                under,
+                flow,
+                watch_badge,
+                ..
+            } => {
                 under.hidden().is_some_and(Look::needs_you)
                     || flow.as_ref().is_some_and(|flow| flow.status.needs_you())
+                    || watch_badge.is_some()
             }
             Row::View { marked, .. } => marked
                 .as_ref()
@@ -2484,6 +2498,7 @@ struct Seen<'a> {
     unread: u32,
     unread_files: &'a [UnreadFile],
     sayings: &'a [Saying],
+    watched_reviews: &'a [api::WatchedReview],
 }
 
 impl Seen<'_> {
@@ -2535,6 +2550,7 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
         unread: host.unread,
         unread_files: &host.unread_files,
         sayings: &host.sayings,
+        watched_reviews: &host.watched_reviews,
     };
     let mut others = Vec::new();
     let mut named = HashSet::new();
@@ -2558,6 +2574,7 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
                 unread: host.unread,
                 unread_files: &host.unread_files,
                 sayings: &host.sayings,
+                watched_reviews: &host.watched_reviews,
             }),
             Some(Reached::Reaching(())) => Err(Away::Reaching),
             Some(Reached::Here(())) => Err(Away::Here),
@@ -2777,6 +2794,10 @@ pub enum Asked {
         on: Machine,
         page: lune_protocol::github::GitHubPullPage,
         dir: Dir,
+    },
+    UnwatchReview {
+        on: Machine,
+        page: GitHubPullPage,
     },
     OpenFindings {
         on: Machine,
@@ -4698,6 +4719,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn watched_reviews_ready(&self) -> Vec<(Machine, Option<WorktreeId>, WatchedReviewRow)> {
+        self.state().watched_reviews_ready()
+    }
+
+    #[must_use]
     pub fn hears_luned(&self) -> bool {
         self.state().host.is_some()
     }
@@ -5591,18 +5617,25 @@ impl SidebarState {
                     named,
                     tally,
                     flow,
+                    watch_badge,
                     ..
                 } => {
+                    let tray_flow = watch_badge
+                        .as_ref()
+                        .map(|badge| format!("● {badge}"))
+                        .or_else(|| {
+                            flow.as_ref().map(|flow| {
+                                let (glyph, _) = flow_glyph(flow.status.kind());
+                                format!("{glyph}{}", flow.badge)
+                            })
+                        });
                     worktrees.push(tray::Worktree {
                         on: machine.clone(),
                         project: place.project.id(),
                         id: place.worktree,
                         name: tray_name(machine, place.project.listed().name(), named.name()),
                         badge: Badge::of(*tally, true).map(|badge| badge.text(SpinnerFrame::REST)),
-                        flow: flow.as_ref().map(|flow| {
-                            let (glyph, _) = flow_glyph(flow.status.kind());
-                            format!("{glyph}{}", flow.badge)
-                        }),
+                        flow: tray_flow,
                         waiting: tally.waiting,
                         needs_you: tally.loudest.needs_you(),
                         folder: self.folder_of(machine, place),
@@ -6618,6 +6651,16 @@ impl SidebarState {
             let statuses = parsed_statuses.map_or_default(|parsed| parsed.by_dir);
             let pull_requests = parsed_pulls.map_or_default(|parsed| parsed.by_dir);
             let issues = parsed_issues.map_or_default(|parsed| parsed.by_dir);
+            let watched_reviews: Vec<WatchedReviewRow> = heard
+                .as_ref()
+                .map(|heard| {
+                    heard
+                        .watched_reviews
+                        .iter()
+                        .filter_map(|raw| WatchedReviewRow::of_api(raw).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             counts.projects += projects.len();
             for known in projects {
                 let listed = known.listed();
@@ -6723,14 +6766,21 @@ impl SidebarState {
                         replaced.is_none(),
                         "each worktree on a machine has a distinct id"
                     );
-                    let tally = Tally::of(&by_view, worktree.flow.as_deref());
+                    let watch_badge = find_watched_review(
+                        &watched_reviews,
+                        pull_requests.get(worktree.folder.as_str()),
+                        &worktree.folder,
+                    )
+                    .and_then(|row| row.ready_step().map(|(_, step)| step.sidebar_badge()));
+                    let tally =
+                        Tally::of(&by_view, worktree.flow.as_deref(), watch_badge.is_some());
                     counts.waiting += tally.waiting;
                     counts.new += tally.dots;
                     counts.busy += tally.busy;
                     counts.shell += tally.shell;
-                    worktrees.push((worktree, by_view, tally));
+                    worktrees.push((worktree, by_view, tally, watch_badge));
                 }
-                let tally = Tally::sum(worktrees.iter().map(|(_, _, tally)| *tally));
+                let tally = Tally::sum(worktrees.iter().map(|(_, _, tally, _)| *tally));
                 let project_here = on && Self::seats_here(seated, listed);
                 machine_tally = Tally::sum([machine_tally, tally].into_iter());
                 machine_here |= project_here;
@@ -6750,7 +6800,7 @@ impl SidebarState {
                     }
                 };
                 if finder.is_some() || !folded {
-                    for (worktree, by_view, tally) in worktrees {
+                    for (worktree, by_view, tally, watch_badge) in worktrees {
                         let fold = Fold::Worktree(&machine, worktree.place.worktree);
                         let worktree_folded = finder.is_none() && self.folds.contains(fold);
                         let dir = worktree.folder.as_str();
@@ -6918,6 +6968,7 @@ impl SidebarState {
                             badge: Badge::of(tally, under.folded()),
                             tally,
                             flow: worktree.flow.clone(),
+                            watch_badge,
                         });
                         if let Some(found) = worktree_found {
                             let at = Spot::on(&machine, Place::Worktree(worktree.place.clone()));
@@ -8322,47 +8373,52 @@ impl SidebarState {
             Place::Worktree(place) => {
                 let project = self.project_target_of(machine, place.project.listed())?;
                 let worktree = self.worktree_row_of(machine, &place)?;
-                Some(Context::of_worktree(
-                    machine.clone(),
-                    project.dir,
-                    worktree,
-                    origin,
-                ))
+                let watched = self.watched_pr_of(machine, &worktree);
+                Some(
+                    Context::of_worktree(machine.clone(), project.dir, worktree, origin)
+                        .with_watched_pr(watched),
+                )
             }
             Place::View(place) => {
                 let project = self.project_target_of(machine, place.listed())?;
                 let worktree = self.worktree_row_of(machine, &place.worktree)?;
+                let watched = self.watched_pr_of(machine, &worktree);
                 let view = self.view_row_of(machine, &place);
-                Some(Context::of_view(
-                    machine.clone(),
-                    project.dir,
-                    worktree,
-                    view,
-                    origin,
-                ))
+                Some(
+                    Context::of_view(machine.clone(), project.dir, worktree, view, origin)
+                        .with_watched_pr(watched),
+                )
             }
             Place::Sleeping(place) => {
                 let project = self.project_target_of(machine, place.worktree.project.listed())?;
                 let worktree = self.worktree_row_of(machine, &place.worktree)?;
-                Some(Context::of_sleeping(
-                    machine.clone(),
-                    project.dir,
-                    worktree,
-                    place.view,
-                    origin,
-                ))
+                let watched = self.watched_pr_of(machine, &worktree);
+                Some(
+                    Context::of_sleeping(
+                        machine.clone(),
+                        project.dir,
+                        worktree,
+                        place.view,
+                        origin,
+                    )
+                    .with_watched_pr(watched),
+                )
             }
             Place::NonTerminal(place) => {
                 let project = self.project_target_of(machine, place.worktree.project.listed())?;
                 let worktree = self.worktree_row_of(machine, &place.worktree)?;
-                Some(Context::of_non_terminal(
-                    machine.clone(),
-                    project.dir,
-                    worktree,
-                    place.view,
-                    place.kind,
-                    origin,
-                ))
+                let watched = self.watched_pr_of(machine, &worktree);
+                Some(
+                    Context::of_non_terminal(
+                        machine.clone(),
+                        project.dir,
+                        worktree,
+                        place.view,
+                        place.kind,
+                        origin,
+                    )
+                    .with_watched_pr(watched),
+                )
             }
         }
     }
@@ -9022,6 +9078,49 @@ impl SidebarState {
         }
     }
 
+    fn watched_pr_of(&self, machine: &Machine, worktree: &WorktreeRow) -> Option<GitHubPullPage> {
+        let seen = self.seen(machine)?;
+        let watched: Vec<WatchedReviewRow> = seen
+            .watched_reviews
+            .iter()
+            .filter_map(|raw| WatchedReviewRow::of_api(raw).ok())
+            .collect();
+        find_watched_review(&watched, worktree.pull_request.as_ref(), &worktree.folder)
+            .map(|row| row.pr.clone())
+    }
+
+    fn watched_reviews_ready(&self) -> Vec<(Machine, Option<WorktreeId>, WatchedReviewRow)> {
+        let Some(host) = self.host.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (machine, heard) in machines(host, &self.shelves).each() {
+            let Ok(heard) = heard else {
+                continue;
+            };
+            let pulls = ParsedPullRequests::of_api(heard.pull_requests).by_dir;
+            for raw in heard.watched_reviews {
+                let Ok(row) = WatchedReviewRow::of_api(raw) else {
+                    continue;
+                };
+                if row.ready_step().is_none() {
+                    continue;
+                }
+                let matched_worktree = heard.projects.iter().find_map(|known| {
+                    known.worktrees().iter().find_map(|wt| {
+                        let matched = match pulls.get(wt.folder.as_str()) {
+                            Some(pr) => pr.page.url() == row.pr.url(),
+                            None => row.worktree_dir.as_ref() == Some(&wt.folder),
+                        };
+                        matched.then_some(wt.place.worktree)
+                    })
+                });
+                out.push((machine.clone(), matched_worktree, row));
+            }
+        }
+        out
+    }
+
     fn terminal_of(
         &self,
         machine: &Machine,
@@ -9206,6 +9305,7 @@ impl SidebarState {
             Done::PostReviewComments { on, page, dir } => {
                 Asked::PostReviewComments { on, page, dir }
             }
+            Done::UnwatchReview { on, page } => Asked::UnwatchReview { on, page },
             Done::Ssh(destination) => Asked::Ssh(destination),
             Done::Forget(destination) => Asked::Forget(destination),
             Done::Quit => Asked::Quit,
@@ -12342,6 +12442,7 @@ fn row_lines(
             colour,
             badge,
             flow,
+            watch_badge,
             ..
         } => {
             let folded = under.folded();
@@ -12421,6 +12522,9 @@ fn row_lines(
             }
             if let Some(flow) = flow {
                 lines.push(flow_line(*here, flow, width));
+            }
+            if let Some(watch_badge) = watch_badge {
+                lines.push(watch_line(*here, watch_badge, width));
             }
             RowLines {
                 lines,
@@ -12884,6 +12988,34 @@ fn flow_line_text(flow: &FlowRow) -> String {
     } else {
         flow.badge.clone()
     }
+}
+
+fn find_watched_review<'a>(
+    watched: &'a [WatchedReviewRow],
+    pull_request: Option<&PullRequest>,
+    folder: &Dir,
+) -> Option<&'a WatchedReviewRow> {
+    match pull_request {
+        Some(pr) => watched.iter().find(|row| row.pr.url() == pr.page.url()),
+        None => watched
+            .iter()
+            .find(|row| row.worktree_dir.as_ref() == Some(folder)),
+    }
+}
+
+fn watch_line(here: bool, badge: &str, width: usize) -> Line<'static> {
+    let glyph = "● ";
+    let style = Style::new()
+        .fg(moonlight::GREEN)
+        .add_modifier(Modifier::BOLD);
+    let room = width.saturating_sub(LABEL + glyph.width() + 1);
+    let shown = cut(badge, room);
+    Line::from(vec![
+        margin(here),
+        Span::raw(" ".repeat(LABEL - 1)),
+        Span::styled(glyph, style),
+        Span::styled(shown, style),
+    ])
 }
 
 fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
@@ -13611,6 +13743,7 @@ mod tests {
             projects: Some(projects_of(sessions)),
             id: 0,
             forwards: Vec::new(),
+            watched_reviews: Vec::new(),
         }
     }
 
@@ -22681,6 +22814,7 @@ mod tests {
             sayings: Vec::new(),
             projects: Some(projects_of(sessions)),
             id: 0,
+            watched_reviews: Vec::new(),
         })
     }
 
@@ -27311,5 +27445,42 @@ mod tests {
             Some(&Spot::Local(view_of("older", 10, 1))),
             "after closing Diff, the highlight lands on the next view"
         );
+    }
+
+    #[test]
+    fn watched_review_ready_marks_sidebar_row_and_increments_tray_count() {
+        let mut sidebar = fresh();
+        let mut h = host(
+            vec![session("cdk", 1, vec![view(1, 0, "/w/cdk/pr-2736", "zsh")])],
+            Vec::new(),
+        );
+        let sha = "b".repeat(40);
+        h.watched_reviews = vec![api::WatchedReview {
+            pr_url: "https://github.com/cashubtc/cdk/pull/2736".to_owned(),
+            last_reviewed_head: sha.clone(),
+            worktree_dir: Some("/w/cdk/pr-2736".to_owned()),
+            state: api::WatchedReviewState::Ready.into(),
+            ready_step: Some(api::WatchedReviewStep {
+                head_sha: sha,
+                kind: Some(api::watched_review_step::Kind::Reply(
+                    api::watched_review_step::ReplyStep {
+                        reply_count: 3,
+                        comment_count: 0,
+                    },
+                )),
+            }),
+        }];
+        sidebar.hear(h);
+        let (lines, _) = seen(&mut sidebar, true, 40, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("3 replies")),
+            "expected watched review badge in sidebar:\n{}",
+            lines.join("\n")
+        );
+        let tray = sidebar.tray(moment(160_000).system);
+        assert_eq!(tray.len(), 1);
+        assert_eq!(tray[0].waiting, 1);
+        assert!(tray[0].needs_you);
+        assert_eq!(tray[0].flow.as_deref(), Some("● 3 replies"));
     }
 }

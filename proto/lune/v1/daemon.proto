@@ -61,6 +61,8 @@ service Daemon {
   rpc Tunnel(stream TunnelFromClient) returns (stream TunnelFromServer);
   rpc InspectReviewPost(InspectReviewPostRequest) returns (stream InspectReviewPostResponse);
   rpc PostReviewComments(PostReviewCommentsRequest) returns (stream PostReviewCommentsResponse);
+  rpc WatchReview(WatchReviewRequest) returns (google.protobuf.Empty);
+  rpc UnwatchReview(UnwatchReviewRequest) returns (UnwatchReviewResponse);
 }
 
 message On {
@@ -385,6 +387,7 @@ message Host {
   fixed64 id = 11;
   repeated Issue issues = 12;
   repeated ActiveForward forwards = 13;
+  repeated WatchedReview watched_reviews = 14;
 }
 
 message Say {
@@ -428,6 +431,7 @@ message Remote {
     Projects projects = 7;
     fixed64 id = 8;
     repeated Issue issues = 9;
+    repeated WatchedReview watched_reviews = 10;
   }
 
   message Unreached {
@@ -1804,6 +1808,7 @@ message StartReviewFlowRequest {
   string pr_url = 4;
   optional string expected_head_sha = 5;
   optional ReviewSkillSelection review_skills = 6;
+  optional string since_head_sha = 7;
 }
 
 message StartReviewFixFlowRequest {
@@ -2066,6 +2071,14 @@ message ReviewPostCandidate {
   string body = 7;
 }
 
+message ReviewReplyCandidate {
+  string id = 1;
+  uint64 comment_id = 2;
+  string path = 3;
+  optional uint32 line = 4;
+  string body = 5;
+}
+
 message InspectReviewPostResponse {
   string reviewed_head = 1;
   string live_head = 2;
@@ -2073,6 +2086,8 @@ message InspectReviewPostResponse {
   uint32 already_posted_count = 4;
   uint32 skipped_count = 5;
   string report_digest = 6;
+  repeated ReviewReplyCandidate replies = 7;
+  uint32 already_posted_replies_count = 8;
 }
 
 enum PostHeadPolicy {
@@ -2101,10 +2116,56 @@ message PostReviewCommentsResponse {
     string review_url = 1;
     uint32 posted_count = 2;
     optional string save_warning = 3;
+    uint32 posted_replies_count = 4;
   }
 
   message HeadMoved {
     string reviewed_head = 1;
     string live_head = 2;
   }
+}
+
+enum WatchedReviewState {
+  WATCHED_REVIEW_STATE_UNSPECIFIED = 0;
+  WATCHED_REVIEW_STATE_QUIET = 1;
+  WATCHED_REVIEW_STATE_DEBOUNCING = 2;
+  WATCHED_REVIEW_STATE_RUNNING = 3;
+  WATCHED_REVIEW_STATE_READY = 4;
+}
+
+message WatchedReviewStep {
+  string head_sha = 1;
+  oneof kind {
+    ReplyStep reply = 2;
+    google.protobuf.Empty ack = 3;
+  }
+
+  message ReplyStep {
+    uint32 reply_count = 1;
+    uint32 comment_count = 2;
+  }
+}
+
+message WatchedReview {
+  string pr_url = 1;
+  string last_reviewed_head = 2;
+  optional string worktree_dir = 3;
+  WatchedReviewState state = 4;
+  optional WatchedReviewStep ready_step = 5;
+}
+
+message WatchReviewRequest {
+  On on = 1;
+  string url = 2;
+  string reviewed_head = 3;
+  optional string dir = 4;
+}
+
+message UnwatchReviewRequest {
+  On on = 1;
+  string url = 2;
+}
+
+message UnwatchReviewResponse {
+  bool removed = 1;
 }
