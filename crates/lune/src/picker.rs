@@ -12271,7 +12271,6 @@ mod tests {
         };
         let skill_name = |name: &str| SkillName::parse(name).unwrap();
 
-        // Ship -> Prompt (auto) -> type prompt -> Enter -> Ship skills -> Esc keeps prompt
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "ship");
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
@@ -12299,7 +12298,6 @@ mod tests {
         assert_eq!(*agent, agents::Harness::ClaudeCode);
         let ask_id = *ask;
 
-        // Backing out returns to the prompt with the typed text intact.
         assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
         assert!(
             said(&picker).contains("fix race condition"),
@@ -12307,7 +12305,6 @@ mod tests {
             said(&picker)
         );
 
-        // Re-enter Ship skills and receive custom config defaults + listed skills.
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         let asks = picker.asks();
         let Ask::FlowSkills { ask: ask_id2, .. } = &asks[0] else {
@@ -12328,7 +12325,6 @@ mod tests {
         assert!(shown.contains("[x] /tigerstyle"), "{shown}");
         assert!(shown.contains("[ ] /security-audit"), "{shown}");
 
-        // Toggle security-audit on via click, then toggle tigerstyle off via Space.
         assert_eq!(
             picker.click(Pick::Skill(
                 skills::Name::new("security-audit".to_owned()).unwrap()
@@ -12339,7 +12335,6 @@ mod tests {
         assert!(shown.contains("[x] /security-audit"), "{shown}");
         assert!(shown.contains("2 selected"), "{shown}");
 
-        // Move back up to tigerstyle (row 0) and toggle it off with Space.
         press(&mut picker, KeyCode::Up);
         press(&mut picker, KeyCode::Up);
         assert_eq!(press(&mut picker, KeyCode::Char(' ')), Picked::Nothing);
@@ -12347,7 +12342,6 @@ mod tests {
         assert!(shown.contains("[ ] /tigerstyle"), "{shown}");
         assert!(shown.contains("1 selected"), "{shown}");
 
-        // Enter confirms the single picked skill.
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
             Picked::Done {
@@ -12368,7 +12362,6 @@ mod tests {
             }
         );
 
-        // Ship -> PR (auto) -> Ctrl+x clears all -> Enter starts with 0 skills (skip review).
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "ship");
         press(&mut picker, KeyCode::Enter);
@@ -12400,7 +12393,6 @@ mod tests {
             }
         );
 
-        // Ctrl+d starts at once with defaults even after clearing.
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "ship");
         press(&mut picker, KeyCode::Enter);
@@ -12470,7 +12462,6 @@ mod tests {
         assert!(shown.contains("[ ] /tigerstyle"), "{shown}");
         assert!(shown.contains("2 selected"), "{shown}");
 
-        // Clear all and try to submit -> refuses with inline error.
         picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         let shown = said(&picker);
@@ -12479,7 +12470,6 @@ mod tests {
             "{shown}"
         );
 
-        // Fuzzy filter for tigerstyle, toggle it on, switch harness with Tab, then submit.
         typed(&mut picker, "tiger");
         assert_eq!(press(&mut picker, KeyCode::Char(' ')), Picked::Nothing);
         assert_eq!(
@@ -12518,7 +12508,6 @@ mod tests {
         };
         let skill_name = |name: &str| SkillName::parse(name).unwrap();
 
-        // Ship -> PR (auto) -> default_ship_skills fails -> surfaces warning without breaking list.
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "ship");
         press(&mut picker, KeyCode::Enter);
@@ -12541,7 +12530,6 @@ mod tests {
         );
         assert!(shown.contains("[ ] /claude-only"), "{shown}");
 
-        // Clear all, select claude-only, Tab to Pi (which lacks claude-only) -> accurate label.
         picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
         typed(&mut picker, "claude-only");
         press(&mut picker, KeyCode::Char(' '));
@@ -12563,7 +12551,6 @@ mod tests {
         assert!(shown.contains("(not found for this harness)"), "{shown}");
         assert!(!shown.contains("(configured default)"), "{shown}");
 
-        // Empty configured ship defaults stay "skip review" / "Skip review" while Tab reloads.
         let mut picker = palette(Origin::Views);
         typed(&mut picker, "ship");
         press(&mut picker, KeyCode::Enter);

@@ -1553,8 +1553,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         wt
     };
 
-    // 1 picked skill: pauses after implement (no PR yet), survives luned restart,
-    // then runs the single-skill review (tigerstyle only) and reaches stage 3/3 land.
     let one = make_branch(&owned.host, "ship-one");
     said(&lune(
         &owned.host,
@@ -1576,7 +1574,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     });
     assert!(paused_one.contains("stage: 1/3 implement"), "{paused_one}");
 
-    // Restart luned and confirm picked skills survive on disk in flows.json.
     owned.stop_daemon();
     owned.start_daemon();
     open_draft_pr(&owned.host, &one, "ship-one", 101);
@@ -1594,7 +1591,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     );
     said(&lune(&owned.host, &one, &["flow", "abort"]));
 
-    // 3 picked skills: replaces the review stage for this run only.
     let three = make_branch(&owned.host, "ship-three");
     open_draft_pr(&owned.host, &three, "ship-three", 102);
     said(&lune(
@@ -1627,7 +1623,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     );
     said(&lune(&owned.host, &three, &["flow", "abort"]));
 
-    // 0 picked skills: skips the review stage completely (implement -> land, 2 stages).
     let zero = make_branch(&owned.host, "ship-zero");
     open_draft_pr(&owned.host, &zero, "ship-zero", 103);
     said(&lune(
@@ -1655,7 +1650,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     );
     said(&lune(&owned.host, &zero, &["flow", "abort"]));
 
-    // Config default stays untouched for subsequent runs without --skills.
     let def = make_branch(&owned.host, "ship-default");
     open_draft_pr(&owned.host, &def, "ship-default", 104);
     said(&lune(
@@ -1687,7 +1681,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     );
     said(&lune(&owned.host, &def, &["flow", "abort"]));
 
-    // Inspect exact prompts delivered to fake claude.
     let log = fs::read_to_string(&calls).unwrap();
     let one_review = log
         .lines()
@@ -1842,7 +1835,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     );
     script(&owned.host.bin().join("claude"), &claude_script);
 
-    // 0 picked skills must be refused.
     let zero_refused = lune(
         &owned.host,
         &main,
@@ -1865,7 +1857,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         "expected clear refusal message, got: {zero_err}"
     );
 
-    // 1 picked skill: 2 steps (tigerstyle -> triage).
     let out = said(&lune(
         &owned.host,
         &main,
@@ -1901,7 +1892,6 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     assert_eq!(report1.findings().len(), 1);
     assert_eq!(report1.findings()[0].skill().as_str(), "tigerstyle");
 
-    // Advance PR head and run 3 picked skills: 4 steps (3 audits -> triage).
     git(&up, &["checkout", "-q", "pr-42"]);
     fs::write(
         up.join("retry.rs"),

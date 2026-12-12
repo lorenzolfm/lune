@@ -12918,8 +12918,6 @@ mod tests {
             AuditOutcome::Skipped
         );
 
-        // Corrupt by_skill payloads must fail deserialization instead of falling
-        // through to Legacy and silently resetting outcomes to Pending.
         assert!(
             serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
                 "by_skill": { "bad skill": "Produced" }

@@ -3365,8 +3365,6 @@ mod tests {
         assert!(findings_incoming.exists());
         assert!(review_incoming.exists());
 
-        // Legacy audit file written before a daemon upgrade is still found by triage
-        // when the audit outcome was Produced and the new audit-<skill>.md is absent.
         fs::write(&legacy_illegal, "# Legacy findings\n").unwrap();
         let prompt = render_triage_prompt(
             FlowHarness::ClaudeCode,
