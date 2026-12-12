@@ -2416,6 +2416,12 @@ pub enum TakeOverTarget {
     FixChecks,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepAccess {
+    Standard,
+    ReviewOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TakeOverOpens {
     PausedView(ViewId),
@@ -2424,6 +2430,7 @@ pub enum TakeOverOpens {
         harness: FlowHarness,
         session_id: Option<SessionId>,
         after_stopping: Option<ViewId>,
+        access: StepAccess,
     },
 }
 
@@ -7821,6 +7828,10 @@ impl FlowRun {
         let stage_label = self.current_stage().label.as_str().to_owned();
         let view_name = format!("{stage_label} (takeover)");
         let stopped_view = self.running_headless_view();
+        let access = match self.context.kind() {
+            FlowKind::Review | FlowKind::ReviewFollowUp => StepAccess::ReviewOnly,
+            FlowKind::Ship | FlowKind::ReviewFix => StepAccess::Standard,
+        };
         let opens = match &self.phase {
             FlowPhase::RunningStage(step) => {
                 let (step, _reported) = step.clone().split();
@@ -7834,6 +7845,7 @@ impl FlowRun {
                     harness: self.harness,
                     session_id,
                     after_stopping: stopped_view,
+                    access,
                 }
             }
             FlowPhase::Landing(LandState::ResolvingRebase { onto, step, .. }) => {
@@ -7849,6 +7861,7 @@ impl FlowRun {
                     harness: self.harness,
                     session_id,
                     after_stopping: stopped_view,
+                    access,
                 }
             }
             FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
@@ -7863,6 +7876,7 @@ impl FlowRun {
                     harness: self.harness,
                     session_id,
                     after_stopping: stopped_view,
+                    access,
                 }
             }
             FlowPhase::Paused(_) => match (&session_id, self.active_view()) {
@@ -7872,6 +7886,7 @@ impl FlowRun {
                     harness: self.harness,
                     session_id,
                     after_stopping: None,
+                    access,
                 },
             },
             _ => unreachable!("Take over is only available while a step runs or at a pause"),
@@ -9576,6 +9591,7 @@ mod tests {
                     harness: FlowHarness::Antigravity,
                     session_id: Some(session("agy-conv-1")),
                     after_stopping: None,
+                    access: StepAccess::Standard,
                 },
             }]
         );
@@ -11722,6 +11738,7 @@ mod tests {
                         harness: FlowHarness::ClaudeCode,
                         session_id: None,
                         after_stopping: Some(view(90)),
+                        access: StepAccess::Standard,
                     },
                 },
             ]
@@ -14011,6 +14028,100 @@ mod tests {
         assert!(
             serde_json::from_value::<FlowRun>(raw).is_err(),
             "FlowRun on disk with both review and review_fix must be rejected"
+        );
+    }
+
+    #[test]
+    fn review_flow_takeover_uses_review_only_access_while_ship_and_fix_use_standard() {
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let review = ReviewContext::new(pr.clone(), head_sha.clone());
+        let (mut review_run, _) = FlowRun::start_review(
+            wt(1),
+            FlowPolicy::default_policy(),
+            FlowHarness::ClaudeCode,
+            review,
+            &default_review_skills(),
+        )
+        .unwrap();
+        review_run.handle(FlowEvent::ViewOpened { view: view(10) });
+        let effects = review_run.control(FlowControl::TakeOver).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    FlowEffect::StopStep { .. },
+                    FlowEffect::OpenTakeOver {
+                        opens: TakeOverOpens::Agent {
+                            access: StepAccess::ReviewOnly,
+                            ..
+                        },
+                        ..
+                    }
+                ]
+            ),
+            "review-only flow takeover must keep ReviewOnly access: {effects:?}"
+        );
+
+        let follow_up = ReviewContext::follow_up(
+            pr.clone(),
+            head_sha.clone(),
+            head_sha.clone(),
+            ReviewMode::OthersPr,
+        );
+        let (mut follow_up_run, _) = FlowRun::start_review(
+            wt(3),
+            FlowPolicy::default_policy(),
+            FlowHarness::ClaudeCode,
+            follow_up,
+            &default_review_skills(),
+        )
+        .unwrap();
+        follow_up_run.handle(FlowEvent::ViewOpened { view: view(30) });
+        let effects = follow_up_run.control(FlowControl::TakeOver).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    FlowEffect::StopStep { .. },
+                    FlowEffect::OpenTakeOver {
+                        opens: TakeOverOpens::Agent {
+                            access: StepAccess::ReviewOnly,
+                            ..
+                        },
+                        ..
+                    }
+                ]
+            ),
+            "review follow-up flow takeover must keep ReviewOnly access: {effects:?}"
+        );
+
+        let f1 = crate::reviews::FindingId::parse("f1").unwrap();
+        let fix = ReviewFixContext::new(pr, head_sha, vec![f1]).unwrap();
+        let (mut fix_run, _) = FlowRun::start_review_fix(
+            wt(2),
+            FlowPolicy::default_policy(),
+            FlowHarness::ClaudeCode,
+            fix,
+        )
+        .unwrap();
+        fix_run.handle(FlowEvent::ViewOpened { view: view(20) });
+        let effects = fix_run.control(FlowControl::TakeOver).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    FlowEffect::StopStep { .. },
+                    FlowEffect::OpenTakeOver {
+                        opens: TakeOverOpens::Agent {
+                            access: StepAccess::Standard,
+                            ..
+                        },
+                        ..
+                    }
+                ]
+            ),
+            "review-fix flow takeover must use Standard access: {effects:?}"
         );
     }
 }

@@ -15,8 +15,8 @@ use lune_domain::flows::{
     ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
     StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
-pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
-use lune_domain::projects::{Argv, Dir};
+pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
+use lune_domain::projects::{Access, Argv, Dir};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
     FINDINGS_MAX, FIX_OUTCOMES_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
@@ -2566,9 +2566,11 @@ pub fn interactive_stage_argv(
     pr_url: Option<&PullPage>,
 ) -> Result<Argv, String> {
     match stage {
-        AgentStage::Implement { prompt } => {
-            Argv::on_words(harness.harness(), prompt.as_str().to_owned(), &[])
-        }
+        AgentStage::Implement { prompt } => Argv::on_words(
+            harness.harness(),
+            prompt.as_str().to_owned(),
+            Access::Unprompted,
+        ),
         AgentStage::ReviewSkill(skills) => {
             let spelled = spelled_skill(harness, skills.primary().as_str());
             let build = |scope: String| {
@@ -2582,14 +2584,19 @@ pub fn interactive_stage_argv(
                         )
                     }
                 };
-                let words = match harness {
-                    FlowHarness::ClaudeCode | FlowHarness::Pi => {
-                        vec![harness.program().to_owned(), prompt]
-                    }
-                    FlowHarness::Antigravity => {
-                        vec![harness.program().to_owned(), "-i".to_owned(), prompt]
-                    }
-                };
+                assert!(
+                    prompt.starts_with('/'),
+                    "review skill prompt must start with a slash command, not an option"
+                );
+                let mut words = vec![harness.program().to_owned()];
+                if let Some(flag) = harness.skip_permissions() {
+                    words.push(flag.to_owned());
+                }
+                match harness {
+                    FlowHarness::ClaudeCode | FlowHarness::Pi => {}
+                    FlowHarness::Antigravity => words.push("-i".to_owned()),
+                }
+                words.push(prompt);
                 Argv::parse(words)
             };
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
@@ -2624,12 +2631,6 @@ impl StepRunner<'_> {
             StepRunner::Pi(_) => FlowHarness::Pi,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepAccess {
-    Standard,
-    ReviewOnly,
 }
 
 pub fn unattended_step_argv(
@@ -2691,15 +2692,33 @@ pub fn unattended_step_argv(
     Argv::parse(words)
 }
 
-pub fn takeover_argv(harness: FlowHarness, session_id: Option<&SessionId>) -> Result<Argv, String> {
-    let Some(id) = session_id else {
-        return Ok(Argv::bare(harness.harness()));
-    };
-    Argv::parse(vec![
-        harness.program().to_owned(),
-        harness.harness().resumes().to_owned(),
-        id.as_str().to_owned(),
-    ])
+pub fn takeover_argv(
+    harness: FlowHarness,
+    session_id: Option<&SessionId>,
+    access: StepAccess,
+) -> Result<Argv, String> {
+    let mut words = vec![harness.program().to_owned()];
+    match access {
+        StepAccess::Standard => {
+            if let Some(flag) = harness.skip_permissions() {
+                words.push(flag.to_owned());
+            }
+        }
+        StepAccess::ReviewOnly => {}
+    }
+    if let Some(id) = session_id {
+        words.push(harness.harness().resumes().to_owned());
+        words.push(id.as_str().to_owned());
+    }
+    if let Some(flag) = harness.skip_permissions() {
+        let has_flag = words.iter().any(|word| word == flag);
+        assert_eq!(
+            has_flag,
+            access == StepAccess::Standard,
+            "skip-permissions flag presence must match StepAccess"
+        );
+    }
+    Argv::parse(words)
 }
 
 #[cfg(test)]
@@ -2848,33 +2867,78 @@ mod tests {
     }
 
     #[test]
-    fn takeover_argv_uses_each_harness_resume_flag() {
+    fn takeover_argv_uses_each_harness_resume_flag_and_access() {
+        let s1 = SessionId::parse("s1").unwrap();
+        let c1 = SessionId::parse("c1").unwrap();
+        let pi_sess = SessionId::parse("/tmp/s.jsonl").unwrap();
+
         assert_eq!(
-            takeover_argv(
-                FlowHarness::ClaudeCode,
-                Some(&SessionId::parse("s1").unwrap())
-            )
-            .unwrap()
-            .words(),
+            takeover_argv(FlowHarness::ClaudeCode, Some(&s1), StepAccess::Standard)
+                .unwrap()
+                .words(),
+            ["claude", "--dangerously-skip-permissions", "--resume", "s1"]
+        );
+        assert_eq!(
+            takeover_argv(FlowHarness::Antigravity, Some(&c1), StepAccess::Standard)
+                .unwrap()
+                .words(),
+            ["agy", "--dangerously-skip-permissions", "--resume", "c1"]
+        );
+        assert_eq!(
+            takeover_argv(FlowHarness::Pi, Some(&pi_sess), StepAccess::Standard)
+                .unwrap()
+                .words(),
+            ["pi", "--session", "/tmp/s.jsonl"]
+        );
+
+        assert_eq!(
+            takeover_argv(FlowHarness::ClaudeCode, None, StepAccess::Standard)
+                .unwrap()
+                .words(),
+            ["claude", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            takeover_argv(FlowHarness::Antigravity, None, StepAccess::Standard)
+                .unwrap()
+                .words(),
+            ["agy", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            takeover_argv(FlowHarness::Pi, None, StepAccess::Standard)
+                .unwrap()
+                .words(),
+            ["pi"]
+        );
+
+        assert_eq!(
+            takeover_argv(FlowHarness::ClaudeCode, Some(&s1), StepAccess::ReviewOnly)
+                .unwrap()
+                .words(),
             ["claude", "--resume", "s1"]
         );
         assert_eq!(
-            takeover_argv(
-                FlowHarness::Antigravity,
-                Some(&SessionId::parse("c1").unwrap())
-            )
-            .unwrap()
-            .words(),
+            takeover_argv(FlowHarness::Antigravity, Some(&c1), StepAccess::ReviewOnly)
+                .unwrap()
+                .words(),
             ["agy", "--resume", "c1"]
         );
         assert_eq!(
-            takeover_argv(
-                FlowHarness::Pi,
-                Some(&SessionId::parse("/tmp/s.jsonl").unwrap())
-            )
-            .unwrap()
-            .words(),
+            takeover_argv(FlowHarness::Pi, Some(&pi_sess), StepAccess::ReviewOnly)
+                .unwrap()
+                .words(),
             ["pi", "--session", "/tmp/s.jsonl"]
+        );
+        assert_eq!(
+            takeover_argv(FlowHarness::ClaudeCode, None, StepAccess::ReviewOnly)
+                .unwrap()
+                .words(),
+            ["claude"]
+        );
+        assert_eq!(
+            takeover_argv(FlowHarness::Antigravity, None, StepAccess::ReviewOnly)
+                .unwrap()
+                .words(),
+            ["agy"]
         );
     }
 
@@ -4191,9 +4255,12 @@ mod tests {
         );
         let single_argv =
             interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &single, None).unwrap();
-        assert_eq!(single_argv.words()[0], "claude");
+        assert_eq!(
+            &single_argv.words()[..2],
+            ["claude", "--dangerously-skip-permissions"]
+        );
         assert!(
-            single_argv.words()[1].starts_with("/tigerstyle "),
+            single_argv.words()[2].starts_with("/tigerstyle "),
             "{:?}",
             single_argv.words()
         );
@@ -4236,9 +4303,12 @@ mod tests {
         );
         let three_argv =
             interactive_stage_argv(&dir, FlowHarness::Antigravity, &three, None).unwrap();
-        assert_eq!(&three_argv.words()[..2], ["agy", "-i"]);
+        assert_eq!(
+            &three_argv.words()[..3],
+            ["agy", "--dangerously-skip-permissions", "-i"]
+        );
         assert!(
-            three_argv.words()[2].starts_with(
+            three_argv.words()[3].starts_with(
                 "/thermo-nuclear-review Also load the `tigerstyle` and \
                  `make-illegal-states-unrepresentable` skills in this session"
             ),
@@ -4300,6 +4370,69 @@ mod tests {
             !max_argv.words()[1].contains(long_pr.url()),
             "falls back to omitting long PR URL when the full command line would exceed LINE_BYTES_MAX"
         );
+    }
+
+    #[test]
+    fn interactive_stage_argv_skips_permissions_on_claude_and_agy_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, _) = init_clean_git_repo(tmp.path());
+        let implement = AgentStage::Implement {
+            prompt: lune_domain::flows::ImplementPrompt::parse("Tackle #1141".to_owned()).unwrap(),
+        };
+        assert_eq!(
+            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None)
+                .unwrap()
+                .words(),
+            [
+                "claude",
+                "--dangerously-skip-permissions",
+                "--",
+                "Tackle #1141"
+            ]
+        );
+        assert_eq!(
+            interactive_stage_argv(&dir, FlowHarness::Antigravity, &implement, None)
+                .unwrap()
+                .words(),
+            [
+                "agy",
+                "--dangerously-skip-permissions",
+                "-i",
+                "Tackle #1141"
+            ]
+        );
+        assert_eq!(
+            interactive_stage_argv(&dir, FlowHarness::Pi, &implement, None)
+                .unwrap()
+                .words(),
+            ["pi", "--", "Tackle #1141"]
+        );
+
+        let review = AgentStage::ReviewSkill(lune_domain::flows::ReviewSkills::single(
+            SkillName::parse("tigerstyle").unwrap(),
+        ));
+        let claude_review =
+            interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &review, None).unwrap();
+        assert_eq!(
+            &claude_review.words()[..2],
+            ["claude", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(claude_review.words().len(), 3);
+        assert!(claude_review.words()[2].starts_with("/tigerstyle "));
+
+        let agy_review =
+            interactive_stage_argv(&dir, FlowHarness::Antigravity, &review, None).unwrap();
+        assert_eq!(
+            &agy_review.words()[..3],
+            ["agy", "--dangerously-skip-permissions", "-i"]
+        );
+        assert_eq!(agy_review.words().len(), 4);
+        assert!(agy_review.words()[3].starts_with("/tigerstyle "));
+
+        let pi_review = interactive_stage_argv(&dir, FlowHarness::Pi, &review, None).unwrap();
+        assert_eq!(pi_review.words().len(), 2);
+        assert_eq!(pi_review.words()[0], "pi");
+        assert!(pi_review.words()[1].starts_with("/skill:tigerstyle "));
     }
 
     #[test]
