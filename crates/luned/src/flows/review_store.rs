@@ -103,7 +103,7 @@ impl Drop for ReviewLock {
 pub enum LoadReviewOutcome {
     Absent,
     Loaded {
-        report: ReviewReport,
+        report: Box<ReviewReport>,
         pr_summary: Option<String>,
     },
     Failed(String),
@@ -152,7 +152,10 @@ fn load_review_dir_locked(dir: &Path, expected_head: &GitOid) -> LoadReviewOutco
         Ok(None) => report.summary_str().map(str::to_owned),
         Err(error) => return LoadReviewOutcome::Failed(error),
     };
-    LoadReviewOutcome::Loaded { report, pr_summary }
+    LoadReviewOutcome::Loaded {
+        report: Box::new(report),
+        pr_summary,
+    }
 }
 
 pub fn read_curated_findings(dir: &Path) -> Result<Vec<ReviewFinding>, String> {
@@ -180,7 +183,7 @@ pub fn update_review_dir(
 ) -> Result<UpdateOutcome, String> {
     let _lock = ReviewLock::acquire_exclusive(dir)?;
     let (current, pr_summary) = match load_review_dir_locked(dir, expected_head) {
-        LoadReviewOutcome::Loaded { report, pr_summary } => (report, pr_summary),
+        LoadReviewOutcome::Loaded { report, pr_summary } => (*report, pr_summary),
         LoadReviewOutcome::Absent => {
             return Err(format!("{REVIEW_JSON_FILE} no longer exists"));
         }
@@ -479,7 +482,7 @@ pub fn commit_fix_outcomes(
         }
     }
     let (mut report, pr_summary) = match load_review_dir_locked(dir, expected_head) {
-        LoadReviewOutcome::Loaded { report, pr_summary } => (report, pr_summary),
+        LoadReviewOutcome::Loaded { report, pr_summary } => (*report, pr_summary),
         LoadReviewOutcome::Absent => {
             return Err(format!("{REVIEW_JSON_FILE} no longer exists"));
         }

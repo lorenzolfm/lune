@@ -969,6 +969,20 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in posts no review comments"))
     }
 
+    async fn watch_review(
+        &self,
+        _: Request<api::WatchReviewRequest>,
+    ) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("a stand-in watches no reviews"))
+    }
+
+    async fn unwatch_review(
+        &self,
+        _: Request<api::UnwatchReviewRequest>,
+    ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
+        Err(Status::unimplemented("a stand-in watches no reviews"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,

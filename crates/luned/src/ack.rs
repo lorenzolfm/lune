@@ -1,11 +1,18 @@
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
-use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullNumber, PullPage, WorkNumber};
+use lune_domain::reviews::{
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewLink as DomainReviewLink, ReviewReport,
+    review_dir,
+};
+use lune_protocol::github::{
+    GitHubPullPage, PULL_PAGE_BYTES_MAX, PullNumber, PullPage, WorkNumber,
+};
 use lune_protocol::status::RefusalScope;
 use serde::{Deserialize, Serialize};
 use tonic::Code;
@@ -15,9 +22,11 @@ use crate::api::{
     AckKind as WireAckKind, InspectPullAckRequest, InspectPullAckResponse, On, PostPullAckRequest,
     PostPullAckResponse,
 };
+use crate::flows::store;
 use crate::git;
 use crate::links::{self, Link, Remotes};
 use crate::program::{self, Ran, Wanted};
+use crate::state;
 
 pub const GH: Duration = Duration::from_mins(1);
 
@@ -724,6 +733,68 @@ impl fmt::Display for Unposted {
 
 impl std::error::Error for Unposted {}
 
+pub fn record_draft_ack_posted(page: &PullPage, head: &GitOid, review_url: &ReviewLink) {
+    let state_dir = match state::folder() {
+        Ok(dir) => dir,
+        Err(why) => {
+            crate::log::say(&format!(
+                "ack: could not locate state folder to record posted draft ACK for {}: {why}",
+                page.url()
+            ));
+            return;
+        }
+    };
+    if let Err(why) = record_draft_ack_posted_at(&state_dir, page, head, review_url) {
+        crate::log::say(&format!(
+            "ack: could not record posted draft ACK for {}: {why}",
+            page.url()
+        ));
+    }
+}
+
+pub fn record_draft_ack_posted_at(
+    state_dir: &Path,
+    page: &PullPage,
+    head: &GitOid,
+    review_url: &ReviewLink,
+) -> Result<bool, String> {
+    let Ok(gh_page) = GitHubPullPage::of(page.clone()) else {
+        return Ok(false);
+    };
+    let folder = review_dir(state_dir, &gh_page, head)?;
+    if !folder.is_dir() {
+        return Ok(false);
+    }
+    let _lock = store::lock_review_dir(&folder).map_err(|error| match error {
+        store::ReviewLockError::MissingDir(why) | store::ReviewLockError::Io(why) => why,
+        store::ReviewLockError::Busy => "review directory lock busy".to_owned(),
+    })?;
+    let path = folder.join(REVIEW_JSON_FILE);
+    let Some(raw) = store::read_bounded_nofollow(&path, REVIEW_JSON_BYTES_MAX)? else {
+        return Ok(false);
+    };
+    let mut report = ReviewReport::parse(&raw)?;
+    report.validate_for_pull(&gh_page, head)?;
+    if report
+        .draft_ack()
+        .is_none_or(lune_domain::reviews::DraftAck::is_posted)
+    {
+        return Ok(false);
+    }
+    let link = DomainReviewLink::parse_for_pull(review_url.url(), &gh_page)?;
+    report.mark_draft_ack_posted(link)?;
+    let mut encoded = serde_json::to_string_pretty(&report)
+        .map_err(|error| format!("could not encode review.json: {error}"))?;
+    encoded.push('\n');
+    store::write_atomic(
+        &path,
+        encoded.as_bytes(),
+        REVIEW_JSON_BYTES_MAX,
+        ".review.json.",
+    )?;
+    Ok(true)
+}
+
 pub fn inspect_for_cli(page: &PullPage, cwd: Option<&Dir>) -> Result<InspectedAck, String> {
     let dir = match cwd {
         Some(dir) if cwd_matches_repo(dir, page)? => Some(dir.clone()),
@@ -732,7 +803,7 @@ pub fn inspect_for_cli(page: &PullPage, cwd: Option<&Dir>) -> Result<InspectedAc
     Inspection::new(page.clone(), dir).inspect()
 }
 
-fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
+pub fn cwd_matches_repo(dir: &Dir, page: &PullPage) -> Result<bool, String> {
     let listed = match links::remotes_gh_reads(dir) {
         Remotes::Listed(listed) => listed,
         Remotes::InBare(_) | Remotes::Unlisted => return Ok(false),

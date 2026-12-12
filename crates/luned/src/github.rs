@@ -26,6 +26,7 @@ use crate::links::{self, Remotes};
 use crate::log;
 use crate::panics::{self, Panicked};
 use crate::program;
+use crate::review_watch;
 use crate::watch::Troubles;
 
 mod streams;
@@ -1852,6 +1853,7 @@ pub fn follow(
     (wake, woken): (SyncSender<()>, Receiver<()>),
     rests: Rests,
     fetches: fetches::Wake,
+    review_watch: Option<review_watch::Wake>,
 ) -> io::Result<Listeners> {
     let (answer, answers) = mpsc::channel();
     let mut streams = Streams::new(answer.clone(), wake.clone());
@@ -1884,7 +1886,18 @@ pub fn follow(
                                 }
                             }
                             let was = asked.remove(&branch).and_then(Ask::into_asked);
-                            asked.insert(branch, Ask::Resting(answered(was, said, rests)));
+                            let was_head = was.as_ref().and_then(Asked::head).cloned();
+                            let was_open =
+                                was.as_ref().and_then(Asked::found).map(|pr| pr.is_open());
+                            let next = answered(was, said, rests);
+                            if let Some(watch) = &review_watch
+                                && let Some(found) = next.found()
+                                && (next.head() != was_head.as_ref()
+                                    || Some(found.is_open()) != was_open)
+                            {
+                                watch.event_on(&found.page);
+                            }
+                            asked.insert(branch, Ask::Resting(next));
                         }
                         Answered::Issue { branch, heard } => {
                             let ask = issues.entry(branch).or_default();
@@ -1894,6 +1907,9 @@ pub fn follow(
                             let now = Instant::now();
                             if let Some(page) = streams.heard(id, heard, now) {
                                 nudge(&mut nudged, &on, &asked, &page, now + streams::GATHER);
+                                if let Some(watch) = &review_watch {
+                                    watch.event_on(&page);
+                                }
                             }
                         }
                     }
@@ -1916,7 +1932,10 @@ pub fn follow(
                 issues.retain(|branch, ask| on.contains_key(branch) || ask.asking);
                 nudged.retain(|branch, _| on.contains_key(branch));
                 forks.retain(|repository| on.keys().any(|(of, _)| of == repository));
-                streams.want(&streamed(&on, &asked), now);
+                let extra_watched = review_watch
+                    .as_ref()
+                    .map_or_else(Vec::new, review_watch::Wake::watched_pulls);
+                streams.want(&streamed(&on, &asked, &extra_watched), now);
                 if !tell(&core, &on, &asked, &issues) {
                     return;
                 }
@@ -2059,21 +2078,35 @@ fn nudge(
     }
 }
 
-fn streamed(on: &BTreeMap<Branch, Vec<Dir>>, asked: &HashMap<Branch, Ask>) -> Vec<Wanted> {
+fn streamed(
+    on: &BTreeMap<Branch, Vec<Dir>>,
+    asked: &HashMap<Branch, Ask>,
+    extra_watched: &[PullPage],
+) -> Vec<Wanted> {
     let found = |branch| {
         asked
             .get(branch)
             .and_then(Ask::asked)
             .and_then(Asked::found)
     };
-    on.keys()
+    let mut wanted: Vec<Wanted> = on
+        .keys()
         .filter_map(found)
         .filter(PullRequest::is_open)
         .map(|found| Wanted {
             pending: found.is_pending(),
             page: found.page,
         })
-        .collect()
+        .collect();
+    for page in extra_watched {
+        if !wanted.iter().any(|item| item.page.url() == page.url()) {
+            wanted.push(Wanted {
+                pending: false,
+                page: page.clone(),
+            });
+        }
+    }
+    wanted
 }
 
 fn ask_issues(
