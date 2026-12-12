@@ -1739,9 +1739,11 @@ fn head_moved_at(
     now: Instant,
 ) -> Option<Instant> {
     let (before, found) = (before?, found?);
-    let was = before.found.as_ref()?;
+    let Some(was) = before.found.as_ref() else {
+        return Some(now);
+    };
     if was.pull_request.page != found.pull_request.page {
-        return None;
+        return Some(now);
     }
     if was.head == found.head {
         return before.head_moved_at;
@@ -2482,7 +2484,7 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_head_or_a_turned_verdict_is_asked_about_soon_before_events_are_trusted() {
+    fn a_new_head_or_a_turned_verdict_is_asked_about_soon_before_events_are_trusted() {
         let rests = Rests::try_new(
             Duration::from_secs(15),
             Duration::from_mins(2),
@@ -2496,15 +2498,16 @@ mod tests {
                 passed,
             })
         };
-        let at = |head: &str, checks| {
+        let of = |number, head: &str, checks| {
             let known = Some(Mergeability::Mergeable);
-            let pull_request = pull("owner/repo", 7, open_state(checks, known));
+            let pull_request = pull("owner/repo", number, open_state(checks, known));
             let head = GitOid::parse(&head.repeat(40)).unwrap();
             Ok(Answer::Stayed(Some(Pulled {
                 head,
                 ..pulled(pull_request)
             })))
         };
+        let at = |head: &str, checks| of(7, head, checks);
         let after =
             |asked: &Asked| next_of(asked, true, None, rests).duration_since(asked.answered_at);
 
@@ -2533,6 +2536,25 @@ mod tests {
         );
         let stayed = answered(Some(passed), at("b", checks(0, 2)), rests);
         assert_eq!(after(&stayed), rests.streamed());
+
+        let none = answered(Some(stayed), Ok(Answer::Stayed(None)), rests);
+        let opened = answered(Some(none), at("b", checks(0, 2)), rests);
+        assert_eq!(
+            after(&opened),
+            rests.pending(),
+            "GitHub may not have made a just-opened pull request's suites yet"
+        );
+        let mut opened = answered(Some(opened), at("b", checks(0, 2)), rests);
+        let said = opened.said.as_mut().unwrap();
+        said.head_moved_at = said.head_moved_at.unwrap().checked_sub(HEAD_SETTLES);
+        let settled = answered(Some(opened), at("b", checks(0, 2)), rests);
+        assert_eq!(after(&settled), rests.streamed());
+        let another = answered(Some(settled), of(8, "b", checks(0, 2)), rests);
+        assert_eq!(
+            after(&another),
+            rests.pending(),
+            "a pull request opened in place of another is as new"
+        );
     }
 
     #[test]

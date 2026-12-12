@@ -578,12 +578,13 @@ const ACTIONS: &str = "github-actions";
 
 #[derive(Deserialize)]
 struct SuitesSaid {
+    total_count: u32,
     check_suites: Vec<SuiteSaid>,
 }
 
 #[derive(Deserialize)]
 struct SuiteSaid {
-    status: SuiteStatus,
+    status: Option<SuiteStatus>,
     latest_check_runs_count: u32,
     #[serde(default)]
     app: Option<SuiteApp>,
@@ -622,10 +623,11 @@ impl SuiteSaid {
 pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
     let said: SuitesSaid = serde_json::from_slice(said).map_err(|error| error.to_string())?;
     let suites = said.check_suites;
-    if suites.len() > SUITES_MAX {
+    let named = usize::try_from(said.total_count).unwrap_or(usize::MAX);
+    if named.max(suites.len()) > SUITES_MAX {
         return Err(format!(
             "it named {} check suites, above the {SUITES_MAX} limit",
-            suites.len()
+            named.max(suites.len())
         ));
     }
     let apps_that_ran: Vec<u64> = suites
@@ -641,7 +643,7 @@ pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
     };
     let unfinished = suites
         .iter()
-        .filter(|suite| suite.status == SuiteStatus::Unfinished)
+        .filter(|suite| suite.status != Some(SuiteStatus::Completed))
         .filter(will_run)
         .count();
     assert!(unfinished <= SUITES_MAX);
@@ -2093,9 +2095,26 @@ mod tests {
         assert_eq!(unfinished(vec![appless]), Ok(0));
         let waiting = suite("ci-app", 7, "waiting", 3);
         assert_eq!(unfinished(vec![waiting]), Ok(1));
+        let unstated = serde_json::json!({
+            "status": null, "latest_check_runs_count": 2,
+            "app": { "id": 7, "slug": "ci-app" },
+        });
+        assert_eq!(
+            unfinished(vec![unstated]),
+            Ok(1),
+            "a suite with no status has not said it completed"
+        );
 
         assert_eq!(unfinished(vec![actions("queued", 0); SUITES_MAX]), Ok(100));
         assert!(unfinished(vec![actions("queued", 0); SUITES_MAX + 1]).is_err());
+        let paged = serde_json::json!({
+            "total_count": SUITES_MAX + 1,
+            "check_suites": vec![actions("completed", 1); SUITES_MAX],
+        });
+        assert!(
+            unfinished_suites(paged.to_string().as_bytes()).is_err(),
+            "suites past the first page could be unfinished"
+        );
         assert!(unfinished_suites(b"{}").is_err());
         assert!(unfinished_suites(b"not json").is_err());
     }
