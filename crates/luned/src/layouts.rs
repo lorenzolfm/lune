@@ -216,6 +216,10 @@ pub enum Command {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
     },
+    OpenFindingsBackground {
+        worktree: WorktreeId,
+        answer: oneshot::Sender<Result<ViewId, String>>,
+    },
     StepRunning {
         view: ViewId,
         answer: oneshot::Sender<bool>,
@@ -395,6 +399,7 @@ pub enum Asked {
     },
     Welcome,
     Review,
+    Findings,
     Close(ViewId),
     Focus(Focus),
     Resize {
@@ -483,6 +488,7 @@ impl Asked {
             }
             Event::Welcome(()) => Asked::Welcome,
             Event::Review(()) => Asked::Review,
+            Event::Findings(()) => Asked::Findings,
             Event::Close(view) => Asked::Close(id("close", view).map(ViewId::new)?),
             Event::Focus(show_request::Focus { to, step }) => {
                 use show_request::focus::To;
@@ -776,6 +782,7 @@ struct ClosedTerminal {
 enum ClosedKind {
     Terminal(Box<ClosedTerminal>),
     Review,
+    Findings,
     Welcome,
 }
 
@@ -808,6 +815,7 @@ struct PreparedTerminal {
 enum PreparedKind {
     Terminal(Box<PreparedTerminal>),
     Review,
+    Findings,
     Welcome,
 }
 
@@ -1574,6 +1582,9 @@ impl Layouts {
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.focus_view(view));
+            }
+            Command::OpenFindingsBackground { worktree, answer } => {
+                let _ = answer.send(self.open_findings_background(worktree));
             }
             Command::StepRunning { view, answer } => {
                 let _ = answer.send(self.step_running(view));
@@ -3266,6 +3277,7 @@ impl Layouts {
             }
             Asked::Welcome => self.welcome(client)?,
             Asked::Review => self.review(client)?,
+            Asked::Findings => self.findings(client)?,
             Asked::Close(view) => {
                 if !self.layout(worktree)?.holds(view) {
                     return Ok(Done::Quiet);
@@ -3565,6 +3577,75 @@ impl Layouts {
             "review view {view} opens focused"
         );
         Ok(())
+    }
+
+    fn findings(&mut self, client: ClientId) -> Result<(), String> {
+        let (worktree, _) = self.clients[&client]
+            .showing()
+            .expect("a showing client opens findings");
+        let existing = {
+            let projects = self.kept()?;
+            let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
+            shown.layout().views().find_map(|view| match view {
+                View::Findings(id) => Some(*id),
+                View::Terminal(_) | View::Welcome(_) | View::Review(_) => None,
+            })
+        };
+        if let Some(view) = existing {
+            return self.focus(client, view);
+        }
+        let size = self.size_of(client);
+        let view = self.store.fresh().map_err(Failed::said)?;
+        let placed = {
+            let projects = self.kept()?;
+            let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
+            if shown.layout().laid().is_some() {
+                Placed::Tab
+            } else {
+                Placed::Alone
+            }
+        };
+        self.changed(Change::Open {
+            worktree,
+            view: View::Findings(view),
+            placed,
+            size,
+        })?;
+        self.focus(client, view)
+    }
+
+    fn open_findings_background(&mut self, worktree: WorktreeId) -> Result<ViewId, String> {
+        let (existing, placed, size) = {
+            let projects = self.kept()?;
+            let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
+            let existing = shown.layout().views().find_map(|view| match view {
+                View::Findings(id) => Some(*id),
+                View::Terminal(_) | View::Welcome(_) | View::Review(_) => None,
+            });
+            let placed = if shown.layout().laid().is_some() {
+                Placed::Tab
+            } else {
+                Placed::Alone
+            };
+            let shown_clients = self
+                .clients
+                .values()
+                .filter(|it| it.showing_worktree(worktree));
+            let size = fit(shown_clients, shown.layout(), &self.known)
+                .map_or(UNSHOWN_SIZE, |fit| fit.size);
+            (existing, placed, size)
+        };
+        if let Some(view) = existing {
+            return Ok(view);
+        }
+        let view = self.store.fresh().map_err(Failed::said)?;
+        self.changed(Change::Open {
+            worktree,
+            view: View::Findings(view),
+            placed,
+            size,
+        })?;
+        Ok(view)
     }
     fn made(
         &mut self,
@@ -4471,6 +4552,7 @@ impl Layouts {
                 }))
             }
             View::Review(_) => ClosedKind::Review,
+            View::Findings(_) => ClosedKind::Findings,
             View::Welcome(_) => ClosedKind::Welcome,
         };
         ClosedView { place, kind }
@@ -4695,6 +4777,7 @@ impl Layouts {
                 }))
             }
             ClosedKind::Review => PreparedKind::Review,
+            ClosedKind::Findings => PreparedKind::Findings,
             ClosedKind::Welcome => PreparedKind::Welcome,
         };
 
@@ -4762,6 +4845,9 @@ impl Layouts {
             }
             PreparedKind::Review => {
                 View::Review(self.store.fresh().map_err(ReviveFailure::Requeue)?)
+            }
+            PreparedKind::Findings => {
+                View::Findings(self.store.fresh().map_err(ReviveFailure::Requeue)?)
             }
             PreparedKind::Welcome => {
                 View::Welcome(self.store.fresh().map_err(ReviveFailure::Requeue)?)
@@ -7094,6 +7180,7 @@ fn laid(
         let (found, phone_size) = match view {
             View::Welcome(_) => (Found::Welcome(()), None),
             View::Review(_) => (Found::Review(()), None),
+            View::Findings(_) => (Found::Findings(()), None),
             View::Terminal(terminal) => match known.get(&terminal.id()) {
                 Some(known) => {
                     assert!(

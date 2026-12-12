@@ -3,20 +3,24 @@ use std::path::{Path, PathBuf};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag, NonCommentTag, ReviewFinding,
+    FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag, ReviewFinding, ReviewMode,
     ReviewReport,
 };
-use luned::flows::review_store::{self, LoadReviewOutcome, UpdateOutcome};
+use lune_protocol::github::GitHubPullPage;
+use luned::flows::review_store::{self, LoadReviewOutcome, SavedReview, UpdateOutcome};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget as _;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::brief::{self, BoxRoom};
 use crate::menu::{self, Hint};
 use crate::moonlight;
 use crate::sidebar::{self, ACCENT};
+
+pub const TAB: &str = "findings";
 
 const PASTE_SCAN_BYTES_MAX: usize = FINDING_BODY_BYTES_MAX * 2;
 const MODAL_SUMMARY_LINES_MAX: usize = 3;
@@ -26,9 +30,12 @@ const _: () = assert!(MODAL_SUMMARY_LINES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FindingCounts {
-    pub comments: usize,
+    pub primary: usize,
     pub follow_ups: usize,
     pub drops: usize,
+    pub picked: usize,
+    pub fixed: usize,
+    pub posted: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,13 +63,22 @@ impl LoadedFindings {
         let mut counts = FindingCounts::default();
         for finding in self.report.findings() {
             match finding.tag() {
-                FindingTag::Comment => counts.comments += 1,
+                FindingTag::Comment | FindingTag::Fix => counts.primary += 1,
                 FindingTag::FollowUp => counts.follow_ups += 1,
                 FindingTag::Drop => counts.drops += 1,
             }
+            if finding.is_picked() {
+                counts.picked += 1;
+            }
+            if finding.is_fixed() {
+                counts.fixed += 1;
+            }
+            if finding.is_posted() {
+                counts.posted += 1;
+            }
         }
         assert_eq!(
-            counts.comments + counts.follow_ups + counts.drops,
+            counts.primary + counts.follow_ups + counts.drops,
             self.report.findings().len()
         );
         counts
@@ -126,24 +142,16 @@ pub enum EditorOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftPurpose {
-    Edit(FindingTag),
-    PromoteToComment { from: NonCommentTag },
+    Edit { requires_non_empty: bool },
+    PickWithDraft,
 }
 
 impl DraftPurpose {
     #[must_use]
-    pub const fn source_tag(self) -> FindingTag {
+    pub const fn requires_non_empty(self) -> bool {
         match self {
-            DraftPurpose::Edit(tag) => tag,
-            DraftPurpose::PromoteToComment { from } => from.into_tag(),
-        }
-    }
-
-    #[must_use]
-    pub const fn target_tag(self) -> FindingTag {
-        match self {
-            DraftPurpose::Edit(tag) => tag,
-            DraftPurpose::PromoteToComment { .. } => FindingTag::Comment,
+            DraftPurpose::Edit { requires_non_empty } => requires_non_empty,
+            DraftPurpose::PickWithDraft => true,
         }
     }
 }
@@ -154,7 +162,6 @@ pub struct DraftEditor {
     pub location: String,
     pub summary: String,
     pub purpose: DraftPurpose,
-    pub return_to_list: bool,
     text: String,
     cursor: usize,
     scroll: usize,
@@ -207,25 +214,18 @@ fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -
 
 impl DraftEditor {
     #[must_use]
-    pub fn edit(finding: &ReviewFinding, return_to_list: bool) -> DraftEditor {
-        DraftEditor::build(finding, DraftPurpose::Edit(finding.tag()), return_to_list)
+    pub fn edit(finding: &ReviewFinding, mode: ReviewMode) -> DraftEditor {
+        let requires_non_empty = finding.tag() == FindingTag::Comment
+            || (mode == ReviewMode::OthersPr && finding.is_picked());
+        DraftEditor::build(finding, DraftPurpose::Edit { requires_non_empty })
     }
 
     #[must_use]
-    pub fn promote_to_comment(
-        finding: &ReviewFinding,
-        from: NonCommentTag,
-        return_to_list: bool,
-    ) -> DraftEditor {
-        assert_eq!(finding.tag(), from.into_tag());
-        DraftEditor::build(
-            finding,
-            DraftPurpose::PromoteToComment { from },
-            return_to_list,
-        )
+    pub fn pick_with_draft(finding: &ReviewFinding) -> DraftEditor {
+        DraftEditor::build(finding, DraftPurpose::PickWithDraft)
     }
 
-    fn build(finding: &ReviewFinding, purpose: DraftPurpose, return_to_list: bool) -> DraftEditor {
+    fn build(finding: &ReviewFinding, purpose: DraftPurpose) -> DraftEditor {
         let raw = finding.body_str().unwrap_or("");
         let (text, _) = sanitize_draft_input(raw, FINDING_BODY_BYTES_MAX, FINDING_BODY_BYTES_MAX);
         let cursor = text.len();
@@ -236,7 +236,6 @@ impl DraftEditor {
             location: finding.location_label(),
             summary: finding.summary().as_str().to_owned(),
             purpose,
-            return_to_list,
             text,
             cursor,
             scroll: 0,
@@ -361,7 +360,7 @@ impl DraftEditor {
     }
 
     fn try_save(&mut self) -> EditorOutcome {
-        if self.purpose.target_tag() == FindingTag::Comment && self.text.trim().is_empty() {
+        if self.purpose.requires_non_empty() && self.text.trim().is_empty() {
             self.error = Some("comment finding requires a non-empty draft".to_owned());
             return EditorOutcome::Continue;
         }
@@ -455,16 +454,16 @@ impl DraftEditor {
         }
         let dim = Style::new().fg(moonlight::MUTE);
         let title = match self.purpose {
-            DraftPurpose::Edit(_) => "Edit draft",
-            DraftPurpose::PromoteToComment { .. } => "Retag → comment",
+            DraftPurpose::Edit { .. } => "Edit note / draft",
+            DraftPurpose::PickWithDraft => "Draft comment to pick",
         };
         let right = format!("{} · {}", self.finding_id, self.location);
 
         let mut header = Vec::new();
-        if let DraftPurpose::PromoteToComment { from } = self.purpose {
+        if matches!(self.purpose, DraftPurpose::PickWithDraft) {
             header.extend(brief::paragraphs(
                 &format!(
-                    "Changing {} from {from} to comment (draft required):",
+                    "Write the inline comment for {} before picking it:",
                     self.finding_id
                 ),
                 inner,
@@ -638,284 +637,927 @@ pub(crate) fn sanitize_display(text: &str) -> String {
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ListOutcome {
-    Continue,
-    Close,
-    Jump(usize),
-    Edit(usize),
-    Tag(usize),
-    ToggleSkip(usize),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindingsUnavailableReason {
+    NoReviewYet,
+    RemoteWorktree,
+    PrUnknown,
+    HeadMoved {
+        reviewed_head: GitOid,
+        diff_head: GitOid,
+    },
+    Failed(String),
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct FindingsListState {
-    cursor: usize,
-    scroll: usize,
-    follow_cursor: bool,
-}
-
-impl FindingsListState {
+impl FindingsUnavailableReason {
     #[must_use]
-    pub fn open(report: &ReviewReport, selected: Option<&FindingId>) -> FindingsListState {
-        let grouped = grouped_finding_indices(report);
-        let cursor = selected
-            .and_then(|id| {
-                grouped
-                    .iter()
-                    .position(|&idx| report.findings()[idx].id() == id)
-            })
-            .unwrap_or(0);
-        FindingsListState {
-            cursor,
-            scroll: 0,
-            follow_cursor: cursor > 0,
+    pub fn diff_banner(&self) -> Option<String> {
+        match self {
+            FindingsUnavailableReason::NoReviewYet => None,
+            FindingsUnavailableReason::RemoteWorktree => Some(
+                "Review findings live on the local machine; open this PR locally to view findings"
+                    .to_owned(),
+            ),
+            FindingsUnavailableReason::PrUnknown => Some(
+                "PR unknown for this branch — wait for GitHub sync or press Space r p for past reviews"
+                    .to_owned(),
+            ),
+            FindingsUnavailableReason::HeadMoved {
+                reviewed_head,
+                diff_head,
+            } => Some(format!(
+                "Diff HEAD {} moved past reviewed {} — press F to open findings",
+                short_sha(diff_head),
+                short_sha(reviewed_head),
+            )),
+            FindingsUnavailableReason::Failed(error) => {
+                Some(format!("Could not load review findings: {error}"))
+            }
         }
     }
 
-    pub fn key(&mut self, key: &KeyEvent, report: &ReviewReport) -> ListOutcome {
-        if key.kind == KeyEventKind::Release {
-            return ListOutcome::Continue;
+    #[must_use]
+    pub fn pane_lines(&self) -> (&'static str, String) {
+        match self {
+            FindingsUnavailableReason::NoReviewYet => (
+                "No review findings yet",
+                "Run Space r r to review this pull request, or Space r p to open a past review."
+                    .to_owned(),
+            ),
+            FindingsUnavailableReason::RemoteWorktree => (
+                "Findings unavailable on remote machine",
+                "Review findings are stored in the local machine's state folder. Open the PR on \
+                 the machine where the review ran."
+                    .to_owned(),
+            ),
+            FindingsUnavailableReason::PrUnknown => (
+                "Pull request not linked yet",
+                "lune does not know the PR for this worktree yet. Wait for GitHub to sync, or \
+                 press Space r p to open a past review."
+                    .to_owned(),
+            ),
+            FindingsUnavailableReason::HeadMoved {
+                reviewed_head,
+                diff_head,
+            } => (
+                "Worktree HEAD moved past reviewed commit",
+                format!(
+                    "Reviewed {}, current HEAD is {}. Press Space r p to open past reviews.",
+                    short_sha(reviewed_head),
+                    short_sha(diff_head)
+                ),
+            ),
+            FindingsUnavailableReason::Failed(error) => (
+                "Could not load review findings",
+                format!("{error}. Press Space r p to open another saved review."),
+            ),
         }
-        let grouped = grouped_finding_indices(report);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindingsSyncTarget {
+    Available {
+        pr: GitHubPullPage,
+        dir: PathBuf,
+        head_sha: GitOid,
+        worktree_head: Option<GitOid>,
+    },
+    Unavailable(FindingsUnavailableReason),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindingsAction {
+    None,
+    Redraw,
+    Mutated,
+    Notice(String),
+    JumpToDiff {
+        finding_id: FindingId,
+        pr: GitHubPullPage,
+        head_sha: GitOid,
+    },
+    StartFix {
+        pr: GitHubPullPage,
+        reviewed_head: GitOid,
+        finding_ids: Vec<FindingId>,
+    },
+    PostComments {
+        pr: GitHubPullPage,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct LoadedFindingsView {
+    pr: GitHubPullPage,
+    loaded: LoadedFindings,
+    worktree_head: Option<GitOid>,
+    pinned_past_review: bool,
+    cursor: usize,
+    scroll: usize,
+    follow_cursor: bool,
+    editor: Option<DraftEditor>,
+}
+
+#[derive(Clone, Debug)]
+enum FindingsPaneState {
+    Unavailable(FindingsUnavailableReason),
+    Loaded(Box<LoadedFindingsView>),
+}
+
+#[derive(Clone, Debug)]
+pub struct FindingsPane {
+    state: FindingsPaneState,
+}
+
+impl Default for FindingsPane {
+    fn default() -> FindingsPane {
+        FindingsPane::empty()
+    }
+}
+
+impl FindingsPane {
+    #[must_use]
+    pub fn empty() -> FindingsPane {
+        FindingsPane {
+            state: FindingsPaneState::Unavailable(FindingsUnavailableReason::NoReviewYet),
+        }
+    }
+
+    #[must_use]
+    pub fn is_capturing_keys(&self) -> bool {
+        matches!(
+            &self.state,
+            FindingsPaneState::Loaded(view) if view.editor.is_some()
+        )
+    }
+
+    #[must_use]
+    pub fn tab_label(&self) -> String {
+        match &self.state {
+            FindingsPaneState::Loaded(view) => {
+                let picked = view.loaded.report.picked_count();
+                if picked > 0 {
+                    format!("{TAB} ({picked})")
+                } else {
+                    TAB.to_owned()
+                }
+            }
+            FindingsPaneState::Unavailable(_) => TAB.to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn status_title(&self) -> String {
+        match &self.state {
+            FindingsPaneState::Loaded(view) => {
+                let counts = view.loaded.counts();
+                let short = short_sha(view.loaded.report.head_sha());
+                format!(
+                    "{}{} · {short} · {} picked",
+                    view.pr.repository(),
+                    view.pr.number(),
+                    counts.picked
+                )
+            }
+            FindingsPaneState::Unavailable(_) => TAB.to_owned(),
+        }
+    }
+
+    pub fn pin_saved(
+        &mut self,
+        pr: GitHubPullPage,
+        dir: &Path,
+        head_sha: &GitOid,
+        worktree_head: Option<GitOid>,
+    ) -> bool {
+        match load_review_dir(dir, head_sha) {
+            LoadOutcome::Loaded(loaded) => {
+                self.state = FindingsPaneState::Loaded(Box::new(LoadedFindingsView {
+                    pr,
+                    loaded: *loaded,
+                    worktree_head,
+                    pinned_past_review: true,
+                    cursor: 0,
+                    scroll: 0,
+                    follow_cursor: true,
+                    editor: None,
+                }));
+                true
+            }
+            LoadOutcome::Absent => {
+                self.state = FindingsPaneState::Unavailable(FindingsUnavailableReason::NoReviewYet);
+                true
+            }
+            LoadOutcome::Failed { error } => {
+                self.state =
+                    FindingsPaneState::Unavailable(FindingsUnavailableReason::Failed(error));
+                true
+            }
+        }
+    }
+
+    pub fn sync(&mut self, target: FindingsSyncTarget, force: bool) -> bool {
+        if let FindingsPaneState::Loaded(view) = &mut self.state
+            && view.pinned_past_review
+        {
+            if let FindingsSyncTarget::Available { worktree_head, .. } = &target
+                && view.worktree_head != *worktree_head
+            {
+                view.worktree_head.clone_from(worktree_head);
+                return true;
+            }
+            if !force {
+                return false;
+            }
+            let dir = view.loaded.dir.clone();
+            let head = view.loaded.report.head_sha().clone();
+            if let LoadOutcome::Loaded(fresh) = load_review_dir(&dir, &head)
+                && *fresh != view.loaded
+            {
+                view.loaded = *fresh;
+                let total = view.loaded.report.findings().len();
+                if total == 0 {
+                    view.cursor = 0;
+                } else {
+                    view.cursor = view.cursor.min(total - 1);
+                }
+                return true;
+            }
+            return false;
+        }
+        match target {
+            FindingsSyncTarget::Unavailable(reason) => {
+                let changed = !matches!(
+                    &self.state,
+                    FindingsPaneState::Unavailable(current) if *current == reason
+                );
+                self.state = FindingsPaneState::Unavailable(reason);
+                changed
+            }
+            FindingsSyncTarget::Available {
+                pr,
+                dir,
+                head_sha,
+                worktree_head,
+            } => {
+                let same_source = matches!(
+                    &self.state,
+                    FindingsPaneState::Loaded(view)
+                        if view.pr == pr
+                            && view.loaded.dir == dir
+                            && *view.loaded.report.head_sha() == head_sha
+                );
+                if same_source && !force {
+                    if let FindingsPaneState::Loaded(view) = &mut self.state
+                        && view.worktree_head != worktree_head
+                    {
+                        view.worktree_head = worktree_head;
+                        return true;
+                    }
+                    return false;
+                }
+                let previous_selected = match &self.state {
+                    FindingsPaneState::Loaded(view) => selected_finding_id(view),
+                    FindingsPaneState::Unavailable(_) => None,
+                };
+                match load_review_dir(&dir, &head_sha) {
+                    LoadOutcome::Loaded(loaded) => {
+                        let cursor = previous_selected
+                            .as_ref()
+                            .and_then(|id| {
+                                grouped_finding_indices(&loaded.report)
+                                    .into_iter()
+                                    .position(|idx| loaded.report.findings()[idx].id() == id)
+                            })
+                            .unwrap_or(0);
+                        let changed = match &self.state {
+                            FindingsPaneState::Loaded(view) => {
+                                view.pr != pr
+                                    || view.loaded != *loaded
+                                    || view.worktree_head != worktree_head
+                            }
+                            FindingsPaneState::Unavailable(_) => true,
+                        };
+                        self.state = FindingsPaneState::Loaded(Box::new(LoadedFindingsView {
+                            pr,
+                            loaded: *loaded,
+                            worktree_head,
+                            pinned_past_review: false,
+                            cursor,
+                            scroll: 0,
+                            follow_cursor: true,
+                            editor: None,
+                        }));
+                        changed
+                    }
+                    LoadOutcome::Absent => {
+                        let changed = !matches!(
+                            &self.state,
+                            FindingsPaneState::Unavailable(FindingsUnavailableReason::NoReviewYet)
+                        );
+                        self.state =
+                            FindingsPaneState::Unavailable(FindingsUnavailableReason::NoReviewYet);
+                        changed
+                    }
+                    LoadOutcome::Failed { error } => {
+                        let next = FindingsUnavailableReason::Failed(error);
+                        let changed = !matches!(
+                            &self.state,
+                            FindingsPaneState::Unavailable(current) if *current == next
+                        );
+                        self.state = FindingsPaneState::Unavailable(next);
+                        changed
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn select_finding(&mut self, id: &FindingId) -> bool {
+        let FindingsPaneState::Loaded(view) = &mut self.state else {
+            return false;
+        };
+        let grouped = grouped_finding_indices(&view.loaded.report);
+        let Some(pos) = grouped
+            .iter()
+            .position(|&idx| view.loaded.report.findings()[idx].id() == id)
+        else {
+            return false;
+        };
+        if view.cursor == pos {
+            return false;
+        }
+        view.cursor = pos;
+        view.follow_cursor = true;
+        true
+    }
+
+    pub fn paste(&mut self, pasted: &str) -> bool {
+        let FindingsPaneState::Loaded(view) = &mut self.state else {
+            return false;
+        };
+        let Some(editor) = view.editor.as_mut() else {
+            return false;
+        };
+        editor.paste(pasted)
+    }
+
+    pub fn key(&mut self, key: &KeyEvent) -> FindingsAction {
+        if key.kind == KeyEventKind::Release {
+            return FindingsAction::None;
+        }
+        let FindingsPaneState::Loaded(view) = &mut self.state else {
+            return FindingsAction::None;
+        };
+        if let Some(mut editor) = view.editor.take() {
+            match editor.key(key) {
+                EditorOutcome::Continue => {
+                    view.editor = Some(editor);
+                    return FindingsAction::Redraw;
+                }
+                EditorOutcome::Cancel => {
+                    return FindingsAction::Redraw;
+                }
+                EditorOutcome::Save(draft) => {
+                    let finding_id = editor.finding_id.clone();
+                    let purpose = editor.purpose;
+                    let result = view.loaded.mutate_and_save(move |report| match purpose {
+                        DraftPurpose::Edit { .. } => report.edit_finding_draft(&finding_id, &draft),
+                        DraftPurpose::PickWithDraft => {
+                            report.pick_finding_with_draft(&finding_id, &draft)
+                        }
+                    });
+                    return match result {
+                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
+                        Ok(MutationOutcome::Conflict) => {
+                            editor.error = Some(
+                                "review.json changed on disk and was reloaded; press Ctrl+S again to apply"
+                                    .to_owned(),
+                            );
+                            view.editor = Some(editor);
+                            FindingsAction::Notice(
+                                "review.json changed on disk; reloaded latest findings".to_owned(),
+                            )
+                        }
+                        Err(why) => {
+                            editor.error = Some(format!("save failed: {why}"));
+                            view.editor = Some(editor);
+                            FindingsAction::Notice(format!("review save failed: {why}"))
+                        }
+                    };
+                }
+            }
+        }
+
+        let grouped = grouped_finding_indices(&view.loaded.report);
         let len = grouped.len();
         if len > 0 {
-            self.cursor = self.cursor.min(len - 1);
+            view.cursor = view.cursor.min(len - 1);
         } else {
-            self.cursor = 0;
+            view.cursor = 0;
         }
         let bare = key.modifiers.is_empty();
         let shift = key.modifiers == KeyModifiers::SHIFT;
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
 
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if bare => ListOutcome::Close,
-            KeyCode::Char('F') if shift || bare => ListOutcome::Close,
             KeyCode::Char('j') | KeyCode::Down if bare => {
                 if len > 0 {
-                    self.cursor = (self.cursor + 1).min(len - 1);
-                    self.follow_cursor = true;
+                    view.cursor = (view.cursor + 1).min(len - 1);
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = self.scroll.saturating_add(1);
-                    self.follow_cursor = false;
+                    view.scroll = view.scroll.saturating_add(1);
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
             KeyCode::Char('k') | KeyCode::Up if bare => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                    self.follow_cursor = true;
+                if view.cursor > 0 {
+                    view.cursor -= 1;
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = self.scroll.saturating_sub(1);
-                    self.follow_cursor = false;
+                    view.scroll = view.scroll.saturating_sub(1);
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
             KeyCode::Char('d') if ctrl => {
                 if len > 0 {
-                    self.cursor = self.cursor.saturating_add(5).min(len - 1);
-                    self.follow_cursor = true;
+                    view.cursor = view.cursor.saturating_add(5).min(len - 1);
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = self.scroll.saturating_add(5);
-                    self.follow_cursor = false;
+                    view.scroll = view.scroll.saturating_add(5);
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
             KeyCode::Char('u') if ctrl => {
-                if self.cursor > 0 {
-                    self.cursor = self.cursor.saturating_sub(5);
-                    self.follow_cursor = true;
+                if view.cursor > 0 {
+                    view.cursor = view.cursor.saturating_sub(5);
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = self.scroll.saturating_sub(5);
-                    self.follow_cursor = false;
+                    view.scroll = view.scroll.saturating_sub(5);
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
             KeyCode::PageDown if bare => {
                 if len > 0 {
-                    self.cursor = self.cursor.saturating_add(10).min(len - 1);
-                    self.follow_cursor = true;
+                    view.cursor = view.cursor.saturating_add(10).min(len - 1);
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = self.scroll.saturating_add(10);
-                    self.follow_cursor = false;
+                    view.scroll = view.scroll.saturating_add(10);
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
             KeyCode::PageUp if bare => {
-                if self.cursor > 0 {
-                    self.cursor = self.cursor.saturating_sub(10);
-                    self.follow_cursor = true;
+                if view.cursor > 0 {
+                    view.cursor = view.cursor.saturating_sub(10);
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = self.scroll.saturating_sub(10);
-                    self.follow_cursor = false;
+                    view.scroll = view.scroll.saturating_sub(10);
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
             KeyCode::Char('g') | KeyCode::Home if bare => {
-                self.cursor = 0;
-                self.scroll = 0;
-                self.follow_cursor = false;
-                ListOutcome::Continue
+                view.cursor = 0;
+                view.scroll = 0;
+                view.follow_cursor = false;
+                FindingsAction::Redraw
             }
             KeyCode::Char('G') if shift || bare => {
                 if len > 0 {
-                    self.cursor = len - 1;
-                    self.follow_cursor = true;
+                    view.cursor = len - 1;
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = usize::MAX;
-                    self.follow_cursor = false;
+                    view.scroll = usize::MAX;
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
             KeyCode::End if bare => {
                 if len > 0 {
-                    self.cursor = len - 1;
-                    self.follow_cursor = true;
+                    view.cursor = len - 1;
+                    view.follow_cursor = true;
                 } else {
-                    self.scroll = usize::MAX;
-                    self.follow_cursor = false;
+                    view.scroll = usize::MAX;
+                    view.follow_cursor = false;
                 }
-                ListOutcome::Continue
+                FindingsAction::Redraw
             }
-            KeyCode::Enter if bare => grouped
-                .get(self.cursor)
-                .copied()
-                .map_or(ListOutcome::Close, ListOutcome::Jump),
-            KeyCode::Char('i' | 'e') if bare => grouped
-                .get(self.cursor)
-                .copied()
-                .map_or(ListOutcome::Continue, ListOutcome::Edit),
-            KeyCode::Char('t') if bare => grouped
-                .get(self.cursor)
-                .copied()
-                .map_or(ListOutcome::Continue, ListOutcome::Tag),
-            KeyCode::Char('x') if bare => grouped
-                .get(self.cursor)
-                .copied()
-                .map_or(ListOutcome::Continue, ListOutcome::ToggleSkip),
-            _ => ListOutcome::Continue,
-        }
-    }
-
-    pub fn draw(
-        &mut self,
-        buffer: &mut Buffer,
-        area: Rect,
-        loaded: &LoadedFindings,
-        out_of_diff: &[bool],
-    ) {
-        assert_eq!(out_of_diff.len(), loaded.report.findings().len());
-        let Some(box_room) = BoxRoom::of(area) else {
-            return;
-        };
-        let inner = box_room.inner();
-        let room = box_room.room();
-        if inner < 6 || room < 5 {
-            return;
-        }
-        let counts = loaded.counts();
-        let right = format!(
-            "{}c · {}f · {}d",
-            counts.comments, counts.follow_ups, counts.drops
-        );
-
-        let mut rows: Vec<Line<'static>> = Vec::new();
-        let summary_text = loaded
-            .pr_summary
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or("No PR summary in findings.md.");
-        rows.extend(brief::paragraphs(
-            summary_text,
-            inner,
-            Style::new().fg(moonlight::TEXT),
-        ));
-        rows.push(Line::default());
-
-        let mut buckets: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (idx, finding) in loaded.report.findings().iter().enumerate() {
-            let bucket = match finding.tag() {
-                FindingTag::Comment => 0,
-                FindingTag::FollowUp => 1,
-                FindingTag::Drop => 2,
-            };
-            buckets[bucket].push(idx);
-        }
-        let total = loaded.report.findings().len();
-        if total == 0 {
-            self.cursor = 0;
-        } else {
-            self.cursor = self.cursor.min(total - 1);
-        }
-
-        let mut selected_row = 0usize;
-        let mut flat_pos = 0usize;
-        for (bucket_idx, tag) in FindingTag::ALL.iter().copied().enumerate() {
-            let group = &buckets[bucket_idx];
-            let heading_color = tag_color(tag);
-            rows.push(Line::from(vec![
-                Span::raw(" "),
-                Span::styled(
-                    format!("{} ({})", tag.as_str(), group.len()),
-                    Style::new().fg(heading_color).add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            if group.is_empty() {
-                rows.push(Line::styled("   (none)", Style::new().fg(moonlight::MUTE)));
-            } else {
-                for &idx in group {
-                    let finding = &loaded.report.findings()[idx];
-                    let active = flat_pos == self.cursor;
-                    if active {
-                        selected_row = rows.len();
+            KeyCode::Char('x') if bare => {
+                let Some(&idx) = grouped.get(view.cursor) else {
+                    return FindingsAction::None;
+                };
+                let mode = view.loaded.report.mode();
+                let finding = view.loaded.report.findings()[idx].clone();
+                if finding.is_posted() {
+                    return FindingsAction::Notice(format!(
+                        "finding {} is already posted to GitHub",
+                        finding.id()
+                    ));
+                }
+                if finding.is_fixed() {
+                    return FindingsAction::Notice(format!(
+                        "finding {} is already fixed",
+                        finding.id()
+                    ));
+                }
+                if finding.needs_draft_to_pick(mode) {
+                    view.editor = Some(DraftEditor::pick_with_draft(&finding));
+                    return FindingsAction::Redraw;
+                }
+                let id = finding.id().clone();
+                match view
+                    .loaded
+                    .mutate_and_save(move |report| report.toggle_finding_picked(&id).map(|_| ()))
+                {
+                    Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
+                    Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
+                        "review.json changed on disk; reloaded latest findings".to_owned(),
+                    ),
+                    Err(why) => FindingsAction::Notice(format!("could not update pick: {why}")),
+                }
+            }
+            KeyCode::Char('e' | 'i') if bare => {
+                let Some(&idx) = grouped.get(view.cursor) else {
+                    return FindingsAction::None;
+                };
+                let mode = view.loaded.report.mode();
+                let finding = &view.loaded.report.findings()[idx];
+                if finding.is_posted() {
+                    return FindingsAction::Notice(format!(
+                        "finding {} is already posted and cannot be edited",
+                        finding.id()
+                    ));
+                }
+                if finding.is_fixed() {
+                    return FindingsAction::Notice(format!(
+                        "finding {} is already fixed and cannot be edited",
+                        finding.id()
+                    ));
+                }
+                view.editor = Some(DraftEditor::edit(finding, mode));
+                FindingsAction::Redraw
+            }
+            KeyCode::Enter if bare => {
+                let Some(&idx) = grouped.get(view.cursor) else {
+                    return FindingsAction::None;
+                };
+                let finding_id = view.loaded.report.findings()[idx].id().clone();
+                FindingsAction::JumpToDiff {
+                    finding_id,
+                    pr: view.pr.clone(),
+                    head_sha: view.loaded.report.head_sha().clone(),
+                }
+            }
+            KeyCode::Char('a') if bare => {
+                let picked_ids: Vec<FindingId> = view
+                    .loaded
+                    .report
+                    .picked_findings()
+                    .map(|finding| finding.id().clone())
+                    .collect();
+                if picked_ids.is_empty() {
+                    return FindingsAction::Notice(
+                        "No findings picked — press x on findings to pick them first".to_owned(),
+                    );
+                }
+                if view.loaded.report.mode().is_own_pr() {
+                    FindingsAction::StartFix {
+                        pr: view.pr.clone(),
+                        reviewed_head: view.loaded.report.head_sha().clone(),
+                        finding_ids: picked_ids,
                     }
-                    let off_diff = out_of_diff[idx];
-                    rows.push(format_finding_list_row(finding, off_diff, active, inner));
-                    flat_pos += 1;
+                } else {
+                    FindingsAction::PostComments {
+                        pr: view.pr.clone(),
+                    }
                 }
             }
-            rows.push(Line::default());
+            _ => FindingsAction::None,
         }
-        assert_eq!(flat_pos, total);
+    }
 
-        let footer = [
-            Line::default(),
-            menu::keys_line(
-                inner,
-                &[
-                    (Hint::Enter, "Jump"),
-                    (Hint::Char('i'), "Edit"),
-                    (Hint::Char('t'), "Tag"),
-                    (Hint::Char('x'), "Skip"),
-                    (Hint::Esc, "Close"),
-                ],
-            ),
-        ];
-        let body_room = room.saturating_sub(footer.len()).max(1);
-        if self.follow_cursor && total > 0 {
-            if self.cursor == 0 && selected_row < body_room {
-                self.scroll = 0;
-            } else if selected_row < self.scroll {
-                self.scroll = selected_row;
-            } else if selected_row >= self.scroll + body_room {
-                self.scroll = selected_row + 1 - body_room;
+    #[must_use]
+    pub fn findings_context(&self) -> crate::review::ReviewFindingsContext {
+        match &self.state {
+            FindingsPaneState::Unavailable(_) => crate::review::ReviewFindingsContext::None,
+            FindingsPaneState::Loaded(view) => {
+                if view.loaded.report.findings().is_empty() {
+                    crate::review::ReviewFindingsContext::SummaryOnly
+                } else {
+                    crate::review::ReviewFindingsContext::OnFinding
+                }
             }
         }
-        let max_scroll = rows.len().saturating_sub(body_room);
-        self.scroll = self.scroll.min(max_scroll);
-
-        let mut lines: Vec<Line<'static>> =
-            rows.into_iter().skip(self.scroll).take(body_room).collect();
-        lines.extend(footer);
-        let _ = box_room.draw(buffer, "Review findings", &right, &lines);
     }
+
+    #[must_use]
+    pub fn run_command(&mut self, command: crate::review::ReviewCommand) -> FindingsAction {
+        let code = match command {
+            crate::review::ReviewCommand::NextFinding => KeyCode::Char('j'),
+            crate::review::ReviewCommand::PrevFinding => KeyCode::Char('k'),
+            crate::review::ReviewCommand::EditDraft => KeyCode::Char('e'),
+            crate::review::ReviewCommand::TogglePick => KeyCode::Char('x'),
+            crate::review::ReviewCommand::ActOnPicked => KeyCode::Char('a'),
+        };
+        self.key(&KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
+        let base_style = Style::new().bg(moonlight::INK).fg(moonlight::TEXT);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if let Some(cell) = buffer.cell_mut((x, y)) {
+                    cell.set_symbol(" ");
+                    cell.set_style(base_style);
+                }
+            }
+        }
+        match &mut self.state {
+            FindingsPaneState::Unavailable(reason) => {
+                draw_unavailable_pane(buffer, area, reason);
+            }
+            FindingsPaneState::Loaded(view) => {
+                draw_loaded_pane(buffer, area, view);
+                if let Some(editor) = view.editor.as_mut() {
+                    editor.draw(buffer, area);
+                }
+            }
+        }
+    }
+}
+
+fn selected_finding_id(view: &LoadedFindingsView) -> Option<FindingId> {
+    let grouped = grouped_finding_indices(&view.loaded.report);
+    grouped
+        .get(view.cursor)
+        .map(|&idx| view.loaded.report.findings()[idx].id().clone())
+}
+
+fn draw_unavailable_pane(buffer: &mut Buffer, area: Rect, reason: &FindingsUnavailableReason) {
+    let (title, detail) = reason.pane_lines();
+    let width = usize::from(area.width).saturating_sub(4).max(1);
+    let mut lines = vec![
+        Line::default(),
+        Line::styled(
+            format!("  {title}"),
+            Style::new()
+                .fg(moonlight::TEXT)
+                .bg(moonlight::INK)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::default(),
+    ];
+    for line in brief::paragraphs(
+        &detail,
+        width,
+        Style::new().fg(moonlight::MUTE).bg(moonlight::INK),
+    ) {
+        let mut spans = vec![Span::styled("  ", Style::new().bg(moonlight::INK))];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
+    }
+    for (row_idx, line) in lines.into_iter().enumerate() {
+        let Ok(offset) = u16::try_from(row_idx) else {
+            break;
+        };
+        if offset >= area.height {
+            break;
+        }
+        line.render(Rect::new(area.x, area.y + offset, area.width, 1), buffer);
+    }
+}
+
+fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsView) {
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    if width < 8 || height < 4 {
+        return;
+    }
+    let inner = width.saturating_sub(2);
+    let counts = view.loaded.counts();
+    let mode = view.loaded.report.mode();
+    let head = view.loaded.report.head_sha();
+    let short_reviewed = short_sha(head);
+    let mode_badge = if mode.is_own_pr() {
+        "own PR"
+    } else {
+        "PR review"
+    };
+    let mut header_spans = vec![
+        Span::styled(
+            format!(" {}{} ", view.pr.repository(), view.pr.number()),
+            Style::new()
+                .fg(ACCENT)
+                .bg(moonlight::LIFTED)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("· {short_reviewed} · {mode_badge} "),
+            Style::new().fg(moonlight::MUTE).bg(moonlight::LIFTED),
+        ),
+    ];
+    let right_summary = if mode.is_own_pr() {
+        format!(
+            "{} picked · {} fixed · {} total ",
+            counts.picked,
+            counts.fixed,
+            view.loaded.report.findings().len()
+        )
+    } else {
+        format!(
+            "{} picked · {} posted · {} total ",
+            counts.picked,
+            counts.posted,
+            view.loaded.report.findings().len()
+        )
+    };
+    let left_width: usize = header_spans.iter().map(|s| s.content.width()).sum();
+    let right_width = right_summary.width();
+    let pad = width.saturating_sub(left_width.saturating_add(right_width));
+    if pad > 0 {
+        header_spans.push(Span::styled(
+            " ".repeat(pad),
+            Style::new().bg(moonlight::LIFTED),
+        ));
+    }
+    header_spans.push(Span::styled(
+        right_summary,
+        Style::new()
+            .fg(moonlight::TEXT)
+            .bg(moonlight::LIFTED)
+            .add_modifier(Modifier::BOLD),
+    ));
+    Line::from(header_spans).render(Rect::new(area.x, area.y, area.width, 1), buffer);
+
+    let mut top_y = area.y + 1;
+    let mut extra_header_rows = 0usize;
+    if let Some(live_head) = &view.worktree_head
+        && live_head != head
+        && height > 5
+    {
+        let banner = format!(
+            " Reviewed {} (worktree HEAD is now {})",
+            short_reviewed,
+            short_sha(live_head)
+        );
+        Line::styled(
+            sidebar::cut(&banner, width),
+            Style::new().fg(moonlight::YELLOW).bg(moonlight::INK),
+        )
+        .render(Rect::new(area.x, top_y, area.width, 1), buffer);
+        top_y += 1;
+        extra_header_rows += 1;
+    }
+
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    let summary_text = view
+        .loaded
+        .pr_summary
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| view.loaded.report.summary_str())
+        .unwrap_or("No PR summary.");
+    for line in brief::paragraphs(summary_text, inner, Style::new().fg(moonlight::TEXT)) {
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(line.spans);
+        rows.push(Line::from(spans));
+    }
+    rows.push(Line::default());
+
+    let total = view.loaded.report.findings().len();
+    if total == 0 {
+        view.cursor = 0;
+        rows.push(Line::styled(
+            "  No findings in this review.",
+            Style::new().fg(moonlight::MUTE),
+        ));
+    } else {
+        view.cursor = view.cursor.min(total - 1);
+    }
+
+    let mut selected_start_row = 0usize;
+    let mut selected_end_row = 0usize;
+    let mut flat_pos = 0usize;
+    for tag in FindingTag::ordered_for(mode) {
+        let indices: Vec<usize> = view
+            .loaded
+            .report
+            .findings()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, finding)| (finding.tag() == tag).then_some(idx))
+            .collect();
+        let is_alt_primary = (mode == ReviewMode::OwnPr && tag == FindingTag::Comment)
+            || (mode == ReviewMode::OthersPr && tag == FindingTag::Fix);
+        if is_alt_primary && indices.is_empty() {
+            continue;
+        }
+        rows.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("{} ({})", tag.section_heading(), indices.len()),
+                Style::new().fg(tag_color(tag)).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if indices.is_empty() {
+            rows.push(Line::styled("   (none)", Style::new().fg(moonlight::MUTE)));
+        } else {
+            for idx in indices {
+                let finding = &view.loaded.report.findings()[idx];
+                let active = flat_pos == view.cursor;
+                if active {
+                    selected_start_row = rows.len();
+                }
+                rows.push(format_finding_header_row(finding, active, width));
+                if let Some(body) = finding.body_str() {
+                    let note_width = width.saturating_sub(9).max(1);
+                    let row_bg = if active {
+                        moonlight::LIFTED
+                    } else {
+                        moonlight::INK
+                    };
+                    let body_fg = if finding.is_terminal() {
+                        moonlight::MUTE
+                    } else {
+                        moonlight::TEXT
+                    };
+                    for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
+                        rows.push(Line::from(vec![
+                            Span::styled("         ", Style::new().bg(row_bg)),
+                            Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                        ]));
+                    }
+                }
+                if active {
+                    selected_end_row = rows.len().saturating_sub(1);
+                }
+                flat_pos += 1;
+            }
+        }
+        rows.push(Line::default());
+    }
+    assert_eq!(flat_pos, total);
+
+    let footer_height = 1usize;
+    let body_room = height
+        .saturating_sub(1 + extra_header_rows + footer_height)
+        .max(1);
+    if view.follow_cursor && total > 0 {
+        if view.cursor == 0 && selected_start_row < body_room {
+            view.scroll = 0;
+        } else if selected_start_row < view.scroll {
+            view.scroll = selected_start_row;
+        } else if selected_end_row >= view.scroll + body_room {
+            view.scroll = selected_end_row + 1 - body_room;
+        }
+    }
+    let max_scroll = rows.len().saturating_sub(body_room);
+    view.scroll = view.scroll.min(max_scroll);
+
+    for (offset, line) in rows
+        .into_iter()
+        .skip(view.scroll)
+        .take(body_room)
+        .enumerate()
+    {
+        let Ok(row_y) = u16::try_from(offset) else {
+            break;
+        };
+        line.render(Rect::new(area.x, top_y + row_y, area.width, 1), buffer);
+    }
+
+    let action_label = if mode.is_own_pr() {
+        format!("Fix {} picked", counts.picked)
+    } else {
+        format!("Post {} picked", counts.picked)
+    };
+    let footer = menu::keys_line(
+        width,
+        &[
+            (Hint::Char('x'), "Pick"),
+            (Hint::Char('e'), "Edit"),
+            (Hint::Enter, "Diff"),
+            (Hint::Char('a'), &action_label),
+        ],
+    );
+    let footer_y = area.bottom().saturating_sub(1);
+    footer.render(Rect::new(area.x, footer_y, area.width, 1), buffer);
 }
 
 #[must_use]
 pub fn grouped_finding_indices(report: &ReviewReport) -> Vec<usize> {
     assert!(report.findings().len() <= FINDINGS_MAX);
     let mut out = Vec::with_capacity(report.findings().len());
-    for tag in FindingTag::ALL {
+    for tag in FindingTag::ordered_for(report.mode()) {
         for (idx, finding) in report.findings().iter().enumerate() {
             if finding.tag() == tag {
                 out.push(idx);
@@ -926,45 +1568,52 @@ pub fn grouped_finding_indices(report: &ReviewReport) -> Vec<usize> {
     out
 }
 
-fn format_finding_list_row(
-    finding: &ReviewFinding,
-    off_diff: bool,
-    active: bool,
-    inner: usize,
-) -> Line<'static> {
+fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize) -> Line<'static> {
     let bg = if active {
         moonlight::LIFTED
     } else {
-        Color::Reset
+        moonlight::INK
     };
-    let mut badges = String::new();
-    if off_diff {
-        badges.push_str(" [off-diff]");
+    let marker = if active { " ▸ " } else { "   " };
+    let (checkbox, check_color) = if finding.is_fixed() || finding.is_posted() {
+        ("[✓]", moonlight::GREEN)
+    } else if finding.is_picked() {
+        ("[x]", ACCENT)
+    } else {
+        ("[ ]", moonlight::MUTE)
+    };
+    let loc = format!(" {}  {}", finding.id(), finding.location_label());
+    let raw_skill = format!(" ({})", finding.skill());
+    let mut outcome_badges: Vec<(String, Color)> = Vec::new();
+    if let Some(sha) = finding.fixed_sha() {
+        outcome_badges.push((format!(" [fixed in {}]", short_sha(sha)), moonlight::GREEN));
     }
-    if finding.is_edited() {
-        badges.push_str(" [edited]");
-    }
-    if finding.is_skipped() {
-        badges.push_str(" [skipped]");
+    if let Some(reason) = finding.not_fixed_reason() {
+        outcome_badges.push((
+            format!(" [not fixed: {}]", sidebar::cut(reason.as_str(), 32)),
+            moonlight::YELLOW,
+        ));
     }
     if finding.is_posted() {
-        badges.push_str(" [posted]");
+        outcome_badges.push((" [posted]".to_owned(), moonlight::GREEN));
     }
-    let marker = if active { " ▸ " } else { "   " };
-    let loc = format!("{}  {}", finding.id(), finding.location_label());
-    let raw_skill = format!(" · {}", finding.skill());
-    let fixed_width = marker.width() + loc.width() + badges.width();
-    let skill_room = inner.saturating_sub(fixed_width);
-    let skill_cap = (inner / 3).max(16).min(skill_room);
-    let skill_label = if raw_skill.width() > skill_cap && skill_cap >= 4 {
+    if finding.is_edited() {
+        outcome_badges.push((" [edited]".to_owned(), moonlight::CYAN));
+    }
+
+    let badge_width: usize = outcome_badges.iter().map(|(text, _)| text.width()).sum();
+    let fixed_width = marker.width() + checkbox.width() + loc.width() + badge_width;
+    let skill_room = width.saturating_sub(fixed_width);
+    let skill_cap = (width / 3).max(16).min(skill_room);
+    let skill_badge = if raw_skill.width() > skill_cap && skill_cap >= 4 {
         sidebar::cut(&raw_skill, skill_cap)
     } else if raw_skill.width() <= skill_room {
         raw_skill
     } else {
         String::new()
     };
-    let prefix_width = fixed_width + skill_label.width() + 2;
-    let summary_room = inner.saturating_sub(prefix_width);
+    let prefix_width = fixed_width + skill_badge.width() + 2;
+    let summary_room = width.saturating_sub(prefix_width);
     let summary = if summary_room > 0 {
         format!(
             "  {}",
@@ -973,13 +1622,20 @@ fn format_finding_list_row(
     } else {
         String::new()
     };
-    let text_fg = if finding.is_skipped() {
+    let text_fg = if finding.is_terminal() || !finding.is_picked() {
         moonlight::MUTE
     } else {
         moonlight::TEXT
     };
     let mut spans = vec![
         Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
+        Span::styled(
+            checkbox,
+            Style::new()
+                .fg(check_color)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             loc,
             Style::new()
@@ -992,35 +1648,14 @@ fn format_finding_list_row(
                 }),
         ),
     ];
-    if !skill_label.is_empty() {
+    if !skill_badge.is_empty() {
         spans.push(Span::styled(
-            skill_label,
-            Style::new().fg(moonlight::MAUVE).bg(bg),
-        ));
-    }
-    if off_diff {
-        spans.push(Span::styled(
-            " [off-diff]",
-            Style::new().fg(moonlight::YELLOW).bg(bg),
-        ));
-    }
-    if finding.is_edited() {
-        spans.push(Span::styled(
-            " [edited]",
-            Style::new().fg(moonlight::CYAN).bg(bg),
-        ));
-    }
-    if finding.is_skipped() {
-        spans.push(Span::styled(
-            " [skipped]",
+            skill_badge,
             Style::new().fg(moonlight::MUTE).bg(bg),
         ));
     }
-    if finding.is_posted() {
-        spans.push(Span::styled(
-            " [posted]",
-            Style::new().fg(moonlight::GREEN).bg(bg),
-        ));
+    for (badge, color) in outcome_badges {
+        spans.push(Span::styled(badge, Style::new().fg(color).bg(bg)));
     }
     if !summary.is_empty() {
         spans.push(Span::styled(summary, Style::new().fg(text_fg).bg(bg)));
@@ -1028,139 +1663,194 @@ fn format_finding_list_row(
     Line::from(spans)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TagOutcome {
-    Continue,
-    Cancel,
-    Pick(FindingTag),
-}
-
-#[derive(Clone, Debug)]
-pub struct TagPickerState {
-    pub finding_id: FindingId,
-    pub location: String,
-    pub summary: String,
-    pub current_tag: FindingTag,
-    pub return_to_list: bool,
-    cursor: usize,
-}
-
-impl TagPickerState {
-    #[must_use]
-    pub fn open(finding: &ReviewFinding, return_to_list: bool) -> TagPickerState {
-        let cursor = FindingTag::ALL
-            .iter()
-            .position(|&tag| tag == finding.tag())
-            .unwrap_or(0);
-        TagPickerState {
-            finding_id: finding.id().clone(),
-            location: finding.location_label(),
-            summary: finding.summary().as_str().to_owned(),
-            current_tag: finding.tag(),
-            return_to_list,
-            cursor,
-        }
-    }
-
-    pub fn key(&mut self, key: &KeyEvent) -> TagOutcome {
-        if key.kind == KeyEventKind::Release {
-            return TagOutcome::Continue;
-        }
-        let bare = key.modifiers.is_empty();
-        match key.code {
-            KeyCode::Esc if bare => TagOutcome::Cancel,
-            KeyCode::Char('c') if bare => TagOutcome::Pick(FindingTag::Comment),
-            KeyCode::Char('f') if bare => TagOutcome::Pick(FindingTag::FollowUp),
-            KeyCode::Char('d') if bare => TagOutcome::Pick(FindingTag::Drop),
-            KeyCode::Char('j') | KeyCode::Down if bare => {
-                self.cursor = (self.cursor + 1).min(FindingTag::ALL.len() - 1);
-                TagOutcome::Continue
-            }
-            KeyCode::Char('k') | KeyCode::Up if bare => {
-                self.cursor = self.cursor.saturating_sub(1);
-                TagOutcome::Continue
-            }
-            KeyCode::Enter if bare => {
-                assert!(self.cursor < FindingTag::ALL.len());
-                TagOutcome::Pick(FindingTag::ALL[self.cursor])
-            }
-            _ => TagOutcome::Continue,
-        }
-    }
-
-    pub fn draw(&self, buffer: &mut Buffer, area: Rect) {
-        let Some(box_room) = BoxRoom::of(area) else {
-            return;
-        };
-        let inner = box_room.inner();
-        if inner < 6 || box_room.room() < 6 {
-            return;
-        }
-        let mut lines = brief::paragraphs(&self.summary, inner, Style::new().fg(moonlight::MUTE));
-        let max_summary_lines = box_room
-            .room()
-            .saturating_sub(6)
-            .clamp(1, MODAL_SUMMARY_LINES_MAX);
-        if lines.len() > max_summary_lines {
-            lines.truncate(max_summary_lines);
-            lines[max_summary_lines - 1] = Line::styled("…", Style::new().fg(moonlight::MUTE));
-        }
-        lines.push(Line::default());
-
-        let choices = [
-            ('c', FindingTag::Comment, "inline PR comment (needs draft)"),
-            ('f', FindingTag::FollowUp, "real finding outside PR scope"),
-            ('d', FindingTag::Drop, "noise, duplicate, or wrong"),
-        ];
-        for (idx, (hotkey, tag, desc)) in choices.iter().enumerate() {
-            assert_eq!(*tag, FindingTag::ALL[idx]);
-            let active = idx == self.cursor;
-            let current = *tag == self.current_tag;
-            let bg = if active {
-                moonlight::LIFTED
-            } else {
-                Color::Reset
-            };
-            let dot = if current { "●" } else { " " };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {dot} {hotkey}  "),
-                    Style::new().fg(ACCENT).bg(bg).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{:<10}", tag.as_str()),
-                    Style::new()
-                        .fg(tag_color(*tag))
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    sidebar::cut(desc, inner.saturating_sub(18)),
-                    Style::new().fg(moonlight::TEXT).bg(bg),
-                ),
-            ]));
-        }
-        lines.push(Line::default());
-        lines.push(menu::keys_line(
-            inner,
-            &[
-                (Hint::Char('c'), "comment"),
-                (Hint::Char('f'), "follow-up"),
-                (Hint::Char('d'), "drop"),
-                (Hint::Esc, "Cancel"),
-            ],
-        ));
-        let right = format!("{} · {}", self.finding_id, self.location);
-        let _ = box_room.draw(buffer, "Change finding tag", &right, &lines);
-    }
+#[must_use]
+pub fn short_sha(oid: &GitOid) -> &str {
+    let raw = oid.as_str();
+    &raw[..raw.len().min(7)]
 }
 
 #[must_use]
 pub const fn tag_color(tag: FindingTag) -> Color {
     match tag {
-        FindingTag::Comment => moonlight::GREEN,
+        FindingTag::Comment | FindingTag::Fix => moonlight::GREEN,
         FindingTag::FollowUp => moonlight::YELLOW,
         FindingTag::Drop => moonlight::MUTE,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PastReviewsOutcome {
+    Continue,
+    Close,
+    Open(Box<SavedReview>),
+}
+
+#[derive(Clone, Debug)]
+pub struct PastReviewsPicker {
+    reviews: Vec<SavedReview>,
+    cursor: usize,
+    scroll: usize,
+}
+
+impl PastReviewsPicker {
+    #[must_use]
+    pub fn open(mut reviews: Vec<SavedReview>, current_pr: Option<&GitHubPullPage>) -> Self {
+        if let Some(pr) = current_pr {
+            reviews.sort_by_key(|review| review.pr != *pr);
+        }
+        PastReviewsPicker {
+            reviews,
+            cursor: 0,
+            scroll: 0,
+        }
+    }
+
+    pub fn key(&mut self, key: &KeyEvent) -> PastReviewsOutcome {
+        if key.kind == KeyEventKind::Release {
+            return PastReviewsOutcome::Continue;
+        }
+        let bare = key.modifiers.is_empty();
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let len = self.reviews.len();
+        if len > 0 {
+            self.cursor = self.cursor.min(len - 1);
+        } else {
+            self.cursor = 0;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if bare => PastReviewsOutcome::Close,
+            KeyCode::Char('j') | KeyCode::Down if bare => {
+                if len > 0 {
+                    self.cursor = (self.cursor + 1).min(len - 1);
+                }
+                PastReviewsOutcome::Continue
+            }
+            KeyCode::Char('k') | KeyCode::Up if bare => {
+                self.cursor = self.cursor.saturating_sub(1);
+                PastReviewsOutcome::Continue
+            }
+            KeyCode::Char('g') | KeyCode::Home if bare => {
+                self.cursor = 0;
+                PastReviewsOutcome::Continue
+            }
+            KeyCode::Char('G') if shift || bare => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                }
+                PastReviewsOutcome::Continue
+            }
+            KeyCode::End if bare => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                }
+                PastReviewsOutcome::Continue
+            }
+            KeyCode::Enter if bare => self
+                .reviews
+                .get(self.cursor)
+                .cloned()
+                .map_or(PastReviewsOutcome::Close, |saved| {
+                    PastReviewsOutcome::Open(Box::new(saved))
+                }),
+            _ => PastReviewsOutcome::Continue,
+        }
+    }
+
+    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+        let Some(box_room) = BoxRoom::of(area) else {
+            return;
+        };
+        let inner = box_room.inner();
+        let room = box_room.room();
+        if inner < 10 || room < 5 {
+            return;
+        }
+        let footer = [
+            Line::default(),
+            menu::keys_line(inner, &[(Hint::Enter, "Open"), (Hint::Esc, "Close")]),
+        ];
+        let body_room = room.saturating_sub(footer.len()).max(1);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if self.reviews.is_empty() {
+            lines.push(Line::styled(
+                " No saved reviews found yet. Run Space r l or Space r r on a PR.",
+                Style::new().fg(moonlight::MUTE),
+            ));
+        } else {
+            self.cursor = self.cursor.min(self.reviews.len() - 1);
+            if self.cursor < self.scroll {
+                self.scroll = self.cursor;
+            } else if self.cursor >= self.scroll + body_room {
+                self.scroll = self.cursor + 1 - body_room;
+            }
+            let max_scroll = self.reviews.len().saturating_sub(body_room);
+            self.scroll = self.scroll.min(max_scroll);
+            for (idx, review) in self
+                .reviews
+                .iter()
+                .enumerate()
+                .skip(self.scroll)
+                .take(body_room)
+            {
+                let active = idx == self.cursor;
+                let bg = if active {
+                    moonlight::LIFTED
+                } else {
+                    Color::Reset
+                };
+                let marker = if active { " ▸ " } else { "   " };
+                let pr_label = format!("{}{}", review.pr.repository(), review.pr.number());
+                let sha = short_sha(&review.head_sha);
+                let mode_tag = if review.mode.is_own_pr() { "own" } else { "pr" };
+                let stats = if review.mode.is_own_pr() {
+                    format!(
+                        "{}p/{}fix/{}t",
+                        review.counts.picked, review.counts.fixed, review.counts.total
+                    )
+                } else {
+                    format!(
+                        "{}p/{}post/{}t",
+                        review.counts.picked, review.counts.posted, review.counts.total
+                    )
+                };
+                let head_part = format!("{pr_label} · {sha} · {mode_tag} · {stats}");
+                let used = marker.width() + head_part.width() + 2;
+                let summary_room = inner.saturating_sub(used);
+                let summary = review
+                    .summary
+                    .as_deref()
+                    .and_then(|text| text.lines().next())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .filter(|_| summary_room > 2)
+                    .map(|text| format!("  {}", sidebar::cut(text, summary_room)))
+                    .unwrap_or_default();
+                let mut spans = vec![
+                    Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
+                    Span::styled(
+                        head_part,
+                        Style::new()
+                            .fg(if active { ACCENT } else { moonlight::BLUE })
+                            .bg(bg)
+                            .add_modifier(if active {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                ];
+                if !summary.is_empty() {
+                    spans.push(Span::styled(
+                        summary,
+                        Style::new().fg(moonlight::MUTE).bg(bg),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+        }
+        lines.extend(footer);
+        let right = format!("{} saved", self.reviews.len());
+        let _ = box_room.draw(buffer, "Past reviews", &right, &lines);
     }
 }
 
@@ -1239,8 +1929,8 @@ mod tests {
     use std::num::NonZeroU32;
 
     use lune_domain::reviews::{
-        CommentState, DiffSide, FINDINGS_FILE, FindingBody, FindingDisposition, FindingSkill,
-        FindingSummary, LineRange, ReviewPath,
+        DiffSide, FINDINGS_FILE, FindingBody, FindingSkill, FindingState, FindingSummary,
+        LineRange, ReviewPath,
     };
 
     use super::*;
@@ -1248,19 +1938,17 @@ mod tests {
     fn sample_finding(body: &str) -> ReviewFinding {
         ReviewFinding::new(
             FindingId::parse("f1").unwrap(),
+            FindingTag::Comment,
             FindingSkill::parse("thermo-nuclear-review").unwrap(),
             ReviewPath::parse("src/lib.rs").unwrap(),
             LineRange::single(NonZeroU32::new(10).unwrap()),
             DiffSide::Right,
             FindingSummary::parse("check bounds").unwrap(),
-            FindingDisposition::Comment {
-                draft: FindingBody::parse(body).unwrap(),
-                state: CommentState::Pending {
-                    edited: false,
-                    skipped: false,
-                },
-            },
+            Some(FindingBody::parse(body).unwrap()),
+            false,
+            FindingState::Pending { picked: true },
         )
+        .unwrap()
     }
 
     #[test]
@@ -1277,7 +1965,7 @@ mod tests {
     #[test]
     fn draft_editor_paste_bounds_large_control_input_and_sanitizes_cursor_glyph() {
         let finding = sample_finding("start");
-        let mut editor = DraftEditor::edit(&finding, false);
+        let mut editor = DraftEditor::edit(&finding, ReviewMode::OthersPr);
         assert!(editor.paste(" hi\x1bthere\r\nnext"));
         assert_eq!(editor.text, "start hithere\nnext");
 
@@ -1310,9 +1998,10 @@ mod tests {
     }
 
     #[test]
-    fn finding_list_row_caps_long_multi_skill_label_so_badges_and_summary_stay_visible() {
+    fn finding_header_row_caps_long_multi_skill_label_so_badges_and_summary_stay_visible() {
         let finding = ReviewFinding::new(
             FindingId::parse("f1").unwrap(),
+            FindingTag::Comment,
             FindingSkill::parse(
                 "make-illegal-states-unrepresentable, thermo-nuclear-review, tigerstyle",
             )
@@ -1321,19 +2010,190 @@ mod tests {
             LineRange::single(NonZeroU32::new(10).unwrap()),
             DiffSide::Right,
             FindingSummary::parse("check bounds").unwrap(),
-            FindingDisposition::Comment {
-                draft: FindingBody::parse("draft").unwrap(),
-                state: CommentState::Pending {
-                    edited: true,
-                    skipped: false,
-                },
-            },
-        );
-        let line = format_finding_list_row(&finding, true, false, 100);
+            Some(FindingBody::parse("draft").unwrap()),
+            true,
+            FindingState::Pending { picked: true },
+        )
+        .unwrap();
+        let line = format_finding_header_row(&finding, false, 100);
         let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(rendered.width() <= 100, "row overflowed width: {rendered}");
-        assert!(rendered.contains("[off-diff]"), "{rendered}");
         assert!(rendered.contains("[edited]"), "{rendered}");
         assert!(rendered.contains("check bounds"), "{rendered}");
+    }
+
+    #[test]
+    fn findings_pane_own_pr_toggles_picks_renders_outcomes_and_emits_start_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let fixed_sha = GitOid::parse(&"f".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Adds retry backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl","picked":true}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/lib.rs","line":9,"side":"RIGHT","summary":"tighten type","body":"use NonZeroU32","picked":false}},
+                {{"id":"f3","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":12,"side":"RIGHT","summary":"already fixed","body":"done","fixed_sha":"{fixed_sha}"}},
+                {{"id":"f4","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":16,"side":"RIGHT","summary":"retry me","body":"check zero","not_fixed_reason":"blocked on test","picked":false}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Adds retry backoff")).unwrap();
+
+        let mut pane = FindingsPane::empty();
+        assert!(pane.sync(
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                dir: dir.path().to_path_buf(),
+                head_sha: head.clone(),
+                worktree_head: Some(head.clone()),
+            },
+            false,
+        ));
+        assert_eq!(
+            pane.findings_context(),
+            crate::review::ReviewFindingsContext::OnFinding
+        );
+
+        let area = Rect::new(0, 0, 100, 24);
+        let mut buf = Buffer::empty(area);
+        pane.draw(&mut buf, area);
+        let screen: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("own PR"), "{screen}");
+        assert!(screen.contains("Fix 1 picked"), "{screen}");
+        assert!(screen.contains("fixed in fffffff"), "{screen}");
+        assert!(screen.contains("not fixed: blocked on test"), "{screen}");
+
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('j'))),
+            FindingsAction::Redraw
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('j'))),
+            FindingsAction::Redraw
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('x'))),
+            FindingsAction::Mutated
+        );
+
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('j'))),
+            FindingsAction::Redraw
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('x'))),
+            FindingsAction::Mutated
+        );
+
+        let act = pane.key(&KeyEvent::from(KeyCode::Char('a')));
+        match act {
+            FindingsAction::StartFix {
+                pr: act_pr,
+                reviewed_head,
+                finding_ids,
+            } => {
+                assert_eq!(act_pr, pr);
+                assert_eq!(reviewed_head, head);
+                assert_eq!(finding_ids.len(), 3);
+            }
+            other => panic!("expected StartFix, got {other:?}"),
+        }
+
+        let jump = pane.key(&KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(jump, FindingsAction::JumpToDiff { .. }));
+    }
+
+    #[test]
+    fn findings_pane_others_pr_opens_draft_editor_for_undrafted_pick_and_emits_post() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"b".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"others-pr","summary":"Summary","findings":[
+                {{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"please use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/lib.rs","line":9,"side":"RIGHT","summary":"tighten type","body":"consider NonZeroU32"}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
+
+        let mut pane = FindingsPane::empty();
+        assert!(pane.sync(
+            FindingsSyncTarget::Available {
+                pr: pr.clone(),
+                dir: dir.path().to_path_buf(),
+                head_sha: head,
+                worktree_head: None,
+            },
+            false,
+        ));
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('j'))),
+            FindingsAction::Redraw
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('x'))),
+            FindingsAction::Redraw
+        );
+        assert!(
+            pane.is_capturing_keys(),
+            "picking an undrafted follow-up on others' PR opens draft editor"
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            FindingsAction::Mutated
+        );
+        assert!(!pane.is_capturing_keys());
+
+        let act = pane.key(&KeyEvent::from(KeyCode::Char('a')));
+        assert_eq!(act, FindingsAction::PostComments { pr });
+    }
+
+    #[test]
+    fn past_reviews_picker_sorts_current_pr_first_and_picks_entry() {
+        let pr_current = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let pr_other = GitHubPullPage::parse("https://github.com/acme/widget/pull/99").unwrap();
+        let sha_a = GitOid::parse(&"1".repeat(40)).unwrap();
+        let sha_b = GitOid::parse(&"2".repeat(40)).unwrap();
+
+        let saved_other = review_store::SavedReview {
+            pr: pr_other.clone(),
+            head_sha: sha_a,
+            dir: PathBuf::from("/tmp/other"),
+            mode: ReviewMode::OthersPr,
+            summary: Some("Other PR".to_owned()),
+            modified: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(200),
+            counts: review_store::SavedReviewCounts {
+                total: 2,
+                picked: 1,
+                fixed: 0,
+                posted: 0,
+            },
+        };
+        let saved_current = review_store::SavedReview {
+            pr: pr_current.clone(),
+            head_sha: sha_b,
+            dir: PathBuf::from("/tmp/current"),
+            mode: ReviewMode::OwnPr,
+            summary: Some("Current PR".to_owned()),
+            modified: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100),
+            counts: review_store::SavedReviewCounts {
+                total: 3,
+                picked: 2,
+                fixed: 1,
+                posted: 0,
+            },
+        };
+        let mut picker =
+            PastReviewsPicker::open(vec![saved_other, saved_current.clone()], Some(&pr_current));
+        let outcome = picker.key(&KeyEvent::from(KeyCode::Enter));
+        assert_eq!(outcome, PastReviewsOutcome::Open(Box::new(saved_current)));
     }
 }

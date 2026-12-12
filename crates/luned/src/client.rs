@@ -1129,6 +1129,17 @@ impl Shared {
         .await
     }
 
+    pub async fn start_review_fix_flow(
+        &self,
+        answer: Answer,
+        request: api::StartReviewFixFlowRequest,
+    ) -> Result<api::FlowStateResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.start_review_fix_flow(request).await
+        })
+        .await
+    }
+
     pub async fn control_flow(
         &self,
         answer: Answer,
@@ -2529,6 +2540,13 @@ mod tests {
         async fn start_review_flow(
             &self,
             _: GrpcRequest<api::StartReviewFlowRequest>,
+        ) -> Result<GrpcResponse<api::FlowStateResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn start_review_fix_flow(
+            &self,
+            _: GrpcRequest<api::StartReviewFixFlowRequest>,
         ) -> Result<GrpcResponse<api::FlowStateResponse>, Status> {
             Err(unserved())
         }

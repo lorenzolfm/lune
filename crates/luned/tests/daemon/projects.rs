@@ -602,7 +602,7 @@ fn an_old_file_forgets_the_worktrees_it_kept_with_no_view_and_is_written_again()
     );
     let written = fs::read_to_string(&file).unwrap();
     assert!(
-        written.starts_with("{\n  \"version\": 15,"),
+        written.starts_with("{\n  \"version\": 16,"),
         "written at once: {written}"
     );
     assert!(!written.contains("\"old\""), "{written}");
@@ -795,11 +795,11 @@ fn a_projects_file_luned_cannot_read_is_left_as_it_is_and_no_change_is_kept() {
     let host = Host::new();
     let file = kept(&host);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let newer = "{\"version\": 16, \"projects\": [], \"views\": []}\n";
+    let newer = "{\"version\": 17, \"projects\": [], \"views\": []}\n";
     fs::write(&file, newer).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let mut daemon = start(host.vars()).unwrap();
-    let unread = "of version 16, and this luned reads only 1 to 15";
+    let unread = "of version 17, and this luned reads only 1 to 16";
     daemon.says("luned says it cannot read the file", |line| {
         line.contains(unread)
     });

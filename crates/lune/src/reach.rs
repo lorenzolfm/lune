@@ -19,8 +19,8 @@ use luned::api::{
     IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest, ListFlowsRequest,
     ListFlowsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
     ListListeningPortsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest, StartReviewFlowRequest,
-    TranscriptEndsResponse,
+    ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -592,6 +592,17 @@ impl Luned {
         request.on = self.asked_on();
         let reply = self.ask(|daemon, patience| async move {
             daemon.start_review_flow(patience, request).await
+        })?;
+        Ok(reply.flow)
+    }
+
+    pub fn start_review_fix_flow(
+        &mut self,
+        mut request: StartReviewFixFlowRequest,
+    ) -> Result<Option<FlowSummary>, String> {
+        request.on = self.asked_on();
+        let reply = self.ask(|daemon, patience| async move {
+            daemon.start_review_fix_flow(patience, request).await
         })?;
         Ok(reply.flow)
     }

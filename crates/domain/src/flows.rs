@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::FlowHarness;
 use crate::projects::{ViewId, WORKTREES_MAX, WorktreeId};
-use crate::reviews::ReviewArtifact;
+use crate::reviews::{FINDINGS_MAX, FindingId, ReviewArtifact, ReviewMode};
 
 pub const STAGES_MAX: usize = 16;
 
@@ -22,6 +22,8 @@ pub const FLOWS_MAX: usize = WORKTREES_MAX;
 pub const FLOW_NAME_DEFAULT: &str = "default";
 
 pub const FLOW_NAME_REVIEW: &str = "review";
+
+pub const FLOW_NAME_FIX: &str = "fix";
 
 pub const REBASE_ATTEMPTS_MAX_DEFAULT: u32 = 3;
 
@@ -1059,7 +1061,7 @@ impl FlowSpec {
         if stages.is_empty() {
             return Err(format!("flow {}: has no stages after implement", self.name));
         }
-        validate_run_stages(&self.name, &stages, false)?;
+        validate_run_stages(&self.name, &stages, FlowKind::Ship)?;
         assert_ne!(stages.len(), 0);
         assert!(stages.len() <= STAGES_MAX);
         Ok(stages)
@@ -1097,6 +1099,13 @@ fn validate_stages(flow_name: &str, stages: &[StageSpec]) -> Result<(), String> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowKind {
+    Ship,
+    Review,
+    ReviewFix,
+}
+
 #[must_use]
 pub fn review_stages(skills: &ReviewSkills) -> Vec<RunStage> {
     let mut stages = Vec::with_capacity(skills.len() + 1);
@@ -1118,11 +1127,16 @@ pub fn review_stages(skills: &ReviewSkills) -> Vec<RunStage> {
     stages
 }
 
-fn validate_run_stages(
-    flow_name: &str,
-    stages: &[RunStage],
-    is_review: bool,
-) -> Result<(), String> {
+#[must_use]
+pub fn review_fix_stages() -> Vec<RunStage> {
+    let label = FlowLabel::parse("stage label", "fix").expect("built-in stage label");
+    vec![RunStage {
+        label,
+        kind: RunStageKind::ReviewFix,
+    }]
+}
+
+fn validate_run_stages(flow_name: &str, stages: &[RunStage], kind: FlowKind) -> Result<(), String> {
     assert_ne!(flow_name, "");
     if stages.is_empty() {
         return Err(format!("flow {flow_name}: runs no stage"));
@@ -1137,17 +1151,23 @@ fn validate_run_stages(
     assert!(stages.len() <= STAGES_MAX);
     let mut seen_audits: BTreeSet<SkillName> = BTreeSet::new();
     let mut saw_triage = false;
+    let mut saw_fix = false;
     for (index, stage) in stages.iter().enumerate() {
         let last = index + 1 == stages.len();
         match &stage.kind {
-            RunStageKind::Review(_) if !is_review => {
+            RunStageKind::Review(_) if kind != FlowKind::Review => {
                 return Err(format!(
                     "flow {flow_name}: review stage requires a pull request review context"
                 ));
             }
-            RunStageKind::Agent(_) | RunStageKind::Land if is_review => {
+            RunStageKind::ReviewFix if kind != FlowKind::ReviewFix => {
                 return Err(format!(
-                    "flow {flow_name}: pull request review flow cannot run ship stage {:?}",
+                    "flow {flow_name}: review fix stage requires a review fix context"
+                ));
+            }
+            RunStageKind::Agent(_) | RunStageKind::Land if kind != FlowKind::Ship => {
+                return Err(format!(
+                    "flow {flow_name}: non-ship flow cannot run ship stage {:?}",
                     stage.label.as_str()
                 ));
             }
@@ -1175,10 +1195,18 @@ fn validate_run_stages(
                     ));
                 }
             }
+            RunStageKind::ReviewFix => {
+                if saw_fix || stages.len() != 1 {
+                    return Err(format!(
+                        "flow {flow_name}: review fix flow must have exactly one fix stage"
+                    ));
+                }
+                saw_fix = true;
+            }
             RunStageKind::Agent(_) | RunStageKind::Land => {}
         }
     }
-    if is_review {
+    if kind == FlowKind::Review {
         if seen_audits.is_empty() {
             return Err(format!(
                 "flow {flow_name}: pull request review flow must include at least one audit stage"
@@ -1195,6 +1223,11 @@ fn validate_run_stages(
                 "flow {flow_name}: pull request review flow must end with a triage stage"
             ));
         }
+    }
+    if kind == FlowKind::ReviewFix && !saw_fix {
+        return Err(format!(
+            "flow {flow_name}: review fix flow must contain a fix stage"
+        ));
     }
     Ok(())
 }
@@ -1258,6 +1291,7 @@ impl RunStage {
             }
             RunStageKind::Agent(AgentStage::Implement { .. })
             | RunStageKind::Review(ReviewStage::Triage)
+            | RunStageKind::ReviewFix
             | RunStageKind::Land => None,
         }
     }
@@ -1267,6 +1301,7 @@ impl RunStage {
 pub enum RunStageKind {
     Agent(AgentStage),
     Review(ReviewStage),
+    ReviewFix,
     Land,
 }
 
@@ -1410,6 +1445,7 @@ impl ReviewAuditOutcomes {
 pub struct ReviewContext {
     pr: GitHubPullPage,
     head_sha: GitOid,
+    mode: ReviewMode,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1418,6 +1454,16 @@ struct ReviewContextOnDisk {
     pr: String,
     #[serde(with = "git_oid")]
     head_sha: GitOid,
+    #[serde(default, skip_serializing_if = "is_others_review_mode")]
+    mode: ReviewMode,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes by reference"
+)]
+fn is_others_review_mode(mode: &ReviewMode) -> bool {
+    mode.is_others_pr()
 }
 
 impl TryFrom<ReviewContextOnDisk> for ReviewContext {
@@ -1428,6 +1474,7 @@ impl TryFrom<ReviewContextOnDisk> for ReviewContext {
         Ok(ReviewContext {
             pr,
             head_sha: raw.head_sha,
+            mode: raw.mode,
         })
     }
 }
@@ -1437,6 +1484,7 @@ impl From<ReviewContext> for ReviewContextOnDisk {
         ReviewContextOnDisk {
             pr: ctx.pr.url().to_owned(),
             head_sha: ctx.head_sha,
+            mode: ctx.mode,
         }
     }
 }
@@ -1444,7 +1492,16 @@ impl From<ReviewContext> for ReviewContextOnDisk {
 impl ReviewContext {
     #[must_use]
     pub fn new(pr: GitHubPullPage, head_sha: GitOid) -> ReviewContext {
-        ReviewContext { pr, head_sha }
+        ReviewContext {
+            pr,
+            head_sha,
+            mode: ReviewMode::OthersPr,
+        }
+    }
+
+    #[must_use]
+    pub fn with_mode(pr: GitHubPullPage, head_sha: GitOid, mode: ReviewMode) -> ReviewContext {
+        ReviewContext { pr, head_sha, mode }
     }
 
     #[must_use]
@@ -1458,12 +1515,100 @@ impl ReviewContext {
     }
 
     #[must_use]
+    pub const fn mode(&self) -> ReviewMode {
+        self.mode
+    }
+
+    #[must_use]
     pub(crate) fn dedup_key(&self) -> (String, u32, String) {
         (
             self.pr.repository_key(),
             self.pr.number().get().get(),
             self.head_sha.as_str().to_owned(),
         )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReviewFixContextOnDisk", into = "ReviewFixContextOnDisk")]
+pub struct ReviewFixContext {
+    pr: GitHubPullPage,
+    reviewed_head_sha: GitOid,
+    finding_ids: Vec<FindingId>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewFixContextOnDisk {
+    pr: String,
+    #[serde(with = "git_oid")]
+    reviewed_head_sha: GitOid,
+    finding_ids: Vec<FindingId>,
+}
+
+impl TryFrom<ReviewFixContextOnDisk> for ReviewFixContext {
+    type Error = String;
+
+    fn try_from(raw: ReviewFixContextOnDisk) -> Result<ReviewFixContext, String> {
+        let pr = GitHubPullPage::parse(&raw.pr)?;
+        ReviewFixContext::new(pr, raw.reviewed_head_sha, raw.finding_ids)
+    }
+}
+
+impl From<ReviewFixContext> for ReviewFixContextOnDisk {
+    fn from(ctx: ReviewFixContext) -> ReviewFixContextOnDisk {
+        ReviewFixContextOnDisk {
+            pr: ctx.pr.url().to_owned(),
+            reviewed_head_sha: ctx.reviewed_head_sha,
+            finding_ids: ctx.finding_ids,
+        }
+    }
+}
+
+impl ReviewFixContext {
+    pub fn new(
+        pr: GitHubPullPage,
+        reviewed_head_sha: GitOid,
+        finding_ids: Vec<FindingId>,
+    ) -> Result<ReviewFixContext, String> {
+        if finding_ids.is_empty() {
+            return Err("pick at least one finding before starting fixes".to_owned());
+        }
+        if finding_ids.len() > FINDINGS_MAX {
+            return Err(format!(
+                "review fix lists {} findings, exceeding limit of {FINDINGS_MAX}",
+                finding_ids.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for id in &finding_ids {
+            if !seen.insert(id.as_str()) {
+                return Err(format!(
+                    "review fix contains duplicate finding id {:?}",
+                    id.as_str()
+                ));
+            }
+        }
+        Ok(ReviewFixContext {
+            pr,
+            reviewed_head_sha,
+            finding_ids,
+        })
+    }
+
+    #[must_use]
+    pub fn pr(&self) -> &GitHubPullPage {
+        &self.pr
+    }
+
+    #[must_use]
+    pub fn reviewed_head_sha(&self) -> &GitOid {
+        &self.reviewed_head_sha
+    }
+
+    #[must_use]
+    pub fn finding_ids(&self) -> &[FindingId] {
+        &self.finding_ids
     }
 }
 
@@ -1503,6 +1648,7 @@ pub enum UnattendedStage {
         stage: ReviewStage,
         audits: Vec<(ReviewArtifact, AuditOutcome)>,
     },
+    ReviewFix(ReviewFixContext),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1572,6 +1718,27 @@ pub fn start_review_request(
         review_skills: review_skills.map(|skills| api::ReviewSkillSelection {
             skills: skills.to_api(),
         }),
+    }
+}
+
+#[must_use]
+pub fn start_review_fix_request(
+    worktree: WorktreeId,
+    harness: FlowHarness,
+    pr: &GitHubPullPage,
+    reviewed_head_sha: &GitOid,
+    finding_ids: &[FindingId],
+) -> api::StartReviewFixFlowRequest {
+    api::StartReviewFixFlowRequest {
+        on: None,
+        worktree: worktree.get(),
+        harness: harness.harness().to_api().into(),
+        pr_url: pr.url().to_owned(),
+        reviewed_head_sha: reviewed_head_sha.as_str().to_owned(),
+        finding_ids: finding_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect(),
     }
 }
 
@@ -2216,6 +2383,13 @@ pub enum FlowEffect {
         review: ReviewContext,
         stage: ReviewStage,
     },
+    CheckReviewFix {
+        worktree: WorktreeId,
+        fix: ReviewFixContext,
+    },
+    OpenFindingsView {
+        worktree: WorktreeId,
+    },
     ClearReviewArtifact {
         worktree: WorktreeId,
         review: ReviewContext,
@@ -2275,6 +2449,8 @@ impl FlowEffect {
             | FlowEffect::OpenTakeOver { worktree, .. }
             | FlowEffect::CheckStagePostConditions { worktree, .. }
             | FlowEffect::CheckReviewStage { worktree, .. }
+            | FlowEffect::CheckReviewFix { worktree, .. }
+            | FlowEffect::OpenFindingsView { worktree }
             | FlowEffect::ClearReviewArtifact { worktree, .. }
             | FlowEffect::PushIfAhead { worktree }
             | FlowEffect::PushForceWithLease { worktree, .. }
@@ -4504,6 +4680,8 @@ pub struct FlowRun {
     last_pr_url: Option<PullPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review: Option<ReviewRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_fix: Option<ReviewFixContext>,
     #[serde(default)]
     past_steps: Vec<PastStep>,
 }
@@ -4866,6 +5044,8 @@ struct FlowRunOnDisk {
     #[serde(default)]
     review: Option<ReviewRun>,
     #[serde(default)]
+    review_fix: Option<ReviewFixContext>,
+    #[serde(default)]
     past_steps: Vec<PastStep>,
 }
 
@@ -4896,6 +5076,7 @@ impl FlowRunOnDisk {
             merge_race_repolls: self.merge_race_repolls,
             last_pr_url: self.last_pr_url,
             review: self.review,
+            review_fix: self.review_fix,
             past_steps: self.past_steps,
         };
         run.name_paused_step_saved_unnamed()?;
@@ -4922,6 +5103,7 @@ struct Entering<'a> {
     harness: FlowHarness,
     policy: &'a FlowPolicy,
     review: Option<&'a ReviewRun>,
+    review_fix: Option<&'a ReviewFixContext>,
 }
 
 impl Entering<'_> {
@@ -4962,6 +5144,21 @@ impl Entering<'_> {
                         stage: review_stage.clone(),
                         audits: review.outcomes().ordered_for(self.stages),
                     },
+                    limits: self.policy.step_limits(),
+                    resume_session: None,
+                    replaces: None,
+                }
+            }
+            RunStageKind::ReviewFix => {
+                assert_eq!(self.mode, FlowMode::Unattended);
+                let fix = self
+                    .review_fix
+                    .expect("a review fix stage belongs to a review fix flow");
+                FlowEffect::OpenUnattendedStage {
+                    worktree: self.worktree,
+                    view_name: stage.label.as_str().to_owned(),
+                    harness: self.harness,
+                    stage: UnattendedStage::ReviewFix(fix.clone()),
                     limits: self.policy.step_limits(),
                     resume_session: None,
                     replaces: None,
@@ -5019,6 +5216,7 @@ impl FlowRun {
             harness,
             policy: &policy,
             review: None,
+            review_fix: None,
         }
         .phase(0, &mut effects);
         let run = FlowRun {
@@ -5035,6 +5233,7 @@ impl FlowRun {
             merge_race_repolls: 0,
             last_pr_url: None,
             review: None,
+            review_fix: None,
             past_steps: Vec::new(),
         };
         run.assert_invariants();
@@ -5050,7 +5249,7 @@ impl FlowRun {
     ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
         policy.validate(FLOW_NAME_REVIEW)?;
         let stages = review_stages(skills);
-        validate_run_stages(FLOW_NAME_REVIEW, &stages, true)?;
+        validate_run_stages(FLOW_NAME_REVIEW, &stages, FlowKind::Review)?;
         let flow_name = FlowLabel::parse("flow name", FLOW_NAME_REVIEW)?;
         let review_run = ReviewRun::new(review);
         let mut effects = Vec::new();
@@ -5061,6 +5260,7 @@ impl FlowRun {
             harness,
             policy: &policy,
             review: Some(&review_run),
+            review_fix: None,
         }
         .phase(0, &mut effects);
         let run = FlowRun {
@@ -5077,6 +5277,49 @@ impl FlowRun {
             merge_race_repolls: 0,
             last_pr_url: None,
             review: Some(review_run),
+            review_fix: None,
+            past_steps: Vec::new(),
+        };
+        run.assert_invariants();
+        Ok((run, effects))
+    }
+
+    fn start_review_fix(
+        worktree: WorktreeId,
+        policy: FlowPolicy,
+        harness: FlowHarness,
+        fix: ReviewFixContext,
+    ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
+        policy.validate(FLOW_NAME_FIX)?;
+        let stages = review_fix_stages();
+        validate_run_stages(FLOW_NAME_FIX, &stages, FlowKind::ReviewFix)?;
+        let flow_name = FlowLabel::parse("flow name", FLOW_NAME_FIX)?;
+        let mut effects = Vec::new();
+        let phase = Entering {
+            worktree,
+            stages: &stages,
+            mode: FlowMode::Unattended,
+            harness,
+            policy: &policy,
+            review: None,
+            review_fix: Some(&fix),
+        }
+        .phase(0, &mut effects);
+        let run = FlowRun {
+            worktree,
+            flow_name,
+            policy,
+            stages,
+            stage_index: 0,
+            mode: FlowMode::Unattended,
+            harness,
+            phase,
+            rebase_attempts: 0,
+            fix_checks_attempts: 0,
+            merge_race_repolls: 0,
+            last_pr_url: None,
+            review: None,
+            review_fix: Some(fix),
             past_steps: Vec::new(),
         };
         run.assert_invariants();
@@ -5086,6 +5329,11 @@ impl FlowRun {
     #[must_use]
     pub fn review(&self) -> Option<&ReviewContext> {
         self.review.as_ref().map(ReviewRun::context)
+    }
+
+    #[must_use]
+    pub fn review_fix(&self) -> Option<&ReviewFixContext> {
+        self.review_fix.as_ref()
     }
 
     #[must_use]
@@ -5114,6 +5362,7 @@ impl FlowRun {
                     .as_ref()
                     .map(|review| review.context().pr().as_pull_page())
             })
+            .or_else(|| self.review_fix.as_ref().map(|fix| fix.pr().as_pull_page()))
     }
 
     fn name_paused_step_saved_unnamed(&mut self) -> Result<(), String> {
@@ -5132,22 +5381,39 @@ impl FlowRun {
         Ok(())
     }
 
+    fn flow_kind(&self) -> Result<FlowKind, String> {
+        match (self.review.is_some(), self.review_fix.is_some()) {
+            (true, true) => {
+                Err("a flow cannot carry both review and review_fix contexts".to_owned())
+            }
+            (true, false) => Ok(FlowKind::Review),
+            (false, true) => Ok(FlowKind::ReviewFix),
+            (false, false) => Ok(FlowKind::Ship),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.policy.validate(self.flow_name.as_str())?;
-        validate_run_stages(self.flow_name.as_str(), &self.stages, self.review.is_some())?;
-        if let Some(review) = &self.review {
-            if self.flow_name.as_str() != FLOW_NAME_REVIEW {
+        let kind = self.flow_kind()?;
+        validate_run_stages(self.flow_name.as_str(), &self.stages, kind)?;
+        if kind != FlowKind::Ship {
+            let expected_name = match kind {
+                FlowKind::Review => FLOW_NAME_REVIEW,
+                FlowKind::ReviewFix => FLOW_NAME_FIX,
+                FlowKind::Ship => unreachable!(),
+            };
+            if self.flow_name.as_str() != expected_name {
                 return Err(format!(
-                    "a pull request review flow must be named {FLOW_NAME_REVIEW:?}, not {:?}",
+                    "a review flow must be named {expected_name:?}, not {:?}",
                     self.flow_name.as_str()
                 ));
             }
             if self.mode != FlowMode::Unattended {
-                return Err("a pull request review flow must run unattended".to_owned());
+                return Err("a review or fix flow must run unattended".to_owned());
             }
             if self.last_pr_url.is_some() {
                 return Err(
-                    "a pull request review flow stores its pull request in review, not last_pr_url"
+                    "a review or fix flow stores its pull request in its context, not last_pr_url"
                         .to_owned(),
                 );
             }
@@ -5156,28 +5422,29 @@ impl FlowRun {
                 || self.merge_race_repolls != 0
             {
                 return Err(
-                    "a pull request review flow cannot carry ship landing attempt counters"
-                        .to_owned(),
+                    "a review or fix flow cannot carry ship landing attempt counters".to_owned(),
                 );
             }
-            if review.outcomes.by_skill.len() > STAGE_SKILLS_MAX {
-                return Err(format!(
-                    "a pull request review flow records {} audit outcomes, exceeding {STAGE_SKILLS_MAX}",
-                    review.outcomes.by_skill.len()
-                ));
-            }
-            for skill in review.outcomes.by_skill.keys() {
-                let known = self.stages.iter().any(|stage| {
-                    matches!(
-                        &stage.kind,
-                        RunStageKind::Review(ReviewStage::Audit(artifact)) if artifact.skill() == skill
-                    )
-                });
-                if !known {
+            if let Some(review) = &self.review {
+                if review.outcomes.by_skill.len() > STAGE_SKILLS_MAX {
                     return Err(format!(
-                        "a pull request review flow records outcome for unknown audit skill {:?}",
-                        skill.as_str()
+                        "a pull request review flow records {} audit outcomes, exceeding {STAGE_SKILLS_MAX}",
+                        review.outcomes.by_skill.len()
                     ));
+                }
+                for skill in review.outcomes.by_skill.keys() {
+                    let known = self.stages.iter().any(|stage| {
+                        matches!(
+                            &stage.kind,
+                            RunStageKind::Review(ReviewStage::Audit(artifact)) if artifact.skill() == skill
+                        )
+                    });
+                    if !known {
+                        return Err(format!(
+                            "a pull request review flow records outcome for unknown audit skill {:?}",
+                            skill.as_str()
+                        ));
+                    }
                 }
             }
         }
@@ -5297,12 +5564,16 @@ impl FlowRun {
                 Err("a merge confirmation is in an unattended flow".to_owned())
             }
             FlowPhase::Paused(paused) => self.validate_pause(paused, landing),
-            FlowPhase::Done(FlowDone::Reviewed) if self.review.is_none() => {
+            FlowPhase::Done(FlowDone::Reviewed)
+                if self.review.is_none() && self.review_fix.is_none() =>
+            {
                 Err("a non-review flow cannot finish as reviewed".to_owned())
             }
-            FlowPhase::Done(FlowDone::Merged | FlowDone::ReadyToMerge) if self.review.is_some() => {
+            FlowPhase::Done(FlowDone::Merged | FlowDone::ReadyToMerge)
+                if self.review.is_some() || self.review_fix.is_some() =>
+            {
                 Err(
-                    "a pull request review flow cannot finish as merged or ready to merge"
+                    "a pull request review or fix flow cannot finish as merged or ready to merge"
                         .to_owned(),
                 )
             }
@@ -5436,8 +5707,17 @@ impl FlowRun {
         assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
         assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
+        assert!(!(self.review.is_some() && self.review_fix.is_some()));
         if self.review.is_some() {
             assert_eq!(self.flow_name.as_str(), FLOW_NAME_REVIEW);
+            assert_eq!(self.mode, FlowMode::Unattended);
+            assert!(self.last_pr_url.is_none());
+            assert_eq!(self.rebase_attempts, 0);
+            assert_eq!(self.fix_checks_attempts, 0);
+            assert_eq!(self.merge_race_repolls, 0);
+        }
+        if self.review_fix.is_some() {
+            assert_eq!(self.flow_name.as_str(), FLOW_NAME_FIX);
             assert_eq!(self.mode, FlowMode::Unattended);
             assert!(self.last_pr_url.is_none());
             assert_eq!(self.rebase_attempts, 0);
@@ -5464,6 +5744,7 @@ impl FlowRun {
             harness: self.harness,
             policy: &self.policy,
             review: self.review.as_ref(),
+            review_fix: self.review_fix.as_ref(),
         }
     }
 
@@ -5616,7 +5897,7 @@ impl FlowRun {
                 let interactive = self.mode == FlowMode::Interactive;
                 let can_skip = !matches!(
                     self.current_stage().kind,
-                    RunStageKind::Review(ReviewStage::Triage)
+                    RunStageKind::Review(ReviewStage::Triage) | RunStageKind::ReviewFix
                 );
                 let mut controls = vec![remedy.control()];
                 let rest = [
@@ -5658,7 +5939,12 @@ impl FlowRun {
                 ("ready".to_owned(), FlowStatus::ReadyToMerge, None)
             }
             FlowPhase::Done(FlowDone::Reviewed) => {
-                ("reviewed".to_owned(), FlowStatus::Reviewed, None)
+                let badge = if self.review_fix.is_some() {
+                    "fixed"
+                } else {
+                    "reviewed"
+                };
+                (badge.to_owned(), FlowStatus::Reviewed, None)
             }
             FlowPhase::ConfirmingMerge { turn, .. } => (
                 format!("{step} merge?"),
@@ -5967,10 +6253,24 @@ impl FlowRun {
         if offset >= self.stages.len() {
             if self.review.is_some() {
                 self.phase = FlowPhase::Done(FlowDone::Reviewed);
+                effects.push(FlowEffect::OpenFindingsView {
+                    worktree: self.worktree,
+                });
                 effects.push(FlowEffect::Alert {
                     worktree: self.worktree,
                     title: "Review complete".to_owned(),
-                    detail: "Findings and draft comments saved".to_owned(),
+                    detail: "Findings ready".to_owned(),
+                    urgent: false,
+                });
+            } else if self.review_fix.is_some() {
+                self.phase = FlowPhase::Done(FlowDone::Reviewed);
+                effects.push(FlowEffect::OpenFindingsView {
+                    worktree: self.worktree,
+                });
+                effects.push(FlowEffect::Alert {
+                    worktree: self.worktree,
+                    title: "Fixes complete".to_owned(),
+                    detail: "Fix outcomes saved to findings".to_owned(),
                     urgent: false,
                 });
             } else {
@@ -7252,9 +7552,9 @@ impl FlowRun {
                 assert!(
                     !matches!(
                         self.current_stage().kind,
-                        RunStageKind::Review(ReviewStage::Triage)
+                        RunStageKind::Review(ReviewStage::Triage) | RunStageKind::ReviewFix
                     ),
-                    "triage stage cannot be skipped"
+                    "triage or review fix stage cannot be skipped"
                 );
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
                     &self.current_stage().kind
@@ -7308,6 +7608,17 @@ impl FlowRun {
                     worktree: self.worktree,
                     review,
                     stage: stage.clone(),
+                }
+            }
+            RunStageKind::ReviewFix => {
+                let fix = self
+                    .review_fix
+                    .as_ref()
+                    .expect("a review fix stage belongs to a review fix flow")
+                    .clone();
+                FlowEffect::CheckReviewFix {
+                    worktree: self.worktree,
+                    fix,
                 }
             }
             RunStageKind::Agent(AgentStage::Implement { .. }) => {
@@ -7597,6 +7908,13 @@ impl FlowRun {
                                 stage: review_stage,
                                 audits: review.outcomes().ordered_for(&self.stages),
                             }
+                        }
+                        RunStageKind::ReviewFix => {
+                            let fix = self
+                                .review_fix
+                                .as_ref()
+                                .expect("a review fix stage belongs to a review fix flow");
+                            UnattendedStage::ReviewFix(fix.clone())
                         }
                         RunStageKind::Land => {
                             unreachable!("a stage continuation is on an agent stage");
@@ -8088,6 +8406,25 @@ impl FlowRegistry {
         self.flows.insert(worktree, run);
         assert!(self.flows.len() <= FLOWS_MAX);
         assert_eq!(self.validate_active_reviews(), Ok(()));
+        Ok(effects)
+    }
+
+    pub fn start_review_fix(
+        &mut self,
+        worktree: WorktreeId,
+        policy: FlowPolicy,
+        harness: FlowHarness,
+        fix: ReviewFixContext,
+    ) -> Result<Vec<FlowEffect>, String> {
+        if self.flows.get(&worktree).is_some_and(FlowRun::is_active) {
+            return Err("worktree already has an active flow".to_owned());
+        }
+        if !self.flows.contains_key(&worktree) && self.flows.len() >= FLOWS_MAX {
+            return Err(format!("active flow limit of {FLOWS_MAX} reached"));
+        }
+        let (run, effects) = FlowRun::start_review_fix(worktree, policy, harness, fix)?;
+        self.flows.insert(worktree, run);
+        assert!(self.flows.len() <= FLOWS_MAX);
         Ok(effects)
     }
 
@@ -10046,7 +10383,7 @@ mod tests {
                 }),
             },
         );
-        assert!(validate_run_stages("default", &late, false).is_err());
+        assert!(validate_run_stages("default", &late, FlowKind::Ship).is_err());
     }
 
     fn land_only(mode: FlowMode) -> FlowRun {
@@ -12753,21 +13090,23 @@ mod tests {
         let default_skills = default_review_skills();
         let mut bad_triage_order = review_stages(&default_skills);
         bad_triage_order.swap(0, 2);
-        assert!(validate_run_stages(FLOW_NAME_REVIEW, &bad_triage_order, true).is_err());
+        assert!(
+            validate_run_stages(FLOW_NAME_REVIEW, &bad_triage_order, FlowKind::Review).is_err()
+        );
 
         let mut missing_triage = review_stages(&default_skills);
         missing_triage.pop();
-        assert!(validate_run_stages(FLOW_NAME_REVIEW, &missing_triage, true).is_err());
+        assert!(validate_run_stages(FLOW_NAME_REVIEW, &missing_triage, FlowKind::Review).is_err());
 
         let mut duplicate_audit = review_stages(&default_skills);
         duplicate_audit[1] = duplicate_audit[0].clone();
-        assert!(validate_run_stages(FLOW_NAME_REVIEW, &duplicate_audit, true).is_err());
+        assert!(validate_run_stages(FLOW_NAME_REVIEW, &duplicate_audit, FlowKind::Review).is_err());
 
         let triage_only = vec![RunStage {
             label: FlowLabel::parse("stage label", "triage").unwrap(),
             kind: RunStageKind::Review(ReviewStage::Triage),
         }];
-        assert!(validate_run_stages(FLOW_NAME_REVIEW, &triage_only, true).is_err());
+        assert!(validate_run_stages(FLOW_NAME_REVIEW, &triage_only, FlowKind::Review).is_err());
 
         let non_github = serde_json::json!({
             "pr": "https://ghe.example.com/acme/widget/pull/42",
@@ -13381,5 +13720,88 @@ mod tests {
             serde_json::from_value::<FlowRun>(dup_disk).is_err(),
             "duplicate extra skill on disk fails deserialization"
         );
+    }
+
+    #[test]
+    fn review_fix_flow_lifecycle_checks_outcomes_and_opens_findings_with_fixed_badge() {
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let reviewed = oid('a');
+        let f1 = crate::reviews::FindingId::parse("f1").unwrap();
+        assert!(
+            ReviewFixContext::new(pr.clone(), reviewed.clone(), Vec::new()).is_err(),
+            "fix context requires at least one finding id"
+        );
+
+        let fix = ReviewFixContext::new(pr, reviewed, vec![f1.clone()]).unwrap();
+        let (run, start_effects) = FlowRun::start_review_fix(
+            wt(7),
+            FlowPolicy::default_policy(),
+            FlowHarness::ClaudeCode,
+            fix.clone(),
+        )
+        .unwrap();
+        assert_eq!(run.flow_name.as_str(), FLOW_NAME_FIX);
+        assert_eq!(run.review_fix().unwrap().finding_ids(), &[f1]);
+        assert!(matches!(
+            start_effects.as_slice(),
+            [FlowEffect::OpenUnattendedStage {
+                stage: UnattendedStage::ReviewFix(_),
+                ..
+            }]
+        ));
+
+        let roundtrip: FlowRun =
+            serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert_eq!(roundtrip, run);
+
+        let mut registry = FlowRegistry::default();
+        let effects = registry
+            .start_review_fix(
+                wt(7),
+                FlowPolicy::default_policy(),
+                FlowHarness::ClaudeCode,
+                fix,
+            )
+            .unwrap();
+        assert!(matches!(
+            effects.as_slice(),
+            [FlowEffect::OpenUnattendedStage {
+                stage: UnattendedStage::ReviewFix(_),
+                ..
+            }]
+        ));
+        let view = ViewId::of(1).unwrap();
+        let after_open = registry.handle(wt(7), FlowEvent::ViewOpened { view });
+        assert_eq!(after_open, []);
+
+        let after_exit = registry.handle(
+            wt(7),
+            FlowEvent::TerminalExited {
+                view,
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+        );
+        assert!(matches!(
+            after_exit.as_slice(),
+            [FlowEffect::CheckReviewFix { .. }]
+        ));
+
+        let finished = registry.handle(wt(7), FlowEvent::StagePostConditionsChecked(Ok(())));
+        assert!(
+            finished
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::OpenFindingsView { .. })),
+            "completed fix flow opens Findings view in background: {finished:?}"
+        );
+        assert!(
+            finished
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::Alert { .. })),
+            "completed fix flow sends alert: {finished:?}"
+        );
+        let row = registry.get(wt(7)).unwrap().summary();
+        assert_eq!(row.status, FlowStatus::Reviewed);
+        assert_eq!(row.badge, "fixed");
     }
 }

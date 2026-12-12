@@ -18,13 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl,
-    FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
-    FlowSpec, FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
-    PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewSkills, ReviewStage,
-    STEP_STAMP_ENV, SessionId, ShipReviewSkills, StepFailure, StepLimits, StepLimitsUpdate,
-    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, default_review_skills, review_stages, step_and_skill,
+    AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
+    FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry,
+    FlowRun, FlowSpec, FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
+    ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StepFailure, StepLimits,
+    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
+    TerminalExit, UnattendedStage, default_review_skills, review_stages, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -163,6 +163,13 @@ pub enum Command {
         harness: FlowHarness,
         review: ReviewContext,
         review_skills: Option<ReviewSkills>,
+        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
+    StartReviewFix {
+        worktree: WorktreeId,
+        folder: Rooted,
+        harness: FlowHarness,
+        fix: ReviewFixContext,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     Control {
@@ -612,6 +619,10 @@ enum StepWork {
         stage: ReviewStage,
         audits: Vec<(ReviewArtifact, AuditOutcome)>,
     },
+    FreshReviewFixStage {
+        dir: Dir,
+        fix: Box<(ReviewFixContext, PathBuf)>,
+    },
     FreshHelper(String),
     Continue {
         prompt: String,
@@ -632,6 +643,10 @@ enum StepPrompt {
         review: Box<(ReviewContext, PathBuf)>,
         stage: ReviewStage,
         audits: Vec<(ReviewArtifact, AuditOutcome)>,
+    },
+    ReviewFixStage {
+        dir: Dir,
+        fix: Box<(ReviewFixContext, PathBuf)>,
     },
     Helper(String),
     Continue(String),
@@ -672,6 +687,13 @@ impl StepPrompt {
                     &stage,
                     &audits,
                 )?)?;
+                (prompt, ops::StepLimitsRun::Fresh)
+            }
+            StepPrompt::ReviewFixStage { dir, fix } => {
+                let (context, review_dir) = *fix;
+                ops::prepare_fresh_review_fix_stage(&review_dir)?;
+                let prompt =
+                    StepPromptText::parse(ops::review_fix_prompt(&dir, &review_dir, &context)?)?;
                 (prompt, ops::StepLimitsRun::Fresh)
             }
             StepPrompt::Helper(prompt) => {
@@ -1099,6 +1121,73 @@ impl Actor {
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
+    fn start_review_fix_flow(
+        &mut self,
+        worktree: WorktreeId,
+        folder: Rooted,
+        harness: FlowHarness,
+        fix: ReviewFixContext,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<api::FlowSummary, String> {
+        if self.saw(worktree, folder) == Seen::Gone {
+            return Err(unknown_worktree(worktree));
+        }
+        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
+            return Err("worktree already has an active flow".to_owned());
+        }
+        if self.opens_a_step(worktree) {
+            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
+        }
+        let review_dir = self
+            .store
+            .review_dir_path(fix.pr(), fix.reviewed_head_sha())?;
+        let report = match review_store::load_review_dir(&review_dir, fix.reviewed_head_sha()) {
+            review_store::LoadReviewOutcome::Loaded { report, .. } => report,
+            review_store::LoadReviewOutcome::Absent => {
+                return Err(format!(
+                    "no saved review found for {} at {}",
+                    fix.pr().url(),
+                    fix.reviewed_head_sha()
+                ));
+            }
+            review_store::LoadReviewOutcome::Failed(why) => return Err(why),
+        };
+        if !report.mode().is_own_pr() {
+            return Err(
+                "only findings from your own pull request can be fixed locally; post comments instead"
+                    .to_owned(),
+            );
+        }
+        for id in fix.finding_ids() {
+            let Some(finding) = report.finding(id) else {
+                return Err(format!("finding {id} was not found in review.json"));
+            };
+            if finding.is_terminal() {
+                return Err(format!(
+                    "finding {id} is already fixed or posted and cannot be re-run"
+                ));
+            }
+        }
+        let policy = self
+            .config
+            .get(FLOW_NAME_DEFAULT)
+            .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
+        let started = format!(
+            "{FLOW_NAME_FIX} starts {} to fix {} finding(s) on {}, on {}; a step without you \
+             stops when it prints nothing for {}s, or after {}s",
+            mode_word(FlowMode::Unattended),
+            fix.finding_ids().len(),
+            fix.pr().url(),
+            harness.program(),
+            policy.step_idle.secs(),
+            policy.step_timeout.secs(),
+        );
+        let effects = self
+            .registry
+            .start_review_fix(worktree, policy, harness, fix)?;
+        self.finish_started(worktree, &started, effects, worker_tx)
+    }
+
     fn finish_started(
         &mut self,
         worktree: WorktreeId,
@@ -1475,6 +1564,21 @@ impl Actor {
                     review_skills,
                     worker_tx,
                 );
+                if let Err(why) = &result {
+                    self.say(worktree, &format!("does not start: {why}"));
+                }
+                let _ = answer.send(result);
+            }
+            Command::StartReviewFix {
+                worktree,
+                folder,
+                harness,
+                fix,
+                answer,
+            } => {
+                self.config = config::load();
+                log_config_warnings(&self.config.warnings);
+                let result = self.start_review_fix_flow(worktree, folder, harness, fix, worker_tx);
                 if let Err(why) = &result {
                     self.say(worktree, &format!("does not start: {why}"));
                 }
@@ -2000,7 +2104,9 @@ impl Actor {
                             matches!(review_stage, ReviewStage::Audit(_)),
                             ops::StepAccess::ReviewOnly,
                         ),
-                        UnattendedStage::Ship(_) => (None, false, ops::StepAccess::Standard),
+                        UnattendedStage::Ship(_) | UnattendedStage::ReviewFix(_) => {
+                            (None, false, ops::StepAccess::Standard)
+                        }
                     };
                     StepWork::Continue {
                         prompt: ops::continue_stage_prompt(&stage, review_dir.as_deref()),
@@ -2050,6 +2156,24 @@ impl Actor {
                                     .handle(worktree, FlowEvent::ViewOpenFailed { why });
                             }
                         },
+                        UnattendedStage::ReviewFix(fix) => {
+                            match self
+                                .store
+                                .review_dir_path(fix.pr(), fix.reviewed_head_sha())
+                            {
+                                Ok(review_dir) => StepWork::FreshReviewFixStage {
+                                    dir,
+                                    fix: Box::new((fix, review_dir)),
+                                },
+                                Err(why) => {
+                                    self.close_step_view(replaces);
+                                    self.dirty = true;
+                                    return self
+                                        .registry
+                                        .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                                }
+                            }
+                        }
                     }
                 };
                 let step = UnattendedStep {
@@ -2213,6 +2337,36 @@ impl Actor {
                         FlowEvent::StagePostConditionsChecked(result)
                     },
                 )
+            }
+            FlowEffect::CheckReviewFix { worktree, fix } => {
+                let generation = self.current_generation(worktree);
+                let dir = self.worktree_dir(worktree);
+                let review_dir = self
+                    .store
+                    .review_dir_path(fix.pr(), fix.reviewed_head_sha());
+                self.spawn_worker(
+                    worktree,
+                    generation,
+                    WorkerReport::Operation,
+                    worker_tx,
+                    move || {
+                        let result = match (dir, review_dir) {
+                            (Ok(dir), Ok(review_dir)) => {
+                                ops::check_review_fix(&dir, &review_dir, &fix)
+                            }
+                            (Err(why), _) | (_, Err(why)) => {
+                                Err(lune_domain::flows::StageGateFailure::Failed(why))
+                            }
+                        };
+                        FlowEvent::StagePostConditionsChecked(result)
+                    },
+                )
+            }
+            FlowEffect::OpenFindingsView { worktree } => {
+                let _ = layouts::ask(&self.layouts, |answer| {
+                    layouts::Command::OpenFindingsBackground { worktree, answer }
+                });
+                Vec::new()
             }
             FlowEffect::ClearReviewArtifact {
                 worktree,
@@ -2450,7 +2604,9 @@ impl Actor {
         let access = match &work {
             StepWork::FreshReviewStage { .. } => ops::StepAccess::ReviewOnly,
             StepWork::Continue { access, .. } => *access,
-            StepWork::FreshShipStage { .. } | StepWork::FreshHelper(_) => ops::StepAccess::Standard,
+            StepWork::FreshShipStage { .. }
+            | StepWork::FreshReviewFixStage { .. }
+            | StepWork::FreshHelper(_) => ops::StepAccess::Standard,
         };
         let wants_text_out = matches!(
             &work,
@@ -2493,6 +2649,10 @@ impl Actor {
                     stage,
                     audits,
                 },
+                OwnedStepRunner::fresh(harness, &self.store, &stamp),
+            ),
+            StepWork::FreshReviewFixStage { dir, fix } => (
+                StepPrompt::ReviewFixStage { dir, fix },
                 OwnedStepRunner::fresh(harness, &self.store, &stamp),
             ),
             StepWork::FreshHelper(prompt) => (

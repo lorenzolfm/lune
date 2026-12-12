@@ -148,6 +148,7 @@ pub enum Found {
     },
     Welcome,
     Review,
+    Findings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,7 +167,8 @@ impl View {
             | Found::Looking
             | Found::Sleeping { .. }
             | Found::Welcome
-            | Found::Review => None,
+            | Found::Review
+            | Found::Findings => None,
         }
     }
 
@@ -178,7 +180,8 @@ impl View {
             | Found::Looking
             | Found::Sleeping { .. }
             | Found::Welcome
-            | Found::Review => None,
+            | Found::Review
+            | Found::Findings => None,
         }
     }
 }
@@ -459,6 +462,7 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
                 },
                 Said::Welcome(()) => Found::Welcome,
                 Said::Review(()) => Found::Review,
+                Said::Findings(()) => Found::Findings,
                 Said::Key(_) => unreachable!("live terminal handled above"),
             }
         }
@@ -601,6 +605,7 @@ pub enum FocusAsked {
     },
     Welcome,
     Review,
+    Findings,
     Close(ViewId),
     Focus(ViewId),
     Step {
@@ -655,6 +660,7 @@ impl Outgoing {
                     }
                     FocusAsked::Welcome => Event::Welcome(()),
                     FocusAsked::Review => Event::Review(()),
+                    FocusAsked::Findings => Event::Findings(()),
                     FocusAsked::Close(view) => Event::Close(view.get()),
                     FocusAsked::Focus(view) => {
                         let to = show_request::focus::To::View(view.get());

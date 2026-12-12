@@ -106,6 +106,9 @@ use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
+use crate::review_findings::{
+    FindingsSyncTarget, FindingsUnavailableReason, PastReviewsOutcome, PastReviewsPicker,
+};
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sidebar::{
     self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
@@ -1165,6 +1168,7 @@ mod pane {
                         | Over::Issue(_)
                         | Over::Ack(_)
                         | Over::ReviewPost(_)
+                        | Over::PastReviews(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Dictation(..),
@@ -1183,6 +1187,7 @@ mod pane {
                         | Over::Issue(_)
                         | Over::Ack(_)
                         | Over::ReviewPost(_)
+                        | Over::PastReviews(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Dictation(..),
@@ -1204,6 +1209,7 @@ enum Over {
     Issue(Issue),
     Ack(Ack),
     ReviewPost(ReviewPost),
+    PastReviews(PastReviewsPicker),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
     Dictation(Dictation, Where),
@@ -1413,6 +1419,7 @@ impl Right {
             viewed::FocusedKind::AwaitingNonTerminal
             | viewed::FocusedKind::Welcome
             | viewed::FocusedKind::Review { .. }
+            | viewed::FocusedKind::Findings { .. }
             | viewed::FocusedKind::Sleeping => None,
         }
     }
@@ -1934,6 +1941,14 @@ enum Effect {
         harness: FlowHarness,
         start: FlowStart,
     },
+    StartReviewFix {
+        on: Machine,
+        worktree: WorktreeId,
+        harness: FlowHarness,
+        pr: GitHubPullPage,
+        reviewed_head: lune_domain::flows::GitOid,
+        finding_ids: Vec<lune_domain::reviews::FindingId>,
+    },
     ControlFlow {
         on: Machine,
         worktree: WorktreeId,
@@ -2257,6 +2272,10 @@ pub struct App {
     alerts: Alerts,
     desktop: Desktop,
     flow_states: Option<FlowStates>,
+    last_reviewed_worktree: Option<(Machine, WorktreeId)>,
+    pending_findings_select: Option<lune_domain::reviews::FindingId>,
+    pending_diff_jump: Option<lune_domain::reviews::FindingId>,
+    pending_pinned_review: Option<(GitHubPullPage, PathBuf, lune_domain::flows::GitOid)>,
     quit_asked: bool,
     unheard_goes: Option<peers::Goes>,
     last_moment: Moment,
@@ -3195,6 +3214,23 @@ impl Runner {
                 harness,
                 start,
             } => self.perform_start_flow(app, on, worktree, harness, &start, now),
+            Effect::StartReviewFix {
+                on,
+                worktree,
+                harness,
+                pr,
+                reviewed_head,
+                finding_ids,
+            } => self.perform_start_review_fix(
+                app,
+                on,
+                worktree,
+                harness,
+                pr,
+                reviewed_head,
+                finding_ids,
+                now,
+            ),
             Effect::ControlFlow {
                 on,
                 worktree,
@@ -3731,6 +3767,63 @@ impl Runner {
         }));
     }
 
+    #[expect(clippy::too_many_arguments, reason = "effect payload fields")]
+    fn perform_start_review_fix(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        harness: FlowHarness,
+        pr: GitHubPullPage,
+        reviewed_head: lune_domain::flows::GitOid,
+        finding_ids: Vec<lune_domain::reviews::FindingId>,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("fix: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("fix: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        let count = finding_ids.len();
+        self.keep_change(slot.run(move || {
+            let result = caught(FLOW_PANICKED, || {
+                let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
+                let request = lune_domain::flows::start_review_fix_request(
+                    worktree,
+                    harness,
+                    &pr,
+                    &reviewed_head,
+                    &finding_ids,
+                );
+                client.start_review_fix_flow(request)
+            });
+            match result {
+                Ok(_) => {
+                    let note = Said::new(format!(
+                        "fix started for {count} finding(s) on {}",
+                        harness.program()
+                    ))
+                    .expect("a fix start notice says what");
+                    events.deliver(Event::Notice(Level::Info, note));
+                }
+                Err(why) => {
+                    let note = Said::new(format!("fix: {why}")).expect("a fix failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+            }
+        }));
+    }
+
     fn perform_control_flow(
         &mut self,
         app: &mut App,
@@ -4045,6 +4138,10 @@ impl App {
             alerts: Alerts::new(focused),
             desktop,
             flow_states: None,
+            last_reviewed_worktree: None,
+            pending_findings_select: None,
+            pending_diff_jump: None,
+            pending_pinned_review: None,
             quit_asked: false,
             unheard_goes: None,
             last_moment: now,
@@ -4411,7 +4508,9 @@ impl App {
                 now,
             ),
             Effect::Make(asked) => self.make_refused(asked.menu(), why),
-            Effect::StartFlow { .. } | Effect::ControlFlow { .. } => {
+            Effect::StartFlow { .. }
+            | Effect::StartReviewFix { .. }
+            | Effect::ControlFlow { .. } => {
                 self.notice_at(Level::Error, format!("flow: {why}"), now);
             }
             Effect::SleepView { .. } => {
@@ -5000,6 +5099,7 @@ impl App {
                 };
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
+                dirty |= self.sync_review_findings(false);
                 if laid {
                     self.clear_window_moves();
                 }
@@ -5861,6 +5961,7 @@ impl App {
                 | Over::Issue(_)
                 | Over::Ack(_)
                 | Over::ReviewPost(_)
+                | Over::PastReviews(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Dictation(..),
@@ -6329,7 +6430,11 @@ impl App {
                     true
                 }
                 Some(
-                    Over::Brief(_) | Over::ReviewPost(_) | Over::Forwards(_) | Over::Dictation(..),
+                    Over::Brief(_)
+                    | Over::ReviewPost(_)
+                    | Over::PastReviews(_)
+                    | Over::Forwards(_)
+                    | Over::Dictation(..),
                 ) => false,
                 None => {
                     let left = self.sidebar.leave_floating_waiting().left();
@@ -6364,7 +6469,11 @@ impl App {
                         {
                             self.paste(&text) | left
                         }
-                        OpenHolder::Terminal(_) if self.viewed().is_some_and(Viewed::reviews) => {
+                        OpenHolder::Terminal(_)
+                            if self
+                                .viewed()
+                                .is_some_and(|v| v.reviews() || v.showing_findings()) =>
+                        {
                             self.paste(&text) | left
                         }
                         OpenHolder::Terminal(ViewMode::Normal) => {
@@ -6490,6 +6599,17 @@ impl App {
                             }
                         }
                         review_post::Keyed::Close => self.give(self.pane.side(), None, now.system),
+                    }
+                    return true;
+                }
+                Some(Over::PastReviews(picker)) => {
+                    match picker.key(key) {
+                        PastReviewsOutcome::Continue => {}
+                        PastReviewsOutcome::Close => self.give(self.pane.side(), None, now.system),
+                        PastReviewsOutcome::Open(saved) => {
+                            self.give(self.pane.side(), None, now.system);
+                            self.open_saved_review(*saved, now.system);
+                        }
                     }
                     return true;
                 }
@@ -6709,7 +6829,10 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
-                if self.viewed().is_some_and(Viewed::reviews) {
+                if self
+                    .viewed()
+                    .is_some_and(|v| v.reviews() || v.showing_findings())
+                {
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
                 if self
@@ -7016,7 +7139,7 @@ impl App {
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
                 Some(Right::Worktree(viewed)) => {
-                    if viewed.reviews() {
+                    if viewed.reviews() || viewed.showing_findings() {
                         let ctx = self.sidebar.worktree_context();
                         if ctx.worktree_row().is_some() {
                             ctx.with_review_findings(viewed.review_findings_context())
@@ -7126,6 +7249,36 @@ impl App {
             }
             ReviewAction::Notice(message) => {
                 self.sidebar.notify(Level::Error, message);
+                true
+            }
+            ReviewAction::FindingsMutated => self.sync_review_findings(true),
+            ReviewAction::OpenFindings { selected } => {
+                self.pending_findings_select = selected;
+                self.with_shown(Viewed::findings);
+                let _ = self.sync_review_findings(false);
+                true
+            }
+            ReviewAction::JumpToDiff {
+                finding_id,
+                pr: _,
+                head_sha: _,
+            } => {
+                self.pending_diff_jump = Some(finding_id);
+                self.with_shown(Viewed::open_or_focus_review);
+                let _ = self.maybe_fetch_diff(false);
+                let _ = self.sync_review_findings(false);
+                true
+            }
+            ReviewAction::StartFix {
+                pr,
+                reviewed_head,
+                finding_ids,
+            } => {
+                self.start_fix_for_findings(pr, reviewed_head, finding_ids);
+                true
+            }
+            ReviewAction::PostComments { pr } => {
+                self.open_review_post_from_view(pr, now);
                 true
             }
         }
@@ -7817,7 +7970,13 @@ impl App {
                 }
                 return;
             }
-            Some(Over::Ack(_) | Over::Picker(_) | Over::Forwards(_) | Over::Dictation(..)) => {
+            Some(
+                Over::Ack(_)
+                | Over::PastReviews(_)
+                | Over::Picker(_)
+                | Over::Forwards(_)
+                | Over::Dictation(..),
+            ) => {
                 return;
             }
             Some(Over::Brief(briefing)) => {
@@ -8485,6 +8644,12 @@ impl App {
             Asked::PostReviewComments { on, page, dir } => {
                 self.open_review_post(on, page, dir, wall);
             }
+            Asked::OpenFindings { target } => {
+                self.open_findings_shortcut(target, wall);
+            }
+            Asked::PastReviews => {
+                self.open_past_reviews(wall);
+            }
             Asked::Ssh(destination) => self.queue_effect(Effect::Ssh(destination)),
             Asked::Forget(destination) => self.queue_effect(Effect::Forget(destination)),
             Asked::Move { on, order, ticket } => {
@@ -8622,9 +8787,12 @@ impl App {
                         .notify(Level::Info, format!("flow {name}: ready to merge"));
                 }
                 FlowTransition::Reviewed { name } => {
+                    self.last_reviewed_worktree = Some(key.clone());
                     reviewed.push(key);
-                    self.sidebar
-                        .notify(Level::Info, format!("review {name}: findings ready"));
+                    self.sidebar.notify(
+                        Level::Info,
+                        format!("review {name}: findings ready (press o to open)"),
+                    );
                 }
             }
         }
@@ -8924,6 +9092,13 @@ impl App {
 
     #[must_use]
     fn sync_review_findings(&mut self, force: bool) -> bool {
+        enum ReviewTarget {
+            Load {
+                dir: PathBuf,
+                head_oid: lune_domain::flows::GitOid,
+            },
+            Unavailable(FindingsUnavailableReason),
+        }
         let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
             Some(Ok(root)) => root.to_path_buf(),
             Some(Err(unset)) => {
@@ -8932,35 +9107,305 @@ impl App {
             }
             None => return false,
         };
-        let target = self.viewed().and_then(|right| {
-            if !right.has_review() {
-                return None;
+        let computed = self.viewed().map(|right| {
+            let has_review = right.has_review();
+            let has_findings = right.has_findings();
+            if !has_review && !has_findings {
+                return (None, None);
             }
             if *right.machine() != Machine::Local {
-                return None;
+                let reason = FindingsUnavailableReason::RemoteWorktree;
+                return (
+                    has_review.then(|| ReviewTarget::Unavailable(reason.clone())),
+                    has_findings.then_some(FindingsSyncTarget::Unavailable(reason)),
+                );
             }
             let worktree_id = right.worktree();
-            let head_oid = right.review_head_oid()?.clone();
-            let (_, worktree) = self.projected.holding(&Machine::Local, worktree_id)?;
+            let diff_head = right.review_head_oid().cloned();
             let pr = self
-                .sidebar
-                .pull_request_for(&Machine::Local, &worktree.folder)?;
-            let pr = lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok()?;
-            match lune_domain::reviews::review_dir(&state_dir, &pr, &head_oid) {
-                Ok(dir) => Some((dir, head_oid)),
-                Err(why) => {
-                    log::say(&format!("review findings: {why}"));
-                    None
+                .projected
+                .holding(&Machine::Local, worktree_id)
+                .and_then(|(_, wt)| self.sidebar.pull_request_for(&Machine::Local, &wt.folder))
+                .and_then(|pr| lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok());
+            let Some(pr) = pr else {
+                let has_review_flow = self
+                    .projected
+                    .flow_worktrees()
+                    .into_iter()
+                    .any(|(m, id, _, _)| m == Machine::Local && id == worktree_id);
+                let review_reason = if has_review_flow {
+                    FindingsUnavailableReason::PrUnknown
+                } else {
+                    FindingsUnavailableReason::NoReviewYet
+                };
+                return (
+                    has_review.then_some(ReviewTarget::Unavailable(review_reason)),
+                    has_findings.then_some(FindingsSyncTarget::Unavailable(
+                        FindingsUnavailableReason::PrUnknown,
+                    )),
+                );
+            };
+            let review_target = has_review.then(|| {
+                let Some(head_oid) = diff_head.clone() else {
+                    return ReviewTarget::Unavailable(FindingsUnavailableReason::NoReviewYet);
+                };
+                match lune_domain::reviews::review_dir(&state_dir, &pr, &head_oid) {
+                    Ok(dir) => {
+                        if dir.join(lune_domain::reviews::REVIEW_JSON_FILE).exists() {
+                            ReviewTarget::Load { dir, head_oid }
+                        } else if let Ok(Some(latest)) =
+                            luned::flows::review_store::latest_review_for_pull(&state_dir, &pr)
+                        {
+                            ReviewTarget::Unavailable(FindingsUnavailableReason::HeadMoved {
+                                reviewed_head: latest.head_sha,
+                                diff_head: head_oid,
+                            })
+                        } else {
+                            ReviewTarget::Load { dir, head_oid }
+                        }
+                    }
+                    Err(why) => {
+                        log::say(&format!("review findings: {why}"));
+                        ReviewTarget::Unavailable(FindingsUnavailableReason::Failed(why))
+                    }
+                }
+            });
+            let findings_target = has_findings.then(|| {
+                if let Some(head_oid) = diff_head.clone()
+                    && let Ok(dir) = lune_domain::reviews::review_dir(&state_dir, &pr, &head_oid)
+                    && dir.join(lune_domain::reviews::REVIEW_JSON_FILE).exists()
+                {
+                    return FindingsSyncTarget::Available {
+                        pr: pr.clone(),
+                        dir,
+                        head_sha: head_oid.clone(),
+                        worktree_head: Some(head_oid),
+                    };
+                }
+                match luned::flows::review_store::latest_review_for_pull(&state_dir, &pr) {
+                    Ok(Some(latest)) => FindingsSyncTarget::Available {
+                        pr: pr.clone(),
+                        dir: latest.dir,
+                        head_sha: latest.head_sha,
+                        worktree_head: diff_head,
+                    },
+                    Ok(None) => {
+                        FindingsSyncTarget::Unavailable(FindingsUnavailableReason::NoReviewYet)
+                    }
+                    Err(why) => {
+                        FindingsSyncTarget::Unavailable(FindingsUnavailableReason::Failed(why))
+                    }
+                }
+            });
+            (review_target, findings_target)
+        });
+        let Some((review_target, findings_target)) = computed else {
+            return false;
+        };
+        let mut dirty = false;
+        let pending_pin = self.pending_pinned_review.take();
+        let pending_select = self.pending_findings_select.take();
+        let pending_jump = self.pending_diff_jump.take();
+        let mut keep_pin = None;
+        let mut keep_select = None;
+        let mut keep_jump = None;
+        let _ = self.pane.with_viewed_mut(|right| {
+            if let Some(target) = review_target {
+                dirty |= match target {
+                    ReviewTarget::Load { dir, head_oid } => {
+                        right.sync_review_findings(&dir, &head_oid, force)
+                    }
+                    ReviewTarget::Unavailable(reason) => {
+                        right.set_review_findings_unavailable(&reason)
+                    }
+                };
+            }
+            if let Some((pr, dir, head_sha)) = pending_pin {
+                if right.has_findings() {
+                    let worktree_head = right.review_head_oid().cloned();
+                    dirty |= right.pin_findings_pane(&pr, &dir, &head_sha, worktree_head.as_ref());
+                } else {
+                    keep_pin = Some((pr, dir, head_sha));
+                }
+            } else if let Some(target) = findings_target {
+                dirty |= right.sync_findings_panes(&target, force);
+            }
+            if let Some(id) = pending_select {
+                if right.has_findings() {
+                    dirty |= right.select_finding_in_findings(&id);
+                } else {
+                    keep_select = Some(id);
+                }
+            }
+            if let Some(id) = pending_jump {
+                if right.has_review() && right.jump_review_to_finding(&id) {
+                    dirty = true;
+                } else {
+                    keep_jump = Some(id);
                 }
             }
         });
-        self.pane
-            .with_viewed_mut(|right| match target {
-                Some((dir, head_oid)) => right.sync_review_findings(&dir, &head_oid, force),
-                None if right.has_review() => right.clear_review_findings(),
-                None => false,
-            })
-            .unwrap_or(false)
+        self.pending_pinned_review = keep_pin;
+        self.pending_findings_select = keep_select;
+        self.pending_diff_jump = keep_jump;
+        dirty
+    }
+
+    fn open_findings_shortcut(&mut self, target: Option<(Machine, WorktreeId)>, wall: SystemTime) {
+        let target_is_reviewed = target.as_ref().is_some_and(|(on, wt)| {
+            self.projected
+                .flow_worktrees()
+                .into_iter()
+                .any(|(m, id, _, flow)| {
+                    m == *on && id == *wt && flow.status == lune_domain::flows::FlowStatus::Reviewed
+                })
+        });
+        let resolved = if target_is_reviewed || self.last_reviewed_worktree.is_none() {
+            target
+        } else {
+            self.last_reviewed_worktree.clone().or(target)
+        };
+        let Some((on, worktree)) = resolved else {
+            self.sidebar.notify(
+                Level::Info,
+                "No reviewed worktree selected — open a worktree or press Space r h for past reviews"
+                    .to_owned(),
+            );
+            return;
+        };
+        if self.last_reviewed_worktree.as_ref() == Some(&(on.clone(), worktree)) {
+            self.last_reviewed_worktree = None;
+        }
+        self.go_worktree(&on, worktree, None, wall);
+        self.with_shown(Viewed::findings);
+        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+        let _ = self.sync_review_findings(true);
+    }
+
+    fn open_past_reviews(&mut self, wall: SystemTime) {
+        let state_dir = match self.state_folder.as_ref().map(state::Folder::root) {
+            Some(Ok(root)) => root.to_path_buf(),
+            Some(Err(unset)) => {
+                self.sidebar
+                    .notify(Level::Error, format!("past reviews: {unset}"));
+                return;
+            }
+            None => {
+                self.sidebar.notify(
+                    Level::Error,
+                    "past reviews: no state folder configured".to_owned(),
+                );
+                return;
+            }
+        };
+        let reviews = match luned::flows::review_store::list_reviews(&state_dir) {
+            Ok(reviews) => reviews,
+            Err(why) => {
+                self.sidebar
+                    .notify(Level::Error, format!("past reviews: {why}"));
+                return;
+            }
+        };
+        let current_pr = self.viewed().and_then(|right| {
+            let (_, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
+            let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+            GitHubPullPage::from_pull_page(pr).ok()
+        });
+        let picker = PastReviewsPicker::open(reviews, current_pr.as_ref());
+        self.give(self.pane.side(), Some(Over::PastReviews(picker)), wall);
+    }
+
+    fn open_saved_review(
+        &mut self,
+        saved: luned::flows::review_store::SavedReview,
+        wall: SystemTime,
+    ) {
+        let matching_worktree = self
+            .projected
+            .projects(&Machine::Local)
+            .iter()
+            .flat_map(lune_domain::rows::Project::worktrees)
+            .find_map(|wt| {
+                let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+                let page = GitHubPullPage::from_pull_page(pr).ok()?;
+                (page == saved.pr).then_some(wt.id)
+            });
+        self.pending_pinned_review = Some((saved.pr, saved.dir, saved.head_sha));
+        if let Some(worktree) = matching_worktree {
+            self.go_worktree(&Machine::Local, worktree, None, wall);
+            self.with_shown(Viewed::findings);
+            self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+            let _ = self.sync_review_findings(true);
+        } else if self.viewed().is_some() {
+            self.with_shown(Viewed::findings);
+            self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+            let _ = self.sync_review_findings(true);
+        } else {
+            self.sidebar.notify(
+                Level::Warn,
+                "Open a worktree first to view this saved review".to_owned(),
+            );
+        }
+    }
+
+    fn start_fix_for_findings(
+        &mut self,
+        pr: Option<GitHubPullPage>,
+        reviewed_head: lune_domain::flows::GitOid,
+        finding_ids: Vec<lune_domain::reviews::FindingId>,
+    ) {
+        let Some((on, worktree, pr)) = self.viewed().and_then(|right| {
+            let on = right.machine().clone();
+            let wt_id = right.worktree();
+            let resolved_pr = pr.or_else(|| {
+                let (_, wt) = self.projected.holding(&on, wt_id)?;
+                let page = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                GitHubPullPage::from_pull_page(page).ok()
+            })?;
+            Some((on, wt_id, resolved_pr))
+        }) else {
+            self.sidebar.notify(
+                Level::Error,
+                "fix: could not determine pull request for this worktree".to_owned(),
+            );
+            return;
+        };
+        let harness = match FlowHarness::of(self.sidebar.kept_harness()) {
+            Ok(harness) => harness,
+            Err(why) => {
+                self.sidebar.notify(Level::Error, format!("fix: {why}"));
+                return;
+            }
+        };
+        self.queue_effect(Effect::StartReviewFix {
+            on,
+            worktree,
+            harness,
+            pr,
+            reviewed_head,
+            finding_ids,
+        });
+    }
+
+    fn open_review_post_from_view(&mut self, pr: Option<GitHubPullPage>, now: SystemTime) {
+        let target = self.viewed().and_then(|right| {
+            let on = right.machine().clone();
+            let wt_id = right.worktree();
+            let (_, wt) = self.projected.holding(&on, wt_id)?;
+            let page = pr.or_else(|| {
+                let page = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                GitHubPullPage::from_pull_page(page).ok()
+            })?;
+            Some((on, page, wt.folder.clone()))
+        });
+        let Some((on, page, dir)) = target else {
+            self.sidebar.notify(
+                Level::Error,
+                "post comments: could not determine pull request for this worktree".to_owned(),
+            );
+            return;
+        };
+        self.open_review_post(on, page, dir, now);
     }
 
     #[must_use]
@@ -10382,7 +10827,10 @@ impl App {
             Some(Over::Dictation(_, Where::Issue(issue))) => {
                 issue.close(&mut self.unfiled);
             }
-            Some(Over::Brief(_) | Over::Forwards(_) | Over::Dictation(..)) | None => {}
+            Some(
+                Over::Brief(_) | Over::PastReviews(_) | Over::Forwards(_) | Over::Dictation(..),
+            )
+            | None => {}
         }
     }
 
@@ -10878,6 +11326,10 @@ impl App {
             }
             Some(Over::ReviewPost(post)) => {
                 cadence.merge(post.draw(buffer, right, now.system));
+                Drawn::Nothing
+            }
+            Some(Over::PastReviews(picker)) => {
+                picker.draw(buffer, right);
                 Drawn::Nothing
             }
             Some(Over::Picker(picker)) => {
@@ -22690,10 +23142,13 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.context()
                 .fits(crate::actions::Action::ReviewEditFinding)
         );
-        assert!(app.context().fits(crate::actions::Action::ReviewTagFinding));
         assert!(
             app.context()
-                .fits(crate::actions::Action::ReviewSkipFinding)
+                .fits(crate::actions::Action::ReviewPickFinding)
+        );
+        assert!(
+            app.context()
+                .fits(crate::actions::Action::ReviewActOnFindings)
         );
 
         app.handle_at(
@@ -22876,5 +23331,197 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let said = review_post::on_quit(&page, &outcome);
         assert!(said.contains("pullrequestreview-15"), "{said}");
+    }
+
+    #[test]
+    fn diff_view_shows_head_moved_banner_and_sidebar_o_opens_findings_after_review_toast() {
+        let (mut terminal, written) = test_terminal(150, 26);
+        let (mut app, _inbox, state_root) = test_app(150, 26);
+        let now = Moment::now();
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let reviewed_sha = "1111111111111111111111111111111111111111";
+        let newer_sha = "2222222222222222222222222222222222222222";
+        let review_dir = state_root
+            .path()
+            .join("reviews/lorenzolfm/lune/42")
+            .join(reviewed_sha);
+        std::fs::create_dir_all(&review_dir).unwrap();
+        let json = format!(
+            r#"{{"head_sha":"{reviewed_sha}","mode":"own-pr","summary":"Own PR summary","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":2,"side":"RIGHT","summary":"Check x","body":"Use checked_add"}}]}}"#
+        );
+        std::fs::write(review_dir.join("review.json"), json).unwrap();
+        std::fs::write(
+            review_dir.join("findings.md"),
+            "# Review Findings\n\nOwn PR summary\n",
+        )
+        .unwrap();
+
+        let wt_id = WorktreeId::of(100).unwrap();
+        let pr = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+
+        let make_flow = |status: luned::api::flow_summary::Status,
+                         badge: &str,
+                         badge_kind: luned::api::FlowBadgeKind,
+                         step_number: u32| {
+            luned::api::FlowSummary {
+                worktree: wt_id.get(),
+                flow_name: "review".to_owned(),
+                status: Some(status),
+                stage_label: "triage".to_owned(),
+                step_number,
+                step_total: 3,
+                mode: luned::api::FlowMode::Unattended.into(),
+                harness: luned::api::Harness::ClaudeCode.into(),
+                badge: badge.to_owned(),
+                badge_kind: badge_kind.into(),
+                ..luned::api::FlowSummary::default()
+            }
+        };
+
+        let set_flow = |host: &mut luned::api::Host, flow: luned::api::FlowSummary| {
+            let Some(luned::api::projects::Held::Kept(kept)) =
+                host.projects.as_mut().and_then(|p| p.held.as_mut())
+            else {
+                panic!("expected kept projects");
+            };
+            let Some(luned::api::project::Holds::Clone(clone)) = kept.projects[0].holds.as_mut()
+            else {
+                panic!("expected clone project");
+            };
+            clone.worktrees[0].flow = Some(flow);
+        };
+
+        let mut running_host = busy_host(2, "work");
+        running_host.pull_requests.push(pr.to_api("/w/lune"));
+        set_flow(
+            &mut running_host,
+            make_flow(
+                luned::api::flow_summary::Status::Running(()),
+                "review",
+                luned::api::FlowBadgeKind::Running,
+                2,
+            ),
+        );
+        app.handle_at(Event::Daemon(Ok(running_host)), now);
+
+        let mut reviewed_host = busy_host(2, "work");
+        reviewed_host.pull_requests.push(pr.to_api("/w/lune"));
+        set_flow(
+            &mut reviewed_host,
+            make_flow(
+                luned::api::flow_summary::Status::Reviewed(()),
+                "reviewed",
+                luned::api::FlowBadgeKind::Merged,
+                3,
+            ),
+        );
+        app.handle_at(Event::Daemon(Ok(reviewed_host)), now);
+
+        assert_eq!(app.last_reviewed_worktree, Some((Machine::Local, wt_id)));
+        let notices: Vec<String> = app
+            .sidebar
+            .notices()
+            .log()
+            .map(|notice| notice.text().to_owned())
+            .collect();
+        assert!(
+            notices
+                .iter()
+                .any(|text| text.contains("findings ready (press o to open)")),
+            "expected findings ready toast: {notices:?}"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('o')))),
+            now,
+        );
+        assert!(
+            app.last_reviewed_worktree.is_none(),
+            "pressing o consumes the latest reviewed shortcut target"
+        );
+        assert!(
+            !app.pane.side().is_sidebar(),
+            "pressing o moves focus to the right pane"
+        );
+
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 88,
+                    rows: 26,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 88,
+                        rows: 26,
+                    }),
+                    found: Some(show_response::view::Found::Review(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn main() {
+-    let x = 1;
++    let x = 2;
+ }
+";
+        let diff = lune_protocol::diff::ReadDiff::new(
+            lune_protocol::said::Said::new("main".to_owned()).unwrap(),
+            lune_protocol::said::Said::new("pr-42".to_owned()).unwrap(),
+            patch.as_bytes().to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_head_oid(Some(lune_domain::flows::GitOid::parse(newer_sha).unwrap()));
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Local,
+                worktree: wt_id,
+                revision: NonZeroU64::new(1).unwrap(),
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&diff))),
+            },
+            now,
+        );
+        app.draw_at(&mut terminal, now).unwrap();
+        let bytes: Vec<u8> = written.take().into_iter().flatten().collect();
+        let screen = String::from_utf8_lossy(&bytes);
+        assert!(
+            screen.contains("1111111") && screen.contains("2222222"),
+            "diff view should explain HEAD moved past reviewed commit:\n{screen}"
+        );
     }
 }

@@ -69,8 +69,9 @@ use crate::api::{
     PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
     RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
     ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
-    ShowResponse, StartFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, WaitingRequest, WaitingResponse,
+    ShowResponse, StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -2289,6 +2290,94 @@ impl Daemon for Host {
                 harness: flow_harness,
                 review,
                 review_skills: parsed_review_skills,
+                answer,
+            })?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(FlowStateResponse {
+            flow: Some(started),
+        }))
+    }
+
+    async fn start_review_fix_flow(
+        &self,
+        request: Request<StartReviewFixFlowRequest>,
+    ) -> Result<Response<FlowStateResponse>, Status> {
+        let StartReviewFixFlowRequest {
+            on,
+            worktree,
+            harness,
+            pr_url,
+            reviewed_head_sha,
+            finding_ids,
+        } = request.into_inner();
+        let worktree_id = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let parsed_harness = match api::Harness::try_from(harness) {
+            Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
+            Ok(api::Harness::Pi) => Harness::Pi,
+            Ok(api::Harness::Antigravity) => Harness::Antigravity,
+            Ok(api::Harness::Codex) => Harness::Codex,
+            Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
+        };
+        let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
+            .map_err(|why| InvalidRequest::new(format!("pr_url: {why}")))?;
+        let reviewed_head = lune_domain::flows::GitOid::parse(&reviewed_head_sha)
+            .map_err(|why| InvalidRequest::new(format!("reviewed_head_sha: {why}")))?;
+        let parsed_ids: Vec<lune_domain::reviews::FindingId> = finding_ids
+            .iter()
+            .map(|raw| lune_domain::reviews::FindingId::parse(raw))
+            .collect::<Result<_, _>>()
+            .map_err(|why| InvalidRequest::new(format!("finding_ids: {why}")))?;
+        let fix = lune_domain::flows::ReviewFixContext::new(pr, reviewed_head, parsed_ids)
+            .map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .start_review_fix_flow(StartReviewFixFlowRequest {
+                    on: None,
+                    worktree,
+                    harness,
+                    pr_url,
+                    reviewed_head_sha,
+                    finding_ids,
+                })
+                .await;
+        }
+        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let started = blocking(move || -> Result<_, DaemonError> {
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            if !git::is_clean(&folder.dir).map_err(PreconditionFailed::new)? {
+                return Err(PreconditionFailed::new(format!(
+                    "{} has uncommitted changes; commit or stash them before running fixes",
+                    folder.dir
+                ))
+                .into());
+            }
+            let listed = links::remotes(&folder.dir).map_err(PreconditionFailed::new)?;
+            let matches_repo = listed.as_deref().is_some_and(|listed| {
+                links::first_remote(listed, |url| {
+                    links::github_repository_of(url, links::ssh_host).as_ref()
+                        == Some(fix.pr().repository())
+                })
+                .is_some()
+            });
+            if !matches_repo {
+                return Err(PreconditionFailed::new(format!(
+                    "{} has no GitHub remote for {}",
+                    folder.dir,
+                    fix.pr().repository()
+                ))
+                .into());
+            }
+            let result = flows::ask(&flows, |answer| flows::Command::StartReviewFix {
+                worktree: worktree_id,
+                folder,
+                harness: flow_harness,
+                fix,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())

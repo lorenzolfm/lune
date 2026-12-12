@@ -1,14 +1,17 @@
+use std::cmp::Reverse;
 use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    FINDINGS_FILE, FINDINGS_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
-    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, ReviewFinding, ReviewReport,
-    extract_findings_summary, preserve_edited_findings, render_findings_markdown,
+    FINDINGS_FILE, FINDINGS_INCOMING_FILE, FIX_OUTCOMES_INCOMING_FILE, FindingId, FixOutcome,
+    FixOutcomesReport, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE, REVIEW_JSON_BYTES_MAX,
+    REVIEW_JSON_FILE, REVIEW_LOCK_FILE, REVIEWS_DIR, ReviewFinding, ReviewMode, ReviewReport,
+    extract_findings_summary, pr_reviews_dir, preserve_edited_findings, render_findings_markdown,
 };
 use lune_protocol::github::GitHubPullPage;
 
@@ -16,8 +19,12 @@ use super::store;
 
 const LOCK_RETRIES_MAX: usize = 200;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(10);
+const SAVED_REVIEWS_MAX: usize = 512;
+const DIR_ENTRIES_SCAN_MAX: usize = 1024;
 
 const _: () = assert!(LOCK_RETRIES_MAX > 0);
+const _: () = assert!(SAVED_REVIEWS_MAX > 0);
+const _: () = assert!(DIR_ENTRIES_SCAN_MAX > 0);
 
 struct ReviewLock(File);
 
@@ -193,14 +200,170 @@ pub fn update_review_dir(
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedReviewCounts {
+    pub total: usize,
+    pub picked: usize,
+    pub fixed: usize,
+    pub posted: usize,
+}
+
+impl SavedReviewCounts {
+    #[must_use]
+    pub fn of(report: &ReviewReport) -> SavedReviewCounts {
+        let mut counts = SavedReviewCounts {
+            total: report.findings().len(),
+            ..SavedReviewCounts::default()
+        };
+        for finding in report.findings() {
+            if finding.is_picked() {
+                counts.picked += 1;
+            }
+            if finding.is_fixed() {
+                counts.fixed += 1;
+            }
+            if finding.is_posted() {
+                counts.posted += 1;
+            }
+        }
+        counts
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedReview {
+    pub pr: GitHubPullPage,
+    pub head_sha: GitOid,
+    pub dir: PathBuf,
+    pub mode: ReviewMode,
+    pub summary: Option<String>,
+    pub modified: SystemTime,
+    pub counts: SavedReviewCounts,
+}
+
+pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
+    let root = state_dir.join(REVIEWS_DIR);
+    let mut found = Vec::new();
+    for (owner_name, owner_dir) in read_real_subdirs(&root)? {
+        for (repo_name, repo_dir) in read_real_subdirs(&owner_dir)? {
+            for (pr_name, pr_dir) in read_real_subdirs(&repo_dir)? {
+                let Ok(number) = pr_name.parse::<NonZeroU64>() else {
+                    continue;
+                };
+                let pr_url = format!("https://github.com/{owner_name}/{repo_name}/pull/{number}");
+                let Ok(pr) = GitHubPullPage::parse(&pr_url) else {
+                    continue;
+                };
+                collect_pull_reviews(&pr_dir, &pr, &mut found)?;
+                if found.len() >= SAVED_REVIEWS_MAX {
+                    break;
+                }
+            }
+            if found.len() >= SAVED_REVIEWS_MAX {
+                break;
+            }
+        }
+        if found.len() >= SAVED_REVIEWS_MAX {
+            break;
+        }
+    }
+    sort_saved_reviews(&mut found);
+    Ok(found)
+}
+
+pub fn latest_review_for_pull(
+    state_dir: &Path,
+    pr: &GitHubPullPage,
+) -> Result<Option<SavedReview>, String> {
+    let pr_dir = pr_reviews_dir(state_dir, pr)?;
+    let mut found = Vec::new();
+    collect_pull_reviews(&pr_dir, pr, &mut found)?;
+    sort_saved_reviews(&mut found);
+    Ok(found.into_iter().next())
+}
+
+fn sort_saved_reviews(reviews: &mut [SavedReview]) {
+    reviews.sort_by(|left, right| {
+        Reverse(left.modified)
+            .cmp(&Reverse(right.modified))
+            .then_with(|| left.pr.url().cmp(right.pr.url()))
+            .then_with(|| left.head_sha.as_str().cmp(right.head_sha.as_str()))
+    });
+}
+
+fn collect_pull_reviews(
+    pr_dir: &Path,
+    pr: &GitHubPullPage,
+    out: &mut Vec<SavedReview>,
+) -> Result<(), String> {
+    for (sha_name, sha_dir) in read_real_subdirs(pr_dir)? {
+        if out.len() >= SAVED_REVIEWS_MAX {
+            break;
+        }
+        let Ok(head_sha) = GitOid::parse(&sha_name) else {
+            continue;
+        };
+        let json_path = sha_dir.join(REVIEW_JSON_FILE);
+        let modified = match fs::symlink_metadata(&json_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+            }
+            Ok(_) | Err(_) => continue,
+        };
+        let LoadReviewOutcome::Loaded { report, pr_summary } = load_review_dir(&sha_dir, &head_sha)
+        else {
+            continue;
+        };
+        out.push(SavedReview {
+            pr: pr.clone(),
+            head_sha,
+            dir: sha_dir,
+            mode: report.mode(),
+            summary: pr_summary.or_else(|| report.summary_str().map(str::to_owned)),
+            modified,
+            counts: SavedReviewCounts::of(&report),
+        });
+    }
+    Ok(())
+}
+
+fn read_real_subdirs(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(Vec::new()),
+        Ok(meta) if !meta.file_type().is_dir() => return Ok(Vec::new()),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{}: {error}", dir.display())),
+    }
+    let entries = fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let mut subdirs = Vec::new();
+    for entry in entries.take(DIR_ENTRIES_SCAN_MAX) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        subdirs.push((name, entry.path()));
+    }
+    Ok(subdirs)
+}
+
 pub fn commit_triage_staging(dir: &Path, expected_head: &GitOid) -> Result<(), String> {
-    commit_triage_staging_for_pull(dir, None, expected_head)
+    commit_triage_staging_for_pull(dir, None, expected_head, ReviewMode::OthersPr)
 }
 
 pub fn commit_triage_staging_for_pull(
     dir: &Path,
     page: Option<&GitHubPullPage>,
     expected_head: &GitOid,
+    mode: ReviewMode,
 ) -> Result<(), String> {
     let _lock = ReviewLock::acquire_exclusive(dir)?;
     let staged_findings_path = dir.join(FINDINGS_INCOMING_FILE);
@@ -225,6 +388,7 @@ pub fn commit_triage_staging_for_pull(
     let staged_raw = store::read_bounded(&staged_json_path, REVIEW_JSON_BYTES_MAX)?
         .ok_or_else(|| format!("{REVIEW_INCOMING_JSON_FILE} was not written"))?;
     let mut incoming = ReviewReport::parse(&staged_raw)?;
+    incoming.set_mode(mode)?;
     if let Some(pr) = page {
         incoming.validate_for_pull(pr, expected_head)?;
     } else {
@@ -261,6 +425,7 @@ pub fn commit_triage_staging_for_pull(
             None
         };
     incoming.validate_incoming_posted_urls(previous.as_ref())?;
+    incoming.validate_incoming_fix_outcomes(previous.as_ref())?;
 
     let override_markdown = if let Some(previous) = &previous {
         let preserved = preserve_edited_findings(previous, &mut incoming)?;
@@ -282,6 +447,36 @@ pub fn commit_triage_staging_for_pull(
     remove_if_present(&staged_json_path)?;
     remove_if_present(&staged_findings_path)?;
     Ok(())
+}
+
+pub fn commit_fix_outcomes(
+    dir: &Path,
+    expected_head: &GitOid,
+    expected_ids: &[FindingId],
+    verify_sha: impl Fn(&GitOid) -> Result<(), String>,
+) -> Result<ReviewReport, String> {
+    let _lock = ReviewLock::acquire_exclusive(dir)?;
+    let staged_path = dir.join(FIX_OUTCOMES_INCOMING_FILE);
+    let staged_raw = store::read_bounded(&staged_path, REVIEW_JSON_BYTES_MAX)?
+        .ok_or_else(|| format!("{FIX_OUTCOMES_INCOMING_FILE} was not written"))?;
+    let outcomes = FixOutcomesReport::parse(&staged_raw)?;
+    for entry in outcomes.outcomes() {
+        if let FixOutcome::Fixed { sha } = &entry.outcome {
+            verify_sha(sha)?;
+        }
+    }
+    let (mut report, pr_summary) = match load_review_dir_locked(dir, expected_head) {
+        LoadReviewOutcome::Loaded { report, pr_summary } => (report, pr_summary),
+        LoadReviewOutcome::Absent => {
+            return Err(format!("{REVIEW_JSON_FILE} no longer exists"));
+        }
+        LoadReviewOutcome::Failed(why) => return Err(why),
+    };
+    report.apply_fix_outcomes(&outcomes, expected_ids)?;
+    report.bump_revision()?;
+    write_review_pair_locked(dir, &report, pr_summary.as_deref(), None)?;
+    remove_if_present(&staged_path)?;
+    Ok(report)
 }
 
 pub fn save_review_dir(
@@ -340,7 +535,7 @@ fn remove_if_present(path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use lune_domain::reviews::{FindingId, FindingTag};
+    use lune_domain::reviews::FindingId;
 
     use super::*;
 
@@ -424,9 +619,8 @@ mod tests {
             Some("hand-edited draft")
         );
 
-        let f1_tag = FindingTag::FollowUp;
         let _ = update_review_dir(dir.path(), &head, 0, |report| {
-            report.set_finding_tag(&f1, f1_tag, Some("concurrent tui edit"))
+            report.edit_finding_draft(&f1, "concurrent tui edit")
         })
         .unwrap();
 
@@ -447,10 +641,6 @@ mod tests {
             panic!("committed triage should load");
         };
         assert_eq!(final_report.revision(), 2);
-        assert_eq!(
-            final_report.finding(&f1).unwrap().tag(),
-            FindingTag::FollowUp
-        );
         assert_eq!(
             final_report.finding(&f1).unwrap().body_str(),
             Some("concurrent tui edit")
@@ -493,5 +683,135 @@ mod tests {
         )
         .unwrap();
         assert!(commit_triage_staging(dir.path(), &head).is_err());
+    }
+
+    #[test]
+    fn list_reviews_and_latest_review_for_pull_sort_newest_first_and_skip_invalid() {
+        let state = tempfile::tempdir().unwrap();
+        let pr_a = GitHubPullPage::parse("https://github.com/acme/widget/pull/10").unwrap();
+        let pr_b = GitHubPullPage::parse("https://github.com/acme/widget/pull/20").unwrap();
+        let sha_old = GitOid::parse(&"1".repeat(40)).unwrap();
+        let sha_new = GitOid::parse(&"2".repeat(40)).unwrap();
+        let sha_b = GitOid::parse(&"3".repeat(40)).unwrap();
+
+        let dir_old = lune_domain::reviews::review_dir(state.path(), &pr_a, &sha_old).unwrap();
+        let dir_new = lune_domain::reviews::review_dir(state.path(), &pr_a, &sha_new).unwrap();
+        let dir_b = lune_domain::reviews::review_dir(state.path(), &pr_b, &sha_b).unwrap();
+
+        let report_old = ReviewReport::parse(&sample_json(&sha_old, "old draft", false)).unwrap();
+        let report_new = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{sha_new}","mode":"own-pr","summary":"Newest","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}]}}"#
+        ))
+        .unwrap();
+        let report_b = ReviewReport::parse(&sample_json(&sha_b, "other pr", false)).unwrap();
+
+        save_review_dir(&dir_old, &report_old, Some("Old")).unwrap();
+        save_review_dir(&dir_new, &report_new, Some("Newest")).unwrap();
+        save_review_dir(&dir_b, &report_b, Some("Other")).unwrap();
+
+        let broken_dir = pr_reviews_dir(state.path(), &pr_a)
+            .unwrap()
+            .join("not-a-sha");
+        fs::create_dir_all(&broken_dir).unwrap();
+        fs::write(broken_dir.join(REVIEW_JSON_FILE), "{ broken").unwrap();
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(dir_old.join(REVIEW_JSON_FILE))
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(dir_b.join(REVIEW_JSON_FILE))
+            .unwrap()
+            .set_modified(base + Duration::from_secs(60))
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(dir_new.join(REVIEW_JSON_FILE))
+            .unwrap()
+            .set_modified(base + Duration::from_secs(120))
+            .unwrap();
+
+        let all = list_reviews(state.path()).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].pr, pr_a);
+        assert_eq!(all[0].head_sha, sha_new);
+        assert_eq!(all[0].mode, ReviewMode::OwnPr);
+        assert_eq!(all[0].counts.picked, 1);
+        assert_eq!(all[1].pr, pr_b);
+        assert_eq!(all[2].pr, pr_a);
+        assert_eq!(all[2].head_sha, sha_old);
+
+        let latest = latest_review_for_pull(state.path(), &pr_a)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.head_sha, sha_new);
+        assert_eq!(latest.dir, dir_new);
+    }
+
+    #[test]
+    fn commit_fix_outcomes_applies_verified_commits_and_rejects_invalid_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let fix_sha = GitOid::parse(&"f".repeat(40)).unwrap();
+        let report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Own PR","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"fix","skill":"illegal-states","path":"src/lib.rs","line":9,"side":"RIGHT","summary":"validate input","body":"reject zero"}}
+            ]}}"#
+        ))
+        .unwrap();
+        save_review_dir(dir.path(), &report, Some("Own PR")).unwrap();
+
+        let f1 = FindingId::parse("f1").unwrap();
+        let f2 = FindingId::parse("f2").unwrap();
+        let requested = vec![f1.clone(), f2.clone()];
+
+        fs::write(
+            dir.path().join(FIX_OUTCOMES_INCOMING_FILE),
+            format!(r#"{{"outcomes":[{{"id":"f1","status":"fixed","sha":"{fix_sha}"}}]}}"#),
+        )
+        .unwrap();
+        assert!(commit_fix_outcomes(dir.path(), &head, &requested, |_| Ok(())).is_err());
+
+        fs::write(
+            dir.path().join(FIX_OUTCOMES_INCOMING_FILE),
+            format!(
+                r#"{{"outcomes":[{{"id":"f1","status":"fixed","sha":"{fix_sha}"}},{{"id":"f2","status":"not-fixed","reason":"needs API decision"}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(
+            commit_fix_outcomes(dir.path(), &head, &requested, |_| {
+                Err("missing commit".to_owned())
+            })
+            .is_err()
+        );
+
+        let updated = commit_fix_outcomes(dir.path(), &head, &requested, |sha| {
+            if sha == &fix_sha {
+                Ok(())
+            } else {
+                Err("unknown sha".to_owned())
+            }
+        })
+        .unwrap();
+        assert_eq!(updated.revision(), 1);
+        assert_eq!(updated.finding(&f1).unwrap().fixed_sha(), Some(&fix_sha));
+        assert_eq!(
+            updated
+                .finding(&f2)
+                .unwrap()
+                .not_fixed_reason()
+                .map(lune_domain::reviews::FindingSummary::as_str),
+            Some("needs API decision")
+        );
+        assert!(!dir.path().join(FIX_OUTCOMES_INCOMING_FILE).exists());
+        let markdown = fs::read_to_string(dir.path().join(FINDINGS_FILE)).unwrap();
+        assert!(markdown.contains(&fix_sha.as_str()[..7]), "{markdown}");
+        assert!(markdown.contains("needs API decision"), "{markdown}");
     }
 }
