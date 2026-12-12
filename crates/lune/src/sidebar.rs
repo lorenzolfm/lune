@@ -2778,6 +2778,14 @@ pub enum Asked {
         page: lune_protocol::github::GitHubPullPage,
         dir: Dir,
     },
+    OpenFindings {
+        on: Machine,
+        worktree: WorktreeId,
+    },
+    OpenFindingsShortcut {
+        fallback: Option<(Machine, WorktreeId)>,
+    },
+    PastReviews,
     Ssh(Destination),
     Forget(Destination),
     Move {
@@ -7781,6 +7789,11 @@ impl SidebarState {
                         return Asked::DiffPanel { on, worktree };
                     }
                 }
+                Some(Top::Command(Command::OpenFindings)) => {
+                    return Asked::OpenFindingsShortcut {
+                        fallback: self.lit_worktree_target(),
+                    };
+                }
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
                 Some(Top::Shift(_)) | None => {}
             },
@@ -9117,6 +9130,8 @@ impl SidebarState {
                 worktree,
                 view,
             },
+            Done::OpenFindings { on, worktree } => Asked::OpenFindings { on, worktree },
+            Done::PastReviews => Asked::PastReviews,
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
             Done::Arrange {
@@ -11537,10 +11552,9 @@ fn build_view_status(
     let focused = focused?;
     match focused {
         FocusedView::Welcome => Some(statusbar::ViewInfo::plain("welcome".to_owned())),
-        FocusedView::Review { title } => Some(statusbar::ViewInfo::labeled(
-            Some(icons::GIT),
-            title.clone(),
-        )),
+        FocusedView::Review { title } | FocusedView::Findings { title } => Some(
+            statusbar::ViewInfo::labeled(Some(icons::GIT), title.clone()),
+        ),
         FocusedView::Sleeping { id, harness } => {
             let sleeping = worktree?.sleeping().find(|term| term.id == *id);
             let label =
@@ -12110,7 +12124,7 @@ fn machine_label(name: &str, shown: &str) -> String {
 const fn non_terminal_icon(kind: NonTerminalKind) -> Option<&'static str> {
     match kind {
         NonTerminalKind::Welcome => None,
-        NonTerminalKind::Review => Some(icons::GIT),
+        NonTerminalKind::Review | NonTerminalKind::Findings => Some(icons::GIT),
     }
 }
 
@@ -18657,7 +18671,7 @@ mod tests {
         let now = moment(160_000);
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
-        for key in ['m', 'o', 'y', 'n', 'f', 'c', 'b', 'r', 't', 'w', 'p'] {
+        for key in ['m', 'y', 'n', 'f', 'c', 'b', 'r', 't', 'w', 'p'] {
             assert_eq!(
                 sidebar.key(&char(key), now),
                 Asked::Nothing,
@@ -18666,6 +18680,10 @@ mod tests {
             assert_eq!(sidebar.holding(), Holding::Nothing, "bare {key:?}");
             assert!(sidebar.open().is_none(), "bare {key:?} opens no menu");
         }
+        assert!(matches!(
+            sidebar.key(&char('o'), now),
+            Asked::OpenFindingsShortcut { fallback: Some(_) }
+        ));
     }
 
     #[test]

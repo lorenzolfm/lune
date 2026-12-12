@@ -151,6 +151,7 @@ pub struct Worktree {
 pub enum NonTerminalKind {
     Welcome,
     Review,
+    Findings,
 }
 
 impl NonTerminalKind {
@@ -159,6 +160,7 @@ impl NonTerminalKind {
         match self {
             NonTerminalKind::Welcome => "Welcome",
             NonTerminalKind::Review => "Diff",
+            NonTerminalKind::Findings => "Findings",
         }
     }
 }
@@ -584,6 +586,10 @@ fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, Strin
                 Some(api::listed_view::Kind::Review(())) => View::NonTerminal {
                     id,
                     kind: NonTerminalKind::Review,
+                },
+                Some(api::listed_view::Kind::Findings(())) => View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Findings,
                 },
                 None => {
                     return Err(format!("view {id} of worktree {named} says no view kind"));
@@ -1559,6 +1565,10 @@ mod tests {
                     id,
                     kind: NonTerminalKind::Welcome,
                 } => (id.get(), "welcome"),
+                View::NonTerminal {
+                    id,
+                    kind: NonTerminalKind::Findings,
+                } => (id.get(), "findings"),
             })
             .collect();
         assert_eq!(

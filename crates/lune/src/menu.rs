@@ -251,10 +251,10 @@ pub(crate) const VISUAL_KEYS: [(Label, &str); 17] = [
 
 pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::two(')', '('), "Next, previous finding"),
-    (Label::char('F'), "Findings list"),
-    (Label::char('i'), "Edit finding draft (multi-line)"),
-    (Label::char('t'), "Change finding tag"),
-    (Label::char('x'), "Toggle skip finding"),
+    (Label::char('F'), "Findings view"),
+    (Label::char('i'), "Edit note / draft (multi-line)"),
+    (Label::char('x'), "Pick / unpick finding"),
+    (Label::char('a'), "Act on picked (fix / post)"),
     (Label::two(']', '['), "Next, previous hunk"),
     (Label::two('}', '{'), "Next, previous file"),
     (Label::char('s'), "Toggle split / unified"),
@@ -1826,6 +1826,8 @@ impl Chain {
             | Offer::WakeView(_)
             | Offer::NewWelcome(..)
             | Offer::NewReview(..)
+            | Offer::OpenFindings(..)
+            | Offer::PastReviews
             | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
             | Offer::Arrange(..)
@@ -2180,6 +2182,8 @@ enum Offer<'t> {
     WakeView(ViewId),
     NewWelcome(WorktreeId, Option<ViewKey>),
     NewReview(WorktreeId, Option<ViewKey>),
+    OpenFindings(WorktreeId),
+    PastReviews,
     ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
@@ -2690,14 +2694,22 @@ impl Context {
                 let (page, dir) = self.open_pull_target()?;
                 Offer::AckPull(page, dir)
             }
-            Action::ReviewFindings => match self.review_findings {
-                ReviewFindingsContext::SummaryOnly
-                | ReviewFindingsContext::Findings
-                | ReviewFindingsContext::OnFinding => {
-                    Offer::ReviewCommand(ReviewCommand::FindingsList)
+            Action::ReviewFindings => match &self.focus {
+                Focus::View { worktree, .. }
+                | Focus::Worktree { worktree, .. }
+                | Focus::Sleeping { worktree, .. }
+                | Focus::NonTerminal { worktree, .. } => {
+                    Offer::OpenFindings(worktree.place.worktree)
                 }
-                ReviewFindingsContext::None => return None,
+                Focus::Machine | Focus::Project(_) => return None,
             },
+            Action::PastReviews => {
+                if self.machine == Machine::Local {
+                    Offer::PastReviews
+                } else {
+                    return None;
+                }
+            }
             Action::ReviewNextFinding => match self.review_findings {
                 ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
                     Offer::ReviewCommand(ReviewCommand::NextFinding)
@@ -2716,17 +2728,17 @@ impl Context {
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewTagFinding => match self.review_findings {
-                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::ChangeTag),
+            Action::ReviewPickFinding => match self.review_findings {
+                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::TogglePick),
                 ReviewFindingsContext::None
                 | ReviewFindingsContext::SummaryOnly
                 | ReviewFindingsContext::Findings => return None,
             },
-            Action::ReviewSkipFinding => match self.review_findings {
-                ReviewFindingsContext::OnFinding => Offer::ReviewCommand(ReviewCommand::ToggleSkip),
-                ReviewFindingsContext::None
-                | ReviewFindingsContext::SummaryOnly
-                | ReviewFindingsContext::Findings => return None,
+            Action::ReviewActOnFindings => match self.review_findings {
+                ReviewFindingsContext::Findings | ReviewFindingsContext::OnFinding => {
+                    Offer::ReviewCommand(ReviewCommand::ActOnPicked)
+                }
+                ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
@@ -3430,6 +3442,11 @@ pub enum Done {
         worktree: WorktreeId,
         view: Option<ViewKey>,
     },
+    OpenFindings {
+        on: Machine,
+        worktree: WorktreeId,
+    },
+    PastReviews,
     ReviewCommand(ReviewCommand),
     DiffPanel {
         on: Machine,
@@ -3956,6 +3973,11 @@ impl InteractiveMenu {
                 worktree,
                 view,
             }),
+            Offer::OpenFindings(worktree) => InteractiveDid::Closed(Done::OpenFindings {
+                on: context.machine().clone(),
+                worktree,
+            }),
+            Offer::PastReviews => InteractiveDid::Closed(Done::PastReviews),
             Offer::ReviewCommand(command) => InteractiveDid::Closed(Done::ReviewCommand(command)),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
@@ -7079,7 +7101,7 @@ mod tests {
         assert_eq!(Top::of('v'), Some(Top::Command(Command::Reorder)));
         assert_eq!(Top::of('?'), Some(Top::AllKeys));
         assert_eq!(Top::of('q'), Some(Top::Command(Command::Quit)));
-        assert_eq!(Top::of('o'), None);
+        assert_eq!(Top::of('o'), Some(Top::Command(Command::OpenFindings)));
         assert_eq!(Top::of('y'), None);
         assert_eq!(Top::of('V'), None);
         assert_eq!(Top::of('i'), Some(Top::Insert));
@@ -10481,32 +10503,37 @@ mod tests {
             "AllKeys names finding navigation:\n{text}"
         );
         assert!(
-            text.contains("Findings list"),
-            "AllKeys names findings list:\n{text}"
+            text.contains("Findings view"),
+            "AllKeys names findings view:\n{text}"
         );
         assert!(
-            text.contains("Edit finding draft"),
+            text.contains("Edit note / draft"),
             "AllKeys names draft editing:\n{text}"
         );
         assert!(
-            text.contains("Change finding tag"),
-            "AllKeys names tag changes:\n{text}"
+            text.contains("Pick / unpick finding"),
+            "AllKeys names pick toggle:\n{text}"
         );
         assert!(
-            text.contains("Toggle skip finding"),
-            "AllKeys names skip toggle:\n{text}"
+            text.contains("Act on picked"),
+            "AllKeys names act on picked:\n{text}"
         );
         assert!(
             text.contains("r f") && text.contains("Review: Findings"),
             "AllKeys lists Space r f:\n{text}"
         );
         assert!(
-            text.contains("r e") && text.contains("Review: Edit draft"),
+            text.contains("r h") && text.contains("Review: Past reviews"),
+            "AllKeys lists Space r h:\n{text}"
+        );
+        assert!(
+            text.contains("r e") && text.contains("Review: Edit note / draft"),
             "AllKeys lists Space r e:\n{text}"
         );
 
         let no_findings = worktree_on(Machine::Local);
-        assert!(!no_findings.fits(Action::ReviewFindings));
+        assert!(no_findings.fits(Action::ReviewFindings));
+        assert!(no_findings.fits(Action::PastReviews));
         assert!(!no_findings.fits(Action::ReviewEditFinding));
 
         let summary_only =
@@ -10515,22 +10542,22 @@ mod tests {
         assert!(!summary_only.fits(Action::ReviewNextFinding));
         assert!(!summary_only.fits(Action::ReviewPrevFinding));
         assert!(!summary_only.fits(Action::ReviewEditFinding));
-        assert!(!summary_only.fits(Action::ReviewTagFinding));
-        assert!(!summary_only.fits(Action::ReviewSkipFinding));
+        assert!(!summary_only.fits(Action::ReviewPickFinding));
+        assert!(!summary_only.fits(Action::ReviewActOnFindings));
 
         let with_list_only =
             worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::Findings);
         assert!(with_list_only.fits(Action::ReviewFindings));
         assert!(with_list_only.fits(Action::ReviewNextFinding));
         assert!(with_list_only.fits(Action::ReviewPrevFinding));
+        assert!(with_list_only.fits(Action::ReviewActOnFindings));
         assert!(!with_list_only.fits(Action::ReviewEditFinding));
-        assert!(!with_list_only.fits(Action::ReviewTagFinding));
-        assert!(!with_list_only.fits(Action::ReviewSkipFinding));
+        assert!(!with_list_only.fits(Action::ReviewPickFinding));
 
         let on_finding =
             worktree_on(Machine::Local).with_review_findings(ReviewFindingsContext::OnFinding);
         assert!(on_finding.fits(Action::ReviewEditFinding));
-        assert!(on_finding.fits(Action::ReviewTagFinding));
-        assert!(on_finding.fits(Action::ReviewSkipFinding));
+        assert!(on_finding.fits(Action::ReviewPickFinding));
+        assert!(on_finding.fits(Action::ReviewActOnFindings));
     }
 }

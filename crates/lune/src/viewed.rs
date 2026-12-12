@@ -47,6 +47,9 @@ use crate::review::{
     self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewFindingsContext, ReviewPane,
     RibbonOverlay,
 };
+use crate::review_findings::{
+    self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason,
+};
 use crate::sidebar::colour_of;
 use crate::visual::{
     self, BorderBounds, BorderStatus, CACHED_PAGES_MAX, FlashOutcome, Motion, MoveOutcome,
@@ -137,6 +140,9 @@ pub enum FocusedView {
     },
     Welcome,
     Review {
+        title: String,
+    },
+    Findings {
         title: String,
     },
 }
@@ -464,6 +470,7 @@ struct Layout {
     awaiting: Option<WaitingFor>,
     screens: BTreeMap<TerminalKey, Screen>,
     reviews: BTreeMap<ViewId, ReviewPane>,
+    findings: BTreeMap<ViewId, FindingsPane>,
     pointer: Pointer,
     visual: Option<VisualSession>,
     worktree_tabs: Option<WorktreeTabs>,
@@ -479,6 +486,7 @@ pub enum FocusedKind {
     AwaitingNonTerminal,
     Welcome,
     Review { searching: bool },
+    Findings { capturing: bool },
     Sleeping,
     Unlaid,
 }
@@ -692,6 +700,7 @@ impl Layout {
             awaiting: None,
             screens: BTreeMap::new(),
             reviews: BTreeMap::new(),
+            findings: BTreeMap::new(),
             pointer: Pointer::Free,
             visual: None,
             worktree_tabs: None,
@@ -735,8 +744,20 @@ impl Layout {
                 .is_some_and(|view| view.found == Found::Review)
     }
 
+    fn showing_findings(&self) -> bool {
+        self.awaiting.is_none()
+            && self
+                .laid()
+                .and_then(Laid::focused)
+                .is_some_and(|view| view.found == Found::Findings)
+    }
+
     fn has_review(&self) -> bool {
         !self.reviews.is_empty()
+    }
+
+    fn has_findings(&self) -> bool {
+        !self.findings.is_empty()
     }
 
     fn review_needs_load(&self) -> bool {
@@ -744,7 +765,10 @@ impl Layout {
     }
 
     fn review_searching(&self) -> bool {
-        matches!(self.focused_kind(), FocusedKind::Review { searching: true })
+        matches!(
+            self.focused_kind(),
+            FocusedKind::Review { searching: true } | FocusedKind::Findings { capturing: true }
+        )
     }
 
     fn focused_kind(&self) -> FocusedKind {
@@ -768,15 +792,23 @@ impl Layout {
                     .get(&view.id)
                     .is_some_and(ReviewPane::is_capturing_keys),
             },
+            Found::Findings => FocusedKind::Findings {
+                capturing: self
+                    .findings
+                    .get(&view.id)
+                    .is_some_and(FindingsPane::is_capturing_keys),
+            },
         }
     }
 
     fn closes(&mut self, key: &KeyEvent, input: u64) -> Option<ViewId> {
         assert!(
-            self.welcomes() || self.reviews(),
-            "only a welcome or review view is closed by its keys"
+            self.welcomes() || self.reviews() || self.showing_findings(),
+            "only a welcome, review, or findings view is closed by its keys"
         );
-        let focused = self.focused().expect("a welcome or review view is focused");
+        let focused = self
+            .focused()
+            .expect("a welcome, review, or findings view is focused");
         let closing = std::mem::replace(&mut self.closing, Closing::Unarmed);
         let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if !pressed || key.code != KeyCode::Char(CLOSE) {
@@ -833,7 +865,8 @@ impl Layout {
             | Found::Looking
             | Found::Sleeping { .. }
             | Found::Welcome
-            | Found::Review => None,
+            | Found::Review
+            | Found::Findings => None,
         }
     }
 
@@ -862,7 +895,8 @@ impl Layout {
             | Found::Lost
             | Found::Sleeping { .. }
             | Found::Welcome
-            | Found::Review => Typing::Never,
+            | Found::Review
+            | Found::Findings => Typing::Never,
         }
     }
 
@@ -1079,6 +1113,15 @@ impl Layout {
         self.reviews.retain(|id, _| review_ids.contains(id));
         for id in review_ids {
             self.reviews.entry(id).or_insert_with(ReviewPane::loading);
+        }
+        let findings_ids: BTreeSet<ViewId> = laid
+            .views()
+            .filter(|view| view.found == Found::Findings)
+            .map(|view| view.id)
+            .collect();
+        self.findings.retain(|id, _| findings_ids.contains(id));
+        for id in findings_ids {
+            self.findings.entry(id).or_insert_with(FindingsPane::empty);
         }
         self.laid = Some(laid);
         let wanted = self.wanted();
@@ -1372,6 +1415,16 @@ impl Layout {
                         .get(&view.id)
                         .map_or_else(|| review::TAB.to_owned(), ReviewPane::tab_label)
                 }),
+            Found::Findings => self
+                .titles
+                .get(&view.id)
+                .filter(|it| !it.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    self.findings
+                        .get(&view.id)
+                        .map_or_else(|| review_findings::TAB.to_owned(), FindingsPane::tab_label)
+                }),
             Found::Key { .. } | Found::Lost | Found::Looking => self
                 .titles
                 .get(&view.id)
@@ -1628,6 +1681,17 @@ impl Layout {
                             .get(&view_id)
                             .map_or_else(|| review::TAB.to_owned(), ReviewPane::tab_label)
                     }),
+                Found::Findings => self
+                    .titles
+                    .get(&view_id)
+                    .filter(|t| !t.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        self.findings.get(&view_id).map_or_else(
+                            || review_findings::TAB.to_owned(),
+                            FindingsPane::tab_label,
+                        )
+                    }),
                 _ => self.titles.get(&view_id).cloned().unwrap_or_default(),
             };
             let title = if tabs.is_empty() { titled.as_str() } else { "" };
@@ -1711,6 +1775,12 @@ impl Layout {
                         && let Some(overlay) = pane.draw(buffer, seen, mine, kitty)
                     {
                         overlays.push(overlay);
+                    }
+                    continue;
+                }
+                Found::Findings => {
+                    if let Some(pane) = self.findings.get_mut(&view_id) {
+                        pane.draw(buffer, seen);
                     }
                     continue;
                 }
@@ -2240,8 +2310,16 @@ impl Viewed {
         self.layout.reviews()
     }
 
+    pub fn showing_findings(&self) -> bool {
+        self.layout.showing_findings()
+    }
+
     pub fn has_review(&self) -> bool {
         self.layout.has_review()
+    }
+
+    pub fn has_findings(&self) -> bool {
+        self.layout.has_findings()
     }
 
     pub fn review_needs_load(&self) -> bool {
@@ -2279,11 +2357,53 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn clear_review_findings(&mut self) -> bool {
+    pub fn set_review_findings_unavailable(&mut self, reason: &FindingsUnavailableReason) -> bool {
         assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         let mut dirty = false;
         for pane in self.layout.reviews.values_mut() {
-            dirty |= pane.clear_findings();
+            dirty |= pane.set_findings_unavailable(reason.clone());
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn sync_findings_panes(&mut self, target: &FindingsSyncTarget, force: bool) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.sync(target.clone(), force);
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn pin_findings_pane(
+        &mut self,
+        pr: &lune_protocol::github::GitHubPullPage,
+        dir: &std::path::Path,
+        head_sha: &lune_domain::flows::GitOid,
+        worktree_head: Option<&lune_domain::flows::GitOid>,
+    ) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.pin_saved(pr.clone(), dir, head_sha, worktree_head.cloned());
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn select_finding_in_findings(&mut self, id: &lune_domain::reviews::FindingId) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.select_finding(id);
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn jump_review_to_finding(&mut self, id: &lune_domain::reviews::FindingId) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.reviews.values_mut() {
+            dirty |= pane.jump_to_finding_id(id);
         }
         dirty
     }
@@ -2293,10 +2413,13 @@ impl Viewed {
         let Some(view) = self.layout.focused() else {
             return ReviewFindingsContext::None;
         };
-        self.layout
-            .reviews
-            .get(&view)
-            .map_or(ReviewFindingsContext::None, ReviewPane::findings_context)
+        if let Some(pane) = self.layout.reviews.get(&view) {
+            return pane.findings_context();
+        }
+        if let Some(pane) = self.layout.findings.get(&view) {
+            return pane.findings_context();
+        }
+        ReviewFindingsContext::None
     }
 
     #[must_use]
@@ -2304,6 +2427,32 @@ impl Viewed {
         let Some(view) = self.layout.focused() else {
             return ReviewAction::None;
         };
+        if let Some(pane) = self.layout.findings.get_mut(&view) {
+            return match pane.run_command(command) {
+                FindingsAction::None | FindingsAction::Redraw => ReviewAction::None,
+                FindingsAction::Mutated => ReviewAction::FindingsMutated,
+                FindingsAction::Notice(message) => ReviewAction::Notice(message),
+                FindingsAction::JumpToDiff {
+                    finding_id,
+                    pr,
+                    head_sha,
+                } => ReviewAction::JumpToDiff {
+                    finding_id,
+                    pr,
+                    head_sha,
+                },
+                FindingsAction::StartFix {
+                    pr,
+                    reviewed_head,
+                    finding_ids,
+                } => ReviewAction::StartFix {
+                    pr: Some(pr),
+                    reviewed_head,
+                    finding_ids,
+                },
+                FindingsAction::PostComments { pr } => ReviewAction::PostComments { pr: Some(pr) },
+            };
+        }
         let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
             Some(pane) => {
                 let before = pane.findings_revision();
@@ -2367,6 +2516,12 @@ impl Viewed {
             Found::Welcome => FocusedView::Welcome,
             Found::Review => FocusedView::Review {
                 title: self.layout.view_title(view),
+            },
+            Found::Findings => FocusedView::Findings {
+                title: self.layout.findings.get(&view.id).map_or_else(
+                    || review_findings::TAB.to_owned(),
+                    FindingsPane::status_title,
+                ),
             },
         })
     }
@@ -2621,7 +2776,9 @@ impl Viewed {
         }
         let wait_kind = match &asked {
             FocusAsked::Step { step, .. } => WaitKind::Step(*step),
-            FocusAsked::Welcome | FocusAsked::Review => WaitKind::NonTerminal,
+            FocusAsked::Welcome | FocusAsked::Review | FocusAsked::Findings => {
+                WaitKind::NonTerminal
+            }
             FocusAsked::Go(_)
             | FocusAsked::Tab(_)
             | FocusAsked::Open { .. }
@@ -2707,6 +2864,24 @@ impl Viewed {
     pub fn review(&mut self) {
         self.mark_opening();
         self.ask_focus(FocusAsked::Review);
+    }
+
+    pub fn open_or_focus_review(&mut self) {
+        let existing = self
+            .layout
+            .laid()
+            .and_then(|laid| laid.views().find(|view| view.found == Found::Review))
+            .map(|view| view.id);
+        if let Some(view) = existing {
+            self.focus_view(view);
+        } else {
+            self.review();
+        }
+    }
+
+    pub fn findings(&mut self) {
+        self.mark_opening();
+        self.ask_focus(FocusAsked::Findings);
     }
 
     #[must_use]
@@ -2835,6 +3010,61 @@ impl Viewed {
             }
             return (plain, ReviewAction::None);
         }
+        if self.layout.showing_findings() {
+            let Some(view) = self.layout.focused() else {
+                return (plain, ReviewAction::None);
+            };
+            let capturing = self
+                .layout
+                .findings
+                .get(&view)
+                .is_some_and(FindingsPane::is_capturing_keys);
+            if capturing {
+                self.layout.disarm_close();
+            } else if let Some(closed) = self.layout.closes(key, input) {
+                self.ask_focus(FocusAsked::Close(closed));
+                return (plain, ReviewAction::None);
+            }
+            let findings_action = self
+                .layout
+                .findings
+                .get_mut(&view)
+                .map_or(FindingsAction::None, |pane| pane.key(key));
+            let (heeded, action) = match findings_action {
+                FindingsAction::None => (plain, ReviewAction::None),
+                FindingsAction::Redraw => (Heeded::Changed, ReviewAction::None),
+                FindingsAction::Mutated => (Heeded::Changed, ReviewAction::FindingsMutated),
+                FindingsAction::Notice(msg) => (Heeded::Changed, ReviewAction::Notice(msg)),
+                FindingsAction::JumpToDiff {
+                    finding_id,
+                    pr,
+                    head_sha,
+                } => (
+                    Heeded::Changed,
+                    ReviewAction::JumpToDiff {
+                        finding_id,
+                        pr,
+                        head_sha,
+                    },
+                ),
+                FindingsAction::StartFix {
+                    pr,
+                    reviewed_head,
+                    finding_ids,
+                } => (
+                    Heeded::Changed,
+                    ReviewAction::StartFix {
+                        pr: Some(pr),
+                        reviewed_head,
+                        finding_ids,
+                    },
+                ),
+                FindingsAction::PostComments { pr } => {
+                    (Heeded::Changed, ReviewAction::PostComments { pr: Some(pr) })
+                }
+            };
+            return (heeded, action);
+        }
         if self.layout.reviews() {
             let Some(view) = self.layout.focused() else {
                 return (plain, ReviewAction::None);
@@ -2885,6 +3115,14 @@ impl Viewed {
         let unselected = self.unselect();
         if self.layout.phone_controlled().is_some() {
             return unselected;
+        }
+        if self.layout.showing_findings() {
+            let pasted = self
+                .layout
+                .focused()
+                .and_then(|view| self.layout.findings.get_mut(&view))
+                .is_some_and(|pane| pane.paste(text));
+            return pasted | unselected;
         }
         if self.layout.reviews() {
             let pasted = self

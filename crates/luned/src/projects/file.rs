@@ -937,8 +937,8 @@ pub(crate) mod tests {
         let refused = [
             ("{", "EOF"),
             (
-                r#"{"version": 16, "projects": []}"#,
-                "version 16, and this luned reads only 1 to 15",
+                r#"{"version": 17, "projects": []}"#,
+                "version 17, and this luned reads only 1 to 16",
             ),
             (
                 r#"{"version": 2, "projects": [], "views": []}"#,

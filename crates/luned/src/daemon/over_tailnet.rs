@@ -24,8 +24,8 @@ use crate::api::{
     PostReviewCommentsRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
     ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
     SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    WaitingRequest, WaitingResponse,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, WaitingRequest, WaitingResponse,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -418,6 +418,13 @@ impl Daemon for OverTailnet {
         request: Request<StartReviewFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
         Daemon::start_review_flow(&*self.0, request).await
+    }
+
+    async fn start_review_fix_flow(
+        &self,
+        request: Request<StartReviewFixFlowRequest>,
+    ) -> Result<Response<FlowStateResponse>, Status> {
+        Daemon::start_review_fix_flow(&*self.0, request).await
     }
 
     async fn control_flow(
@@ -1062,8 +1069,9 @@ mod tests {
             ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, On, PasteRequest,
             PostPullAckRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
             ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
-            SetFlowLimitsResponse, StartFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
-            TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+            SetFlowLimitsResponse, StartFlowRequest, StartReviewFixFlowRequest,
+            StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
+            WaitingResponse,
         };
         use crate::client::Within;
         use crate::mux::own::api::{self as mux, ToViewer, to_viewer};
@@ -1355,6 +1363,12 @@ mod tests {
             async fn start_review_flow(
                 &self,
                 _: Request<StartReviewFlowRequest>,
+            ) -> Result<Response<FlowStateResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn start_review_fix_flow(
+                &self,
+                _: Request<StartReviewFixFlowRequest>,
             ) -> Result<Response<FlowStateResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }

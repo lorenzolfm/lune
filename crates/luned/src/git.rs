@@ -1459,6 +1459,26 @@ pub fn head_oid(dir: &Dir) -> Result<GitOid, String> {
     GitOid::parse(&said).map_err(|why| format!("git rev-parse HEAD in {dir}: {why}"))
 }
 
+pub fn verify_commit(dir: &Dir, oid: &GitOid) -> Result<(), String> {
+    let spec = format!("{oid}^{{commit}}");
+    let said = says(dir, "rev-parse", &["--verify", "--quiet"], &[spec.as_str()])
+        .map_err(|why| format!("commit {oid} not found in {dir}: {why}"))?;
+    let resolved =
+        GitOid::parse(&said).map_err(|why| format!("git rev-parse {oid} in {dir}: {why}"))?;
+    if resolved != *oid {
+        return Err(format!("commit {oid} resolved to {resolved} in {dir}"));
+    }
+    Ok(())
+}
+
+pub fn verify_commit_on_head(dir: &Dir, oid: &GitOid) -> Result<(), String> {
+    verify_commit(dir, oid)?;
+    if !is_ancestor(dir, oid.as_str(), "HEAD")? {
+        return Err(format!("commit {oid} is not reachable from HEAD in {dir}"));
+    }
+    Ok(())
+}
+
 const REVIEW_SNAPSHOT_UNTRACKED_MAX: usize = 4096;
 const REVIEW_SNAPSHOT_HOOKS_MAX: usize = 256;
 const REVIEW_SNAPSHOT_READ_CHUNK_BYTES: usize = 8192;

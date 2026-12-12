@@ -1597,6 +1597,7 @@ impl Known {
                         View::Terminal(_) => api::listed_view::Kind::Terminal(()),
                         View::Welcome(_) => api::listed_view::Kind::Welcome(()),
                         View::Review(_) => api::listed_view::Kind::Review(()),
+                        View::Findings(_) => api::listed_view::Kind::Findings(()),
                     };
                     api::ListedView {
                         id: view.id().get(),

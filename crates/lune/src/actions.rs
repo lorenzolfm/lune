@@ -372,11 +372,12 @@ actions! {
     ReviewFromLink,
     AckPull,
     ReviewFindings,
+    PastReviews,
     ReviewNextFinding,
     ReviewPrevFinding,
     ReviewEditFinding,
-    ReviewTagFinding,
-    ReviewSkipFinding,
+    ReviewPickFinding,
+    ReviewActOnFindings,
     PostReviewComments,
     Ask,
     FileIssue,
@@ -442,17 +443,19 @@ pub enum Command {
     Reorder,
     Dismiss,
     DiffPanel,
+    OpenFindings,
     Quit,
 }
 
 impl Command {
-    pub const ALL: [Command; 7] = [
+    pub const ALL: [Command; 8] = [
         Command::Search,
         Command::Unread,
         Command::NeedsYou,
         Command::Reorder,
         Command::Dismiss,
         Command::DiffPanel,
+        Command::OpenFindings,
         Command::Quit,
     ];
 
@@ -465,6 +468,7 @@ impl Command {
             Command::Reorder => 'v',
             Command::Dismiss => DISMISS,
             Command::DiffPanel => DIFF_PANEL,
+            Command::OpenFindings => 'o',
             Command::Quit => QUIT,
         }
     }
@@ -478,6 +482,7 @@ impl Command {
             Command::Reorder => "Reorder",
             Command::Dismiss => "Dismiss notice",
             Command::DiffPanel => "Diff panel",
+            Command::OpenFindings => "Findings",
             Command::Quit => "Quit",
         }
     }
@@ -491,6 +496,7 @@ impl Command {
             Action::Reorder => Some(Command::Reorder),
             Action::Dismiss => Some(Command::Dismiss),
             Action::DiffPanel => Some(Command::DiffPanel),
+            Action::ReviewFindings => Some(Command::OpenFindings),
             Action::Quit => Some(Command::Quit),
             _ => None,
         }
@@ -807,6 +813,12 @@ impl Action {
                 "Findings",
                 &["comments", "list", "triage"],
             ),
+            Action::PastReviews => sub(
+                Domain::Review,
+                'h',
+                "Past reviews…",
+                &["history", "findings", "saved", "old"],
+            ),
             Action::ReviewNextFinding => sub(
                 Domain::Review,
                 'n',
@@ -822,20 +834,20 @@ impl Action {
             Action::ReviewEditFinding => sub(
                 Domain::Review,
                 'e',
-                "Edit draft",
+                "Edit note / draft",
                 &["comment", "finding", "modify"],
             ),
-            Action::ReviewTagFinding => sub(
-                Domain::Review,
-                'g',
-                "Change tag",
-                &["finding", "retag", "category"],
-            ),
-            Action::ReviewSkipFinding => sub(
+            Action::ReviewPickFinding => sub(
                 Domain::Review,
                 'x',
-                "Skip finding",
-                &["toggle", "ignore", "mute"],
+                "Pick / unpick finding",
+                &["toggle", "select", "skip"],
+            ),
+            Action::ReviewActOnFindings => sub(
+                Domain::Review,
+                'g',
+                "Act on picked",
+                &["fix", "post", "run", "findings"],
             ),
             Action::PostReviewComments => sub(
                 Domain::Review,

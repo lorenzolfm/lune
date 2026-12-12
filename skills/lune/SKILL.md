@@ -67,11 +67,16 @@ lune info
 - `review` opens a pull request's worktree synced to its head, takes the user
   there, and runs one audit step per picked skill (defaulting to
   `/make-illegal-states-unrepresentable` and `/thermo-nuclear-review`, or a
-  comma-separated list via `--skills`) followed by a `/my-voice` triage pass
-  unattended, saving `audit-<skill>.md`, `findings.md`, and `review.json`
-  under lune's state directory (`reviews/<owner>/<repo>/<number>/<head sha>/`).
-  It refuses an empty `--skills` list and never edits the worktree, commits,
-  pushes, or posts to GitHub.
+  comma-separated list via `--skills`) followed by a triage pass unattended,
+  saving `audit-<skill>.md`, `findings.md`, and `review.json` under lune's
+  state directory (`reviews/<owner>/<repo>/<number>/<head sha>/`). On your own
+  PRs, triage skips `/my-voice` and writes fix instructions tagged `fix`,
+  `follow-up`, or `drop`; on others' PRs, triage runs `/my-voice` and writes PR
+  comments tagged `comment`, `follow-up`, or `drop`. When the review finishes,
+  lune opens a dedicated `Findings` view on that worktree (without stealing
+  focus) and notifies you to press `o` to jump straight to it. It refuses an
+  empty `--skills` list and never edits the worktree, commits, pushes, or posts
+  to GitHub.
 - `review --ack <PR link>` reads the pull request's current head commit from
   GitHub (`gh pr view --json headRefOid`), warns if this worktree is checked out
   on a different commit, asks for `ACK` or `utACK` plus an optional note and
@@ -79,12 +84,16 @@ lune info
   `utACK <full head sha>`), and prints the posted review's link. In the TUI,
   **Review => ACK** (`r a`) does the same on a worktree whose branch has an open
   PR and lets you yank the review link.
-- `review --post <PR link>` reads `review.json`, asks the user to confirm
-  (warning if the PR head moved since the review ran), posts all unposted
-  non-skipped `comment` findings as one `COMMENT` review, records each posted
+- `review --post <PR link>` reads `review.json` (on others' PRs), asks the user
+  to confirm (warning if the PR head moved since the review ran), posts all
+  picked unposted findings as one `COMMENT` review, records each posted
   comment's URL in `review.json`, and prints the posted review link. In the TUI,
-  **Review => Post comments** (`r c`) does the same on a worktree whose branch
-  has an open PR and lets you yank the review link.
+  open **Review => Findings** (`r f`, or `o` in the sidebar) to check off
+  findings, edit notes or drafts, jump to diff lines, and either start an
+  unattended fix agent on your own PR or confirm and post comments on someone
+  else's PR; use **Review => Past reviews…** (`r h`) to browse saved reviews,
+  or **Review => Post comments** (`r c`) directly on a worktree whose branch
+  has an open PR.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
@@ -186,8 +195,9 @@ tell them which:
   other skill with "Search skills…" (`c /`), switches agents (`Space c s` /
   `c s`), or runs "Fix last command" (`c f`) / "Explain last command" (`c e`).
   `Tab` in the group picks another agent for all of these but Switch.
-  "Review" (`r`) opens "Diff" (`r d`), runs "/thermo-nuclear-review" (`r t`),
-  or reviews a PR with "From link…" (`r l`).
+  "Review" (`r`) opens "Diff" (`r d`), "Findings" (`r f`), "Past reviews…"
+  (`r h`), runs "/thermo-nuclear-review" (`r t`), or reviews a PR with "From
+  link…" (`r l`).
 - "Ship" (`s`) starts a ship workflow on the current worktree — "PR (auto)"
   (`s a`), "PR (interactive)" (`s i`), "Prompt (auto)…" (`s p`), "Prompt
   (interactive)…" (`s w`), or "From link…" (`s l`). While a ship is active,

@@ -995,6 +995,12 @@ pub fn inspect_at_while(
             Ok(found) => found,
             Err(why) => return Some(Err(why)),
         };
+    if report.mode().is_own_pr() {
+        return Some(Err(
+            "this review is on your own pull request — fix the picked findings locally instead of posting comments"
+                .to_owned(),
+        ));
+    }
     if report.pending_post().is_some() {
         return Some(Err(pending_post_message(page, &reviewed_head)));
     }
@@ -1037,6 +1043,12 @@ pub fn post_at(
 
     let mut report =
         read_review_report(&review_path, page, reviewed_head).map_err(Unposted::Refused)?;
+    if report.mode().is_own_pr() {
+        return Err(Unposted::Refused(
+            "this review is on your own pull request — fix the picked findings locally instead of posting comments"
+                .to_owned(),
+        ));
+    }
     if report.pending_post().is_some() {
         return Err(Unposted::Refused(pending_post_message(page, reviewed_head)));
     }
@@ -2295,5 +2307,33 @@ mod tests {
         std::os::unix::fs::symlink(&outside_json, folder.join(REVIEW_JSON_FILE)).unwrap();
         let read_err = read_review_report(&folder.join(REVIEW_JSON_FILE), &page, &sha).unwrap_err();
         assert!(read_err.contains("symlink"), "{read_err}");
+    }
+
+    #[test]
+    fn post_at_refuses_own_pr_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let folder = review_dir(dir.path(), &page, &sha).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":5,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}]}}"#
+        ))
+        .unwrap();
+        let digest = ReportDigest::parse(DIGEST_A).unwrap();
+        write_review_report(&folder.join(REVIEW_JSON_FILE), &report).unwrap();
+
+        let refused = post_at(
+            dir.path(),
+            &page,
+            None,
+            &sha,
+            PostHeadPolicy::AllowOutdated,
+            &digest,
+        );
+        assert!(
+            matches!(refused, Err(Unposted::Refused(ref why)) if why.contains("own pull request")),
+            "expected own-PR refusal, got {refused:?}"
+        );
     }
 }

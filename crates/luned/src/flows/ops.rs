@@ -12,15 +12,16 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
     MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome, ReviewContext,
-    ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StageGateFailure,
-    StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
+    ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
+    StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
-    FINDINGS_MAX, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE, REVIEW_JSON_BYTES_MAX,
-    REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewReport,
+    FINDINGS_MAX, FIX_OUTCOMES_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewMode,
+    ReviewReport,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, State};
 use lune_protocol::said::Said;
@@ -285,9 +286,38 @@ pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct GhPrAuthor {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GhPrHead {
     #[serde(with = "lune_domain::flows::git_oid")]
     head_ref_oid: GitOid,
+    #[serde(default)]
+    author: Option<GhPrAuthor>,
+}
+
+fn detect_review_mode(host: &str, author: Option<&GhPrAuthor>) -> ReviewMode {
+    let Some(author_login) = author.map(|a| a.login.trim()).filter(|s| !s.is_empty()) else {
+        return ReviewMode::OthersPr;
+    };
+    let viewer = match github::logged_in_within(host, REVIEW_START_GH_LIMIT) {
+        Ok(viewer) => viewer,
+        Err(why) => {
+            log::say(&format!(
+                "review mode: could not resolve logged-in GitHub user on {host} ({why}); defaulting to others-pr"
+            ));
+            return ReviewMode::OthersPr;
+        }
+    };
+    if author_login.eq_ignore_ascii_case(viewer.trim()) {
+        ReviewMode::OwnPr
+    } else {
+        ReviewMode::OthersPr
+    }
 }
 
 pub fn prepare_review_start(
@@ -331,7 +361,30 @@ pub fn prepare_review_start(
             parsed.head_ref_oid
         ));
     }
-    Ok(ReviewContext::new(pr, head_sha))
+    let mode = detect_review_mode("github.com", parsed.author.as_ref());
+    Ok(ReviewContext::with_mode(pr, head_sha, mode))
+}
+
+pub fn check_review_fix_worktree(dir: &Dir, pr: &GitHubPullPage) -> Result<(), String> {
+    if !git::is_clean(dir)? {
+        return Err(format!(
+            "{dir} has uncommitted changes; commit or stash them before running fixes"
+        ));
+    }
+    let listed = links::remotes(dir)?;
+    let matches_repo = listed.as_deref().is_some_and(|listed| {
+        links::first_remote(listed, |url| {
+            links::github_repository_of(url, links::ssh_host).as_ref() == Some(pr.repository())
+        })
+        .is_some()
+    });
+    if !matches_repo {
+        return Err(format!(
+            "{dir} has no GitHub remote for {}",
+            pr.repository()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -483,7 +536,15 @@ fn run_gh_read(dir: &Dir, query: GhPrReadQuery<'_>, limit: Duration) -> Result<S
         GhPrReadQuery::Head(pr) => {
             let number = pr.number().get().to_string();
             let repo = pr.repository().to_string();
-            gh.args(["pr", "view", &number, "-R", &repo, "--json", "headRefOid"]);
+            gh.args([
+                "pr",
+                "view",
+                &number,
+                "-R",
+                &repo,
+                "--json",
+                "headRefOid,author",
+            ]);
         }
         GhPrReadQuery::Base(pr) => {
             let number = pr.number().get().to_string();
@@ -1014,18 +1075,30 @@ fn render_triage_prompt(
         audits.len() <= STAGE_SKILLS_MAX,
         "triage receives at most STAGE_SKILLS_MAX audits"
     );
-    let my_voice = spelled_skill(harness, "my-voice");
     let context_path = review_dir.join(CONTEXT_FILE);
     let findings_path = review_dir.join(FINDINGS_INCOMING_FILE);
     let json_path = review_dir.join(REVIEW_INCOMING_JSON_FILE);
 
     let mut prompt = String::new();
-    let _ = writeln!(
-        prompt,
-        "{my_voice} Triage the review findings for pull request {} (head {}).",
-        review.pr().url(),
-        review.head_sha()
-    );
+    match review.mode() {
+        ReviewMode::OthersPr => {
+            let my_voice = spelled_skill(harness, "my-voice");
+            let _ = writeln!(
+                prompt,
+                "{my_voice} Triage the review findings for pull request {} (head {}).",
+                review.pr().url(),
+                review.head_sha()
+            );
+        }
+        ReviewMode::OwnPr => {
+            let _ = writeln!(
+                prompt,
+                "Triage the review findings for the user's own pull request {} (head {}).",
+                review.pr().url(),
+                review.head_sha()
+            );
+        }
+    }
     prompt.push_str(
         "\nThe review is saved for the user to read before anything reaches the PR, so leave the \
          repository worktree untouched, do not commit, push, or post to GitHub, and write only \
@@ -1083,21 +1156,6 @@ fn render_triage_prompt(
         .map(|(artifact, _)| format!("\"{}\"", artifact.skill_name()))
         .collect();
     let example_skill = audits[0].0.skill_name();
-
-    let _ = write!(
-        prompt,
-        "## Instructions\n\
-         Read the PR context file and {findings_files_phrase}, and evaluate every finding against \
-         what this PR sets out to do (its title, description, closing issue(s), diff, and existing \
-         review threads).\n\n\
-         Tag each finding with exactly one of:\n\
-         - `comment`: in scope for this PR and worth saying. Draft the inline comment in `/my-voice` \
-           (short, lowercase, mostly a question pointing at the fix, anchored to a diff hunk line on `RIGHT` or `LEFT`).\n\
-         - `follow-up`: real, but outside what this PR sets out to do. Write a one-line follow-up \
-           suggestion, not a review comment.\n\
-         - `drop`: wrong, already raised by someone else on the PR, or noise. Write one line on why.\n\n"
-    );
-
     let skill_rule_md = if audits.len() == 1 {
         format!("skill ({})", skill_names_quoted[0])
     } else {
@@ -1115,53 +1173,134 @@ fn render_triage_prompt(
         )
     };
 
-    let _ = writeln!(
-        prompt,
-        "1. Write `{}` for human reading: start with a few lines on what the PR does, then list \
-         every finding with its `path:line`, one-line summary, {skill_rule_md}, tag (`comment`, \
-         `follow-up`, or `drop`), and its draft comment / one-line follow-up suggestion / one-line \
-         drop reason.",
-        findings_path.display()
-    );
-    let _ = writeln!(
-        prompt,
-        "2. Write `{}` as valid JSON matching this exact schema (no unknown fields):",
-        json_path.display()
-    );
-    let _ = writeln!(
-        prompt,
-        "```json\n\
-         {{\n\
-           \"head_sha\": \"{}\",\n\
-           \"summary\": \"short summary of what the PR does\",\n\
-           \"findings\": [\n\
-             {{\n\
-               \"id\": \"f1\",\n\
-               \"tag\": \"comment\",\n\
-               \"skill\": \"{example_skill}\",\n\
-               \"path\": \"relative/path/to/file.rs\",\n\
-               \"line\": 42,\n\
-               \"side\": \"RIGHT\",\n\
-               \"summary\": \"one-line summary of the finding\",\n\
-               \"body\": \"draft comment in /my-voice\"\n\
-             }}\n\
-           ]\n\
-         }}\n\
-         ```\n\
-         Schema rules:\n\
-         - `head_sha` must be exactly `{}`.\n\
-         - `id` must be unique and non-empty (e.g. `f1`, `f2`, ...).\n\
-         - `tag` must be `\"comment\"`, `\"follow-up\"`, or `\"drop\"`.\n\
-         - {skill_rule_json}\n\
-         - `path` must be a relative POSIX path from the repo root (no leading `/`, no `..`).\n\
-         - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
-         - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
-         - `body` is required and non-empty for every `comment` finding; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
-         - Optional boolean fields `edited` and `skipped` and optional `posted_url` may be present on previously hand-edited findings; preserve them.\n\
-         - If there are zero findings, write `\"findings\": []`.",
-        review.head_sha(),
-        review.head_sha()
-    );
+    match review.mode() {
+        ReviewMode::OthersPr => {
+            let _ = write!(
+                prompt,
+                "## Instructions\n\
+                 Read the PR context file and {findings_files_phrase}, and evaluate every finding against \
+                 what this PR sets out to do (its title, description, closing issue(s), diff, and existing \
+                 review threads).\n\n\
+                 Tag each finding with exactly one of:\n\
+                 - `comment`: in scope for this PR and worth saying. Draft the inline comment in `/my-voice` \
+                   (short, lowercase, mostly a question pointing at the fix, anchored to a diff hunk line on `RIGHT` or `LEFT`).\n\
+                 - `follow-up`: real, but outside what this PR sets out to do. Write a one-line follow-up \
+                   suggestion, not a review comment.\n\
+                 - `drop`: wrong, already raised by someone else on the PR, or noise. Write one line on why.\n\n"
+            );
+
+            let _ = writeln!(
+                prompt,
+                "1. Write `{}` for human reading: start with a few lines on what the PR does, then list \
+                 every finding with its `path:line`, one-line summary, {skill_rule_md}, tag (`comment`, \
+                 `follow-up`, or `drop`), and its draft comment / one-line follow-up suggestion / one-line \
+                 drop reason.",
+                findings_path.display()
+            );
+            let _ = writeln!(
+                prompt,
+                "2. Write `{}` as valid JSON matching this exact schema (no unknown fields):",
+                json_path.display()
+            );
+            let _ = writeln!(
+                prompt,
+                "```json\n\
+                 {{\n\
+                   \"head_sha\": \"{}\",\n\
+                   \"summary\": \"short summary of what the PR does\",\n\
+                   \"findings\": [\n\
+                     {{\n\
+                       \"id\": \"f1\",\n\
+                       \"tag\": \"comment\",\n\
+                       \"skill\": \"{example_skill}\",\n\
+                       \"path\": \"relative/path/to/file.rs\",\n\
+                       \"line\": 42,\n\
+                       \"side\": \"RIGHT\",\n\
+                       \"summary\": \"one-line summary of the finding\",\n\
+                       \"body\": \"draft comment in /my-voice\"\n\
+                     }}\n\
+                   ]\n\
+                 }}\n\
+                 ```\n\
+                 Schema rules:\n\
+                 - `head_sha` must be exactly `{}`.\n\
+                 - `id` must be unique and non-empty (e.g. `f1`, `f2`, ...).\n\
+                 - `tag` must be `\"comment\"`, `\"follow-up\"`, or `\"drop\"`.\n\
+                 - {skill_rule_json}\n\
+                 - `path` must be a relative POSIX path from the repo root (no leading `/`, no `..`).\n\
+                 - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
+                 - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
+                 - `body` is required and non-empty for every `comment` finding; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
+                 - Optional boolean fields `edited`, `picked`, and `skipped` and optional `posted_url` may be present on previously hand-edited findings; preserve them.\n\
+                 - If there are zero findings, write `\"findings\": []`.",
+                review.head_sha(),
+                review.head_sha()
+            );
+        }
+        ReviewMode::OwnPr => {
+            let _ = write!(
+                prompt,
+                "## Instructions\n\
+                 This is the user's own PR. Do NOT draft PR review comments addressed to an author.\n\
+                 Read the PR context file and {findings_files_phrase}, and evaluate every finding against \
+                 what this PR sets out to do (its title, description, closing issue(s), diff, and existing \
+                 review threads).\n\n\
+                 Tag each finding with exactly one of:\n\
+                 - `fix`: real and in scope for this PR — worth fixing before merge. Write a concise, \
+                   actionable fix note in `body` telling a fix agent what to change and where.\n\
+                 - `follow-up`: real, but outside what this PR sets out to do. Write a one-line follow-up \
+                   suggestion.\n\
+                 - `drop`: wrong, already handled, or noise. Write one line on why.\n\n"
+            );
+
+            let _ = writeln!(
+                prompt,
+                "1. Write `{}` for human reading: start with a few lines on what the PR does, then list \
+                 every finding with its `path:line`, one-line summary, {skill_rule_md}, tag (`fix`, \
+                 `follow-up`, or `drop`), and its fix note / follow-up suggestion / drop reason.",
+                findings_path.display()
+            );
+            let _ = writeln!(
+                prompt,
+                "2. Write `{}` as valid JSON matching this exact schema (no unknown fields):",
+                json_path.display()
+            );
+            let _ = writeln!(
+                prompt,
+                "```json\n\
+                 {{\n\
+                   \"head_sha\": \"{}\",\n\
+                   \"mode\": \"own-pr\",\n\
+                   \"summary\": \"short summary of what the PR does\",\n\
+                   \"findings\": [\n\
+                     {{\n\
+                       \"id\": \"f1\",\n\
+                       \"tag\": \"fix\",\n\
+                       \"skill\": \"{example_skill}\",\n\
+                       \"path\": \"relative/path/to/file.rs\",\n\
+                       \"line\": 42,\n\
+                       \"side\": \"RIGHT\",\n\
+                       \"summary\": \"one-line summary of the finding\",\n\
+                       \"body\": \"concise fix note describing what to change\"\n\
+                     }}\n\
+                   ]\n\
+                 }}\n\
+                 ```\n\
+                 Schema rules:\n\
+                 - `head_sha` must be exactly `{}` and `mode` must be `\"own-pr\"`.\n\
+                 - `id` must be unique and non-empty (e.g. `f1`, `f2`, ...).\n\
+                 - `tag` must be `\"fix\"`, `\"follow-up\"`, or `\"drop\"`.\n\
+                 - {skill_rule_json}\n\
+                 - `path` must be a relative POSIX path from the repo root (no leading `/`, no `..`).\n\
+                 - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
+                 - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
+                 - For `fix`, write a concise fix note in `body`; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
+                 - If there are zero findings, write `\"findings\": []`.",
+                review.head_sha(),
+                review.head_sha()
+            );
+        }
+    }
 
     if has_curated {
         prompt.push_str(
@@ -1367,8 +1506,134 @@ pub fn check_review_triage(
 ) -> Result<(), StageGateFailure> {
     assert!(!review_dir.as_os_str().is_empty());
     check_review_worktree_unmodified(dir, review.head_sha())?;
-    review_store::commit_triage_staging_for_pull(review_dir, Some(review.pr()), review.head_sha())
-        .map_err(StageGateFailure::Failed)
+    review_store::commit_triage_staging_for_pull(
+        review_dir,
+        Some(review.pr()),
+        review.head_sha(),
+        review.mode(),
+    )
+    .map_err(StageGateFailure::Failed)
+}
+
+pub fn prepare_fresh_review_fix_stage(review_dir: &Path) -> Result<(), String> {
+    assert!(!review_dir.as_os_str().is_empty());
+    let _lock = lock_review_dir_for_flow(review_dir)?;
+    remove_if_exists(&review_dir.join(FIX_OUTCOMES_INCOMING_FILE))
+}
+
+pub fn review_fix_prompt(
+    dir: &Dir,
+    review_dir: &Path,
+    fix: &ReviewFixContext,
+) -> Result<String, String> {
+    let report = match review_store::load_review_dir(review_dir, fix.reviewed_head_sha()) {
+        review_store::LoadReviewOutcome::Loaded { report, .. } => report,
+        review_store::LoadReviewOutcome::Absent => {
+            return Err(format!(
+                "review.json for {} at {} no longer exists",
+                fix.pr().url(),
+                fix.reviewed_head_sha()
+            ));
+        }
+        review_store::LoadReviewOutcome::Failed(why) => return Err(why),
+    };
+    let current_head = git::head_oid(dir)?;
+    let outcomes_path = review_dir.join(FIX_OUTCOMES_INCOMING_FILE);
+    let mut prompt = String::new();
+    let _ = writeln!(
+        prompt,
+        "Fix the picked review findings for pull request {} in this worktree.",
+        fix.pr().url()
+    );
+    if current_head != *fix.reviewed_head_sha() {
+        let _ = writeln!(
+            prompt,
+            "\nNote: these findings were generated on commit {}, and current HEAD is now {}. \
+             Check the current code carefully — some line numbers may have shifted or an item may \
+             already be addressed.",
+            fix.reviewed_head_sha(),
+            current_head
+        );
+    }
+    prompt.push_str("\n## Picked findings to address\n");
+    for id in fix.finding_ids() {
+        let Some(finding) = report.finding(id) else {
+            return Err(format!("finding {id} missing from review.json"));
+        };
+        let _ = writeln!(
+            prompt,
+            "\n### `{}` — {} (`{}`, {})\nSummary: {}",
+            finding.id(),
+            finding.location_label(),
+            finding.skill(),
+            finding.tag(),
+            finding.summary().as_str().trim()
+        );
+        if let Some(body) = finding.body_str() {
+            let _ = writeln!(prompt, "Note:\n{}", body.trim());
+        }
+    }
+    let _ = writeln!(
+        prompt,
+        "\n## Instructions\n\
+         1. Address every finding listed above cleanly in this worktree.\n\
+         2. Run the relevant checks and tests for the changes you make.\n\
+         3. Commit your changes cleanly on this branch. Do NOT push to GitHub.\n\
+         4. Write `{}` as valid JSON recording the outcome of EVERY picked finding ID listed above (no unknown fields):",
+        outcomes_path.display()
+    );
+    prompt.push_str(
+        "```json\n\
+         {\n\
+           \"outcomes\": [\n\
+             { \"id\": \"f1\", \"status\": \"fixed\", \"sha\": \"<full 40-char commit sha>\" },\n\
+             { \"id\": \"f2\", \"status\": \"not-fixed\", \"reason\": \"one-line reason why not\" }\n\
+           ]\n\
+         }\n\
+         ```\n\
+         Rules:\n\
+         - Include an entry for every picked finding ID above, with no extras or duplicates.\n\
+         - Use `\"status\": \"fixed\"` with the full commit `sha` from `git rev-parse HEAD` for each finding you fixed and committed.\n\
+         - Use `\"status\": \"not-fixed\"` with a short single-line `reason` if a finding was already fixed, invalid, or intentionally skipped.\n\
+         - Leave the working tree clean before finishing.\n",
+    );
+    let _ = writeln!(prompt, "{REPORT_BLOCKER_CLAUSE}");
+    if prompt.len() > STEP_PROMPT_BYTES_MAX {
+        return Err(format!(
+            "review fix prompt ({} bytes) exceeds limit of {STEP_PROMPT_BYTES_MAX} bytes",
+            prompt.len()
+        ));
+    }
+    Ok(prompt)
+}
+
+pub fn check_review_fix(
+    dir: &Dir,
+    review_dir: &Path,
+    fix: &ReviewFixContext,
+) -> Result<(), StageGateFailure> {
+    assert!(!review_dir.as_os_str().is_empty());
+    let clean = git::is_clean(dir).map_err(StageGateFailure::Failed)?;
+    if !clean {
+        return Err(StageGateFailure::Failed(format!(
+            "{dir} has uncommitted changes; commit your fixes locally (without pushing) and leave the tree clean"
+        )));
+    }
+    review_store::commit_fix_outcomes(
+        review_dir,
+        fix.reviewed_head_sha(),
+        fix.finding_ids(),
+        |sha| {
+            if sha == fix.reviewed_head_sha() {
+                return Err(format!(
+                    "fix commit {sha} matches the reviewed commit; create a new commit or mark the finding not-fixed"
+                ));
+            }
+            git::verify_commit_on_head(dir, sha)
+        },
+    )
+    .map(|_| ())
+    .map_err(StageGateFailure::Failed)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2054,6 +2319,11 @@ pub fn continue_stage_prompt(stage: &UnattendedStage, review_dir: Option<&Path>)
             stage: ReviewStage::Triage,
             ..
         } => CONTINUE_TRIAGE_PR_PROMPT.to_owned(),
+        UnattendedStage::ReviewFix(_) => {
+            "Finish fixing the picked review findings, commit locally without pushing, leave the \
+             working tree clean, and write fix-outcomes.incoming.json as instructed."
+                .to_owned()
+        }
     }
 }
 
@@ -3865,5 +4135,128 @@ mod tests {
         let md =
             std::fs::read_to_string(review_dir.join(lune_domain::reviews::FINDINGS_FILE)).unwrap();
         assert!(md.contains("hand-edited draft that must survive"));
+    }
+
+    #[test]
+    fn render_triage_prompt_branches_on_own_pr_vs_others_pr() {
+        let dir = PathBuf::from("/tmp/reviews/acme/widget/42/abc");
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"c".repeat(40)).unwrap();
+        let audits = vec![(
+            ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap()),
+            AuditOutcome::Produced,
+        )];
+
+        let others_ctx = ReviewContext::new(pr.clone(), head.clone());
+        let others_prompt =
+            render_triage_prompt(FlowHarness::ClaudeCode, &others_ctx, &dir, &audits, false);
+        assert!(others_prompt.starts_with("/my-voice "), "{others_prompt}");
+        assert!(
+            !others_prompt.contains(r#""mode": "own-pr""#),
+            "{others_prompt}"
+        );
+        assert!(
+            others_prompt.contains("`comment`, `follow-up`, or `drop`"),
+            "{others_prompt}"
+        );
+
+        let own_ctx = ReviewContext::with_mode(pr, head, ReviewMode::OwnPr);
+        let own_prompt =
+            render_triage_prompt(FlowHarness::ClaudeCode, &own_ctx, &dir, &audits, false);
+        assert!(!own_prompt.contains("/my-voice"), "{own_prompt}");
+        assert!(own_prompt.contains(r#""mode": "own-pr""#), "{own_prompt}");
+        assert!(
+            own_prompt.contains("`fix`, `follow-up`, or `drop`"),
+            "{own_prompt}"
+        );
+    }
+
+    #[test]
+    fn review_fix_prompt_lists_picked_findings_notes_head_move_and_forbids_pushing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let wt_path = scratch.path().join("wt");
+        let review_dir = scratch.path().join("review");
+        std::fs::create_dir_all(&wt_path).unwrap();
+        std::fs::create_dir_all(&review_dir).unwrap();
+        git::scratch(&wt_path, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(wt_path.join("a.txt"), "one\n").unwrap();
+        git::scratch(&wt_path, &["add", "a.txt"]).unwrap();
+        git::scratch(&wt_path, &["commit", "-q", "-m", "init"]).unwrap();
+        let worktree = Dir::parse(wt_path.to_str().unwrap()).unwrap();
+        let current = git::head_oid(&worktree).unwrap();
+
+        let reviewed = GitOid::parse(&"a".repeat(40)).unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let report = lune_domain::reviews::ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{reviewed}","mode":"own-pr","summary":"Own PR","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"drop","skill":"illegal-states","path":"src/lib.rs","line":9,"side":"RIGHT","summary":"ignore me","body":"not picked"}}
+            ]}}"#
+        ))
+        .unwrap();
+        review_store::save_review_dir(&review_dir, &report, Some("Own PR")).unwrap();
+        let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
+        let fix = ReviewFixContext::new(pr, reviewed, vec![f1]).unwrap();
+        let prompt = review_fix_prompt(&worktree, &review_dir, &fix).unwrap();
+        assert!(prompt.contains("f1"), "{prompt}");
+        assert!(prompt.contains("use checked_shl"), "{prompt}");
+        assert!(!prompt.contains("ignore me"), "{prompt}");
+        assert!(prompt.contains("Do NOT push to GitHub"), "{prompt}");
+        assert!(prompt.contains("fix-outcomes.incoming.json"), "{prompt}");
+        assert!(
+            prompt.contains(current.as_str()),
+            "moved HEAD must be noted in fix prompt:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn check_review_fix_rejects_reviewed_sha_and_other_branch_commits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let wt_path = scratch.path().join("wt");
+        let review_dir = scratch.path().join("review");
+        std::fs::create_dir_all(&wt_path).unwrap();
+        std::fs::create_dir_all(&review_dir).unwrap();
+        git::scratch(&wt_path, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(wt_path.join("a.txt"), "one\n").unwrap();
+        git::scratch(&wt_path, &["add", "a.txt"]).unwrap();
+        git::scratch(&wt_path, &["commit", "-q", "-m", "reviewed"]).unwrap();
+        let worktree = Dir::parse(wt_path.to_str().unwrap()).unwrap();
+        let reviewed = git::head_oid(&worktree).unwrap();
+
+        git::scratch(&wt_path, &["checkout", "-q", "-b", "other"]).unwrap();
+        std::fs::write(wt_path.join("a.txt"), "other\n").unwrap();
+        git::scratch(&wt_path, &["add", "a.txt"]).unwrap();
+        git::scratch(&wt_path, &["commit", "-q", "-m", "other branch"]).unwrap();
+        let other_sha = git::head_oid(&worktree).unwrap();
+        git::scratch(&wt_path, &["checkout", "-q", "main"]).unwrap();
+
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let report = lune_domain::reviews::ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{reviewed}","mode":"own-pr","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"a.txt","line":1,"side":"RIGHT","summary":"fix it","body":"do it"}}]}}"#
+        ))
+        .unwrap();
+        review_store::save_review_dir(&review_dir, &report, None).unwrap();
+        let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
+        let fix = ReviewFixContext::new(pr, reviewed.clone(), vec![f1]).unwrap();
+
+        std::fs::write(
+            review_dir.join(FIX_OUTCOMES_INCOMING_FILE),
+            format!(r#"{{"outcomes":[{{"id":"f1","status":"fixed","sha":"{reviewed}"}}]}}"#),
+        )
+        .unwrap();
+        assert!(
+            check_review_fix(&worktree, &review_dir, &fix).is_err(),
+            "check_review_fix must reject the pre-fix reviewed head sha"
+        );
+
+        std::fs::write(
+            review_dir.join(FIX_OUTCOMES_INCOMING_FILE),
+            format!(r#"{{"outcomes":[{{"id":"f1","status":"fixed","sha":"{other_sha}"}}]}}"#),
+        )
+        .unwrap();
+        assert!(
+            check_review_fix(&worktree, &review_dir, &fix).is_err(),
+            "check_review_fix must reject a commit not reachable from HEAD"
+        );
     }
 }

@@ -1103,6 +1103,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in runs no flows"))
     }
 
+    async fn start_review_fix_flow(
+        &self,
+        _: Request<api::StartReviewFixFlowRequest>,
+    ) -> Result<Response<api::FlowStateResponse>, Status> {
+        Err(Status::unimplemented("a stand-in runs no flows"))
+    }
+
     async fn control_flow(
         &self,
         _: Request<api::ControlFlowRequest>,

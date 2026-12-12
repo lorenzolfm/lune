@@ -367,6 +367,7 @@ fn key(view: &View) -> Option<TerminalKey> {
             | Found::Looking(())
             | Found::Welcome(())
             | Found::Review(())
+            | Found::Findings(())
             | Found::Sleeping(_),
         )
         | None => None,
@@ -1366,7 +1367,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 15,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 16,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();
