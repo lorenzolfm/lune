@@ -19283,7 +19283,7 @@ mod tests {
             " g g    First row",
             " z a    Fold or unfold",
             " Space  Commands",
-            " ?      All keys",
+            " ?       All keys",
             " t s  Terminal: Split",
             " t t  Terminal: Tab",
             " g t     Next tab (Normal)",
