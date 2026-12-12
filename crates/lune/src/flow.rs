@@ -59,7 +59,7 @@ struct StartArgs<'a> {
     harness: Option<StepHarness>,
     flow_name: Option<&'a str>,
     prompt: Option<&'a str>,
-    skills: PickedSkills,
+    skills: flows::ShipReviewSkills,
 }
 
 enum ResolvedAction<'a> {
@@ -165,8 +165,8 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         Action::Status => ResolvedAction::Status { dir },
         Action::Start => {
             let skills = match args.skills.as_deref() {
-                Some(raw) => PickedSkills::Selected(parse_cli_skills(raw)?),
-                None => PickedSkills::Default,
+                Some(raw) => parse_cli_ship_skills(raw)?,
+                None => flows::ShipReviewSkills::Default,
             };
             ResolvedAction::Start(StartArgs {
                 dir,
@@ -271,24 +271,7 @@ fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUp
     Ok((dir, update))
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum PickedSkills {
-    #[default]
-    Default,
-    Selected(Vec<flows::SkillName>),
-}
-
-impl PickedSkills {
-    #[must_use]
-    pub fn as_override(&self) -> Option<&[flows::SkillName]> {
-        match self {
-            PickedSkills::Default => None,
-            PickedSkills::Selected(skills) => Some(skills.as_slice()),
-        }
-    }
-}
-
-pub fn parse_cli_skills(raw: &str) -> Result<Vec<flows::SkillName>, String> {
+fn parse_cli_skill_list(raw: &str) -> Result<Vec<flows::SkillName>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -309,7 +292,20 @@ pub fn parse_cli_skills(raw: &str) -> Result<Vec<flows::SkillName>, String> {
         }
         parsed.push(skill);
     }
+    assert!(parsed.len() <= flows::STAGE_SKILLS_MAX);
     Ok(parsed)
+}
+
+pub fn parse_cli_ship_skills(raw: &str) -> Result<flows::ShipReviewSkills, String> {
+    flows::ShipReviewSkills::from_list(parse_cli_skill_list(raw)?)
+}
+
+pub fn parse_cli_review_skills(raw: &str) -> Result<flows::ReviewSkills, String> {
+    let parsed = parse_cli_skill_list(raw)?;
+    if parsed.is_empty() {
+        return Err("review flow requires at least one skill".to_owned());
+    }
+    flows::ReviewSkills::from_list(parsed)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,12 +313,12 @@ pub enum FlowStart {
     Ship {
         mode: flows::FlowMode,
         prompt: Option<String>,
-        skills: PickedSkills,
+        skills: flows::ShipReviewSkills,
     },
     Review {
         pr: Box<GitHubPullPage>,
         expected_head: Option<GitOid>,
-        skills: PickedSkills,
+        skills: Option<flows::ReviewSkills>,
     },
 }
 
@@ -339,14 +335,8 @@ impl FlowStart {
                 prompt,
                 skills,
             } => {
-                let request = flows::start_request(
-                    worktree,
-                    *mode,
-                    harness,
-                    None,
-                    prompt.clone(),
-                    skills.as_override(),
-                );
+                let request =
+                    flows::start_request(worktree, *mode, harness, None, prompt.clone(), skills);
                 client.start_flow(request)
             }
             FlowStart::Review {
@@ -359,7 +349,7 @@ impl FlowStart {
                     harness,
                     pr.as_ref(),
                     expected_head.as_ref(),
-                    skills.as_override(),
+                    skills.as_ref(),
                 );
                 client.start_review_flow(request)
             }
@@ -374,16 +364,9 @@ pub fn start_on(
     harness: FlowHarness,
     flow_name: Option<String>,
     prompt: Option<String>,
-    skills: &PickedSkills,
+    skills: &flows::ShipReviewSkills,
 ) -> Result<Option<FlowSummary>, String> {
-    let request = flows::start_request(
-        worktree,
-        mode,
-        harness,
-        flow_name,
-        prompt,
-        skills.as_override(),
-    );
+    let request = flows::start_request(worktree, mode, harness, flow_name, prompt, skills);
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
 }
 
@@ -393,10 +376,9 @@ pub fn start_review_on(
     harness: FlowHarness,
     pr: &GitHubPullPage,
     expected_head: Option<&GitOid>,
-    skills: &PickedSkills,
+    skills: Option<&flows::ReviewSkills>,
 ) -> Result<Option<FlowSummary>, String> {
-    let request =
-        flows::start_review_request(worktree, harness, pr, expected_head, skills.as_override());
+    let request = flows::start_review_request(worktree, harness, pr, expected_head, skills);
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_review_flow(request)
 }
 
@@ -535,7 +517,7 @@ fn start(
         harness,
         start_args.flow_name.map(str::to_owned),
         start_args.prompt.map(str::to_owned),
-        start_args.skills.as_override(),
+        &start_args.skills,
     );
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
@@ -948,24 +930,28 @@ mod tests {
         assert_eq!(resolved.prompt, Some("fix bug"));
         assert_eq!(
             resolved.skills,
-            PickedSkills::Selected(vec![
-                flows::SkillName::parse("tigerstyle").unwrap(),
-                flows::SkillName::parse("thermo-nuclear-review").unwrap(),
-            ])
+            flows::ShipReviewSkills::Selected(
+                flows::ReviewSkills::parse(
+                    flows::SkillName::parse("tigerstyle").unwrap(),
+                    vec![flows::SkillName::parse("thermo-nuclear-review").unwrap()],
+                )
+                .unwrap()
+            )
         );
 
         assert_eq!(
-            parse_cli_skills("").unwrap(),
-            Vec::<flows::SkillName>::new(),
-            "empty --skills selects zero skills"
+            parse_cli_ship_skills("").unwrap(),
+            flows::ShipReviewSkills::Skip,
+            "empty --skills skips review on ship"
         );
         assert_eq!(
-            parse_cli_skills("  ").unwrap(),
-            Vec::<flows::SkillName>::new(),
-            "whitespace-only --skills selects zero skills"
+            parse_cli_ship_skills("  ").unwrap(),
+            flows::ShipReviewSkills::Skip,
+            "whitespace-only --skills skips review on ship"
         );
-        assert!(parse_cli_skills("tigerstyle,tigerstyle").is_err());
-        assert!(parse_cli_skills("bad skill").is_err());
+        assert!(parse_cli_review_skills("").is_err());
+        assert!(parse_cli_ship_skills("tigerstyle,tigerstyle").is_err());
+        assert!(parse_cli_ship_skills("bad skill").is_err());
     }
 
     #[test]

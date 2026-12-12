@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::agent::FlowHarness;
-use lune_domain::flows::{self, FlowMode, FlowSpec, SkillName};
+use lune_domain::flows::{self, FlowMode, FlowSpec, ReviewSkills, ShipReviewSkills, SkillName};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
@@ -35,7 +35,7 @@ use crate::attached;
 use crate::cadence::Cadence;
 use crate::checks;
 use crate::close::{self, Act, Plan};
-use crate::flow::{FlowStart, PickedSkills};
+use crate::flow::FlowStart;
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
 use crate::host::{Event, Events, NO_LUNED};
 use crate::issue;
@@ -464,7 +464,7 @@ pub enum Heard {
         agent: agents::Harness,
         ask: skills::AskId,
         skills: Result<Vec<skills::Skill>, String>,
-        default_ship_skills: Option<Vec<SkillName>>,
+        default_ship_skills: Result<Option<Vec<SkillName>>, String>,
     },
 }
 
@@ -534,7 +534,7 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
             agent,
             ask,
             skills: Err(why),
-            default_ship_skills: None,
+            default_ship_skills: Ok(None),
         },
     }
 }
@@ -636,11 +636,11 @@ pub fn ask(
                 .expect("flow skills ask requires a luned folder")
                 .to_owned();
             Box::new(move || {
-                let mut default_ship_skills = None;
+                let mut default_ship_skills = Ok(None);
                 let skills = match Luned::at(&luned, &on, reach::ANSWER) {
                     Ok(mut client) => {
                         if wants_defaults {
-                            default_ship_skills = client.default_ship_skills().ok().flatten();
+                            default_ship_skills = client.default_ship_skills();
                         }
                         client.skills(&dir, agent)
                     }
@@ -1399,9 +1399,7 @@ impl FlowSkillsState {
     fn enter_label(&self) -> &'static str {
         match self.kind() {
             FlowSkillsKind::Ship => {
-                if self.checked.is_empty()
-                    && (self.touched || !matches!(self.search.listing(), skills::Listing::Finding))
-                {
+                if self.checked.is_empty() {
                     "Skip review"
                 } else {
                     "Ship"
@@ -1416,16 +1414,30 @@ impl FlowSkillsState {
         ask: skills::AskId,
         agent: agents::Harness,
         skills: Result<Vec<skills::Skill>, String>,
-        default_ship_skills: Option<Vec<SkillName>>,
+        default_ship_skills: Result<Option<Vec<SkillName>>, String>,
     ) {
-        if self.kind() == FlowSkillsKind::Ship
-            && let Some(configured) = default_ship_skills
-        {
-            self.defaults = configured;
-            if !self.touched {
-                self.checked = self.defaults.clone();
+        if !self.search.expects(ask, agent) {
+            return;
+        }
+        if self.kind() == FlowSkillsKind::Ship {
+            match default_ship_skills {
+                Ok(Some(configured)) => {
+                    assert!(configured.len() <= flows::STAGE_SKILLS_MAX);
+                    self.defaults = configured;
+                    if !self.touched {
+                        self.checked = self.defaults.clone();
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    if skills.is_ok() {
+                        self.error = Some(format!("using built-in defaults: {why}"));
+                    }
+                }
             }
         }
+        assert!(self.defaults.len() <= flows::STAGE_SKILLS_MAX);
+        assert!(self.checked.len() <= flows::STAGE_SKILLS_MAX);
         let ordered = skills.map(|listed| {
             let valid: Vec<skills::Skill> = listed
                 .into_iter()
@@ -1439,9 +1451,14 @@ impl FlowSkillsState {
                 {
                     out.push(found.clone());
                 } else if let Some(name) = skills::Name::new(picked.as_str().to_owned()) {
+                    let description = if self.defaults.contains(picked) {
+                        "(configured default)"
+                    } else {
+                        "(not found for this harness)"
+                    };
                     out.push(skills::Skill {
                         name,
-                        description: "(configured default)".to_owned(),
+                        description: description.to_owned(),
                         runs: skills::Runs::ForAnyone,
                     });
                 }
@@ -1457,10 +1474,15 @@ impl FlowSkillsState {
             }
             out
         });
-        let _ = self.search.fill(ask, agent, ordered);
+        let filled = self.search.fill(ask, agent, ordered);
+        assert!(
+            filled,
+            "search.expects(ask, agent) guaranteed fill succeeds"
+        );
     }
 
     fn toggle_skill_name(&mut self, raw: &str) {
+        assert!(self.checked.len() <= flows::STAGE_SKILLS_MAX);
         self.error = None;
         let Ok(skill) = SkillName::parse(raw) else {
             return;
@@ -1476,6 +1498,7 @@ impl FlowSkillsState {
         } else {
             self.checked.push(skill);
         }
+        assert!(self.checked.len() <= flows::STAGE_SKILLS_MAX);
     }
 
     fn toggle_selected(&mut self) {
@@ -1511,13 +1534,31 @@ impl FlowSkillsState {
                 return Err(Box::new(self));
             }
         };
-        let skills = if use_defaults || !self.touched {
-            PickedSkills::Default
-        } else if self.kind() == FlowSkillsKind::Review && self.checked.is_empty() {
+        if self.kind() == FlowSkillsKind::Review
+            && !use_defaults
+            && self.touched
+            && self.checked.is_empty()
+        {
             self.error = Some("pick at least one skill to review".to_owned());
             return Err(Box::new(self));
-        } else {
-            PickedSkills::Selected(self.checked)
+        }
+        let to_ship = |checked: Vec<SkillName>, touched: bool| -> ShipReviewSkills {
+            if use_defaults || !touched {
+                ShipReviewSkills::Default
+            } else {
+                ShipReviewSkills::from_list(checked)
+                    .expect("FlowSkillsState keeps checked skills unique and bounded")
+            }
+        };
+        let to_review = |checked: Vec<SkillName>, touched: bool| -> Option<ReviewSkills> {
+            if use_defaults || !touched {
+                None
+            } else {
+                Some(
+                    ReviewSkills::from_list(checked)
+                        .expect("FlowSkillsState keeps checked skills unique and bounded"),
+                )
+            }
         };
         let picked = match self.target {
             FlowSkillsTarget::StartFlow {
@@ -1533,7 +1574,7 @@ impl FlowSkillsState {
                     start: FlowStart::Ship {
                         mode,
                         prompt,
-                        skills,
+                        skills: to_ship(self.checked, self.touched),
                     },
                     go: None,
                 },
@@ -1541,8 +1582,12 @@ impl FlowSkillsState {
             },
             FlowSkillsTarget::PullLink { on, target, kind } => {
                 let pulls = match kind {
-                    FlowSkillsKind::Ship => Pulls::ship(harness, skills),
-                    FlowSkillsKind::Review => Pulls::review(harness, skills),
+                    FlowSkillsKind::Ship => {
+                        Pulls::ship(harness, to_ship(self.checked, self.touched))
+                    }
+                    FlowSkillsKind::Review => {
+                        Pulls::review(harness, to_review(self.checked, self.touched))
+                    }
                 };
                 Picked::Done {
                     done: Done::Pull { on, target, pulls },
@@ -1555,8 +1600,12 @@ impl FlowSkillsState {
                 kind,
             } => {
                 let pulls = match kind {
-                    FlowSkillsKind::Ship => Pulls::ship(harness, skills),
-                    FlowSkillsKind::Review => Pulls::review(harness, skills),
+                    FlowSkillsKind::Ship => {
+                        Pulls::ship(harness, to_ship(self.checked, self.touched))
+                    }
+                    FlowSkillsKind::Review => {
+                        Pulls::review(harness, to_review(self.checked, self.touched))
+                    }
                 };
                 Picked::Pull {
                     context: *context,
@@ -4027,14 +4076,12 @@ impl Picker {
             let (lines, body_at) = anchored(notes, body, rows);
             assert_eq!(lines.len(), rows);
             assert!(body_at <= rows);
-            let selected_note = if skills.kind() == FlowSkillsKind::Ship
-                && skills.checked.is_empty()
-                && (skills.touched || !matches!(search.listing(), skills::Listing::Finding))
-            {
-                "skip review".to_owned()
-            } else {
-                format!("{} selected", skills.checked.len())
-            };
+            let selected_note =
+                if skills.kind() == FlowSkillsKind::Ship && skills.checked.is_empty() {
+                    "skip review".to_owned()
+                } else {
+                    format!("{} selected", skills.checked.len())
+                };
             let list_count = count(search.selected(), search.count());
             let right = if list_count.is_empty() {
                 selected_note
@@ -10040,7 +10087,10 @@ mod tests {
                 done: Done::Pull {
                     on: Machine::Local,
                     target: menu::PullTarget::Work(work),
-                    pulls: Pulls::ship(lune_domain::agent::FlowHarness::Pi, PickedSkills::Default,),
+                    pulls: Pulls::ship(
+                        lune_domain::agent::FlowHarness::Pi,
+                        ShipReviewSkills::Default,
+                    ),
                 },
                 origin: Origin::Views,
             }
@@ -10249,10 +10299,7 @@ mod tests {
         let review = Picked::Pull {
             context: fix_context(Origin::Sidebar),
             work,
-            pulls: Pulls::review(
-                lune_domain::agent::FlowHarness::ClaudeCode,
-                PickedSkills::Default,
-            ),
+            pulls: Pulls::review(lune_domain::agent::FlowHarness::ClaudeCode, None),
         };
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
@@ -12275,7 +12322,7 @@ mod tests {
                 skill("thermo-nuclear-review", "Deep review"),
                 skill("security-audit", "Security check"),
             ]),
-            default_ship_skills: Some(vec![skill_name("tigerstyle")]),
+            default_ship_skills: Ok(Some(vec![skill_name("tigerstyle")])),
         });
         let shown = said(&picker);
         assert!(shown.contains("[x] /tigerstyle"), "{shown}");
@@ -12311,7 +12358,9 @@ mod tests {
                     start: crate::flow::FlowStart::Ship {
                         mode: lune_domain::flows::FlowMode::Unattended,
                         prompt: Some("fix race condition".to_owned()),
-                        skills: PickedSkills::Selected(vec![skill_name("security-audit")]),
+                        skills: ShipReviewSkills::Selected(ReviewSkills::single(skill_name(
+                            "security-audit",
+                        ))),
                     },
                     go: None,
                 },
@@ -12343,7 +12392,7 @@ mod tests {
                     start: crate::flow::FlowStart::Ship {
                         mode: lune_domain::flows::FlowMode::Unattended,
                         prompt: None,
-                        skills: PickedSkills::Selected(Vec::new()),
+                        skills: ShipReviewSkills::Skip,
                     },
                     go: None,
                 },
@@ -12368,7 +12417,7 @@ mod tests {
                     start: crate::flow::FlowStart::Ship {
                         mode: lune_domain::flows::FlowMode::Unattended,
                         prompt: None,
-                        skills: PickedSkills::Default,
+                        skills: ShipReviewSkills::Default,
                     },
                     go: None,
                 },
@@ -12410,7 +12459,7 @@ mod tests {
                 skill("thermo-nuclear-review", "Deep review"),
                 skill("tigerstyle", "TigerStyle"),
             ]),
-            default_ship_skills: None,
+            default_ship_skills: Ok(None),
         });
         let shown = said(&picker);
         assert!(
@@ -12454,9 +12503,90 @@ mod tests {
                 work,
                 pulls: Pulls::review(
                     lune_domain::agent::FlowHarness::Pi,
-                    PickedSkills::Selected(vec![skill_name("tigerstyle")]),
+                    Some(ReviewSkills::single(skill_name("tigerstyle"))),
                 ),
             }
         );
+    }
+
+    #[test]
+    fn flow_skills_surfaces_default_errors_labels_harness_missing_skills_and_keeps_skip_on_tab() {
+        let skill = |name: &str, desc: &str| skills::Skill {
+            name: skills::Name::new(name.to_owned()).unwrap(),
+            description: desc.to_owned(),
+            runs: skills::Runs::ForAnyone,
+        };
+        let skill_name = |name: &str| SkillName::parse(name).unwrap();
+
+        // Ship -> PR (auto) -> default_ship_skills fails -> surfaces warning without breaking list.
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "ship");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "pr auto");
+        press(&mut picker, KeyCode::Enter);
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::ClaudeCode,
+            ask: *ask,
+            skills: Ok(vec![skill("claude-only", "Only on Claude")]),
+            default_ship_skills: Err("daemon timed out".to_owned()),
+        });
+        let shown = said(&picker);
+        assert!(
+            shown.contains("using built-in defaults: daemon timed out"),
+            "{shown}"
+        );
+        assert!(shown.contains("[ ] /claude-only"), "{shown}");
+
+        // Clear all, select claude-only, Tab to Pi (which lacks claude-only) -> accurate label.
+        picker.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        typed(&mut picker, "claude-only");
+        press(&mut picker, KeyCode::Char(' '));
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask: ask_pi, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::Pi,
+            ask: *ask_pi,
+            skills: Ok(vec![skill("tigerstyle", "TigerStyle")]),
+            default_ship_skills: Ok(Some(vec![skill_name("tigerstyle")])),
+        });
+        let shown = said(&picker);
+        assert!(shown.contains("(not found for this harness)"), "{shown}");
+        assert!(!shown.contains("(configured default)"), "{shown}");
+
+        // Empty configured ship defaults stay "skip review" / "Skip review" while Tab reloads.
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "ship");
+        press(&mut picker, KeyCode::Enter);
+        typed(&mut picker, "pr auto");
+        press(&mut picker, KeyCode::Enter);
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::ClaudeCode,
+            ask: *ask,
+            skills: Ok(vec![skill("tigerstyle", "TigerStyle")]),
+            default_ship_skills: Ok(Some(Vec::new())),
+        });
+        assert!(said(&picker).contains("skip review"));
+        assert!(said(&picker).contains("Skip review"));
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        let shown = said(&picker);
+        assert!(shown.contains("skip review"), "{shown}");
+        assert!(shown.contains("Skip review"), "{shown}");
     }
 }

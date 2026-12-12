@@ -952,8 +952,18 @@ fn format_finding_list_row(
     }
     let marker = if active { " ▸ " } else { "   " };
     let loc = format!("{}  {}", finding.id(), finding.location_label());
-    let skill_label = format!(" · {}", finding.skill());
-    let prefix_width = marker.width() + loc.width() + skill_label.width() + badges.width() + 2;
+    let raw_skill = format!(" · {}", finding.skill());
+    let fixed_width = marker.width() + loc.width() + badges.width();
+    let skill_room = inner.saturating_sub(fixed_width);
+    let skill_cap = (inner / 3).max(16).min(skill_room);
+    let skill_label = if raw_skill.width() > skill_cap && skill_cap >= 4 {
+        sidebar::cut(&raw_skill, skill_cap)
+    } else if raw_skill.width() <= skill_room {
+        raw_skill
+    } else {
+        String::new()
+    };
+    let prefix_width = fixed_width + skill_label.width() + 2;
     let summary_room = inner.saturating_sub(prefix_width);
     let summary = if summary_room > 0 {
         format!(
@@ -981,8 +991,13 @@ fn format_finding_list_row(
                     Modifier::empty()
                 }),
         ),
-        Span::styled(skill_label, Style::new().fg(moonlight::MAUVE).bg(bg)),
     ];
+    if !skill_label.is_empty() {
+        spans.push(Span::styled(
+            skill_label,
+            Style::new().fg(moonlight::MAUVE).bg(bg),
+        ));
+    }
     if off_diff {
         spans.push(Span::styled(
             " [off-diff]",
@@ -1292,5 +1307,33 @@ mod tests {
             load_review_dir(dir.path(), &head),
             LoadOutcome::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn finding_list_row_caps_long_multi_skill_label_so_badges_and_summary_stay_visible() {
+        let finding = ReviewFinding::new(
+            FindingId::parse("f1").unwrap(),
+            FindingSkill::parse(
+                "make-illegal-states-unrepresentable, thermo-nuclear-review, tigerstyle",
+            )
+            .unwrap(),
+            ReviewPath::parse("src/lib.rs").unwrap(),
+            LineRange::single(NonZeroU32::new(10).unwrap()),
+            DiffSide::Right,
+            FindingSummary::parse("check bounds").unwrap(),
+            FindingDisposition::Comment {
+                draft: FindingBody::parse("draft").unwrap(),
+                state: CommentState::Pending {
+                    edited: true,
+                    skipped: false,
+                },
+            },
+        );
+        let line = format_finding_list_row(&finding, true, false, 100);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(rendered.width() <= 100, "row overflowed width: {rendered}");
+        assert!(rendered.contains("[off-diff]"), "{rendered}");
+        assert!(rendered.contains("[edited]"), "{rendered}");
+        assert!(rendered.contains("check bounds"), "{rendered}");
     }
 }

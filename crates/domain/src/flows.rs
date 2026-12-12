@@ -355,6 +355,39 @@ pub fn default_review_skills() -> ReviewSkills {
     .expect("built-in default review skills are unique and bounded")
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ShipReviewSkills {
+    #[default]
+    Default,
+    Skip,
+    Selected(ReviewSkills),
+}
+
+impl ShipReviewSkills {
+    pub fn from_list(skills: Vec<SkillName>) -> Result<ShipReviewSkills, String> {
+        if skills.is_empty() {
+            return Ok(ShipReviewSkills::Skip);
+        }
+        ReviewSkills::from_list(skills).map(ShipReviewSkills::Selected)
+    }
+
+    pub fn parse_selection(raw: &[String]) -> Result<ShipReviewSkills, String> {
+        let parsed = parse_skill_selection(raw)?;
+        ShipReviewSkills::from_list(parsed)
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> Option<api::ReviewSkillSelection> {
+        match self {
+            ShipReviewSkills::Default => None,
+            ShipReviewSkills::Skip => Some(api::ReviewSkillSelection { skills: Vec::new() }),
+            ShipReviewSkills::Selected(skills) => Some(api::ReviewSkillSelection {
+                skills: skills.to_api(),
+            }),
+        }
+    }
+}
+
 pub fn parse_skill_selection(raw: &[String]) -> Result<Vec<SkillName>, String> {
     if raw.len() > STAGE_SKILLS_MAX {
         return Err(format!(
@@ -391,10 +424,10 @@ impl SkillName {
         }
         if raw
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '`' | '\'' | '"'))
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '`' | '\'' | '"'))
         {
             return Err(
-                "review skill must not contain whitespace, control characters, backticks, or quotes"
+                "review skill must not contain whitespace, control characters, commas, backticks, or quotes"
                     .to_owned(),
             );
         }
@@ -499,6 +532,14 @@ impl ReviewSkills {
             return Err("review stage must list at least one skill".to_owned());
         };
         ReviewSkills::parse(primary, iter.collect())
+    }
+
+    pub fn parse_selection(raw: &[String]) -> Result<ReviewSkills, String> {
+        let parsed = parse_skill_selection(raw)?;
+        if parsed.is_empty() {
+            return Err("review flow requires at least one skill".to_owned());
+        }
+        ReviewSkills::from_list(parsed)
     }
 
     #[must_use]
@@ -894,53 +935,56 @@ impl FlowSpec {
         out
     }
 
-    pub fn with_review_skills(&self, picked: &[SkillName]) -> Result<FlowSpec, String> {
+    pub fn with_review_skills(&self, picked: &ShipReviewSkills) -> Result<FlowSpec, String> {
         self.validate()?;
         let mut stages = Vec::with_capacity(self.stages.len() + 1);
-        if picked.is_empty() {
-            for stage in &self.stages {
-                if !matches!(stage.kind, StageKind::ReviewSkill(_)) {
-                    stages.push(stage.clone());
-                }
-            }
-            if stages.is_empty() {
-                return Err(format!(
-                    "flow {}: has no stages left after skipping review",
-                    self.name
-                ));
-            }
-        } else {
-            let skills = ReviewSkills::from_list(picked.to_vec())?;
-            let label = if skills.is_single() {
-                default_skill_label(skills.primary().as_str()).to_owned()
-            } else {
-                "review".to_owned()
-            };
-            let replacement = StageSpec {
-                label,
-                kind: StageKind::ReviewSkill(skills),
-            };
-            let mut inserted = false;
-            for stage in &self.stages {
-                match &stage.kind {
-                    StageKind::ReviewSkill(_) => {
-                        if !inserted {
-                            stages.push(replacement.clone());
-                            inserted = true;
-                        }
-                    }
-                    StageKind::Land => {
-                        if !inserted {
-                            stages.push(replacement.clone());
-                            inserted = true;
-                        }
+        match picked {
+            ShipReviewSkills::Default => return Ok(self.clone()),
+            ShipReviewSkills::Skip => {
+                for stage in &self.stages {
+                    if !matches!(stage.kind, StageKind::ReviewSkill(_)) {
                         stages.push(stage.clone());
                     }
-                    StageKind::Implement => stages.push(stage.clone()),
+                }
+                if stages.is_empty() {
+                    return Err(format!(
+                        "flow {}: has no stages left after skipping review",
+                        self.name
+                    ));
                 }
             }
-            if !inserted {
-                stages.push(replacement);
+            ShipReviewSkills::Selected(skills) => {
+                let label = if skills.is_single() {
+                    default_skill_label(skills.primary().as_str()).to_owned()
+                } else {
+                    "review".to_owned()
+                };
+                let replacement = StageSpec {
+                    label,
+                    kind: StageKind::ReviewSkill(skills.clone()),
+                };
+                let mut inserted = false;
+                for stage in &self.stages {
+                    match &stage.kind {
+                        StageKind::ReviewSkill(_) => {
+                            if !inserted {
+                                stages.push(replacement.clone());
+                                inserted = true;
+                            }
+                        }
+                        StageKind::Land => {
+                            if !inserted {
+                                stages.push(replacement.clone());
+                                inserted = true;
+                            }
+                            stages.push(stage.clone());
+                        }
+                        StageKind::Implement => stages.push(stage.clone()),
+                    }
+                }
+                if !inserted {
+                    stages.push(replacement);
+                }
             }
         }
         let updated = FlowSpec {
@@ -949,6 +993,29 @@ impl FlowSpec {
             policy: self.policy.clone(),
         };
         updated.validate()?;
+        match picked {
+            ShipReviewSkills::Default => unreachable!("returned early above"),
+            ShipReviewSkills::Skip => {
+                assert!(
+                    !updated
+                        .stages
+                        .iter()
+                        .any(|stage| matches!(stage.kind, StageKind::ReviewSkill(_))),
+                    "skipping review leaves no review stages"
+                );
+            }
+            ShipReviewSkills::Selected(skills) => {
+                let review_stages: Vec<&ReviewSkills> = updated
+                    .stages
+                    .iter()
+                    .filter_map(|stage| match &stage.kind {
+                        StageKind::ReviewSkill(s) => Some(s),
+                        StageKind::Implement | StageKind::Land => None,
+                    })
+                    .collect();
+                assert_eq!(review_stages, vec![skills]);
+            }
+        }
         Ok(updated)
     }
 
@@ -1225,33 +1292,58 @@ pub enum AuditOutcome {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "ReviewAuditOutcomesOnDisk", into = "ReviewAuditOutcomesOnDisk")]
+#[serde(
+    try_from = "ReviewAuditOutcomesOnDisk",
+    into = "ReviewAuditOutcomesOnDisk"
+)]
 pub struct ReviewAuditOutcomes {
     by_skill: BTreeMap<SkillName, AuditOutcome>,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum ReviewAuditOutcomesOnDisk {
-    BySkill {
-        by_skill: BTreeMap<SkillName, AuditOutcome>,
-    },
-    Legacy {
-        #[serde(default)]
-        illegal_states: AuditOutcome,
-        #[serde(default)]
-        thermo_nuclear: AuditOutcome,
-    },
+#[serde(deny_unknown_fields)]
+struct ReviewAuditOutcomesBySkillOnDisk {
+    by_skill: BTreeMap<SkillName, AuditOutcome>,
 }
 
-impl From<ReviewAuditOutcomesOnDisk> for ReviewAuditOutcomes {
-    fn from(disk: ReviewAuditOutcomesOnDisk) -> ReviewAuditOutcomes {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewAuditOutcomesLegacyOnDisk {
+    #[serde(default)]
+    illegal_states: AuditOutcome,
+    #[serde(default)]
+    thermo_nuclear: AuditOutcome,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ReviewAuditOutcomesOnDisk {
+    BySkill(ReviewAuditOutcomesBySkillOnDisk),
+    Legacy(ReviewAuditOutcomesLegacyOnDisk),
+}
+
+impl TryFrom<ReviewAuditOutcomesOnDisk> for ReviewAuditOutcomes {
+    type Error = String;
+
+    fn try_from(disk: ReviewAuditOutcomesOnDisk) -> Result<ReviewAuditOutcomes, String> {
         match disk {
-            ReviewAuditOutcomesOnDisk::BySkill { by_skill } => ReviewAuditOutcomes { by_skill },
-            ReviewAuditOutcomesOnDisk::Legacy {
+            ReviewAuditOutcomesOnDisk::BySkill(ReviewAuditOutcomesBySkillOnDisk {
+                mut by_skill,
+            }) => {
+                if by_skill.len() > STAGE_SKILLS_MAX {
+                    return Err(format!(
+                        "review audit outcomes lists {} entries, exceeding {STAGE_SKILLS_MAX}",
+                        by_skill.len()
+                    ));
+                }
+                by_skill.retain(|_, outcome| *outcome != AuditOutcome::Pending);
+                assert!(by_skill.len() <= STAGE_SKILLS_MAX);
+                Ok(ReviewAuditOutcomes { by_skill })
+            }
+            ReviewAuditOutcomesOnDisk::Legacy(ReviewAuditOutcomesLegacyOnDisk {
                 illegal_states,
                 thermo_nuclear,
-            } => {
+            }) => {
                 let mut by_skill = BTreeMap::new();
                 if illegal_states != AuditOutcome::Pending {
                     by_skill.insert(
@@ -1267,7 +1359,8 @@ impl From<ReviewAuditOutcomesOnDisk> for ReviewAuditOutcomes {
                         thermo_nuclear,
                     );
                 }
-                ReviewAuditOutcomes { by_skill }
+                assert!(by_skill.len() <= STAGE_SKILLS_MAX);
+                Ok(ReviewAuditOutcomes { by_skill })
             }
         }
     }
@@ -1275,9 +1368,9 @@ impl From<ReviewAuditOutcomesOnDisk> for ReviewAuditOutcomes {
 
 impl From<ReviewAuditOutcomes> for ReviewAuditOutcomesOnDisk {
     fn from(outcomes: ReviewAuditOutcomes) -> ReviewAuditOutcomesOnDisk {
-        ReviewAuditOutcomesOnDisk::BySkill {
+        ReviewAuditOutcomesOnDisk::BySkill(ReviewAuditOutcomesBySkillOnDisk {
             by_skill: outcomes.by_skill,
-        }
+        })
     }
 }
 
@@ -1445,7 +1538,7 @@ pub fn start_request(
     harness: FlowHarness,
     flow_name: Option<String>,
     prompt: Option<String>,
-    review_skills: Option<&[SkillName]>,
+    review_skills: &ShipReviewSkills,
 ) -> api::StartFlowRequest {
     let entry = match prompt {
         Some(prompt) => api::start_flow_request::Entry::ImplementPrompt(prompt),
@@ -1458,9 +1551,7 @@ pub fn start_request(
         mode: mode.to_api().into(),
         harness: harness.harness().to_api().into(),
         entry: Some(entry),
-        review_skills: review_skills.map(|skills| api::ReviewSkillSelection {
-            skills: skills.iter().map(|s| s.as_str().to_owned()).collect(),
-        }),
+        review_skills: review_skills.to_api(),
     }
 }
 
@@ -1470,7 +1561,7 @@ pub fn start_review_request(
     harness: FlowHarness,
     pr: &GitHubPullPage,
     expected_head_sha: Option<&GitOid>,
-    review_skills: Option<&[SkillName]>,
+    review_skills: Option<&ReviewSkills>,
 ) -> api::StartReviewFlowRequest {
     api::StartReviewFlowRequest {
         on: None,
@@ -1479,7 +1570,7 @@ pub fn start_review_request(
         pr_url: pr.url().to_owned(),
         expected_head_sha: expected_head_sha.map(|oid| oid.as_str().to_owned()),
         review_skills: review_skills.map(|skills| api::ReviewSkillSelection {
-            skills: skills.iter().map(|s| s.as_str().to_owned()).collect(),
+            skills: skills.to_api(),
         }),
     }
 }
@@ -12765,12 +12856,21 @@ mod tests {
             ]
         );
 
-        let skipped = default.with_review_skills(&[]).unwrap();
+        let unchanged = default
+            .with_review_skills(&ShipReviewSkills::Default)
+            .unwrap();
+        assert_eq!(unchanged, default);
+
+        let skipped = default.with_review_skills(&ShipReviewSkills::Skip).unwrap();
         assert_eq!(skipped.stages.len(), 2);
         assert_eq!(skipped.stages[0].kind, StageKind::Implement);
         assert_eq!(skipped.stages[1].kind, StageKind::Land);
 
-        let one = default.with_review_skills(&[skill("tigerstyle")]).unwrap();
+        let one = default
+            .with_review_skills(&ShipReviewSkills::Selected(ReviewSkills::single(skill(
+                "tigerstyle",
+            ))))
+            .unwrap();
         assert_eq!(one.stages.len(), 3);
         assert_eq!(one.stages[1].label, "tigerstyle");
         assert_eq!(
@@ -12778,17 +12878,16 @@ mod tests {
             StageKind::ReviewSkill(ReviewSkills::single(skill("tigerstyle")))
         );
 
+        let two_skills = ReviewSkills::parse(skill("tigerstyle"), vec![skill("simplify")]).unwrap();
         let two = default
-            .with_review_skills(&[skill("tigerstyle"), skill("simplify")])
+            .with_review_skills(&ShipReviewSkills::Selected(two_skills.clone()))
             .unwrap();
         assert_eq!(two.stages.len(), 3);
         assert_eq!(two.stages[1].label, "review");
-        assert_eq!(
-            two.stages[1].kind,
-            StageKind::ReviewSkill(
-                ReviewSkills::parse(skill("tigerstyle"), vec![skill("simplify")]).unwrap()
-            )
-        );
+        assert_eq!(two.stages[1].kind, StageKind::ReviewSkill(two_skills));
+
+        assert!(SkillName::parse("a,b").is_err());
+        assert!(SkillName::parse("a,").is_err());
 
         let three_review = ReviewSkills::from_list(vec![
             skill("make-illegal-states-unrepresentable"),
@@ -12817,6 +12916,44 @@ mod tests {
         assert_eq!(
             legacy_outcomes.get(&ReviewArtifact::new(skill("thermo-nuclear-review"))),
             AuditOutcome::Skipped
+        );
+
+        // Corrupt by_skill payloads must fail deserialization instead of falling
+        // through to Legacy and silently resetting outcomes to Pending.
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": { "bad skill": "Produced" }
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": "corrupt"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": {},
+                "extra": true
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "illegal_states": "Produced",
+                "extra": true
+            }))
+            .is_err()
+        );
+        let too_many: BTreeMap<String, &str> = (0..=STAGE_SKILLS_MAX)
+            .map(|i| (format!("skill-{i}"), "Produced"))
+            .collect();
+        assert!(
+            serde_json::from_value::<ReviewAuditOutcomes>(serde_json::json!({
+                "by_skill": too_many
+            }))
+            .is_err()
         );
     }
 

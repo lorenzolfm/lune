@@ -12,8 +12,8 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
     MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome, ReviewContext,
-    ReviewStage, STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StageGateFailure, StepLimits,
-    StepPromptText, StepStamp, StepTimeout, UnattendedStage,
+    ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StageGateFailure,
+    StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
 use lune_domain::projects::{Argv, Dir};
@@ -1010,6 +1010,10 @@ fn render_triage_prompt(
         !audits.is_empty(),
         "triage always follows at least one audit"
     );
+    assert!(
+        audits.len() <= STAGE_SKILLS_MAX,
+        "triage receives at most STAGE_SKILLS_MAX audits"
+    );
     let my_voice = spelled_skill(harness, "my-voice");
     let context_path = review_dir.join(CONTEXT_FILE);
     let findings_path = review_dir.join(FINDINGS_INCOMING_FILE);
@@ -1036,7 +1040,20 @@ fn render_triage_prompt(
         context_path.display()
     );
     for (artifact, outcome) in audits {
-        let audit_path = review_dir.join(artifact.file_name());
+        let primary_path = review_dir.join(artifact.file_name());
+        let audit_path = if !primary_path.is_file()
+            && *outcome == AuditOutcome::Produced
+            && let Some(legacy_name) = artifact.legacy_file_name()
+        {
+            let legacy_path = review_dir.join(legacy_name);
+            if legacy_path.is_file() {
+                legacy_path
+            } else {
+                primary_path
+            }
+        } else {
+            primary_path
+        };
         let _ = writeln!(
             prompt,
             "- {} findings: {} ({})",
@@ -1170,7 +1187,11 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
 
 pub fn clear_review_artifact(review_dir: &Path, artifact: &ReviewArtifact) -> Result<(), String> {
     assert!(!review_dir.as_os_str().is_empty());
-    remove_if_exists(&review_dir.join(artifact.file_name()))
+    remove_if_exists(&review_dir.join(artifact.file_name()))?;
+    if let Some(legacy_name) = artifact.legacy_file_name() {
+        remove_if_exists(&review_dir.join(legacy_name))?;
+    }
+    Ok(())
 }
 
 fn lock_review_dir_for_flow(review_dir: &Path) -> Result<File, String> {
@@ -3327,15 +3348,40 @@ mod tests {
         fs::write(&findings_incoming, "stale incoming findings").unwrap();
         fs::write(&review_incoming, "{}").unwrap();
 
-        prepare_fresh_review_stage(dir.path(), &ReviewStage::Audit(illegal_artifact), &ctx)
-            .unwrap();
+        let legacy_illegal = dir.path().join("illegal-states.md");
+        fs::write(&legacy_illegal, "stale legacy illegal").unwrap();
+        prepare_fresh_review_stage(
+            dir.path(),
+            &ReviewStage::Audit(illegal_artifact.clone()),
+            &ctx,
+        )
+        .unwrap();
         assert!(!illegal.exists());
+        assert!(!legacy_illegal.exists());
         assert!(thermo.exists());
         assert!(context.exists());
         assert!(findings.exists());
         assert!(review_json.exists());
         assert!(findings_incoming.exists());
         assert!(review_incoming.exists());
+
+        // Legacy audit file written before a daemon upgrade is still found by triage
+        // when the audit outcome was Produced and the new audit-<skill>.md is absent.
+        fs::write(&legacy_illegal, "# Legacy findings\n").unwrap();
+        let prompt = render_triage_prompt(
+            FlowHarness::ClaudeCode,
+            &ctx,
+            dir.path(),
+            &[
+                (illegal_artifact, AuditOutcome::Produced),
+                (thermo_artifact, AuditOutcome::Produced),
+            ],
+            false,
+        );
+        assert!(
+            prompt.contains(&format!("{} (present)", legacy_illegal.display())),
+            "triage prompt must fall back to legacy illegal-states.md after upgrade:\n{prompt}"
+        );
 
         prepare_fresh_review_stage(dir.path(), &ReviewStage::Triage, &ctx).unwrap();
         assert!(thermo.exists());

@@ -38,6 +38,8 @@ pub const FINDING_ID_BYTES_MAX: usize = 64;
 pub const FINDING_SKILL_BYTES_MAX: usize =
     STAGE_SKILLS_MAX * NAME_BYTES_MAX + (STAGE_SKILLS_MAX - 1) * 2;
 
+const FINDING_SKILL_RAW_BYTES_MAX: usize = FINDING_SKILL_BYTES_MAX + STAGE_SKILLS_MAX * 4;
+
 pub const FINDING_PATH_BYTES_MAX: usize = 1024;
 
 pub const FINDING_SUMMARY_BYTES_MAX: usize = 1024;
@@ -81,9 +83,15 @@ const _: () = assert!(FINDING_ID_DEDUPE_ATTEMPTS_MAX > 1);
 pub struct ReviewArtifact(SkillName);
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewArtifactSkillOnDisk {
+    skill: SkillName,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum ReviewArtifactOnDisk {
-    Skill { skill: SkillName },
+    Skill(ReviewArtifactSkillOnDisk),
     Legacy(String),
 }
 
@@ -92,7 +100,9 @@ impl TryFrom<ReviewArtifactOnDisk> for ReviewArtifact {
 
     fn try_from(raw: ReviewArtifactOnDisk) -> Result<ReviewArtifact, String> {
         match raw {
-            ReviewArtifactOnDisk::Skill { skill } => Ok(ReviewArtifact(skill)),
+            ReviewArtifactOnDisk::Skill(ReviewArtifactSkillOnDisk { skill }) => {
+                Ok(ReviewArtifact(skill))
+            }
             ReviewArtifactOnDisk::Legacy(legacy) => match legacy.as_str() {
                 "illegal-states" => Ok(ReviewArtifact(
                     SkillName::parse("make-illegal-states-unrepresentable")
@@ -109,7 +119,7 @@ impl TryFrom<ReviewArtifactOnDisk> for ReviewArtifact {
 
 impl From<ReviewArtifact> for ReviewArtifactOnDisk {
     fn from(artifact: ReviewArtifact) -> ReviewArtifactOnDisk {
-        ReviewArtifactOnDisk::Skill { skill: artifact.0 }
+        ReviewArtifactOnDisk::Skill(ReviewArtifactSkillOnDisk { skill: artifact.0 })
     }
 }
 
@@ -132,6 +142,15 @@ impl ReviewArtifact {
     #[must_use]
     pub fn stage_label(&self) -> &str {
         default_skill_label(self.0.as_str())
+    }
+
+    #[must_use]
+    pub fn legacy_file_name(&self) -> Option<&'static str> {
+        match self.0.as_str() {
+            "make-illegal-states-unrepresentable" => Some("illegal-states.md"),
+            "thermo-nuclear-review" => Some("thermo-nuclear.md"),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -234,9 +253,9 @@ pub struct FindingSkill(String);
 
 impl FindingSkill {
     pub fn parse(raw: &str) -> Result<FindingSkill, String> {
-        if raw.len() > FINDING_SKILL_BYTES_MAX {
+        if raw.len() > FINDING_SKILL_RAW_BYTES_MAX {
             return Err(format!(
-                "finding skill exceeds {FINDING_SKILL_BYTES_MAX} bytes"
+                "finding skill exceeds {FINDING_SKILL_RAW_BYTES_MAX} bytes"
             ));
         }
         let trimmed = raw.trim();
@@ -275,6 +294,7 @@ impl FindingSkill {
 
     #[must_use]
     pub fn from_skill(skill: &SkillName) -> FindingSkill {
+        assert!(!skill.as_str().contains(','));
         FindingSkill(skill.as_str().to_owned())
     }
 
@@ -2544,13 +2564,27 @@ mod tests {
 
         let artifact = ReviewArtifact::new(SkillName::parse("plugin:my-review").unwrap());
         assert_eq!(artifact.file_name(), "audit-plugin%3amy-review.md");
+        assert_eq!(artifact.legacy_file_name(), None);
         let legacy: ReviewArtifact = serde_json::from_str("\"illegal-states\"").unwrap();
         assert_eq!(legacy.skill_name(), "make-illegal-states-unrepresentable");
         assert_eq!(legacy.stage_label(), "illegal-states");
+        assert_eq!(legacy.legacy_file_name(), Some("illegal-states.md"));
         let encoded_artifact = serde_json::to_string(&artifact).unwrap();
         assert_eq!(
             serde_json::from_str::<ReviewArtifact>(&encoded_artifact).unwrap(),
             artifact
+        );
+        assert!(
+            serde_json::from_value::<ReviewArtifact>(serde_json::json!({
+                "skill": "tigerstyle",
+                "extra": 1
+            }))
+            .is_err()
+        );
+        let from_skill = FindingSkill::from_skill(artifact.skill());
+        assert_eq!(
+            FindingSkill::parse(from_skill.as_str()).unwrap(),
+            from_skill
         );
 
         let expected = GitOid::parse(SHA_A).unwrap();

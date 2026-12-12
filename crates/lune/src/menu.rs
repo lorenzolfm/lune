@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::agent::FlowHarness;
-use lune_domain::flows::{FlowControl, FlowMode};
+use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
@@ -31,7 +31,7 @@ use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
 use crate::flash;
-use crate::flow::{FlowStart, PickedSkills};
+use crate::flow::FlowStart;
 use crate::fuzzy::SingleLine;
 use crate::icons;
 use crate::issue::Repository;
@@ -407,11 +407,11 @@ pub enum Pulls {
     Agent(Harness),
     Review {
         harness: FlowHarness,
-        skills: PickedSkills,
+        skills: Option<ReviewSkills>,
     },
     Ship {
         harness: FlowHarness,
-        skills: PickedSkills,
+        skills: ShipReviewSkills,
     },
 }
 
@@ -422,22 +422,22 @@ impl Pulls {
             Pull::Agent => Ok(Pulls::Agent(agent)),
             Pull::Review => FlowHarness::of(agent).map(|harness| Pulls::Review {
                 harness,
-                skills: PickedSkills::Default,
+                skills: None,
             }),
             Pull::Ship => FlowHarness::of(agent).map(|harness| Pulls::Ship {
                 harness,
-                skills: PickedSkills::Default,
+                skills: ShipReviewSkills::Default,
             }),
         }
     }
 
     #[must_use]
-    pub fn ship(harness: FlowHarness, skills: PickedSkills) -> Pulls {
+    pub fn ship(harness: FlowHarness, skills: ShipReviewSkills) -> Pulls {
         Pulls::Ship { harness, skills }
     }
 
     #[must_use]
-    pub fn review(harness: FlowHarness, skills: PickedSkills) -> Pulls {
+    pub fn review(harness: FlowHarness, skills: Option<ReviewSkills>) -> Pulls {
         Pulls::Review { harness, skills }
     }
 
@@ -1038,7 +1038,7 @@ impl Typing {
                             start: FlowStart::Ship {
                                 mode,
                                 prompt: Some(prompt.to_owned()),
-                                skills: PickedSkills::Default,
+                                skills: ShipReviewSkills::Default,
                             },
                             go: None,
                         }),
@@ -4038,7 +4038,7 @@ impl InteractiveMenu {
                     start: FlowStart::Ship {
                         mode,
                         prompt: None,
-                        skills: PickedSkills::Default,
+                        skills: ShipReviewSkills::Default,
                     },
                     go: None,
                 }),
@@ -9233,7 +9233,7 @@ mod tests {
                 start: FlowStart::Review {
                     pr: Box::new(pr_page.clone()),
                     expected_head: None,
-                    skills: PickedSkills::Default,
+                    skills: None,
                 },
             }
         );
@@ -9256,7 +9256,7 @@ mod tests {
                 start: FlowStart::Review {
                     pr: Box::new(pr_page),
                     expected_head: None,
-                    skills: PickedSkills::Default,
+                    skills: None,
                 },
                 go: Some(place),
             }
@@ -9308,7 +9308,7 @@ mod tests {
                 start: FlowStart::Review {
                     pr: Box::new(pull_request().pull_page().unwrap()),
                     expected_head: None,
-                    skills: PickedSkills::Default,
+                    skills: None,
                 },
             }
         );
@@ -9481,7 +9481,7 @@ mod tests {
                 start: FlowStart::Ship {
                     mode: FlowMode::Unattended,
                     prompt: None,
-                    skills: PickedSkills::Default,
+                    skills: ShipReviewSkills::Default,
                 },
             }
         );
@@ -9744,7 +9744,7 @@ mod tests {
                 start: FlowStart::Ship {
                     mode: FlowMode::Unattended,
                     prompt: None,
-                    skills: PickedSkills::Default,
+                    skills: ShipReviewSkills::Default,
                 },
                 go: None,
             }
@@ -9868,7 +9868,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::review(FlowHarness::Pi, PickedSkills::Default),
+                pulls: Pulls::review(FlowHarness::Pi, None),
             }
         );
 
@@ -9921,7 +9921,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::ship(FlowHarness::ClaudeCode, PickedSkills::Default),
+                pulls: Pulls::ship(FlowHarness::ClaudeCode, ShipReviewSkills::Default),
             }
         );
     }
@@ -9953,7 +9953,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::review(FlowHarness::ClaudeCode, PickedSkills::Default),
+                pulls: Pulls::review(FlowHarness::ClaudeCode, None),
             }
         );
 
@@ -10017,7 +10017,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::ship(FlowHarness::ClaudeCode, PickedSkills::Default),
+                pulls: Pulls::ship(FlowHarness::ClaudeCode, ShipReviewSkills::Default),
             }
         );
     }
@@ -10216,7 +10216,7 @@ mod tests {
             number: MenuId::of(2),
             context: Context::of_machine(Machine::Local, Origin::Sidebar),
             work,
-            pulls: Pulls::ship(FlowHarness::ClaudeCode, PickedSkills::Default),
+            pulls: Pulls::ship(FlowHarness::ClaudeCode, ShipReviewSkills::Default),
         };
         let PulledDid::Opening(
             _,

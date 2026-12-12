@@ -22,7 +22,7 @@ use lune_domain::flows::{
     FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun,
     FlowSpec, FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
     PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewSkills, ReviewStage,
-    STEP_STAMP_ENV, SessionId, SkillName, StepFailure, StepLimits, StepLimitsUpdate,
+    STEP_STAMP_ENV, SessionId, ShipReviewSkills, StepFailure, StepLimits, StepLimitsUpdate,
     StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
     UnattendedStage, default_review_skills, review_stages, step_and_skill,
 };
@@ -154,7 +154,7 @@ pub enum Command {
         mode: FlowMode,
         harness: FlowHarness,
         entry: FlowEntry,
-        review_skills: Option<Vec<SkillName>>,
+        review_skills: ShipReviewSkills,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     StartReview {
@@ -1019,7 +1019,7 @@ impl Actor {
         mode: FlowMode,
         harness: FlowHarness,
         entry: FlowEntry,
-        review_skills: Option<&[SkillName]>,
+        review_skills: &ShipReviewSkills,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         if self.saw(worktree, folder) == Seen::Gone {
@@ -1035,10 +1035,7 @@ impl Actor {
         let Some(base_spec) = self.config.get(name) else {
             return Err(format!("unknown flow {name:?}"));
         };
-        let spec = match review_skills {
-            Some(picked) => base_spec.with_review_skills(picked)?,
-            None => base_spec.clone(),
-        };
+        let spec = base_spec.with_review_skills(review_skills)?;
         let stage_labels: Vec<&str> = spec
             .stages
             .iter()
@@ -1452,7 +1449,7 @@ impl Actor {
                     mode,
                     harness,
                     entry,
-                    review_skills.as_deref(),
+                    &review_skills,
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -3169,7 +3166,7 @@ mod tests {
                 mode,
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
-                None,
+                &ShipReviewSkills::Default,
                 &self.worker_tx,
             )
         }
@@ -4145,7 +4142,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::Pi,
                 FlowEntry::PullRequest,
-                None,
+                &ShipReviewSkills::Default,
                 &h.worker_tx,
             )
             .unwrap();
@@ -4461,7 +4458,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
-                None,
+                &ShipReviewSkills::Default,
                 &h.worker_tx,
             )
             .unwrap();
@@ -4491,7 +4488,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
-                None,
+                &ShipReviewSkills::Default,
                 &paused_h.worker_tx,
             )
             .unwrap();
@@ -4750,7 +4747,7 @@ mod tests {
                 FlowMode::Unattended,
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
-                None,
+                &ShipReviewSkills::Default,
                 &h.worker_tx,
             )
             .unwrap();
@@ -4880,7 +4877,7 @@ mod tests {
                 FlowEntry::Implement {
                     prompt: "Implement the widget".to_owned(),
                 },
-                None,
+                &ShipReviewSkills::Default,
                 &h.worker_tx,
             )
             .unwrap();

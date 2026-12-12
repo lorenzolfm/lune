@@ -95,8 +95,8 @@ impl Mode {
             None => flow::picked()?,
         };
         let skills = match skills {
-            Some(raw) => flow::PickedSkills::Selected(flow::parse_cli_skills(raw)?),
-            None => flow::PickedSkills::Default,
+            Some(raw) => flow::parse_cli_ship_skills(raw)?,
+            None => lune_domain::flows::ShipReviewSkills::Default,
         };
         Ok(Mode::Ship(ShipOptions {
             flow,
@@ -112,7 +112,7 @@ pub struct ShipOptions {
     flow: Option<String>,
     mode: FlowMode,
     harness: FlowHarness,
-    skills: flow::PickedSkills,
+    skills: lune_domain::flows::ShipReviewSkills,
 }
 
 mod typed_link {
@@ -232,7 +232,7 @@ enum LinkedPlan<'a> {
     Review {
         link: PullLink,
         harness: FlowHarness,
-        skills: flow::PickedSkills,
+        skills: Option<lune_domain::flows::ReviewSkills>,
     },
 }
 
@@ -267,7 +267,7 @@ enum ResolvedLink<'a> {
     Review {
         link: PullLink,
         harness: FlowHarness,
-        skills: flow::PickedSkills,
+        skills: Option<lune_domain::flows::ReviewSkills>,
     },
 }
 
@@ -537,16 +537,7 @@ fn started_review(
         Some(named) => named.flow(),
         None => flow::picked()?,
     };
-    let skills = match skills {
-        Some(raw) => {
-            let parsed = flow::parse_cli_skills(raw)?;
-            if parsed.is_empty() {
-                return Err("review flow requires at least one skill".to_owned());
-            }
-            flow::PickedSkills::Selected(parsed)
-        }
-        None => flow::PickedSkills::Default,
-    };
+    let skills = skills.map(flow::parse_cli_review_skills).transpose()?;
     let cwd = env::current_dir().map_err(|error| format!("no directory to start from: {error}"))?;
     let cwd = worktrees::real(&cwd)?;
     assert!(
@@ -744,7 +735,7 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
                     *harness,
                     &pr,
                     ready.head_sha.as_ref(),
-                    skills,
+                    skills.as_ref(),
                 ) {
                     Ok(_) => Left::Done,
                     Err(why) => Left::Unfinished(format!("no review started on {tab}: {why}")),
@@ -909,7 +900,7 @@ mod tests {
                 flow: None,
                 mode: FlowMode::Unattended,
                 harness: FlowHarness::Antigravity,
-                skills: flow::PickedSkills::Default,
+                skills: lune_domain::flows::ShipReviewSkills::Default,
             }))
         );
         let codex_ship =

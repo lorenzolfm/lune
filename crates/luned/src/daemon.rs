@@ -2186,11 +2186,13 @@ impl Daemon for Host {
                 .into());
             }
         };
-        let parsed_review_skills = review_skills
-            .as_ref()
-            .map(|selection| lune_domain::flows::parse_skill_selection(&selection.skills))
-            .transpose()
-            .map_err(|why| InvalidRequest::new(format!("review_skills: {why}")))?;
+        let parsed_review_skills = match review_skills.as_ref() {
+            Some(selection) => {
+                lune_domain::flows::ShipReviewSkills::parse_selection(&selection.skills)
+                    .map_err(|why| InvalidRequest::new(format!("review_skills: {why}")))?
+            }
+            None => lune_domain::flows::ShipReviewSkills::Default,
+        };
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_flow(StartFlowRequest {
@@ -2259,13 +2261,7 @@ impl Daemon for Host {
             .map_err(|why| InvalidRequest::new(format!("expected_head_sha: {why}")))?;
         let parsed_review_skills = review_skills
             .as_ref()
-            .map(|selection| {
-                let parsed = lune_domain::flows::parse_skill_selection(&selection.skills)?;
-                if parsed.is_empty() {
-                    return Err("review flow requires at least one skill".to_owned());
-                }
-                lune_domain::flows::ReviewSkills::from_list(parsed)
-            })
+            .map(|selection| lune_domain::flows::ReviewSkills::parse_selection(&selection.skills))
             .transpose()
             .map_err(|why| InvalidRequest::new(format!("review_skills: {why}")))?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
