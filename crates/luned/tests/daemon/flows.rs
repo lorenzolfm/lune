@@ -2197,15 +2197,19 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         lune_protocol::github::GitHubPullPage::parse("https://github.com/acme/widget/pull/42")
             .unwrap();
     let reviewed_oid = lune_domain::flows::GitOid::parse(&head1).unwrap();
-    let fix_req = lune_domain::flows::start_review_fix_request(
-        lune_domain::projects::WorktreeId::of(worktree_id).unwrap(),
-        lune_domain::agent::FlowHarness::ClaudeCode,
-        &pr_page,
-        &reviewed_oid,
-        &[
+    let fix_ctx = lune_domain::flows::ReviewFixContext::new(
+        pr_page,
+        reviewed_oid,
+        vec![
             lune_domain::reviews::FindingId::parse("f1").unwrap(),
             lune_domain::reviews::FindingId::parse("f2").unwrap(),
         ],
+    )
+    .unwrap();
+    let fix_req = lune_domain::flows::start_review_fix_request(
+        lune_domain::projects::WorktreeId::of(worktree_id).unwrap(),
+        lune_domain::agent::FlowHarness::ClaudeCode,
+        &fix_ctx,
     );
     owned.runtime.block_on(async {
         let mut daemon = luned::connect(&folder, crate::host::PATIENT).await.unwrap();

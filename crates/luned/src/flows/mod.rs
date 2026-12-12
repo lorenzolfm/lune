@@ -2363,9 +2363,17 @@ impl Actor {
                 )
             }
             FlowEffect::OpenFindingsView { worktree } => {
-                let _ = layouts::ask(&self.layouts, |answer| {
+                match layouts::ask(&self.layouts, |answer| {
                     layouts::Command::OpenFindingsBackground { worktree, answer }
-                });
+                }) {
+                    Some(Ok(_)) => {}
+                    Some(Err(why)) => {
+                        self.say(worktree, &format!("could not open findings view: {why}"));
+                    }
+                    None => {
+                        self.say(worktree, "could not open findings view: layouts actor gone");
+                    }
+                }
                 Vec::new()
             }
             FlowEffect::ClearReviewArtifact {

@@ -19,9 +19,9 @@ pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepFiles};
 use lune_domain::projects::{Argv, Dir};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
-    FINDINGS_MAX, FIX_OUTCOMES_INCOMING_FILE, FindingId, MARKDOWN_BYTES_MAX,
-    REVIEW_INCOMING_JSON_FILE, REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact,
-    ReviewFinding, ReviewMode, ReviewReport, review_dir,
+    FINDINGS_MAX, FIX_OUTCOMES_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, ReviewArtifact, ReviewFinding, ReviewMode,
+    ReviewReport,
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, State};
 use lune_protocol::said::Said;
@@ -304,8 +304,14 @@ fn detect_review_mode(host: &str, author: Option<&GhPrAuthor>) -> ReviewMode {
     let Some(author_login) = author.map(|a| a.login.trim()).filter(|s| !s.is_empty()) else {
         return ReviewMode::OthersPr;
     };
-    let Ok(viewer) = github::logged_in_within(host, REVIEW_START_GH_LIMIT) else {
-        return ReviewMode::OthersPr;
+    let viewer = match github::logged_in_within(host, REVIEW_START_GH_LIMIT) {
+        Ok(viewer) => viewer,
+        Err(why) => {
+            log::say(&format!(
+                "review mode: could not resolve logged-in GitHub user on {host} ({why}); defaulting to others-pr"
+            ));
+            return ReviewMode::OthersPr;
+        }
     };
     if author_login.eq_ignore_ascii_case(viewer.trim()) {
         ReviewMode::OwnPr
@@ -359,13 +365,7 @@ pub fn prepare_review_start(
     Ok(ReviewContext::with_mode(pr, head_sha, mode))
 }
 
-pub fn prepare_review_fix_start(
-    dir: &Dir,
-    state_dir: &Path,
-    pr: GitHubPullPage,
-    reviewed_head_sha: GitOid,
-    finding_ids: Vec<FindingId>,
-) -> Result<ReviewFixContext, String> {
+pub fn check_review_fix_worktree(dir: &Dir, pr: &GitHubPullPage) -> Result<(), String> {
     if !git::is_clean(dir)? {
         return Err(format!(
             "{dir} has uncommitted changes; commit or stash them before running fixes"
@@ -384,35 +384,7 @@ pub fn prepare_review_fix_start(
             pr.repository()
         ));
     }
-    let dir_path = review_dir(state_dir, &pr, &reviewed_head_sha)?;
-    let report = match review_store::load_review_dir(&dir_path, &reviewed_head_sha) {
-        review_store::LoadReviewOutcome::Loaded { report, .. } => report,
-        review_store::LoadReviewOutcome::Absent => {
-            return Err(format!(
-                "no saved review found for {} at {reviewed_head_sha}",
-                pr.url()
-            ));
-        }
-        review_store::LoadReviewOutcome::Failed(why) => return Err(why),
-    };
-    if !report.mode().is_own_pr() {
-        return Err(
-            "only findings from your own pull request can be fixed locally; post comments instead"
-                .to_owned(),
-        );
-    }
-    let fix = ReviewFixContext::new(pr, reviewed_head_sha, finding_ids)?;
-    for id in fix.finding_ids() {
-        let Some(finding) = report.finding(id) else {
-            return Err(format!("finding {id} was not found in review.json"));
-        };
-        if finding.is_terminal() {
-            return Err(format!(
-                "finding {id} is already fixed or posted and cannot be re-run"
-            ));
-        }
-    }
-    Ok(fix)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1651,7 +1623,14 @@ pub fn check_review_fix(
         review_dir,
         fix.reviewed_head_sha(),
         fix.finding_ids(),
-        |sha| git::verify_commit(dir, sha),
+        |sha| {
+            if sha == fix.reviewed_head_sha() {
+                return Err(format!(
+                    "fix commit {sha} matches the reviewed commit; create a new commit or mark the finding not-fixed"
+                ));
+            }
+            git::verify_commit_on_head(dir, sha)
+        },
     )
     .map(|_| ())
     .map_err(StageGateFailure::Failed)
@@ -4169,13 +4148,8 @@ mod tests {
         )];
 
         let others_ctx = ReviewContext::new(pr.clone(), head.clone());
-        let others_prompt = render_triage_prompt(
-            FlowHarness::ClaudeCode,
-            &others_ctx,
-            &dir,
-            &audits,
-            false,
-        );
+        let others_prompt =
+            render_triage_prompt(FlowHarness::ClaudeCode, &others_ctx, &dir, &audits, false);
         assert!(others_prompt.starts_with("/my-voice "), "{others_prompt}");
         assert!(
             !others_prompt.contains(r#""mode": "own-pr""#),
@@ -4232,6 +4206,57 @@ mod tests {
         assert!(
             prompt.contains(current.as_str()),
             "moved HEAD must be noted in fix prompt:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn check_review_fix_rejects_reviewed_sha_and_other_branch_commits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let wt_path = scratch.path().join("wt");
+        let review_dir = scratch.path().join("review");
+        std::fs::create_dir_all(&wt_path).unwrap();
+        std::fs::create_dir_all(&review_dir).unwrap();
+        git::scratch(&wt_path, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(wt_path.join("a.txt"), "one\n").unwrap();
+        git::scratch(&wt_path, &["add", "a.txt"]).unwrap();
+        git::scratch(&wt_path, &["commit", "-q", "-m", "reviewed"]).unwrap();
+        let worktree = Dir::parse(wt_path.to_str().unwrap()).unwrap();
+        let reviewed = git::head_oid(&worktree).unwrap();
+
+        git::scratch(&wt_path, &["checkout", "-q", "-b", "other"]).unwrap();
+        std::fs::write(wt_path.join("a.txt"), "other\n").unwrap();
+        git::scratch(&wt_path, &["add", "a.txt"]).unwrap();
+        git::scratch(&wt_path, &["commit", "-q", "-m", "other branch"]).unwrap();
+        let other_sha = git::head_oid(&worktree).unwrap();
+        git::scratch(&wt_path, &["checkout", "-q", "main"]).unwrap();
+
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let report = lune_domain::reviews::ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{reviewed}","mode":"own-pr","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"a.txt","line":1,"side":"RIGHT","summary":"fix it","body":"do it"}}]}}"#
+        ))
+        .unwrap();
+        review_store::save_review_dir(&review_dir, &report, None).unwrap();
+        let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
+        let fix = ReviewFixContext::new(pr, reviewed.clone(), vec![f1]).unwrap();
+
+        std::fs::write(
+            review_dir.join(FIX_OUTCOMES_INCOMING_FILE),
+            format!(r#"{{"outcomes":[{{"id":"f1","status":"fixed","sha":"{reviewed}"}}]}}"#),
+        )
+        .unwrap();
+        assert!(
+            check_review_fix(&worktree, &review_dir, &fix).is_err(),
+            "check_review_fix must reject the pre-fix reviewed head sha"
+        );
+
+        std::fs::write(
+            review_dir.join(FIX_OUTCOMES_INCOMING_FILE),
+            format!(r#"{{"outcomes":[{{"id":"f1","status":"fixed","sha":"{other_sha}"}}]}}"#),
+        )
+        .unwrap();
+        assert!(
+            check_review_fix(&worktree, &review_dir, &fix).is_err(),
+            "check_review_fix must reject a commit not reachable from HEAD"
         );
     }
 }

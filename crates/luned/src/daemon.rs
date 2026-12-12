@@ -2350,29 +2350,8 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            if !git::is_clean(&folder.dir).map_err(PreconditionFailed::new)? {
-                return Err(PreconditionFailed::new(format!(
-                    "{} has uncommitted changes; commit or stash them before running fixes",
-                    folder.dir
-                ))
-                .into());
-            }
-            let listed = links::remotes(&folder.dir).map_err(PreconditionFailed::new)?;
-            let matches_repo = listed.as_deref().is_some_and(|listed| {
-                links::first_remote(listed, |url| {
-                    links::github_repository_of(url, links::ssh_host).as_ref()
-                        == Some(fix.pr().repository())
-                })
-                .is_some()
-            });
-            if !matches_repo {
-                return Err(PreconditionFailed::new(format!(
-                    "{} has no GitHub remote for {}",
-                    folder.dir,
-                    fix.pr().repository()
-                ))
-                .into());
-            }
+            flows::ops::check_review_fix_worktree(&folder.dir, fix.pr())
+                .map_err(PreconditionFailed::new)?;
             let result = flows::ask(&flows, |answer| flows::Command::StartReviewFix {
                 worktree: worktree_id,
                 folder,

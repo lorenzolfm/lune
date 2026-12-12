@@ -1471,6 +1471,14 @@ pub fn verify_commit(dir: &Dir, oid: &GitOid) -> Result<(), String> {
     Ok(())
 }
 
+pub fn verify_commit_on_head(dir: &Dir, oid: &GitOid) -> Result<(), String> {
+    verify_commit(dir, oid)?;
+    if !is_ancestor(dir, oid.as_str(), "HEAD")? {
+        return Err(format!("commit {oid} is not reachable from HEAD in {dir}"));
+    }
+    Ok(())
+}
+
 const REVIEW_SNAPSHOT_UNTRACKED_MAX: usize = 4096;
 const REVIEW_SNAPSHOT_HOOKS_MAX: usize = 256;
 const REVIEW_SNAPSHOT_READ_CHUNK_BYTES: usize = 8192;

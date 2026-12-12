@@ -1945,9 +1945,7 @@ enum Effect {
         on: Machine,
         worktree: WorktreeId,
         harness: FlowHarness,
-        pr: GitHubPullPage,
-        reviewed_head: lune_domain::flows::GitOid,
-        finding_ids: Vec<lune_domain::reviews::FindingId>,
+        fix: lune_domain::flows::ReviewFixContext,
     },
     ControlFlow {
         on: Machine,
@@ -2273,9 +2271,15 @@ pub struct App {
     desktop: Desktop,
     flow_states: Option<FlowStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
-    pending_findings_select: Option<lune_domain::reviews::FindingId>,
-    pending_diff_jump: Option<lune_domain::reviews::FindingId>,
-    pending_pinned_review: Option<(GitHubPullPage, PathBuf, lune_domain::flows::GitOid)>,
+    pending_findings_select: Option<(Machine, WorktreeId, lune_domain::reviews::FindingId)>,
+    pending_diff_jump: Option<(Machine, WorktreeId, lune_domain::reviews::FindingId)>,
+    pending_pinned_review: Option<(
+        Machine,
+        WorktreeId,
+        GitHubPullPage,
+        PathBuf,
+        lune_domain::flows::GitOid,
+    )>,
     quit_asked: bool,
     unheard_goes: Option<peers::Goes>,
     last_moment: Moment,
@@ -3218,19 +3222,8 @@ impl Runner {
                 on,
                 worktree,
                 harness,
-                pr,
-                reviewed_head,
-                finding_ids,
-            } => self.perform_start_review_fix(
-                app,
-                on,
-                worktree,
-                harness,
-                pr,
-                reviewed_head,
-                finding_ids,
-                now,
-            ),
+                fix,
+            } => self.perform_start_review_fix(app, on, worktree, harness, fix, now),
             Effect::ControlFlow {
                 on,
                 worktree,
@@ -3767,16 +3760,13 @@ impl Runner {
         }));
     }
 
-    #[expect(clippy::too_many_arguments, reason = "effect payload fields")]
     fn perform_start_review_fix(
         &mut self,
         app: &mut App,
         on: Machine,
         worktree: WorktreeId,
         harness: FlowHarness,
-        pr: GitHubPullPage,
-        reviewed_head: lune_domain::flows::GitOid,
-        finding_ids: Vec<lune_domain::reviews::FindingId>,
+        fix: lune_domain::flows::ReviewFixContext,
         now: Moment,
     ) {
         let luned = match self.luned() {
@@ -3794,17 +3784,11 @@ impl Runner {
             }
         };
         let events = self.events.to_loop();
-        let count = finding_ids.len();
+        let count = fix.finding_ids().len();
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
-                let request = lune_domain::flows::start_review_fix_request(
-                    worktree,
-                    harness,
-                    &pr,
-                    &reviewed_head,
-                    &finding_ids,
-                );
+                let request = lune_domain::flows::start_review_fix_request(worktree, harness, &fix);
                 client.start_review_fix_flow(request)
             });
             match result {
@@ -7253,17 +7237,43 @@ impl App {
             }
             ReviewAction::FindingsMutated => self.sync_review_findings(true),
             ReviewAction::OpenFindings { selected } => {
-                self.pending_findings_select = selected;
+                self.pending_findings_select = selected.and_then(|id| {
+                    self.viewed()
+                        .map(|right| (right.machine().clone(), right.worktree(), id))
+                });
                 self.with_shown(Viewed::findings);
                 let _ = self.sync_review_findings(false);
                 true
             }
             ReviewAction::JumpToDiff {
                 finding_id,
-                pr: _,
+                pr,
                 head_sha: _,
             } => {
-                self.pending_diff_jump = Some(finding_id);
+                let worktree_target = self.viewed().map(|right| {
+                    let on = right.machine().clone();
+                    let wt_id = right.worktree();
+                    let worktree_pr = self
+                        .projected
+                        .holding(&on, wt_id)
+                        .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, &wt.folder))
+                        .and_then(|page| GitHubPullPage::from_pull_page(page).ok());
+                    (on, wt_id, worktree_pr)
+                });
+                if let Some((on, wt_id, worktree_pr)) = worktree_target {
+                    if worktree_pr.as_ref() != Some(&pr) {
+                        self.sidebar.notify(
+                            Level::Info,
+                            format!(
+                                "open worktree for {}{} to jump to this finding in its diff",
+                                pr.repository(),
+                                pr.number()
+                            ),
+                        );
+                        return true;
+                    }
+                    self.pending_diff_jump = Some((on, wt_id, finding_id));
+                }
                 self.with_shown(Viewed::open_or_focus_review);
                 let _ = self.maybe_fetch_diff(false);
                 let _ = self.sync_review_findings(false);
@@ -8644,8 +8654,11 @@ impl App {
             Asked::PostReviewComments { on, page, dir } => {
                 self.open_review_post(on, page, dir, wall);
             }
-            Asked::OpenFindings { target } => {
-                self.open_findings_shortcut(target, wall);
+            Asked::OpenFindings { on, worktree } => {
+                self.open_findings_for(&on, worktree, wall);
+            }
+            Asked::OpenFindingsShortcut { fallback } => {
+                self.open_findings_shortcut(fallback, wall);
             }
             Asked::PastReviews => {
                 self.open_past_reviews(wall);
@@ -9210,6 +9223,8 @@ impl App {
         let mut keep_select = None;
         let mut keep_jump = None;
         let _ = self.pane.with_viewed_mut(|right| {
+            let current_machine = right.machine().clone();
+            let current_worktree = right.worktree();
             if let Some(target) = review_target {
                 dirty |= match target {
                     ReviewTarget::Load { dir, head_oid } => {
@@ -9220,28 +9235,37 @@ impl App {
                     }
                 };
             }
-            if let Some((pr, dir, head_sha)) = pending_pin {
-                if right.has_findings() {
-                    let worktree_head = right.review_head_oid().cloned();
-                    dirty |= right.pin_findings_pane(&pr, &dir, &head_sha, worktree_head.as_ref());
-                } else {
-                    keep_pin = Some((pr, dir, head_sha));
+            if let Some((pin_on, pin_wt, pr, dir, head_sha)) = pending_pin {
+                if pin_on == current_machine && pin_wt == current_worktree {
+                    if right.has_findings() {
+                        let worktree_head = right.review_head_oid().cloned();
+                        dirty |=
+                            right.pin_findings_pane(&pr, &dir, &head_sha, worktree_head.as_ref());
+                    } else {
+                        keep_pin = Some((pin_on, pin_wt, pr, dir, head_sha));
+                    }
                 }
             } else if let Some(target) = findings_target {
                 dirty |= right.sync_findings_panes(&target, force);
             }
-            if let Some(id) = pending_select {
+            if let Some((sel_on, sel_wt, id)) = pending_select
+                && sel_on == current_machine
+                && sel_wt == current_worktree
+            {
                 if right.has_findings() {
                     dirty |= right.select_finding_in_findings(&id);
                 } else {
-                    keep_select = Some(id);
+                    keep_select = Some((sel_on, sel_wt, id));
                 }
             }
-            if let Some(id) = pending_jump {
+            if let Some((jump_on, jump_wt, id)) = pending_jump
+                && jump_on == current_machine
+                && jump_wt == current_worktree
+            {
                 if right.has_review() && right.jump_review_to_finding(&id) {
                     dirty = true;
-                } else {
-                    keep_jump = Some(id);
+                } else if !right.has_review() || right.review_needs_load() {
+                    keep_jump = Some((jump_on, jump_wt, id));
                 }
             }
         });
@@ -9251,8 +9275,33 @@ impl App {
         dirty
     }
 
-    fn open_findings_shortcut(&mut self, target: Option<(Machine, WorktreeId)>, wall: SystemTime) {
-        let target_is_reviewed = target.as_ref().is_some_and(|(on, wt)| {
+    fn open_findings_for(&mut self, on: &Machine, worktree: WorktreeId, wall: SystemTime) {
+        if self
+            .last_reviewed_worktree
+            .as_ref()
+            .is_some_and(|(m, wt)| m == on && *wt == worktree)
+        {
+            self.last_reviewed_worktree = None;
+        }
+        self.go_worktree(on, worktree, None, wall);
+        self.with_shown(Viewed::findings);
+        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+        let _ = self.sync_review_findings(true);
+    }
+
+    fn open_findings_shortcut(
+        &mut self,
+        fallback: Option<(Machine, WorktreeId)>,
+        wall: SystemTime,
+    ) {
+        let last_reviewed = self
+            .last_reviewed_worktree
+            .clone()
+            .filter(|(on, wt)| self.projected.holding(on, *wt).is_some());
+        if last_reviewed.is_none() {
+            self.last_reviewed_worktree = None;
+        }
+        let target_is_reviewed = fallback.as_ref().is_some_and(|(on, wt)| {
             self.projected
                 .flow_worktrees()
                 .into_iter()
@@ -9260,10 +9309,10 @@ impl App {
                     m == *on && id == *wt && flow.status == lune_domain::flows::FlowStatus::Reviewed
                 })
         });
-        let resolved = if target_is_reviewed || self.last_reviewed_worktree.is_none() {
-            target
+        let resolved = if target_is_reviewed || last_reviewed.is_none() {
+            fallback
         } else {
-            self.last_reviewed_worktree.clone().or(target)
+            last_reviewed.or(fallback)
         };
         let Some((on, worktree)) = resolved else {
             self.sidebar.notify(
@@ -9273,13 +9322,7 @@ impl App {
             );
             return;
         };
-        if self.last_reviewed_worktree.as_ref() == Some(&(on.clone(), worktree)) {
-            self.last_reviewed_worktree = None;
-        }
-        self.go_worktree(&on, worktree, None, wall);
-        self.with_shown(Viewed::findings);
-        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-        let _ = self.sync_review_findings(true);
+        self.open_findings_for(&on, worktree, wall);
     }
 
     fn open_past_reviews(&mut self, wall: SystemTime) {
@@ -9330,13 +9373,23 @@ impl App {
                 let page = GitHubPullPage::from_pull_page(pr).ok()?;
                 (page == saved.pr).then_some(wt.id)
             });
-        self.pending_pinned_review = Some((saved.pr, saved.dir, saved.head_sha));
         if let Some(worktree) = matching_worktree {
+            self.pending_pinned_review = Some((
+                Machine::Local,
+                worktree,
+                saved.pr,
+                saved.dir,
+                saved.head_sha,
+            ));
             self.go_worktree(&Machine::Local, worktree, None, wall);
             self.with_shown(Viewed::findings);
             self.give(self.pane.side().session(ViewMode::Normal), None, wall);
             let _ = self.sync_review_findings(true);
-        } else if self.viewed().is_some() {
+        } else if let Some((on, worktree)) = self
+            .viewed()
+            .map(|right| (right.machine().clone(), right.worktree()))
+        {
+            self.pending_pinned_review = Some((on, worktree, saved.pr, saved.dir, saved.head_sha));
             self.with_shown(Viewed::findings);
             self.give(self.pane.side().session(ViewMode::Normal), None, wall);
             let _ = self.sync_review_findings(true);
@@ -9354,21 +9407,67 @@ impl App {
         reviewed_head: lune_domain::flows::GitOid,
         finding_ids: Vec<lune_domain::reviews::FindingId>,
     ) {
-        let Some((on, worktree, pr)) = self.viewed().and_then(|right| {
+        let Some((on, worktree, worktree_pr)) = self.viewed().map(|right| {
             let on = right.machine().clone();
             let wt_id = right.worktree();
-            let resolved_pr = pr.or_else(|| {
-                let (_, wt) = self.projected.holding(&on, wt_id)?;
-                let page = self.sidebar.pull_request_for(&on, &wt.folder)?;
-                GitHubPullPage::from_pull_page(page).ok()
-            })?;
-            Some((on, wt_id, resolved_pr))
+            let worktree_pr = self
+                .projected
+                .holding(&on, wt_id)
+                .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, &wt.folder))
+                .and_then(|page| GitHubPullPage::from_pull_page(page).ok());
+            (on, wt_id, worktree_pr)
         }) else {
             self.sidebar.notify(
                 Level::Error,
-                "fix: could not determine pull request for this worktree".to_owned(),
+                "fix: open a worktree for this pull request first".to_owned(),
             );
             return;
+        };
+        let resolved_pr = match (pr, worktree_pr) {
+            (Some(requested), Some(current)) if requested != current => {
+                self.sidebar.notify(
+                    Level::Error,
+                    format!(
+                        "fix: current worktree is on {}{}, not {}{}; switch to that PR's worktree first",
+                        current.repository(),
+                        current.number(),
+                        requested.repository(),
+                        requested.number(),
+                    ),
+                );
+                return;
+            }
+            (Some(requested), None) => {
+                self.sidebar.notify(
+                    Level::Error,
+                    format!(
+                        "fix: current worktree is not on pull request {}{}; switch to that PR's worktree first",
+                        requested.repository(),
+                        requested.number(),
+                    ),
+                );
+                return;
+            }
+            (Some(requested), Some(_)) => requested,
+            (None, Some(current)) => current,
+            (None, None) => {
+                self.sidebar.notify(
+                    Level::Error,
+                    "fix: could not determine pull request for this worktree".to_owned(),
+                );
+                return;
+            }
+        };
+        let fix = match lune_domain::flows::ReviewFixContext::new(
+            resolved_pr,
+            reviewed_head,
+            finding_ids,
+        ) {
+            Ok(fix) => fix,
+            Err(why) => {
+                self.sidebar.notify(Level::Error, format!("fix: {why}"));
+                return;
+            }
         };
         let harness = match FlowHarness::of(self.sidebar.kept_harness()) {
             Ok(harness) => harness,
@@ -9381,9 +9480,7 @@ impl App {
             on,
             worktree,
             harness,
-            pr,
-            reviewed_head,
-            finding_ids,
+            fix,
         });
     }
 

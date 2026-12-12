@@ -2698,7 +2698,9 @@ impl Context {
                 Focus::View { worktree, .. }
                 | Focus::Worktree { worktree, .. }
                 | Focus::Sleeping { worktree, .. }
-                | Focus::NonTerminal { worktree, .. } => Offer::OpenFindings(worktree.place.worktree),
+                | Focus::NonTerminal { worktree, .. } => {
+                    Offer::OpenFindings(worktree.place.worktree)
+                }
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::PastReviews => {

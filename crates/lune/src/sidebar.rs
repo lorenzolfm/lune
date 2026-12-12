@@ -2779,7 +2779,11 @@ pub enum Asked {
         dir: Dir,
     },
     OpenFindings {
-        target: Option<(Machine, WorktreeId)>,
+        on: Machine,
+        worktree: WorktreeId,
+    },
+    OpenFindingsShortcut {
+        fallback: Option<(Machine, WorktreeId)>,
     },
     PastReviews,
     Ssh(Destination),
@@ -7786,8 +7790,8 @@ impl SidebarState {
                     }
                 }
                 Some(Top::Command(Command::OpenFindings)) => {
-                    return Asked::OpenFindings {
-                        target: self.lit_worktree_target(),
+                    return Asked::OpenFindingsShortcut {
+                        fallback: self.lit_worktree_target(),
                     };
                 }
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
@@ -9126,9 +9130,7 @@ impl SidebarState {
                 worktree,
                 view,
             },
-            Done::OpenFindings { on, worktree } => Asked::OpenFindings {
-                target: Some((on, worktree)),
-            },
+            Done::OpenFindings { on, worktree } => Asked::OpenFindings { on, worktree },
             Done::PastReviews => Asked::PastReviews,
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
@@ -18680,7 +18682,7 @@ mod tests {
         }
         assert!(matches!(
             sidebar.key(&char('o'), now),
-            Asked::OpenFindings { target: Some(_) }
+            Asked::OpenFindingsShortcut { fallback: Some(_) }
         ));
     }
 

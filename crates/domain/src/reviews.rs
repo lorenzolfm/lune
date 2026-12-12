@@ -1361,67 +1361,53 @@ impl ReviewFinding {
     }
 
     pub fn set_picked(&mut self, next_picked: bool, mode: ReviewMode) -> Result<(), String> {
-        if self.is_posted() {
-            return Err(format!(
+        match &mut self.state {
+            FindingState::Posted { .. } => Err(format!(
                 "finding {}: already posted to GitHub and cannot change picked state",
                 self.id
-            ));
-        }
-        if self.is_fixed() {
-            return Err(format!(
+            )),
+            FindingState::Fixed { .. } => Err(format!(
                 "finding {}: already fixed and cannot change picked state",
                 self.id
-            ));
-        }
-        if next_picked && mode == ReviewMode::OthersPr && self.body.is_none() {
-            return Err(format!(
-                "finding {}: must include a non-empty draft comment before picking",
-                self.id
-            ));
-        }
-        match &mut self.state {
+            )),
             FindingState::Pending { picked } | FindingState::NotFixed { picked, .. } => {
+                if next_picked && mode == ReviewMode::OthersPr && self.body.is_none() {
+                    return Err(format!(
+                        "finding {}: must include a non-empty draft comment before picking",
+                        self.id
+                    ));
+                }
                 *picked = next_picked;
                 Ok(())
-            }
-            FindingState::Posted { .. } | FindingState::Fixed { .. } => {
-                unreachable!("terminal states returned early above");
             }
         }
     }
 
     pub fn pick_with_draft(&mut self, draft: &str) -> Result<(), String> {
-        if self.is_posted() {
-            return Err(format!(
+        match &mut self.state {
+            FindingState::Posted { .. } => Err(format!(
                 "finding {}: already posted to GitHub and cannot be edited",
                 self.id
-            ));
-        }
-        if self.is_fixed() {
-            return Err(format!(
+            )),
+            FindingState::Fixed { .. } => Err(format!(
                 "finding {}: already fixed and cannot be edited",
                 self.id
-            ));
-        }
-        let parsed = FindingBody::parse(draft).map_err(|why| {
-            if draft.trim().is_empty() {
-                format!(
-                    "finding {}: comment finding must include a non-empty draft body",
-                    self.id
-                )
-            } else {
-                format!("finding {}: {why}", self.id)
-            }
-        })?;
-        self.body = Some(parsed);
-        self.edited = true;
-        match &mut self.state {
+            )),
             FindingState::Pending { picked } | FindingState::NotFixed { picked, .. } => {
+                let parsed = FindingBody::parse(draft).map_err(|why| {
+                    if draft.trim().is_empty() {
+                        format!(
+                            "finding {}: comment finding must include a non-empty draft body",
+                            self.id
+                        )
+                    } else {
+                        format!("finding {}: {why}", self.id)
+                    }
+                })?;
+                self.body = Some(parsed);
+                self.edited = true;
                 *picked = true;
                 Ok(())
-            }
-            FindingState::Posted { .. } | FindingState::Fixed { .. } => {
-                unreachable!("terminal states returned early above");
             }
         }
     }
@@ -1433,11 +1419,20 @@ impl ReviewFinding {
     }
 
     fn apply_fix_outcome(&mut self, outcome: FixOutcome) -> Result<(), String> {
-        if self.is_posted() {
-            return Err(format!(
-                "finding {}: already posted and cannot record a fix outcome",
-                self.id
-            ));
+        match &self.state {
+            FindingState::Posted { .. } => {
+                return Err(format!(
+                    "finding {}: already posted and cannot record a fix outcome",
+                    self.id
+                ));
+            }
+            FindingState::Fixed { .. } => {
+                return Err(format!(
+                    "finding {}: already fixed and cannot overwrite fix outcome",
+                    self.id
+                ));
+            }
+            FindingState::Pending { .. } | FindingState::NotFixed { .. } => {}
         }
         self.state = match outcome {
             FixOutcome::Fixed { sha } => FindingState::Fixed { sha },
@@ -1706,6 +1701,8 @@ impl FixOutcomesReport {
             }
             outcomes.push(FixOutcomeEntry { id, outcome });
         }
+        assert_ne!(outcomes.len(), 0);
+        assert!(outcomes.len() <= FINDINGS_MAX);
         Ok(FixOutcomesReport { outcomes })
     }
 
@@ -1785,6 +1782,16 @@ impl ReviewReport {
             return Err(format!("review.json exceeds {REVIEW_JSON_BYTES_MAX} bytes"));
         }
         serde_json::from_str(raw).map_err(|error| format!("review.json: {error}"))
+    }
+
+    pub fn parse_with_mode(raw: &str, mode: ReviewMode) -> Result<ReviewReport, String> {
+        if raw.len() > REVIEW_JSON_BYTES_MAX {
+            return Err(format!("review.json exceeds {REVIEW_JSON_BYTES_MAX} bytes"));
+        }
+        let mut disk: ReviewReportOnDisk =
+            serde_json::from_str(raw).map_err(|error| format!("review.json: {error}"))?;
+        disk.mode = mode;
+        ReviewReport::try_from(disk)
     }
 
     #[must_use]
@@ -2011,6 +2018,9 @@ impl ReviewReport {
         report: &FixOutcomesReport,
         expected_ids: &[FindingId],
     ) -> Result<usize, String> {
+        if self.mode != ReviewMode::OwnPr {
+            return Err("fix outcomes can only be applied to an own-PR review".to_owned());
+        }
         if expected_ids.is_empty() {
             return Err("expected_ids must not be empty".to_owned());
         }
@@ -2047,6 +2057,7 @@ impl ReviewReport {
         }
         validate_report_parts(self.mode, self.summary.as_ref(), &candidates)?;
         self.findings = candidates;
+        assert_eq!(updated, expected_set.len());
         Ok(updated)
     }
 
@@ -2219,11 +2230,28 @@ fn validate_report_parts(
         if !seen.insert(finding.id.as_str()) {
             return Err(format!("duplicate finding id {:?}", finding.id.as_str()));
         }
-        if mode == ReviewMode::OthersPr && finding.is_picked() && finding.body.is_none() {
-            return Err(format!(
-                "finding {}: picked finding on another PR must include a non-empty draft comment",
-                finding.id
-            ));
+        match (mode, &finding.state) {
+            (ReviewMode::OwnPr, FindingState::Posted { .. }) => {
+                return Err(format!(
+                    "finding {}: own-PR review cannot carry a posted comment state",
+                    finding.id
+                ));
+            }
+            (ReviewMode::OthersPr, FindingState::Fixed { .. } | FindingState::NotFixed { .. }) => {
+                return Err(format!(
+                    "finding {}: others-PR review cannot carry a local fix outcome",
+                    finding.id
+                ));
+            }
+            (ReviewMode::OthersPr, FindingState::Pending { picked: true })
+                if finding.body.is_none() =>
+            {
+                return Err(format!(
+                    "finding {}: picked finding on another PR must include a non-empty draft comment",
+                    finding.id
+                ));
+            }
+            _ => {}
         }
         total_text_bytes = total_text_bytes.saturating_add(finding.text_bytes());
         if total_text_bytes > REPORT_TEXT_BYTES_TOTAL_MAX {
@@ -2476,7 +2504,7 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
             }
             if let Some(sha) = finding.fixed_sha() {
                 let short = &sha.as_str()[..sha.as_str().len().min(7)];
-                let _ = write!(flags, " [fixed: {short}]");
+                write!(flags, " [fixed: {short}]").expect("writing to String is infallible");
             }
             if finding.not_fixed_reason().is_some() {
                 flags.push_str(" [not-fixed]");
@@ -2526,6 +2554,9 @@ pub fn preserve_edited_findings(
 ) -> Result<bool, String> {
     assert!(previous.findings.len() <= FINDINGS_MAX);
     assert!(incoming.findings.len() <= FINDINGS_MAX);
+    if previous.mode != incoming.mode {
+        return Ok(false);
+    }
 
     let mut merged = incoming.findings.clone();
     let mut changed = false;
@@ -2545,7 +2576,7 @@ pub fn preserve_edited_findings(
         }) {
             assert!(matched_incoming.insert(target_index));
             assert!(matched_previous.insert(previous_index));
-            if merge_preserved_finding(previous_finding, &mut merged[target_index]) {
+            if merge_preserved_finding(incoming.mode, previous_finding, &mut merged[target_index]) {
                 changed = true;
             }
         }
@@ -2565,7 +2596,7 @@ pub fn preserve_edited_findings(
         }) {
             assert!(matched_incoming.insert(target_index));
             assert!(matched_previous.insert(previous_index));
-            if merge_preserved_finding(previous_finding, &mut merged[target_index]) {
+            if merge_preserved_finding(incoming.mode, previous_finding, &mut merged[target_index]) {
                 changed = true;
             }
             assert!(merged[target_index].is_terminal());
@@ -2583,7 +2614,7 @@ pub fn preserve_edited_findings(
 
         if let Some(idx) = target_index {
             assert!(matched_incoming.insert(idx));
-            if merge_preserved_finding(previous_finding, &mut merged[idx]) {
+            if merge_preserved_finding(incoming.mode, previous_finding, &mut merged[idx]) {
                 changed = true;
             }
         } else {
@@ -2642,7 +2673,11 @@ fn same_finding_file(left: &ReviewFinding, right: &ReviewFinding) -> bool {
     left.path == right.path && left.side == right.side
 }
 
-fn merge_preserved_finding(previous: &ReviewFinding, target: &mut ReviewFinding) -> bool {
+fn merge_preserved_finding(
+    mode: ReviewMode,
+    previous: &ReviewFinding,
+    target: &mut ReviewFinding,
+) -> bool {
     if previous.is_terminal() || previous.state.has_fix_outcome() {
         let mut changed = false;
         if target.lines != previous.lines {
@@ -2688,6 +2723,13 @@ fn merge_preserved_finding(previous: &ReviewFinding, target: &mut ReviewFinding)
         return changed;
     }
     if previous.is_picked() != previous.tag.default_picked() && target.state != previous.state {
+        if mode == ReviewMode::OthersPr && previous.is_picked() && target.body.is_none() {
+            if previous.body.is_some() {
+                target.body.clone_from(&previous.body);
+            } else {
+                return false;
+            }
+        }
         target.state = previous.state.clone();
         return true;
     }
@@ -3562,5 +3604,74 @@ mod tests {
             "cannot skip finding while in pending_post"
         );
         assert!(next.mark_posted(&BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn enforces_mode_state_invariants_terminal_fixed_protection_and_parse_with_mode() {
+        let own_with_posted = format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"s","body":"b","posted_url":"https://github.com/acme/widget/pull/1#discussion_r1"}}]}}"#
+        );
+        assert!(
+            ReviewReport::parse(&own_with_posted).is_err(),
+            "own-PR review must reject posted finding state"
+        );
+
+        let others_with_fixed = format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"others-pr","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"s","fixed_sha":"{SHA_B}"}}]}}"#
+        );
+        assert!(
+            ReviewReport::parse(&others_with_fixed).is_err(),
+            "others-PR review must reject fixed finding state"
+        );
+
+        let own_without_mode_or_body = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"s"}}]}}"#
+        );
+        assert!(ReviewReport::parse(&own_without_mode_or_body).is_err());
+        let parsed_own =
+            ReviewReport::parse_with_mode(&own_without_mode_or_body, ReviewMode::OwnPr).unwrap();
+        assert_eq!(parsed_own.mode(), ReviewMode::OwnPr);
+
+        let f1 = FindingId::parse("f1").unwrap();
+        let outcomes = FixOutcomesReport::parse(&format!(
+            r#"{{"outcomes":[{{"id":"f1","status":"fixed","sha":"{SHA_B}"}}]}}"#
+        ))
+        .unwrap();
+
+        let mut others = ReviewReport::parse(&valid_json()).unwrap();
+        assert!(
+            others
+                .apply_fix_outcomes(&outcomes, std::slice::from_ref(&f1))
+                .is_err(),
+            "apply_fix_outcomes must refuse others-PR reviews"
+        );
+
+        let mut own = parsed_own;
+        own.apply_fix_outcomes(&outcomes, std::slice::from_ref(&f1))
+            .unwrap();
+        let downgrade = FixOutcomesReport::parse(
+            r#"{"outcomes":[{"id":"f1","status":"not-fixed","reason":"retry"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            own.apply_fix_outcomes(&downgrade, std::slice::from_ref(&f1))
+                .is_err(),
+            "already-fixed terminal finding must not be overwritten"
+        );
+
+        let prev_others = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"follow-up","skill":"illegal-states","path":"a.rs","line":1,"side":"RIGHT","summary":"s","body":"kept body","picked":true}}]}}"#
+        ))
+        .unwrap();
+        let mut incoming_no_body = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"follow-up","skill":"illegal-states","path":"a.rs","line":1,"side":"RIGHT","summary":"s"}}]}}"#
+        ))
+        .unwrap();
+        assert!(preserve_edited_findings(&prev_others, &mut incoming_no_body).unwrap());
+        assert!(incoming_no_body.finding(&f1).unwrap().is_picked());
+        assert_eq!(
+            incoming_no_body.finding(&f1).unwrap().body_str(),
+            Some("kept body")
+        );
     }
 }

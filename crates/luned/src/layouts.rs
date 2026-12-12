@@ -3611,17 +3611,38 @@ impl Layouts {
             placed,
             size,
         })?;
-        self.focus(client, view)
+        let projects = self.kept()?;
+        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
+        assert_eq!(
+            held_in,
+            Some(worktree),
+            "findings view {view} opened in its worktree"
+        );
+        assert!(
+            projects.holding_terminal(view).is_none(),
+            "findings view {view} runs no terminal"
+        );
+        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
+            *focus = Some(view);
+        }
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
+        assert_eq!(
+            last_focus,
+            Ok(Some(view)),
+            "findings view {view} opens focused"
+        );
+        Ok(())
     }
 
     fn open_findings_background(&mut self, worktree: WorktreeId) -> Result<ViewId, String> {
-        let (existing, placed, size) = {
+        let (existing, previous_focus, placed, size) = {
             let projects = self.kept()?;
             let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
             let existing = shown.layout().views().find_map(|view| match view {
                 View::Findings(id) => Some(*id),
                 View::Terminal(_) | View::Welcome(_) | View::Review(_) => None,
             });
+            let previous_focus = shown.layout().last_focus();
             let placed = if shown.layout().laid().is_some() {
                 Placed::Tab
             } else {
@@ -3633,7 +3654,7 @@ impl Layouts {
                 .filter(|it| it.showing_worktree(worktree));
             let size = fit(shown_clients, shown.layout(), &self.known)
                 .map_or(UNSHOWN_SIZE, |fit| fit.size);
-            (existing, placed, size)
+            (existing, previous_focus, placed, size)
         };
         if let Some(view) = existing {
             return Ok(view);
@@ -3645,6 +3666,28 @@ impl Layouts {
             placed,
             size,
         })?;
+        if let Some(previous) = previous_focus {
+            self.relaid(Relaid::Focus { view: previous })?;
+        }
+        let projects = self.kept()?;
+        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
+        assert_eq!(
+            held_in,
+            Some(worktree),
+            "background findings view {view} opened in its worktree"
+        );
+        assert!(
+            projects.holding_terminal(view).is_none(),
+            "background findings view {view} runs no terminal"
+        );
+        if let Some(previous) = previous_focus {
+            let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
+            assert_eq!(
+                last_focus,
+                Ok(Some(previous)),
+                "background findings view {view} does not steal focus"
+            );
+        }
         Ok(view)
     }
     fn made(

@@ -21,10 +21,12 @@ const LOCK_RETRIES_MAX: usize = 200;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(10);
 const SAVED_REVIEWS_MAX: usize = 512;
 const DIR_ENTRIES_SCAN_MAX: usize = 1024;
+const DIRS_SCANNED_MAX: usize = 2048;
 
 const _: () = assert!(LOCK_RETRIES_MAX > 0);
 const _: () = assert!(SAVED_REVIEWS_MAX > 0);
 const _: () = assert!(DIR_ENTRIES_SCAN_MAX > 0);
+const _: () = assert!(DIRS_SCANNED_MAX > 0);
 
 struct ReviewLock(File);
 
@@ -244,9 +246,10 @@ pub struct SavedReview {
 pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
     let root = state_dir.join(REVIEWS_DIR);
     let mut found = Vec::new();
-    for (owner_name, owner_dir) in read_real_subdirs(&root)? {
-        for (repo_name, repo_dir) in read_real_subdirs(&owner_dir)? {
-            for (pr_name, pr_dir) in read_real_subdirs(&repo_dir)? {
+    let mut dirs_scanned = 0usize;
+    'walk: for (owner_name, owner_dir) in read_real_subdirs(&root, &mut dirs_scanned)? {
+        for (repo_name, repo_dir) in read_real_subdirs(&owner_dir, &mut dirs_scanned)? {
+            for (pr_name, pr_dir) in read_real_subdirs(&repo_dir, &mut dirs_scanned)? {
                 let Ok(number) = pr_name.parse::<NonZeroU64>() else {
                     continue;
                 };
@@ -254,19 +257,21 @@ pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
                 let Ok(pr) = GitHubPullPage::parse(&pr_url) else {
                     continue;
                 };
-                collect_pull_reviews(&pr_dir, &pr, &mut found)?;
-                if found.len() >= SAVED_REVIEWS_MAX {
-                    break;
+                collect_pull_reviews(&pr_dir, &pr, &mut found, &mut dirs_scanned)?;
+                if found.len() >= SAVED_REVIEWS_MAX || dirs_scanned >= DIRS_SCANNED_MAX {
+                    break 'walk;
                 }
             }
-            if found.len() >= SAVED_REVIEWS_MAX {
-                break;
+            if dirs_scanned >= DIRS_SCANNED_MAX {
+                break 'walk;
             }
         }
-        if found.len() >= SAVED_REVIEWS_MAX {
-            break;
+        if dirs_scanned >= DIRS_SCANNED_MAX {
+            break 'walk;
         }
     }
+    assert!(found.len() <= SAVED_REVIEWS_MAX);
+    assert!(dirs_scanned <= DIRS_SCANNED_MAX);
     sort_saved_reviews(&mut found);
     Ok(found)
 }
@@ -277,7 +282,8 @@ pub fn latest_review_for_pull(
 ) -> Result<Option<SavedReview>, String> {
     let pr_dir = pr_reviews_dir(state_dir, pr)?;
     let mut found = Vec::new();
-    collect_pull_reviews(&pr_dir, pr, &mut found)?;
+    let mut dirs_scanned = 0usize;
+    collect_pull_reviews(&pr_dir, pr, &mut found, &mut dirs_scanned)?;
     sort_saved_reviews(&mut found);
     Ok(found.into_iter().next())
 }
@@ -295,8 +301,9 @@ fn collect_pull_reviews(
     pr_dir: &Path,
     pr: &GitHubPullPage,
     out: &mut Vec<SavedReview>,
+    dirs_scanned: &mut usize,
 ) -> Result<(), String> {
-    for (sha_name, sha_dir) in read_real_subdirs(pr_dir)? {
+    for (sha_name, sha_dir) in read_real_subdirs(pr_dir, dirs_scanned)? {
         if out.len() >= SAVED_REVIEWS_MAX {
             break;
         }
@@ -327,7 +334,14 @@ fn collect_pull_reviews(
     Ok(())
 }
 
-fn read_real_subdirs(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+fn read_real_subdirs(
+    dir: &Path,
+    dirs_scanned: &mut usize,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    if *dirs_scanned >= DIRS_SCANNED_MAX {
+        return Ok(Vec::new());
+    }
+    *dirs_scanned += 1;
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => return Ok(Vec::new()),
         Ok(meta) if !meta.file_type().is_dir() => return Ok(Vec::new()),
@@ -387,8 +401,7 @@ pub fn commit_triage_staging_for_pull(
     let staged_json_path = dir.join(REVIEW_INCOMING_JSON_FILE);
     let staged_raw = store::read_bounded(&staged_json_path, REVIEW_JSON_BYTES_MAX)?
         .ok_or_else(|| format!("{REVIEW_INCOMING_JSON_FILE} was not written"))?;
-    let mut incoming = ReviewReport::parse(&staged_raw)?;
-    incoming.set_mode(mode)?;
+    let mut incoming = ReviewReport::parse_with_mode(&staged_raw, mode)?;
     if let Some(pr) = page {
         incoming.validate_for_pull(pr, expected_head)?;
     } else {

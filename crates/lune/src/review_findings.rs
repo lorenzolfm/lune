@@ -659,7 +659,7 @@ impl FindingsUnavailableReason {
                     .to_owned(),
             ),
             FindingsUnavailableReason::PrUnknown => Some(
-                "PR unknown for this branch — wait for GitHub sync or press Space r p for past reviews"
+                "PR unknown for this branch — wait for GitHub sync or press Space r h for past reviews"
                     .to_owned(),
             ),
             FindingsUnavailableReason::HeadMoved {
@@ -671,7 +671,7 @@ impl FindingsUnavailableReason {
                 short_sha(reviewed_head),
             )),
             FindingsUnavailableReason::Failed(error) => {
-                Some(format!("Could not load review findings: {error}"))
+                Some(format!("Could not load review findings: {}", sanitize_display(error)))
             }
         }
     }
@@ -681,7 +681,7 @@ impl FindingsUnavailableReason {
         match self {
             FindingsUnavailableReason::NoReviewYet => (
                 "No review findings yet",
-                "Run Space r r to review this pull request, or Space r p to open a past review."
+                "Run Space r l to review a pull request, or Space r h to open a past review."
                     .to_owned(),
             ),
             FindingsUnavailableReason::RemoteWorktree => (
@@ -693,7 +693,7 @@ impl FindingsUnavailableReason {
             FindingsUnavailableReason::PrUnknown => (
                 "Pull request not linked yet",
                 "lune does not know the PR for this worktree yet. Wait for GitHub to sync, or \
-                 press Space r p to open a past review."
+                 press Space r h to open a past review."
                     .to_owned(),
             ),
             FindingsUnavailableReason::HeadMoved {
@@ -702,14 +702,17 @@ impl FindingsUnavailableReason {
             } => (
                 "Worktree HEAD moved past reviewed commit",
                 format!(
-                    "Reviewed {}, current HEAD is {}. Press Space r p to open past reviews.",
+                    "Reviewed {}, current HEAD is {}. Press Space r h to open past reviews.",
                     short_sha(reviewed_head),
                     short_sha(diff_head)
                 ),
             ),
             FindingsUnavailableReason::Failed(error) => (
                 "Could not load review findings",
-                format!("{error}. Press Space r p to open another saved review."),
+                format!(
+                    "{}. Press Space r h to open another saved review.",
+                    sanitize_display(error)
+                ),
             ),
         }
     }
@@ -867,7 +870,7 @@ impl FindingsPane {
                 view.worktree_head.clone_from(worktree_head);
                 return true;
             }
-            if !force {
+            if !force || view.editor.is_some() {
                 return false;
             }
             let dir = view.loaded.dir.clone();
@@ -908,18 +911,24 @@ impl FindingsPane {
                             && view.loaded.dir == dir
                             && *view.loaded.report.head_sha() == head_sha
                 );
-                if same_source && !force {
-                    if let FindingsPaneState::Loaded(view) = &mut self.state
-                        && view.worktree_head != worktree_head
-                    {
-                        view.worktree_head = worktree_head;
-                        return true;
+                if same_source && let FindingsPaneState::Loaded(view) = &mut self.state {
+                    if view.editor.is_some() {
+                        return false;
                     }
-                    return false;
+                    if !force {
+                        if view.worktree_head != worktree_head {
+                            view.worktree_head = worktree_head;
+                            return true;
+                        }
+                        return false;
+                    }
                 }
-                let previous_selected = match &self.state {
-                    FindingsPaneState::Loaded(view) => selected_finding_id(view),
-                    FindingsPaneState::Unavailable(_) => None,
+                let (previous_selected, previous_scroll, previous_follow) = match &self.state {
+                    FindingsPaneState::Loaded(view) if same_source => {
+                        (selected_finding_id(view), view.scroll, view.follow_cursor)
+                    }
+                    FindingsPaneState::Loaded(view) => (selected_finding_id(view), 0, true),
+                    FindingsPaneState::Unavailable(_) => (None, 0, true),
                 };
                 match load_review_dir(&dir, &head_sha) {
                     LoadOutcome::Loaded(loaded) => {
@@ -945,8 +954,8 @@ impl FindingsPane {
                             worktree_head,
                             pinned_past_review: false,
                             cursor,
-                            scroll: 0,
-                            follow_cursor: true,
+                            scroll: previous_scroll,
+                            follow_cursor: previous_follow,
                             editor: None,
                         }));
                         changed
@@ -1666,6 +1675,7 @@ fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize
 #[must_use]
 pub fn short_sha(oid: &GitOid) -> &str {
     let raw = oid.as_str();
+    assert!(raw.is_ascii());
     &raw[..raw.len().min(7)]
 }
 
@@ -1773,7 +1783,7 @@ impl PastReviewsPicker {
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.reviews.is_empty() {
             lines.push(Line::styled(
-                " No saved reviews found yet. Run Space r l or Space r r on a PR.",
+                " No saved reviews found yet. Run Space r l on a PR link to start one.",
                 Style::new().fg(moonlight::MUTE),
             ));
         } else {
@@ -1820,10 +1830,11 @@ impl PastReviewsPicker {
                     .summary
                     .as_deref()
                     .and_then(|text| text.lines().next())
-                    .map(str::trim)
+                    .map(sanitize_display)
+                    .map(|text| text.trim().to_owned())
                     .filter(|text| !text.is_empty())
                     .filter(|_| summary_room > 2)
-                    .map(|text| format!("  {}", sidebar::cut(text, summary_room)))
+                    .map(|text| format!("  {}", sidebar::cut(&text, summary_room)))
                     .unwrap_or_default();
                 let mut spans = vec![
                     Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
@@ -2195,5 +2206,83 @@ mod tests {
             PastReviewsPicker::open(vec![saved_other, saved_current.clone()], Some(&pr_current));
         let outcome = picker.key(&KeyEvent::from(KeyCode::Enter));
         assert_eq!(outcome, PastReviewsOutcome::Open(Box::new(saved_current)));
+    }
+
+    #[test]
+    fn findings_pane_sync_preserves_open_editor_and_hints_use_space_r_h() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","findings":[{{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"original"}}]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, None).unwrap();
+
+        let target = FindingsSyncTarget::Available {
+            pr: pr.clone(),
+            dir: dir.path().to_path_buf(),
+            head_sha: head.clone(),
+            worktree_head: Some(head.clone()),
+        };
+        let mut pane = FindingsPane::empty();
+        assert!(pane.sync(target.clone(), false));
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('e'))),
+            FindingsAction::Redraw
+        );
+        assert!(pane.is_capturing_keys());
+        assert!(
+            !pane.sync(target, true),
+            "forced sync must not discard an active draft editor"
+        );
+        assert!(pane.is_capturing_keys());
+
+        for reason in [
+            FindingsUnavailableReason::NoReviewYet,
+            FindingsUnavailableReason::PrUnknown,
+            FindingsUnavailableReason::HeadMoved {
+                reviewed_head: head.clone(),
+                diff_head: GitOid::parse(&"b".repeat(40)).unwrap(),
+            },
+            FindingsUnavailableReason::Failed("boom".to_owned()),
+        ] {
+            let (_, body) = reason.pane_lines();
+            assert!(!body.contains("Space r p"), "{body}");
+            assert!(!body.contains("Space r r"), "{body}");
+            assert!(body.contains("Space r h"), "{body}");
+            if let Some(banner) = reason.diff_banner() {
+                assert!(!banner.contains("Space r p"), "{banner}");
+                assert!(!banner.contains("Space r r"), "{banner}");
+            }
+        }
+
+        let mut picker = PastReviewsPicker::open(
+            vec![review_store::SavedReview {
+                pr,
+                head_sha: head,
+                dir: dir.path().to_path_buf(),
+                mode: ReviewMode::OwnPr,
+                summary: Some("clean \x1b[31mred\x1b[0m text".to_owned()),
+                modified: std::time::SystemTime::UNIX_EPOCH,
+                counts: review_store::SavedReviewCounts::default(),
+            }],
+            None,
+        );
+        let area = Rect::new(0, 0, 100, 12);
+        let mut buf = Buffer::empty(area);
+        picker.draw(&mut buf, area);
+        let screen: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !screen.contains('\x1b'),
+            "escape sequence leaked:\n{screen}"
+        );
     }
 }
