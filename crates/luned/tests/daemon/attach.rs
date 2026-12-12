@@ -259,7 +259,7 @@ fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back()
     eventually("g T shows the tab before", || {
         (!window.shows(PRINTED)).then_some(())
     });
-    window.send("gt");
+    window.send(&format!("{NORMAL}gt"));
     eventually("g t shows the tab after", || {
         window.shows(PRINTED).then_some(())
     });
@@ -1408,7 +1408,7 @@ fn new_worktree_in_from_the_palette_picks_another_project_and_makes_its_worktree
 
 #[test]
 fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view() {
-    const LOCK: &str = "\x1b[103;5u";
+    const LOCK: &str = "\x1b[63;5u";
     const CTRL_SPACE: &str = "\x1b[32;5u";
     const CTRL_A: &str = "\x1b[97;5u";
     const CTRL_B: &str = "\x1b[98;5u";
@@ -1456,7 +1456,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         "{CTRL_SPACE}{CTRL_A}{CTRL_B}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
     ));
     window.send(LOCK);
-    eventually("Ctrl g locks the view", || {
+    eventually("Ctrl ? locks the view", || {
         window.shows("☾ LOCKED").then_some(())
     });
     window.send(&format!("{CTRL_SPACE}{ESC}{ALT_R}{ALT_U}{CTRL_V}"));
@@ -1476,11 +1476,11 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     assert!(!window.shows(MENU_SHOWS), "Alt a does nothing in Locked");
 
     window.send(LOCK);
-    eventually("Ctrl g unlocks back to INSERT", || {
+    eventually("Ctrl ? unlocks back to INSERT", || {
         window.shows("☾ INSERT").then_some(())
     });
     window.send(LOCK);
-    eventually("Ctrl g locks the right pane again", || {
+    eventually("Ctrl ? locks the right pane again", || {
         window.shows("☾ LOCKED").then_some(())
     });
 

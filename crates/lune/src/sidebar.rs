@@ -19269,7 +19269,7 @@ mod tests {
         for line in [
             " Esc             Normal in sidebar",
             " Esc Esc         Send Esc to the program (Insert)",
-            " Ctrl g          Insert / Locked (per view)",
+            " Ctrl ?          Insert / Locked (per view)",
             " Ctrl w h/j/k/l  Move views or sidebar (Normal)",
             " Space           Commands menu (views, diff, log)",
             " Alt u           Voice: Read aloud (Normal, Insert)",
@@ -19283,7 +19283,7 @@ mod tests {
             " g g    First row",
             " z a    Fold or unfold",
             " Space  Commands",
-            " ?      All keys",
+            " ?       All keys",
             " t s  Terminal: Split",
             " t t  Terminal: Tab",
             " g t     Next tab (Normal)",
