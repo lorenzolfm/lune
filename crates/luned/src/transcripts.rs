@@ -1437,6 +1437,103 @@ pub fn claude_last_turn(path: &Path, chars_max: usize) -> io::Result<LastTurn> {
     Ok(window.map_or(LastTurn::Unasked, |window| last_turn_in(&window, chars_max)))
 }
 
+#[must_use]
+pub fn find_codex(codex: &Folder, session: &SessionId) -> Option<PathBuf> {
+    let mut cache = crate::codex_rollout::DayCache::in_codex(codex);
+    cache.rollout_of(session.as_str()).ok().flatten()
+}
+
+pub fn codex_last_said(path: &Path, chars_max: usize) -> io::Result<Option<String>> {
+    Ok(codex_last_said_in(
+        end(path, TAILS_BYTES, &CODEX_KINDS)?.as_str(),
+        chars_max,
+    ))
+}
+
+pub fn codex_said_after(path: &Path, from: u64, chars_max: usize) -> io::Result<Option<String>> {
+    let window = window_after(path, from)?;
+    Ok(window.and_then(|window| codex_last_said_in(&window, chars_max)))
+}
+
+pub fn codex_turn_ended_after(path: &Path, from: u64) -> io::Result<bool> {
+    let window = window_after(path, from)?;
+    Ok(window.is_some_and(|window| {
+        window.lines().any(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|record| codex_record(&record))
+                .is_some_and(|parsed| {
+                    matches!(
+                        parsed,
+                        CodexRecord::TaskComplete { .. } | CodexRecord::TurnAborted
+                    )
+                })
+        })
+    }))
+}
+
+pub fn codex_last_turn(path: &Path, chars_max: usize) -> io::Result<LastTurn> {
+    let window = window_after(path, 0)?;
+    Ok(window.map_or(LastTurn::Unasked, |window| {
+        codex_last_turn_in(&window, chars_max)
+    }))
+}
+
+fn codex_last_said_in(window: &str, chars_max: usize) -> Option<String> {
+    assert!(chars_max > 0, "something of what was said is kept");
+    for line in window.lines().rev() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match codex_record(&record) {
+            Some(CodexRecord::AssistantTexts(texts)) => {
+                if let Some(last) = texts.last() {
+                    return Some(cut(last.as_str(), chars_max));
+                }
+            }
+            Some(CodexRecord::TaskComplete {
+                last_message: Some(last),
+            }) => {
+                return Some(cut(last.as_str(), chars_max));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn codex_last_turn_in(window: &str, chars_max: usize) -> LastTurn {
+    let lines: Vec<&str> = window.lines().collect();
+    let mut ended = false;
+    let mut aborted = false;
+    for (at, line) in lines.iter().enumerate().rev() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match codex_record(&record) {
+            Some(CodexRecord::TaskComplete { .. }) => ended = true,
+            Some(CodexRecord::TurnAborted) => aborted = true,
+            Some(CodexRecord::UserPrompt(_)) => {
+                if aborted && !ended {
+                    return LastTurn::Interrupted;
+                }
+                if !ended {
+                    return LastTurn::Open;
+                }
+                return LastTurn::Ended(codex_last_said_in(&lines[at + 1..].join("\n"), chars_max));
+            }
+            _ => {}
+        }
+    }
+    if aborted && !ended {
+        LastTurn::Interrupted
+    } else if ended {
+        LastTurn::Ended(codex_last_said_in(window, chars_max))
+    } else {
+        LastTurn::Unasked
+    }
+}
+
 fn last_turn_in(window: &str, chars_max: usize) -> LastTurn {
     let lines: Vec<&str> = window.lines().collect();
     let mut ended = false;

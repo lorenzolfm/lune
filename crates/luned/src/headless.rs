@@ -14,16 +14,18 @@ pub const TOOLLESS: &str = "You have no tools here: read no file and run nothing
 
 const BARE_FOLDER: &str = "bare";
 
-pub const CODEX_BARE: [&str; 17] = [
+pub const CODEX_BARE: [&str; 21] = [
     "--sandbox",
     "read-only",
     "--skip-git-repo-check",
     "--color",
     "never",
-    "--ignore-user-config",
-    "--ignore-rules",
     "--disable",
     "shell_tool",
+    "--disable",
+    "unified_exec",
+    "--disable",
+    "apply_patch_freeform",
     "--disable",
     "hooks",
     "--disable",
@@ -32,6 +34,8 @@ pub const CODEX_BARE: [&str; 17] = [
     "apps",
     "--config",
     "web_search=\"disabled\"",
+    "--config",
+    "mcp_servers={}",
 ];
 
 pub const CODEX_TOLD_ON_STDIN: &str = "-";
@@ -414,10 +418,12 @@ mod tests {
                 "--skip-git-repo-check",
                 "--color",
                 "never",
-                "--ignore-user-config",
-                "--ignore-rules",
                 "--disable",
                 "shell_tool",
+                "--disable",
+                "unified_exec",
+                "--disable",
+                "apply_patch_freeform",
                 "--disable",
                 "hooks",
                 "--disable",
@@ -426,11 +432,15 @@ mod tests {
                 "apps",
                 "--config",
                 "web_search=\"disabled\"",
+                "--config",
+                "mcp_servers={}",
                 "-",
             ],
-            "Codex has no flag that takes its tools away, so it is told nothing of the user's \
-             config, and what runs commands, searches the web or calls out is turned off"
+            "Codex keeps user model and auth configuration while disabling tools, hooks, plugins, \
+             apps, web search, and MCP servers"
         );
+        assert!(!args(&codex).iter().any(|arg| arg == "--ignore-user-config"));
+        assert!(!args(&codex).iter().any(|arg| arg == "--ignore-rules"));
         let heard = Command::new("cat").stdin(stdin).output().unwrap();
         assert_eq!(
             String::from_utf8(heard.stdout).unwrap(),

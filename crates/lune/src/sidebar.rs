@@ -21226,32 +21226,20 @@ mod tests {
             assert_eq!(asks.as_deref(), prompt, "{keys}");
             assert_eq!(sidebar.notices.newest(), None, "{keys}");
         }
-        let unrun = FlowHarness::of(agents::Harness::Codex).unwrap_err();
-        let (sidebar, asked) = start(agents::Harness::Codex, " s", char('a'));
-        assert_eq!(asked, Asked::Nothing);
-        assert_eq!(
-            sidebar.notices.newest(),
-            Some(format!("ship: {unrun}").as_str())
-        );
-
-        let (mut sidebar, asked) = start(agents::Harness::Codex, " spdo it", enter);
-        assert_eq!(asked, Asked::Nothing);
-        let shown = screen(&mut sidebar, true, 40, 20).join(" ");
-        assert!(shown.contains("Codex"), "{shown}");
-        assert_eq!(
-            sidebar.key(&KeyEvent::from(KeyCode::Tab), moment(160_000)),
-            Asked::Nothing
-        );
-        let Asked::StartFlow {
-            harness,
-            start: FlowStart::Ship { prompt, .. },
-            ..
-        } = sidebar.key(&enter, moment(160_000))
-        else {
-            panic!("Tab inside the ship prompt switches harness and runs");
-        };
-        assert_eq!(harness, FlowHarness::ClaudeCode);
-        assert_eq!(prompt.as_deref(), Some("do it"));
+        for (keys, last, prompt) in [(" s", char('a'), None), (" spdo it", enter, Some("do it"))] {
+            let (sidebar, asked) = start(agents::Harness::Codex, keys, last);
+            let Asked::StartFlow {
+                harness,
+                start: FlowStart::Ship { prompt: asks, .. },
+                ..
+            } = asked
+            else {
+                panic!("{keys} starts a ship on Codex: {asked:?}");
+            };
+            assert_eq!(harness, FlowHarness::Codex, "{keys}");
+            assert_eq!(asks.as_deref(), prompt, "{keys}");
+            assert_eq!(sidebar.notices.newest(), None, "{keys}");
+        }
     }
 
     #[test]

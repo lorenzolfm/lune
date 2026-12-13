@@ -15,6 +15,7 @@ mod client;
 mod codex;
 mod codex_rollout;
 mod core;
+pub mod custom_agents;
 mod daemon;
 mod devices;
 pub mod eza;

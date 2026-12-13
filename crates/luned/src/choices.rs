@@ -4,11 +4,11 @@ pub const SCREEN_LINES_MAX: usize = 40;
 
 pub const CHOICES_MAX: usize = 16;
 
-const CURSOR: &str = "❯ ";
+const CURSORS: [&str; 2] = ["❯ ", "› "];
 
 const CURSOR_WIDTH: usize = 2;
 
-const INPUT: char = '❯';
+const INPUTS: [char; 2] = ['❯', '›'];
 
 const RULE: char = '─';
 
@@ -193,13 +193,18 @@ fn is_rule(line: &str) -> bool {
 }
 
 fn is_input(line: &str) -> bool {
-    line.strip_prefix(INPUT)
-        .is_some_and(|rest| !rest.starts_with(' '))
+    INPUTS.iter().any(|&input| {
+        line.strip_prefix(input)
+            .is_some_and(|rest| !rest.starts_with(' '))
+    })
 }
 
 fn cursor_on(line: &str) -> Option<(usize, &str)> {
     let shown = line.trim_start_matches(' ');
-    let chosen = shown.strip_prefix(CURSOR)?.trim();
+    let chosen = CURSORS
+        .iter()
+        .find_map(|cursor| shown.strip_prefix(cursor))?
+        .trim();
     (!chosen.is_empty()).then_some((line.len() - shown.len(), chosen))
 }
 
@@ -416,7 +421,20 @@ mod tests {
     }
 
     #[test]
+    fn codex_prompt_menu_is_parsed_and_navigated() {
+        let codex_menu = " Run command?\n › 1. Yes, proceed\n   2. No, cancel\n";
+        let choices = menu(codex_menu);
+        assert_eq!(choices.asked, [" Run command?"]);
+        assert_eq!(choices.labels, ["Yes, proceed", "No, cancel"]);
+        assert_eq!(choices.moves_to(0, "Yes, proceed"), Ok(Moves::Stay));
+        assert_eq!(choices.moves_to(1, "No, cancel"), Ok(Moves::Down(1)));
+        assert_eq!(Seen::of("› "), Seen::Words);
+    }
+
+    #[test]
     fn the_cursor_is_as_wide_as_its_characters() {
-        assert_eq!(CURSOR.chars().count(), CURSOR_WIDTH);
+        for cursor in CURSORS {
+            assert_eq!(cursor.chars().count(), CURSOR_WIDTH);
+        }
     }
 }

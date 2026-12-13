@@ -49,6 +49,7 @@ enum Asked {
 #[derive(Debug)]
 pub enum Runs {
     Claude { transcript: Option<PathBuf> },
+    Codex { transcript: Option<PathBuf> },
     Unread(String),
 }
 
@@ -127,16 +128,12 @@ pub fn waiting(key: TerminalKey, runs: &Runs) -> Result<WaitingResponse, Failure
     let (asks, said) = match runs {
         Runs::Unread(why) => (Asks::Unread(why.clone()), None),
         Runs::Claude { transcript } => {
-            let asks = match Seen::of(&screen) {
-                Seen::Words => Asks::Words(()),
-                Seen::Menu(menu) => Asks::Menu(waiting_response::Menu {
-                    choices: menu.labels().to_vec(),
-                    chosen: u32::try_from(menu.at()).expect("a menu's choices are few"),
-                }),
-                Seen::TooMany(count) => Asks::Unread(too_many(count)),
-                Seen::Alone(chosen) => Asks::Unread(alone(&chosen)),
-            };
+            let asks = seen_asks(&screen);
             (asks, transcript.as_deref().and_then(said_in))
+        }
+        Runs::Codex { transcript } => {
+            let asks = seen_asks(&screen);
+            (asks, transcript.as_deref().and_then(codex_said_in))
         }
     };
     Ok(WaitingResponse {
@@ -269,8 +266,34 @@ fn tail(text: &str, lines_max: usize) -> String {
     kept
 }
 
+fn seen_asks(screen: &str) -> waiting_response::Asks {
+    use waiting_response::Asks;
+    match Seen::of(screen) {
+        Seen::Words => Asks::Words(()),
+        Seen::Menu(menu) => Asks::Menu(waiting_response::Menu {
+            choices: menu.labels().to_vec(),
+            chosen: u32::try_from(menu.at()).expect("a menu's choices are few"),
+        }),
+        Seen::TooMany(count) => Asks::Unread(too_many(count)),
+        Seen::Alone(chosen) => Asks::Unread(alone(&chosen)),
+    }
+}
+
 fn said_in(transcript: &Path) -> Option<String> {
     match transcripts::last_said(transcript, SAID_CHARS_MAX) {
+        Ok(said) => said,
+        Err(error) => {
+            log::say(&format!(
+                "{} is unread, so no last words: {error}",
+                transcript.display()
+            ));
+            None
+        }
+    }
+}
+
+fn codex_said_in(transcript: &Path) -> Option<String> {
+    match transcripts::codex_last_said(transcript, SAID_CHARS_MAX) {
         Ok(said) => said,
         Err(error) => {
             log::say(&format!(

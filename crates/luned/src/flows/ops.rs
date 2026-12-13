@@ -247,6 +247,7 @@ pub fn spelled_skill(harness: FlowHarness, skill: &str) -> String {
     match harness {
         FlowHarness::ClaudeCode | FlowHarness::Antigravity => format!("/{skill}"),
         FlowHarness::Pi => format!("/skill:{skill}"),
+        FlowHarness::Codex => format!("${skill}"),
     }
 }
 
@@ -2794,15 +2795,15 @@ pub fn interactive_stage_argv(
                     }
                 };
                 assert!(
-                    prompt.starts_with('/'),
-                    "review skill prompt must start with a slash command, not an option"
+                    prompt.starts_with('/') || prompt.starts_with('$'),
+                    "review skill prompt must start with a skill invocation, not an option"
                 );
                 let mut words = vec![harness.program().to_owned()];
                 if let Some(flag) = harness.skip_permissions() {
                     words.push(flag.to_owned());
                 }
                 match harness {
-                    FlowHarness::ClaudeCode | FlowHarness::Pi => {}
+                    FlowHarness::ClaudeCode | FlowHarness::Pi | FlowHarness::Codex => {}
                     FlowHarness::Antigravity => words.push("-i".to_owned()),
                 }
                 words.push(prompt);
@@ -2829,6 +2830,7 @@ pub enum StepRunner<'a> {
     ClaudeCode(Option<&'a SessionId>),
     Antigravity(Option<&'a SessionId>),
     Pi(PiStep<'a>),
+    Codex(Option<&'a SessionId>),
 }
 
 impl StepRunner<'_> {
@@ -2838,6 +2840,7 @@ impl StepRunner<'_> {
             StepRunner::ClaudeCode(_) => FlowHarness::ClaudeCode,
             StepRunner::Antigravity(_) => FlowHarness::Antigravity,
             StepRunner::Pi(_) => FlowHarness::Pi,
+            StepRunner::Codex(_) => FlowHarness::Codex,
         }
     }
 }
@@ -2888,6 +2891,7 @@ pub fn unattended_step_argv(
     match runner {
         StepRunner::ClaudeCode(Some(session_id))
         | StepRunner::Antigravity(Some(session_id))
+        | StepRunner::Codex(Some(session_id))
         | StepRunner::Pi(PiStep::Resume(session_id)) => {
             words.push("--resume".to_owned());
             words.push(session_id.as_str().to_owned());
@@ -2896,7 +2900,7 @@ pub fn unattended_step_argv(
             words.push("--pi-session".to_owned());
             words.push(path(pi_session)?);
         }
-        StepRunner::ClaudeCode(None) | StepRunner::Antigravity(None) => {}
+        StepRunner::ClaudeCode(None) | StepRunner::Antigravity(None) | StepRunner::Codex(None) => {}
     }
     Argv::parse(words)
 }

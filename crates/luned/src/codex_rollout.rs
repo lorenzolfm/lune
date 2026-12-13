@@ -4,17 +4,17 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read as _, Seek as _, SeekFro
 use std::num::NonZeroU64;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
-    share_windows, window_label,
+    parse_rfc3339_utc, share_windows, window_label,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::resume::trust;
-use crate::statuses::SOURCE_AGENTS_MAX;
+use crate::statuses::{ActiveStatus, SOURCE_AGENTS_MAX};
 use crate::transcripts::Folder;
 use crate::watch::Troubles;
 
@@ -184,6 +184,7 @@ impl DayCache {
 
 #[derive(Deserialize)]
 struct Record {
+    timestamp: Option<Value>,
     #[serde(rename = "type")]
     kind: String,
     payload: Option<Payload>,
@@ -193,6 +194,7 @@ struct Record {
 struct Payload {
     #[serde(rename = "type")]
     kind: Option<Value>,
+    role: Option<Value>,
     model: Option<Value>,
     effort: Option<Value>,
     collaboration_mode: Option<Value>,
@@ -242,6 +244,12 @@ fn window_of(raw: &Value) -> Option<UsageWindow> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RolloutState {
+    pub telemetry: Option<AgentTelemetry>,
+    pub status: Option<(ActiveStatus, Option<SystemTime>)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Told {
     model: Option<TelemetryText>,
@@ -249,19 +257,63 @@ struct Told {
     context: Option<ContextWindow>,
     limit: Option<String>,
     windows: Vec<UsageWindow>,
+    status: Option<ActiveStatus>,
+    status_at: Option<SystemTime>,
 }
 
 impl Told {
     fn hear(&mut self, line: &[u8]) {
         let Ok(Record {
+            timestamp,
             kind,
             payload: Some(payload),
         }) = serde_json::from_slice::<Record>(line)
         else {
             return;
         };
+        let at = timestamp
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_utc);
         let event = payload.kind.as_ref().and_then(Value::as_str);
         match (kind.as_str(), event) {
+            ("session_meta", _) => {
+                if self.status.is_none() {
+                    self.status = Some(ActiveStatus::Idle);
+                    self.status_at = at;
+                }
+            }
+            ("response_item", Some("message")) => {
+                if payload.role.as_ref().and_then(Value::as_str) == Some("user") {
+                    self.status = Some(ActiveStatus::Working);
+                    self.status_at = at;
+                }
+            }
+            (
+                "response_item",
+                Some(
+                    "function_call"
+                    | "custom_tool_call"
+                    | "function_call_output"
+                    | "custom_tool_call_output",
+                ),
+            )
+            | ("event_msg", Some("task_started" | "user_message")) => {
+                self.status = Some(ActiveStatus::Working);
+                self.status_at = at;
+            }
+            ("event_msg", Some("task_complete")) => {
+                self.status = Some(ActiveStatus::Done { message: None });
+                self.status_at = at;
+            }
+            ("event_msg", Some("turn_aborted")) => {
+                self.status = Some(ActiveStatus::Stopped);
+                self.status_at = at;
+            }
+            ("event_msg", Some("error")) => {
+                self.status = Some(ActiveStatus::Error { message: None });
+                self.status_at = at;
+            }
             ("turn_context", _) => {
                 let Some(model) = named(payload.model.as_ref()) else {
                     return;
@@ -308,6 +360,12 @@ impl Told {
         let usage = AgentUsage::new(self.windows.clone(), None);
         AgentTelemetry::new(self.model.clone(), self.effort.clone(), self.context, usage)
     }
+
+    fn status(&self) -> Option<(ActiveStatus, Option<SystemTime>)> {
+        self.status
+            .as_ref()
+            .map(|status| (status.clone(), self.status_at))
+    }
 }
 
 fn next_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<u64>> {
@@ -330,6 +388,17 @@ fn next_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option
             return Ok(Some(consumed));
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn status_of_rollout_bytes(bytes: &[u8]) -> Option<(ActiveStatus, Option<SystemTime>)> {
+    let mut told = Told::default();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if !line.is_empty() {
+            told.hear(line);
+        }
+    }
+    told.status()
 }
 
 struct Rollout {
@@ -412,16 +481,27 @@ impl Rollouts {
         self.followed.get_mut(session)
     }
 
+    #[cfg(test)]
     pub fn telemetry(&mut self, sessions: &[&str]) -> HashMap<String, AgentTelemetry> {
+        self.observe(sessions)
+            .into_iter()
+            .filter_map(|(session, state)| Some((session, state.telemetry?)))
+            .collect()
+    }
+
+    pub fn observe(&mut self, sessions: &[&str]) -> HashMap<String, RolloutState> {
         assert!(sessions.len() <= SOURCE_AGENTS_MAX);
         self.followed
             .retain(|session, _| sessions.contains(&session.as_str()));
         let mut cache = DayCache::in_sessions(self.sessions.clone());
+        let mut seen_sessions: Vec<String> = Vec::new();
         let mut heard: Vec<(String, Option<String>, AgentTelemetry)> = Vec::new();
+        let mut statuses: HashMap<String, (ActiveStatus, Option<SystemTime>)> = HashMap::new();
         for session in sessions {
-            if heard.iter().any(|(known, _, _)| known == session) {
+            if seen_sessions.iter().any(|known| known == session) {
                 continue;
             }
+            seen_sessions.push((*session).to_owned());
             let Some(rollout) = self.follow(session, &mut cache) else {
                 continue;
             };
@@ -442,6 +522,9 @@ impl Rollouts {
             if let Some(telemetry) = rollout.told.telemetry() {
                 heard.push(((*session).to_owned(), rollout.told.limit.clone(), telemetry));
             }
+            if let Some(status) = rollout.told.status() {
+                statuses.insert((*session).to_owned(), status);
+            }
         }
         let mut limits: Vec<String> = heard
             .iter()
@@ -460,10 +543,26 @@ impl Rollouts {
         assert!(cache.days_cached() <= DAYS_SOUGHT * sessions.len());
         assert!(self.followed.len() <= sessions.len());
         assert!(heard.len() <= sessions.len());
-        heard
-            .into_iter()
-            .map(|(session, _, telemetry)| (session, telemetry))
-            .collect()
+        let mut result: HashMap<String, RolloutState> = HashMap::new();
+        for (session, _, telemetry) in heard {
+            result.insert(
+                session,
+                RolloutState {
+                    telemetry: Some(telemetry),
+                    status: None,
+                },
+            );
+        }
+        for (session, status) in statuses {
+            result
+                .entry(session)
+                .and_modify(|state| state.status = Some(status.clone()))
+                .or_insert(RolloutState {
+                    telemetry: None,
+                    status: Some(status),
+                });
+        }
+        result
     }
 }
 

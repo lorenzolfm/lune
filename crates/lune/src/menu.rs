@@ -9798,13 +9798,9 @@ mod tests {
             "a worktree open behind another view ships through luned: {wants:?}"
         );
 
-        let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         for flow_key in ['s', 'r'] {
-            assert_eq!(
-                closed(shipping(Harness::Codex).key(&char(flow_key))),
-                Done::Wrong(format!("menu: {}: {unrun}", link())),
-                "nothing is pulled for a flow that cannot start on Codex ({flow_key})"
-            );
+            let (menu, _) = pulls(shipping(Harness::Codex).key(&char(flow_key)));
+            assert!(menu.pulling(), "Codex pulls and starts flow ({flow_key})");
         }
         let (menu, _) = pulls(shipping(Harness::Codex).key(&char('w')));
         assert!(menu.pulling(), "w asks no flow of Codex");
@@ -10078,11 +10074,20 @@ mod tests {
         );
         let on_codex = Picked::ByYou(Harness::Codex);
         let (menu, _) = stays(open_menu(worktree_on(Machine::Local), Some('s'), on_codex));
-        let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         assert_eq!(
             closed(menu.key(&char('a'))),
-            Done::Wrong(format!("ship: {unrun}")),
-            "a ship is asked of no agent that runs none"
+            Done::StartFlow {
+                on: Machine::Local,
+                worktree: worktree(),
+                harness: FlowHarness::Codex,
+                start: FlowStart::Ship {
+                    mode: FlowMode::Unattended,
+                    prompt: None,
+                    skills: ShipReviewSkills::Default,
+                },
+                go: None,
+            },
+            "Codex starts a ship flow directly from the menu"
         );
 
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
@@ -10256,9 +10261,8 @@ mod tests {
     }
 
     #[test]
-    fn review_from_link_rejects_codex_inline_and_recovers_on_tab_while_r_t_stays_lone_skill() {
+    fn review_from_link_runs_on_codex_and_r_t_stays_lone_skill() {
         let enter = KeyEvent::from(KeyCode::Enter);
-        let tab = KeyEvent::from(KeyCode::Tab);
         let (menu, _) = stays(open_menu(
             view_row(),
             Some('r'),
@@ -10266,23 +10270,12 @@ mod tests {
         ));
         let (mut menu, _) = stays(menu.key(&char('l')));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, _) = stays(menu.key(&enter));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
-            ),
-            "Review => From link with Codex rejects inline and keeps the prompt open"
-        );
-        let (menu, wants) = stays(menu.key(&tab));
-        assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::review(FlowHarness::ClaudeCode, None),
+                pulls: Pulls::review(FlowHarness::Codex, None),
             }
         );
 
@@ -10312,7 +10305,7 @@ mod tests {
     }
 
     #[test]
-    fn ship_from_link_rejects_unsupported_harness_inline_and_recovers_on_tab() {
+    fn ship_from_link_runs_on_codex_and_tab_switches_harness() {
         let enter = KeyEvent::from(KeyCode::Enter);
         let tab = KeyEvent::from(KeyCode::Tab);
         let (menu, _) = stays(open_menu(
@@ -10322,25 +10315,24 @@ mod tests {
         ));
         let (mut menu, _) = stays(menu.key(&char('l')));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, _) = stays(menu.key(&enter));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
-            ),
-            "Ship => From link with Codex rejects inline and keeps the prompt open"
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Work(link()),
+                pulls: Pulls::ship(FlowHarness::Codex, ShipReviewSkills::Default),
+            }
         );
+
+        let (menu, _) = stays(open_menu(
+            view_row(),
+            Some('s'),
+            Picked::ByYou(Harness::Codex),
+        ));
+        let (mut menu, _) = stays(menu.key(&char('l')));
+        menu.paste("https://github.com/cashubtc/cdk/pull/2736");
         let (menu, wants) = stays(menu.key(&tab));
         assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Hint(_))
-            ),
-            "Tab clears the stale Codex error inline"
-        );
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {
