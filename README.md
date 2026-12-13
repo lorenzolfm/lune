@@ -103,20 +103,20 @@ terminal.
 Lune has four modes, shown on the status bar:
 
 - **Normal**: lune has the keys, in the sidebar and on views.
-- **Insert**: the focused terminal has the keys, except `Esc`, `Ctrl g`,
+- **Insert**: the focused terminal has the keys, except `Esc`, `Alt l`,
   `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read aloud) and `Super`
   chords.
-- **Locked**: per view; the program gets every key except `Ctrl g` and `Super`
+- **Locked**: per view; the program gets every key except `Alt l` and `Super`
   chords.
 - **Visual**: selecting text in a terminal's scrollback.
 
 `Esc` moves from Insert to Normal in the sidebar (opening it if collapsed, on
-the row of the view you left), and `Ctrl g` switches between Insert and Locked.
+the row of the view you left), and `Alt l` switches between Insert and Locked.
 `i`, `a` or `Enter` on a view (or `Enter` in the sidebar) returns to Insert (or
 Locked) and snaps the scrollback to the bottom. To send the program one `Esc`
 (to interrupt Claude or leave vim's insert mode), press `Esc Esc` quickly: the
 second `Esc` within 300 ms goes to the view you just left and puts you back in
-Insert on it. Lock the view with `Ctrl g` when the program needs every `Esc`.
+Insert on it. Lock the view with `Alt l` when the program needs every `Esc`.
 
 ### Navigation and selection
 
