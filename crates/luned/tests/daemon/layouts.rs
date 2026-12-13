@@ -2136,7 +2136,7 @@ fn a_project_closes_with_each_worktree_s_terminals_and_one_with_none_is_forgotte
 
 #[test]
 fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
-    let changed = "{\"version\": 10, \"projects\": []}\n";
+    let changed = "{\"version\": 17, \"projects\": []}\n";
     for closing in ["view", "worktree", "project"] {
         let owned = Owned::new();
         let (project, worktree, other) = two_in_a_clone(&owned, "clone");
