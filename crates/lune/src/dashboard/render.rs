@@ -1861,6 +1861,14 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MachineLayout {
+    Full,
+    Meters,
+    Numbers,
+    Compact,
+}
+
 fn build_machine_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
     if view.machines.is_empty() {
         return vec![RenderedRow::decorative(vec![Seg::new(
@@ -1895,12 +1903,20 @@ fn build_machine_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) ->
         + 3
         + 9;
     let meters_no_spark_w = full_row_w - (2 + MACHINE_SPARK_CELLS + 3);
-    let show_meters = meters_no_spark_w <= inner;
-    let show_spark = full_row_w <= inner;
+    let numbers_w = 2 + name_w + 11 + 11 + 12 + 12;
+    let layout = if full_row_w <= inner {
+        MachineLayout::Full
+    } else if meters_no_spark_w <= inner {
+        MachineLayout::Meters
+    } else if numbers_w <= inner {
+        MachineLayout::Numbers
+    } else {
+        MachineLayout::Compact
+    };
 
     let mut out = Vec::with_capacity(shown + usize::from(hidden > 0));
     for item in slice {
-        out.push(format_machine_row(item, name_w, show_meters, show_spark));
+        out.push(format_machine_row(item, name_w, layout));
     }
     if hidden > 0 {
         out.push(fold_row(Section::Machines, format!("+ {hidden} more")));
@@ -1908,12 +1924,7 @@ fn build_machine_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) ->
     out
 }
 
-fn format_machine_row(
-    item: &MachineItem<'_>,
-    name_w: usize,
-    show_meters: bool,
-    show_spark: bool,
-) -> RenderedRow {
+fn format_machine_row(item: &MachineItem<'_>, name_w: usize, layout: MachineLayout) -> RenderedRow {
     let (glyph, glyph_colour) = match &item.machine.reach {
         Reach::Here | Reach::Reached => ("●", moonlight::GREEN),
         Reach::Reaching => ("◌", moonlight::YELLOW),
@@ -1926,60 +1937,92 @@ fn format_machine_row(
             text().add_modifier(Modifier::BOLD),
         ),
     ];
+    let gap = if layout == MachineLayout::Compact {
+        " "
+    } else {
+        "   "
+    };
     match &item.machine.reach {
         Reach::Here | Reach::Reached => {
             if let Some(used) = item.gauges.used {
-                let cpu_pct = statusbar::format_percent(used.cpu, false);
-                let mem_pct = statusbar::format_percent(used.memory, false);
-                segs.push(Seg::new("   cpu ", mute()));
-                if show_meters {
-                    segs.extend(meter(used.cpu, MACHINE_METER_CELLS));
-                    segs.push(Seg::new(format!(" {}", pad_left(&cpu_pct, 4)), text()));
-                } else {
-                    segs.push(Seg::new(pad_left(&cpu_pct, 4), text()));
-                }
-                if show_spark && item.gauges.samples.len() >= 2 {
-                    let cpu_samples: Vec<_> = item
-                        .gauges
-                        .samples
-                        .iter()
-                        .map(|sample| sample.cpu)
-                        .collect();
-                    let line = spark_3m(&cpu_samples, MACHINE_SPARK_CELLS);
-                    segs.push(Seg::new(
-                        format!("  {} 3m", pad_left(&line, MACHINE_SPARK_CELLS)),
-                        mute(),
-                    ));
-                }
-                segs.push(Seg::new("   mem ", mute()));
-                if show_meters {
-                    segs.extend(meter(used.memory, MACHINE_METER_CELLS));
-                    segs.push(Seg::new(format!(" {}", pad_left(&mem_pct, 4)), text()));
-                } else {
-                    segs.push(Seg::new(pad_left(&mem_pct, 4), text()));
-                }
-                if let Some(disk) = used.disk {
-                    let disk_pct = statusbar::format_percent(disk, false);
-                    segs.push(Seg::new("   disk ", mute()));
-                    segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
-                }
+                append_machine_gauges(&mut segs, item, used, layout);
             } else {
-                segs.push(Seg::new("   hardware not read yet", mute()));
+                segs.push(Seg::new(format!("{gap}hardware not read yet"), mute()));
             }
             let agents_word = plural(item.agent_count, "agent", "agents");
             segs.push(Seg::new(
-                format!("   {} {agents_word}", item.agent_count),
+                format!("{gap}{} {agents_word}", item.agent_count),
                 mute(),
             ));
         }
         Reach::Reaching => {
-            segs.push(Seg::new("   reaching", mute()));
+            segs.push(Seg::new(format!("{gap}reaching"), mute()));
         }
         Reach::Unreached(why) => {
-            segs.push(Seg::new(format!("   unreached: {why}"), mute()));
+            segs.push(Seg::new(format!("{gap}unreached: {why}"), mute()));
         }
     }
     RenderedRow::jumpable(segs, item.jump.clone())
+}
+
+fn append_machine_gauges(
+    segs: &mut Vec<Seg>,
+    item: &MachineItem<'_>,
+    used: luned::hardware::Use,
+    layout: MachineLayout,
+) {
+    let cpu_pct = statusbar::format_percent(used.cpu, false);
+    let mem_pct = statusbar::format_percent(used.memory, false);
+    match layout {
+        MachineLayout::Full | MachineLayout::Meters => {
+            segs.push(Seg::new("   cpu ", mute()));
+            segs.extend(meter(used.cpu, MACHINE_METER_CELLS));
+            segs.push(Seg::new(format!(" {}", pad_left(&cpu_pct, 4)), text()));
+            if layout == MachineLayout::Full && item.gauges.samples.len() >= 2 {
+                let cpu_samples: Vec<_> = item
+                    .gauges
+                    .samples
+                    .iter()
+                    .map(|sample| sample.cpu)
+                    .collect();
+                let line = spark_3m(&cpu_samples, MACHINE_SPARK_CELLS);
+                segs.push(Seg::new(
+                    format!("  {} 3m", pad_left(&line, MACHINE_SPARK_CELLS)),
+                    mute(),
+                ));
+            }
+            segs.push(Seg::new("   mem ", mute()));
+            segs.extend(meter(used.memory, MACHINE_METER_CELLS));
+            segs.push(Seg::new(format!(" {}", pad_left(&mem_pct, 4)), text()));
+            if let Some(disk) = used.disk {
+                let disk_pct = statusbar::format_percent(disk, false);
+                segs.push(Seg::new("   disk ", mute()));
+                segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
+            }
+        }
+        MachineLayout::Numbers => {
+            segs.push(Seg::new("   cpu ", mute()));
+            segs.push(Seg::new(pad_left(&cpu_pct, 4), text()));
+            segs.push(Seg::new("   mem ", mute()));
+            segs.push(Seg::new(pad_left(&mem_pct, 4), text()));
+            if let Some(disk) = used.disk {
+                let disk_pct = statusbar::format_percent(disk, false);
+                segs.push(Seg::new("   disk ", mute()));
+                segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
+            }
+        }
+        MachineLayout::Compact => {
+            segs.push(Seg::new(" cpu ", mute()));
+            segs.push(Seg::new(cpu_pct, text()));
+            segs.push(Seg::new(" mem ", mute()));
+            segs.push(Seg::new(mem_pct, text()));
+            if let Some(disk) = used.disk {
+                let disk_pct = statusbar::format_percent(disk, false);
+                segs.push(Seg::new(" disk ", mute()));
+                segs.push(Seg::new(disk_pct, text()));
+            }
+        }
+    }
 }
 
 fn split_cap(len: usize, cap: Option<usize>) -> (usize, usize) {

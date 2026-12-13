@@ -23760,6 +23760,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         let (mut terminal, _written) = test_terminal(140, 30);
         let (mut app, _inbox, _state) = test_app(140, 30);
+        app.here_name = "workstation".to_owned();
         let now = Moment::now();
         let mut host = busy_host(2, "work");
         let made_at = Some(prost_types::Timestamp::default());

@@ -1340,3 +1340,22 @@ fn usage_blank_spacer_never_draws_cursor_marker_and_compact_wrap_aligns_windows(
         "wrapped quota window aligns under first window:\n{first}\n{wrapped}"
     );
 }
+
+#[test]
+fn long_machine_hostname_tightens_spacing_so_all_gauges_fit() {
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.machines[0].0.name =
+        "sat12-dp151-dab4ddbb-f11e-473a-a41f-03b5b517189a-42BCBA7F326C".to_owned();
+    board.machines[0].1.used = Some(Use {
+        cpu: permille(430),
+        memory: permille(610),
+        disk: Some(permille(300)),
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(board);
+    let text = screen(&mut pane, 98, 26).join("\n");
+    assert!(text.contains("cpu 43%"), "{text}");
+    assert!(text.contains("mem 61%"), "{text}");
+    assert!(text.contains("disk 30%"), "{text}");
+    assert!(!text.contains('…'), "{text}");
+}
