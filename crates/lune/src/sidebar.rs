@@ -1253,6 +1253,90 @@ impl Badge {
     }
 }
 
+const PROJECT_BADGES_MAX: usize = 3;
+const PROJECT_BADGE_SPANS_MAX: usize = PROJECT_BADGES_MAX * 2 - 1;
+const _: () = assert!(
+    PROJECT_BADGES_MAX > 0,
+    "project rows fit at least one badge"
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectBadgeKind {
+    Waiting,
+    Unread,
+    Busy,
+}
+
+impl ProjectBadgeKind {
+    fn span(self, count: NonZeroUsize, spinner_frame: SpinnerFrame) -> Span<'static> {
+        let (glyph, style) = match self {
+            Self::Waiting => Mark::Waiting.glyph(SpinnerFrame::REST),
+            Self::Unread => {
+                let dot = dot();
+                (dot.content.into_owned(), dot.style)
+            }
+            Self::Busy => Mark::Busy.glyph(spinner_frame),
+        };
+        Span::styled(format!("{glyph}{count}"), style)
+    }
+
+    const fn is_spinner(self) -> bool {
+        matches!(self, Self::Busy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProjectBadges {
+    waiting: Option<NonZeroUsize>,
+    unread: Option<NonZeroUsize>,
+    busy: Option<NonZeroUsize>,
+}
+
+impl ProjectBadges {
+    fn of(tally: Tally, folded: bool) -> Self {
+        let badges = if folded {
+            Self {
+                waiting: NonZeroUsize::new(tally.waiting),
+                unread: NonZeroUsize::new(tally.dots),
+                busy: NonZeroUsize::new(tally.busy),
+            }
+        } else {
+            Self {
+                waiting: NonZeroUsize::new(tally.waiting),
+                unread: None,
+                busy: None,
+            }
+        };
+        if !folded {
+            assert!(
+                badges.unread.is_none(),
+                "an unfolded project carries no unread badge"
+            );
+            assert!(
+                badges.busy.is_none(),
+                "an unfolded project carries no busy badge"
+            );
+        }
+        badges
+    }
+
+    const fn is_empty(self) -> bool {
+        self.waiting.is_none() && self.unread.is_none() && self.busy.is_none()
+    }
+
+    const fn has_busy(self) -> bool {
+        self.busy.is_some()
+    }
+
+    const fn slots(self) -> [(ProjectBadgeKind, Option<NonZeroUsize>); PROJECT_BADGES_MAX] {
+        [
+            (ProjectBadgeKind::Waiting, self.waiting),
+            (ProjectBadgeKind::Unread, self.unread),
+            (ProjectBadgeKind::Busy, self.busy),
+        ]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Machine {
@@ -1268,7 +1352,7 @@ enum Row {
         under: Under,
         here: bool,
         colour: Color,
-        badge: Option<Badge>,
+        badges: ProjectBadges,
     },
     Worktree {
         machine: Machine,
@@ -1654,8 +1738,8 @@ impl Row {
                 heads: Heads::Projects { badge, .. },
                 ..
             }
-            | Row::Project { badge, .. }
             | Row::Worktree { badge, .. } => matches!(badge, Some(Badge::Busy)),
+            Row::Project { badges, .. } => badges.has_busy(),
             Row::Machine {
                 heads: Heads::Nothing,
                 ..
@@ -7360,7 +7444,7 @@ impl SidebarState {
                     under,
                     here: project_here,
                     colour,
-                    badge: Badge::of(tally, under.folded()),
+                    badges: ProjectBadges::of(tally, under.folded()),
                 });
                 machine_rows.append(&mut project_rows);
             }
@@ -13004,16 +13088,49 @@ fn row_lines(
             under,
             here,
             colour,
-            badge,
+            badges,
             ..
         } => {
             let session = project.listed();
             let folded = under.folded();
-            let badge_span = badge.map(|badge| badge.span(spinner_frame));
-            let reserve = badge_span
-                .as_ref()
-                .map_or(0, |badge| badge.content.width() + 1);
-            let fixed = PROJECT + reserve + 1;
+            if !folded {
+                assert!(
+                    badges.unread.is_none(),
+                    "an unfolded project carries no unread badge"
+                );
+                assert!(
+                    badges.busy.is_none(),
+                    "an unfolded project carries no busy badge"
+                );
+            }
+            let mut badge_spans = if badges.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(PROJECT_BADGE_SPANS_MAX)
+            };
+            for (kind, count) in badges.slots() {
+                let Some(count) = count else {
+                    continue;
+                };
+                if !badge_spans.is_empty() {
+                    badge_spans.push((Span::raw(" "), false));
+                }
+                badge_spans.push((kind.span(count, spinner_frame), kind.is_spinner()));
+            }
+            assert!(
+                badge_spans.len() <= PROJECT_BADGE_SPANS_MAX,
+                "project badge spans stay within their upper bound"
+            );
+            let badges_width: usize = badge_spans
+                .iter()
+                .map(|(span, _)| span.content.width())
+                .sum();
+            let reserve = if badges_width > 0 {
+                badges_width + 1
+            } else {
+                0
+            };
+            let fixed = PROJECT + reserve + TRAILING;
             let room = width.saturating_sub(fixed);
             let seen = under.folded_look() == Some(Look::Seen);
             let weight = if seen { Modifier::DIM } else { Modifier::BOLD };
@@ -13026,10 +13143,18 @@ fn row_lines(
                 active_hits,
                 name_style,
             );
+            assert!(named <= room, "a project's name fits its room");
             let cuts = cut_at(0, PROJECT, session.name.as_str(), room)
                 .into_iter()
                 .collect();
-            let gap = room.saturating_sub(named);
+            let gap = room - named;
+            if fixed <= width {
+                assert_eq!(
+                    PROJECT + named + gap + reserve,
+                    width - TRAILING,
+                    "a project row fills to the trailing margin"
+                );
+            }
             let glyph = if folded {
                 icons::PROJECT_FOLDED
             } else {
@@ -13048,14 +13173,26 @@ fn row_lines(
                     Span::raw(" "),
                 ],
             };
+            let prefix_width: usize = spans.iter().map(Span::width).sum();
+            assert_eq!(
+                prefix_width, PROJECT,
+                "project row prefix matches PROJECT column"
+            );
             spans.extend(name);
             spans.push(Span::raw(" ".repeat(gap)));
             let mut spinner_visible = false;
-            if let Some(badge_span) = badge_span {
+            if !badge_spans.is_empty() {
                 spans.push(Span::raw(" "));
-                let column: usize = spans.iter().map(Span::width).sum();
-                spinner_visible = matches!(badge, Some(Badge::Busy)) && column < width;
-                spans.push(badge_span);
+                for (span, is_spinner) in badge_spans {
+                    if is_spinner {
+                        let column: usize = spans.iter().map(Span::width).sum();
+                        spinner_visible = column < width;
+                    }
+                    spans.push(span);
+                }
+            }
+            if spinner_visible {
+                assert!(badges.has_busy(), "only a busy project badge spins");
             }
             RowLines {
                 lines: vec![Line::from(spans)],
@@ -26114,12 +26251,32 @@ mod tests {
         sidebar.hear(host(vec![session("s", 10, views)], vec![busy2, waiting]));
         assert_eq!(
             paint(&mut sidebar, 7).wait(drawn, drawn),
+            Some(SPIN),
+            "folded project still shows its busy spinner beside the waiting count"
+        );
+        assert!(
+            title_at(&mut sidebar, 5, moment(160_300)).contains("⠸1"),
+            "title tally spins with a folded project's busy spinner beside waiting"
+        );
+
+        let project = project_named(&sidebar, "s");
+        sidebar.edit(|state| {
+            let _ = state
+                .folds
+                .set(Fold::Project(&Machine::Local, project), false);
+            let _ = state
+                .folds
+                .set(Fold::Worktree(&Machine::Local, tab_of(10, 0)), true);
+        });
+        sidebar.rebuild(test_wall());
+        assert_eq!(
+            paint(&mut sidebar, 7).wait(drawn, drawn),
             None,
-            "a waiting badge hides the folded busy spinner, so nothing spins"
+            "a waiting badge hides a folded worktree's busy spinner, so nothing spins"
         );
         assert!(
             title_at(&mut sidebar, 5, moment(160_300)).contains("⠋1"),
-            "title tally stays still when a waiting badge hides the folded busy spinner"
+            "title tally stays still when a waiting badge hides the folded worktree's busy spinner"
         );
     }
 
@@ -28925,7 +29082,13 @@ mod tests {
                 under,
                 here: false,
                 colour: moonlight::PEACH,
-                badge: Some(Badge::Waiting(NonZeroUsize::MIN)),
+                badges: ProjectBadges::of(
+                    Tally {
+                        waiting: 1,
+                        ..Tally::default()
+                    },
+                    under.folded(),
+                ),
             };
             for width in NARROW_AND_WIDE {
                 let lines = drawn_row(&row, width);
@@ -28938,6 +29101,171 @@ mod tests {
                 let badge: String = texts(&lines)[0].trim_end().chars().rev().take(2).collect();
                 assert_eq!(badge, "1●", "the waiting badge stays at {width}");
             }
+        }
+    }
+
+    #[test]
+    fn a_folded_project_shows_its_waiting_unread_and_busy_counts_on_its_side() {
+        let mut sidebar = fresh();
+        let views = vec![
+            view(1, 0, "/w/a", "claude"),
+            view(2, 0, "/w/a", "claude"),
+            view(3, 1, "/w/b", "claude"),
+            view(4, 1, "/w/b", "claude"),
+            view(5, 1, "/w/b", "claude"),
+            view(6, 1, "/w/b", "claude"),
+        ];
+        let agents = vec![
+            agent("s", 1, Status::Waiting, Some("ask")),
+            agent("s", 2, Status::Idle, Some("done-a")),
+            agent("s", 3, Status::Idle, Some("done-b")),
+            agent("s", 4, Status::Idle, Some("done-c")),
+            agent("s", 5, Status::Busy, Some("work-a")),
+            agent("s", 6, Status::Busy, Some("work-b")),
+        ];
+        sidebar.hear(host(vec![session("s", 10, views)], agents));
+
+        let open_row = screen(&mut sidebar, false, 32, 12)[4].clone();
+        assert_eq!(
+            open_row, " \u{f07c} s                        ●1",
+            "an unfolded project keeps only its waiting count"
+        );
+
+        fold(&mut sidebar, "s");
+        sidebar.rebuild(test_wall());
+        let (lines, _) = seen_at(&mut sidebar, false, 32, 8, moment(160_300));
+        assert_eq!(
+            lines[4], " \u{f07b} s                  ●1 •3 ⠸2",
+            "a folded project sums waiting, unread and busy across its worktrees"
+        );
+        let buffer = drawn_at(&mut sidebar, false, 32, 8, moment(160_300));
+        let col = |glyph: char| {
+            lines[4]
+                .chars()
+                .position(|c| c == glyph)
+                .expect("glyph on folded project row") as u16
+        };
+        let (waiting, unread, busy) = (col('●'), col('•'), col('⠸'));
+        assert_eq!(painted(&buffer, waiting, 4), Painted::bold(WAITING));
+        assert_eq!(painted(&buffer, waiting + 1, 4), Painted::bold(WAITING));
+        assert_eq!(painted(&buffer, unread, 4), Painted::bold(ACCENT));
+        assert_eq!(painted(&buffer, unread + 1, 4), Painted::bold(ACCENT));
+        assert_eq!(painted(&buffer, busy, 4), Painted::plain(WORKING));
+        assert_eq!(painted(&buffer, busy + 1, 4), Painted::plain(WORKING));
+
+        for (tally, suffix, spinning) in [
+            (
+                Tally {
+                    waiting: 0,
+                    dots: 2,
+                    loudest: Look::Done,
+                    busy: 0,
+                    shell: 0,
+                },
+                " •2",
+                false,
+            ),
+            (
+                Tally {
+                    waiting: 0,
+                    dots: 0,
+                    loudest: Look::Working,
+                    busy: 3,
+                    shell: 0,
+                },
+                " ⠸3",
+                true,
+            ),
+            (
+                Tally {
+                    waiting: 0,
+                    dots: 2,
+                    loudest: Look::Done,
+                    busy: 1,
+                    shell: 0,
+                },
+                " •2 ⠸1",
+                true,
+            ),
+            (Tally::default(), " s", false),
+        ] {
+            let row = Row::Project {
+                machine: Machine::Local,
+                project: ProjectRow::new("s", 7),
+                hits: Vec::new(),
+                under: Under::Folded(tally.loudest),
+                here: false,
+                colour: moonlight::PEACH,
+                badges: ProjectBadges::of(tally, true),
+            };
+            let built = row_lines(&row, 31, SpinnerFrame::F3, test_wall(), None);
+            assert_eq!(built.spinner_visible, spinning, "{tally:?}");
+            assert!(
+                texts(&built.lines)[0].trim_end().ends_with(suffix),
+                "{:?} should end with {suffix:?}",
+                texts(&built.lines)[0]
+            );
+        }
+
+        let all_three = Row::Project {
+            machine: Machine::Local,
+            project: ProjectRow::new("s", 7),
+            hits: Vec::new(),
+            under: Under::Folded(Look::Waiting),
+            here: false,
+            colour: moonlight::PEACH,
+            badges: ProjectBadges::of(
+                Tally {
+                    waiting: 1,
+                    dots: 2,
+                    loudest: Look::Waiting,
+                    busy: 3,
+                    shell: 0,
+                },
+                true,
+            ),
+        };
+        assert!(
+            !row_lines(&all_three, 10, SpinnerFrame::F3, test_wall(), None).spinner_visible,
+            "narrow width clipping the folded busy spinner stops cadence spinning"
+        );
+        assert!(
+            row_lines(&all_three, 11, SpinnerFrame::F3, test_wall(), None).spinner_visible,
+            "width reaching the folded busy spinner spins cadence"
+        );
+
+        for (name, hits, why) in [
+            ("ｶﾞ", Vec::new(), "halfwidth katakana dakuten"),
+            ("❤️", vec![0], "grapheme split by a search hit"),
+        ] {
+            let unicode_project = Row::Project {
+                machine: Machine::Local,
+                project: ProjectRow::new(name, 7),
+                hits,
+                under: Under::Folded(Look::Waiting),
+                here: false,
+                colour: moonlight::PEACH,
+                badges: ProjectBadges::of(
+                    Tally {
+                        waiting: 1,
+                        dots: 2,
+                        loudest: Look::Waiting,
+                        busy: 3,
+                        shell: 0,
+                    },
+                    true,
+                ),
+            };
+            let built = row_lines(&unicode_project, 31, SpinnerFrame::F3, test_wall(), None);
+            assert!(
+                built.spinner_visible,
+                "folded busy spinner still spins for {why}"
+            );
+            assert!(
+                texts(&built.lines)[0].trim_end().ends_with(" ●1 •2 ⠸3"),
+                "{:?} should keep its folded badges for {why}",
+                texts(&built.lines)[0]
+            );
         }
     }
 
