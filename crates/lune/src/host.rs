@@ -12666,6 +12666,7 @@ fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
         ),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;

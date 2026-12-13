@@ -491,18 +491,22 @@ fn unlinked(line: &str) -> String {
 }
 
 fn unspeakable(word: &str) -> Option<Vec<char>> {
-    let core = word.trim_matches(|c: char| WRAPS.contains(&c) || SENTENCE_ENDS.contains(&c));
-    if !(core.contains("://") || core.starts_with("www.") || long_id(core)) {
+    let wrap = |c: char| WRAPS.contains(&c) || SENTENCE_ENDS.contains(&c);
+    let core = word.trim_matches(wrap);
+    let bare: String = word
+        .chars()
+        .filter(|c| !matches!(c, '*' | '`') && !drawn(*c))
+        .collect();
+    if !(bare.contains("://") || core.starts_with("www.") || long_id(core) || path(core)) {
         return None;
     }
-    let mut ends: Vec<char> = word
-        .chars()
-        .rev()
-        .take_while(|c| !c.is_alphanumeric())
-        .filter(|c| SENTENCE_ENDS.contains(c))
-        .collect();
-    ends.reverse();
-    Some(ends)
+    let trailing = &word[word.trim_end_matches(wrap).len()..];
+    Some(
+        trailing
+            .chars()
+            .filter(|c| SENTENCE_ENDS.contains(c))
+            .collect(),
+    )
 }
 
 fn long_id(word: &str) -> bool {
@@ -511,6 +515,13 @@ fn long_id(word: &str) -> bool {
     let hex = word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
         && word.chars().any(|c| c.is_ascii_alphabetic());
     digits && ((hex && chars >= ID_CHARS_MIN) || chars >= LONG_WORD_CHARS_MIN)
+}
+
+fn path(word: &str) -> bool {
+    let named = word.contains(char::is_alphabetic);
+    let home = word.starts_with("~/");
+    let nested = word.matches('/').count() >= 2;
+    named && (home || nested)
 }
 
 fn within(spoken: &str, bytes_max: usize) -> &str {
@@ -1397,6 +1408,21 @@ mod tests {
         assert_eq!(
             heard("[x] done, [y](http://y) too", 4096),
             "[x] done, y too."
+        );
+        assert_eq!(
+            heard(
+                "Edit crates/lune/src/talk.rs (see ~/.config/lune) and/or lorenzolfm/lune.",
+                4096
+            ),
+            "Edit and/or lorenzolfm/lune."
+        );
+    }
+
+    #[test]
+    fn a_scheme_s_mark_alone_is_left_out_too() {
+        assert_eq!(
+            heard("The `://` part, (://) or **:**//, ends.", 4096),
+            "The part, or, ends."
         );
     }
 
