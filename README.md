@@ -3,6 +3,8 @@
 The terminals of a worktree beside a sidebar of every project, on this machine
 and on the others you watch, and what the agent in each terminal is doing.
 
+[Website](https://lorenzolfm.github.io/lune/)
+
 ![lune: a sidebar of three projects, with the lune project's main worktree open in a fish shell](docs/media/lune.png)
 
 - A **project** is a folder: the root of a clone that
