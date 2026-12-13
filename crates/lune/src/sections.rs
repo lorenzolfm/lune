@@ -560,15 +560,15 @@ impl<E: Entry> Sheet<E> {
         if inside(at) {
             return;
         }
-        let mut within = (0..self.entries.len()).filter(|at| inside(*at));
+        let mut entries = 0..self.entries.len();
         let follow = if self.revealed(&laid, at).start < shown.start {
-            within.next()
+            let below = entries.find(|at| shown.start <= self.revealed(&laid, *at).start);
+            below.unwrap_or(self.entries.len() - 1)
         } else {
-            within.next_back()
+            let above = entries.rfind(|at| self.revealed(&laid, *at).end <= shown.end);
+            above.unwrap_or(0)
         };
-        if let Some(follow) = follow {
-            self.light(follow);
-        }
+        self.light(follow);
     }
 
     #[must_use]
@@ -1175,6 +1175,28 @@ mod tests {
         );
         sheet.reveal(32, 60, false);
         assert_eq!(sheet.top(), 0, "the sheet never scrolls past its end");
+    }
+
+    #[test]
+    fn a_held_wheel_moves_the_cursor_on_with_no_room_for_a_whole_entry() {
+        let mut sheet = Sheet::default();
+        let flows = (1..=10)
+            .map(|at| flow(at, &format!("flow-{at}"), FlowStatus::Running, at))
+            .collect();
+        sheet.set(flows);
+        sheet.reveal(32, 1, true);
+        assert_eq!(sheet.lit_index(), Some(0));
+        for (by, end) in [(3, 9), (-3, 0)] {
+            let mut lit = sheet.lit_index();
+            for _ in 0..10 {
+                sheet.scroll(by, 32, 1, true);
+                sheet.reveal(32, 1, true);
+                let now = sheet.lit_index();
+                assert!(now == Some(end) || now != lit, "each wheel step moves on");
+                lit = now;
+            }
+            assert_eq!(lit, Some(end), "the wheel by {by} reaches the far entry");
+        }
     }
 
     #[test]

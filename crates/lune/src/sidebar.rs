@@ -11083,19 +11083,15 @@ impl SidebarState {
         if inside(at) {
             return;
         }
-        let touching = |at: usize| {
-            let lines = lines(at);
-            lines.start < shown.end && shown.start < lines.end
-        };
         let stops: Vec<usize> = (0..self.rows.len()).filter(|at| self.stops(*at)).collect();
-        let within = stops.iter().copied().filter(|at| inside(*at));
-        let touched = stops.iter().copied().filter(|at| touching(*at));
         let stop = if lines(at).start < shown.start {
-            within.min().or_else(|| touched.min())
+            let below = stops.iter().find(|at| shown.start <= lines(**at).start);
+            below.or(stops.last())
         } else {
-            within.max().or_else(|| touched.max())
+            let above = stops.iter().rev().find(|at| lines(**at).end <= shown.end);
+            above.or(stops.first())
         };
-        if let Some(stop) = stop {
+        if let Some(&stop) = stop {
             self.light(self.rows[stop].spot());
         }
     }
@@ -16043,6 +16039,42 @@ mod tests {
             Some(4),
             "scrolled up, the cursor comes back to the last row it can stop on: {back:#?}"
         );
+    }
+
+    #[test]
+    fn the_wheel_moves_a_held_sidebar_with_no_room_for_a_whole_row() {
+        let mut sidebar = two_sessions();
+        let area = Rect::new(0, 0, 32, 4);
+        let _ = screen(&mut sidebar, true, area.width, area.height);
+        let stops = |sidebar: &Sidebar| {
+            let state = sidebar.state();
+            (0..state.rows.len())
+                .filter(|at| state.stops(*at))
+                .collect::<Vec<_>>()
+        };
+        let (first, last) = {
+            let stops = stops(&sidebar);
+            (stops[0], stops[stops.len() - 1])
+        };
+        assert_eq!(sidebar.state().lit_index(), Some(first));
+        for (kind, end) in [
+            (MouseEventKind::ScrollDown, last),
+            (MouseEventKind::ScrollUp, first),
+        ] {
+            let mut lit = sidebar.state().lit_index();
+            for _ in 0..stops(&sidebar).len() {
+                let asked = sidebar.mouse_rows(mouse(kind, 5, 3), area, test_wall());
+                assert_eq!(asked, Asked::Nothing);
+                let shown = screen(&mut sidebar, true, area.width, area.height);
+                let now = sidebar.state().lit_index();
+                assert!(
+                    now == Some(end) || now != lit,
+                    "each wheel step moves the cursor on: {shown:#?}"
+                );
+                lit = now;
+            }
+            assert_eq!(lit, Some(end), "{kind:?} reaches the far row");
+        }
     }
 
     #[test]
