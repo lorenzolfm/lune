@@ -167,7 +167,9 @@ lune update [--mux]
   `--json` prints one object a line. It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
-  Code session, whether it speaks its answers, and its folder; `--briefed`
+  Code session, whether it speaks its answers, whether it is hands-free (**Talk**
+  => "Hands-free", `k h`: lune listens, sends what was said when the user stops,
+  and listens again once the answer is read), and its folder; `--briefed`
   keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>

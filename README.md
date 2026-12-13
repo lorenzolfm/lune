@@ -34,7 +34,12 @@ and on the others you watch, and what the agent in each terminal is doing.
   finishes, without its links and long ids. Talk's agent is told so on every
   turn and answers for listening: short, the most important thing first. A
   long answer is read up to about 55 seconds, then "the rest is on screen". A
-  key in Talk, or `Alt r`, stops the reading.
+  key in Talk, or `Alt r`, stops the reading. `Talk` › `Hands-free`
+  (`Space k h`) talks back and forth with no keys, whatever view is on screen:
+  the lune that reads aloud listens, sends what you said to Talk when you stop,
+  closes the mic while Talk works, and listens again once its answer is read.
+  The status bar says listening, thinking or speaking. Say "stop" or "quiet" to
+  stop a reading, and "stop listening" to turn it off.
 - **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
   Flows (every flow by needs you, running, landing and done today), Reviews
   (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
