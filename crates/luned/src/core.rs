@@ -834,6 +834,7 @@ struct Known {
     sayings: Sayings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
+    flows_owed: bool,
     watched_reviews: Vec<api::WatchedReview>,
     forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
     forwards_revision: Option<ForwardsRevision>,
@@ -889,6 +890,7 @@ impl Known {
             sayings: Sayings::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
+            flows_owed: false,
             watched_reviews: Vec::new(),
             forwards: Arc::new(Vec::new()),
             forwards_revision: None,
@@ -904,7 +906,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     let mut known = Known::new();
     for command in commands {
         match command {
-            Command::Agents(now) if now == known.found => continue,
+            Command::Agents(now) if now == known.found && !known.flows_owed => continue,
             Command::Agents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -920,7 +922,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.found = now;
                 known.settle_readers();
             }
-            Command::PiAgents(now) if now == known.pi => continue,
+            Command::PiAgents(now) if now == known.pi && !known.flows_owed => continue,
             Command::PiAgents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -936,7 +938,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.pi = now;
                 known.settle_readers();
             }
-            Command::AgyAgents(now) if now == known.agy => continue,
+            Command::AgyAgents(now) if now == known.agy && !known.flows_owed => continue,
             Command::AgyAgents(now) => {
                 let pids: HashSet<AgentPid> =
                     now.iter().map(|agent| agent.seen().id.pid()).collect();
@@ -1004,7 +1006,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 }
                 continue;
             }
-            Command::OnGitHub(now) if now == known.on_github => continue,
+            Command::OnGitHub(now) if now == known.on_github && !known.flows_owed => continue,
             Command::OnGitHub(now) => known.on_github = now,
             Command::Topics(now) => {
                 assert!(
@@ -1959,27 +1961,30 @@ impl Known {
 
     fn notify_flows(&mut self) {
         let Some(sink) = &self.flows_sink else {
+            assert!(!self.flows_owed);
             return;
         };
+        let mut owed = false;
         if self.told_revision != Some(self.revision)
             && let Some(dirs) = self.worktree_dirs()
-            && sink
-                .try_send(crate::flows::Command::WorktreesKnown {
-                    dirs,
-                    revision: self.revision,
-                })
-                .is_ok()
         {
-            self.told_revision = Some(self.revision);
+            let known = crate::flows::Command::WorktreesKnown {
+                dirs,
+                revision: self.revision,
+            };
+            match sink.try_send(known) {
+                Ok(()) => self.told_revision = Some(self.revision),
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => owed = true,
+            }
         }
         let sessions = self.view_sessions();
-        if sessions != self.told_sessions
-            && sink
-                .try_send(crate::flows::Command::AgentSessions(sessions.clone()))
-                .is_ok()
-        {
-            self.told_sessions = sessions;
+        if sessions != self.told_sessions {
+            match sink.try_send(crate::flows::Command::AgentSessions(sessions.clone())) {
+                Ok(()) => self.told_sessions = sessions,
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => owed = true,
+            }
         }
+        self.flows_owed = owed;
     }
 
     fn refresh_sayings(&mut self) {
@@ -3388,6 +3393,62 @@ mod tests {
             .collect();
         let held = vec![root];
         assert_eq!(told, vec![(first, held.clone()), (second, held)]);
+    }
+
+    #[test]
+    fn a_repeated_scan_still_tells_flows_a_revision_a_full_queue_dropped() {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (flows, heard) = mpsc::sync_channel(1);
+        core.send(Command::AttachFlows(flows)).unwrap();
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let (projects, _) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_folder(Dir::parse("/w/lune").unwrap(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let first = Revision::default().next();
+        let second = first.next();
+        for revision in [first, second] {
+            core.send(Command::Projects {
+                projects: Ok(projects.clone()),
+                revision,
+            })
+            .unwrap();
+        }
+        ask(&core, Command::HostAll).unwrap();
+        let told_revisions = |heard: &Receiver<crate::flows::Command>| -> Vec<Revision> {
+            heard
+                .try_iter()
+                .filter_map(|command| match command {
+                    crate::flows::Command::WorktreesKnown { revision, .. } => Some(revision),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(told_revisions(&heard), vec![first]);
+
+        core.send(Command::Agents(Scan {
+            agents: Vec::new(),
+            unread: Vec::new(),
+        }))
+        .unwrap();
+        ask(&core, Command::HostAll).unwrap();
+        assert_eq!(told_revisions(&heard), vec![second]);
     }
 
     #[test]
