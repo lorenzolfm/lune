@@ -9876,7 +9876,7 @@ mod tests {
             names,
             [
                 "Terminal", "Worktree", "Project", "Ship", "Review", "Ask", "Issue", "Agent",
-                "Brief", "Machine", "Forward", "Git", "Voice", "Layout", "Log", "Quit",
+                "Brief", "Machine", "Forward", "Update", "Git", "Voice", "Layout", "Log",
             ]
         );
         assert!(
@@ -9895,9 +9895,9 @@ mod tests {
             shown[10]
         );
         assert!(
-            shown[15].ends_with("Space q"),
-            "Quit is a direct leaf: {}",
-            shown[15]
+            shown[11].ends_with("Space u"),
+            "Update is a direct leaf: {}",
+            shown[11]
         );
 
         typed(&mut picker, "fix");

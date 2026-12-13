@@ -474,6 +474,20 @@ impl Daemon for OverTailnet {
         Err(unserved("Hardware").into())
     }
 
+    async fn builds(
+        &self,
+        _: Request<api::BuildsRequest>,
+    ) -> Result<Response<api::BuildsResponse>, Status> {
+        Err(unserved("Builds").into())
+    }
+
+    async fn update_mux(
+        &self,
+        _: Request<api::UpdateMuxRequest>,
+    ) -> Result<Response<api::UpdateMuxResponse>, Status> {
+        Err(unserved("UpdateMux").into())
+    }
+
     async fn list_listening_ports(
         &self,
         _: Request<ListListeningPortsRequest>,
@@ -773,6 +787,17 @@ mod tests {
                     "Hardware",
                     device
                         .hardware(api::HardwareRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "Builds",
+                    device.builds(api::BuildsRequest::default()).await.map(drop),
+                ),
+                (
+                    "UpdateMux",
+                    device
+                        .update_mux(api::UpdateMuxRequest::default())
                         .await
                         .map(drop),
                 ),
@@ -1440,6 +1465,18 @@ mod tests {
                 &self,
                 _: Request<HardwareRequest>,
             ) -> Result<Response<HardwareResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn builds(
+                &self,
+                _: Request<api::BuildsRequest>,
+            ) -> Result<Response<api::BuildsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn update_mux(
+                &self,
+                _: Request<api::UpdateMuxRequest>,
+            ) -> Result<Response<api::UpdateMuxResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_listening_ports(

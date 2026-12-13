@@ -816,6 +816,29 @@ impl Shared {
         .await
     }
 
+    pub async fn builds(
+        &self,
+        answer: Answer,
+        request: api::BuildsRequest,
+    ) -> Result<api::BuildsResponse, Unasked> {
+        self.ask_unary(
+            answer,
+            |mut daemon| async move { daemon.builds(request).await },
+        )
+        .await
+    }
+
+    pub async fn update_mux(
+        &self,
+        answer: Answer,
+        request: api::UpdateMuxRequest,
+    ) -> Result<api::UpdateMuxResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_mux(request).await
+        })
+        .await
+    }
+
     pub async fn list_listening_ports(
         &self,
         answer: Answer,
@@ -2619,6 +2642,20 @@ mod tests {
             &self,
             _: GrpcRequest<api::HardwareRequest>,
         ) -> Result<GrpcResponse<api::HardwareResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn builds(
+            &self,
+            _: GrpcRequest<api::BuildsRequest>,
+        ) -> Result<GrpcResponse<api::BuildsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_mux(
+            &self,
+            _: GrpcRequest<api::UpdateMuxRequest>,
+        ) -> Result<GrpcResponse<api::UpdateMuxResponse>, Status> {
             Err(unserved())
         }
 

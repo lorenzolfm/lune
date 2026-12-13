@@ -27,6 +27,7 @@ use crate::moonlight;
 use crate::pull::{Link, PageLink};
 use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
+use crate::update;
 
 pub const ROWS: u16 = 1;
 
@@ -278,6 +279,7 @@ pub struct Snapshot {
     pub machine: Option<String>,
     pub hardware: Option<Use>,
     pub forwards: Vec<Port>,
+    pub update: Option<update::Mark>,
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
@@ -703,6 +705,9 @@ fn build(
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(update) = build_update(snapshot, policy) {
+        push_segment(&mut right, update);
+    }
     if let Some(forwards) = build_forwards(snapshot, policy) {
         push_segment(&mut right, forwards);
     }
@@ -1078,6 +1083,25 @@ fn build_view(
     Some(ViewRendered { spans, age_since })
 }
 
+fn build_update(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
+    let update::Mark {
+        count,
+        incompatible,
+    } = snapshot.update?;
+    if !policy.tier().show_forwards() || count == 0 {
+        return None;
+    }
+    let colour = if incompatible {
+        moonlight::RED
+    } else {
+        moonlight::YELLOW
+    };
+    Some(vec![Span::styled(
+        format!("⇡ update {count}"),
+        Style::new().fg(colour).add_modifier(Modifier::BOLD),
+    )])
+}
+
 fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
     if !policy.tier().show_forwards() || snapshot.forwards.is_empty() {
         return None;
@@ -1434,6 +1458,7 @@ mod tests {
             machine: None,
             hardware: None,
             forwards: Vec::new(),
+            update: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::BLUE,
@@ -1753,6 +1778,7 @@ mod tests {
             machine: Some("vps".to_owned()),
             hardware: None,
             forwards: Vec::new(),
+            update: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::MAUVE,
@@ -2249,6 +2275,42 @@ mod tests {
             let row = row_text(&buf, wide);
             assert!(!row.contains(&hint), "{mode:?}: {row}");
         }
+    }
+
+    #[test]
+    fn an_older_build_shows_an_update_mark_red_once_one_is_refused() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 80, 1);
+        let marked = |incompatible| Snapshot {
+            update: Some(update::Mark {
+                count: 2,
+                incompatible,
+            }),
+            ..Snapshot::default()
+        };
+        for (incompatible, colour) in [(false, moonlight::YELLOW), (true, moonlight::RED)] {
+            let mut buffer = Buffer::empty(area);
+            draw(
+                &mut buffer,
+                area,
+                &marked(incompatible),
+                SpinnerFrame::REST,
+                wall,
+            );
+            let row = row_text(&buffer, area);
+            let start = row.find("⇡ update 2").unwrap_or_else(|| panic!("{row}"));
+            let col = u16::try_from(row[..start].width()).unwrap();
+            assert_eq!(buffer[(col, 0)].style().fg, Some(colour), "{row}");
+        }
+        let mut buffer = Buffer::empty(area);
+        draw(
+            &mut buffer,
+            area,
+            &Snapshot::default(),
+            SpinnerFrame::REST,
+            wall,
+        );
+        assert!(!row_text(&buffer, area).contains('⇡'));
     }
 
     #[test]

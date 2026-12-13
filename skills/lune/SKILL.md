@@ -58,6 +58,7 @@ lune say --stop
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
+lune update [--mux]
 ```
 
 - `ask` hands a task to Claude Code in a view beside you, and prints its
@@ -147,7 +148,12 @@ lune info
 - `terminate` ends lune on every machine and forgets every project: see
   [Reset lune](#reset-lune).
 - `info` says which luned runs, for how long, and whether it is another build
-  than this lune. `lune watch [--after <pid>:<seq>] [--changes]` is for
+  than this lune, which lune-mux runs, and which of them runs older than the
+  build installed on PATH.
+- `update` restarts luned onto the build installed on PATH where it runs an
+  older one; terminals live in lune-mux, so they keep running. `--mux` restarts
+  lune-mux too, which restarts every terminal and resumes their agents: ask the
+  user before you pass it. `lune watch [--after <pid>:<seq>] [--changes]` is for
   programs, not for you.
 
 In lune's ask box, only the commands its prompt lists run, and the others are
@@ -218,6 +224,13 @@ tell them which:
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.
+- "Update" (`u`) lists what runs older than the build installed (this lune,
+  luned, lune-mux, and the luned of each watched machine), says what updating
+  each does, and updates the one picked: this lune starts again in place,
+  luned restarts while terminals keep running, and lune-mux, which restarts
+  every terminal, asks first and can wait until no agent works. The status bar
+  shows `⇡ update <count>` while anything is behind, red when two builds
+  cannot work together, and a toast says each new build found.
 - **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view showing what
   needs you, agents, flows and pull requests across every watched machine,
   hardware gauges and sparklines, usage windows and session spend, with `Enter`

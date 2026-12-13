@@ -76,6 +76,11 @@ pub fn own() -> Build {
 }
 
 #[must_use]
+pub fn own_if_stamped() -> Option<Build> {
+    STAMPED.get().map(|stamped| stamped.own)
+}
+
+#[must_use]
 pub fn said() -> &'static str {
     &stamped().said
 }
@@ -141,6 +146,11 @@ impl fmt::Display for Build {
             None => Ok(()),
         }
     }
+}
+
+#[must_use]
+pub fn talks(one: Build, other: Build) -> bool {
+    one == other
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

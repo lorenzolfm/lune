@@ -126,6 +126,7 @@ pub enum Domain {
     Brief,
     Machine,
     Forward,
+    Update,
     Git,
     Voice,
     Layout,
@@ -149,7 +150,7 @@ pub struct DirectLeaf {
 }
 
 impl Domain {
-    pub const ALL: [Domain; 16] = [
+    pub const ALL: [Domain; 17] = [
         Domain::Terminal,
         Domain::Worktree,
         Domain::Project,
@@ -161,6 +162,7 @@ impl Domain {
         Domain::Brief,
         Domain::Machine,
         Domain::Forward,
+        Domain::Update,
         Domain::Git,
         Domain::Voice,
         Domain::Layout,
@@ -182,6 +184,7 @@ impl Domain {
             Domain::Brief => 'b',
             Domain::Machine => 'm',
             Domain::Forward => 'f',
+            Domain::Update => 'u',
             Domain::Git => 'g',
             Domain::Voice => 'v',
             Domain::Layout => 'l',
@@ -204,6 +207,7 @@ impl Domain {
             Domain::Brief => "Brief",
             Domain::Machine => "Machine",
             Domain::Forward => "Forward",
+            Domain::Update => "Update",
             Domain::Git => "Git",
             Domain::Voice => "Voice",
             Domain::Layout => "Layout",
@@ -222,6 +226,10 @@ impl Domain {
             Domain::Forward => DomainKind::Leaf {
                 action: Action::Forward,
                 summary: "forward remote ports",
+            },
+            Domain::Update => DomainKind::Leaf {
+                action: Action::Update,
+                summary: "update what runs an older build",
             },
             Domain::Quit => DomainKind::Leaf {
                 action: Action::Quit,
@@ -399,6 +407,7 @@ actions! {
     NewMachine,
     ForgetMachine,
     Forward,
+    Update,
     Rebase,
     OpenPull,
     YankPull,
@@ -964,6 +973,13 @@ impl Action {
                 "Forward",
                 &["port", "ports", "tunnel", "localhost", "open"],
             ),
+            Action::Update => leaf(
+                Domain::Update,
+                "Update",
+                &[
+                    "upgrade", "build", "version", "restart", "luned", "mux", "install",
+                ],
+            ),
             Action::Rebase => sub(
                 Domain::Git,
                 'r',
@@ -1488,12 +1504,12 @@ mod tests {
     }
 
     #[test]
-    fn sixteen_domain_commands_have_exact_root_keys() {
+    fn seventeen_domain_commands_have_exact_root_keys() {
         let keys: Vec<char> = Domain::ALL.into_iter().map(Domain::key).collect();
         assert_eq!(
             keys,
             [
-                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'b', 'm', 'f', 'g', 'v', 'l', 'n', 'q'
+                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'b', 'm', 'f', 'u', 'g', 'v', 'l', 'n', 'q'
             ]
         );
     }

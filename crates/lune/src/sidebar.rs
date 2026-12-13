@@ -2786,6 +2786,7 @@ pub enum Asked {
     Brief(Brief),
     Ask(Box<Context>),
     Forward,
+    Update,
     FileIssue {
         on: Machine,
     },
@@ -6048,6 +6049,7 @@ impl SidebarState {
             machine,
             hardware,
             forwards: Vec::new(),
+            update: None,
             project,
             worktree,
             view,
@@ -9326,6 +9328,7 @@ impl SidebarState {
             Done::Brief(briefed) => self.brief(briefed),
             Done::Ask(context) => Asked::Ask(context),
             Done::Forward => Asked::Forward,
+            Done::Update => Asked::Update,
             Done::FileIssue(on) => Asked::FileIssue { on },
             Done::AckPull { on, page, dir } => Asked::AckPull { on, page, dir },
             Done::PostReviewComments { on, page, dir } => {

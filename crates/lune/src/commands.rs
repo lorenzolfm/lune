@@ -50,6 +50,19 @@ pub enum Command {
     )]
     Agents,
     #[command(
+        about = "Restart luned onto the build installed on PATH, where it runs an older one. \
+                 Terminals live in lune-mux, so they keep running. luned is started where none \
+                 runs"
+    )]
+    Update {
+        #[arg(
+            long,
+            help = "Restart lune-mux onto the build installed too, which restarts every \
+                    terminal and resumes their agents"
+        )]
+        mux: bool,
+    },
+    #[command(
         about = "Wait for the host to change, and write it out as the protocol encodes it, for a \
                  program to read. luned is started where none runs, and again where an older \
                  one does. A luned of another build that it does not replace is refused"
@@ -449,7 +462,8 @@ fn version(spelled: &str) -> Result<HostVersion, String> {
 
 pub fn run(command: &Command, folder: &Path) -> ExitCode {
     match command {
-        Command::Info => ask(folder, daemon::info(folder), info),
+        Command::Info => ask(folder, daemon::info(folder), |said| info(said, folder)),
+        Command::Update { mux } => update(folder, *mux),
         Command::Agents => ask(folder, daemon::running(folder), agents),
         Command::Watch { after, changes } => {
             let current = async {
@@ -726,7 +740,70 @@ pub fn listed_agents(folder: &Path) -> Result<ListAgentsResponse, String> {
     })
 }
 
-async fn info(info: InfoResponse) -> Result<(), Box<dyn Error>> {
+fn update(folder: &Path, mux: bool) -> ExitCode {
+    match luned::tasks::shared().block_on(updated(folder, mux)) {
+        Ok(said) => {
+            for line in said {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("lune: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
+    let installed =
+        luned::builds::installed(luned::terminate::Program::Luned).ok_or_else(|| {
+            "no luned on PATH says its build, so there is none to update to".to_owned()
+        })?;
+    daemon::start_from(&installed.path);
+    let mut said = Vec::new();
+    match daemon::info(folder).await {
+        Ok(info) => {
+            let spelled = release::spelled(&info.version, info.built);
+            let running = release::Build::of(&info.version, info.built);
+            if running.is_none_or(|running| running < installed.build) {
+                daemon::update_luned(&installed.path, info.pid).await?;
+                said.push(format!("luned {spelled} → {}", installed.build));
+            } else {
+                said.push(format!(
+                    "luned runs {spelled}, no older than the {} installed",
+                    installed.build
+                ));
+            }
+        }
+        Err(Unreached::NoneRuns(_)) => {
+            said.push(format!("luned {} starts, as none ran", installed.build));
+        }
+        Err(Unreached::Failed(why)) => return Err(why),
+    }
+    let current = daemon::current(folder).await?;
+    if let Some(why) = daemon::not_installed(folder, installed.build).await {
+        eprintln!("lune: {why}");
+    }
+    if mux {
+        let request = luned::api::UpdateMuxRequest::default();
+        let updated = current
+            .daemon
+            .update_mux(luned::ANSWER, request)
+            .await
+            .map_err(|error| causes(&error))?;
+        let from = updated
+            .from
+            .map_or_else(String::new, |from| format!("{from} → "));
+        said.push(format!(
+            "lune-mux {from}{}: every terminal restarts, and agents are resumed",
+            updated.to
+        ));
+    }
+    Ok(said)
+}
+
+async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
     let started = info.started_at.and_then(|at| SystemTime::try_from(at).ok());
     let build = release::spelled(&info.version, info.built);
     let pid = PeerPid::new(info.pid);
@@ -738,7 +815,45 @@ async fn info(info: InfoResponse) -> Result<(), Box<dyn Error>> {
     if let release::Of::Other(other) = release::of(&info.version, info.built) {
         eprintln!("lune: {}", daemon::unmatched(&other, pid));
     }
+    match daemon::builds(folder).await {
+        Ok(Some(said)) => {
+            for line in behind(&said) {
+                println!("{line}");
+            }
+        }
+        Ok(None) => {}
+        Err(why) => eprintln!("lune: what runs behind is unread: {why}"),
+    }
     Ok(())
+}
+
+fn behind(said: &luned::api::BuildsResponse) -> Vec<String> {
+    use crate::update::{Builds, Program};
+
+    let builds = Builds::of_api(said, None);
+    let mut lines = Vec::new();
+    let mux = builds.of(Program::Mux);
+    if let Some(build) = mux.build {
+        let pid = mux.pid.map_or_default(|pid| format!(" (pid {pid})"));
+        lines.push(format!("lune-mux {build}{pid}"));
+    }
+    for program in builds.behind() {
+        let running = builds.of(program);
+        let (Some(build), Some(installed)) = (running.build, &running.installed) else {
+            continue;
+        };
+        let does = match program {
+            Program::Mux => "`lune update --mux` restarts it, and every terminal with it",
+            Program::Luned => "`lune update` restarts it, and terminals keep running",
+            Program::Lune => "it starts again from Space u",
+        };
+        lines.push(format!(
+            "{} {build} runs older than the {} installed: {does}",
+            program.name(),
+            installed.build
+        ));
+    }
+    lines
 }
 
 async fn agents(daemon: Shared) -> Result<(), Box<dyn Error>> {
