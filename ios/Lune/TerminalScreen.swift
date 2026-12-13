@@ -6,6 +6,7 @@ struct TerminalFont {
     static let readable: CGFloat = 11
     static let largest: CGFloat = 28
     static let smallest: CGFloat = 2
+    static let step: CGFloat = 2
     static let sideMax: UInt16 = terminalSideMax()
 
     private static let measured: CGFloat = 100
@@ -17,9 +18,21 @@ struct TerminalFont {
         CGSize(width: size * advance, height: size * leading)
     }
 
+    static func clamped(_ size: CGFloat) -> CGFloat {
+        min(max(size, smallest), largest)
+    }
+
+    static func zoomedIn(from size: CGFloat) -> CGFloat {
+        clamped(size + step)
+    }
+
+    static func zoomedOut(from size: CGFloat) -> CGFloat {
+        clamped(size - step)
+    }
+
     static func fitting(_ columns: UInt16, in width: CGFloat) -> CGFloat {
         let fit = width / (CGFloat(max(columns, 1)) * advance)
-        return min(max(fit, smallest), largest)
+        return clamped(fit)
     }
 
     static func cells(in bounds: CGSize, fontSize: CGFloat) -> TerminalSize? {
@@ -39,6 +52,20 @@ struct TerminalFont {
         let columns = UInt16(min(rawColumns, limit))
         let rows = UInt16(min(rawRows, limit))
         return try? TerminalSize(columns: columns, rows: rows)
+    }
+}
+
+extension TerminalGrid {
+    var halfPage: Int32 {
+        Int32(clamping: max(rows.count / 2, 1))
+    }
+
+    var toNow: Int32 {
+        -Int32(clamping: scrolledBack)
+    }
+
+    var atOldest: Bool {
+        scrolledBack >= scrollback
     }
 }
 
@@ -75,7 +102,7 @@ struct TerminalScreen: View {
 
     var body: some View {
         GeometryReader { outer in
-            let shown = min(max(size * pinched, TerminalFont.smallest), TerminalFont.largest)
+            let shown = TerminalFont.clamped(size * pinched)
             let cell = TerminalFont.cell(shown)
             let fit = TerminalFont.fitting(grid.width, in: outer.size.width)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
@@ -117,9 +144,7 @@ struct TerminalScreen: View {
                     MagnifyGesture()
                         .onChanged { pinched = $0.magnification }
                         .onEnded { ended in
-                            size = min(
-                                max(size * ended.magnification, TerminalFont.smallest),
-                                TerminalFont.largest)
+                            size = TerminalFont.clamped(size * ended.magnification)
                             pinched = 1
                         }
                 )
@@ -160,6 +185,9 @@ struct TerminalScreen: View {
                 }
             }
             .overlay(alignment: .top) { scrolledBack }
+            .toolbar {
+                TerminalControls(grid: grid, size: $size, scroll: input?.scroll)
+            }
             .background {
                 if let input {
                     KeyInput(typing: $typing, typed: input.typed, deleted: input.deleted)
@@ -172,14 +200,27 @@ struct TerminalScreen: View {
     @ViewBuilder
     private var scrolledBack: some View {
         if grid.scrolledBack > 0 {
-            HStack {
+            HStack(spacing: 8) {
                 Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
                     .font(.caption)
                 if let input {
-                    Button("Now") { input.scroll(-Int32(clamping: grid.scrolledBack)) }
-                        .font(.caption.bold())
+                    Button("Page up", systemImage: "chevron.up") {
+                        input.scroll(grid.halfPage)
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(grid.atOldest)
+                    Button("Page down", systemImage: "chevron.down") {
+                        input.scroll(-grid.halfPage)
+                    }
+                    .labelStyle(.iconOnly)
+                    Button("Now") {
+                        input.scroll(grid.toNow)
+                    }
+                    .font(.caption.bold())
                 }
             }
+            .buttonStyle(.borderless)
+            .font(.caption)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(Palette.surface, in: Capsule())
@@ -194,7 +235,7 @@ struct TerminalScreen: View {
             return
         }
         guard !pulled else { return }
-        let page = Int32(clamping: max(grid.rows.count / 2, 1))
+        let page = grid.halfPage
         if pull.pastTop >= far {
             pulled = true
             scroll(page)
