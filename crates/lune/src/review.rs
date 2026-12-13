@@ -4239,7 +4239,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             "expected non-empty ribbon cells to be verified"
         );
 
-        // Viewport showing only comment-box rows skips ribbon rasterization cleanly.
         let comment_scroll = plan
             .rows
             .iter()
