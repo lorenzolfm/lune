@@ -31,6 +31,48 @@ pub const FLOWS: &str = "\u{f0e8}";
 
 pub const REVIEWS: &str = "\u{f06e}";
 
+pub const PROJECT: &str = "\u{f07c}";
+
+pub const PROJECT_FOLDED: &str = "\u{f07b}";
+
+pub const WORKTREE: &str = "\u{e725}";
+
+pub const FLOW: &str = "\u{f0e7}";
+
+pub const PULL_REQUEST: &str = "\u{e728}";
+
+pub const REVIEW: &str = "\u{f06e}";
+
+pub const DIFF: &str = "\u{eae1}";
+
+pub const FINDINGS: &str = "\u{eab3}";
+
+pub const WELCOME: &str = "\u{f186}";
+
+pub const CPU: &str = "\u{f4bc}";
+
+pub const MEMORY: &str = "\u{efc5}";
+
+pub const DISK: &str = "\u{f0a0}";
+
+#[cfg(test)]
+const ROWS: [&str; 14] = [
+    PROJECT,
+    PROJECT_FOLDED,
+    WORKTREE,
+    TERMINAL,
+    FLOW,
+    PULL_REQUEST,
+    REVIEW,
+    DIFF,
+    FINDINGS,
+    DASHBOARD,
+    WELCOME,
+    CPU,
+    MEMORY,
+    DISK,
+];
+
 const ICONS: [(&str, &str); 14] = [
     ("claude", CLAUDE),
     ("pi", PI),
@@ -198,6 +240,25 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(program(command), runs, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn every_row_icon_takes_one_column_and_no_two_kinds_share_one() {
+        for icon in ROWS {
+            assert_eq!(icon.width(), WIDTH, "{icon:?}");
+        }
+        let mut seen = ROWS.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), ROWS.len());
+        for runs_in in [
+            lune_domain::agent::Harness::ClaudeCode,
+            lune_domain::agent::Harness::Pi,
+            lune_domain::agent::Harness::Antigravity,
+            lune_domain::agent::Harness::Codex,
+        ] {
+            assert!(!ROWS.contains(&harness(runs_in)), "{runs_in:?}");
         }
     }
 

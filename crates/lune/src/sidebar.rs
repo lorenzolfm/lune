@@ -144,12 +144,12 @@ const COLLAPSED_ROWS: u16 = 4;
 pub const COLLAPSED: u16 = COLLAPSED_ROWS + 1;
 
 const HERE_MARK: &str = "▌";
+pub const STATUS_DOT: &str = "●";
 const NEW: &str = "•";
 const UNFOLDED: &str = "▾";
 const FOLDED: &str = "▸";
 const RULE: &str = "─";
 const MOON: &str = "☾";
-const PROJECT_DOT: &str = "●";
 const MACHINE_LEAD: usize = 5;
 const MISSING: &str = " missing";
 
@@ -192,6 +192,9 @@ const AGE_DAY_SECONDS: u64 = 86_400;
 const AGE_WEEK_SECONDS: u64 = 604_800;
 
 pub const ACCENT: Color = moonlight::ACCENT;
+pub const WAITING: Color = moonlight::YELLOW;
+pub const WORKING: Color = moonlight::BLUE;
+pub const SECONDARY: Color = moonlight::MUTE;
 pub const NAME: Color = moonlight::TEXT;
 pub const TAG: Color = moonlight::YELLOW;
 pub const ERROR: Color = moonlight::RED;
@@ -202,7 +205,14 @@ const MARK: usize = 1;
 
 const LABEL: usize = 3 + MARK + 1 + icons::WIDTH + 1;
 
-const WORKTREE: usize = 4;
+const WORKTREE: usize = 1 + flash::GUTTER_WIDTH + 1;
+
+const _: () = assert!(
+    WORKTREE == PROJECT + STEP && LABEL == WORKTREE + STEP,
+    "each tree level sits one step right of the level above it"
+);
+
+const STEP: usize = 2;
 
 const _: () = assert!(
     INDENT.len() + 1 + MARK == flash::GUTTER_WIDTH,
@@ -867,16 +877,30 @@ impl Mark {
     pub fn glyph(&self, spinner_frame: SpinnerFrame) -> (String, Style) {
         let style = Style::new();
         match self {
-            Mark::Waiting => ("●".to_owned(), Look::Waiting.label()),
-            Mark::Idle => ("✓".to_owned(), Look::Seen.label()),
-            Mark::Finished | Mark::Passed => ("✓".to_owned(), Look::Done.label()),
-            Mark::Busy => (spinner_frame.glyph().to_owned(), style.fg(TAG)),
-            Mark::Error | Mark::Failed => ("✗".to_owned(), Look::Failed.label()),
+            Mark::Waiting => (STATUS_DOT.to_owned(), Look::Waiting.label()),
+            Mark::Idle => (STATUS_DOT.to_owned(), style.fg(SECONDARY)),
+            Mark::Finished | Mark::Passed => (STATUS_DOT.to_owned(), Look::Done.label()),
+            Mark::Busy => (spinner_frame.glyph().to_owned(), style.fg(WORKING)),
+            Mark::Error | Mark::Failed => (STATUS_DOT.to_owned(), Look::Failed.label()),
             Mark::Shell => ("$".to_owned(), style.add_modifier(Modifier::DIM)),
             Mark::Sleeping => ("☾".to_owned(), Look::Seen.label()),
             Mark::Other(letter) => (letter.to_string(), style.fg(TAG)),
             Mark::Unreported => ("?".to_owned(), style.add_modifier(Modifier::DIM)),
             Mark::Ran => ("$".to_owned(), style),
+        }
+    }
+
+    fn tray_glyph(&self) -> String {
+        match self {
+            Mark::Idle | Mark::Finished | Mark::Passed => "✓".to_owned(),
+            Mark::Error | Mark::Failed => "✗".to_owned(),
+            Mark::Waiting
+            | Mark::Busy
+            | Mark::Shell
+            | Mark::Sleeping
+            | Mark::Other(_)
+            | Mark::Unreported
+            | Mark::Ran => self.glyph(SpinnerFrame::REST).0,
         }
     }
 }
@@ -918,7 +942,7 @@ impl Look {
     fn label(self) -> Style {
         let style = Style::new();
         match self {
-            Look::Waiting => style.fg(ACCENT).add_modifier(Modifier::BOLD),
+            Look::Waiting => style.fg(WAITING).add_modifier(Modifier::BOLD),
             Look::Failed => style.fg(moonlight::RED).add_modifier(Modifier::BOLD),
             Look::Done => style.fg(moonlight::GREEN).add_modifier(Modifier::BOLD),
             Look::News => style.add_modifier(Modifier::BOLD),
@@ -930,9 +954,7 @@ impl Look {
     fn age(self) -> Style {
         match self {
             Look::Failed | Look::Done | Look::News => self.label(),
-            Look::Waiting | Look::Working | Look::Plain | Look::Seen => {
-                Style::new().add_modifier(Modifier::DIM)
-            }
+            Look::Waiting | Look::Working | Look::Plain | Look::Seen => Style::new().fg(SECONDARY),
         }
     }
 }
@@ -1497,7 +1519,7 @@ impl Numbered {
     }
 
     fn shown(&self) -> String {
-        self.number.number.to_string()
+        self.number.number.get().to_string()
     }
 
     fn link(&self) -> Option<Link> {
@@ -5693,7 +5715,7 @@ impl SidebarState {
                         .map(|badge| format!("● {badge}"))
                         .or_else(|| {
                             flow.as_ref().map(|flow| {
-                                let (glyph, _) = flow_glyph(flow.status.kind());
+                                let (glyph, _) = text_flow_glyph(flow.status.kind());
                                 format!("{glyph}{}", flow.badge)
                             })
                         });
@@ -5735,9 +5757,7 @@ impl SidebarState {
                     );
                     worktree.views.push(tray::View {
                         id: *view_id,
-                        mark: marked
-                            .as_ref()
-                            .map(|marked| marked.mark.glyph(SpinnerFrame::REST).0),
+                        mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                         new: dotted(*unread, marked.as_ref()),
                         label: label.clone(),
                         age: marked
@@ -5772,7 +5792,7 @@ impl SidebarState {
                     );
                     worktree.views.push(tray::View {
                         id: place.view,
-                        mark: Some(rest.mark().glyph(SpinnerFrame::REST).0),
+                        mark: Some(rest.mark().tray_glyph()),
                         new: false,
                         label: label.clone(),
                         age: Some(age(*since, wall)),
@@ -12134,14 +12154,22 @@ fn build_view_status(
 ) -> Option<statusbar::ViewInfo> {
     let focused = focused?;
     match focused {
-        FocusedView::Welcome => Some(statusbar::ViewInfo::plain("welcome".to_owned())),
+        FocusedView::Welcome => Some(statusbar::ViewInfo::labeled(
+            Some(non_terminal_icon(NonTerminalKind::Welcome)),
+            "welcome".to_owned(),
+        )),
         FocusedView::Dashboard => Some(statusbar::ViewInfo::labeled(
-            Some(icons::DASHBOARD),
+            Some(non_terminal_icon(NonTerminalKind::Dashboard)),
             crate::dashboard::TAB.to_owned(),
         )),
-        FocusedView::Review { title } | FocusedView::Findings { title } => Some(
-            statusbar::ViewInfo::labeled(Some(icons::GIT), title.clone()),
-        ),
+        FocusedView::Review { title } => Some(statusbar::ViewInfo::labeled(
+            Some(non_terminal_icon(NonTerminalKind::Review)),
+            title.clone(),
+        )),
+        FocusedView::Findings { title } => Some(statusbar::ViewInfo::labeled(
+            Some(non_terminal_icon(NonTerminalKind::Findings)),
+            title.clone(),
+        )),
         FocusedView::Sleeping { id, harness } => {
             let sleeping = worktree?.sleeping().find(|term| term.id == *id);
             let label =
@@ -12526,14 +12554,21 @@ fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
     Some(Numbered { number, state })
 }
 
-fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
-    let (mark, colour) = match verdict {
-        Verdict::Failing => ("✗", moonlight::RED),
-        Verdict::Pending => ("●", moonlight::YELLOW),
-        Verdict::Passing => ("✓", moonlight::GREEN),
+pub fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
+    if stale {
+        let shape = match verdict {
+            Verdict::Failing => "✗",
+            Verdict::Pending => STATUS_DOT,
+            Verdict::Passing => "✓",
+        };
+        return Span::styled(shape, Style::new().fg(SECONDARY));
+    }
+    let colour = match verdict {
+        Verdict::Failing => moonlight::RED,
+        Verdict::Pending => WORKING,
+        Verdict::Passing => moonlight::GREEN,
     };
-    let colour = if stale { moonlight::MUTE } else { colour };
-    Span::styled(mark, Style::new().fg(colour))
+    Span::styled(STATUS_DOT, Style::new().fg(colour))
 }
 
 fn conflict_mark(stale: bool) -> Span<'static> {
@@ -12708,11 +12743,21 @@ fn machine_label(name: &str, shown: &str) -> String {
     label
 }
 
-const fn non_terminal_icon(kind: NonTerminalKind) -> Option<&'static str> {
+const fn non_terminal_icon(kind: NonTerminalKind) -> &'static str {
     match kind {
-        NonTerminalKind::Welcome => None,
-        NonTerminalKind::Review | NonTerminalKind::Findings => Some(icons::GIT),
-        NonTerminalKind::Dashboard => Some(icons::DASHBOARD),
+        NonTerminalKind::Welcome => icons::WELCOME,
+        NonTerminalKind::Review => icons::DIFF,
+        NonTerminalKind::Findings => icons::FINDINGS,
+        NonTerminalKind::Dashboard => icons::DASHBOARD,
+    }
+}
+
+fn shed_age(age: String, label: &str, width: usize) -> String {
+    let beside = LABEL + cells(label) + 1 + age.width();
+    if age.is_empty() || beside < width {
+        age
+    } else {
+        String::new()
     }
 }
 
@@ -12873,12 +12918,9 @@ fn row_lines(
                 .map_or(0, |badge| badge.content.width() + 1);
             let fixed = PROJECT + reserve + 1;
             let room = width.saturating_sub(fixed);
-            let coloured = Style::new().fg(*colour);
-            let name_style = if under.folded_look() == Some(Look::Seen) {
-                coloured.add_modifier(Modifier::DIM)
-            } else {
-                coloured.add_modifier(Modifier::BOLD)
-            };
+            let seen = under.folded_look() == Some(Look::Seen);
+            let weight = if seen { Modifier::DIM } else { Modifier::BOLD };
+            let name_style = Style::new().fg(NAME).add_modifier(weight);
             let active_hits = flash_hits.as_deref().unwrap_or(hits.as_slice());
             let (name, named) = lit(
                 session.name.as_str(),
@@ -12891,11 +12933,15 @@ fn row_lines(
                 .into_iter()
                 .collect();
             let gap = room.saturating_sub(named);
-            let glyph = if folded { FOLDED } else { PROJECT_DOT };
+            let glyph = if folded {
+                icons::PROJECT_FOLDED
+            } else {
+                icons::PROJECT
+            };
             let glyph_style = if *here && folded {
                 Style::new().fg(ACCENT)
             } else {
-                name_style
+                Style::new().fg(*colour).add_modifier(weight)
             };
             let mut spans = match flash_badge {
                 Some(badge) => flash::gutter_spans(badge),
@@ -12949,13 +12995,8 @@ fn row_lines(
             let room = line_room.saturating_sub(beside.as_ref().map_or(0, Beside::taken));
             let look = under.folded_look();
             let style = match look {
-                Some(look) => Style::new().fg(moonlight::TEXT).patch(look.label()),
-                None => Style::new().fg(moonlight::TEXT),
-            };
-            let style = if *here && look != Some(Look::Seen) {
-                style.add_modifier(Modifier::BOLD)
-            } else {
-                style
+                Some(look) => Style::new().fg(NAME).patch(look.label()),
+                None => Style::new().fg(NAME),
             };
             let active_hits = flash_hits.as_deref().unwrap_or(hits.as_slice());
             let (shown, wide) = lit(name, room, Keep::Start, active_hits, style);
@@ -12966,13 +13007,14 @@ fn row_lines(
             if let Some(badge) = flash_badge {
                 spans.extend(flash::gutter_spans(badge));
             } else {
-                spans.push(Span::raw(" "));
                 spans.push(Span::styled(
                     if folded { FOLDED } else { UNFOLDED },
-                    Style::new().fg(*colour),
+                    Style::new().fg(SECONDARY),
                 ));
                 spans.push(Span::raw(" "));
+                spans.push(Span::styled(icons::WORKTREE, Style::new().fg(*colour)));
             }
+            spans.push(Span::raw(" "));
             let prefix_width: usize = spans.iter().map(Span::width).sum();
             assert_eq!(
                 prefix_width, WORKTREE,
@@ -13009,7 +13051,9 @@ fn row_lines(
                 numbers = numbered;
             }
             if let Some(flow) = flow {
-                lines.push(flow_line(*here, flow, width));
+                spinner_visible |=
+                    matches!(flow.status.kind(), FlowBadgeKind::Running) && LABEL < width;
+                lines.push(flow_line(*here, flow, width, spinner_frame));
             }
             if let Some(watch_badge) = watch_badge {
                 lines.push(watch_line(*here, watch_badge, width));
@@ -13032,12 +13076,12 @@ fn row_lines(
         } => {
             let mark = marked.as_ref().map(|marked| &marked.mark);
             let since = marked.as_ref().and_then(|marked| marked.since);
-            let age = since.map_or_default(|since| age(since, now));
+            let age = shed_age(since.map_or_default(|since| age(since, now)), label, width);
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let dotted = dotted(*unread, marked.as_ref());
             let look = Look::of(mark, *unread);
             let label_style = look.label();
-            let mut spans = vec![margin(*here)];
+            let mut spans = vec![view_margin(*here, look)];
             let mut spinner_visible = false;
             if let Some(badge) = flash_badge {
                 spans.extend(flash::gutter_spans(badge));
@@ -13049,7 +13093,7 @@ fn row_lines(
                         let column: usize = spans.iter().map(Span::width).sum();
                         spinner_visible = *mark == Mark::Busy && column < width;
                         let (glyph, style) = mark.glyph(spinner_frame);
-                        let style = if *mark == Mark::Idle {
+                        let style = if *mark == Mark::Idle && look != Look::Seen {
                             look.label()
                         } else {
                             style
@@ -13090,7 +13134,7 @@ fn row_lines(
             hits,
             ..
         } => {
-            let age = age(*since, now);
+            let age = shed_age(age(*since, now), label, width);
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let look = Look::Seen;
             let label_style = look.label();
@@ -13134,10 +13178,7 @@ fn row_lines(
                 spans.push(Span::raw(" ".repeat(MARK)));
             }
             spans.push(Span::raw(" "));
-            match non_terminal_icon(kind) {
-                Some(icon) => spans.push(Span::styled(icon, label_style)),
-                None => spans.push(Span::raw(" ".repeat(icons::WIDTH))),
-            }
+            spans.push(Span::styled(non_terminal_icon(kind), label_style));
             spans.push(Span::raw(" "));
             let prefix_width: usize = spans.iter().map(Span::width).sum();
             assert_eq!(
@@ -13166,12 +13207,7 @@ fn row_lines(
                 let (glyph, style) = Mark::Busy.glyph(spinner_frame);
                 (glyph, style, BEING_MADE, dim)
             };
-            let style = Style::new().fg(moonlight::TEXT);
-            let style = if *here {
-                style.add_modifier(Modifier::BOLD)
-            } else {
-                style
-            };
+            let style = Style::new().fg(NAME);
             let room = width.saturating_sub(WORKTREE + 1);
             let named = cells(of).min(room);
             let shown = cut(of, room);
@@ -13183,12 +13219,17 @@ fn row_lines(
             let cuts = cut_at(0, WORKTREE, of, room).into_iter().collect();
             let spans = vec![
                 margin(*here),
-                Span::raw(" "),
+                Span::raw(" ".repeat(STEP)),
                 Span::styled(glyph, glyph_style),
                 Span::raw(" "),
                 Span::styled(shown, style),
                 Span::styled(worded, word_style),
             ];
+            assert_eq!(
+                spans.iter().take(4).map(Span::width).sum::<usize>(),
+                WORKTREE,
+                "a worktree being made names itself where a made one does"
+            );
             RowLines {
                 lines: vec![Line::from(spans)],
                 numbers: Vec::new(),
@@ -13262,6 +13303,14 @@ fn margin(here: bool) -> Span<'static> {
     }
 }
 
+fn view_margin(here: bool, look: Look) -> Span<'static> {
+    if !here && look.needs_you() {
+        Span::styled(HERE_MARK, Look::Waiting.label())
+    } else {
+        margin(here)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Keeps {
     All,
@@ -13281,7 +13330,13 @@ impl Keeps {
         Keeps::Nothing,
     ];
 
-    const UNDER_A_LABEL: [Keeps; 2] = [Keeps::All, Keeps::AllButIssue];
+    const UNDER_A_LABEL: [Keeps; 5] = [
+        Keeps::All,
+        Keeps::AllButIssue,
+        Keeps::PullAndStatus,
+        Keeps::Pull,
+        Keeps::Nothing,
+    ];
 
     fn changed(self) -> bool {
         match self {
@@ -13335,9 +13390,11 @@ impl Beside {
         if let Some(numbered) = checkout.pull_request.as_ref().filter(|_| keeps.pull()) {
             spans.push(Span::raw(" "));
             let start: usize = spans.iter().map(Span::width).sum();
-            let shown = Span::styled(numbered.shown(), Style::new().fg(numbered.colour()));
-            let columns = start..start + shown.width();
+            let icon = Span::styled(icons::PULL_REQUEST, Style::new().fg(numbered.colour()));
+            let shown = Span::styled(numbered.shown(), Style::new().fg(SECONDARY));
+            let columns = start..start + icon.width() + shown.width();
             numbers.extend(numbered.link().map(|link| (columns, PageLink::from(link))));
+            spans.push(icon);
             spans.push(shown);
             if let NumberedState::Open {
                 checks,
@@ -13383,12 +13440,16 @@ impl Beside {
         room: usize,
         widest_first: &[Keeps],
     ) -> Beside {
-        let kept = name.width().min(NAME_KEPT);
         let (&narrowest, _) = widest_first
             .split_last()
             .expect("a row has a narrowest layout to fall back on");
-        let fits = |keeps: &&Keeps| Beside::of(checkout, **keeps).taken() + kept <= room;
-        let keeps = widest_first.iter().find(fits).copied();
+        let fits = |kept: usize| {
+            move |keeps: &&Keeps| Beside::of(checkout, **keeps).taken() + kept <= room
+        };
+        let whole = widest_first.iter().find(fits(name.width()));
+        let keeps = whole
+            .or_else(|| widest_first.iter().find(fits(name.width().min(NAME_KEPT))))
+            .copied();
         Beside::of(checkout, keeps.unwrap_or(narrowest))
     }
 
@@ -13443,7 +13504,7 @@ fn checkout_line(
     (Line::from(spans), numbers, room)
 }
 
-pub(crate) fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
+pub(crate) const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
     match kind {
         FlowBadgeKind::Running => ("▸ ", false),
         FlowBadgeKind::WaitingInteractive => ("◈ ", false),
@@ -13452,6 +13513,54 @@ pub(crate) fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
         FlowBadgeKind::Merged => ("✓ ", false),
         FlowBadgeKind::ReadyToMerge => ("✓ ", true),
     }
+}
+
+fn flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, Style, bool) {
+    match kind {
+        FlowBadgeKind::Running => {
+            let (glyph, style) = Mark::Busy.glyph(spinner_frame);
+            (glyph, style, false)
+        }
+        FlowBadgeKind::WaitingInteractive => {
+            let (glyph, style) = Mark::Waiting.glyph(spinner_frame);
+            (glyph, style, false)
+        }
+        FlowBadgeKind::ConfirmMerge => {
+            let (glyph, style) = Mark::Waiting.glyph(spinner_frame);
+            (glyph, style, true)
+        }
+        FlowBadgeKind::Paused => ("⏸".to_owned(), Style::new().fg(SECONDARY), true),
+        FlowBadgeKind::Merged => {
+            let (glyph, style) = Mark::Finished.glyph(spinner_frame);
+            (glyph, style, false)
+        }
+        FlowBadgeKind::ReadyToMerge => {
+            let (glyph, style) = Mark::Finished.glyph(spinner_frame);
+            (glyph, style, true)
+        }
+    }
+}
+
+fn under_worktree(
+    here: bool,
+    mark: Span<'static>,
+    icon: &'static str,
+    style: Style,
+) -> Vec<Span<'static>> {
+    let spans = vec![
+        margin(here),
+        Span::raw(" ".repeat(STEP)),
+        mark,
+        Span::raw(" "),
+        Span::styled(icon, style),
+        Span::raw(" "),
+    ];
+    assert_eq!(
+        spans.iter().map(Span::width).sum::<usize>(),
+        LABEL,
+        "a line under a worktree starts its text where a view row does"
+    );
+    spans
 }
 
 fn flow_line_text(flow: &FlowRow) -> String {
@@ -13492,22 +13601,23 @@ fn find_watched_review<'a>(
 }
 
 fn watch_line(here: bool, badge: &str, width: usize) -> Line<'static> {
-    let glyph = "● ";
     let style = Style::new()
         .fg(moonlight::GREEN)
         .add_modifier(Modifier::BOLD);
-    let room = width.saturating_sub(LABEL + glyph.width() + 1);
+    let room = width.saturating_sub(LABEL + 1);
     let shown = cut(badge, room);
-    Line::from(vec![
-        margin(here),
-        Span::raw(" ".repeat(LABEL - 1)),
-        Span::styled(glyph, style),
-        Span::styled(shown, style),
-    ])
+    let mut spans = under_worktree(here, Span::styled(STATUS_DOT, style), icons::REVIEW, style);
+    spans.push(Span::styled(shown, style));
+    Line::from(spans)
 }
 
-fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
-    let (glyph, bold) = flow_glyph(flow.status.kind());
+fn flow_line(
+    here: bool,
+    flow: &FlowRow,
+    width: usize,
+    spinner_frame: SpinnerFrame,
+) -> Line<'static> {
+    let (glyph, glyph_style, bold) = flow_glyph(flow.status.kind(), spinner_frame);
     let weight = if bold && !flow.status.is_notice_dismissed() {
         Modifier::BOLD
     } else {
@@ -13516,14 +13626,11 @@ fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
     let style = Style::new()
         .fg(moonlight::colour_of(flow.status.hue()))
         .add_modifier(weight);
-    let room = width.saturating_sub(LABEL + glyph.width() + 1);
+    let room = width.saturating_sub(LABEL + 1);
     let badge = cut(&flow_line_text(flow), room);
-    Line::from(vec![
-        margin(here),
-        Span::raw(" ".repeat(LABEL - 1)),
-        Span::styled(glyph, style),
-        Span::styled(badge, style),
-    ])
+    let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icons::FLOW, style);
+    spans.push(Span::styled(badge, style));
+    Line::from(spans)
 }
 
 pub fn cut(text: &str, room: usize) -> String {
@@ -14509,7 +14616,7 @@ mod tests {
         );
         assert_eq!(
             rows_shown(&mut sidebar),
-            [" ● empty", "", " ● solo", "  ▾ fresh"]
+            [" \u{f07c} empty", "", " \u{f07c} solo", " ▾ \u{e725} fresh"]
         );
         sidebar.focus(Keys::Sidebar, test_wall());
         let empty = Place::Session(listed("empty", 7));
@@ -14576,10 +14683,14 @@ mod tests {
         );
         let area = Rect::new(0, 0, 32, 12);
         let lines = screen(&mut sidebar, false, area.width, area.height);
-        let fix = ["  ▾ fix", "     \u{e795} w/fix", "     \u{e795} w/fix"];
+        let fix = [
+            " ▾ \u{e725} fix",
+            "     \u{e795} w/fix",
+            "     \u{e795} w/fix",
+        ];
         assert_eq!(
             lines[5..10],
-            [&fix[..], &["  ▾ main", "     \u{e795} w/main"]].concat()
+            [&fix[..], &[" ▾ \u{e725} main", "     \u{e795} w/main"]].concat()
         );
         let project = project_row("lune", 7);
         let worktree = |id| {
@@ -14603,7 +14714,7 @@ mod tests {
         let mut sidebar = two_sessions();
         let area = Rect::new(0, 0, 32, 12);
         let lines = screen(&mut sidebar, false, area.width, area.height);
-        assert_eq!(lines[9..11], ["", " ● newer"]);
+        assert_eq!(lines[9..11], ["", " \u{f07c} newer"]);
         let newer = Fold::Project(&Machine::Local, ProjectId::of(20).unwrap());
         for column in [1, 10] {
             assert_eq!(
@@ -14637,21 +14748,24 @@ mod tests {
         assert_eq!(
             rows_shown(&mut sidebar),
             [
-                " ▸ bipa",
-                " ▸ notes",
+                " \u{f07b} bipa",
+                " \u{f07b} notes",
                 "",
-                " ● zed",
-                "  ▾ Tab #1",
+                " \u{f07c} zed",
+                " ▾ \u{e725} Tab #1",
                 "     \u{eb31} htop",
-                "  ▾ Tab #2",
+                " ▾ \u{e725} Tab #2",
                 "       z-e-d",
-                "  ▾ Tab #3",
+                " ▾ \u{e725} Tab #3",
                 "       less logs",
             ]
         );
         fold(&mut sidebar, "zed");
         sidebar.rebuild(test_wall());
-        assert_eq!(rows_shown(&mut sidebar), [" ▸ bipa", " ▸ notes", " ▸ zed"]);
+        assert_eq!(
+            rows_shown(&mut sidebar),
+            [" \u{f07b} bipa", " \u{f07b} notes", " \u{f07b} zed"]
+        );
     }
 
     #[test]
@@ -14668,13 +14782,13 @@ mod tests {
             let lines = screen(sidebar, true, area.width, area.height);
             lines
                 .iter()
-                .position(|line| line.starts_with(" ▸ zed"))
+                .position(|line| line.starts_with(" \u{f07b} zed"))
                 .unwrap()
         };
         let open = zed_line(&mut sidebar);
         let shown = rows_shown(&mut sidebar);
-        assert_eq!(shown[..3], [" ▸ bipa", "", " ● notes"]);
-        let below_notes = shown.iter().position(|row| row == " ▸ zed").unwrap();
+        assert_eq!(shown[..3], [" \u{f07b} bipa", "", " \u{f07c} notes"]);
+        let below_notes = shown.iter().position(|row| row == " \u{f07b} zed").unwrap();
         assert_eq!(
             shown[below_notes - 1],
             "",
@@ -15011,7 +15125,7 @@ mod tests {
         let rows = rows_shown(&mut sidebar);
         assert_eq!(
             [rows[1].as_str(), rows[3].as_str()],
-            ["  ▾ fix missing", "  ▾ main"]
+            [" ▾ \u{e725} fix missing", " ▾ \u{e725} main"]
         );
         let buffer = drawn(&mut sidebar, false, 32, 10);
         let missing = (0..32).find(|x| buffer[(*x, 5)].symbol() == "m").unwrap();
@@ -15039,14 +15153,14 @@ mod tests {
             [
                 " ▾ \u{f108} MAC",
                 "",
-                " ● here",
-                "  ▾ Tab #1",
+                " \u{f07c} here",
+                " ▾ \u{e725} Tab #1",
                 "     \u{e795} w/a",
                 "",
                 " ▾ \u{f108} NIXOS · unreachable    1m",
                 "",
-                " ● main",
-                "  ▾ fix",
+                " \u{f07c} main",
+                " ▾ \u{e725} fix",
                 "     \u{e795} w/b",
                 "",
                 " ▸ \u{f108} PI · reaching…",
@@ -15082,20 +15196,20 @@ mod tests {
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC                    ●1",
                 "",
-                " ● older                    ●1",
-                "  ▾ Tab #1                  ●1",
-                "   ● \u{ec82} fold                 1m",
-                "  ▾ Tab #2",
+                " \u{f07c} older                    ●1",
+                " ▾ \u{e725} Tab #1                 ●1",
+                "▌  ● \u{ec82} fold                 1m",
+                " ▾ \u{e725} Tab #2",
                 "     \u{e6ae} nvim src/main.rs",
                 "",
-                " ● newer",
+                " \u{f07c} newer",
             ]
         );
     }
 
     #[test]
     fn a_project_s_colour_comes_from_its_id() {
-        let chip = |buffer: &Buffer, y: u16| buffer[(3, y)].fg;
+        let chip = |buffer: &Buffer, y: u16| buffer[(1, y)].fg;
         let listing = |named: &[(&str, i64)]| {
             let shared = || vec![view(1, 0, "/w/a", "less"), view(2, 0, "/w/a", "less")];
             let sessions = named.iter().map(|(name, at)| session(name, *at, shared()));
@@ -15109,7 +15223,7 @@ mod tests {
             [chip(&buffer, 4), chip(&buffer, 9), chip(&buffer, 14)],
             [y, p, a]
         );
-        assert_eq!(buffer[(1, 4)].symbol(), PROJECT_DOT);
+        assert_eq!(buffer[(1, 4)].symbol(), icons::PROJECT);
         assert_eq!(buffer[(1, 4)].fg, y);
 
         let mut there = fresh();
@@ -15492,7 +15606,7 @@ mod tests {
 
         let nvim = "▌    \u{e6ae} nvim src/main.rs";
         let (lines, lit) = seen(&mut sidebar, false, 32, 13);
-        assert_eq!(lines[7..10], ["▌ ▾ Tab #2", "▌      main", nvim]);
+        assert_eq!(lines[7..10], ["▌▾ \u{e725} Tab #2", "▌      main", nvim]);
         assert_eq!(lit, [7, 8, 9]);
         let (_, lit) = seen(&mut sidebar, true, 32, 8);
         assert_eq!(lit, [4, 5, 6]);
@@ -15545,7 +15659,7 @@ mod tests {
             .map(|y| lines[usize::from(*y)].as_str())
             .collect();
         assert_eq!(lit.len(), 1, "{lit:?}");
-        assert_eq!(lit[0], " ● newer");
+        assert_eq!(lit[0], " \u{f07c} newer");
         type_in(&mut sidebar, "h");
         assert_eq!(lit_place(&sidebar), newer);
         assert!(folded(&sidebar, "newer"));
@@ -15555,7 +15669,7 @@ mod tests {
         assert!(!sidebar.folds.contains(Fold::Worktree(&Machine::Local, tab)));
         assert_eq!(
             rows_shown(&mut sidebar).last().map(String::as_str),
-            Some(" ▸ newer")
+            Some(" \u{f07b} newer")
         );
         type_in(&mut sidebar, "l");
         assert!(!folded(&sidebar, "newer"));
@@ -15644,8 +15758,8 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(older.clone()));
         assert_eq!(sidebar.key(&enter, moment(160_000)), go_here(older));
         let lines = screen(&mut sidebar, false, 32, 7);
-        assert!(lines[4].starts_with(" ▸ older"), "{lines:?}");
-        assert_eq!(lines[5..7], ["", " ● newer"], "{lines:?}");
+        assert!(lines[4].starts_with(" \u{f07b} older"), "{lines:?}");
+        assert_eq!(lines[5..7], ["", " \u{f07c} newer"], "{lines:?}");
         type_in(&mut sidebar, "za");
         assert_eq!(
             sidebar.rows.len(),
@@ -15796,7 +15910,7 @@ mod tests {
         let down = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
         let up = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         let shown = |sidebar: &mut Sidebar| screen(sidebar, true, 32, 6)[HEADER..5].to_vec();
-        let older = " ● older                    ●1";
+        let older = " \u{f07c} older                    ●1";
         assert_eq!(
             shown(&mut sidebar),
             [" ▾ \u{f108} MAC                    ●1", "", older]
@@ -15806,8 +15920,8 @@ mod tests {
             shown(&mut sidebar),
             [
                 older,
-                "  ▾ Tab #1                  ●1",
-                "   ● \u{ec82} fold                 1m"
+                " ▾ \u{e725} Tab #1                 ●1",
+                "▌  ● \u{ec82} fold                 1m"
             ]
         );
         for _ in 0..3 {
@@ -15815,13 +15929,13 @@ mod tests {
         }
         assert_eq!(
             shown(&mut sidebar),
-            [" ● newer", "  ▾ Tab #1", "     \u{e795} w/b"]
+            [" \u{f07c} newer", " ▾ \u{e725} Tab #1", "     \u{e795} w/b"]
         );
         sidebar.key(&up, moment(160_000));
         sidebar.key(&up, moment(160_000));
         assert_eq!(
             shown(&mut sidebar),
-            ["     \u{e6ae} nvim src/main.rs", "", " ● newer"]
+            ["     \u{e6ae} nvim src/main.rs", "", " \u{f07c} newer"]
         );
     }
 
@@ -16151,12 +16265,12 @@ mod tests {
         assert_eq!(
             lines[6..],
             [
-                "  •✓ \u{ec82} fold                 1m",
-                "  ▾ Tab #2",
+                "  •● \u{ec82} fold                 1m",
+                " ▾ \u{e725} Tab #2",
                 "     \u{e6ae} sudo -k nvim x",
-                "  ▾ Tab #3",
+                " ▾ \u{e725} Tab #3",
                 "       make",
-                "  ▾ Tab #4",
+                " ▾ \u{e725} Tab #4",
                 "     \u{e795} w/d",
             ]
         );
@@ -16180,7 +16294,7 @@ mod tests {
         let lines = screen(&mut sidebar, false, 32, 13);
         assert_eq!(
             [6, 8, 10].map(|at| start(&lines[at])),
-            ["  •✓ \u{f03ff} x", "  •✓ \u{ec82} x", "  •✓ \u{e6ae} x"]
+            ["  •● \u{f03ff} x", "  •● \u{ec82} x", "  •● \u{e6ae} x"]
         );
     }
 
@@ -16286,11 +16400,12 @@ mod tests {
             Painted::plain(moonlight::TEXT),
             Painted::dim(moonlight::TEXT),
         );
-        let accent = Painted::bold(ACCENT);
+        let waiting = Painted::bold(WAITING);
         let green = Painted::bold(moonlight::GREEN);
-        assert_eq!(row(6), [accent, accent, dim], "waiting");
+        let age = Painted::plain(SECONDARY);
+        assert_eq!(row(6), [waiting, waiting, age], "waiting");
         assert_eq!(row(7), [green, green, green], "done");
-        assert_eq!(row(8), [plain, plain, dim], "working");
+        assert_eq!(row(8), [plain, plain, age], "working");
         assert_eq!(row(9)[..2], [dim, dim], "no agent");
     }
 
@@ -16305,7 +16420,7 @@ mod tests {
         fold(&mut sidebar, "newer");
         sidebar.hear(with_nvim());
         let buffer = drawn(&mut sidebar, false, 32, 10);
-        assert_eq!(painted(&buffer, 5, 5), Painted::bold(ACCENT), "waiting");
+        assert_eq!(painted(&buffer, 5, 5), Painted::bold(WAITING), "waiting");
         assert_eq!(
             painted(&buffer, 5, 6),
             Painted::dim(moonlight::TEXT),
@@ -16313,9 +16428,14 @@ mod tests {
         );
         let newer = colour_of(project_named(&sidebar, "newer"));
         assert_eq!(
-            painted(&buffer, 3, 8),
+            painted(&buffer, 1, 8),
             Painted::dim(newer),
             "a folded project"
+        );
+        assert_eq!(
+            painted(&buffer, 3, 8),
+            Painted::dim(NAME),
+            "a folded project's name"
         );
         assert!(!painted(&buffer, 3, 4).dim, "an open project");
     }
@@ -16620,13 +16740,13 @@ mod tests {
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC                    ●1",
                 "",
-                " ● s                        ●1",
-                "  ▾ Tab #1                  ●1",
-                "   ⠋ \u{e795} cargo build --rele… 59s",
-                "   ● \u{e795} sudo -k true        59s",
+                " \u{f07c} s                        ●1",
+                " ▾ \u{e725} Tab #1                 ●1",
+                "   ⠋ \u{e795} cargo build --release",
+                "▌  ● \u{e795} sudo -k true        59s",
                 "     \u{e6ae} nvim notes",
-                "  •✓ \u{e795} cargo test          29s",
-                "  •✗ \u{e795} cargo clippy        29s",
+                "  •● \u{e795} cargo test          29s",
+                "  •● \u{e795} cargo clippy        29s",
                 "  •$ \u{e795} cargo run           29s",
                 "     \u{e795} lune/main",
                 "     \u{e795} lune/main",
@@ -16637,7 +16757,7 @@ mod tests {
         let label = |y| painted(&buffer, 7, y);
         let text = moonlight::TEXT;
         assert_eq!(label(6), Painted::plain(text), "working");
-        assert_eq!(label(7), Painted::bold(ACCENT), "waiting");
+        assert_eq!(label(7), Painted::bold(WAITING), "waiting");
         assert_eq!(label(9), Painted::bold(moonlight::GREEN), "passed");
         assert_eq!(label(10), Painted::bold(moonlight::RED), "failed");
         assert_eq!(label(11), Painted::bold(text), "ran");
@@ -16658,10 +16778,10 @@ mod tests {
         let _ = sidebar.ticked(moment(millis), true);
     }
 
-    fn dimmed(sidebar: &mut Sidebar, x: u16, y: u16, now: Moment) -> bool {
-        drawn_at(sidebar, false, 32, 8, now)[(x, y)]
-            .modifier
-            .contains(Modifier::DIM)
+    fn quiet(sidebar: &mut Sidebar, x: u16, y: u16, now: Moment) -> bool {
+        let buffer = drawn_at(sidebar, false, 32, 8, now);
+        let cell = &buffer[(x, y)];
+        cell.modifier.contains(Modifier::DIM) || cell.fg == SECONDARY
     }
 
     #[test]
@@ -16706,15 +16826,15 @@ mod tests {
                 " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC",
                 "",
-                " ● s",
-                "  ▾ Tab #1",
-                "  •✓ \u{ec82} fold                 1m",
-                "  •✓ \u{e795} cargo test          29s",
-                "  ▾ Tab #4",
+                " \u{f07c} s",
+                " ▾ \u{e725} Tab #1",
+                "  •● \u{ec82} fold                 1m",
+                "  •● \u{e795} cargo test          29s",
+                " ▾ \u{e725} Tab #4",
                 "     \u{e795} w/a",
             ]
         );
-        assert!(!dimmed(&mut sidebar, 3, 6, moment(160_000)));
+        assert!(!quiet(&mut sidebar, 3, 6, moment(160_000)));
         let label =
             |sidebar: &mut Sidebar, y, now| painted(&drawn_at(sidebar, false, 32, 8, now), 7, y);
         let green = Painted::bold(moonlight::GREEN);
@@ -16749,15 +16869,15 @@ mod tests {
                 " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC",
                 "",
-                " ● s",
-                "  ▾ Tab #1",
-                "   ✓ \u{ec82} fold                 1m",
-                "  •✓ \u{e795} cargo test          31s",
+                " \u{f07c} s",
+                " ▾ \u{e725} Tab #1",
+                "   ● \u{ec82} fold                 1m",
+                "  •● \u{e795} cargo test          31s",
             ]
         );
-        assert!(dimmed(&mut sidebar, 3, 6, moment(162_000)));
-        assert!(dimmed(&mut sidebar, 7, 6, moment(162_000)));
-        assert!(dimmed(&mut sidebar, 29, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 3, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 7, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 29, 6, moment(162_000)));
         assert_eq!(label(&mut sidebar, 7, moment(162_000)), green);
         assert_eq!(sidebar.listing().local.agents[0].mark, Mark::Idle);
         let u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
@@ -16767,8 +16887,8 @@ mod tests {
         let check = painted(&drawn_at(&mut sidebar, false, 32, 8, moment(162_000)), 3, 6);
         assert_eq!(check, green, "the check says done with its label");
         sidebar.key(&u, moment(162_000));
-        assert!(dimmed(&mut sidebar, 7, 6, moment(162_000)));
-        assert!(dimmed(&mut sidebar, 3, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 7, 6, moment(162_000)));
+        assert!(quiet(&mut sidebar, 3, 6, moment(162_000)));
 
         sit(&mut sidebar, &s(2));
         lines(&mut sidebar, moment(163_000));
@@ -16777,7 +16897,7 @@ mod tests {
         let seen = lines(&mut sidebar, moment(164_500));
         assert_eq!(seen[0], " ☾ lune  1 project");
         assert_eq!(seen[7], "     \u{e795} lune/main");
-        assert!(dimmed(&mut sidebar, 7, 7, moment(164_500)));
+        assert!(quiet(&mut sidebar, 7, 7, moment(164_500)));
     }
 
     #[test]
@@ -16878,7 +16998,7 @@ mod tests {
         agent_row(&mut sidebar, moment(160_000), false);
         agent_row(&mut sidebar, moment(165_000), false);
         sit(&mut sidebar, &s(3));
-        let new = "  •✓ \u{ec82} fold                 1m";
+        let new = "  •● \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(166_000), true), new);
 
         sit(&mut sidebar, &s(1));
@@ -16886,7 +17006,7 @@ mod tests {
         agent_row(&mut sidebar, moment(168_000), true);
         agent_row(&mut sidebar, moment(169_000), true);
         sit(&mut sidebar, &s(3));
-        let seen = "   ✓ \u{ec82} fold                 1m";
+        let seen = "   ● \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(170_000), true), seen);
     }
 
@@ -16901,8 +17021,8 @@ mod tests {
             seen_at(sidebar, true, 32, 10, now).0[6].clone()
         };
         let (new, seen) = (
-            "  •✓ \u{ec82} fold                 1m",
-            "   ✓ \u{ec82} fold                 1m",
+            "  •● \u{ec82} fold                 1m",
+            "   ● \u{ec82} fold                 1m",
         );
         assert_eq!(row(&mut sidebar, moment(160_000)), new);
         sidebar.key(&key('k'), moment(160_000));
@@ -16913,7 +17033,7 @@ mod tests {
         assert_eq!(row(&mut sidebar, moment(161_000)), new);
         sidebar.key(&key('u'), moment(161_000));
         assert_eq!(row(&mut sidebar, moment(161_000)), seen);
-        assert!(dimmed(&mut sidebar, 3, 5, moment(161_000)));
+        assert!(quiet(&mut sidebar, 3, 5, moment(161_000)));
     }
 
     #[test]
@@ -16940,8 +17060,8 @@ mod tests {
         assert_eq!(
             [&lines[6], &lines[10]],
             [
-                "▌  ✓ \u{ec82} fold                 1m",
-                "  •✓ \u{ec82} fold                 1m"
+                "▌  ● \u{ec82} fold                 1m",
+                "  •● \u{ec82} fold                 1m"
             ]
         );
     }
@@ -16996,7 +17116,7 @@ mod tests {
         ];
         assert_eq!(
             rows(&mut sidebar)[6],
-            "  •✓ \u{e795} cargo test          29s"
+            "  •● \u{e795} cargo test          29s"
         );
         for asked in ['k', 'u', 'k', 'u'] {
             sidebar.key(&key(asked), moment(160_000));
@@ -17093,11 +17213,10 @@ mod tests {
         let mut sidebar = fresh();
         let views =
             |ids: &[u32], cwd: &str| ids.iter().map(|id| view(*id, 0, cwd, "claude")).collect();
-        let agents = vec![in_own(
-            agent("b", 1, Status::Waiting, Some("fix the tray")),
-            2,
-            1,
-        )];
+        let agents = vec![
+            in_own(agent("b", 1, Status::Waiting, Some("fix the tray")), 2, 1),
+            in_own(agent("a", 1, Status::Idle, None), 1, 1),
+        ];
         let sessions = vec![
             own_session("a", 1, views(&[1, 2], "/w/a")),
             own_session("b", 2, views(&[1], "/w/b")),
@@ -17123,11 +17242,24 @@ mod tests {
         assert_eq!(
             said,
             [
-                ("a/Tab #1", None, false, vec!["claude", "claude"]),
+                ("a/Tab #1", Some("•"), false, vec!["w/a", "claude"]),
                 ("b/Tab #1", Some("●1"), true, vec!["fix the tray"]),
             ]
         );
         assert_eq!(tray[1].views[0].mark.as_deref(), Some("●"));
+        assert_eq!(
+            tray[0].views[0].mark.as_deref(),
+            Some("✓"),
+            "the tray has no colour, so an idle view keeps its shape"
+        );
+        for (mark, shape) in [
+            (Mark::Finished, "✓"),
+            (Mark::Passed, "✓"),
+            (Mark::Error, "✗"),
+            (Mark::Failed, "✗"),
+        ] {
+            assert_eq!(mark.tray_glyph(), shape, "{mark:?}");
+        }
         assert_eq!(
             tray.iter()
                 .map(|worktree| worktree.waiting)
@@ -17492,8 +17624,8 @@ mod tests {
         tick(&mut sidebar, 160_000);
         tick(&mut sidebar, 161_000);
         sit(&mut sidebar, &s(3));
-        let seen = "   ✓ \u{ec82} fold                 1m";
-        let new = "  •✓ \u{ec82} fold                 1m";
+        let seen = "   ● \u{ec82} fold                 1m";
+        let new = "  •● \u{ec82} fold                 1m";
         for (left, back, row) in [(163_000, 172_000, seen), (173_000, 183_000, new)] {
             sidebar.hear(host(Vec::new(), Vec::new()));
             tick(&mut sidebar, left);
@@ -17540,7 +17672,7 @@ mod tests {
             tick(&mut sidebar, 163_000);
             tick(&mut sidebar, 183_000);
             sidebar.hear(own_idle_agent());
-            let seen = "   ✓ \u{ec82} fold                 1m";
+            let seen = "   ● \u{ec82} fold                 1m";
             assert_eq!(agent_row(&mut sidebar, moment(183_500), true), seen);
         }
     }
@@ -17644,15 +17776,15 @@ mod tests {
             let line: String = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
             line.trim_end().to_owned()
         };
-        let number = |y: u16| (0..32).find(|x| buffer[(*x, y)].symbol() == "!");
+        let number = |y: u16| (0..32).find(|x| buffer[(*x, y)].symbol() == icons::PULL_REQUEST);
         let colour = |y: u16| number(y).map(|x| buffer[(x, y)].fg);
         let branches: Vec<String> = [6, 9, 12, 15].into_iter().map(line).collect();
         assert_eq!(
             branches,
             [
-                "       main !126",
-                "       handoff-eng-11… !4321 !",
-                "       fold !7",
+                "       main \u{e728}126",
+                "       handoff-eng-11… \u{e728}4321 !",
+                "       fold \u{e728}7",
                 "       old",
             ]
         );
@@ -17714,20 +17846,20 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       issue-299 !328 #299+2",
+                "       issue-299 \u{e728}328 #299+2",
                 "       issue-5 #5",
-                "       main !14",
+                "       main \u{e728}14",
             ]
         );
         let colour = |y: u16, mark: &str| {
             let cells: Vec<&str> = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
             let at = cells
-                .windows(mark.len())
+                .windows(mark.chars().count())
                 .rposition(|it| it.concat() == mark);
             let at = u16::try_from(at.expect(mark)).unwrap();
             buffer[(at, y)].fg
         };
-        assert_eq!(colour(6, "!328"), moonlight::GREEN);
+        assert_eq!(colour(6, "\u{e728}328"), moonlight::GREEN);
         assert_eq!(colour(6, "#299"), moonlight::GREEN);
         assert_eq!(colour(6, "+2"), moonlight::MUTE);
         assert_eq!(colour(9, "#5"), moonlight::MAUVE);
@@ -17738,7 +17870,7 @@ mod tests {
         let mut sidebar = issues_sidebar();
         let buffer = drawn(&mut sidebar, false, 24, 14);
         let line: String = (0..23).map(|x| buffer[(x, 6)].symbol()).collect();
-        assert_eq!(line.trim_end(), "       issue-299 !328");
+        assert_eq!(line.trim_end(), "       issue-299 \u{e728}328");
     }
 
     #[test]
@@ -17752,12 +17884,12 @@ mod tests {
         let columns = |y: u16, number: &str| {
             let cells: Vec<&str> = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
             let start = cells
-                .windows(number.len())
+                .windows(number.chars().count())
                 .position(|it| it.concat() == number);
             let start = u16::try_from(start.expect(number)).unwrap();
-            (start..start + u16::try_from(number.len()).unwrap()).collect::<Vec<_>>()
+            (start..start + u16::try_from(number.chars().count()).unwrap()).collect::<Vec<_>>()
         };
-        let both = [columns(6, "!328"), columns(6, "#299")].concat();
+        let both = [columns(6, "\u{e728}328"), columns(6, "#299")].concat();
         assert_eq!(number_spot(&drawn, 6), both, "the count takes no click");
         assert_eq!(number_spot(&drawn, 9), columns(9, "#5"));
         let issue = |number| {
@@ -17959,11 +18091,11 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       issue-299 +120 -34 !328",
-                "       fix +7 !12",
-                "       tidy -5 !13",
-                "       main !14",
-                "       handoff-eng-… +9 -8 !4321",
+                "       issue-299 +120 -34 \u{e728}328",
+                "       fix +7 \u{e728}12",
+                "       tidy -5 \u{e728}13",
+                "       main \u{e728}14",
+                "       handoff-eng-… +9 -8 \u{e728}4321",
                 "       gone",
             ]
         );
@@ -18033,10 +18165,10 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "  ▾ Tab #2",
-                "       fix +5 !12             ↻=",
+                " ▾ \u{e725} Tab #2",
+                "       fix +5 \u{e728}12             ↻=",
                 "     \u{e795} w/a",
-                "  ▾ Tab #3",
+                " ▾ \u{e725} Tab #3",
                 "     \u{e795} w/b",
             ]
         );
@@ -18108,13 +18240,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main !126✗",
-                "       fold !7●",
-                "       handoff-eng-112… !4321✓",
-                "       none !8",
-                "       old !9",
-                "       gone !10",
-                "       late !11●",
+                "       main \u{e728}126●",
+                "       fold \u{e728}7●",
+                "       handoff-eng-112… \u{e728}4321●",
+                "       none \u{e728}8",
+                "       old \u{e728}9",
+                "       gone \u{e728}10",
+                "       late \u{e728}11●",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -18123,9 +18255,9 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "✗"), moonlight::RED);
-        assert_eq!(mark(9, "●"), moonlight::YELLOW);
-        assert_eq!(mark(12, "✓"), moonlight::GREEN);
+        assert_eq!(mark(6, "●"), moonlight::RED);
+        assert_eq!(mark(9, "●"), WORKING);
+        assert_eq!(mark(12, "●"), moonlight::GREEN);
         assert_eq!(mark(24, "●"), moonlight::MUTE);
     }
 
@@ -18233,13 +18365,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main !126✓≠",
-                "       fail !7✗≠",
-                "       wait !4321●≠",
-                "       draft !8≠",
-                "       clean !9✓",
-                "       gone !10",
-                "       late !11✓≠",
+                "       main \u{e728}126●≠",
+                "       fail \u{e728}7●≠",
+                "       wait \u{e728}4321●≠",
+                "       draft \u{e728}8≠",
+                "       clean \u{e728}9●",
+                "       gone \u{e728}10",
+                "       late \u{e728}11✓≠",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -18248,11 +18380,11 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "✓"), moonlight::GREEN);
+        assert_eq!(mark(6, "●"), moonlight::GREEN);
         assert_eq!(mark(6, "≠"), moonlight::RED);
-        assert_eq!(mark(9, "✗"), moonlight::RED);
+        assert_eq!(mark(9, "●"), moonlight::RED);
         assert_eq!(mark(9, "≠"), moonlight::RED);
-        assert_eq!(mark(12, "●"), moonlight::YELLOW);
+        assert_eq!(mark(12, "●"), WORKING);
         assert_eq!(mark(12, "≠"), moonlight::RED);
         assert_eq!(mark(15, "≠"), moonlight::RED);
         assert_eq!(mark(24, "✓"), moonlight::MUTE);
@@ -18303,9 +18435,13 @@ mod tests {
         );
         sidebar.heard(host, SystemTime::UNIX_EPOCH);
 
-        let one = "  ▾ issue-489 +120 -34 !538  !";
+        let one = " ▾ \u{e725} issue-489 +120 -34 \u{e728}538 !";
         let lines = screen(&mut sidebar, false, 32, 12);
-        let tidy = ["  ▾ tidy", "       fix !246", "     \u{e795} w/fix"];
+        let tidy = [
+            " ▾ \u{e725} tidy",
+            "       fix \u{e728}246",
+            "     \u{e795} w/fix",
+        ];
         assert_eq!(
             lines[5..10],
             [&[one, "     \u{e795} w/issue-489"][..], &tidy[..]].concat()
@@ -18317,14 +18453,14 @@ mod tests {
         let columns = |y: u16, number: &str| {
             let cells: Vec<&str> = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
             let start = cells
-                .windows(number.len())
+                .windows(number.chars().count())
                 .position(|it| it.concat() == number);
             let start = u16::try_from(start.expect(number)).unwrap();
-            (start..start + u16::try_from(number.len()).unwrap()).collect::<Vec<_>>()
+            (start..start + u16::try_from(number.chars().count()).unwrap()).collect::<Vec<_>>()
         };
-        assert_eq!(number_spot(&drawn, 5), columns(5, "!538"));
-        assert_eq!(number_spot(&drawn, 8), columns(8, "!246"));
-        let on = drawn.at(Position::new(columns(8, "!246")[0], 8));
+        assert_eq!(number_spot(&drawn, 5), columns(5, "\u{e728}538"));
+        assert_eq!(number_spot(&drawn, 8), columns(8, "\u{e728}246"));
+        let on = drawn.at(Position::new(columns(8, "\u{e728}246")[0], 8));
         assert_eq!(on, Some(Hit::Number(link())));
         let project = project_row("lune", 7);
         let view = |id| {
@@ -18360,18 +18496,24 @@ mod tests {
         type_in(&mut sidebar, "za");
         let lines = screen(&mut sidebar, false, 32, 12);
         let folded = [
-            "  ▸ issue-489 +120 -34 !538  !",
-            "  ▸ tidy",
-            "       fix !246",
+            " ▸ \u{e725} issue-489 +120 -34 \u{e728}538 !",
+            " ▸ \u{e725} tidy",
+            "       fix \u{e728}246",
             "",
         ];
         assert_eq!(lines[5..9], folded);
         assert_eq!(
             screen(&mut sidebar, false, 22, 12)[5],
-            "  ▸ issue-489 !538 !"
+            " ▸ \u{e725} issue-489 \u{e728}538"
         );
-        assert_eq!(screen(&mut sidebar, false, 20, 12)[5], "  ▸ issue-489 !538");
-        assert_eq!(screen(&mut sidebar, false, 16, 12)[5], "  ▸ issue-489");
+        assert_eq!(
+            screen(&mut sidebar, false, 20, 12)[5],
+            " ▸ \u{e725} issue-489"
+        );
+        assert_eq!(
+            screen(&mut sidebar, false, 16, 12)[5],
+            " ▸ \u{e725} issue-489"
+        );
     }
 
     #[test]
@@ -18538,19 +18680,19 @@ mod tests {
     #[test]
     fn a_search_keeps_the_rows_that_match_where_they_were() {
         const PIX: [&str; 5] = [
-            " ● bipa",
-            "  ▾ Tab #1",
+            " \u{f07c} bipa",
+            " ▾ \u{e725} Tab #1",
             "       a-p-i-x",
-            "  ▾ Tab #3",
+            " ▾ \u{e725} Tab #3",
             "       pix outflow",
         ];
         const ZED: [&str; 7] = [
-            " ● zed",
-            "  ▾ Tab #1",
+            " \u{f07c} zed",
+            " ▾ \u{e725} Tab #1",
             "     \u{eb31} htop",
-            "  ▾ Tab #2",
+            " ▾ \u{e725} Tab #2",
             "       z-e-d",
-            "  ▾ Tab #3",
+            " ▾ \u{e725} Tab #3",
             "       less logs",
         ];
         let bipa = tab_view_of("bipa", 10, 2, 3);
@@ -18560,7 +18702,11 @@ mod tests {
             ("pix", &PIX[..], bipa),
             (
                 "note",
-                &[" ● notes", "  ▾ Tab #1", "     \u{e795} me/Documents"][..],
+                &[
+                    " \u{f07c} notes",
+                    " ▾ \u{e725} Tab #1",
+                    "     \u{e795} me/Documents",
+                ][..],
                 notes,
             ),
             ("zed", &ZED[..], zed),
@@ -18616,16 +18762,16 @@ mod tests {
         };
         assert_eq!(
             found("notes"),
-            [" ● s", "  ▾ notes", "     \u{e6ae} nvim a"]
+            [" \u{f07c} s", " ▾ \u{e725} notes", "     \u{e6ae} nvim a"]
         );
         assert_eq!(
             found("lune"),
-            [" ● s", "  ▾ Tab #2", "     \u{e6ae} nvim b"]
+            [" \u{f07c} s", " ▾ \u{e725} Tab #2", "     \u{e6ae} nvim b"]
         );
         assert_eq!(found("lnue"), found("lune"));
         let branched = [
-            " ● s",
-            "  ▾ Tab #3",
+            " \u{f07c} s",
+            " ▾ \u{e725} Tab #3",
             "       feature/sidebar",
             "     \u{e6ae} nvim c",
         ];
@@ -18645,10 +18791,10 @@ mod tests {
             let mut sidebar = searched();
             type_in(&mut sidebar, "jhh/pix");
             let found = [
-                " ● bipa",
-                "  ▾ Tab #1",
+                " \u{f07c} bipa",
+                " ▾ \u{e725} Tab #1",
                 "       a-p-i-x",
-                "  ▾ Tab #3",
+                " ▾ \u{e725} Tab #3",
                 "       pix outflow",
             ];
             assert_eq!(rows_shown(&mut sidebar), found, "{close:?}");
@@ -18667,7 +18813,7 @@ mod tests {
             assert_eq!(asked, went, "{close:?}");
             assert_eq!(
                 rows_shown(&mut sidebar)[..3],
-                [" ▸ bipa", "", " ● notes"],
+                [" \u{f07b} bipa", "", " \u{f07c} notes"],
                 "{close:?}"
             );
             assert!(!searching(&mut sidebar), "{close:?}");
@@ -18679,7 +18825,10 @@ mod tests {
         let mut sidebar = fresh();
         sidebar.hear(host(owned(searched_sessions()), Vec::new()));
         type_in(&mut sidebar, "jhh");
-        assert_eq!(rows_shown(&mut sidebar)[..3], [" ▸ bipa", "", " ● notes"]);
+        assert_eq!(
+            rows_shown(&mut sidebar)[..3],
+            [" \u{f07b} bipa", "", " \u{f07c} notes"]
+        );
         type_in(&mut sidebar, "/pix");
         let pix = tab_view_of("bipa", 1, 2, 3);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -18689,9 +18838,9 @@ mod tests {
         assert_eq!(
             rows[..4],
             [
-                " ● bipa",
-                "  ▸ Tab #1",
-                "  ▾ Tab #2",
+                " \u{f07c} bipa",
+                " ▸ \u{e725} Tab #1",
+                " ▾ \u{e725} Tab #2",
                 "       dda-bank-slip"
             ]
         );
@@ -18713,10 +18862,10 @@ mod tests {
         sidebar.key(&backspace, moment(160_000));
         sidebar.key(&backspace, moment(160_000));
         let found = [
-            " ● bipa",
-            "  ▾ Tab #1",
+            " \u{f07c} bipa",
+            " ▾ \u{e725} Tab #1",
             "       a-p-i-x",
-            "  ▾ Tab #3",
+            " ▾ \u{e725} Tab #3",
             "       pix outflow",
         ];
         assert_eq!(rows_shown(&mut sidebar), found);
@@ -18790,10 +18939,10 @@ mod tests {
         let mut sidebar = searched();
         type_in(&mut sidebar, "/zed");
         let zed = [
-            " ● zed",
-            "  ▾ Tab #1",
+            " \u{f07c} zed",
+            " ▾ \u{e725} Tab #1",
             "     \u{eb31} htop",
-            "  ▾ Tab #2",
+            " ▾ \u{e725} Tab #2",
             "       z-e-d",
         ];
         assert_eq!(rows_shown(&mut sidebar)[..5], zed);
@@ -19215,7 +19364,7 @@ mod tests {
         sidebar.place_rows(area);
         let drawn = sidebar.draw_rows(&mut buffer, area, now.system);
         let line: String = (0..31).map(|x| buffer[(x, 6)].symbol()).collect();
-        assert!(line.contains("fix !5"), "{line}");
+        assert!(line.contains("fix \u{e728}5"), "{line}");
         assert_eq!(number_spot(&drawn, 6), [] as [u16; 0]);
 
         let note = "!5: luned says no link of it on github.com";
@@ -19368,12 +19517,12 @@ mod tests {
             let columns = |y: u16, number: &str| {
                 let cells: Vec<&str> = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
                 let start = cells
-                    .windows(number.len())
+                    .windows(number.chars().count())
                     .position(|it| it.concat() == number);
                 let start = u16::try_from(start.expect(number)).unwrap();
-                (start..start + u16::try_from(number.len()).unwrap()).collect::<Vec<_>>()
+                (start..start + u16::try_from(number.chars().count()).unwrap()).collect::<Vec<_>>()
             };
-            assert_eq!(number_spot(&drawn, 6), columns(6, "!246"));
+            assert_eq!(number_spot(&drawn, 6), columns(6, "\u{e728}246"));
             for (y, why) in [
                 (9, "old: no link"),
                 (12, "gone: closed"),
@@ -19381,9 +19530,12 @@ mod tests {
             ] {
                 assert!(number_spot(&drawn, y).is_empty(), "{why}");
             }
-            assert_eq!(number_spot(&drawn, 18), columns(18, "!4321"));
-            assert_eq!(number_spot(&drawn, 21), columns(21, "!12"));
-            let on = drawn.at(Position::new(columns(6, "!246")[0], 6));
+            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}4321"));
+            assert!(
+                number_spot(&drawn, 21).is_empty(),
+                "a draft's number is shed so its long branch shows whole"
+            );
+            let on = drawn.at(Position::new(columns(6, "\u{e728}246")[0], 6));
             assert_eq!(on, Some(Hit::Number(link())));
         }
     }
@@ -20764,9 +20916,10 @@ mod tests {
             },
             ..paused(PauseReason::NoPullRequest, "dismissed", Vec::new())
         };
-        let line = flow_line(false, &quiet, 40);
-        assert_eq!(line.spans[2].style.fg, Some(moonlight::MUTE));
-        assert!(!line.spans[2].style.add_modifier.contains(Modifier::BOLD));
+        let line = flow_line(false, &quiet, 40, SpinnerFrame::REST);
+        let text = line.spans.last().unwrap();
+        assert_eq!(text.style.fg, Some(moonlight::MUTE));
+        assert!(!text.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -20952,7 +21105,7 @@ mod tests {
         let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(
-            rendered.contains("(feat/statusbar) !⇕ +14 -5 !334✓ #1018+2 › ● "),
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334● #1018+2 › ● "),
             "{rendered}"
         );
         assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
@@ -22701,7 +22854,7 @@ mod tests {
                 .unwrap();
             u16::try_from(at).unwrap()
         };
-        let (bipa, notes) = (row(" ● bipa"), row(" ● notes"));
+        let (bipa, notes) = (row(" \u{f07c} bipa"), row(" \u{f07c} notes"));
         let left = MouseButton::Left;
         sidebar.mouse_rows(
             mouse(MouseEventKind::Down(left), 10, notes),
@@ -22713,7 +22866,7 @@ mod tests {
             Asked::Take
         );
         let (rows, lit) = drawn_rows(&mut sidebar);
-        assert_eq!(rows[16], " ● notes", "{rows:#?}");
+        assert_eq!(rows[16], " \u{f07c} notes", "{rows:#?}");
         assert_eq!(lit, [16, 17, 18]);
         let order = projects(&[10, 20, 30], &[10, 30, 20]);
         let asked = Asked::Move {
@@ -22729,7 +22882,7 @@ mod tests {
         let lines = screen(&mut sidebar, true, area.width, area.height);
         let notes = lines
             .iter()
-            .position(|line| line.starts_with(" ● notes"))
+            .position(|line| line.starts_with(" \u{f07c} notes"))
             .unwrap();
         let notes = u16::try_from(notes).unwrap();
         sidebar.mouse_rows(
@@ -22758,7 +22911,10 @@ mod tests {
     fn a_folded_project_dragged_onto_the_name_above_or_below_lands_past_it() {
         let left = MouseButton::Left;
         let area = Rect::new(0, 0, 32, 28);
-        for (onto, wanted) in [(" ▸ bipa", [20, 10, 30]), (" ▸ zed", [10, 30, 20])] {
+        for (onto, wanted) in [
+            (" \u{f07b} bipa", [20, 10, 30]),
+            (" \u{f07b} zed", [10, 30, 20]),
+        ] {
             let mut sidebar = searched();
             for id in [10, 20, 30] {
                 sidebar.edit(|state| {
@@ -22777,7 +22933,7 @@ mod tests {
                     .expect(name);
                 u16::try_from(at).unwrap()
             };
-            let (notes, to) = (row(" ▸ notes"), row(onto));
+            let (notes, to) = (row(" \u{f07b} notes"), row(onto));
             sidebar.mouse_rows(
                 mouse(MouseEventKind::Down(left), 10, notes),
                 area,
@@ -22892,7 +23048,7 @@ mod tests {
         type_in(&mut sidebar, "/z");
         let area = Rect::new(0, 0, 32, 22);
         let (listed, _) = drawn_rows(&mut sidebar);
-        assert_eq!(listed[0], " ● zed");
+        assert_eq!(listed[0], " \u{f07c} zed");
         let left = MouseButton::Left;
         sidebar.mouse_rows(mouse(MouseEventKind::Down(left), 10, 4), area, test_wall());
         assert_eq!(
@@ -22981,7 +23137,10 @@ mod tests {
         sidebar.mouse_rows(mouse(MouseEventKind::Drag(left), 40, 8), area, test_wall());
         assert!(sidebar.pressed());
         let up = sidebar.mouse_rows(mouse(MouseEventKind::Up(left), 40, 8), area, test_wall());
-        assert_eq!(up, copied("p-i-x\n  ▾ Tab #2\n       dda-bank-slip"));
+        assert_eq!(
+            up,
+            copied("p-i-x\n ▾ \u{e725} Tab #2\n       dda-bank-slip")
+        );
         assert!(!sidebar.pressed());
 
         assert_eq!(swept(&mut sidebar, area, (5, 1), (25, 1)), Asked::Nothing);
@@ -23013,7 +23172,7 @@ mod tests {
             Asked::Nothing
         );
         let up = sidebar.mouse_rows(mouse(MouseEventKind::Up(left), 7, 5), area, test_wall());
-        assert_eq!(up, copied("bipa\n  ▾ Tab"));
+        assert_eq!(up, copied("bipa\n ▾ \u{e725} Tab"));
         assert_eq!(drawn_rows(&mut sidebar).0, listed);
 
         assert_eq!(swept(&mut sidebar, area, (3, 4), (6, 4)), copied("bipa"));
@@ -23210,7 +23369,7 @@ mod tests {
         for (line, from, whole) in [
             (2, 5, long.to_owned()),
             (4, 3, long.to_owned()),
-            (6, 7, format!("{long} !246")),
+            (6, 7, long.to_owned()),
             (7, 7, long.to_owned()),
             (
                 9,
@@ -23281,12 +23440,12 @@ mod tests {
         let lifted = [
             "",
             "",
-            " ● notes",
-            "  ▾ Tab #1",
+            " \u{f07c} notes",
+            " ▾ \u{e725} Tab #1",
             "     \u{e795} me/Documents",
         ];
         assert_eq!(firsts[..5], lifted, "one line a SCROLL");
-        assert_eq!(firsts[13..15], ["", " ● bipa"], "bipa carried along");
+        assert_eq!(firsts[13..15], ["", " \u{f07c} bipa"], "bipa carried along");
         assert!(!end, "it stops at the last row");
         assert_eq!(tick(&mut sidebar, 1260), "       a-p-i-x");
     }
@@ -23364,15 +23523,15 @@ mod tests {
                 " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC",
                 "",
-                " ● main",
-                "  ▾ Tab #1",
+                " \u{f07c} main",
+                " ▾ \u{e725} Tab #1",
                 "     \u{e795} w/a",
                 "",
                 " ▾ \u{f108} NIXOS                  ●1",
                 "",
-                " ● main                     ●1",
-                "  ▾ Tab #1                  ●1",
-                "   ● \u{ec82} fix                  1m",
+                " \u{f07c} main                     ●1",
+                " ▾ \u{e725} Tab #1                 ●1",
+                "▌  ● \u{ec82} fix                  1m",
                 "",
                 " ▸ \u{f108} ME@VPS · unreachable   1m",
                 "",
@@ -23471,8 +23630,8 @@ mod tests {
         let folded = [
             " ▾ \u{f108} MAC",
             "",
-            " ● main",
-            "  ▾ Tab #1",
+            " \u{f07c} main",
+            " ▾ \u{e725} Tab #1",
             "     \u{e795} w/a",
             "",
             " ▸ \u{f108} NIXOS                  ●1",
@@ -23555,7 +23714,7 @@ mod tests {
         assert!(!sidebar.folds.contains(Fold::Machine(&Machine::Local)));
         sidebar.hear(host(vec![session("x", 10, Vec::new())], Vec::new()));
         let lines = screen(&mut sidebar, false, 32, 6);
-        assert_eq!(lines[2..5], [" ▾ \u{f108} MAC", "", " ● x"]);
+        assert_eq!(lines[2..5], [" ▾ \u{f108} MAC", "", " \u{f07c} x"]);
     }
 
     #[test]
@@ -23944,12 +24103,12 @@ mod tests {
         assert!(sidebar.open().is_none());
 
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[12], "  •✓ \u{ec82} fix                  1m");
+        assert_eq!(lines[12], "  •● \u{ec82} fix                  1m");
         assert_eq!(click(&mut sidebar, 10, 12, area), show_there);
 
         type_in(&mut sidebar, "u");
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[12], "   ✓ \u{ec82} fix                  1m");
+        assert_eq!(lines[12], "   ● \u{ec82} fix                  1m");
 
         assert_eq!(
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall()),
@@ -24841,7 +25000,8 @@ mod tests {
 
     fn projects_shown(sidebar: &mut Sidebar) -> Vec<String> {
         let rows = rows_shown(sidebar).into_iter();
-        let names = rows.filter_map(|row| Some(row.strip_prefix(" ● ")?.to_owned()));
+        let lead = format!(" {} ", icons::PROJECT);
+        let names = rows.filter_map(|row| Some(row.strip_prefix(lead.as_str())?.to_owned()));
         names.collect()
     }
 
@@ -25138,7 +25298,7 @@ mod tests {
                 .unwrap();
             u16::try_from(at).unwrap()
         };
-        let (dev, first) = (row(" ● dev"), row(" ▾ \u{f108} NIXOS") + 2);
+        let (dev, first) = (row(" \u{f07c} dev"), row(" ▾ \u{f108} NIXOS") + 2);
         let left = MouseButton::Left;
         sidebar.mouse_rows(
             mouse(MouseEventKind::Down(left), 10, dev),
@@ -25191,9 +25351,9 @@ mod tests {
             [
                 " ▾ \u{f108} NIXOS                  ●1",
                 "",
-                " ● main                     ●1",
-                "  ▾ Tab #1                  ●1",
-                "   ● \u{ec82} fix                  1m",
+                " \u{f07c} main                     ●1",
+                " ▾ \u{e725} Tab #1                 ●1",
+                "▌  ● \u{ec82} fix                  1m",
             ]
         );
         assert_eq!(lines[HEADER + 5], "");
@@ -25262,8 +25422,8 @@ mod tests {
             }
         };
         let row = |sidebar: &mut Sidebar| screen(sidebar, false, 32, 10)[8].clone();
-        let seen = "   ✓ \u{ec82} fix                  1m";
-        let new = "  •✓ \u{ec82} fix                  1m";
+        let seen = "   ● \u{ec82} fix                  1m";
+        let new = "  •● \u{ec82} fix                  1m";
         sidebar.hear(reached(true));
         assert_eq!(row(&mut sidebar), new);
         let empty = screen(&mut sidebar, false, 32, 10)[2].clone();
@@ -25312,7 +25472,7 @@ mod tests {
         tick(&mut sidebar, 173_000);
         tick(&mut sidebar, 183_000);
         sidebar.hear(unreached(own_idle_agent()));
-        let new = "  •✓ \u{ec82} fold                 1m";
+        let new = "  •● \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(183_500), true), new);
     }
 
@@ -25470,7 +25630,7 @@ mod tests {
         sidebar.hear(error_host);
         let s = |view| own_view_of("s", 1, view);
         sit(&mut sidebar, &s(3));
-        let unseen = "  •✗ \u{ec82} fold                 1m";
+        let unseen = "  •● \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(160_000), true), unseen);
         let label =
             |sidebar: &mut Sidebar, now| painted(&drawn_at(sidebar, false, 32, 10, now), 7, 6);
@@ -25480,12 +25640,12 @@ mod tests {
         );
 
         sit(&mut sidebar, &s(1));
-        let here = "▌  ✗ \u{ec82} fold                 1m";
+        let here = "▌  ● \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(161_000), true), here);
         agent_row(&mut sidebar, moment(162_000), true);
 
         sit(&mut sidebar, &s(3));
-        let seen = "   ✗ \u{ec82} fold                 1m";
+        let seen = "   ● \u{ec82} fold                 1m";
         assert_eq!(agent_row(&mut sidebar, moment(163_000), true), seen);
         assert!(label(&mut sidebar, moment(163_000)).dim);
     }
@@ -27755,8 +27915,8 @@ mod tests {
             "review view sits in its layout order between terminals: {rows:?}"
         );
         assert!(
-            rows[at_diff].contains(icons::GIT),
-            "review row shows its git icon: {:?}",
+            rows[at_diff].contains(icons::DIFF),
+            "review row shows its diff icon: {:?}",
             rows[at_diff]
         );
         assert!(
@@ -28259,5 +28419,380 @@ mod tests {
             Asked::Section(Showing::Work)
         );
         assert_eq!(sidebar.showing(), Showing::Work);
+    }
+
+    const SHOWN_NAME: &str = "fix-orbit-drift";
+
+    const NARROW_AND_WIDE: [usize; 2] = [24, 48];
+
+    fn cell_of(line: &Line<'_>, column: usize) -> (String, Option<Color>) {
+        let mut at = 0;
+        for span in &line.spans {
+            for grapheme in span.content.graphemes(true) {
+                let wide = grapheme.width();
+                if at == column {
+                    return (grapheme.to_owned(), span.style.fg);
+                }
+                at += wide;
+            }
+        }
+        (String::new(), None)
+    }
+
+    fn texts(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn drawn_row(row: &Row, width: usize) -> Vec<Line<'static>> {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let built = row_lines(row, width, SpinnerFrame::F3, now, None);
+        for (line, text) in built.lines.iter().zip(texts(&built.lines)) {
+            assert!(line.width() <= width, "{text:?} fits {width}");
+            assert!(!text.contains('…'), "{text:?} is cut at {width}");
+        }
+        let first = texts(&built.lines).remove(0);
+        assert!(
+            first.contains(SHOWN_NAME),
+            "{first:?} shows its name whole at {width}"
+        );
+        built.lines
+    }
+
+    fn shown_place() -> WorktreePlace {
+        WorktreePlace {
+            project: project_row("moonbase", 7),
+            worktree: tab_of(7, 0),
+        }
+    }
+
+    fn shown_checkout(checks: Option<Verdict>) -> Checkout {
+        Checkout {
+            branch: Said::new(SHOWN_NAME.to_owned()).unwrap(),
+            status: "!".to_owned(),
+            changed: Changed::new(12, 3),
+            pull_request: Some(Numbered {
+                number: Attached {
+                    number: github::PullNumber::of(246).unwrap(),
+                    repository: None,
+                },
+                state: NumberedState::Open {
+                    draft: false,
+                    checks,
+                    conflicting: false,
+                    stale: false,
+                },
+            }),
+            issue: None,
+        }
+    }
+
+    fn shown_worktree(checks: Option<Verdict>, flow: Option<FlowRow>, folded: bool) -> Row {
+        watched_worktree(checks, flow, folded, None)
+    }
+
+    fn watched_worktree(
+        checks: Option<Verdict>,
+        flow: Option<FlowRow>,
+        folded: bool,
+        watch_badge: Option<String>,
+    ) -> Row {
+        let checkout = shown_checkout(checks);
+        let named = Named::of(Said::new(SHOWN_NAME.to_owned()).unwrap(), Some(checkout));
+        Row::Worktree {
+            machine: Machine::Local,
+            place: shown_place(),
+            named,
+            missing: false,
+            hits: Vec::new(),
+            under: if folded {
+                Under::Folded(Look::Seen)
+            } else {
+                Under::Rows
+            },
+            here: false,
+            colour: moonlight::PEACH,
+            badge: None,
+            tally: Tally::default(),
+            flow: flow.map(Box::new),
+            watch_badge,
+        }
+    }
+
+    fn shown_flow(status: FlowStatus) -> FlowRow {
+        let label = |text: &str| FlowLabel::parse("label", text).unwrap();
+        FlowRow {
+            flow_name: label("default"),
+            mode: FlowMode::Unattended,
+            step: StepAt::of(2, 4).unwrap(),
+            stage_label: label("review"),
+            stage_skills: None,
+            badge: "review".to_owned(),
+            status,
+            detail: None,
+            active_view: None,
+            resume_session: None,
+            controls: Vec::new(),
+            step_limits: None,
+            landing: false,
+            since: None,
+        }
+    }
+
+    #[test]
+    fn a_project_row_leads_with_its_folder_in_its_colour_and_its_name_in_bold_text() {
+        for (under, icon) in [
+            (Under::Rows, icons::PROJECT),
+            (Under::Folded(Look::Done), icons::PROJECT_FOLDED),
+        ] {
+            let row = Row::Project {
+                machine: Machine::Local,
+                project: ProjectRow::new(SHOWN_NAME, 7),
+                hits: Vec::new(),
+                under,
+                here: false,
+                colour: moonlight::PEACH,
+                badge: Some(Badge::Waiting(NonZeroUsize::MIN)),
+            };
+            for width in NARROW_AND_WIDE {
+                let lines = drawn_row(&row, width);
+                assert_eq!(
+                    cell_of(&lines[0], 1),
+                    (icon.to_owned(), Some(moonlight::PEACH))
+                );
+                let name = cell_of(&lines[0], PROJECT);
+                assert_eq!(name, ("f".to_owned(), Some(NAME)));
+                let badge: String = texts(&lines)[0].trim_end().chars().rev().take(2).collect();
+                assert_eq!(badge, "1●", "the waiting badge stays at {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_checks_as_a_dot() {
+        for (checks, colour) in [
+            (Verdict::Passing, moonlight::GREEN),
+            (Verdict::Failing, moonlight::RED),
+            (Verdict::Pending, WORKING),
+        ] {
+            for folded in [false, true] {
+                let row = shown_worktree(Some(checks), None, folded);
+                let fold = if folded { FOLDED } else { UNFOLDED };
+                let [narrow, wide] = NARROW_AND_WIDE.map(|width| drawn_row(&row, width));
+                for lines in [&narrow, &wide] {
+                    assert_eq!(cell_of(&lines[0], 1).0, fold);
+                    assert_eq!(
+                        cell_of(&lines[0], 3),
+                        (icons::WORKTREE.to_owned(), Some(moonlight::PEACH))
+                    );
+                    assert_eq!(cell_of(&lines[0], WORKTREE).0, "f");
+                }
+                let wide_text = &texts(&wide)[0];
+                assert!(
+                    wide_text.contains(&format!("+12 -3 {}246{STATUS_DOT}", icons::PULL_REQUEST)),
+                    "{wide_text:?}"
+                );
+                let dot = wide_text
+                    .chars()
+                    .position(|it| it.to_string() == STATUS_DOT)
+                    .unwrap();
+                let dot = wide_text.chars().take(dot).collect::<String>().width();
+                assert_eq!(cell_of(&wide[0], dot).1, Some(colour), "{checks:?}");
+                let pull = wide_text
+                    .chars()
+                    .position(|it| it.to_string() == icons::PULL_REQUEST);
+                let pull = wide_text
+                    .chars()
+                    .take(pull.unwrap())
+                    .collect::<String>()
+                    .width();
+                assert_eq!(
+                    cell_of(&wide[0], pull + 1).1,
+                    Some(SECONDARY),
+                    "the number is secondary"
+                );
+                assert!(
+                    !texts(&narrow)[0].contains(icons::PULL_REQUEST),
+                    "{narrow:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_row_shows_its_status_as_a_coloured_dot_or_spinner_before_its_icon_and_name() {
+        let since = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(820));
+        for (mark, unread, glyph, colour) in [
+            (Mark::Busy, false, SpinnerFrame::F3.glyph(), WORKING),
+            (Mark::Waiting, false, STATUS_DOT, WAITING),
+            (Mark::Error, false, STATUS_DOT, moonlight::RED),
+            (Mark::Failed, true, STATUS_DOT, moonlight::RED),
+            (Mark::Finished, true, STATUS_DOT, moonlight::GREEN),
+            (Mark::Idle, true, STATUS_DOT, moonlight::GREEN),
+            (Mark::Idle, false, STATUS_DOT, SECONDARY),
+            (Mark::Passed, true, STATUS_DOT, moonlight::GREEN),
+        ] {
+            let row = Row::View {
+                machine: Machine::Local,
+                place: view_place("moonbase", 7, 0, 1),
+                view_id: ViewId::of(1).unwrap(),
+                here: false,
+                unread,
+                marked: Some(Marked {
+                    mark: mark.clone(),
+                    since,
+                }),
+                icon: Some(icons::harness(lune_domain::agent::Harness::ClaudeCode)),
+                label: SHOWN_NAME.to_owned(),
+                hits: Vec::new(),
+            };
+            let [narrow, wide] = NARROW_AND_WIDE.map(|width| drawn_row(&row, width));
+            for lines in [&narrow, &wide] {
+                assert_eq!(
+                    cell_of(&lines[0], 3),
+                    (glyph.to_owned(), Some(colour)),
+                    "{mark:?}"
+                );
+                let icon = icons::harness(lune_domain::agent::Harness::ClaudeCode);
+                assert_eq!(cell_of(&lines[0], 5).0, icon, "{mark:?}");
+                assert_eq!(cell_of(&lines[0], LABEL).0, "f", "{mark:?}");
+                let bar = cell_of(&lines[0], 0);
+                if mark.needs_you() {
+                    assert_eq!(
+                        bar,
+                        (HERE_MARK.to_owned(), Some(WAITING)),
+                        "the waiting bar"
+                    );
+                } else {
+                    assert_eq!(bar.0, " ", "{mark:?} has no bar");
+                }
+            }
+            assert!(texts(&wide)[0].trim_end().ends_with("3m"), "{wide:?}");
+            assert!(
+                !texts(&narrow)[0].contains("3m"),
+                "the age goes before the name: {narrow:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_row_kind_has_its_icon_one_step_in() {
+        let place = |kind| NonTerminalPlace {
+            worktree: shown_place(),
+            view: ViewId::of(9).unwrap(),
+            kind,
+        };
+        for (kind, icon) in [
+            (NonTerminalKind::Welcome, icons::WELCOME),
+            (NonTerminalKind::Review, icons::DIFF),
+            (NonTerminalKind::Findings, icons::FINDINGS),
+            (NonTerminalKind::Dashboard, icons::DASHBOARD),
+        ] {
+            let row = Row::NonTerminal {
+                machine: Machine::Local,
+                place: place(kind),
+                here: false,
+                hits: Vec::new(),
+            };
+            for width in NARROW_AND_WIDE {
+                let built = row_lines(&row, width, SpinnerFrame::F3, SystemTime::UNIX_EPOCH, None);
+                assert_eq!(cell_of(&built.lines[0], 5).0, icon, "{kind:?}");
+                assert_eq!(cell_of(&built.lines[0], LABEL).0, &kind.label()[..1]);
+            }
+        }
+        for (failed, glyph, colour) in [
+            (false, SpinnerFrame::F3.glyph(), WORKING),
+            (true, UNMADE, ERROR),
+        ] {
+            let row = Row::Making {
+                machine: Machine::Local,
+                menu: MenuId::of(1),
+                of: SHOWN_NAME.to_owned(),
+                failed,
+                here: false,
+            };
+            for width in NARROW_AND_WIDE {
+                let lines = drawn_row(&row, width);
+                assert_eq!(cell_of(&lines[0], 3), (glyph.to_owned(), Some(colour)));
+                assert_eq!(cell_of(&lines[0], WORKTREE).0, "f");
+            }
+        }
+        let sleeping = Row::Sleeping {
+            machine: Machine::Local,
+            place: SleepingPlace {
+                worktree: shown_place(),
+                view: ViewId::of(3).unwrap(),
+            },
+            rest: Rest::Asleep,
+            icon: icons::harness(lune_domain::agent::Harness::Pi),
+            label: SHOWN_NAME.to_owned(),
+            since: SystemTime::UNIX_EPOCH,
+            hits: Vec::new(),
+        };
+        for width in NARROW_AND_WIDE {
+            let lines = drawn_row(&sleeping, width);
+            assert_eq!(cell_of(&lines[0], 3).0, MOON);
+            assert_eq!(
+                cell_of(&lines[0], 5).0,
+                icons::harness(lune_domain::agent::Harness::Pi)
+            );
+        }
+    }
+
+    #[test]
+    fn a_flow_and_a_watched_review_under_a_worktree_show_a_status_then_their_icon() {
+        for (status, glyph, colour) in [
+            (FlowStatus::Running, SpinnerFrame::F3.glyph(), WORKING),
+            (FlowStatus::WaitingInteractive, STATUS_DOT, WAITING),
+            (FlowStatus::ConfirmMerge, STATUS_DOT, WAITING),
+            (FlowStatus::Merged, STATUS_DOT, moonlight::GREEN),
+            (FlowStatus::ReadyToMerge, STATUS_DOT, moonlight::GREEN),
+            (
+                FlowStatus::Paused {
+                    reason: PauseReason::UserPaused,
+                    taken_over: false,
+                    notice_dismissed: false,
+                },
+                "⏸",
+                SECONDARY,
+            ),
+        ] {
+            let row = shown_worktree(None, Some(shown_flow(status)), false);
+            for width in NARROW_AND_WIDE {
+                let lines = drawn_row(&row, width);
+                let flow = lines.last().unwrap();
+                assert_eq!(
+                    cell_of(flow, 3),
+                    (glyph.to_owned(), Some(colour)),
+                    "{status:?}"
+                );
+                assert_eq!(cell_of(flow, 5).0, icons::FLOW, "{status:?}");
+                assert_eq!(cell_of(flow, LABEL).0, "r", "{status:?}");
+            }
+            let spins = row_lines(&row, 48, SpinnerFrame::F3, SystemTime::UNIX_EPOCH, None);
+            assert_eq!(
+                spins.spinner_visible,
+                matches!(status, FlowStatus::Running),
+                "{status:?} asks for frames only while it runs"
+            );
+        }
+        let watched = watched_worktree(None, None, false, Some("3 replies".to_owned()));
+        for width in NARROW_AND_WIDE {
+            let lines = drawn_row(&watched, width);
+            let watch = lines.last().unwrap();
+            assert_eq!(
+                cell_of(watch, 3),
+                (STATUS_DOT.to_owned(), Some(moonlight::GREEN))
+            );
+            assert_eq!(cell_of(watch, 5).0, icons::REVIEW);
+            assert_eq!(cell_of(watch, LABEL).0, "3");
+        }
     }
 }

@@ -11,8 +11,9 @@ use crate::own::Owned;
 use crate::projects::{project, worktree};
 use crate::starts::UNSHOWN;
 use crate::starts::{
-    MENU, NORMAL, SPLIT, TAB, Window, cloned, directory, from_normal, grouped, in_sidebar, mouse,
-    projects_of, seats_in, shown, sidebar_view_rows, work_in,
+    MENU, NORMAL, PULL_REQUEST, SPLIT, TAB, Window, cloned, directory, from_normal, grouped,
+    in_sidebar, is_worktree_row, mode, mouse, project_row, projects_of, seats_in, shown,
+    sidebar_view_rows, work_in, worktree_row,
 };
 use crate::worktree::{git, worktree_added};
 
@@ -102,10 +103,12 @@ fn tops_in(screen: &[String]) -> Vec<(usize, usize)> {
         .and_then(|line| line.chars().position(|it| it == '╮'));
     let edge = edge.expect("the sidebar's edge is drawn");
     let tops = screen.iter().enumerate().flat_map(|(row, line)| {
-        let right = line.chars().enumerate().skip(edge);
-        right
-            .filter(|(_, it)| *it == '╭')
-            .map(move |(column, _)| (row, column))
+        let cells: Vec<char> = line.chars().collect();
+        let pane_top = |column: usize| {
+            cells[column] == '╭' && cells.get(column + 1..column + 3) != Some(&['─', ' '])
+        };
+        let columns: Vec<usize> = (edge..cells.len()).filter(|&it| pane_top(it)).collect();
+        columns.into_iter().map(move |column| (row, column))
     });
     tops.collect()
 }
@@ -176,7 +179,7 @@ fn a_click_on_a_pull_request_s_number_copies_its_link_and_says_so() {
     let pull = json!({ "number": 7, "state": "OPEN", "isDraft": false, "url": page });
     owned.host.gh.open("main", &pull);
     let mut window = Window::open(&owned.host, &dir, &[]);
-    let at = window.spot_of("!7");
+    let at = window.spot_of(&format!("{PULL_REQUEST}7"));
     window.send(&[mouse(0, at, 'M'), mouse(0, at, 'm')].concat());
     eventually("the click copies the pull request's link", || {
         window.copied().contains(&page.to_owned()).then_some(())
@@ -676,7 +679,7 @@ fn ctrl_h_and_ctrl_l_at_the_edge_go_to_the_worktree_beside_or_ctrl_h_to_the_side
     });
     window.send(&format!("{ESC}{RIGHT}"));
     eventually("Ctrl l in the sidebar stays in Normal on the view", || {
-        (window.shows("☾ NORMAL") && !window.shows(LEGEND)).then_some(())
+        (window.shows(&mode("NORMAL")) && !window.shows(LEGEND)).then_some(())
     });
     window.send(&format!("i{TYPED}"));
     eventually("the shell has the keys", || {
@@ -760,14 +763,14 @@ fn ctrl_h_on_a_project_s_home_gives_the_sidebar_the_keys() {
     let dir = work_in(&owned, "work");
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
-    let row = sidebar_row(&window, "● work");
+    let row = sidebar_row(&window, &project_row("work"));
     click(&mut window, row);
     eventually("a click on work's row shows its home", || {
         window.shows(UNHOSTED).then_some(())
     });
     window.send("i");
     eventually("i on work's row enters Insert on its home", || {
-        window.shows("☾ INSERT").then_some(())
+        window.shows(&mode("INSERT")).then_some(())
     });
     window.send(&format!("{NORMAL}{RIGHT}{LEFT}?"));
     eventually("? in the sidebar shows its legend", || {
@@ -803,7 +806,7 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
     eventually("Ctrl l goes to docs", || {
         (used(second) > used(first)).then_some(())
     });
-    let main = sidebar_row(&window, "▾ main");
+    let main = sidebar_row(&window, &worktree_row("main"));
     let back_on = |window: &Window, to: Side| {
         let back = used(first) > used(second) && seam(window) == Some(split);
         (back && side(window, split) == Some(to)).then_some(())
@@ -837,7 +840,7 @@ fn a_click_on_a_worktree_s_row_goes_to_the_view_last_focused_there_and_on_a_view
     eventually("i on a view's row enters Insert on it", || {
         (side(&window, split) == Some(Side::Left)).then_some(())
     });
-    let docs = sidebar_row(&window, "▾ docs");
+    let docs = sidebar_row(&window, &worktree_row("docs"));
     click(&mut window, docs);
     eventually("a click on docs's row goes there", || {
         (used(second) > used(first)).then_some(())
@@ -883,13 +886,13 @@ fn a_click_on_a_project_s_row_goes_to_its_home_and_one_on_a_worktree_s_back() {
     eventually("Ctrl l goes to docs", || {
         (used(docs) > used(main)).then_some(())
     });
-    let row = sidebar_row(&window, "● work");
+    let row = sidebar_row(&window, &project_row("work"));
     click(&mut window, row);
     eventually("a click on work's row shows its home", || {
         window.shows(UNHOSTED).then_some(())
     });
     assert!(used(docs) > used(main), "the home goes to no worktree");
-    let row = sidebar_row(&window, "▾ main");
+    let row = sidebar_row(&window, &worktree_row("main"));
     click(&mut window, row);
     eventually("a click on main's row goes there, out of the home", || {
         (used(main) > used(docs) && !window.shows(UNHOSTED)).then_some(())
@@ -941,17 +944,23 @@ fn a_tie_for_the_worktree_used_last_goes_to_the_first_listed_wherever_lune_picks
             }
             let screen = window.screen();
             let rows: Vec<String> = screen.iter().map(|line| in_sidebar(line)).collect();
-            let work = rows.iter().position(|row| row.contains("● work"))?;
-            let other = rows.iter().position(|row| row.contains("● other"))?;
+            let work = rows
+                .iter()
+                .position(|row| row.contains(&project_row("work")))?;
+            let other = rows
+                .iter()
+                .position(|row| row.contains(&project_row("other")))?;
             assert!(
                 work < other,
                 "work precedes other in sidebar ({work} >= {other}): {rows:?}"
             );
             let work_rows = &rows[work + 1..other];
             let next = work_rows.first()?;
-            let seats_two_row = next.starts_with('▌') && next.contains("▾ two");
+            let seats_two_row = next.starts_with('▌') && next.contains(&worktree_row("two"));
             let seats_two_view = seats_in(&screen[work + 1..other], "sleep 600");
-            let dropped_main = work_rows.iter().all(|row| !row.contains("▾ main"));
+            let dropped_main = work_rows
+                .iter()
+                .all(|row| !row.contains(&worktree_row("main")));
             (seats_two_row && seats_two_view && dropped_main).then_some(other)
         },
     );
@@ -999,7 +1008,7 @@ esac
     script(&owned.host.bin().join("claude"), &claude);
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
-    let row = sidebar_row(&window, "● work");
+    let row = sidebar_row(&window, &project_row("work"));
     click(&mut window, row);
     eventually("a click on work's row shows its home", || {
         window.shows(UNHOSTED).then_some(())
@@ -1008,7 +1017,7 @@ esac
     eventually("the agent's turn began", || {
         home.join("turns").exists().then_some(())
     });
-    let row = sidebar_row(&window, "▾ main");
+    let row = sidebar_row(&window, &worktree_row("main"));
     click(&mut window, row);
     eventually("lune shows main, out of the home", || {
         (!window.shows(UNHOSTED)).then_some(())
@@ -1016,7 +1025,7 @@ esac
     eventually("the agent answered while the home was not shown", || {
         home.join("answered").exists().then_some(())
     });
-    let row = sidebar_row(&window, "● work");
+    let row = sidebar_row(&window, &project_row("work"));
     click(&mut window, row);
     eventually("the home comes back with its talk and the answer", || {
         (window.shows("tackle these") && window.shows("Started all three.")).then_some(())
@@ -1259,9 +1268,9 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Replaces 
     assert!(words1.contains("+    new_call();"), "{words1}");
 
     window.send(ESC);
-    eventually("ask box closes", || (!window.shows("┌─ Ask")).then_some(()));
+    eventually("ask box closes", || (!window.shows("╭─ Ask")).then_some(()));
     window.send("jjj?");
-    eventually("ask box opens", || window.shows("┌─ Ask").then_some(()));
+    eventually("ask box opens", || window.shows("╭─ Ask").then_some(()));
     window.send("why?\r");
     eventually("second review turn answers", || {
         (fs::read_to_string(home.join("turns")).ok()?.trim() == "2"
@@ -1299,7 +1308,7 @@ fn renaming_a_project_from_the_tui_updates_the_sidebar_and_luned() {
     });
 
     let project_row_shows = |window: &Window, name: &str| {
-        let want = format!("● {name}");
+        let want = project_row(name);
         window.screen().iter().any(|line| {
             let sidebar = in_sidebar(line);
             sidebar.contains(&want)
@@ -1436,7 +1445,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
     eventually("status bar shows INSERT on the terminal", || {
-        window.shows("☾ INSERT").then_some(())
+        window.shows(&mode("INSERT")).then_some(())
     });
 
     window.send(SPLIT);
@@ -1464,9 +1473,10 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     window.send(&format!(
         "{CTRL_SPACE}{CTRL_A}{CTRL_B}{CTRL_G}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
     ));
+    let locked_hint = format!("{} (Alt l)", mode("LOCKED"));
     window.send(LOCK);
     eventually("Alt l locks the view", || {
-        window.shows("☾ LOCKED (Alt l)").then_some(())
+        window.shows(&locked_hint).then_some(())
     });
     window.send(&format!("{CTRL_SPACE}{ESC}{ALT_R}{ALT_U}{CTRL_V}"));
     let hex = eventually("all 16 Insert and Locked bytes reached the program", || {
@@ -1486,19 +1496,17 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
 
     window.send(LOCK);
     eventually("Alt l unlocks back to INSERT", || {
-        window.shows("☾ INSERT").then_some(())
+        window.shows(&mode("INSERT")).then_some(())
     });
     window.send(LOCK);
     eventually("Alt l locks the right pane again", || {
-        window.shows("☾ LOCKED (Alt l)").then_some(())
+        window.shows(&locked_hint).then_some(())
     });
 
     let seated_view_row = |window: &Window| {
         window.screen().iter().position(|line| {
             let sidebar = in_sidebar(line);
-            sidebar
-                .strip_prefix('▌')
-                .is_some_and(|rest| !rest.starts_with(" ▾ ") && !rest.starts_with(" ▸ "))
+            sidebar.starts_with('▌') && !is_worktree_row(&sidebar)
         })
     };
     let right_row = eventually("the locked right pane is seated in the sidebar", || {
@@ -1509,7 +1517,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     let click_left = [mouse(0, left_pane, 'M'), mouse(0, left_pane, 'm')].concat();
     window.send(&click_left);
     let left_row = eventually("clicking the unlocked left pane lands in INSERT", || {
-        (side(&window, split) == Some(Side::Left) && window.shows("☾ INSERT"))
+        (side(&window, split) == Some(Side::Left) && window.shows(&mode("INSERT")))
             .then(|| seated_view_row(&window))
             .flatten()
             .filter(|&row| row != right_row)
@@ -1521,17 +1529,20 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
 
     window.send(NORMAL);
     eventually("Esc enters NORMAL in the sidebar", || {
-        (window.shows("☾ NORMAL") && window.shows("? keys") && window.cursor().is_none())
+        (window.shows(&mode("NORMAL")) && window.shows("? keys") && window.cursor().is_none())
             .then_some(())
     });
     window.send("\r");
     eventually(
         "Enter in the sidebar returns to the left pane in INSERT",
-        || (side(&window, split) == Some(Side::Left) && window.shows("☾ INSERT")).then_some(()),
+        || {
+            (side(&window, split) == Some(Side::Left) && window.shows(&mode("INSERT")))
+                .then_some(())
+        },
     );
     window.send(NORMAL);
     eventually("Esc returns to the sidebar in NORMAL", || {
-        (window.shows("☾ NORMAL") && window.shows("? keys") && window.cursor().is_none())
+        (window.shows(&mode("NORMAL")) && window.shows("? keys") && window.cursor().is_none())
             .then_some(())
     });
     window.send(&format!("{CTRL_W}l"));
@@ -1539,7 +1550,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         "Ctrl w l returns from the sidebar to the left pane in NORMAL",
         || {
             (seated_view_row(&window) == Some(left_row)
-                && window.shows("☾ NORMAL")
+                && window.shows(&mode("NORMAL"))
                 && !window.shows("? keys")
                 && window.cursor().is_none())
             .then_some(())
@@ -1550,7 +1561,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         "Ctrl w l moves to the locked right pane staying in NORMAL",
         || {
             (seated_view_row(&window) == Some(right_row)
-                && window.shows("☾ NORMAL")
+                && window.shows(&mode("NORMAL"))
                 && !window.shows("? keys")
                 && window.cursor().is_none())
             .then_some(())
@@ -1558,8 +1569,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     );
     window.send("i");
     eventually("i on the locked right pane lands back in LOCKED", || {
-        (side(&window, split) == Some(Side::Right) && window.shows("☾ LOCKED (Alt l)"))
-            .then_some(())
+        (side(&window, split) == Some(Side::Right) && window.shows(&locked_hint)).then_some(())
     });
 }
 

@@ -8258,7 +8258,7 @@ mod tests {
             let buffer = drawn(picker);
             let (results, _) = parts();
             let rule = Rect::new(results.x - 1, results.y - 1, results.width + 2, 1);
-            text(&buffer, rule)[0].starts_with(&format!("┌─ {title} ─"))
+            text(&buffer, rule)[0].starts_with(&format!("╭─ {title} ─"))
         };
         assert!(titled(&picker, "Worktrees"));
         for title in ["Agents", "Projects"] {
@@ -8871,8 +8871,8 @@ mod tests {
         let buffer = drawn(&picker);
         let area = Picker::area(Rect::new(0, 0, 200, 50));
         assert_eq!((area.x, area.y, area.width, area.height), (40, 10, 120, 30));
-        assert_eq!(buffer[(area.x, area.y)].symbol(), "┌");
-        assert_eq!(buffer[(area.right() - 1, area.bottom() - 1)].symbol(), "┘");
+        assert_eq!(buffer[(area.x, area.y)].symbol(), "╭");
+        assert_eq!(buffer[(area.right() - 1, area.bottom() - 1)].symbol(), "╯");
         let (_, preview) = parts();
         let lines = text(&buffer, preview);
         assert_eq!(lines[0], "/home/you/api");
