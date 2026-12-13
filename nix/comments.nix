@@ -8,6 +8,7 @@ let
   binTestRules = pkgs.writeTextDir "bin-tests.yml" (import ./bin-test-rules.nix { root = ../.; });
   grammar = language: "${pkgs.tree-sitter-grammars."tree-sitter-${language}"}/parser";
   extensions = {
+    dockerfile = [ "dockerfile" ];
     fish = [ "fish" ];
     proto = [ "proto" ];
     tlaplus = [
@@ -20,6 +21,10 @@ let
   bashNames = [
     ".envrc"
     ".gitignore"
+  ];
+  dockerfileNames = [
+    "Dockerfile"
+    "**/Dockerfile"
   ];
   skipped = [
     "LICENSE"
@@ -58,7 +63,10 @@ let
         libraryPath = grammar language;
         inherit extensions;
       }) extensions;
-      languageGlobs.bash = bashNames;
+      languageGlobs = {
+        bash = bashNames;
+        dockerfile = dockerfileNames;
+      };
       languageInjections = [
         {
           hostLanguage = "nix";

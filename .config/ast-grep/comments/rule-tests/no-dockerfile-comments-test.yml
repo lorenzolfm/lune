@@ -1,0 +1,5 @@
+id: no-dockerfile-comments
+valid:
+  - "FROM nginxinc/nginx-unprivileged:1.29-alpine"
+invalid:
+  - "# a\nFROM nginxinc/nginx-unprivileged:1.29-alpine"
