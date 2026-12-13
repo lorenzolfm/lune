@@ -10,7 +10,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::highlight::{SyntaxRole, TokenSpan};
-use lune_diff::layout::{LeftRow, RightRow, SplitLine, UnifiedRow};
+use lune_diff::layout::{LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
 use lune_diff::patch::{FilePath, PATCH_BYTES_MAX, Patch};
 use lune_diff::ribbon::{
     GUTTER_COLS, Rgb, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
@@ -2473,6 +2473,76 @@ impl SplitColumns {
     }
 }
 
+struct RibbonBatch {
+    first_row: usize,
+    rows: Vec<Vec<RibbonCell>>,
+}
+
+impl RibbonBatch {
+    fn rasterize(
+        ribbons: &[Ribbon],
+        visible_plan_rows: &[DisplayRow],
+        visible_rows: usize,
+    ) -> Option<RibbonBatch> {
+        assert!(
+            visible_plan_rows.len() <= visible_rows,
+            "visible display rows fit viewport height"
+        );
+        let mut diff_span: Option<(usize, usize)> = None;
+        for &disp_row in visible_plan_rows {
+            if let DisplayRow::Diff(row_index) = disp_row {
+                diff_span = Some(match diff_span {
+                    None => (row_index, row_index),
+                    Some((first, last)) => {
+                        assert_eq!(
+                            last.checked_add(1),
+                            Some(row_index),
+                            "display plan diff rows are consecutive"
+                        );
+                        (first, row_index)
+                    }
+                });
+            }
+        }
+        let (first_row, last_row) = diff_span?;
+        let span_rows = last_row - first_row + 1;
+        assert!(
+            span_rows <= visible_rows,
+            "visible diff rows fit in viewport"
+        );
+        let rows = rasterize_cells(ribbons, first_row, span_rows, GUTTER_COLS, RIBBON_PALETTE);
+        assert_eq!(
+            rows.len(),
+            span_rows,
+            "rasterized ribbon grid matches diff row span"
+        );
+        Some(RibbonBatch { first_row, rows })
+    }
+
+    fn row(&self, row_index: usize) -> &[RibbonCell] {
+        assert!(
+            row_index >= self.first_row,
+            "diff row precedes rasterized ribbon batch"
+        );
+        let offset = row_index - self.first_row;
+        assert!(
+            offset < self.rows.len(),
+            "diff row exceeds rasterized ribbon batch"
+        );
+        &self.rows[offset]
+    }
+}
+
+enum CommentDiffLayout {
+    Unified,
+    SplitTooNarrow,
+    SplitCommentOnly,
+    Split {
+        columns: SplitColumns,
+        ribbons: RibbonBatch,
+    },
+}
+
 fn draw_with_comment_boxes(
     buffer: &mut Buffer,
     area: Rect,
@@ -2487,18 +2557,33 @@ fn draw_with_comment_boxes(
         return;
     }
     let visible_rows = usize::from(area.height);
+    let end = display_scroll
+        .saturating_add(visible_rows)
+        .min(plan.rows.len());
+    let Some(visible_plan_rows) = plan.rows.get(display_scroll..end) else {
+        return;
+    };
+    assert!(
+        visible_plan_rows.len() <= visible_rows,
+        "visible display rows fit viewport height"
+    );
     let selection = viewer.selection_range();
     let search_query = viewer.active_search_query();
-    let split_columns = match viewer.active_layout() {
-        ActiveLayout::Split if area.width >= SPLIT_HARD_MIN_WIDTH => Some(SplitColumns::of(area)),
-        ActiveLayout::Split | ActiveLayout::Unified => None,
+    let diff_layout = match viewer.active_layout() {
+        ActiveLayout::Unified => CommentDiffLayout::Unified,
+        ActiveLayout::Split if area.width < SPLIT_HARD_MIN_WIDTH => {
+            CommentDiffLayout::SplitTooNarrow
+        }
+        ActiveLayout::Split => {
+            let columns = SplitColumns::of(area);
+            match RibbonBatch::rasterize(&viewer.split().ribbons, visible_plan_rows, visible_rows) {
+                Some(ribbons) => CommentDiffLayout::Split { columns, ribbons },
+                None => CommentDiffLayout::SplitCommentOnly,
+            }
+        }
     };
 
-    for offset in 0..visible_rows {
-        let disp_index = display_scroll.saturating_add(offset);
-        let Some(&disp_row) = plan.rows.get(disp_index) else {
-            break;
-        };
+    for (offset, &disp_row) in visible_plan_rows.iter().enumerate() {
         let y_offset = u16::try_from(offset).expect("visible row offset fits u16");
         let y = area.y + y_offset;
         match disp_row {
@@ -2508,31 +2593,26 @@ fn draw_with_comment_boxes(
                 let is_selected = selection
                     .as_ref()
                     .is_some_and(|range| range.contains(&row_index));
-                match viewer.active_layout() {
-                    ActiveLayout::Split => {
-                        if let Some(columns) = split_columns {
-                            let grid = rasterize_cells(
-                                &viewer.split().ribbons,
-                                row_index,
-                                1,
-                                GUTTER_COLS,
-                                RIBBON_PALETTE,
-                            );
-                            draw_split_single_row(
-                                buffer,
-                                area,
-                                columns,
-                                y,
-                                viewer,
-                                row_index,
-                                is_cursor,
-                                is_selected,
-                                search_query,
-                                grid.first().map(Vec::as_slice),
-                            );
-                        }
+                match &diff_layout {
+                    CommentDiffLayout::Split { columns, ribbons } => {
+                        draw_split_single_row(
+                            buffer,
+                            area,
+                            *columns,
+                            y,
+                            viewer,
+                            row_index,
+                            is_cursor,
+                            is_selected,
+                            search_query,
+                            Some(ribbons.row(row_index)),
+                        );
                     }
-                    ActiveLayout::Unified => draw_unified_single_row(
+                    CommentDiffLayout::SplitTooNarrow => {}
+                    CommentDiffLayout::SplitCommentOnly => {
+                        unreachable!("visible diff row has a rasterized ribbon batch");
+                    }
+                    CommentDiffLayout::Unified => draw_unified_single_row(
                         buffer,
                         area,
                         y,
@@ -4070,6 +4150,179 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         assert_eq!(
             saved.findings()[0].body_str(),
             Some("initial plus my careful edit")
+        );
+    }
+
+    #[test]
+    fn split_comment_boxes_batch_ribbon_rasterization_matches_single_row() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,8 @@
+ fn alpha() {
+-    let a = 1;
++    let a = 10;
++    let b = 20;
++    let c = 30;
+ }
+ fn beta() {
+     let keep = true;
+@@ -10,5 +12,4 @@
+ fn gamma() {
+-    let gone = 1;
+-    let also_gone = 2;
++    let replaced = 3;
+ }
+";
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"e".repeat(40)).unwrap();
+        let review_json = format!(
+            r#"{{
+  "head_sha": "{sha}",
+  "summary": "Ribbon equivalence check",
+  "findings": [
+    {{
+      "id": "f_off",
+      "tag": "comment",
+      "skill": "illegal-states",
+      "path": "src/lib.rs",
+      "line": 999,
+      "side": "RIGHT",
+      "summary": "Off-diff finding",
+      "body": "line 1\nline 2\nline 3"
+    }},
+    {{
+      "id": "f_mid",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 3,
+      "side": "RIGHT",
+      "summary": "Mid-hunk finding",
+      "body": "inline comment between diff rows"
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(dir.path().join("review.json"), review_json).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(patch)), rev(1)));
+        assert!(pane.sync_findings(dir.path(), &sha, false));
+
+        let area = Rect::new(0, 0, 110, 14);
+        let mut warmup = Buffer::empty(area);
+        pane.draw(&mut warmup, area, true, None);
+
+        let PaneState::Loaded { ref viewer, .. } = pane.state else {
+            panic!("expected loaded pane");
+        };
+        let FindingsState::Loaded(ref findings_state) = pane.findings else {
+            panic!("expected loaded findings");
+        };
+        let (_, plan) = pane.cached_plan.as_ref().expect("display plan cached");
+        assert_eq!(viewer.split().ribbons.len(), 2);
+        assert_eq!(plan.boxes.len(), 2);
+
+        let diff_area = Rect::new(0, 0, 110, 12);
+        let columns = SplitColumns::of(diff_area);
+        let mut non_empty_cells = 0usize;
+
+        for display_scroll in 0..plan.rows.len() {
+            let mut buf = Buffer::empty(diff_area);
+            draw_with_comment_boxes(
+                &mut buf,
+                diff_area,
+                viewer,
+                &findings_state.loaded,
+                plan,
+                display_scroll,
+                None,
+                true,
+            );
+
+            for offset in 0..usize::from(diff_area.height) {
+                let Some(&disp_row) = plan.rows.get(display_scroll + offset) else {
+                    break;
+                };
+                let DisplayRow::Diff(row_index) = disp_row else {
+                    continue;
+                };
+                if !matches!(viewer.split().rows.get(row_index), Some(SplitLine::Pair(_))) {
+                    continue;
+                }
+                let expected = rasterize_cells(
+                    &viewer.split().ribbons,
+                    row_index,
+                    1,
+                    GUTTER_COLS,
+                    RIBBON_PALETTE,
+                );
+                let y = diff_area.y + u16::try_from(offset).unwrap();
+                for (col, expected_cell) in expected[0].iter().enumerate() {
+                    if *expected_cell != RibbonCell::EMPTY {
+                        non_empty_cells += 1;
+                    }
+                    let x = columns.gutter_x + u16::try_from(col).unwrap();
+                    let rendered = &buf[(x, y)];
+                    let mut utf8 = [0u8; 4];
+                    assert_eq!(
+                        rendered.symbol(),
+                        expected_cell.glyph.encode_utf8(&mut utf8),
+                        "glyph mismatch at scroll={display_scroll} row={row_index} col={col}"
+                    );
+                    assert_eq!(
+                        rendered.fg,
+                        expected_cell
+                            .fg
+                            .map_or(Color::Reset, |rgb| Color::Rgb(rgb.r, rgb.g, rgb.b)),
+                        "fg mismatch at scroll={display_scroll} row={row_index} col={col}"
+                    );
+                    assert_eq!(
+                        rendered.bg,
+                        expected_cell
+                            .bg
+                            .map_or(Color::Reset, |rgb| Color::Rgb(rgb.r, rgb.g, rgb.b)),
+                        "bg mismatch at scroll={display_scroll} row={row_index} col={col}"
+                    );
+                }
+            }
+        }
+        assert!(
+            non_empty_cells > 0,
+            "expected non-empty ribbon cells to be verified"
+        );
+
+        let comment_scroll = plan
+            .rows
+            .iter()
+            .position(|row| matches!(row, DisplayRow::CommentBox { .. }))
+            .expect("plan contains comment box rows");
+        let comment_only_area = Rect::new(0, 0, 110, 2);
+        assert!(matches!(
+            plan.rows[comment_scroll],
+            DisplayRow::CommentBox { .. }
+        ));
+        assert!(matches!(
+            plan.rows[comment_scroll + 1],
+            DisplayRow::CommentBox { .. }
+        ));
+        let mut comment_only_buf = Buffer::empty(comment_only_area);
+        draw_with_comment_boxes(
+            &mut comment_only_buf,
+            comment_only_area,
+            viewer,
+            &findings_state.loaded,
+            plan,
+            comment_scroll,
+            None,
+            true,
+        );
+        let comment_screen = buffer_text(&comment_only_buf, comment_only_area);
+        assert!(
+            comment_screen.contains("╭─") && comment_screen.contains("f_off"),
+            "comment-box-only viewport still draws the box:\n{comment_screen}"
         );
     }
 }
