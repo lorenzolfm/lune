@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::projects::{VIEWS_MAX, ViewId};
+use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::state;
@@ -22,18 +23,32 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const _: () = assert!(STORE_BYTES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BriefState {
+    Pending,
+    Sent { last_pass: SystemTime },
+}
+
+impl BriefState {
+    #[must_use]
+    pub const fn last_pass(self) -> Option<SystemTime> {
+        match self {
+            BriefState::Pending => None,
+            BriefState::Sent { last_pass } => Some(last_pass),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoredOrchestrator {
     pub pacing: bool,
-    pub brief_sent: bool,
-    pub last_pass: Option<SystemTime>,
+    pub brief: BriefState,
 }
 
 impl Default for StoredOrchestrator {
     fn default() -> Self {
         StoredOrchestrator {
             pacing: true,
-            brief_sent: false,
-            last_pass: None,
+            brief: BriefState::Pending,
         }
     }
 }
@@ -106,11 +121,7 @@ impl OrchestratorStore {
             ),
             Err(why) => (
                 Self {
-                    backing: StoreBacking::Disk {
-                        path,
-                        entries: BTreeMap::new(),
-                        written: None,
-                    },
+                    backing: StoreBacking::Unopened(BTreeMap::new()),
                 },
                 Some(why),
             ),
@@ -166,18 +177,26 @@ impl OrchestratorStore {
 }
 
 fn encode(entries: &BTreeMap<ViewId, StoredOrchestrator>) -> Result<Vec<u8>, String> {
+    assert!(entries.len() <= VIEWS_MAX);
     let mut views = BTreeMap::new();
     for (&view, entry) in entries {
-        let last_pass_millis = entry.last_pass.and_then(|at| {
-            at.duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-        });
+        let (brief_sent, last_pass_millis) = match entry.brief {
+            BriefState::Pending => (false, None),
+            BriefState::Sent { last_pass } => {
+                let dur = last_pass.duration_since(UNIX_EPOCH).map_err(|_| {
+                    format!("orchestrator view {view} last_pass is before UNIX_EPOCH")
+                })?;
+                let millis = u64::try_from(dur.as_millis()).map_err(|_| {
+                    format!("orchestrator view {view} last_pass exceeds u64 millis")
+                })?;
+                (true, Some(millis))
+            }
+        };
         views.insert(
             view.to_string(),
             DiskEntry {
                 pacing: entry.pacing,
-                brief_sent: entry.brief_sent,
+                brief_sent,
                 last_pass_millis,
             },
         );
@@ -193,19 +212,36 @@ fn encode(entries: &BTreeMap<ViewId, StoredOrchestrator>) -> Result<Vec<u8>, Str
             "orchestrator store exceeds {STORE_BYTES_MAX} bytes"
         ));
     }
+    assert!(bytes.len() <= STORE_BYTES_MAX);
     Ok(bytes)
 }
 
 type LoadedEntries = (BTreeMap<ViewId, StoredOrchestrator>, Option<Vec<u8>>);
 
 fn load_file(path: &Path) -> Result<LoadedEntries, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
             return Ok((BTreeMap::new(), None));
+        }
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(format!("{} is not a regular file", path.display()));
         }
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
+    let stat = rustix::fs::fstat(&fd).map_err(|error| format!("{}: {error}", path.display()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let our_uid = rustix::process::getuid().as_raw();
+    if stat.st_uid != our_uid {
+        return Err(format!("{} is owned by another user", path.display()));
+    }
+    if stat.st_mode & 0o077 != 0 {
+        return Err(format!("{} is accessible to other users", path.display()));
+    }
+    let file = File::from(fd);
     let limit = u64::try_from(STORE_BYTES_MAX).expect("STORE_BYTES_MAX fits u64") + 1;
     let mut bytes = Vec::new();
     file.take(limit)
@@ -217,6 +253,7 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
             path.display()
         ));
     }
+    assert!(bytes.len() <= STORE_BYTES_MAX);
     let parsed: DiskFile =
         serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     if parsed.version != STORE_VERSION {
@@ -237,18 +274,41 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
         let view: ViewId = raw_id
             .parse()
             .map_err(|why| format!("{}: view {raw_id:?}: {why}", path.display()))?;
-        let last_pass = entry
-            .last_pass_millis
-            .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)));
+        let brief = match (entry.brief_sent, entry.last_pass_millis) {
+            (false, None) => BriefState::Pending,
+            (true, Some(millis)) => {
+                let last_pass = UNIX_EPOCH
+                    .checked_add(Duration::from_millis(millis))
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: view {raw_id:?}: last_pass_millis {millis} overflows SystemTime",
+                            path.display()
+                        )
+                    })?;
+                BriefState::Sent { last_pass }
+            }
+            (false, Some(_)) => {
+                return Err(format!(
+                    "{}: view {raw_id:?} has last_pass_millis without brief_sent",
+                    path.display()
+                ));
+            }
+            (true, None) => {
+                return Err(format!(
+                    "{}: view {raw_id:?} has brief_sent without last_pass_millis",
+                    path.display()
+                ));
+            }
+        };
         entries.insert(
             view,
             StoredOrchestrator {
                 pacing: entry.pacing,
-                brief_sent: entry.brief_sent,
-                last_pass,
+                brief,
             },
         );
     }
+    assert!(entries.len() <= VIEWS_MAX);
     Ok((entries, Some(bytes)))
 }
 
@@ -280,6 +340,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
@@ -297,8 +359,7 @@ mod tests {
             view,
             StoredOrchestrator {
                 pacing: false,
-                brief_sent: true,
-                last_pass: Some(at),
+                brief: BriefState::Sent { last_pass: at },
             },
         );
         store.save(entries.clone()).unwrap();
@@ -306,5 +367,40 @@ mod tests {
         let (reopened, warning) = OrchestratorStore::open_at(path);
         assert!(warning.is_none());
         assert_eq!(reopened.entries(), &entries);
+    }
+
+    #[test]
+    fn unreadable_or_newer_version_store_is_not_overwritten_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestrators.json");
+        let future = r#"{"version": 2, "views": {}}"#;
+        fs::write(&path, future).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (mut store, warning) = OrchestratorStore::open_at(path.clone());
+        assert!(warning.is_some());
+        assert!(store.entries().is_empty());
+
+        store.save(BTreeMap::new()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            future,
+            "unreadable store file is left untouched on disk"
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_brief_sent_and_last_pass_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestrators.json");
+        for bad in [
+            r#"{"version": 1, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "last_pass_millis": 1000}}}"#,
+            r#"{"version": 1, "views": {"000000000000002a": {"pacing": true, "brief_sent": true}}}"#,
+        ] {
+            fs::write(&path, bad).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let (_, warning) = OrchestratorStore::open_at(path.clone());
+            assert!(warning.is_some(), "should reject {bad}");
+        }
     }
 }

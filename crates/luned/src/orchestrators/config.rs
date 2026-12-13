@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use lune_domain::projects::Dir;
+use rustix::fs::{Mode, OFlags};
 use toml::Value;
 
 use crate::answers::ANSWER_BYTES_MAX;
@@ -29,6 +30,8 @@ pub const PASS_PROMPT: &str = "run one pass";
 
 const CONFIG_BYTES_MAX: usize = 1024 * 1024;
 
+const CONFIG_KEYS_MAX: usize = 64;
+
 const CONFIG_WARNINGS_MAX: usize = 16;
 
 const ORCHESTRATORS_KEYS: [&str; 1] = ["pass_secs"];
@@ -37,19 +40,45 @@ const _: () = assert!(PASS_SECS_MIN > 0);
 const _: () = assert!(PASS_SECS_DEFAULT >= PASS_SECS_MIN);
 const _: () = assert!(PASS_SECS_DEFAULT <= PASS_SECS_MAX);
 const _: () = assert!(CONFIG_BYTES_MAX > 0);
+const _: () = assert!(CONFIG_KEYS_MAX > 0);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 const _: () = assert!(!PASS_PROMPT.is_empty() && PASS_PROMPT.len() < ANSWER_BYTES_MAX);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PassSecs(u64);
+
+impl PassSecs {
+    pub const DEFAULT: PassSecs = PassSecs(PASS_SECS_DEFAULT);
+
+    #[must_use]
+    pub const fn from_secs(secs: u64) -> Option<PassSecs> {
+        if secs < PASS_SECS_MIN || secs > PASS_SECS_MAX {
+            return None;
+        }
+        Some(PassSecs(secs))
+    }
+
+    #[must_use]
+    pub const fn as_secs(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn as_duration(self) -> Duration {
+        Duration::from_secs(self.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrchestratorConfig {
-    pub pass_secs: u64,
+    pub pass_secs: PassSecs,
     pub warnings: Vec<String>,
 }
 
 impl Default for OrchestratorConfig {
     fn default() -> Self {
         OrchestratorConfig {
-            pass_secs: PASS_SECS_DEFAULT,
+            pass_secs: PassSecs::DEFAULT,
             warnings: Vec::new(),
         }
     }
@@ -58,7 +87,7 @@ impl Default for OrchestratorConfig {
 impl OrchestratorConfig {
     #[must_use]
     pub const fn pass_interval(&self) -> Duration {
-        Duration::from_secs(self.pass_secs)
+        self.pass_secs.as_duration()
     }
 }
 
@@ -70,27 +99,47 @@ pub enum BriefTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
+    dev: u64,
+    ino: u64,
     modified: Option<SystemTime>,
     len: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum StampState {
+    #[default]
+    Unchecked,
+    Missing,
+    Present(FileStamp),
+}
+
 #[derive(Default)]
 pub struct CachedConfig {
-    stamp: Option<FileStamp>,
+    stamp: StampState,
     config: OrchestratorConfig,
 }
 
 impl CachedConfig {
     pub fn current(&mut self) -> &OrchestratorConfig {
         let Some(path) = config_path() else {
-            self.stamp = None;
+            self.stamp = StampState::Missing;
             self.config = OrchestratorConfig::default();
             return &self.config;
         };
-        let next = fs::metadata(&path).ok().map(|meta| FileStamp {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-        });
+        let next = match fs::metadata(&path) {
+            Ok(meta) => StampState::Present(FileStamp {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => StampState::Missing,
+            Err(_) => {
+                self.stamp = StampState::Unchecked;
+                self.config = load_from(&path);
+                return &self.config;
+            }
+        };
         if next != self.stamp {
             self.stamp = next;
             self.config = load_from(&path);
@@ -146,7 +195,7 @@ pub fn load_from(path: &Path) -> OrchestratorConfig {
         Ok(Some(text)) => parse_toml(&text),
         Ok(None) => OrchestratorConfig::default(),
         Err(why) => OrchestratorConfig {
-            pass_secs: PASS_SECS_DEFAULT,
+            pass_secs: PassSecs::DEFAULT,
             warnings: vec![why],
         },
     }
@@ -175,7 +224,14 @@ pub fn parse_toml(content: &str) -> OrchestratorConfig {
         );
         return loaded;
     };
-    for (key, value) in section {
+    for (seen, (key, value)) in section.iter().enumerate() {
+        if seen >= CONFIG_KEYS_MAX {
+            push_warning(
+                &mut loaded.warnings,
+                format!("[orchestrators] has more than {CONFIG_KEYS_MAX} keys; remaining skipped"),
+            );
+            break;
+        }
         if !ORCHESTRATORS_KEYS.contains(&key.as_str()) {
             push_warning(
                 &mut loaded.warnings,
@@ -188,21 +244,20 @@ pub fn parse_toml(content: &str) -> OrchestratorConfig {
             Err(why) => push_warning(&mut loaded.warnings, why),
         }
     }
+    assert!(loaded.pass_secs.as_secs() >= PASS_SECS_MIN);
+    assert!(loaded.pass_secs.as_secs() <= PASS_SECS_MAX);
     assert!(loaded.warnings.len() <= CONFIG_WARNINGS_MAX);
     loaded
 }
 
-fn parse_pass_secs(value: &Value) -> Result<u64, String> {
+fn parse_pass_secs(value: &Value) -> Result<PassSecs, String> {
     let Some(raw) = value.as_integer() else {
         return Err("orchestrators.pass_secs must be an integer".to_owned());
     };
     let range =
         || format!("orchestrators.pass_secs must be between {PASS_SECS_MIN} and {PASS_SECS_MAX}");
     let secs = u64::try_from(raw).map_err(|_| range())?;
-    if !(PASS_SECS_MIN..=PASS_SECS_MAX).contains(&secs) {
-        return Err(range());
-    }
-    Ok(secs)
+    PassSecs::from_secs(secs).ok_or_else(range)
 }
 
 fn push_warning(warnings: &mut Vec<String>, message: String) {
@@ -265,6 +320,8 @@ pub fn brief_in(dir: &Path, target: &BriefTarget) -> Result<String, String> {
             combined.len()
         ));
     }
+    assert_ne!(combined.trim(), "");
+    assert!(combined.len() <= ANSWER_BYTES_MAX);
     Ok(combined)
 }
 
@@ -290,11 +347,14 @@ fn read_brief_file(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn read_owned_file(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+    assert!(bytes_max > 0);
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
+    let file = File::from(fd);
     let meta = file
         .metadata()
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -309,6 +369,9 @@ fn read_owned_file(path: &Path, bytes_max: usize) -> Result<Option<String>, Stri
             path.display()
         ));
     }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("{} is writable by group or others", path.display()));
+    }
     let limit = u64::try_from(bytes_max).expect("bytes_max fits u64") + 1;
     let mut bytes = Vec::new();
     file.take(limit)
@@ -317,6 +380,7 @@ fn read_owned_file(path: &Path, bytes_max: usize) -> Result<Option<String>, Stri
     if bytes.len() > bytes_max {
         return Err(format!("{} exceeds {bytes_max} bytes", path.display()));
     }
+    assert!(bytes.len() <= bytes_max);
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|_| format!("{} is not UTF-8", path.display()))
@@ -324,34 +388,36 @@ fn read_owned_file(path: &Path, bytes_max: usize) -> Result<Option<String>, Stri
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
     fn defaults_to_600_seconds() {
         let parsed = parse_toml("");
-        assert_eq!(parsed.pass_secs, PASS_SECS_DEFAULT);
+        assert_eq!(parsed.pass_secs, PassSecs::DEFAULT);
         assert_eq!(parsed.warnings, Vec::<String>::new());
     }
 
     #[test]
     fn reads_orchestrators_pass_secs() {
         let parsed = parse_toml("[orchestrators]\npass_secs = 120\n");
-        assert_eq!(parsed.pass_secs, 120);
+        assert_eq!(parsed.pass_secs, PassSecs::from_secs(120).unwrap());
         assert_eq!(parsed.warnings, Vec::<String>::new());
     }
 
     #[test]
     fn rejects_invalid_pass_secs_and_keeps_default() {
         let zero = parse_toml("[orchestrators]\npass_secs = 0\n");
-        assert_eq!(zero.pass_secs, PASS_SECS_DEFAULT);
+        assert_eq!(zero.pass_secs, PassSecs::DEFAULT);
         assert_eq!(zero.warnings.len(), 1);
 
         let huge = parse_toml("[orchestrators]\npass_secs = 999999\n");
-        assert_eq!(huge.pass_secs, PASS_SECS_DEFAULT);
+        assert_eq!(huge.pass_secs, PassSecs::DEFAULT);
         assert_eq!(huge.warnings.len(), 1);
 
         let wrong_type = parse_toml("[orchestrators]\npass_secs = \"fast\"\n");
-        assert_eq!(wrong_type.pass_secs, PASS_SECS_DEFAULT);
+        assert_eq!(wrong_type.pass_secs, PassSecs::DEFAULT);
         assert_eq!(wrong_type.warnings.len(), 1);
     }
 
@@ -389,5 +455,23 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_group_or_world_writable_brief_and_config_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("lune.md");
+        fs::write(&brief, "Injected prompt.").unwrap();
+        fs::set_permissions(&brief, fs::Permissions::from_mode(0o664)).unwrap();
+        let err = brief_in(dir.path(), &BriefTarget::Project("lune".to_owned())).unwrap_err();
+        assert!(err.contains("writable by group or others"), "{err}");
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "[orchestrators]\npass_secs = 15\n").unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o666)).unwrap();
+        let cfg = load_from(&cfg_path);
+        assert_eq!(cfg.pass_secs, PassSecs::DEFAULT);
+        assert_eq!(cfg.warnings.len(), 1);
+        assert!(cfg.warnings[0].contains("writable by group or others"));
     }
 }

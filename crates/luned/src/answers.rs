@@ -212,7 +212,9 @@ pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<
             "the prompt is over {ANSWER_BYTES_MAX} bytes"
         )));
     }
-    for _ in 0..DELIVER_TRIES_MAX {
+    assert_ne!(text.trim(), "");
+    assert!(text.len() <= ANSWER_BYTES_MAX);
+    for attempt in 0..DELIVER_TRIES_MAX {
         match harness {
             Harness::ClaudeCode => {
                 let runs = Runs::Claude { transcript: None };
@@ -239,7 +241,11 @@ pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<
                 };
                 match answer(key, &runs, answer_req) {
                     Ok(()) => return Ok(()),
-                    Err(Unanswered::Changed) => thread::sleep(DELIVER_PAUSE),
+                    Err(Unanswered::Changed) => {
+                        if attempt + 1 < DELIVER_TRIES_MAX {
+                            thread::sleep(DELIVER_PAUSE);
+                        }
+                    }
                     Err(other) => return Err(other),
                 }
             }
@@ -250,7 +256,11 @@ pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<
                 });
                 match press(key, looked.shown, vec![pasted]) {
                     Ok(()) => return enter_after_raw_paste(key),
-                    Err(Unanswered::Changed) => thread::sleep(DELIVER_PAUSE),
+                    Err(Unanswered::Changed) => {
+                        if attempt + 1 < DELIVER_TRIES_MAX {
+                            thread::sleep(DELIVER_PAUSE);
+                        }
+                    }
                     Err(other) => return Err(other),
                 }
             }

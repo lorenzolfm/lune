@@ -3134,10 +3134,10 @@ impl Layouts {
             return true;
         }
         match self.known.get(&terminal) {
-            Some(known) => self
-                .listed
-                .get(&known.key)
-                .is_none_or(|listed| matches!(listed.is, Is::Running { .. })),
+            Some(known) => match self.listed.get(&known.key) {
+                Some(listed) => matches!(listed.is, Is::Running { .. }),
+                None => matches!(known.heard, Heard::Made(_)),
+            },
             None => false,
         }
     }
@@ -3170,7 +3170,10 @@ impl Layouts {
         if let Some((project, project_name, worktree, terminal)) = existing {
             let view = terminal.view();
             if self.is_orchestrator_live(terminal) {
-                let _ = self.focus_view(view);
+                if let Err(why) = self.focus_view(view) {
+                    self.troubles
+                        .say(format!("main orchestrator view {view} not focused: {why}"));
+                }
                 self.wake_focused_view(view);
                 return Ok(OrchestratorOutcome::Ready(
                     crate::orchestrators::OpenedOrchestrator {
@@ -3200,14 +3203,10 @@ impl Layouts {
                 .id();
             (held.id(), held.name().as_str().to_owned(), worktree)
         } else {
-            let name = ProjectName::parse(crate::orchestrators::config::MAIN_STATE_FOLDER)?;
             let spot = Spot::in_folder(dir.clone(), None);
             let made = self
                 .store
-                .change(Change::AddProject {
-                    spot,
-                    name: Some(name),
-                })
+                .change(Change::AddProject { spot, name: None })
                 .map_err(Failed::said)?;
             let Some(Made::Project(project)) = made else {
                 return Err("adding the main orchestrator folder returned no project".to_owned());
@@ -3246,12 +3245,21 @@ impl Layouts {
         let existing = self
             .kept()?
             .orchestrator_in(project_id)
-            .map(|(wt, term)| (wt, term.id()));
+            .map(|(wt, term)| (wt, term.id(), term.role()));
         let mut replaced = None;
-        if let Some((worktree, terminal)) = existing {
+        if let Some((worktree, terminal, existing_role)) = existing {
+            if existing_role == Some(Role::MainOrchestrator) {
+                return Err(format!(
+                    "project {project_name} holds the main orchestrator; use `lune orchestrate --main`"
+                ));
+            }
             let view = terminal.view();
             if self.is_orchestrator_live(terminal) {
-                let _ = self.focus_view(view);
+                if let Err(why) = self.focus_view(view) {
+                    self.troubles.say(format!(
+                        "orchestrator view {view} for {project_name} not focused: {why}"
+                    ));
+                }
                 self.wake_focused_view(view);
                 return Ok(OrchestratorOutcome::Ready(
                     crate::orchestrators::OpenedOrchestrator {

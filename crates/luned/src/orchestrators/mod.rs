@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Dir, ProjectId, Role, ViewId, WorktreeId};
+use lune_domain::projects::{Dir, ProjectId, Role, VIEWS_MAX, ViewId, WorktreeId};
 use lune_protocol::agent_status::AgentStatus;
 use tokio::sync::oneshot;
 
@@ -24,7 +24,7 @@ use crate::tasks;
 use crate::watch::Troubles;
 
 use config::{BriefTarget, CachedConfig, PASS_PROMPT};
-use pacer::{DuePass, Observed, Pacer, PassKind, PublicStatus};
+use pacer::{DuePass, Observed, Pacer, PassKind, PublicStatus, TickTime};
 use store::OrchestratorStore;
 
 const CHANNEL_CAP: usize = 128;
@@ -127,7 +127,7 @@ pub enum Command {
     PassDelivered {
         view: ViewId,
         kind: PassKind,
-        at: SystemTime,
+        at: TickTime,
         result: Result<(), String>,
     },
 }
@@ -149,8 +149,14 @@ pub fn start(
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
     let journal_tx = tx.clone();
     journal::subscribe(move |noted| {
+        if !pacer::is_early_wake_event(noted.kind) {
+            return;
+        }
         match journal_tx.try_send(Command::JournalEvent(noted.clone())) {
-            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(_)) => {
+                log::say("orchestrators: journal channel full; dropped early-wake event");
+            }
         }
     });
     let self_tx = tx.clone();
@@ -297,7 +303,9 @@ impl Actor {
         let facts = self.facts()?;
         let matched = find_target(&facts.views, target)
             .ok_or_else(|| format!("no orchestrator view exists for {}", target.label()))?;
-        let was_pacing = self.pacer.stop(matched.view_id);
+        let was_pacing =
+            self.pacer
+                .stop(matched.view_id, matched.role, matched.project_name.clone());
         self.persist_and_push();
         Ok(api::StopOrchestratorResponse {
             view: matched.view_id.get(),
@@ -309,6 +317,7 @@ impl Actor {
         let config = self.config.current().clone();
         let facts = self.facts()?;
         let mut views = facts.views;
+        assert!(views.len() <= VIEWS_MAX);
         views.sort_by_key(|fact| match fact.role {
             Role::MainOrchestrator => 0u8,
             Role::ProjectOrchestrator => 1u8,
@@ -339,7 +348,7 @@ impl Actor {
             .collect();
         Ok(api::ListOrchestratorsResponse {
             orchestrators: entries,
-            pass_secs: config.pass_secs,
+            pass_secs: config.pass_secs.as_secs(),
             config_warnings: config.warnings,
         })
     }
@@ -365,10 +374,12 @@ impl Actor {
                 status: fact.status,
             })
             .collect();
-        let now = SystemTime::now();
+        assert!(observed.len() <= VIEWS_MAX);
+        let now = TickTime::now();
         let due = self
             .pacer
             .step(now, config.pass_interval(), &observed, facts.kept);
+        assert!(due.len() <= observed.len());
         for pass in due {
             self.spawn_delivery(pass);
         }
@@ -396,7 +407,7 @@ impl Actor {
             let _ = reply.send(Command::PassDelivered {
                 view: pass.view,
                 kind: pass.kind,
-                at: SystemTime::now(),
+                at: TickTime::now(),
                 result,
             });
         });

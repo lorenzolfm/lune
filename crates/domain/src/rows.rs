@@ -266,13 +266,18 @@ impl OrchestratorStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrchestratorTerminal {
+    pub role: Role,
+    pub status: Option<OrchestratorStatus>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
     pub id: ViewId,
     pub cwd: Dir,
     pub found: Found,
-    pub role: Option<Role>,
-    pub orchestrator: Option<OrchestratorStatus>,
+    pub orchestrator: Option<OrchestratorTerminal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,23 +577,32 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
     let found = found_of(terminal).map_err(|why| format!("terminal {id}: {why}"))?;
     let cwd = Dir::parse(&terminal.folder);
     let cwd = cwd.map_err(|why| format!("terminal {id}'s folder: {why}"))?;
-    let role = terminal
-        .role
-        .map(Role::of_api)
-        .transpose()
-        .map_err(|why| format!("terminal {id}: {why}"))?
-        .flatten();
-    let orchestrator = terminal
+    let role = match terminal.role {
+        None => None,
+        Some(raw) => match Role::of_api(raw).map_err(|why| format!("terminal {id}: {why}"))? {
+            Some(role) => Some(role),
+            None => return Err(format!("terminal {id}: terminal role is unspecified")),
+        },
+    };
+    let status = terminal
         .orchestrator
         .as_ref()
         .map(OrchestratorStatus::of_api)
         .transpose()
         .map_err(|why| format!("terminal {id}: {why}"))?;
+    let orchestrator = match (role, status) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err(format!(
+                "terminal {id}: orchestrator status sent without terminal role"
+            ));
+        }
+        (Some(role), status) => Some(OrchestratorTerminal { role, status }),
+    };
     Ok(Terminal {
         id,
         cwd,
         found,
-        role,
         orchestrator,
     })
 }

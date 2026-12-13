@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Role, ViewId};
+use lune_domain::projects::{Role, VIEWS_MAX, ViewId};
 use lune_protocol::agent_status::AgentStatus;
 
 use crate::journal::{Kind, Noted};
 
-use super::store::StoredOrchestrator;
+use super::store::{BriefState, StoredOrchestrator};
 
 pub const START_GRACE: Duration = Duration::from_secs(10);
 
@@ -16,6 +16,22 @@ pub const RETRY_BACKOFF: Duration = Duration::from_secs(15);
 
 const _: () = assert!(!START_GRACE.is_zero());
 const _: () = assert!(!RETRY_BACKOFF.is_zero());
+
+#[derive(Clone, Copy, Debug)]
+pub struct TickTime {
+    pub wall: SystemTime,
+    pub mono: Instant,
+}
+
+impl TickTime {
+    #[must_use]
+    pub fn now() -> TickTime {
+        TickTime {
+            wall: SystemTime::now(),
+            mono: Instant::now(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PassKind {
@@ -49,10 +65,26 @@ pub struct DuePass {
     pub kind: PassKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Identity {
+    Main,
+    Project(String),
+}
+
+impl Identity {
+    fn of(role: Role, project: String) -> Identity {
+        match role {
+            Role::MainOrchestrator => Identity::Main,
+            Role::ProjectOrchestrator => Identity::Project(project),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassPhase {
-    Ready,
-    Dispatched { sent_at: SystemTime },
+    Ready { retry_after: Option<Instant> },
+    InFlight { was_urgent: bool },
+    Dispatched { sent_at: Instant },
     Working,
 }
 
@@ -70,18 +102,22 @@ impl Pacing {
     const fn is_urgent(self) -> bool {
         matches!(self, Pacing::Active { urgent: true })
     }
+
+    fn take_urgent(&mut self) -> bool {
+        match self {
+            Pacing::Active { urgent } => std::mem::replace(urgent, false),
+            Pacing::Stopped => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Tracked {
-    role: Option<Role>,
-    project: Option<String>,
+    identity: Option<Identity>,
     pacing: Pacing,
-    brief_sent: bool,
-    last_pass: Option<SystemTime>,
+    brief: BriefState,
+    last_pass_mono: Option<Instant>,
     phase: PassPhase,
-    in_flight: bool,
-    retry_after: Option<SystemTime>,
 }
 
 impl Tracked {
@@ -92,29 +128,25 @@ impl Tracked {
             Pacing::Stopped
         };
         Tracked {
-            role: None,
-            project: None,
+            identity: None,
             pacing,
-            brief_sent: stored.brief_sent,
-            last_pass: stored.last_pass,
-            phase: PassPhase::Ready,
-            in_flight: false,
-            retry_after: None,
+            brief: stored.brief,
+            last_pass_mono: None,
+            phase: PassPhase::Ready { retry_after: None },
         }
     }
 
     fn as_stored(&self) -> StoredOrchestrator {
         StoredOrchestrator {
             pacing: self.pacing.is_active(),
-            brief_sent: self.brief_sent,
-            last_pass: self.last_pass,
+            brief: self.brief,
         }
     }
 
     fn as_public(&self) -> PublicStatus {
         PublicStatus {
             pacing: self.pacing.is_active(),
-            last_pass: self.last_pass,
+            last_pass: self.brief.last_pass(),
         }
     }
 }
@@ -126,6 +158,7 @@ pub struct Pacer {
 impl Pacer {
     #[must_use]
     pub fn new(initial: BTreeMap<ViewId, StoredOrchestrator>) -> Pacer {
+        assert!(initial.len() <= VIEWS_MAX);
         let entries = initial
             .into_iter()
             .map(|(view, stored)| (view, Tracked::from_stored(stored)))
@@ -134,32 +167,48 @@ impl Pacer {
     }
 
     pub fn register(&mut self, view: ViewId, role: Role, project: String, reset_brief: bool) {
+        if !self.entries.contains_key(&view) && self.entries.len() >= VIEWS_MAX {
+            return;
+        }
         let entry = self
             .entries
             .entry(view)
             .or_insert_with(|| Tracked::from_stored(StoredOrchestrator::default()));
-        entry.role = Some(role);
-        entry.project = Some(project);
+        entry.identity = Some(Identity::of(role, project));
         entry.pacing = Pacing::Active {
             urgent: !reset_brief && entry.pacing.is_urgent(),
         };
-        entry.retry_after = None;
         if reset_brief {
-            entry.brief_sent = false;
-            entry.last_pass = None;
-            entry.phase = PassPhase::Ready;
-            entry.in_flight = false;
+            entry.brief = BriefState::Pending;
+            entry.last_pass_mono = None;
+            entry.phase = PassPhase::Ready { retry_after: None };
+        } else if let PassPhase::Ready { retry_after } = &mut entry.phase {
+            *retry_after = None;
         }
+        assert!(self.entries.len() <= VIEWS_MAX);
     }
 
-    pub fn stop(&mut self, view: ViewId) -> bool {
-        let Some(entry) = self.entries.get_mut(&view) else {
-            return false;
-        };
-        let was_pacing = entry.pacing.is_active();
-        entry.pacing = Pacing::Stopped;
-        entry.retry_after = None;
-        was_pacing
+    pub fn stop(&mut self, view: ViewId, role: Role, project: String) -> bool {
+        let identity = Identity::of(role, project);
+        if let Some(entry) = self.entries.get_mut(&view) {
+            entry.identity = Some(identity);
+            let was_pacing = entry.pacing.is_active();
+            entry.pacing = Pacing::Stopped;
+            if let PassPhase::Ready { retry_after } = &mut entry.phase {
+                *retry_after = None;
+            }
+            return was_pacing;
+        }
+        if self.entries.len() < VIEWS_MAX {
+            let mut stopped = Tracked::from_stored(StoredOrchestrator {
+                pacing: false,
+                brief: BriefState::Pending,
+            });
+            stopped.identity = Some(identity);
+            self.entries.insert(view, stopped);
+        }
+        assert!(self.entries.len() <= VIEWS_MAX);
+        true
     }
 
     pub fn remove(&mut self, view: ViewId) {
@@ -174,11 +223,9 @@ impl Pacer {
             let Pacing::Active { urgent } = &mut entry.pacing else {
                 continue;
             };
-            let matches = match entry.role {
-                Some(Role::MainOrchestrator) => true,
-                Some(Role::ProjectOrchestrator) => {
-                    entry.project.is_some() && entry.project == noted.project
-                }
+            let matches = match &entry.identity {
+                Some(Identity::Main) => true,
+                Some(Identity::Project(name)) => noted.project.as_deref() == Some(name.as_str()),
                 None => false,
             };
             if matches {
@@ -189,11 +236,13 @@ impl Pacer {
 
     pub fn step(
         &mut self,
-        now: SystemTime,
+        now: TickTime,
         pass_interval: Duration,
         observed: &[Observed],
         prune_missing: bool,
     ) -> Vec<DuePass> {
+        assert!(!pass_interval.is_zero());
+        assert!(observed.len() <= VIEWS_MAX);
         let seen: BTreeSet<ViewId> = observed.iter().map(|it| it.view).collect();
         if prune_missing {
             self.entries.retain(|view, _| seen.contains(view));
@@ -201,21 +250,23 @@ impl Pacer {
         let mut due = Vec::new();
         let grace = START_GRACE.min(pass_interval);
         for obs in observed {
+            if !self.entries.contains_key(&obs.view) && self.entries.len() >= VIEWS_MAX {
+                continue;
+            }
             let entry = self
                 .entries
                 .entry(obs.view)
                 .or_insert_with(|| Tracked::from_stored(StoredOrchestrator::default()));
-            entry.role = Some(obs.role);
-            entry.project = Some(obs.project.clone());
-            update_phase(entry, obs.status.as_ref(), now, grace);
+            entry.identity = Some(Identity::of(obs.role, obs.project.clone()));
+            update_phase(entry, obs.status.as_ref(), now.mono, grace);
 
-            if !entry.pacing.is_active() || entry.in_flight {
+            if !entry.pacing.is_active() {
                 continue;
             }
-            if entry.retry_after.is_some_and(|until| now < until) {
+            let PassPhase::Ready { retry_after } = entry.phase else {
                 continue;
-            }
-            if entry.phase != PassPhase::Ready {
+            };
+            if retry_after.is_some_and(|until| now.mono < until) {
                 continue;
             }
             if !status_ready(obs.status.as_ref()) {
@@ -224,19 +275,23 @@ impl Pacer {
             let (Some(key), Some(harness)) = (obs.key, obs.harness) else {
                 continue;
             };
-            let kind = if !entry.brief_sent {
-                Some(PassKind::InitialBrief)
-            } else if entry.pacing.is_urgent()
-                || interval_elapsed(entry.last_pass, now, pass_interval)
-            {
-                Some(PassKind::Pass)
-            } else {
-                None
+            let kind = match entry.brief {
+                BriefState::Pending => Some(PassKind::InitialBrief),
+                BriefState::Sent { last_pass } => {
+                    if entry.pacing.is_urgent()
+                        || interval_elapsed(entry.last_pass_mono, last_pass, now, pass_interval)
+                    {
+                        Some(PassKind::Pass)
+                    } else {
+                        None
+                    }
+                }
             };
             let Some(kind) = kind else {
                 continue;
             };
-            entry.in_flight = true;
+            let was_urgent = entry.pacing.take_urgent();
+            entry.phase = PassPhase::InFlight { was_urgent };
             due.push(DuePass {
                 view: obs.view,
                 role: obs.role,
@@ -246,26 +301,31 @@ impl Pacer {
                 kind,
             });
         }
+        assert!(due.len() <= observed.len());
+        assert!(self.entries.len() <= VIEWS_MAX);
         due
     }
 
-    pub fn delivered(&mut self, view: ViewId, kind: PassKind, now: SystemTime, ok: bool) {
+    pub fn delivered(&mut self, view: ViewId, _kind: PassKind, now: TickTime, ok: bool) {
         let Some(entry) = self.entries.get_mut(&view) else {
             return;
         };
-        entry.in_flight = false;
+        let was_urgent = match entry.phase {
+            PassPhase::InFlight { was_urgent } => was_urgent,
+            PassPhase::Ready { .. } | PassPhase::Dispatched { .. } | PassPhase::Working => false,
+        };
         if ok {
-            if kind == PassKind::InitialBrief {
-                entry.brief_sent = true;
-            }
-            entry.last_pass = Some(now);
-            entry.phase = PassPhase::Dispatched { sent_at: now };
-            if let Pacing::Active { urgent } = &mut entry.pacing {
-                *urgent = false;
-            }
-            entry.retry_after = None;
+            entry.brief = BriefState::Sent {
+                last_pass: now.wall,
+            };
+            entry.last_pass_mono = Some(now.mono);
+            entry.phase = PassPhase::Dispatched { sent_at: now.mono };
         } else {
-            entry.retry_after = Some(now + RETRY_BACKOFF);
+            if was_urgent && let Pacing::Active { urgent } = &mut entry.pacing {
+                *urgent = true;
+            }
+            let retry_after = entry.pacing.is_active().then_some(now.mono + RETRY_BACKOFF);
+            entry.phase = PassPhase::Ready { retry_after };
         }
     }
 
@@ -276,6 +336,7 @@ impl Pacer {
 
     #[must_use]
     pub fn statuses(&self) -> BTreeMap<ViewId, PublicStatus> {
+        assert!(self.entries.len() <= VIEWS_MAX);
         self.entries
             .iter()
             .map(|(&view, entry)| (view, entry.as_public()))
@@ -284,6 +345,7 @@ impl Pacer {
 
     #[must_use]
     pub fn stored(&self) -> BTreeMap<ViewId, StoredOrchestrator> {
+        assert!(self.entries.len() <= VIEWS_MAX);
         self.entries
             .iter()
             .map(|(&view, entry)| (view, entry.as_stored()))
@@ -291,7 +353,8 @@ impl Pacer {
     }
 }
 
-fn is_early_wake_event(kind: Kind) -> bool {
+#[must_use]
+pub(crate) fn is_early_wake_event(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::FlowPaused | Kind::FlowLanded | Kind::FlowDone | Kind::FlowAborted
@@ -308,32 +371,40 @@ fn status_ready(status: Option<&AgentStatus>) -> bool {
 fn update_phase(
     entry: &mut Tracked,
     status: Option<&AgentStatus>,
-    now: SystemTime,
+    now_mono: Instant,
     grace: Duration,
 ) {
+    if matches!(entry.phase, PassPhase::InFlight { .. }) {
+        return;
+    }
     match status {
         Some(AgentStatus::Working) => {
             entry.phase = PassPhase::Working;
         }
         status if status_ready(status) => match entry.phase {
             PassPhase::Working => {
-                entry.phase = PassPhase::Ready;
+                entry.phase = PassPhase::Ready { retry_after: None };
             }
             PassPhase::Dispatched { sent_at } => {
-                if now.duration_since(sent_at).unwrap_or_default() >= grace {
-                    entry.phase = PassPhase::Ready;
+                if now_mono.saturating_duration_since(sent_at) >= grace {
+                    entry.phase = PassPhase::Ready { retry_after: None };
                 }
             }
-            PassPhase::Ready => {}
+            PassPhase::Ready { .. } | PassPhase::InFlight { .. } => {}
         },
         _ => {}
     }
 }
 
-fn interval_elapsed(last_pass: Option<SystemTime>, now: SystemTime, interval: Duration) -> bool {
-    match last_pass {
-        None => true,
-        Some(at) => now.duration_since(at).unwrap_or_default() >= interval,
+fn interval_elapsed(
+    last_pass_mono: Option<Instant>,
+    last_pass_wall: SystemTime,
+    now: TickTime,
+    interval: Duration,
+) -> bool {
+    match last_pass_mono {
+        Some(at) => now.mono.saturating_duration_since(at) >= interval,
+        None => now.wall.duration_since(last_pass_wall).unwrap_or_default() >= interval,
     }
 }
 
@@ -347,22 +418,37 @@ mod tests {
     use super::*;
 
     struct FakeClock {
-        now: SystemTime,
+        wall: SystemTime,
+        mono: Instant,
     }
 
     impl FakeClock {
         fn new(secs: u64) -> FakeClock {
             FakeClock {
-                now: UNIX_EPOCH + Duration::from_secs(secs),
+                wall: UNIX_EPOCH + Duration::from_secs(secs),
+                mono: Instant::now(),
             }
         }
 
         fn advance(&mut self, secs: u64) {
-            self.now += Duration::from_secs(secs);
+            let step = Duration::from_secs(secs);
+            self.wall += step;
+            self.mono += step;
         }
 
-        fn now(&self) -> SystemTime {
-            self.now
+        fn step_wall_back(&mut self, secs: u64) {
+            self.wall -= Duration::from_secs(secs);
+        }
+
+        fn now(&self) -> TickTime {
+            TickTime {
+                wall: self.wall,
+                mono: self.mono,
+            }
+        }
+
+        fn wall(&self) -> SystemTime {
+            self.wall
         }
     }
 
@@ -417,7 +503,7 @@ mod tests {
         let due = pacer.step(clock.now(), Duration::from_secs(interval_secs), &obs, true);
         for pass in due {
             let agent = agents.iter_mut().find(|a| a.view == pass.view).unwrap();
-            agent.receive(clock.now(), pass.kind);
+            agent.receive(clock.wall(), pass.kind);
             pacer.delivered(pass.view, pass.kind, clock.now(), true);
         }
     }
@@ -429,7 +515,7 @@ mod tests {
         let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
 
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
-        assert_eq!(agent.received, [(clock.now(), PassKind::InitialBrief)]);
+        assert_eq!(agent.received, [(clock.wall(), PassKind::InitialBrief)]);
 
         clock.advance(600);
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
@@ -443,7 +529,7 @@ mod tests {
         agent.finish_turn();
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
         assert_eq!(agent.received.len(), 2);
-        assert_eq!(agent.received[1], (clock.now(), PassKind::Pass));
+        assert_eq!(agent.received[1], (clock.wall(), PassKind::Pass));
 
         clock.advance(30);
         agent.finish_turn();
@@ -458,7 +544,7 @@ mod tests {
         clock.advance(1);
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
         assert_eq!(agent.received.len(), 3);
-        assert_eq!(agent.received[2], (clock.now(), PassKind::Pass));
+        assert_eq!(agent.received[2], (clock.wall(), PassKind::Pass));
     }
 
     #[test]
@@ -528,8 +614,8 @@ mod tests {
 
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
         agent.finish_turn();
-        assert!(pacer.stop(agent.view));
-        assert!(!pacer.stop(agent.view));
+        assert!(pacer.stop(agent.view, agent.role, agent.project.clone()));
+        assert!(!pacer.stop(agent.view, agent.role, agent.project.clone()));
 
         pacer.on_journal_event(&Noted::of(Kind::FlowPaused).project("lune"));
         clock.advance(1_200);
@@ -549,6 +635,109 @@ mod tests {
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
         assert_eq!(agent.received.len(), 2);
         assert_eq!(agent.received[1].1, PassKind::Pass);
+    }
+
+    #[test]
+    fn stop_on_unobserved_view_persists_stopped_state_and_blocks_first_tick() {
+        let clock = FakeClock::new(3_500);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(7, Role::ProjectOrchestrator, "lune");
+
+        assert!(pacer.stop(agent.view, agent.role, agent.project.clone()));
+        assert!(!pacer.stop(agent.view, agent.role, agent.project.clone()));
+
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert!(
+            agent.received.is_empty(),
+            "stopped view never sends brief on subsequent tick"
+        );
+    }
+
+    #[test]
+    fn journal_event_arriving_while_pass_in_flight_is_not_lost() {
+        let mut clock = FakeClock::new(5_000);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+
+        let obs = [agent.observed()];
+        let due = pacer.step(clock.now(), Duration::from_secs(600), &obs, true);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].kind, PassKind::InitialBrief);
+
+        pacer.on_journal_event(&Noted::of(Kind::FlowPaused).project("lune"));
+
+        agent.receive(clock.wall(), due[0].kind);
+        pacer.delivered(due[0].view, due[0].kind, clock.now(), true);
+
+        clock.advance(2);
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(agent.received.len(), 1, "waits while turn is still working");
+
+        clock.advance(3);
+        agent.finish_turn();
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(
+            agent.received.len(),
+            2,
+            "urgent event received while delivery was in flight triggers follow-up pass"
+        );
+    }
+
+    #[test]
+    fn failed_urgent_delivery_keeps_urgency_after_retry_backoff() {
+        let mut clock = FakeClock::new(6_000);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        agent.finish_turn();
+
+        pacer.on_journal_event(&Noted::of(Kind::FlowPaused).project("lune"));
+        clock.advance(15);
+        let obs = [agent.observed()];
+        let due = pacer.step(clock.now(), Duration::from_secs(600), &obs, true);
+        assert_eq!(due.len(), 1);
+        pacer.delivered(due[0].view, due[0].kind, clock.now(), false);
+
+        clock.advance(10);
+        assert!(
+            pacer
+                .step(
+                    clock.now(),
+                    Duration::from_secs(600),
+                    &[agent.observed()],
+                    true
+                )
+                .is_empty(),
+            "respects RETRY_BACKOFF"
+        );
+
+        clock.advance(5);
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(
+            agent.received.len(),
+            2,
+            "retries urgent pass after backoff without waiting full 600s"
+        );
+    }
+
+    #[test]
+    fn backward_wall_clock_jump_does_not_stall_in_session_pacing() {
+        let mut clock = FakeClock::new(10_000);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        agent.finish_turn();
+
+        clock.step_wall_back(3_600);
+        clock.advance(600);
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(
+            agent.received.len(),
+            2,
+            "monotonic clock still fires pass on interval despite backward wall jump"
+        );
     }
 
     #[test]

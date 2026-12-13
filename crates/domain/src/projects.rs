@@ -2105,6 +2105,9 @@ impl Projects {
             let many = format!("there are {VIEWS_MAX} views");
             return Err(format!("{many}, as many as are kept"));
         }
+        if let Some(role) = view.terminal().and_then(Terminal::role) {
+            self.role_allowed(project, None, role)?;
+        }
         let mut changed = self.clone();
         let _folder = changed.project(project)?.dir.try_at(&subfolder)?;
         if changed
@@ -2164,6 +2167,8 @@ impl Projects {
             .holding_terminal(terminal.view())
             .ok_or_else(|| unknown("terminal", terminal))?;
         let from = held_in.id();
+        let (from_project, _) = self.find(from).ok_or_else(|| unknown("worktree", from))?;
+        let from_project = from_project.id();
         let moved = moved.clone();
         let mut changed = self.clone();
         let destination = match to {
@@ -2180,6 +2185,21 @@ impl Projects {
                 }
             }
         };
+        let dest_project = match &destination {
+            Destination::Existing(to) => {
+                let (project, _) = changed.find(*to).ok_or_else(|| unknown("worktree", *to))?;
+                project.id()
+            }
+            Destination::Unmade(project, _) => *project,
+        };
+        if let Some(role) = moved.role() {
+            if dest_project != from_project {
+                return Err(format!(
+                    "orchestrator terminal {terminal} cannot move to another project"
+                ));
+            }
+            self.role_allowed(dest_project, Some(terminal.view()), role)?;
+        }
         let to = match destination {
             Destination::Existing(to) => {
                 if from == to {
@@ -2728,7 +2748,10 @@ impl Projects {
 
     #[must_use]
     pub fn home(&self, terminal: TerminalViewId, spot: &Spot) -> Option<MoveTo> {
-        let (from, _) = self.holding_terminal(terminal.view())?;
+        let (from, held) = self.holding_terminal(terminal.view())?;
+        if held.role().is_some() {
+            return None;
+        }
         match self.inside(spot) {
             Some((_, Within::Worktree(home))) if home != from.id => Some(MoveTo::Worktree(home)),
             Some((project, Within::Unmade(subfolder))) => Some(MoveTo::Made { project, subfolder }),
@@ -5917,5 +5940,113 @@ mod tests {
             .clone_target(&dir("/w/owned"), Some(&owned))
             .unwrap_err();
         assert!(holds_it.contains("/w/owned"), "{holds_it}");
+    }
+
+    #[test]
+    fn orchestrator_terminals_do_not_rehome_move_across_projects_or_revive_as_duplicates() {
+        let mut projects = Projects::default();
+        let first = clone(&mut projects, "/w/alpha", &["main", "feat"]);
+        let second = clone(&mut projects, "/w/beta", &["main"]);
+        let alpha_main = at(&projects, "/w/alpha/main").unwrap();
+        let alpha_feat = at(&projects, "/w/alpha/feat").unwrap();
+        let beta_main = at(&projects, "/w/beta/main").unwrap();
+        let screen = Size::of(80, 24).unwrap();
+
+        let alpha_orch = TerminalViewId::new(ViewId::of(201).unwrap());
+        let alpha_view = View::Terminal(
+            Terminal::new(alpha_orch, dir("/w/alpha/main"), Opens::Shell.runs())
+                .roled(Some(Role::ProjectOrchestrator)),
+        );
+        (projects, _) = change(
+            &projects,
+            Change::Open {
+                worktree: alpha_main,
+                view: alpha_view,
+                placed: Placed::Tab,
+                size: screen,
+            },
+        )
+        .unwrap();
+
+        let beta_orch = TerminalViewId::new(ViewId::of(202).unwrap());
+        let beta_view = View::Terminal(
+            Terminal::new(beta_orch, dir("/w/beta/main"), Opens::Shell.runs())
+                .roled(Some(Role::ProjectOrchestrator)),
+        );
+        (projects, _) = change(
+            &projects,
+            Change::Open {
+                worktree: beta_main,
+                view: beta_view,
+                placed: Placed::Tab,
+                size: screen,
+            },
+        )
+        .unwrap();
+
+        let beta_spot = Spot::in_clone(dir("/w/beta"), listing(&["main"]), Some(tree("main")));
+        assert_eq!(
+            projects.home(alpha_orch, &beta_spot),
+            None,
+            "orchestrator terminals stay pinned and never auto-rehome on cd"
+        );
+        let feat_spot = Spot::in_clone(
+            dir("/w/alpha"),
+            listing(&["main", "feat"]),
+            Some(tree("feat")),
+        );
+        assert_eq!(
+            projects.home(alpha_orch, &feat_spot),
+            None,
+            "orchestrator terminals do not rehome to another worktree either"
+        );
+
+        let cross_project = projects.moved(
+            alpha_orch,
+            MoveTo::Worktree(beta_main),
+            screen,
+            false,
+            counting(),
+        );
+        assert!(
+            cross_project
+                .unwrap_err()
+                .contains("cannot move to another project"),
+            "moving an orchestrator across projects returns Err instead of panicking"
+        );
+
+        let within_project = projects.moved(
+            alpha_orch,
+            MoveTo::Worktree(alpha_feat),
+            screen,
+            false,
+            counting(),
+        );
+        assert!(within_project.is_ok());
+
+        let dup_revive = projects.revive_worktree(
+            ReviveWorktree {
+                project: first,
+                listed: listing(&["main", "feat", "extra"]),
+                subfolder: tree("extra"),
+                name: None,
+                view: View::Terminal(
+                    Terminal::new(
+                        TerminalViewId::new(ViewId::of(203).unwrap()),
+                        dir("/w/alpha/extra"),
+                        Opens::Shell.runs(),
+                    )
+                    .roled(Some(Role::ProjectOrchestrator)),
+                ),
+            },
+            counting(),
+        );
+        assert!(
+            dup_revive
+                .unwrap_err()
+                .contains("already holds an orchestrator"),
+            "reviving a duplicate orchestrator returns Err instead of panicking"
+        );
+        assert_ne!(first, second);
     }
 }

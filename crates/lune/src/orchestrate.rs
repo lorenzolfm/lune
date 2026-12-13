@@ -170,7 +170,8 @@ fn target_label(target: &Target) -> &str {
 fn format_entry(entry: &OrchestratorEntry) -> String {
     let target = match Role::of_api(entry.role) {
         Ok(Some(Role::MainOrchestrator)) => "main",
-        _ => entry.project.as_deref().unwrap_or("unknown"),
+        Ok(Some(Role::ProjectOrchestrator)) => entry.project.as_deref().unwrap_or("unknown"),
+        Ok(None) | Err(_) => "unknown",
     };
     let pacing = if entry.pacing { "pacing" } else { "stopped" };
     let harness = entry
