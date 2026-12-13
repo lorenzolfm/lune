@@ -206,14 +206,13 @@ impl Unit {
             &in_format,
             "set voice processing input format",
         )?;
-        let max_frames = MAX_FRAMES;
-        // Advisory: CoreAudio HAL may own slice size; input_proc enforces MAX_FRAMES_HARD.
+        let advisory_max_frames = MAX_FRAMES;
         let _ = set_prop(
             self.raw,
             kAudioUnitProperty_MaximumFramesPerSlice,
             kAudioUnitScope_Global,
             OUTPUT_BUS,
-            &max_frames,
+            &advisory_max_frames,
             "set voice processing max frames",
         );
 
