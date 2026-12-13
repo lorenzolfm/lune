@@ -93,7 +93,11 @@ lune info
   unattended fix agent on your own PR or confirm and post comments on someone
   else's PR; use **Review => Past reviews…** (`r h`) to browse saved reviews,
   or **Review => Post comments** (`r c`) directly on a worktree whose branch
-  has an open PR.
+  has an open PR. On watched PRs of others, luned also runs automated follow-up
+  review cycles after author activity: it checks each thread you started
+  (`addressed`, `answered`, `ignored`, or `open`), drafts `/my-voice` replies or
+  an ACK, and sets `next_step` to `reply`, `ack`, or `nothing` in the `Findings`
+  view.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
@@ -213,6 +217,9 @@ tell them which:
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.
+- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view with live
+  agent states across machines, hardware gauges and sparklines, and jump
+  navigation to any view, worktree, or machine.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
   a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
   pull request's link goes straight to its worktree when the sidebar has one row

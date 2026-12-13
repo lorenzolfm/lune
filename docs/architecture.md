@@ -83,6 +83,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `lune` | `lune/` | The TUI and the CLI. `host.rs` runs the UI, `sidebar.rs` and `viewed.rs` draw it, `commands.rs` holds the subcommands. |
 | `luned` | `luned/` | The daemon, and the library lune links for its client, its folders and its helpers. |
 | `lune-mux` | `mux/` | The multiplexer: ptys (`pty.rs`), each terminal's screen through libghostty-vt (`screen.rs`), its foreground program (`front.rs`), and the server (`serve.rs`). |
+| `lune-diff` | `diff/` | Unified diff parsing, word-level emphasis, lexical syntax highlighting, unpadded split layouts with Bezier connector ribbons, and interactive diff viewer state. |
 | `lune-domain` | `domain/` | What projects, worktrees, views and layouts are, apart from any IO: how a change to them is checked, how they are kept as text, and the rows a client reads them into. |
 | `lune-protocol` | `protocol/` | The code generated from `proto/`, and what every side reads the same way: agent and program statuses, git's status, the ask box's turns, the limits on the wire. |
 | `lune-phone` | `phone/` | The phone's core: a luned client that keeps a model of the hosts it watches, called from Swift through UniFFI. |
