@@ -898,6 +898,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      attestations: write
     env:
       ATTIC_SYSTEM: ${{ matrix.system }}
       ATTIC_SCOPE: release
@@ -942,6 +943,41 @@ jobs:
 
       - name: Build the release package
         run: nix build -L ".#packages.${{ matrix.system }}.luned"
+
+      - name: Compute release binary checksums
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          export LC_ALL=C
+          out="$PWD/SHA256SUMS-${SYSTEM}.txt"
+          cd result/bin
+          bins=(*)
+          if (( ${#bins[@]} == 0 )); then
+            echo "No binaries found in result/bin" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -- "${bins[@]}" >"$out"
+          else
+            shasum -a 256 -- "${bins[@]}" >"$out"
+          fi
+
+      - name: actions/attest-build-provenance v4.2.2
+        if: github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            result/bin/*
+            SHA256SUMS-${{ matrix.system }}.txt
+
+      - name: actions/upload-artifact v7, release binary checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: luned-checksums-${{ matrix.system }}
+          path: SHA256SUMS-${{ matrix.system }}.txt
+          if-no-files-found: error
 
       - name: Export missing release and main daemon caches
         id: export-caches
