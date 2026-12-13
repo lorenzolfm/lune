@@ -54,6 +54,7 @@ use crate::sidebar::{
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
 use crate::sweep::Join;
+use crate::talk;
 use crate::viewed::Placing;
 
 pub const ALL_KEYS: char = '?';
@@ -1848,6 +1849,7 @@ impl Chain {
             | Offer::DiffPanel(_)
             | Offer::Dashboard(_)
             | Offer::Section(_)
+            | Offer::Talk(_)
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -2209,6 +2211,7 @@ enum Offer<'t> {
     DiffPanel(WorktreeId),
     Dashboard(Option<WorktreeId>),
     Section(Showing),
+    Talk(talk::Asked),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2912,6 +2915,8 @@ impl Context {
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
+            Action::TalkOpen => Offer::Talk(talk::Asked::Open),
+            Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3517,6 +3522,7 @@ pub enum Done {
         worktree: Option<WorktreeId>,
     },
     Section(Showing),
+    Talk(talk::Asked),
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -4050,6 +4056,7 @@ impl InteractiveMenu {
                 worktree,
             }),
             Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
+            Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
@@ -7095,10 +7102,10 @@ mod tests {
     }
 
     #[test]
-    fn the_first_group_has_all_seventeen_domains_and_backspace_goes_back_to_it() {
+    fn the_first_group_has_all_eighteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
-            text(&menu.lines(31, 19, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 20, SpinnerFrame::REST).0),
             [
                 "─ lune ──────────── lune/main ─",
                 " t  Terminal ▸",
@@ -7107,6 +7114,7 @@ mod tests {
                 " s  Ship ▸",
                 " r  Review ▸",
                 " a  Ask",
+                " k  Talk ▸",
                 " i  Issue ▸",
                 " c  Agent ▸",
                 " b  Brief ▸",
@@ -9151,7 +9159,6 @@ mod tests {
         assert_eq!(
             floated(drawing(&menu), 50, 21),
             [
-                "z".repeat(50),
                 format!("{}╭─ lune ───── lune/main ─╮", "z".repeat(24)),
                 boxed(" t  Terminal ▸"),
                 boxed(" w  Worktree ▸"),
@@ -9159,6 +9166,7 @@ mod tests {
                 boxed(" s  Ship ▸"),
                 boxed(" r  Review ▸"),
                 boxed(" a  Ask"),
+                boxed(" k  Talk ▸"),
                 boxed(" i  Issue ▸"),
                 boxed(" c  Agent ▸"),
                 boxed(" b  Brief ▸"),

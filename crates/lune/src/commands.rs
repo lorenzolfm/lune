@@ -426,6 +426,31 @@ pub enum Command {
         stop: bool,
     },
     #[command(
+        about = "Say when the user last had a brief in lune's Talk view, its Claude Code \
+                 session, and its folder, which lune keeps under its state directory"
+    )]
+    Talk {
+        #[arg(
+            long,
+            conflicts_with_all = ["open", "new"],
+            help = "Keep now as the time of the last brief, and say it"
+        )]
+        briefed: bool,
+        #[arg(
+            long,
+            conflicts_with = "new",
+            help = "Open the Talk view, resuming its session, and take the lune on this \
+                    terminal there. luned is reached, and exits 5 where none runs"
+        )]
+        open: bool,
+        #[arg(
+            long,
+            help = "Open the Talk view on a fresh session, seeded with the last, and close the \
+                    view of the last"
+        )]
+        new: bool,
+    },
+    #[command(
         about = "Inspect program resume rules and per-terminal OSC 7577 resume records, or \
                  reload resume settings from config.toml. Without `--rules`, asks luned and \
                  exits 5 where none runs"
@@ -518,6 +543,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
         Command::Say { text, now, stop } => say(text.as_deref(), *now, *stop, folder),
+        Command::Talk { briefed, open, new } => {
+            let said = match (*briefed, *open, *new) {
+                (true, _, _) => crate::talk::Said::Briefed,
+                (false, true, _) => crate::talk::Said::Opened(crate::talk::Asked::Open),
+                (false, false, true) => crate::talk::Said::Opened(crate::talk::Asked::Fresh),
+                (false, false, false) => crate::talk::Said::Last,
+            };
+            crate::talk::run(said, folder)
+        }
         Command::Resume {
             rules,
             reload,

@@ -112,6 +112,9 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 
 `skills/lune/SKILL.md` is built into luned, as what an agent in lune's ask box
 reads about the `lune` commands.
+`skills/lune-talk/SKILL.md` is built into lune, which writes it, with the lune
+skill, into the Talk folder under its state directory (`talk.rs`), for the
+Claude Code session of the Talk view to load.
 
 ## Inside luned
 

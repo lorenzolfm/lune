@@ -212,6 +212,7 @@
             ./crates
             ./proto
             ./skills/lune/SKILL.md
+            ./skills/lune-talk/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];
