@@ -107,10 +107,9 @@ const NUDGE_BYTES_MAX: usize = REASON_BYTES_MAX + 256;
 
 const TAKEN_OVER_FAILED_ADVICE: &str = "resume once you finish, or retry to start over";
 
-const CONTINUE_REBASE_PROMPT: &str = "Your previous run stopped before it finished. Continue \
-    resolving the rebase conflicts in this worktree, run local tests and checks to \
-    verify, and complete the rebase with `git rebase --continue`. Leave the working tree clean \
-    and do not push.";
+const CONTINUE_REBASE_PROMPT: &str = "Continue resolving the rebase conflicts in this \
+    worktree, run local tests and checks to verify, and complete the rebase with \
+    `git rebase --continue`. Leave the working tree clean and do not push.";
 
 const CONTINUE_FIX_CHECKS_PROMPT: &str = "Continue fixing the failing CI checks in this \
     worktree, verify locally with tests and linters, commit your changes cleanly, and push to \
@@ -2946,6 +2945,8 @@ pub enum RebaseResume {
     ContinueRebase {
         onto: String,
         step: ContinuingStep,
+        #[serde(default = "Nudge::rebase_stopped_unsaid")]
+        nudge: Nudge,
     },
     PushRebase {
         #[serde(with = "git_oid")]
@@ -2960,7 +2961,7 @@ impl RebaseResume {
             RebaseResume::ResolveRebase { onto, step } => {
                 step.paused_resolve_rebase(reason, detail, onto)
             }
-            RebaseResume::ContinueRebase { onto, step } => {
+            RebaseResume::ContinueRebase { onto, step, .. } => {
                 PauseState::continuing(reason, detail, step, PauseContinuation::Rebase { onto })
             }
             RebaseResume::PushRebase { expected_head } => {
@@ -3127,11 +3128,10 @@ impl Heals {
         !self.went_quiet && !self.no_pull_request
     }
 
-    fn take(&mut self, nudge: &Nudge) -> bool {
-        let used = match nudge {
-            Nudge::WentQuiet => &mut self.went_quiet,
-            Nudge::NoPullRequest => &mut self.no_pull_request,
-            Nudge::Stopped(_) => unreachable!("only a quiet step or a missing PR heals itself"),
+    fn take(&mut self, heal: Heal) -> bool {
+        let used = match heal {
+            Heal::WentQuiet => &mut self.went_quiet,
+            Heal::NoPullRequest => &mut self.no_pull_request,
         };
         let free = !*used;
         *used = true;
@@ -3148,7 +3148,22 @@ struct Resumed {
     at_secs: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heal {
+    WentQuiet,
+    NoPullRequest,
+}
+
+impl Heal {
+    fn nudge(self) -> Nudge {
+        match self {
+            Heal::WentQuiet => Nudge::WentQuiet,
+            Heal::NoPullRequest => Nudge::NoPullRequest,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Nudge {
     WentQuiet,
     NoPullRequest,
@@ -3156,6 +3171,21 @@ pub enum Nudge {
 }
 
 impl Nudge {
+    fn rebase_stopped_unsaid() -> Nudge {
+        Nudge::Stopped("the rebase step ended before it finished".to_owned())
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Nudge::WentQuiet | Nudge::NoPullRequest => Ok(()),
+            Nudge::Stopped(why) if why.len() <= REASON_BYTES_MAX => Ok(()),
+            Nudge::Stopped(why) => Err(format!(
+                "a nudge says why a run stopped in at most {REASON_BYTES_MAX} bytes, not {}",
+                why.len()
+            )),
+        }
+    }
+
     #[must_use]
     pub fn lead(&self) -> String {
         let lead = match self {
@@ -3925,6 +3955,7 @@ impl PauseState {
     }
 
     fn on_take_over_opened(&mut self, confirmed: TakeOverConfirmed, landing: bool) {
+        self.repeated = false;
         let body = std::mem::replace(
             &mut self.body,
             PauseBody::Stopped {
@@ -5924,9 +5955,13 @@ impl FlowRun {
                 Ok(())
             }
             LandState::WaitingTurn { resumes, .. } => match resumes {
-                RebaseResume::ResolveRebase { onto, .. }
-                | RebaseResume::ContinueRebase { onto, .. } => {
+                RebaseResume::ResolveRebase { onto, .. } => {
                     validate_onto(onto)?;
+                    self.validate_rebase_attempted()
+                }
+                RebaseResume::ContinueRebase { onto, nudge, .. } => {
+                    validate_onto(onto)?;
+                    nudge.validate()?;
                     self.validate_rebase_attempted()
                 }
                 RebaseResume::Rebase | RebaseResume::PushRebase { .. } => {
@@ -6466,9 +6501,10 @@ impl FlowRun {
             paused.reason,
             PauseReason::UserPaused | PauseReason::DaemonRestarted
         );
+        let heals_itself = paused.reason.watches_github();
         let same = paused.reason == resumed.reason && paused.detail() == resumed.detail.as_deref();
         let soon = now_secs.saturating_sub(resumed.at_secs) <= REPEAT_WINDOW_SECS;
-        if !(unbidden && same && soon) {
+        if !(unbidden && !heals_itself && same && soon) {
             return;
         }
         let mut paused = paused.clone();
@@ -7049,8 +7085,12 @@ impl FlowRun {
                     let paused = if reason == PauseReason::StepFailed
                         && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
-                        if went_quiet && self.heals_once(&Nudge::WentQuiet, &detail, effects) {
-                            self.continue_stage(continuing.session_id, Nudge::WentQuiet, effects);
+                        if went_quiet && self.heals_once(Heal::WentQuiet, &detail, effects) {
+                            self.continue_stage(
+                                continuing.session_id,
+                                Heal::WentQuiet.nudge(),
+                                effects,
+                            );
                             return;
                         }
                         PauseState::continuing(
@@ -7087,11 +7127,12 @@ impl FlowRun {
                     let paused = if reason == PauseReason::StepFailed
                         && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
-                        if went_quiet && self.heals_once(&Nudge::WentQuiet, &detail, effects) {
+                        if went_quiet && self.heals_once(Heal::WentQuiet, &detail, effects) {
                             self.start_rebase_resume(
                                 RebaseResume::ContinueRebase {
                                     onto,
                                     step: continuing,
+                                    nudge: Heal::WentQuiet.nudge(),
                                 },
                                 turn,
                                 effects,
@@ -7140,11 +7181,11 @@ impl FlowRun {
                     let paused = if reason == PauseReason::StepFailed
                         && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
-                        if went_quiet && self.heals_once(&Nudge::WentQuiet, &detail, effects) {
+                        if went_quiet && self.heals_once(Heal::WentQuiet, &detail, effects) {
                             self.continue_fix_checks(
                                 expected_head,
                                 continuing,
-                                &Nudge::WentQuiet,
+                                &Heal::WentQuiet.nudge(),
                                 effects,
                             );
                             return;
@@ -7211,8 +7252,12 @@ impl FlowRun {
                 if self.mode == FlowMode::Unattended
                     && let Some(continuing) = step.clone().into_continuing()
                 {
-                    if self.heals_once(&Nudge::NoPullRequest, &detail, effects) {
-                        self.continue_stage(continuing.session_id, Nudge::NoPullRequest, effects);
+                    if self.heals_once(Heal::NoPullRequest, &detail, effects) {
+                        self.continue_stage(
+                            continuing.session_id,
+                            Heal::NoPullRequest.nudge(),
+                            effects,
+                        );
                         return;
                     }
                     let paused = PauseState::continuing(
@@ -8290,7 +8335,7 @@ impl FlowRun {
                     onto,
                 });
             }
-            RebaseResume::ContinueRebase { onto, step } => {
+            RebaseResume::ContinueRebase { onto, step, nudge } => {
                 assert!(
                     self.rebase_attempts >= 1,
                     "a rebase pause counted its attempt"
@@ -8307,7 +8352,7 @@ impl FlowRun {
                     worktree: self.worktree,
                     view_name: view_label.as_str().to_owned(),
                     harness: self.harness,
-                    prompt: CONTINUE_REBASE_PROMPT.to_owned(),
+                    prompt: format!("{} {CONTINUE_REBASE_PROMPT}", nudge.lead()),
                     limits: self.policy.step_limits(),
                     resume_session: Some(session_id),
                     replaces: None,
@@ -8425,8 +8470,8 @@ impl FlowRun {
         });
     }
 
-    fn heals_once(&mut self, nudge: &Nudge, detail: &str, effects: &mut Vec<FlowEffect>) -> bool {
-        if !self.heals.take(nudge) {
+    fn heals_once(&mut self, heal: Heal, detail: &str, effects: &mut Vec<FlowEffect>) -> bool {
+        if !self.heals.take(heal) {
             return false;
         }
         effects.push(FlowEffect::Alert {
@@ -8462,7 +8507,7 @@ impl FlowRun {
                     }
                     PauseContinuation::Rebase { onto } => {
                         self.resume_rebase_with_turn(
-                            RebaseResume::ContinueRebase { onto, step },
+                            RebaseResume::ContinueRebase { onto, step, nudge },
                             now_secs,
                             turn_access,
                             effects,
@@ -11425,6 +11470,142 @@ mod tests {
             run.summary().status.pause_reason(),
             Some(PauseReason::StepFailed),
             "a resumed step has spent its one nudge"
+        );
+    }
+
+    #[test]
+    fn a_rebase_step_that_goes_quiet_is_nudged_and_a_resumed_one_hears_why_it_stopped() {
+        let mut run = resolving_rebase();
+        run.handle(FlowEvent::SessionCaptured {
+            view: view(90),
+            session_id: "sess-rebase".to_owned(),
+        });
+        let healed = run.handle(FlowEvent::TerminalExited {
+            view: view(90),
+            exit: TerminalExit::Code(1),
+            failure: Some(StepFailure::Idle {
+                limit_secs: NonZeroU64::new(60).unwrap(),
+            }),
+        });
+        let [
+            FlowEffect::Alert { urgent: false, .. },
+            FlowEffect::OpenUnattendedHelper {
+                prompt,
+                resume_session: Some(resumed),
+                ..
+            },
+        ] = healed.as_slice()
+        else {
+            panic!("the first idle-out resumes the rebase session: {healed:?}");
+        };
+        assert_eq!(resumed.as_str(), "sess-rebase");
+        assert_eq!(
+            *prompt,
+            format!("{} {CONTINUE_REBASE_PROMPT}", Nudge::WentQuiet.lead())
+        );
+
+        run.handle(FlowEvent::ViewOpened { view: view(91) });
+        run.handle(FlowEvent::TerminalExited {
+            view: view(91),
+            exit: TerminalExit::Code(1),
+            failure: Some(StepFailure::Said(StepSaid::folded("claude exited"))),
+        });
+        assert_eq!(
+            run.summary().status.pause_reason(),
+            Some(PauseReason::StepFailed)
+        );
+        let resumed = run.control(FlowControl::Resume).unwrap();
+        let [FlowEffect::OpenUnattendedHelper { prompt, .. }] = resumed.as_slice() else {
+            panic!("resume continues the rebase session: {resumed:?}");
+        };
+        assert!(
+            prompt.starts_with("Your previous run stopped: rebase 1 failed: claude exited."),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_queued_rebase_continuation_saved_without_a_nudge_loads_and_a_long_one_does_not() {
+        let step = ContinuingStep {
+            view: None,
+            view_name: "rebase 1".to_owned(),
+            session_id: session("sess-rebase"),
+        };
+        let mut saved = serde_json::to_value(RebaseResume::ContinueRebase {
+            onto: "refs/remotes/origin/main".to_owned(),
+            step,
+            nudge: Nudge::WentQuiet,
+        })
+        .unwrap();
+        saved["ContinueRebase"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nudge");
+        let RebaseResume::ContinueRebase { nudge, .. } =
+            serde_json::from_value::<RebaseResume>(saved).unwrap()
+        else {
+            panic!("a continuation loads as a continuation");
+        };
+        assert_eq!(nudge, Nudge::rebase_stopped_unsaid());
+        assert_eq!(nudge.validate(), Ok(()));
+        assert!(
+            Nudge::Stopped("x".repeat(REASON_BYTES_MAX + 1))
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_resumed_github_wait_that_pauses_again_still_offers_resume_and_watches() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let review = MergeStateStatus::Blocked(Blocker::ReviewRequired);
+        polled(&mut registry, 1, green('a', review), 1100);
+        resumed_to_merge(&mut registry, 1, 1110);
+        polled(&mut registry, 1, green('a', review), 1140);
+        let run = registry.get(wt(1)).unwrap();
+        let FlowPhase::Paused(paused) = &run.phase else {
+            panic!("the PR is still blocked: {:?}", run.phase);
+        };
+        assert_eq!(paused.reason(), PauseReason::PullRequestBlocked);
+        assert!(!paused.is_repeated(), "a GitHub wait heals itself");
+        assert!(run.waits_on_github());
+        assert_eq!(
+            registry.summary(wt(1)).unwrap().controls.first(),
+            Some(&FlowControl::Resume)
+        );
+    }
+
+    #[test]
+    fn taking_over_a_repeated_pause_offers_resume_once_the_user_finishes() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut registry, 1, 1100);
+        resumed_to_merge(&mut registry, 1, 1110);
+        merge_attempted(&mut registry, 1, 1140);
+        assert!(
+            !registry
+                .summary(wt(1))
+                .unwrap()
+                .controls
+                .contains(&FlowControl::Resume)
+        );
+
+        registry
+            .control(wt(1), FlowControl::TakeOver, 1150)
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+            1151,
+        );
+        let summary = registry.summary(wt(1)).unwrap();
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+        assert!(
+            summary
+                .detail
+                .unwrap()
+                .contains("run `gh auth refresh -s workflow`, then resume")
         );
     }
 
