@@ -601,52 +601,6 @@ impl Laid {
         Ok(laid)
     }
 
-    pub fn read_tabbed(
-        preorder: Vec<Preordered<View>>,
-        last: Option<ViewId>,
-    ) -> Result<Laid, String> {
-        if preorder.is_empty() {
-            return Err("a layout holds no view, and so is kept as no layout".to_owned());
-        }
-        let tree = Tree::of_preorder(preorder)?;
-        let views = tree.views();
-        let active = match last {
-            None => 0,
-            Some(last) => views
-                .iter()
-                .position(|view| *view == last)
-                .ok_or_else(|| format!("the layout holds no view {last} to focus"))?,
-        };
-        let tabs = tree
-            .leaves()
-            .map(|view| KeptTab {
-                focus: Focus::Last(view.id()),
-                preorder: vec![Preordered::View(view.clone())],
-            })
-            .collect();
-        let laid = Laid::read(tabs, active)?;
-        assert_eq!(
-            laid.tabs.len(),
-            views.len(),
-            "a tabbed layout keeps a tab per view"
-        );
-        Ok(laid)
-    }
-
-    pub fn read_paned(
-        preorder: Vec<Preordered<View>>,
-        focus: Option<Focus>,
-    ) -> Result<Laid, String> {
-        let Some(first) = preorder.iter().find_map(|node| match node {
-            Preordered::View(view) => Some(view.id()),
-            Preordered::Split { .. } => None,
-        }) else {
-            return Err("a layout holds no view, and so is kept as no layout".to_owned());
-        };
-        let focus = focus.unwrap_or(Focus::Last(first));
-        Laid::read(vec![KeptTab { preorder, focus }], 0)
-    }
-
     fn assert_held(&self) {
         assert!(!self.tabs.is_empty(), "a layout holds a tab");
         assert!(
@@ -660,31 +614,6 @@ impl Laid {
                 "a tab of one view shows it whole already"
             );
         }
-    }
-
-    pub fn joined(&self, other: &Laid) -> Result<Laid, String> {
-        let tabs: Vec<Tab> = self.tabs.iter().chain(&other.tabs).cloned().collect();
-        let both = self.len() + other.len();
-        if both > LAYOUT_VIEWS_MAX {
-            let most = LAYOUT_VIEWS_MAX;
-            return Err(format!("the layouts joined hold over {most} views"));
-        }
-        let joined = Laid {
-            tabs,
-            active: self.active,
-        };
-        joined.assert_held();
-        assert_eq!(
-            joined.len(),
-            both,
-            "a joined layout holds both layouts' views"
-        );
-        assert_eq!(
-            joined.last_focus(),
-            self.last_focus(),
-            "a joined layout keeps the focus of the first"
-        );
-        Ok(joined)
     }
 
     #[must_use]
@@ -1250,14 +1179,6 @@ impl Layout {
     #[must_use]
     pub fn of(laid: Option<Laid>) -> Layout {
         Layout(laid)
-    }
-
-    pub fn joined(self, other: Layout) -> Result<Layout, String> {
-        match (self.0, other.0) {
-            (Some(one), Some(other)) => one.joined(&other).map(|laid| Layout(Some(laid))),
-            (Some(one), None) => Ok(Layout(Some(one))),
-            (None, other) => Ok(Layout(other)),
-        }
     }
 
     #[must_use]

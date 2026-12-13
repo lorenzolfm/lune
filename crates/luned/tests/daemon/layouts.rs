@@ -354,12 +354,7 @@ fn tabs_of(laid: &Laid) -> Vec<Vec<u64>> {
 
 fn kept_grouped(owned: &Owned, worktree: u64) -> Option<Grouped> {
     let persisted = fs::read_to_string(kept(&owned.host)).ok()?;
-    let parsed = lune_domain::projects::parse(
-        &persisted,
-        &mut |_| unreachable!("current projects file needs no migration"),
-        &mut || unreachable!("current projects file needs no new ids"),
-    )
-    .ok()?;
+    let parsed = lune_domain::projects::parse(&persisted).ok()?;
     let (_, held) = parsed.projects.find(WorktreeId::of(worktree)?)?;
     held.layout().grouped()
 }
@@ -4667,12 +4662,7 @@ fn revive_view_persists_its_one_view_when_reopening_an_empty_plain_folder() {
 
     let projects_file = owned.host.home.path().join(".local/state/lune/projects");
     let persisted = fs::read_to_string(&projects_file).unwrap();
-    let parsed = lune_domain::projects::parse(
-        &persisted,
-        &mut |_| unreachable!("current projects file needs no migration"),
-        &mut || unreachable!("current projects file needs no new ids"),
-    )
-    .unwrap();
+    let parsed = lune_domain::projects::parse(&persisted).unwrap();
     let (_, persisted_worktree) = parsed
         .projects
         .find(WorktreeId::of(worktree).unwrap())
