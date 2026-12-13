@@ -1,0 +1,1119 @@
+use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use lune_domain::agent::Harness;
+use lune_domain::flows::{FlowStatus, PauseReason, StepAt};
+use lune_domain::projects::{ViewId, WorktreeId};
+use lune_protocol::telemetry::{AgentUsage, TelemetryText, UsageWindow, UsedPermille};
+use luned::hardware::Use;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+
+use crate::hardware;
+use crate::machines::Machine;
+use crate::moonlight;
+
+use super::model::{
+    AgentLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach, ReviewLine,
+    Spot,
+};
+use super::plots::{
+    Pace, meter_colour, pace_of, parse_window_duration, quota_colour, quota_meter, spark, spark_3m,
+};
+use super::{Board, DashboardAction, DashboardPane, Jump, Section, State, Work};
+
+fn wall() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_hours(500_000)
+}
+
+fn permille(value: u16) -> UsedPermille {
+    UsedPermille::try_new(value).unwrap()
+}
+
+fn step(number: u32, total: u32) -> StepAt {
+    StepAt::of(number, total).unwrap()
+}
+
+fn place(project: &str, worktree: &str) -> Place {
+    Place {
+        project: project.to_owned(),
+        worktree: worktree.to_owned(),
+        flow: None,
+    }
+}
+
+fn remote(name: &str) -> Machine {
+    Machine::Remote(name.parse().unwrap())
+}
+
+fn view_jump(on: Machine, worktree: u64, view: u64) -> Jump {
+    Jump::View {
+        on,
+        worktree: WorktreeId::of(worktree).unwrap(),
+        view: ViewId::of(view).unwrap(),
+    }
+}
+
+fn wt_jump(on: Machine, worktree: u64) -> Jump {
+    Jump::Worktree {
+        on,
+        worktree: WorktreeId::of(worktree).unwrap(),
+    }
+}
+
+fn usage_windows(cost_micro_usd: Option<u64>, windows: Vec<(&str, u16, u64)>) -> AgentUsage {
+    let windows = windows
+        .into_iter()
+        .map(|(label, used, left_secs)| UsageWindow {
+            label: TelemetryText::parse(label).unwrap(),
+            used_permille: permille(used),
+            resets_at: Some(wall() + Duration::from_secs(left_secs)),
+        })
+        .collect();
+    AgentUsage::new(windows, cost_micro_usd).unwrap()
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn screen_buffer(pane: &mut DashboardPane, width: u16, height: u16, focused: bool) -> Buffer {
+    let area = Rect::new(0, 0, width, height);
+    let mut buffer = Buffer::empty(area);
+    pane.draw(&mut buffer, area, focused);
+    buffer
+}
+
+fn screen(pane: &mut DashboardPane, width: u16, height: u16) -> Vec<String> {
+    let buffer = screen_buffer(pane, width, height, true);
+    (0..height)
+        .map(|y| {
+            let row: String = (0..width)
+                .map(|x| buffer[(x, y)].symbol().to_owned())
+                .collect();
+            row.trim_end().to_owned()
+        })
+        .collect()
+}
+
+fn mock_fixture() -> Board {
+    let now = wall();
+    let mac = remote("mac");
+    let homelab = remote("homelab");
+
+    let claude_usage = usage_windows(
+        Some(4_900_000),
+        vec![
+            ("5h", 780, 3600 + 52 * 60),
+            ("7d", 310, 4 * 86_400 + 6 * 3600),
+        ],
+    );
+    let codex_usage = usage_windows(Some(3_100_000), vec![("5h", 120, 3 * 3600 + 10 * 60)]);
+
+    let make_agent = |name: &str,
+                      proj: &str,
+                      wt: &str,
+                      on: Machine,
+                      wt_id: u64,
+                      view_id: u64,
+                      harness: Harness,
+                      state: State,
+                      reason: Option<&str>,
+                      age_secs: u64,
+                      ctx: u16,
+                      cost: Cost,
+                      usage: Option<AgentUsage>| AgentLine {
+        name: name.to_owned(),
+        spot: Some(Spot {
+            place: place(proj, wt),
+            jump: view_jump(on, wt_id, view_id),
+        }),
+        harness: Some(harness),
+        state,
+        reason: reason.map(str::to_owned),
+        since: Some(now - Duration::from_secs(age_secs)),
+        context: Some(permille(ctx)),
+        cost,
+        usage,
+    };
+
+    let nixos_work = MachineWork {
+        on: Machine::Local,
+        name: "nixos".to_owned(),
+        reach: Reach::Here,
+        agents: vec![
+            make_agent(
+                "fix-auth-race",
+                "lune",
+                "issue-1188",
+                Machine::Local,
+                10,
+                11,
+                Harness::ClaudeCode,
+                State::Blocked,
+                Some("asks permission"),
+                12 * 60,
+                400,
+                Cost::Reported(4_900_000),
+                Some(claude_usage.clone()),
+            ),
+            make_agent(
+                "builder-1203",
+                "lune",
+                "issue-1203",
+                Machine::Local,
+                12,
+                13,
+                Harness::ClaudeCode,
+                State::Working,
+                None,
+                18 * 60,
+                520,
+                Cost::Reported(4_900_000),
+                Some(claude_usage),
+            ),
+            make_agent(
+                "implement-typo",
+                "docs",
+                "typo",
+                Machine::Local,
+                14,
+                15,
+                Harness::ClaudeCode,
+                State::Working,
+                None,
+                2 * 60,
+                90,
+                Cost::Reported(1_300_000),
+                None,
+            ),
+            make_agent(
+                "review-1180",
+                "lune",
+                "issue-1180",
+                Machine::Local,
+                16,
+                17,
+                Harness::ClaudeCode,
+                State::Idle,
+                None,
+                2 * 3600,
+                380,
+                Cost::Unreported,
+                None,
+            ),
+            make_agent(
+                "talk",
+                "lune",
+                "main",
+                Machine::Local,
+                18,
+                19,
+                Harness::ClaudeCode,
+                State::Idle,
+                None,
+                5 * 3600,
+                120,
+                Cost::Unreported,
+                None,
+            ),
+            make_agent(
+                "spike-tui",
+                "lune",
+                "spike",
+                Machine::Local,
+                20,
+                21,
+                Harness::ClaudeCode,
+                State::Idle,
+                None,
+                86_400,
+                610,
+                Cost::Reported(0),
+                None,
+            ),
+        ],
+        flows: vec![
+            FlowLine {
+                name: "ship".to_owned(),
+                place: place("lune", "issue-1203"),
+                step: step(2, 3),
+                stage: "review".to_owned(),
+                badge: "running".to_owned(),
+                status: FlowStatus::Running,
+                detail: None,
+                since: Some(now - Duration::from_mins(18)),
+                jump: view_jump(Machine::Local, 12, 13),
+            },
+            FlowLine {
+                name: "ship".to_owned(),
+                place: place("docs", "typo"),
+                step: step(1, 3),
+                stage: "implement".to_owned(),
+                badge: "running".to_owned(),
+                status: FlowStatus::Running,
+                detail: None,
+                since: Some(now - Duration::from_mins(2)),
+                jump: view_jump(Machine::Local, 14, 15),
+            },
+        ],
+        pulls: vec![
+            PullLine {
+                number: "#1207".to_owned(),
+                spot: Some(Spot {
+                    place: place("lune", "issue-1199"),
+                    jump: wt_jump(Machine::Local, 30),
+                }),
+                draft: false,
+                conflicting: false,
+                checks: Checks {
+                    pending: 0,
+                    failed: 2,
+                    passed: 12,
+                },
+            },
+            PullLine {
+                number: "#1204".to_owned(),
+                spot: Some(Spot {
+                    place: place("lune", "issue-1203"),
+                    jump: wt_jump(Machine::Local, 12),
+                }),
+                draft: false,
+                conflicting: false,
+                checks: Checks {
+                    pending: 0,
+                    failed: 0,
+                    passed: 14,
+                },
+            },
+            PullLine {
+                number: "#1209".to_owned(),
+                spot: Some(Spot {
+                    place: place("docs", "typo"),
+                    jump: wt_jump(Machine::Local, 14),
+                }),
+                draft: true,
+                conflicting: false,
+                checks: Checks::default(),
+            },
+            PullLine {
+                number: "#1210".to_owned(),
+                spot: Some(Spot {
+                    place: place("lune", "issue-1211"),
+                    jump: wt_jump(Machine::Local, 31),
+                }),
+                draft: false,
+                conflicting: false,
+                checks: Checks::default(),
+            },
+        ],
+        reviews: Vec::new(),
+    };
+
+    let mac_work = MachineWork {
+        on: mac.clone(),
+        name: "mac".to_owned(),
+        reach: Reach::Reached,
+        agents: vec![
+            make_agent(
+                "land-1195",
+                "lune",
+                "issue-1195",
+                mac.clone(),
+                40,
+                41,
+                Harness::ClaudeCode,
+                State::Working,
+                None,
+                6 * 60,
+                210,
+                Cost::Reported(0),
+                None,
+            ),
+            make_agent(
+                "ci-runner",
+                "garimpo",
+                "runner",
+                mac.clone(),
+                42,
+                43,
+                Harness::Codex,
+                State::Working,
+                None,
+                31 * 60,
+                830,
+                Cost::Reported(3_100_000),
+                Some(codex_usage),
+            ),
+        ],
+        flows: vec![
+            FlowLine {
+                name: "ship".to_owned(),
+                place: place("lune", "issue-1201"),
+                step: step(2, 3),
+                stage: "review".to_owned(),
+                badge: "paused".to_owned(),
+                status: FlowStatus::Paused {
+                    reason: PauseReason::StepFailed,
+                    taken_over: false,
+                    notice_dismissed: false,
+                },
+                detail: Some("the step failed".to_owned()),
+                since: Some(now - Duration::from_mins(40)),
+                jump: wt_jump(mac.clone(), 44),
+            },
+            FlowLine {
+                name: "ship".to_owned(),
+                place: place("lune", "issue-1195"),
+                step: step(3, 3),
+                stage: "land".to_owned(),
+                badge: "running".to_owned(),
+                status: FlowStatus::Running,
+                detail: None,
+                since: Some(now - Duration::from_mins(6)),
+                jump: view_jump(mac.clone(), 40, 41),
+            },
+        ],
+        pulls: vec![
+            PullLine {
+                number: "#1206".to_owned(),
+                spot: Some(Spot {
+                    place: place("lune", "issue-1195"),
+                    jump: wt_jump(mac.clone(), 40),
+                }),
+                draft: false,
+                conflicting: false,
+                checks: Checks {
+                    pending: 5,
+                    failed: 0,
+                    passed: 9,
+                },
+            },
+            PullLine {
+                number: "#1198".to_owned(),
+                spot: Some(Spot {
+                    place: place("garimpo", "runner"),
+                    jump: wt_jump(mac.clone(), 42),
+                }),
+                draft: false,
+                conflicting: false,
+                checks: Checks {
+                    pending: 0,
+                    failed: 0,
+                    passed: 8,
+                },
+            },
+        ],
+        reviews: Vec::new(),
+    };
+
+    let homelab_work = MachineWork {
+        on: homelab.clone(),
+        name: "homelab".to_owned(),
+        reach: Reach::Unreached(
+            "ssh: connect to host homelab port 22: No route to host".to_owned(),
+        ),
+        agents: Vec::new(),
+        flows: Vec::new(),
+        pulls: Vec::new(),
+        reviews: Vec::new(),
+    };
+
+    let nixos_samples: Vec<Use> = (0..30)
+        .map(|i| Use {
+            cpu: permille(200 + u16::try_from((i * 37) % 600).unwrap()),
+            memory: permille(710),
+            disk: Some(permille(410)),
+        })
+        .collect();
+    let mac_samples: Vec<Use> = (0..30)
+        .map(|_| Use {
+            cpu: permille(180),
+            memory: permille(440),
+            disk: Some(permille(620)),
+        })
+        .collect();
+
+    Board {
+        machines: vec![
+            (
+                nixos_work,
+                Gauges {
+                    used: Some(Use {
+                        cpu: permille(580),
+                        memory: permille(710),
+                        disk: Some(permille(410)),
+                    }),
+                    samples: nixos_samples,
+                },
+            ),
+            (
+                mac_work,
+                Gauges {
+                    used: Some(Use {
+                        cpu: permille(180),
+                        memory: permille(440),
+                        disk: Some(permille(620)),
+                    }),
+                    samples: mac_samples,
+                },
+            ),
+            (
+                homelab_work,
+                Gauges {
+                    used: None,
+                    samples: Vec::new(),
+                },
+            ),
+        ],
+        wall: now,
+    }
+}
+
+fn board_single(agents: Vec<AgentLine>, flows: Vec<FlowLine>, pulls: Vec<PullLine>) -> Board {
+    let work = Work {
+        machines: vec![MachineWork {
+            on: Machine::Local,
+            name: "box".to_owned(),
+            reach: Reach::Here,
+            agents,
+            flows,
+            pulls,
+            reviews: Vec::new(),
+        }],
+    };
+    Board::new(work, &hardware::Poll::default(), wall())
+}
+
+fn simple_agent(name: &str, state: State, view: u64, cost: Cost) -> AgentLine {
+    AgentLine {
+        name: name.to_owned(),
+        spot: Some(Spot {
+            place: place("lune", "issue-1"),
+            jump: view_jump(Machine::Local, 2, view),
+        }),
+        harness: Some(Harness::ClaudeCode),
+        state,
+        reason: (state == State::Blocked).then(|| "asks permission".to_owned()),
+        since: Some(wall() - Duration::from_secs(300)),
+        context: Some(permille(420)),
+        cost,
+        usage: None,
+    }
+}
+
+#[test]
+fn render_120x40_shows_ranked_boxes_headings_counts_and_rows() {
+    let mut pane = DashboardPane::default();
+    pane.show(mock_fixture());
+    let lines = screen(&mut pane, 120, 40);
+    let text = lines.join("\n");
+
+    assert!(
+        lines[0].contains("lune")
+            && lines[0].contains("3 need you")
+            && lines[0].contains("4 working")
+            && lines[0].contains("3 flows running")
+            && lines[0].contains("6 PRs open")
+            && lines[0].contains("1 of 3 machines down")
+            && lines[0].contains("claude 5h 78%"),
+        "summary header mismatch:\n{}",
+        lines[0]
+    );
+    assert!(
+        lines[39].contains("Tab next section"),
+        "footer:\n{}",
+        lines[39]
+    );
+
+    let pos = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
+    };
+    let needs_at = pos("Needs you 3");
+    let flows_at = pos("Flows 3 running");
+    let pulls_at = pos("Pull requests 5");
+    let agents_at = pos("Agents 4 working · 3 idle");
+    let usage_at = pos("Usage");
+    let machines_at = pos("Machines 3 · 1 down");
+    assert!(needs_at < flows_at);
+    assert!(flows_at < agents_at);
+    assert!(pulls_at < usage_at);
+    assert!(agents_at < machines_at);
+
+    assert!(
+        text.contains("paused at 2/3 review: the step failed"),
+        "{text}"
+    );
+    assert!(text.contains("asks permission"), "{text}");
+    assert!(text.contains("2 of 14 checks failed"), "{text}");
+    assert!(
+        text.contains("■■□") && text.contains("2/3 review"),
+        "{text}"
+    );
+    assert!(
+        text.contains("● builder-1203") && text.contains("52%"),
+        "{text}"
+    );
+    assert!(text.contains("○ review-1180"), "{text}");
+    assert!(
+        text.contains("◌ #1206") && text.contains("9/14 · 5 pending"),
+        "{text}"
+    );
+    assert!(
+        text.contains("✓ #1204") && text.contains("14/14 passed"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Spend, running sessions") && text.contains("$14.20"),
+        "{text}"
+    );
+    assert!(text.contains("2 sessions do not report cost"), "{text}");
+    assert!(
+        text.contains("● nixos") && text.contains("3m") && text.contains("6 agents"),
+        "{text}"
+    );
+    assert!(
+        text.contains("✗ homelab") && text.contains("unreached: ssh:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn render_80x24_stacks_sections_by_urgency_with_folds_and_machine_summary() {
+    let mut pane = DashboardPane::default();
+    pane.show(mock_fixture());
+    let lines = screen(&mut pane, 80, 24);
+    let text = lines.join("\n");
+
+    assert!(
+        lines[0].contains("3 need you")
+            && lines[0].contains("4 working")
+            && lines[0].contains("3 flows")
+            && lines[0].contains("6 PRs")
+            && lines[0].contains("1 machine down"),
+        "narrow header:\n{}",
+        lines[0]
+    );
+    assert!(
+        lines[23].contains("Tab section"),
+        "narrow footer:\n{}",
+        lines[23]
+    );
+
+    let row_of = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in 80x24:\n{text}"))
+    };
+    let needs_row = row_of("── Needs you 3");
+    let flows_row = row_of("── Flows 3 running");
+    let agents_row = row_of("── Agents 4 working · 3 idle");
+    let pulls_row = row_of("── Pull requests 5");
+    let usage_row = row_of("── Usage");
+    let machines_row = row_of("── Machines 3 · 1 down");
+    assert!(
+        needs_row < flows_row
+            && flows_row < agents_row
+            && agents_row < pulls_row
+            && pulls_row < usage_row
+            && usage_row < machines_row,
+        "section order:\n{text}"
+    );
+
+    assert!(text.contains("+ 3 idle"), "idle tail folded:\n{text}");
+    assert!(text.contains("+ 3 more"), "PR tail folded:\n{text}");
+    assert!(
+        lines[machines_row].contains("nixos 58% · mac 18% · homelab down"),
+        "collapsed machine summary:\n{}",
+        lines[machines_row]
+    );
+    assert!(text.contains("spend now $14.20"), "compact usage:\n{text}");
+}
+
+#[test]
+fn each_agent_flow_and_pr_appears_on_exactly_one_row() {
+    let mut fixture = mock_fixture();
+    fixture.machines[0].0.pulls.push(PullLine {
+        number: "#1215".to_owned(),
+        spot: Some(Spot {
+            place: place("lune", "conflict-branch"),
+            jump: wt_jump(Machine::Local, 99),
+        }),
+        draft: false,
+        conflicting: true,
+        checks: Checks {
+            pending: 0,
+            failed: 0,
+            passed: 4,
+        },
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(fixture);
+    let text = screen(&mut pane, 120, 40).join("\n");
+
+    for unique in [
+        "fix-auth-race",
+        "builder-1203",
+        "land-1195",
+        "implement-typo",
+        "ci-runner",
+        "review-1180",
+        "talk",
+        "spike-tui",
+        "lune/issue-1201",
+        "lune/issue-1203",
+        "#1207",
+        "#1215",
+        "#1206",
+        "#1204",
+        "#1198",
+        "#1209",
+        "#1210",
+    ] {
+        let count = text.matches(unique).count();
+        if unique == "lune/issue-1203" {
+            assert_eq!(count, 3, "worktree appears once per kind (flow, agent, PR)");
+        } else {
+            assert_eq!(
+                count, 1,
+                "{unique:?} must appear exactly once on the board:\n{text}"
+            );
+        }
+    }
+    assert!(text.contains("conflicts with base"), "{text}");
+}
+
+#[test]
+fn tab_shift_tab_j_unfold_and_enter_work_across_all_six_sections() {
+    let mut pane = DashboardPane::default();
+    pane.show(mock_fixture());
+    let _ = screen(&mut pane, 80, 24);
+
+    assert_eq!(pane.focused_section(), Section::NeedsYou);
+    let expected = [
+        Section::Flows,
+        Section::Agents,
+        Section::PullRequests,
+        Section::Usage,
+        Section::Machines,
+        Section::NeedsYou,
+    ];
+    for next in expected {
+        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+        assert_eq!(pane.focused_section(), next);
+    }
+    assert_eq!(pane.key(&press(KeyCode::BackTab)), DashboardAction::Redraw);
+    assert_eq!(pane.focused_section(), Section::Machines);
+    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(pane.focused_section(), Section::NeedsYou);
+
+    let DashboardAction::Jump(first_jump) = pane.key(&press(KeyCode::Enter)) else {
+        panic!("Enter on Needs you item returns its Jump");
+    };
+    assert_eq!(first_jump, wt_jump(remote("mac"), 44));
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    assert_eq!(pane.focused_section(), Section::NeedsYou);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.focused_section(),
+        Section::Flows,
+        "j past last row of Needs you enters Flows"
+    );
+
+    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(pane.focused_section(), Section::Agents);
+    for _ in 0..4 {
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('j'))),
+            DashboardAction::Redraw
+        );
+    }
+    assert_eq!(pane.focused_section(), Section::Agents);
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Redraw,
+        "Enter on + 3 idle unfolds Agents"
+    );
+    let unfolded = screen(&mut pane, 80, 24).join("\n");
+    assert!(
+        unfolded.contains("review-1180"),
+        "unfolded idle agent visible:\n{unfolded}"
+    );
+    assert!(
+        !unfolded.contains("+ 3 idle"),
+        "fold row gone after unfold:\n{unfolded}"
+    );
+}
+
+#[test]
+fn cursor_and_focused_section_survive_board_refresh_and_reordering() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(
+        vec![
+            simple_agent("one", State::Working, 3, Cost::Unreported),
+            simple_agent("two", State::Working, 4, Cost::Unreported),
+        ],
+        Vec::new(),
+        Vec::new(),
+    ));
+    let _ = screen(&mut pane, 120, 34);
+    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(pane.focused_section(), Section::Agents);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Jump(view_jump(Machine::Local, 2, 4))
+    );
+
+    pane.show(board_single(
+        vec![
+            simple_agent("one", State::Blocked, 3, Cost::Unreported),
+            simple_agent("two", State::Working, 4, Cost::Unreported),
+        ],
+        Vec::new(),
+        Vec::new(),
+    ));
+    assert_eq!(pane.focused_section(), Section::Agents);
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Jump(view_jump(Machine::Local, 2, 4)),
+        "blocking one moves it to Needs you without moving cursor off two"
+    );
+}
+
+#[test]
+fn tall_board_at_80x24_can_scroll_every_line_into_view_including_usage_and_machines() {
+    let mut fixture = mock_fixture();
+    for (idx, project) in ["alpha", "beta", "gamma", "delta", "epsilon"]
+        .iter()
+        .enumerate()
+    {
+        let id = 200 + u64::try_from(idx).unwrap();
+        fixture.machines[0].0.agents.push(AgentLine {
+            name: format!("worker-{project}"),
+            spot: Some(Spot {
+                place: place(project, "main"),
+                jump: view_jump(Machine::Local, id, id + 1),
+            }),
+            harness: Some(Harness::ClaudeCode),
+            state: State::Idle,
+            reason: None,
+            since: Some(wall() - Duration::from_secs(600)),
+            context: Some(permille(300)),
+            cost: Cost::Reported(500_000 + u64::try_from(idx).unwrap() * 100_000),
+            usage: None,
+        });
+    }
+
+    let mut pane = DashboardPane::default();
+    pane.show(fixture);
+
+    let mut seen = BTreeSet::new();
+    let mut collect = |pane: &mut DashboardPane| {
+        for line in screen(pane, 80, 24) {
+            seen.insert(line);
+        }
+    };
+    collect(&mut pane);
+
+    for _ in 0..80 {
+        let action = pane.key(&press(KeyCode::Char('j')));
+        collect(&mut pane);
+        if action == DashboardAction::None {
+            break;
+        }
+    }
+    let all_seen: String = seen.into_iter().collect::<Vec<_>>().join("\n");
+    assert!(
+        all_seen.contains("Spend, running sessions"),
+        "Usage spend reached:\n{all_seen}"
+    );
+    assert!(
+        all_seen.contains("other"),
+        "Usage folded other project reached:\n{all_seen}"
+    );
+    assert!(
+        all_seen.contains("sessions do not report cost"),
+        "Usage unreported count reached:\n{all_seen}"
+    );
+    assert!(
+        all_seen.contains("● nixos") && all_seen.contains("6 agents")
+            || all_seen.contains("11 agents"),
+        "Machines nixos reached:\n{all_seen}"
+    );
+    assert!(
+        all_seen.contains("● mac"),
+        "Machines mac reached:\n{all_seen}"
+    );
+    assert!(
+        all_seen.contains("✗ homelab"),
+        "Machines homelab reached:\n{all_seen}"
+    );
+}
+
+#[test]
+fn drawn_buffer_uses_only_scope_9_colors_and_never_colors_numbers_with_status() {
+    let allowed_fg = [
+        Color::Reset,
+        moonlight::YELLOW,
+        moonlight::RED,
+        moonlight::BLUE,
+        moonlight::GREEN,
+        moonlight::MUTE,
+        moonlight::TEXT,
+        moonlight::LIFTED,
+        moonlight::ACCENT,
+    ];
+    let permitted_bg = [Color::Reset, moonlight::SURFACE];
+    let status_colors = [
+        moonlight::YELLOW,
+        moonlight::RED,
+        moonlight::BLUE,
+        moonlight::GREEN,
+    ];
+    let border_chars = ["┌", "─", "┐", "│", "└", "┘", " "];
+
+    let mut pane = DashboardPane::default();
+    pane.show(mock_fixture());
+
+    for (w, h) in [(120u16, 40u16), (80u16, 24u16)] {
+        let buf = screen_buffer(&mut pane, w, h, true);
+        for y in 0..h {
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                assert!(
+                    allowed_fg.contains(&cell.fg),
+                    "disallowed fg {:?} at ({x},{y}) on {w}x{h} symbol {:?}",
+                    cell.fg,
+                    cell.symbol()
+                );
+                assert!(
+                    permitted_bg.contains(&cell.bg),
+                    "disallowed bg {:?} at ({x},{y}) on {w}x{h}",
+                    cell.bg
+                );
+                if cell.fg == moonlight::ACCENT {
+                    assert!(
+                        border_chars.contains(&cell.symbol()),
+                        "ACCENT used on non-border symbol {:?} at ({x},{y}) on {w}x{h}",
+                        cell.symbol()
+                    );
+                }
+                if status_colors.contains(&cell.fg) {
+                    let sym = cell.symbol();
+                    assert!(
+                        !sym.chars().all(|c| c.is_ascii_digit() || c == '%'),
+                        "status color {:?} applied to number {:?} at ({x},{y}) on {w}x{h}",
+                        cell.fg,
+                        sym
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn usage_pace_marker_and_ahead_of_pace_warning_rules() {
+    let now = wall();
+    assert_eq!(parse_window_duration("5h"), Some(Duration::from_hours(5)));
+    assert_eq!(parse_window_duration("7d"), Some(Duration::from_hours(168)));
+    assert_eq!(parse_window_duration("monthly"), None);
+    assert_eq!(parse_window_duration("0h"), None);
+
+    let left_1h52m = Some(now + Duration::from_mins(112));
+    let pace = pace_of("5h", left_1h52m, now).expect("5h pace parses");
+    assert!(
+        (620..=635).contains(&pace.elapsed_permille()),
+        "elapsed={}",
+        pace.elapsed_permille()
+    );
+    assert_eq!(pace.column(16), 10);
+    assert_eq!(pace.column(9), 5);
+
+    let bar: String = quota_meter(permille(780), Some(pace), 16)
+        .into_iter()
+        .map(|seg| seg.text)
+        .collect();
+    assert!(bar.contains('┃'), "pace marker present: {bar}");
+    assert_eq!(bar.chars().position(|c| c == '┃'), Some(11));
+
+    let unknown_pace = pace_of("monthly", left_1h52m, now);
+    assert_eq!(unknown_pace, None);
+    let no_marker: String = quota_meter(permille(780), unknown_pace, 16)
+        .into_iter()
+        .map(|seg| seg.text)
+        .collect();
+    assert!(
+        !no_marker.contains('┃'),
+        "unknown label has no marker: {no_marker}"
+    );
+
+    assert_eq!(quota_colour(permille(780), Some(pace)), moonlight::YELLOW);
+    assert_eq!(
+        quota_colour(
+            permille(500),
+            Some(Pace {
+                elapsed_secs: 100,
+                window_secs: 1000
+            })
+        ),
+        moonlight::YELLOW
+    );
+    assert_eq!(
+        quota_colour(
+            permille(490),
+            Some(Pace {
+                elapsed_secs: 100,
+                window_secs: 1000
+            })
+        ),
+        moonlight::MUTE
+    );
+    assert_eq!(quota_colour(permille(600), Some(pace)), moonlight::MUTE);
+    assert_eq!(quota_colour(permille(800), None), moonlight::YELLOW);
+    assert_eq!(quota_colour(permille(950), None), moonlight::RED);
+}
+
+#[test]
+fn meter_colour_thresholds_are_neutral_58_yellow_83_red_96() {
+    assert_eq!(meter_colour(permille(580)), moonlight::MUTE);
+    assert_eq!(meter_colour(permille(799)), moonlight::MUTE);
+    assert_eq!(meter_colour(permille(800)), moonlight::YELLOW);
+    assert_eq!(meter_colour(permille(830)), moonlight::YELLOW);
+    assert_eq!(meter_colour(permille(949)), moonlight::YELLOW);
+    assert_eq!(meter_colour(permille(950)), moonlight::RED);
+    assert_eq!(meter_colour(permille(960)), moonlight::RED);
+}
+
+#[test]
+fn no_name_is_cut_with_ellipsis_at_80_columns() {
+    let mut pane = DashboardPane::default();
+    pane.show(mock_fixture());
+    let lines = screen(&mut pane, 80, 24);
+    let text = lines.join("\n");
+    assert!(
+        !text.contains('…'),
+        "no ellipsis anywhere at 80 cols:\n{text}"
+    );
+    for name in [
+        "fix-auth-race",
+        "builder-1203",
+        "land-1195",
+        "implement-typo",
+        "ci-runner",
+        "nixos",
+        "mac",
+        "homelab",
+    ] {
+        assert!(
+            text.contains(name),
+            "name {name:?} kept whole at 80 cols:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn empty_states_fit_in_80x24_with_nothing_needs_you_and_every_section_empty_line() {
+    let board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(board);
+    let lines = screen(&mut pane, 80, 24);
+    let text = lines.join("\n");
+
+    assert!(text.contains("✓ Nothing needs you"), "{text}");
+    assert!(text.contains("no flows"), "{text}");
+    assert!(text.contains("no agents"), "{text}");
+    assert!(text.contains("no open pull requests"), "{text}");
+    assert!(text.contains("no usage or spend"), "{text}");
+    assert!(text.contains("hardware not read yet"), "{text}");
+    assert!(lines[23].contains("Tab section"), "{text}");
+}
+
+#[test]
+fn sparkline_draws_two_samples_per_cell_and_3m_downsamples_to_15_cells() {
+    let samples = [permille(0), permille(1000), permille(250), permille(500)];
+    assert_eq!(spark(&samples, 2), "⢸⣠");
+    assert_eq!(spark(&samples, 1), "⣠", "only the newest samples fit");
+    assert_eq!(spark(&[permille(1000)], 3), "⡇");
+
+    let sixty: Vec<UsedPermille> = (0..60)
+        .map(|i| permille(u16::try_from((i * 15) % 1000).unwrap()))
+        .collect();
+    assert_eq!(spark_3m(&sixty, 15).chars().count(), 15);
+}
+
+#[test]
+fn paused_flow_waits_on_user_until_notice_is_dismissed() {
+    let flow = |notice_dismissed| FlowLine {
+        name: "ship".to_owned(),
+        place: place("lune", "issue-1"),
+        step: step(2, 3),
+        stage: "review".to_owned(),
+        badge: "paused".to_owned(),
+        status: FlowStatus::Paused {
+            reason: PauseReason::StepFailed,
+            taken_over: false,
+            notice_dismissed,
+        },
+        detail: None,
+        since: Some(wall() - Duration::from_secs(600)),
+        jump: view_jump(Machine::Local, 2, 3),
+    };
+    let check = |notice_dismissed| {
+        let mut pane = DashboardPane::default();
+        pane.show(board_single(
+            Vec::new(),
+            vec![flow(notice_dismissed)],
+            Vec::new(),
+        ));
+        screen(&mut pane, 120, 34).join("\n")
+    };
+    assert!(check(false).contains("Needs you 1"));
+    assert!(check(true).contains("Needs you 0"));
+    assert!(check(true).contains("✓ Nothing needs you"));
+}
+
+#[test]
+fn board_jumps_lists_each_item_once_and_includes_reviews_in_needs_you() {
+    let mut fixture = mock_fixture();
+    fixture.machines[0].0.reviews.push(ReviewLine {
+        number: "#1220".to_owned(),
+        spot: Some(Spot {
+            place: place("lune", "review-pr"),
+            jump: wt_jump(Machine::Local, 77),
+        }),
+    });
+    let jumps = fixture.jumps();
+    let unique: usize = jumps
+        .iter()
+        .filter(|jump| **jump == wt_jump(Machine::Local, 77))
+        .count();
+    assert_eq!(unique, 1);
+    let mut pane = DashboardPane::default();
+    pane.show(fixture);
+    let text = screen(&mut pane, 120, 40).join("\n");
+    assert!(
+        text.contains("review") && text.contains("#1220") && text.contains("findings to act on"),
+        "{text}"
+    );
+}

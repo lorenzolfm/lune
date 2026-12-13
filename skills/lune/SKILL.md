@@ -283,10 +283,12 @@ and `Space l d`. When they ask you for one, tell them which:
   every terminal, asks first and can wait until no agent works. The status bar
   shows `⇡ update <count>` while anything is behind, red when two builds
   cannot work together, and a toast says each new build found.
-- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view showing what
-  needs you, agents, flows and pull requests across every watched machine,
-  hardware gauges and sparklines, usage windows and session spend, with `Enter`
-  jumping to any view, worktree or machine.
+- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view with six
+  urgency-ranked sections (Needs you, Flows, Agents, Pull requests, Usage with
+  quota pace markers and project spend bars, and Machines) showing each item in
+  one place; `Tab` and `Shift Tab` switch sections, `PgUp` and `PgDn` scroll
+  the focused section, and `Enter` opens a view, worktree or machine or unfolds
+  a `+ N` row.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
   a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
   pull request's link goes straight to its worktree when the sidebar has one row

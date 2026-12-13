@@ -5030,6 +5030,12 @@ impl Sidebar {
         self.edit(|state| state.float_menu(context));
     }
 
+    pub fn open_all_keys(&mut self) {
+        self.edit(|state| {
+            state.pend(Pending::AllKeys(AllKeys::default()));
+        });
+    }
+
     pub fn open_flash(&mut self, tiles: &flash::RightTiles) -> bool {
         self.edit(|state| state.open_flash(tiles))
     }
@@ -20364,6 +20370,7 @@ mod tests {
                 " Sidebar",
                 " Visual",
                 " Review",
+                " Dashboard",
                 " Commands",
                 " Pasted link",
                 " Anywhere"
