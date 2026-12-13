@@ -43,6 +43,11 @@ and on the others you watch, and what the agent in each terminal is doing.
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
   Flows run on `claude`, `pi` and `agy` (not `codex` yet).
+- **Journal**: luned keeps one event per thing that matters, as flows starting,
+  pausing and landing, pull requests opening, failing checks and merging,
+  agents waiting on you and ending, and reviews and ACKs posted.
+  `lune journal [--since 2h] [--kind <kind>…] [--json]` reads it, oldest first,
+  from this machine and every other one reached.
 - **Remote SSH port forwarding**: `Forward` (`Space f`) and
   `lune forward <open|ls|ports|close>` list listening TCP ports inside remote
   terminals on demand, forward them to localhost over luned's ssh bridge, and

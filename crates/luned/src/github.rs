@@ -22,6 +22,7 @@ use crate::checks;
 use crate::core;
 use crate::fetches;
 use crate::git::{self, BranchPush, NamedHead, OsDir};
+use crate::journal::{self, Kind, Noted};
 use crate::links::{self, Remotes};
 use crate::log;
 use crate::panics::{self, Panicked};
@@ -1560,6 +1561,14 @@ struct Asked {
 }
 
 impl Asked {
+    fn known(&self) -> Option<Known> {
+        let said = self.said.as_ref()?;
+        Some(match said.pull_request() {
+            Some(pull_request) => Known::Pull(pull_request.clone()),
+            None => Known::NoPull,
+        })
+    }
+
     fn found(&self) -> Option<PullRequest> {
         let found = self.said.as_ref()?.found.as_ref()?.pull_request.clone();
         Some(PullRequest {
@@ -1848,6 +1857,96 @@ fn checks_changed(
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Known {
+    NoPull,
+    Pull(PullRequest),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PullChange {
+    kind: Kind,
+    page: PullPage,
+    said: Option<String>,
+}
+
+impl PullChange {
+    fn of(kind: Kind, page: &PullPage) -> PullChange {
+        PullChange {
+            kind,
+            page: page.clone(),
+            said: None,
+        }
+    }
+
+    fn said(self, said: String) -> PullChange {
+        PullChange {
+            said: Some(said),
+            ..self
+        }
+    }
+
+    fn noted(&self, branch: &Branch, dir: Option<&Dir>) -> Noted {
+        let (repository, name) = branch;
+        let worktree = dir.map_or_else(|| repository.as_str(), Dir::as_str);
+        Noted::of(self.kind)
+            .worktree(worktree)
+            .pr(self.page.url())
+            .detail(&format!("on {}", name.as_str()))
+    }
+
+    fn say(self, branch: &Branch, dir: Option<&Dir>) {
+        let noted = self.noted(branch, dir);
+        match &self.said {
+            Some(said) => journal::say(said, noted),
+            None => journal::note(noted),
+        }
+    }
+}
+
+fn pull_changes(was: Option<&Known>, now: Option<&Known>) -> Vec<PullChange> {
+    let (Some(was), Some(Known::Pull(now))) = (was, now) else {
+        return Vec::new();
+    };
+    let page = now.page.url();
+    let same = match was {
+        Known::Pull(was) if was.page == now.page => Some(was),
+        Known::Pull(_) | Known::NoPull => None,
+    };
+    let Some(was) = same else {
+        if !now.is_open() {
+            return Vec::new();
+        }
+        let opened = PullChange::of(Kind::PrOpened, &now.page);
+        return vec![opened.said(format!("{page} is open"))];
+    };
+    let mut changes = Vec::new();
+    match (&was.state, &now.state) {
+        (State::Open { .. }, State::Merged) => {
+            let merged = PullChange::of(Kind::PrMerged, &now.page);
+            changes.push(merged.said(format!("{page} was merged")));
+        }
+        (State::Open { .. }, State::Closed) => {
+            let closed = PullChange::of(Kind::PrClosed, &now.page);
+            changes.push(closed.said(format!("{page} was closed")));
+        }
+        (State::Merged | State::Closed, State::Open { .. }) => {
+            let opened = PullChange::of(Kind::PrOpened, &now.page);
+            changes.push(opened.said(format!("{page} is open again")));
+        }
+        _ => {}
+    }
+    if was.is_open() && now.is_open() && was.verdict() != now.verdict() {
+        match now.verdict() {
+            Some(Verdict::Failing) => changes.push(PullChange::of(Kind::ChecksFailing, &now.page)),
+            Some(Verdict::Passing) => changes.push(PullChange::of(Kind::ChecksPassing, &now.page)),
+            Some(Verdict::Pending) | None => {}
+        }
+    }
+    assert!(changes.len() <= 2);
+    changes
+}
+
 pub fn follow(
     core: SyncSender<core::Command>,
     (wake, woken): (SyncSender<()>, Receiver<()>),
@@ -1889,7 +1988,12 @@ pub fn follow(
                             let was_head = was.as_ref().and_then(Asked::head).cloned();
                             let was_open =
                                 was.as_ref().and_then(Asked::found).map(|pr| pr.is_open());
+                            let was_known = was.as_ref().and_then(Asked::known);
                             let next = answered(was, said, rests);
+                            let dir = on.get(&branch).and_then(|dirs: &Vec<Dir>| dirs.first());
+                            for change in pull_changes(was_known.as_ref(), next.known().as_ref()) {
+                                change.say(&branch, dir);
+                            }
                             if let Some(watch) = &review_watch
                                 && let Some(found) = next.found()
                                 && (next.head() != was_head.as_ref()
@@ -2212,13 +2316,15 @@ mod tests {
 
     use super::{
         Answer, Asked, BRANCH_NAME_BYTES_MAX, CLOSES_MAX, Closes, GitHubHeard, GitHubKept,
-        HEAD_SETTLES, Heads, IssueAsking, IssueHeard, IssueStep, Lineage, Others, PullRequestAt,
-        Pulled, RepositoryName, Rests, Said, SelectorError, ViewSelector, ViewedRepository,
-        answered, checks_changed, closes_of, closes_wanted, fork_of, head_said, issue_step,
-        issue_viewed, issued_local, moved_past_tracking, next_of, parse, remember_issue, shown,
-        standing, stored_issue, suites_may_pend, unpoisoned, with_unfinished_suites,
+        HEAD_SETTLES, Heads, IssueAsking, IssueHeard, IssueStep, Known, Lineage, Others,
+        PullRequestAt, Pulled, RepositoryName, Rests, Said, SelectorError, ViewSelector,
+        ViewedRepository, answered, checks_changed, closes_of, closes_wanted, fork_of, head_said,
+        issue_step, issue_viewed, issued_local, moved_past_tracking, next_of, parse, pull_changes,
+        remember_issue, shown, standing, stored_issue, suites_may_pend, unpoisoned,
+        with_unfinished_suites,
     };
     use crate::git;
+    use crate::journal::Kind;
 
     #[test]
     fn view_selector_validates_bare_qualified_and_pull_selectors() {
@@ -2745,6 +2851,68 @@ mod tests {
         assert_eq!(changed(&open(checks(0, 0, 3)), &merged, 0), None);
         assert_eq!(changed(&open(checks(0, 1, 0)), &closed, 0), None);
         assert_eq!(changed(&closed, &open(checks(0, 0, 3)), 0), None);
+    }
+
+    #[test]
+    fn a_pull_request_s_changes_are_told_as_they_happen_and_not_at_first_sight() {
+        let checks = |pending, failed, passed| {
+            Some(Checks {
+                pending,
+                failed,
+                passed,
+            })
+        };
+        let open = |number, checks| pull("owner/repo", number, open_state(checks, None));
+        let kinds = |was: Option<Known>, now: Option<Known>| {
+            pull_changes(was.as_ref(), now.as_ref())
+                .into_iter()
+                .map(|change| change.kind)
+                .collect::<Vec<Kind>>()
+        };
+        let seen = |pull: PullRequest| Some(Known::Pull(pull));
+        let none = Some(Known::NoPull);
+
+        assert_eq!(kinds(None, seen(open(7, None))), []);
+        assert_eq!(kinds(none.clone(), seen(open(7, None))), [Kind::PrOpened]);
+        assert_eq!(kinds(seen(open(7, None)), seen(open(7, None))), []);
+        assert_eq!(kinds(seen(open(7, None)), None), []);
+        assert_eq!(kinds(seen(open(7, None)), none.clone()), []);
+        assert_eq!(
+            kinds(seen(open(7, None)), seen(open(8, None))),
+            [Kind::PrOpened]
+        );
+        let merged = pull("owner/repo", 7, State::Merged);
+        let closed = pull("owner/repo", 7, State::Closed);
+        assert_eq!(kinds(none.clone(), seen(merged.clone())), []);
+        assert_eq!(
+            kinds(seen(open(7, None)), seen(merged.clone())),
+            [Kind::PrMerged]
+        );
+        assert_eq!(
+            kinds(seen(open(7, None)), seen(closed.clone())),
+            [Kind::PrClosed]
+        );
+        assert_eq!(kinds(seen(merged.clone()), seen(merged)), []);
+        assert_eq!(kinds(seen(closed), seen(open(7, None))), [Kind::PrOpened]);
+
+        let pending = open(7, checks(2, 0, 1));
+        let failing = open(7, checks(1, 1, 1));
+        let passing = open(7, checks(0, 0, 3));
+        assert_eq!(
+            kinds(seen(pending.clone()), seen(failing.clone())),
+            [Kind::ChecksFailing]
+        );
+        assert_eq!(kinds(seen(failing.clone()), seen(failing.clone())), []);
+        assert_eq!(kinds(seen(failing.clone()), seen(pending.clone())), []);
+        assert_eq!(
+            kinds(seen(pending.clone()), seen(passing.clone())),
+            [Kind::ChecksPassing]
+        );
+        assert_eq!(
+            kinds(seen(failing), seen(passing.clone())),
+            [Kind::ChecksPassing]
+        );
+        assert_eq!(kinds(none, seen(passing)), [Kind::PrOpened]);
     }
 
     #[test]

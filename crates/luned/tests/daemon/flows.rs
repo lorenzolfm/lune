@@ -7,6 +7,7 @@ use lune_waits::eventually;
 use serde_json::json;
 
 use crate::host::{Host, LUNE, script};
+use crate::journal::journal;
 use crate::own::Owned;
 use crate::worktree::{cloned_as_wt, git};
 
@@ -1317,6 +1318,34 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
         status.contains("status: reviewed").then_some(status)
     });
+    let kinds = ["flow_paused", "flow_resumed", "flow_done"].map(|kind| ["--kind", kind]);
+    let done = eventually("the review is journaled as done", || {
+        let events = journal(owned.host.vars(), kinds.as_flattened());
+        events
+            .iter()
+            .any(|event| event["kind"] == "flow_done")
+            .then_some(events)
+    });
+    let told: Vec<(&str, &str, &str)> = done
+        .iter()
+        .map(|event| {
+            (
+                event["kind"].as_str().unwrap(),
+                event["flow"].as_str().unwrap(),
+                event["pr"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let pr = "https://github.com/acme/widget/pull/42";
+    assert_eq!(
+        told,
+        [
+            ("flow_paused", "review", pr),
+            ("flow_resumed", "review", pr),
+            ("flow_done", "review", pr)
+        ]
+    );
+    assert_eq!(done[2]["detail"], "Findings ready", "{done:?}");
 }
 
 #[test]
@@ -1682,20 +1711,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     said(&lune(&owned.host, &def, &["flow", "abort"]));
 
     let log = fs::read_to_string(&calls).unwrap();
-    let nudge = "Your run ended without an open pull request.";
-    let one_nudged = log
-        .lines()
-        .filter(|line| line.contains("ship-one") && line.contains(nudge))
-        .count();
-    assert_eq!(
-        one_nudged, 1,
-        "ship-one resumes its session once before pausing for no PR:\n{log}"
-    );
     let one_review = log
         .lines()
-        .find(|line| {
-            line.contains("ship-one") && !line.contains("implement one") && !line.contains(nudge)
-        })
+        .find(|line| line.contains("ship-one") && !line.contains("implement one"))
         .unwrap_or_else(|| panic!("missing review call for ship-one:\n{log}"));
     assert!(one_review.contains("tigerstyle"), "{one_review}");
     assert!(

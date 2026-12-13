@@ -834,6 +834,18 @@ impl Shared {
         .await
     }
 
+    pub async fn journal(
+        &self,
+        answer: Answer,
+        request: api::JournalRequest,
+    ) -> Result<api::JournalResponse, Unasked> {
+        self.ask_unary(
+            answer,
+            |mut daemon| async move { daemon.journal(request).await },
+        )
+        .await
+    }
+
     pub async fn update_mux(
         &self,
         answer: Answer,
@@ -2717,6 +2729,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::UpdateMuxRequest>,
         ) -> Result<GrpcResponse<api::UpdateMuxResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn journal(
+            &self,
+            _: GrpcRequest<api::JournalRequest>,
+        ) -> Result<GrpcResponse<api::JournalResponse>, Status> {
             Err(unserved())
         }
 

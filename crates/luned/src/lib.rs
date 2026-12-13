@@ -29,6 +29,7 @@ pub mod headless;
 pub mod helper;
 pub mod images;
 pub mod issues;
+pub mod journal;
 mod keeps;
 mod layouts;
 pub mod links;
@@ -99,8 +100,7 @@ pub use process::{
     state as macos_process_state,
 };
 pub use process::{
-    AgentPid, Exit as ProcessExit, READY_BYTES_MAX, ReadyLine, ReadyPrefix, cpu_spent_below,
-    read_ready_line, var,
+    Exit as ProcessExit, READY_BYTES_MAX, ReadyLine, ReadyPrefix, read_ready_line, var,
 };
 pub use remote::{
     Destination, FILE as HOSTS_FILE, HELD_MAX as BRIDGE_HELD_MAX, HOSTS_MAX, Line as HostsLine,

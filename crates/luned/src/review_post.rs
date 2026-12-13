@@ -28,6 +28,7 @@ use crate::api::{
     ReviewReplyCandidate, post_review_comments_response,
 };
 use crate::flows::store;
+use crate::journal::{Kind, Noted};
 use crate::links::Link;
 use crate::program::{self, Ran, Wanted};
 use crate::{git, log, state};
@@ -1124,6 +1125,34 @@ impl PostedReview {
     #[must_use]
     pub fn save_warning(&self) -> Option<&SaveWarning> {
         self.save_warning.as_ref()
+    }
+
+    #[must_use]
+    pub fn said(&self) -> String {
+        format!(
+            "review posted on {} at {}: {}",
+            self.page.url(),
+            self.review_url.url(),
+            self.counted()
+        )
+    }
+
+    #[must_use]
+    pub fn noted(&self, dir: Option<&Dir>) -> Noted {
+        let noted = Noted::of(Kind::ReviewPosted)
+            .pr(self.page.url())
+            .detail(&format!("{} at {}", self.counted(), self.review_url.url()));
+        match dir {
+            Some(dir) => noted.worktree(dir.as_str()),
+            None => noted,
+        }
+    }
+
+    fn counted(&self) -> String {
+        format!(
+            "{} comment(s), {} reply(ies)",
+            self.comments_count, self.replies_count
+        )
     }
 }
 
