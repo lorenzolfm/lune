@@ -310,10 +310,12 @@ jobs:
         run: nix build --no-link .#dev
 
       - name: Formatting, lints, bans, licenses, sources, Linux clippy, and the TLA+ models
+        id: lints-linux
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
         run: nix build -L --keep-going --out-link checks-linux .#checks.x86_64-linux.lints-linux
 
       - name: Evaluate release derivations
+        id: release-eval
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
         run: >-
           nix eval --json .#packages
@@ -321,6 +323,11 @@ jobs:
           >/dev/null
 
       - name: Advisories
+        if: >-
+          ${{ !cancelled() && (success()
+          || steps.dev.outcome == 'failure'
+          || steps.lints-linux.outcome == 'failure'
+          || steps.release-eval.outcome == 'failure') }}
         run: nix run .#dev.commands.deny -- advisories
 
       - name: Export missing Linux lint caches
