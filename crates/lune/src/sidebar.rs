@@ -889,6 +889,20 @@ impl Mark {
             Mark::Ran => ("$".to_owned(), style),
         }
     }
+
+    fn tray_glyph(&self) -> String {
+        match self {
+            Mark::Idle | Mark::Finished | Mark::Passed => "✓".to_owned(),
+            Mark::Error | Mark::Failed => "✗".to_owned(),
+            Mark::Waiting
+            | Mark::Busy
+            | Mark::Shell
+            | Mark::Sleeping
+            | Mark::Other(_)
+            | Mark::Unreported
+            | Mark::Ran => self.glyph(SpinnerFrame::REST).0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -5743,9 +5757,7 @@ impl SidebarState {
                     );
                     worktree.views.push(tray::View {
                         id: *view_id,
-                        mark: marked
-                            .as_ref()
-                            .map(|marked| marked.mark.glyph(SpinnerFrame::REST).0),
+                        mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                         new: dotted(*unread, marked.as_ref()),
                         label: label.clone(),
                         age: marked
@@ -5780,7 +5792,7 @@ impl SidebarState {
                     );
                     worktree.views.push(tray::View {
                         id: place.view,
-                        mark: Some(rest.mark().glyph(SpinnerFrame::REST).0),
+                        mark: Some(rest.mark().tray_glyph()),
                         new: false,
                         label: label.clone(),
                         age: Some(age(*since, wall)),
@@ -12542,13 +12554,20 @@ fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
     Some(Numbered { number, state })
 }
 
-fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
+pub fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
+    if stale {
+        let shape = match verdict {
+            Verdict::Failing => "✗",
+            Verdict::Pending => STATUS_DOT,
+            Verdict::Passing => "✓",
+        };
+        return Span::styled(shape, Style::new().fg(SECONDARY));
+    }
     let colour = match verdict {
         Verdict::Failing => moonlight::RED,
         Verdict::Pending => WORKING,
         Verdict::Passing => moonlight::GREEN,
     };
-    let colour = if stale { SECONDARY } else { colour };
     Span::styled(STATUS_DOT, Style::new().fg(colour))
 }
 
@@ -17194,11 +17213,10 @@ mod tests {
         let mut sidebar = fresh();
         let views =
             |ids: &[u32], cwd: &str| ids.iter().map(|id| view(*id, 0, cwd, "claude")).collect();
-        let agents = vec![in_own(
-            agent("b", 1, Status::Waiting, Some("fix the tray")),
-            2,
-            1,
-        )];
+        let agents = vec![
+            in_own(agent("b", 1, Status::Waiting, Some("fix the tray")), 2, 1),
+            in_own(agent("a", 1, Status::Idle, None), 1, 1),
+        ];
         let sessions = vec![
             own_session("a", 1, views(&[1, 2], "/w/a")),
             own_session("b", 2, views(&[1], "/w/b")),
@@ -17224,11 +17242,24 @@ mod tests {
         assert_eq!(
             said,
             [
-                ("a/Tab #1", None, false, vec!["claude", "claude"]),
+                ("a/Tab #1", Some("•"), false, vec!["w/a", "claude"]),
                 ("b/Tab #1", Some("●1"), true, vec!["fix the tray"]),
             ]
         );
         assert_eq!(tray[1].views[0].mark.as_deref(), Some("●"));
+        assert_eq!(
+            tray[0].views[0].mark.as_deref(),
+            Some("✓"),
+            "the tray has no colour, so an idle view keeps its shape"
+        );
+        for (mark, shape) in [
+            (Mark::Finished, "✓"),
+            (Mark::Passed, "✓"),
+            (Mark::Error, "✗"),
+            (Mark::Failed, "✗"),
+        ] {
+            assert_eq!(mark.tray_glyph(), shape, "{mark:?}");
+        }
         assert_eq!(
             tray.iter()
                 .map(|worktree| worktree.waiting)
@@ -18340,7 +18371,7 @@ mod tests {
                 "       draft \u{e728}8≠",
                 "       clean \u{e728}9●",
                 "       gone \u{e728}10",
-                "       late \u{e728}11●≠",
+                "       late \u{e728}11✓≠",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -18356,7 +18387,7 @@ mod tests {
         assert_eq!(mark(12, "●"), WORKING);
         assert_eq!(mark(12, "≠"), moonlight::RED);
         assert_eq!(mark(15, "≠"), moonlight::RED);
-        assert_eq!(mark(24, "●"), moonlight::MUTE);
+        assert_eq!(mark(24, "✓"), moonlight::MUTE);
         assert_eq!(mark(24, "≠"), moonlight::MUTE);
     }
 

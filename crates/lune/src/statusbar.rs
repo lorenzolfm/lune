@@ -946,7 +946,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         }
         if policy.tier().show_pr_marks() {
             if let Some(verdict) = pr.verdict {
-                spans.push(verdict_span(verdict, pr.stale));
+                spans.push(sidebar::verdict_mark(verdict, pr.stale));
             }
             if pr.conflicting {
                 spans.push(conflict_span(pr.stale));
@@ -997,16 +997,6 @@ fn push_changed(spans: &mut Vec<Span<'static>>, changed: Changed) {
             Style::new().fg(moonlight::RED),
         ));
     }
-}
-
-fn verdict_span(verdict: Verdict, stale: bool) -> Span<'static> {
-    let colour = match verdict {
-        Verdict::Failing => moonlight::RED,
-        Verdict::Pending => sidebar::WORKING,
-        Verdict::Passing => moonlight::GREEN,
-    };
-    let colour = if stale { moonlight::MUTE } else { colour };
-    Span::styled(sidebar::STATUS_DOT, Style::new().fg(colour))
 }
 
 fn conflict_span(stale: bool) -> Span<'static> {
