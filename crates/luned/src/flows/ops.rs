@@ -11,9 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
-    MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome, ReviewContext,
-    ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
-    StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
+    MergeMethod, MergeOutcome, Nudge, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
+    ReviewContext, ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX,
+    SessionId, SkillName, StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout,
+    UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
 use lune_domain::projects::{Access, Argv, Dir};
@@ -174,25 +175,21 @@ const REVIEW_SUFFIX: &str = "Fix the findings you agree with cleanly, commit all
 const IMPLEMENT_SUFFIX: &str = "Implement this end-to-end in this worktree. Commit your changes \
     cleanly, push the branch, and open a pull request with `gh pr create`.";
 
-const CONTINUE_IMPLEMENT_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue from where you left off in this worktree, finish implementing the task, \
+const CONTINUE_IMPLEMENT_PROMPT: &str = "Continue from where you left off in this worktree, finish implementing the task, \
     commit your changes cleanly, push the branch, and ensure the pull request is open with \
     `gh pr create`.";
 
-const CONTINUE_REVIEW_PROMPT: &str = "Your previous run stopped because it hit a step time limit. \
-    Continue from where you left off: finish the review if you have not yet, fix the findings you \
+const CONTINUE_REVIEW_PROMPT: &str = "Continue from where you left off: finish the review if you have not yet, fix the findings you \
     agree with cleanly, commit all changes, and push to the branch. Report what you fixed and \
     what findings you left unaddressed and why. If there are no actionable findings, make no \
     changes and report that the review is clean.";
 
-const CONTINUE_AUDIT_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue from where you left off: finish auditing the pull request changes and write \
+const CONTINUE_AUDIT_PR_PROMPT: &str = "Continue from where you left off: finish auditing the pull request changes and write \
     your complete findings report to the target markdown file. The review is saved for the user \
     to read before anything reaches the PR, so leave repository files untouched and do not \
     commit, push, or post to GitHub.";
 
-const CONTINUE_TRIAGE_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue from where you left off: finish triaging the findings and write both \
+const CONTINUE_TRIAGE_PR_PROMPT: &str = "Continue from where you left off: finish triaging the findings and write both \
     `findings.incoming.md` and valid `review.incoming.json` in the review folder. The review is \
     saved for the user to read before anything reaches the PR, so leave repository files \
     untouched and do not commit, push, or post to GitHub.";
@@ -2533,8 +2530,12 @@ pub fn with_step_limits(
 }
 
 #[must_use]
-pub fn continue_stage_prompt(stage: &UnattendedStage, review_dir: Option<&Path>) -> String {
-    match stage {
+pub fn continue_stage_prompt(
+    stage: &UnattendedStage,
+    review_dir: Option<&Path>,
+    nudge: &Nudge,
+) -> String {
+    let rest = match stage {
         UnattendedStage::Ship(AgentStage::Implement { .. }) => CONTINUE_IMPLEMENT_PROMPT.to_owned(),
         UnattendedStage::Ship(AgentStage::ReviewSkill { .. }) => CONTINUE_REVIEW_PROMPT.to_owned(),
         UnattendedStage::Review {
@@ -2556,7 +2557,8 @@ pub fn continue_stage_prompt(stage: &UnattendedStage, review_dir: Option<&Path>)
              working tree clean, and write fix-outcomes.incoming.json as instructed."
                 .to_owned()
         }
-    }
+    };
+    format!("{} {rest}", nudge.lead())
 }
 
 pub fn interactive_stage_argv(
@@ -3845,6 +3847,7 @@ mod tests {
                 audits: audits.clone(),
             },
             Some(&review_dir),
+            &Nudge::WentQuiet,
         );
         let continue_triage = continue_stage_prompt(
             &UnattendedStage::Review {
@@ -3853,6 +3856,7 @@ mod tests {
                 audits,
             },
             Some(&review_dir),
+            &Nudge::WentQuiet,
         );
 
         for (label, text) in [
@@ -4023,8 +4027,13 @@ mod tests {
         let implement_prompt =
             stage_prompt(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
         let review_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &review, None).unwrap();
-        let continue_implement = continue_stage_prompt(&UnattendedStage::Ship(implement), None);
-        let continue_review = continue_stage_prompt(&UnattendedStage::Ship(review), None);
+        let continue_implement = continue_stage_prompt(
+            &UnattendedStage::Ship(implement),
+            None,
+            &Nudge::NoPullRequest,
+        );
+        let continue_review =
+            continue_stage_prompt(&UnattendedStage::Ship(review), None, &Nudge::WentQuiet);
 
         for prompt in [
             implement_prompt.as_str(),
@@ -4088,7 +4097,11 @@ mod tests {
             pi.as_str()
         );
 
-        let continued = continue_stage_prompt(&UnattendedStage::Ship(stage), None);
+        let continued = continue_stage_prompt(
+            &UnattendedStage::Ship(stage),
+            None,
+            &Nudge::Stopped("tigerstyle ran past its 4h limit".to_owned()),
+        );
         assert!(
             continued.contains("fix the findings you agree with cleanly"),
             "{continued}"

@@ -93,15 +93,26 @@ const PAGE_LEAD: &str = " · ";
 
 const CONTINUE_ADVICE: &str = "resume to continue the same session, or retry to start over";
 
+const REPEATED_ADVICE: &str = "resuming changed nothing; retry the step or take over";
+
+const REPEAT_WINDOW_SECS: u64 = 60;
+
+const WORKFLOW_SCOPE_ADVICE: &str = "run `gh auth refresh -s workflow`, then resume";
+
+const WORKFLOW_SCOPE_RETRY_ADVICE: &str = "run `gh auth refresh -s workflow`, then retry the step";
+
+const REPORT_HINT: &str = "`lune flow report \"<why>\"` and stop";
+
+const NUDGE_BYTES_MAX: usize = REASON_BYTES_MAX + 256;
+
 const TAKEN_OVER_FAILED_ADVICE: &str = "resume once you finish, or retry to start over";
 
-const CONTINUE_REBASE_PROMPT: &str = "Your previous run stopped because it hit a step time limit. \
-    Continue resolving the rebase conflicts in this worktree, run local tests and checks to \
+const CONTINUE_REBASE_PROMPT: &str = "Your previous run stopped before it finished. Continue \
+    resolving the rebase conflicts in this worktree, run local tests and checks to \
     verify, and complete the rebase with `git rebase --continue`. Leave the working tree clean \
     and do not push.";
 
-const CONTINUE_FIX_CHECKS_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue fixing the failing CI checks in this worktree, verify locally with tests and \
+const CONTINUE_FIX_CHECKS_PROMPT: &str = "Continue fixing the failing CI checks in this worktree, verify locally with tests and \
     linters, commit your changes cleanly, and push to the branch.";
 
 const _: () = assert!(STAGES_MAX >= 5);
@@ -168,6 +179,10 @@ const _: () = {
 };
 const _: () = assert!(CONTINUE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(REPEATED_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(WORKFLOW_SCOPE_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(WORKFLOW_SCOPE_RETRY_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(REPEAT_WINDOW_SECS > 0);
 
 const ELLIPSIS: &str = "…";
 
@@ -2449,7 +2464,7 @@ pub enum FlowEffect {
         harness: FlowHarness,
         stage: UnattendedStage,
         limits: StepLimits,
-        resume_session: Option<SessionId>,
+        resume: Option<StageResume>,
         replaces: Option<ViewId>,
     },
     OpenUnattendedHelper {
@@ -3097,6 +3112,80 @@ impl UnknownStreak {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Heals {
+    #[serde(default)]
+    went_quiet: bool,
+    #[serde(default)]
+    no_pull_request: bool,
+}
+
+impl Heals {
+    const fn is_unused(&self) -> bool {
+        !self.went_quiet && !self.no_pull_request
+    }
+
+    fn take(&mut self, nudge: &Nudge) -> bool {
+        let used = match nudge {
+            Nudge::WentQuiet => &mut self.went_quiet,
+            Nudge::NoPullRequest => &mut self.no_pull_request,
+            Nudge::Stopped(_) => unreachable!("only a quiet step or a missing PR heals itself"),
+        };
+        let free = !*used;
+        *used = true;
+        free
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resumed {
+    reason: PauseReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    at_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Nudge {
+    WentQuiet,
+    NoPullRequest,
+    Stopped(String),
+}
+
+impl Nudge {
+    #[must_use]
+    pub fn lead(&self) -> String {
+        let lead = match self {
+            Nudge::WentQuiet => format!(
+                "You went quiet past the step's idle limit. Continue, or say what blocks you \
+                 with {REPORT_HINT}."
+            ),
+            Nudge::NoPullRequest => format!(
+                "Your run ended without an open pull request. Open it with `gh pr create`, or \
+                 say what blocks it with {REPORT_HINT}."
+            ),
+            Nudge::Stopped(why) => format!(
+                "Your previous run stopped: {}. If something you cannot fix blocks you, say \
+                 what with {REPORT_HINT}.",
+                why.trim_end_matches('.')
+            ),
+        };
+        assert!(
+            lead.len() <= NUDGE_BYTES_MAX,
+            "a nudge fits a prompt's lead"
+        );
+        lead
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageResume {
+    pub session: SessionId,
+    pub nudge: Nudge,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpeningFailure {
     StepFailed,
@@ -3466,6 +3555,7 @@ pub struct PauseState {
     reason: PauseReason,
     body: PauseBody,
     notice_dismissed: bool,
+    repeated: bool,
 }
 
 impl PauseState {
@@ -3483,6 +3573,7 @@ impl PauseState {
                 target,
             },
             notice_dismissed: false,
+            repeated: false,
         }
     }
 
@@ -3495,6 +3586,7 @@ impl PauseState {
                 taken_over_agent: false,
             },
             notice_dismissed: false,
+            repeated: false,
         }
     }
 
@@ -3511,6 +3603,7 @@ impl PauseState {
                 taken_over_agent: true,
             },
             notice_dismissed: false,
+            repeated: false,
         }
     }
 
@@ -3559,6 +3652,13 @@ impl PauseState {
 
     #[must_use]
     pub fn remedy(&self) -> (Remedy, &'static str) {
+        let scope = self.detail().is_some_and(lacks_workflow_scope);
+        match (scope, self.repeated) {
+            (true, true) => return (Remedy::RetryStep, WORKFLOW_SCOPE_RETRY_ADVICE),
+            (true, false) => return (Remedy::Resume, WORKFLOW_SCOPE_ADVICE),
+            (false, true) => return (Remedy::RetryStep, REPEATED_ADVICE),
+            (false, false) => {}
+        }
         match &self.body {
             PauseBody::Continuing { .. } if self.reason == PauseReason::AuthFailed => (
                 Remedy::Resume,
@@ -3602,6 +3702,11 @@ impl PauseState {
     #[must_use]
     pub const fn is_notice_dismissed(&self) -> bool {
         self.notice_dismissed
+    }
+
+    #[must_use]
+    pub const fn is_repeated(&self) -> bool {
+        self.repeated
     }
 
     fn dismiss_notice(&mut self) {
@@ -3700,6 +3805,7 @@ impl PauseState {
             reason: self.reason,
             body,
             notice_dismissed: self.notice_dismissed,
+            repeated: self.repeated,
         }
     }
 
@@ -3989,6 +4095,8 @@ struct PauseStateOnDisk {
     legacy_taken_over: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notice_dismissed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repeated: bool,
 }
 
 impl TryFrom<PauseStateOnDisk> for PauseState {
@@ -4167,6 +4275,7 @@ impl TryFrom<PauseStateOnDisk> for PauseState {
             reason: said.reason,
             body,
             notice_dismissed: said.notice_dismissed,
+            repeated: said.repeated,
         })
     }
 }
@@ -4203,6 +4312,7 @@ impl From<PauseState> for PauseStateOnDisk {
                 take_over: None,
                 legacy_taken_over: false,
                 notice_dismissed: paused.notice_dismissed,
+                repeated: paused.repeated,
             },
             PauseBody::Stopped {
                 detail, resumes, ..
@@ -4265,6 +4375,7 @@ impl From<PauseState> for PauseStateOnDisk {
                     take_over,
                     legacy_taken_over: false,
                     notice_dismissed: paused.notice_dismissed,
+                    repeated: paused.repeated,
                 }
             }
         }
@@ -4828,6 +4939,10 @@ pub struct FlowRun {
     context: FlowContext,
     #[serde(default)]
     past_steps: Vec<PastStep>,
+    #[serde(default, skip_serializing_if = "Heals::is_unused")]
+    heals: Heals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumed: Option<Resumed>,
 }
 
 #[derive(Deserialize)]
@@ -5191,6 +5306,10 @@ struct FlowRunOnDisk {
     review_fix: Option<ReviewFixContext>,
     #[serde(default)]
     past_steps: Vec<PastStep>,
+    #[serde(default)]
+    heals: Heals,
+    #[serde(default)]
+    resumed: Option<Resumed>,
 }
 
 impl FlowRunOnDisk {
@@ -5229,6 +5348,8 @@ impl FlowRunOnDisk {
             last_pr_url: self.last_pr_url,
             context,
             past_steps: self.past_steps,
+            heals: self.heals,
+            resumed: self.resumed,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -5276,7 +5397,7 @@ impl Entering<'_> {
                     harness: self.harness,
                     stage: UnattendedStage::Ship(agent.clone()),
                     limits: self.policy.step_limits(),
-                    resume_session: None,
+                    resume: None,
                     replaces: None,
                 },
             },
@@ -5295,7 +5416,7 @@ impl Entering<'_> {
                         audits: review.outcomes().ordered_for(self.stages),
                     },
                     limits: self.policy.step_limits(),
-                    resume_session: None,
+                    resume: None,
                     replaces: None,
                 }
             }
@@ -5310,7 +5431,7 @@ impl Entering<'_> {
                     harness: self.harness,
                     stage: UnattendedStage::ReviewFix(fix.clone()),
                     limits: self.policy.step_limits(),
-                    resume_session: None,
+                    resume: None,
                     replaces: None,
                 }
             }
@@ -5384,6 +5505,8 @@ impl FlowRun {
             last_pr_url: None,
             context,
             past_steps: Vec::new(),
+            heals: Heals::default(),
+            resumed: None,
         };
         run.assert_invariants();
         Ok((run, effects))
@@ -5432,6 +5555,8 @@ impl FlowRun {
             last_pr_url: None,
             context,
             past_steps: Vec::new(),
+            heals: Heals::default(),
+            resumed: None,
         };
         run.assert_invariants();
         Ok((run, effects))
@@ -5473,6 +5598,8 @@ impl FlowRun {
             last_pr_url: None,
             context,
             past_steps: Vec::new(),
+            heals: Heals::default(),
+            resumed: None,
         };
         run.assert_invariants();
         Ok((run, effects))
@@ -6044,10 +6171,11 @@ impl FlowRun {
                     self.current_stage().kind,
                     RunStageKind::Review(ReviewStage::Triage) | RunStageKind::ReviewFix
                 );
+                let resumes = !paused.repeated;
                 let mut controls = vec![remedy.control()];
                 let rest = [
-                    Some(FlowControl::Resume),
-                    interactive.then_some(FlowControl::AutoRest),
+                    resumes.then_some(FlowControl::Resume),
+                    (interactive && resumes).then_some(FlowControl::AutoRest),
                     Some(FlowControl::RetryStep),
                     can_skip.then_some(FlowControl::SkipStep),
                     Some(FlowControl::TakeOver),
@@ -6063,6 +6191,11 @@ impl FlowRun {
                     controls.contains(&FlowControl::DismissNotice),
                     !paused.notice_dismissed,
                     "Dismiss notice is offered exactly while the notice is shown"
+                );
+                assert_eq!(
+                    controls.contains(&FlowControl::Resume),
+                    resumes,
+                    "Resume is offered unless resuming just led back to the same pause"
                 );
                 controls
             }
@@ -6242,6 +6375,40 @@ impl FlowRun {
         self.retire_shown(shown, &mut effects);
         self.assert_invariants();
         effects
+    }
+
+    fn mark_repeated(&mut self, now_secs: u64, effects: &mut [FlowEffect]) {
+        let FlowPhase::Paused(paused) = &self.phase else {
+            return;
+        };
+        let Some(resumed) = self.resumed.take() else {
+            return;
+        };
+        let unbidden = !matches!(
+            paused.reason,
+            PauseReason::UserPaused | PauseReason::DaemonRestarted
+        );
+        let same = paused.reason == resumed.reason && paused.detail() == resumed.detail.as_deref();
+        let soon = now_secs.saturating_sub(resumed.at_secs) <= REPEAT_WINDOW_SECS;
+        if !(unbidden && same && soon) {
+            return;
+        }
+        let mut paused = paused.clone();
+        paused.repeated = true;
+        let said = self.pause_said(&paused);
+        self.phase = FlowPhase::Paused(paused);
+        for effect in effects {
+            if let FlowEffect::Alert {
+                worktree,
+                detail,
+                urgent: true,
+                ..
+            } = effect
+                && *worktree == self.worktree
+            {
+                detail.clone_from(&said);
+            }
+        }
     }
 
     fn shown_step(&self) -> Option<ShownStep> {
@@ -6439,6 +6606,7 @@ impl FlowRun {
         let phase = self.entering().phase(offset, effects);
         self.stage_index = index;
         self.phase = phase;
+        self.heals = Heals::default();
     }
 
     fn confirm_merge(
@@ -6788,6 +6956,7 @@ impl FlowRun {
         } else {
             PauseReason::StepFailed
         };
+        let went_quiet = matches!(failure, Some(StepFailure::Idle { .. }));
         match &self.phase {
             FlowPhase::RunningStage(step) if step.view == Some(view) => {
                 let step = step.clone();
@@ -6799,10 +6968,13 @@ impl FlowRun {
                 }
                 if !exit.is_success() {
                     let detail = failed(step.view_name.as_str());
-                    let paused = if failure.is_some_and(StepFailure::is_timeout)
+                    let paused = if reason == PauseReason::StepFailed
                         && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
-                        assert_eq!(reason, PauseReason::StepFailed);
+                        if went_quiet && self.heals_once(&Nudge::WentQuiet, &detail, effects) {
+                            self.continue_stage(continuing.session_id, Nudge::WentQuiet, effects);
+                            return;
+                        }
                         PauseState::continuing(
                             PauseReason::StepFailed,
                             detail,
@@ -6834,10 +7006,20 @@ impl FlowRun {
                 }
                 if !exit.is_success() {
                     let detail = failed(step.view_name.as_str());
-                    let paused = if failure.is_some_and(StepFailure::is_timeout)
+                    let paused = if reason == PauseReason::StepFailed
                         && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
-                        assert_eq!(reason, PauseReason::StepFailed);
+                        if went_quiet && self.heals_once(&Nudge::WentQuiet, &detail, effects) {
+                            self.start_rebase_resume(
+                                RebaseResume::ContinueRebase {
+                                    onto,
+                                    step: continuing,
+                                },
+                                turn,
+                                effects,
+                            );
+                            return;
+                        }
                         PauseState::continuing(
                             PauseReason::StepFailed,
                             detail,
@@ -6877,10 +7059,18 @@ impl FlowRun {
                 }
                 if !exit.is_success() {
                     let detail = failed(step.view_name.as_str());
-                    let paused = if failure.is_some_and(StepFailure::is_timeout)
+                    let paused = if reason == PauseReason::StepFailed
                         && let Some(continuing) = step.clone().into_continuing_unreported()
                     {
-                        assert_eq!(reason, PauseReason::StepFailed);
+                        if went_quiet && self.heals_once(&Nudge::WentQuiet, &detail, effects) {
+                            self.continue_fix_checks(
+                                expected_head,
+                                continuing,
+                                &Nudge::WentQuiet,
+                                effects,
+                            );
+                            return;
+                        }
                         PauseState::continuing(
                             PauseReason::StepFailed,
                             detail,
@@ -6938,10 +7128,26 @@ impl FlowRun {
                     step.view_name
                 ),
             ),
-            Err(StageGateFailure::NoOpenPr) => (
-                PauseReason::NoPullRequest,
-                format!("{} ended without opening a pull request", step.view_name),
-            ),
+            Err(StageGateFailure::NoOpenPr) => {
+                let detail = format!("{} ended without opening a pull request", step.view_name);
+                if self.mode == FlowMode::Unattended
+                    && let Some(continuing) = step.clone().into_continuing()
+                {
+                    if self.heals_once(&Nudge::NoPullRequest, &detail, effects) {
+                        self.continue_stage(continuing.session_id, Nudge::NoPullRequest, effects);
+                        return;
+                    }
+                    let paused = PauseState::continuing(
+                        PauseReason::NoPullRequest,
+                        detail,
+                        continuing,
+                        PauseContinuation::Stage,
+                    );
+                    self.pause(paused, effects, true);
+                    return;
+                }
+                (PauseReason::NoPullRequest, detail)
+            }
             Err(StageGateFailure::Failed(why)) => (PauseReason::StepFailed, why),
         };
         let paused = step.paused_check_stage(reason, detail);
@@ -7677,6 +7883,11 @@ impl FlowRun {
                         expected_head,
                     } => self.confirm_merge(turn, expected_head, effects),
                     FlowPhase::Paused(paused) if control != FlowControl::Advance => {
+                        self.resumed = Some(Resumed {
+                            reason: paused.reason,
+                            detail: paused.detail().map(str::to_owned),
+                            at_secs: now_secs,
+                        });
                         self.resume_from_pause(paused, now_secs, turn_access, effects);
                     }
                     _ => unreachable!("{control:?} is offered only at a wait, a merge or a pause"),
@@ -8036,6 +8247,93 @@ impl FlowRun {
         }
     }
 
+    fn continue_stage(
+        &mut self,
+        session_id: SessionId,
+        nudge: Nudge,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let stage = self.current_stage().clone();
+        let unattended = match stage.kind {
+            RunStageKind::Agent(agent) => UnattendedStage::Ship(agent),
+            RunStageKind::Review(review_stage) => {
+                let FlowContext::Review(review) = &self.context else {
+                    unreachable!("a review stage belongs to a review flow");
+                };
+                UnattendedStage::Review {
+                    review: review.context().clone(),
+                    stage: review_stage,
+                    audits: review.outcomes().ordered_for(&self.stages),
+                }
+            }
+            RunStageKind::ReviewFix => {
+                let FlowContext::ReviewFix(fix) = &self.context else {
+                    unreachable!("a review fix stage belongs to a review fix flow");
+                };
+                UnattendedStage::ReviewFix(fix.clone())
+            }
+            RunStageKind::Land => {
+                unreachable!("a stage continuation is on an agent stage");
+            }
+        };
+        let view_label = stage.label.clone();
+        self.phase = FlowPhase::RunningStage(RunningStep::resuming(
+            view_label.clone(),
+            session_id.clone(),
+        ));
+        effects.push(FlowEffect::OpenUnattendedStage {
+            worktree: self.worktree,
+            view_name: view_label.as_str().to_owned(),
+            harness: self.harness,
+            stage: unattended,
+            limits: self.policy.step_limits(),
+            resume: Some(StageResume {
+                session: session_id,
+                nudge,
+            }),
+            replaces: None,
+        });
+    }
+
+    fn continue_fix_checks(
+        &mut self,
+        expected_head: GitOid,
+        step: ContinuingStep,
+        nudge: &Nudge,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let session_id = step.session_id;
+        let view_label = FlowLabel::parse("step name", &step.view_name)
+            .expect("a continuing CI fix step carries a validated label");
+        self.phase = FlowPhase::Landing(LandState::FixingChecks {
+            expected_head,
+            step: RunningStep::resuming(view_label.clone(), session_id.clone()),
+            place: None,
+        });
+        effects.push(FlowEffect::OpenUnattendedHelper {
+            worktree: self.worktree,
+            view_name: view_label.as_str().to_owned(),
+            harness: self.harness,
+            prompt: format!("{} {CONTINUE_FIX_CHECKS_PROMPT}", nudge.lead()),
+            limits: self.policy.step_limits(),
+            resume_session: Some(session_id),
+            replaces: None,
+        });
+    }
+
+    fn heals_once(&mut self, nudge: &Nudge, detail: &str, effects: &mut Vec<FlowEffect>) -> bool {
+        if !self.heals.take(nudge) {
+            return false;
+        }
+        effects.push(FlowEffect::Alert {
+            worktree: self.worktree,
+            title: "Flow resumed itself".to_owned(),
+            detail: format!("{detail}; it nudged the same session once"),
+            urgent: false,
+        });
+        true
+    }
+
     fn resume_from_pause(
         &mut self,
         paused: PauseState,
@@ -8045,75 +8343,32 @@ impl FlowRun {
     ) {
         let reason = paused.reason;
         match paused.body {
-            PauseBody::Continuing { step, target, .. } => match target {
-                PauseContinuation::Stage => {
-                    let stage = self.current_stage().clone();
-                    let unattended = match stage.kind {
-                        RunStageKind::Agent(agent) => UnattendedStage::Ship(agent),
-                        RunStageKind::Review(review_stage) => {
-                            let FlowContext::Review(review) = &self.context else {
-                                unreachable!("a review stage belongs to a review flow");
-                            };
-                            UnattendedStage::Review {
-                                review: review.context().clone(),
-                                stage: review_stage,
-                                audits: review.outcomes().ordered_for(&self.stages),
-                            }
-                        }
-                        RunStageKind::ReviewFix => {
-                            let FlowContext::ReviewFix(fix) = &self.context else {
-                                unreachable!("a review fix stage belongs to a review fix flow");
-                            };
-                            UnattendedStage::ReviewFix(fix.clone())
-                        }
-                        RunStageKind::Land => {
-                            unreachable!("a stage continuation is on an agent stage");
-                        }
-                    };
-                    let view_label = stage.label.clone();
-                    let session_id = step.session_id;
-                    self.phase = FlowPhase::RunningStage(RunningStep::resuming(
-                        view_label.clone(),
-                        session_id.clone(),
-                    ));
-                    effects.push(FlowEffect::OpenUnattendedStage {
-                        worktree: self.worktree,
-                        view_name: view_label.as_str().to_owned(),
-                        harness: self.harness,
-                        stage: unattended,
-                        limits: self.policy.step_limits(),
-                        resume_session: Some(session_id),
-                        replaces: None,
-                    });
+            PauseBody::Continuing {
+                detail,
+                step,
+                target,
+            } => {
+                let nudge = match reason {
+                    PauseReason::NoPullRequest => Nudge::NoPullRequest,
+                    _ => Nudge::Stopped(detail),
+                };
+                match target {
+                    PauseContinuation::Stage => {
+                        self.continue_stage(step.session_id, nudge, effects);
+                    }
+                    PauseContinuation::Rebase { onto } => {
+                        self.resume_rebase_with_turn(
+                            RebaseResume::ContinueRebase { onto, step },
+                            now_secs,
+                            turn_access,
+                            effects,
+                        );
+                    }
+                    PauseContinuation::FixChecks { expected_head } => {
+                        self.continue_fix_checks(expected_head, step, &nudge, effects);
+                    }
                 }
-                PauseContinuation::Rebase { onto } => {
-                    self.resume_rebase_with_turn(
-                        RebaseResume::ContinueRebase { onto, step },
-                        now_secs,
-                        turn_access,
-                        effects,
-                    );
-                }
-                PauseContinuation::FixChecks { expected_head } => {
-                    let session_id = step.session_id;
-                    let view_label = FlowLabel::parse("step name", &step.view_name)
-                        .expect("a continuing CI fix step carries a validated label");
-                    self.phase = FlowPhase::Landing(LandState::FixingChecks {
-                        expected_head,
-                        step: RunningStep::resuming(view_label.clone(), session_id.clone()),
-                        place: None,
-                    });
-                    effects.push(FlowEffect::OpenUnattendedHelper {
-                        worktree: self.worktree,
-                        view_name: view_label.as_str().to_owned(),
-                        harness: self.harness,
-                        prompt: CONTINUE_FIX_CHECKS_PROMPT.to_owned(),
-                        limits: self.policy.step_limits(),
-                        resume_session: Some(session_id),
-                        replaces: None,
-                    });
-                }
-            },
+            }
             PauseBody::Stopped { resumes, .. } => match resumes {
                 StoppedResumes::WaitInteractive {
                     view, session_id, ..
@@ -8622,7 +8877,12 @@ impl FlowRegistry {
         }
     }
 
-    pub fn handle(&mut self, worktree: WorktreeId, event: FlowEvent) -> Vec<FlowEffect> {
+    pub fn handle(
+        &mut self,
+        worktree: WorktreeId,
+        event: FlowEvent,
+        now_secs: u64,
+    ) -> Vec<FlowEffect> {
         let turn_access = match &event {
             FlowEvent::PrSnapshot { snapshot, now_secs } => {
                 self.turn_free_for(worktree, &snapshot.url, *now_secs)
@@ -8632,7 +8892,8 @@ impl FlowRegistry {
         let Some(run) = self.flows.get_mut(&worktree) else {
             return Vec::new();
         };
-        let effects = run.handle_in_line(event, turn_access);
+        let mut effects = run.handle_in_line(event, turn_access);
+        run.mark_repeated(now_secs, &mut effects);
         assert!(self.flows.len() <= FLOWS_MAX);
         self.assert_turns();
         effects
@@ -8764,6 +9025,10 @@ fn fix_checks_view_name(attempt: u32) -> FlowLabel {
     assert!(attempt >= 1, "a CI fix view counts from its first attempt");
     FlowLabel::parse("step name", &format!("fix-checks {attempt}"))
         .expect("fix-checks view name is a valid label")
+}
+
+fn lacks_workflow_scope(detail: &str) -> bool {
+    detail.contains("without `workflow` scope") || detail.contains("without workflow scope")
 }
 
 fn clamp_reason(detail: &str) -> String {
@@ -9562,6 +9827,42 @@ mod tests {
         let effects = run.handle(FlowEvent::StagePostConditionsChecked(Err(
             StageGateFailure::NoOpenPr,
         )));
+        let [
+            FlowEffect::Alert {
+                title,
+                urgent: false,
+                ..
+            },
+            FlowEffect::OpenUnattendedStage {
+                view_name,
+                resume: Some(resume),
+                replaces: Some(replaced),
+                ..
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("a missing PR resumes the same session once: {effects:?}");
+        };
+        assert_eq!(title, "Flow resumed itself");
+        assert_eq!(view_name, "implement");
+        assert_eq!(resume.session, session("agy-conv-1"));
+        assert_eq!(resume.nudge, Nudge::NoPullRequest);
+        assert_eq!(*replaced, view(20));
+        assert_eq!(run.summary().badge, "1/3 implement");
+
+        run.handle(FlowEvent::ViewOpened { view: view(21) });
+        run.handle(FlowEvent::SessionCaptured {
+            view: view(21),
+            session_id: "agy-conv-1".to_owned(),
+        });
+        run.handle(FlowEvent::TerminalExited {
+            view: view(21),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Err(
+            StageGateFailure::NoOpenPr,
+        )));
         assert!(matches!(
             effects.as_slice(),
             [FlowEffect::Alert { urgent: true, .. }]
@@ -9574,12 +9875,28 @@ mod tests {
         );
         assert_eq!(
             summary.detail.as_deref(),
-            Some(
-                "implement ended without opening a pull request; take over, since the agent \
-                 may have asked a question"
-            )
+            Some(&*format!(
+                "implement ended without opening a pull request; {CONTINUE_ADVICE}"
+            ))
         );
-        assert_eq!(summary.controls.first(), Some(&FlowControl::TakeOver));
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+
+        let mut resumed = run.clone();
+        let effects = resumed.control(FlowControl::Resume).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenUnattendedStage {
+                    resume: Some(StageResume {
+                        nudge: Nudge::NoPullRequest,
+                        ..
+                    }),
+                    replaces: Some(replaced),
+                    ..
+                }] if *replaced == view(21)
+            ),
+            "resuming a missing PR runs the agent again: {effects:?}"
+        );
 
         let effects = run.control(FlowControl::TakeOver).unwrap();
         assert_eq!(
@@ -9595,6 +9912,7 @@ mod tests {
                 },
             }]
         );
+        run.handle(FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent));
 
         let effects = run.control(FlowControl::Resume).unwrap();
         assert_eq!(
@@ -10131,13 +10449,14 @@ mod tests {
                 )
                 .is_err()
         );
-        registry.handle(wt(8), FlowEvent::ViewOpened { view: view(80) });
+        registry.handle(wt(8), FlowEvent::ViewOpened { view: view(80) }, 0);
         registry.handle(
             wt(8),
             FlowEvent::SessionCaptured {
                 view: view(80),
                 session_id: "sess-80".to_owned(),
             },
+            0,
         );
         let serialized = serde_json::to_string(&registry).unwrap();
         let mut restored: FlowRegistry = serde_json::from_str(&serialized).unwrap();
@@ -10599,6 +10918,7 @@ mod tests {
                 result: Ok(oid(head)),
                 now_secs: 1000,
             },
+            0,
         );
     }
 
@@ -10620,7 +10940,11 @@ mod tests {
         snapshot: PrSnapshot,
         now_secs: u64,
     ) -> Vec<FlowEffect> {
-        registry.handle(wt(worktree), FlowEvent::PrSnapshot { snapshot, now_secs })
+        registry.handle(
+            wt(worktree),
+            FlowEvent::PrSnapshot { snapshot, now_secs },
+            now_secs,
+        )
     }
 
     fn merged_after_its_rebase(registry: &mut FlowRegistry, worktree: u64, new_head: char) {
@@ -10630,6 +10954,7 @@ mod tests {
             FlowEvent::RebaseFinished(RebaseOutcome::Clean {
                 new_head: new_head_oid.clone(),
             }),
+            0,
         );
         registry.handle(
             wt(worktree),
@@ -10637,6 +10962,7 @@ mod tests {
                 result: Ok(()),
                 now_secs: 2000,
             },
+            0,
         );
         let effects = polled(
             registry,
@@ -10654,6 +10980,7 @@ mod tests {
                 outcome: MergeOutcome::Merged,
                 now_secs: 2110,
             },
+            0,
         );
         assert!(!registry.get(wt(worktree)).unwrap().is_active());
     }
@@ -10662,6 +10989,256 @@ mod tests {
         vec![FlowEffect::RunRebase {
             worktree: wt(worktree),
         }]
+    }
+
+    const WORKFLOW_SCOPE_REFUSAL: &str = "gh pr merge: GraphQL: refusing to allow an OAuth App \
+        to create or update workflow `.github/workflows/ci.yaml` without `workflow` scope";
+
+    fn merge_attempted(registry: &mut FlowRegistry, worktree: u64, at_secs: u64) {
+        let effects = polled(
+            registry,
+            worktree,
+            green('a', MergeStateStatus::Clean),
+            at_secs,
+        );
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]),
+            "{effects:?}"
+        );
+        let paused = registry.handle(
+            wt(worktree),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(WORKFLOW_SCOPE_REFUSAL.to_owned()),
+                now_secs: at_secs + 1,
+            },
+            at_secs + 1,
+        );
+        assert!(
+            matches!(paused.as_slice(), [FlowEffect::Alert { urgent: true, .. }]),
+            "{paused:?}"
+        );
+    }
+
+    fn resumed_to_merge(registry: &mut FlowRegistry, worktree: u64, at_secs: u64) {
+        assert_eq!(
+            registry
+                .control(wt(worktree), FlowControl::Resume, at_secs)
+                .unwrap(),
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(worktree)
+            }]
+        );
+        registry.handle(
+            wt(worktree),
+            FlowEvent::PushFinished {
+                result: Ok(oid('a')),
+                now_secs: at_secs + 1,
+            },
+            at_secs + 1,
+        );
+    }
+
+    #[test]
+    fn a_merge_refused_for_a_missing_workflow_scope_says_how_to_grant_it() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut registry, 1, 1100);
+        let summary = registry.summary(wt(1)).unwrap();
+        assert_eq!(
+            summary.status.pause_reason(),
+            Some(PauseReason::MergeFailed)
+        );
+        let detail = summary.detail.unwrap();
+        assert!(
+            detail.contains("; run `gh auth refresh -s workflow`, then resume"),
+            "{detail}"
+        );
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+    }
+
+    #[test]
+    fn a_resume_that_ends_in_the_same_pause_within_a_minute_is_not_offered_again() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut registry, 1, 1100);
+        resumed_to_merge(&mut registry, 1, 1110);
+        let repeated = polled(&mut registry, 1, green('a', MergeStateStatus::Clean), 1140);
+        assert!(
+            matches!(repeated.as_slice(), [FlowEffect::MergePr { .. }]),
+            "{repeated:?}"
+        );
+        let alerts = registry.handle(
+            wt(1),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(WORKFLOW_SCOPE_REFUSAL.to_owned()),
+                now_secs: 1141,
+            },
+            1141,
+        );
+        let [FlowEffect::Alert { detail: said, .. }] = alerts.as_slice() else {
+            panic!("the repeated pause alerts once: {alerts:?}");
+        };
+        let summary = registry.summary(wt(1)).unwrap();
+        assert_eq!(summary.detail.as_deref(), Some(said.as_str()));
+        assert!(
+            said.contains("; run `gh auth refresh -s workflow`, then retry the step"),
+            "{said}"
+        );
+        assert_eq!(summary.controls.first(), Some(&FlowControl::RetryStep));
+        assert!(!summary.controls.contains(&FlowControl::Resume));
+        assert!(!summary.controls.contains(&FlowControl::AutoRest));
+        assert!(
+            registry
+                .control(wt(1), FlowControl::Resume, 1150)
+                .unwrap_err()
+                .contains("is not available")
+        );
+
+        let saved = serde_json::to_value(&registry).unwrap();
+        let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded, registry);
+        assert!(
+            !reloaded
+                .summary(wt(1))
+                .unwrap()
+                .controls
+                .contains(&FlowControl::Resume)
+        );
+
+        assert_eq!(
+            registry
+                .control(wt(1), FlowControl::RetryStep, 1160)
+                .unwrap(),
+            vec![FlowEffect::PushIfAhead { worktree: wt(1) }]
+        );
+    }
+
+    #[test]
+    fn a_resume_that_ends_in_another_pause_or_after_a_minute_is_offered_again() {
+        let mut later = FlowRegistry::default();
+        landing_in(&mut later, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut later, 1, 1100);
+        resumed_to_merge(&mut later, 1, 1110);
+        merge_attempted(&mut later, 1, 1200);
+        let summary = later.summary(wt(1)).unwrap();
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+
+        let mut other = FlowRegistry::default();
+        landing_in(&mut other, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut other, 1, 1100);
+        resumed_to_merge(&mut other, 1, 1110);
+        polled(&mut other, 1, green('a', MergeStateStatus::Clean), 1140);
+        other.handle(
+            wt(1),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed("Pull request is not mergeable".to_owned()),
+                now_secs: 1141,
+            },
+            1141,
+        );
+        let summary = other.summary(wt(1)).unwrap();
+        assert_eq!(
+            summary.status.pause_reason(),
+            Some(PauseReason::MergeFailed)
+        );
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+    }
+
+    #[test]
+    fn a_step_that_goes_quiet_resumes_its_session_once_with_a_nudge_then_pauses() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        let idle = StepFailure::Idle {
+            limit_secs: NonZeroU64::new(60).unwrap(),
+        };
+        run.handle(FlowEvent::ViewOpened { view: view(10) });
+        run.handle(FlowEvent::SessionCaptured {
+            view: view(10),
+            session_id: "sess-1".to_owned(),
+        });
+        let healed = run.handle(FlowEvent::TerminalExited {
+            view: view(10),
+            exit: TerminalExit::Code(1),
+            failure: Some(idle.clone()),
+        });
+        let [
+            FlowEffect::Alert {
+                title,
+                detail,
+                urgent: false,
+                ..
+            },
+            FlowEffect::OpenUnattendedStage {
+                resume: Some(resume),
+                replaces: Some(replaced),
+                ..
+            },
+        ] = healed.as_slice()
+        else {
+            panic!("the first idle-out resumes the session: {healed:?}");
+        };
+        assert_eq!(title, "Flow resumed itself");
+        assert_eq!(
+            detail,
+            "review was idle past its 1m limit; it nudged the same session once"
+        );
+        assert_eq!(resume.session, session("sess-1"));
+        assert_eq!(resume.nudge, Nudge::WentQuiet);
+        assert_eq!(*replaced, view(10));
+        assert!(run.is_active());
+
+        let saved = serde_json::to_value(&run).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, run);
+
+        run.handle(FlowEvent::ViewOpened { view: view(11) });
+        let paused = run.handle(FlowEvent::TerminalExited {
+            view: view(11),
+            exit: TerminalExit::Code(1),
+            failure: Some(idle),
+        });
+        assert!(
+            matches!(paused.as_slice(), [FlowEffect::Alert { urgent: true, .. }]),
+            "the second idle-out pauses: {paused:?}"
+        );
+        let summary = run.summary();
+        assert_eq!(summary.status.pause_reason(), Some(PauseReason::StepFailed));
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+
+        let resumed = run.control(FlowControl::Resume).unwrap();
+        let [
+            FlowEffect::OpenUnattendedStage {
+                resume: Some(resume),
+                ..
+            },
+        ] = resumed.as_slice()
+        else {
+            panic!("resume continues the session: {resumed:?}");
+        };
+        assert_eq!(
+            resume.nudge,
+            Nudge::Stopped("review was idle past its 1m limit".to_owned())
+        );
+
+        run.handle(FlowEvent::ViewOpened { view: view(12) });
+        run.handle(FlowEvent::TerminalExited {
+            view: view(12),
+            exit: TerminalExit::Code(1),
+            failure: Some(StepFailure::Idle {
+                limit_secs: NonZeroU64::new(60).unwrap(),
+            }),
+        });
+        assert_eq!(
+            run.summary().status.pause_reason(),
+            Some(PauseReason::StepFailed),
+            "a resumed step has spent its one nudge"
+        );
     }
 
     #[test]
@@ -10806,6 +11383,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::RebaseFinished(RebaseOutcome::Failed("git fetch: no".to_owned())),
+            0,
         );
         assert_eq!(
             registry.summary(wt(1)).unwrap().status.pause_reason(),
@@ -10820,6 +11398,7 @@ mod tests {
                 result: Ok(oid('a')),
                 now_secs: 1200,
             },
+            0,
         );
         assert_eq!(polled(&mut registry, 1, green('a', behind), 1210), vec![]);
         assert_eq!(
@@ -10843,13 +11422,14 @@ mod tests {
             polled(&mut registry, 1, green('a', behind), 1100),
             rebases(1)
         );
-        registry.handle(wt(1), FlowEvent::RebaseFinished(RebaseOutcome::Already));
+        registry.handle(wt(1), FlowEvent::RebaseFinished(RebaseOutcome::Already), 0);
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
                 result: Ok(oid('a')),
                 now_secs: 1200,
             },
+            0,
         );
         let failing = pr(
             'a',
@@ -10876,8 +11456,9 @@ mod tests {
             FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
                 prompt: said("fix it"),
             })),
+            0,
         );
-        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) });
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) }, 0);
         registry.handle(
             wt(1),
             FlowEvent::TerminalExited {
@@ -10885,12 +11466,14 @@ mod tests {
                 exit: TerminalExit::Code(0),
                 failure: None,
             },
+            0,
         );
         registry.handle(
             wt(1),
             FlowEvent::FixChecksPostConditionsChecked(Ok(FixedChecks::Committed {
                 new_head: oid('b'),
             })),
+            0,
         );
         registry.handle(
             wt(1),
@@ -10898,6 +11481,7 @@ mod tests {
                 result: Ok(oid('b')),
                 now_secs: 1400,
             },
+            0,
         );
         assert_eq!(
             polled(&mut registry, 1, green('b', behind), 1500),
@@ -10959,8 +11543,9 @@ mod tests {
             FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
                 prompt: said("fix it"),
             })),
+            0,
         );
-        registry.handle(wt(3), FlowEvent::ViewOpened { view: view(30) });
+        registry.handle(wt(3), FlowEvent::ViewOpened { view: view(30) }, 0);
         registry.handle(
             wt(3),
             FlowEvent::TerminalExited {
@@ -10968,12 +11553,14 @@ mod tests {
                 exit: TerminalExit::Code(0),
                 failure: None,
             },
+            0,
         );
         registry.handle(
             wt(3),
             FlowEvent::FixChecksPostConditionsChecked(Ok(FixedChecks::Committed {
                 new_head: oid('e'),
             })),
+            0,
         );
         registry.handle(
             wt(3),
@@ -10981,6 +11568,7 @@ mod tests {
                 result: Ok(oid('e')),
                 now_secs: 1150,
             },
+            0,
         );
         assert_eq!(polled(&mut registry, 3, fixed_and_pending, 1200), vec![]);
         let fixing = registry.summary(wt(3)).unwrap();
@@ -11053,13 +11641,14 @@ mod tests {
             polled(&mut registry, 1, green('a', behind), 1100),
             rebases(1)
         );
-        registry.handle(wt(1), FlowEvent::RebaseFinished(RebaseOutcome::Already));
+        registry.handle(wt(1), FlowEvent::RebaseFinished(RebaseOutcome::Already), 0);
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
                 result: Ok(oid('a')),
                 now_secs: 1200,
             },
+            0,
         );
         let renamed = |head: char| {
             let mut snapshot = green(head, behind);
@@ -11198,13 +11787,14 @@ mod tests {
             polled(&mut registry, 1, green('a', behind), 1100),
             rebases(1)
         );
-        registry.handle(wt(1), FlowEvent::RebaseFinished(RebaseOutcome::Already));
+        registry.handle(wt(1), FlowEvent::RebaseFinished(RebaseOutcome::Already), 0);
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
                 result: Ok(oid('a')),
                 now_secs: 1150,
             },
+            0,
         );
         let renamed = |head: char| {
             let mut snapshot = green(head, behind);
@@ -11356,8 +11946,9 @@ mod tests {
                 onto: "origin/main".to_owned(),
                 prompt: "resolve it".to_owned(),
             }),
+            0,
         );
-        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) });
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) }, 0);
         registry.control(wt(1), FlowControl::Pause, 1110).unwrap();
 
         landing_in(&mut registry, 2, FlowMode::Unattended, 'b');
@@ -12377,10 +12968,7 @@ mod tests {
                 .control(FlowControl::Resume)
                 .unwrap()
                 .as_slice(),
-            [FlowEffect::OpenUnattendedStage {
-                resume_session: None,
-                ..
-            }]
+            [FlowEffect::OpenUnattendedStage { resume: None, .. }]
         ));
 
         let mut failed_stop = from_running.clone();
@@ -12675,10 +13263,8 @@ mod tests {
                 "review ran past its 30s limit",
             ),
             (
-                StepFailure::Idle {
-                    limit_secs: limit(60),
-                },
-                "review was idle past its 1m limit",
+                StepFailure::Said(StepSaid::folded("claude exited with exit status: 1")),
+                "review failed: claude exited with exit status: 1",
             ),
         ] {
             let (mut run, _) = FlowRun::start(
@@ -12748,7 +13334,7 @@ mod tests {
                     retry_effects.as_slice(),
                     [FlowEffect::OpenUnattendedStage {
                         limits,
-                        resume_session: None,
+                        resume: None,
                         replaces: Some(replaced),
                         ..
                     }] if *limits == updated && *replaced == view(10)
@@ -12764,10 +13350,10 @@ mod tests {
                     resume_effects.as_slice(),
                     [FlowEffect::OpenUnattendedStage {
                         limits,
-                        resume_session: Some(resumed),
+                        resume: Some(resumed),
                         replaces: Some(replaced),
                         ..
-                    }] if *limits == updated && resumed.as_str() == "sess-1" && *replaced == view(10)
+                    }] if *limits == updated && resumed.session.as_str() == "sess-1" && *replaced == view(10)
                 ),
                 "{resume_effects:?}"
             );
@@ -12945,7 +13531,7 @@ mod tests {
                 next.as_slice(),
                 [FlowEffect::OpenUnattendedStage {
                     view_name,
-                    resume_session: None,
+                    resume: None,
                     replaces: Some(replaced),
                     ..
                 }] if view_name == "illegal-states" && *replaced == view(10)
@@ -12969,9 +13555,9 @@ mod tests {
             matches!(
                 resumed_unconfirmed.as_slice(),
                 [FlowEffect::OpenUnattendedStage {
-                    resume_session: Some(resumed),
+                    resume: Some(resumed),
                     ..
-                }] if resumed.as_str() == "sess-1"
+                }] if resumed.session.as_str() == "sess-1"
             ),
             "{resumed_unconfirmed:?}"
         );
@@ -13940,7 +14526,7 @@ mod tests {
             }]
         ));
         let view = ViewId::of(1).unwrap();
-        let after_open = registry.handle(wt(7), FlowEvent::ViewOpened { view });
+        let after_open = registry.handle(wt(7), FlowEvent::ViewOpened { view }, 0);
         assert_eq!(after_open, []);
 
         let after_exit = registry.handle(
@@ -13950,13 +14536,14 @@ mod tests {
                 exit: TerminalExit::Code(0),
                 failure: None,
             },
+            0,
         );
         assert!(matches!(
             after_exit.as_slice(),
             [FlowEffect::CheckReviewFix { .. }]
         ));
 
-        let finished = registry.handle(wt(7), FlowEvent::StagePostConditionsChecked(Ok(())));
+        let finished = registry.handle(wt(7), FlowEvent::StagePostConditionsChecked(Ok(())), 0);
         assert!(
             finished
                 .iter()

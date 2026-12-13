@@ -1845,6 +1845,7 @@ impl Actor {
                                 view,
                                 session_id: session_id.clone(),
                             },
+                            unix_now_secs(),
                         );
                         self.log_alerts(effects);
                         self.dirty = true;
@@ -1930,7 +1931,7 @@ impl Actor {
             FlowEvent::ViewOpened { view } => Some(*view),
             _ => None,
         };
-        let effects = self.registry.handle(worktree, event);
+        let effects = self.registry.handle(worktree, event, unix_now_secs());
         self.dirty = true;
         self.settle_ended(worktree);
         self.dispatch(effects, worker_tx);
@@ -2034,6 +2035,7 @@ impl Actor {
                 exit,
                 failure,
             },
+            unix_now_secs(),
         );
         self.dirty = true;
         self.dispatch(effects, worker_tx);
@@ -2091,6 +2093,7 @@ impl Actor {
                 view,
                 session_id: session_id.as_str().to_owned(),
             },
+            unix_now_secs(),
         );
         self.log_alerts(effects);
         self.dirty = true;
@@ -2181,9 +2184,11 @@ impl Actor {
                     Err(why) => {
                         self.close_step_view(replaces);
                         self.dirty = true;
-                        return self
-                            .registry
-                            .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                        return self.registry.handle(
+                            worktree,
+                            FlowEvent::ViewOpenFailed { why },
+                            unix_now_secs(),
+                        );
                     }
                 };
                 let generation = self.current_generation(worktree);
@@ -2211,10 +2216,10 @@ impl Actor {
                 harness,
                 stage,
                 limits,
-                resume_session,
+                resume,
                 replaces,
             } => {
-                let work = if let Some(session) = resume_session {
+                let work = if let Some(resume) = resume {
                     let (review_dir, wants_text_out, access) = match &stage {
                         UnattendedStage::Review {
                             review,
@@ -2232,8 +2237,12 @@ impl Actor {
                         }
                     };
                     StepWork::Continue {
-                        prompt: ops::continue_stage_prompt(&stage, review_dir.as_deref()),
-                        session,
+                        prompt: ops::continue_stage_prompt(
+                            &stage,
+                            review_dir.as_deref(),
+                            &resume.nudge,
+                        ),
+                        session: resume.session,
                         wants_text_out,
                         access,
                     }
@@ -2243,9 +2252,11 @@ impl Actor {
                         Err(why) => {
                             self.close_step_view(replaces);
                             self.dirty = true;
-                            return self
-                                .registry
-                                .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                            return self.registry.handle(
+                                worktree,
+                                FlowEvent::ViewOpenFailed { why },
+                                unix_now_secs(),
+                            );
                         }
                     };
                     match stage {
@@ -2274,9 +2285,11 @@ impl Actor {
                             Err(why) => {
                                 self.close_step_view(replaces);
                                 self.dirty = true;
-                                return self
-                                    .registry
-                                    .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                                return self.registry.handle(
+                                    worktree,
+                                    FlowEvent::ViewOpenFailed { why },
+                                    unix_now_secs(),
+                                );
                             }
                         },
                         UnattendedStage::ReviewFix(fix) => {
@@ -2291,9 +2304,11 @@ impl Actor {
                                 Err(why) => {
                                     self.close_step_view(replaces);
                                     self.dirty = true;
-                                    return self
-                                        .registry
-                                        .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                                    return self.registry.handle(
+                                        worktree,
+                                        FlowEvent::ViewOpenFailed { why },
+                                        unix_now_secs(),
+                                    );
                                 }
                             }
                         }
@@ -2350,9 +2365,11 @@ impl Actor {
             }
             FlowEffect::OpenTakeOver { worktree, opens } => {
                 if self.control_failure.is_some() {
-                    return self
-                        .registry
-                        .handle(worktree, FlowEvent::TakeOverFailed { why: None });
+                    return self.registry.handle(
+                        worktree,
+                        FlowEvent::TakeOverFailed { why: None },
+                        unix_now_secs(),
+                    );
                 }
                 match opens {
                     TakeOverOpens::PausedView(view) => {
@@ -2360,6 +2377,7 @@ impl Actor {
                             Ok(()) => self.registry.handle(
                                 worktree,
                                 FlowEvent::TakeOverOpened(TakeOverConfirmed::PausedView(view)),
+                                unix_now_secs(),
                             ),
                             Err(why) => {
                                 self.control_failure = Some(format!(
@@ -2393,8 +2411,11 @@ impl Actor {
                         Err(why) => {
                             self.control_failure =
                                 Some(format!("the takeover could not be made: {why}"));
-                            self.registry
-                                .handle(worktree, FlowEvent::TakeOverFailed { why: None })
+                            self.registry.handle(
+                                worktree,
+                                FlowEvent::TakeOverFailed { why: None },
+                                unix_now_secs(),
+                            )
                         }
                     },
                 }
@@ -2803,9 +2824,11 @@ impl Actor {
             Err(why) => {
                 self.close_step_view(opening.replaces);
                 self.dirty = true;
-                return self
-                    .registry
-                    .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                return self.registry.handle(
+                    worktree,
+                    FlowEvent::ViewOpenFailed { why },
+                    unix_now_secs(),
+                );
             }
         };
         let files = ops::StepFiles::in_run_dir(&run_dir, &stamp, wants_text_out);
@@ -2939,13 +2962,17 @@ impl Actor {
                 Ok(()) => self.registry.handle(
                     worktree,
                     FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+                    unix_now_secs(),
                 ),
                 Err(why) => {
                     self.control_failure = Some(format!(
                         "the flow paused, but the takeover did not open: {why}"
                     ));
-                    self.registry
-                        .handle(worktree, FlowEvent::TakeOverFailed { why: None })
+                    self.registry.handle(
+                        worktree,
+                        FlowEvent::TakeOverFailed { why: None },
+                        unix_now_secs(),
+                    )
                 }
             };
         };
@@ -2953,9 +2980,11 @@ impl Actor {
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: worker limit {WORKERS_MAX} reached"
             ));
-            return self
-                .registry
-                .handle(worktree, FlowEvent::TakeOverFailed { why: None });
+            return self.registry.handle(
+                worktree,
+                FlowEvent::TakeOverFailed { why: None },
+                unix_now_secs(),
+            );
         };
         let layouts = self.layouts.clone();
         let generation = self.current_generation(worktree);
@@ -2996,9 +3025,11 @@ impl Actor {
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: {error}"
             ));
-            return self
-                .registry
-                .handle(worktree, FlowEvent::TakeOverFailed { why: None });
+            return self.registry.handle(
+                worktree,
+                FlowEvent::TakeOverFailed { why: None },
+                unix_now_secs(),
+            );
         }
         Vec::new()
     }
@@ -3166,6 +3197,7 @@ impl Actor {
                 FlowEvent::WorkerFailed {
                     why: format!("flow worker limit of {WORKERS_MAX} reached"),
                 },
+                unix_now_secs(),
             );
         };
         let worker_tx = tx.clone();
@@ -3198,6 +3230,7 @@ impl Actor {
                 FlowEvent::WorkerFailed {
                     why: format!("could not spawn flow worker: {error}"),
                 },
+                unix_now_secs(),
             );
         }
         if let Some(stop) = opens_step {

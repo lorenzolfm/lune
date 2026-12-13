@@ -414,7 +414,7 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
             FlowEntry::PullRequest,
         )
         .unwrap();
-    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view }, 0);
     let alerts = flows.handle(
         worktree,
         FlowEvent::TerminalExited {
@@ -422,6 +422,7 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
             exit: TerminalExit::Code(1),
             failure,
         },
+        0,
     );
     let said = "review ran past its 1s limit; retry the step, or take over to see what went wrong";
     let [FlowEffect::Alert { detail, .. }] = alerts.as_slice() else {
@@ -772,13 +773,14 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
             FlowEntry::PullRequest,
         )
         .unwrap();
-    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view }, 0);
     flows.handle(
         worktree,
         FlowEvent::SessionCaptured {
             view: step_view,
             session_id: session.as_str().to_owned(),
         },
+        0,
     );
     let alerts = flows.handle(
         worktree,
@@ -787,6 +789,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
             exit: TerminalExit::Code(1),
             failure,
         },
+        0,
     );
     let said =
         "review ran past its 1s limit; resume to continue the same session, or retry to start over";
@@ -804,7 +807,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
     let resumed_effects = flows.control(worktree, FlowControl::Resume, 10).unwrap();
     let [
         FlowEffect::OpenUnattendedStage {
-            resume_session: Some(resumed_session),
+            resume: Some(resume),
             limits,
             ..
         },
@@ -812,6 +815,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
     else {
         panic!("resuming opens the same session: {resumed_effects:?}");
     };
+    let resumed_session = &resume.session;
     assert_eq!(resumed_session.as_str(), "sess-timeout");
     assert_eq!(*limits, raised);
 
@@ -1091,7 +1095,7 @@ fn agy_runtime_auth_error_writes_auth_failure_and_pauses_flow_with_auth_reason()
             FlowEntry::PullRequest,
         )
         .unwrap();
-    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view }, 0);
     let effects = flows.handle(
         worktree,
         FlowEvent::TerminalExited {
@@ -1099,6 +1103,7 @@ fn agy_runtime_auth_error_writes_auth_failure_and_pauses_flow_with_auth_reason()
             exit: TerminalExit::Code(1),
             failure: Some(failure),
         },
+        0,
     );
     let [FlowEffect::Alert { title, detail, .. }] = effects.as_slice() else {
         panic!("expected auth pause alert: {effects:?}");
