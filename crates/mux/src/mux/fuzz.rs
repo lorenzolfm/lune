@@ -544,8 +544,7 @@ impl Harness {
         let cwd = fuzz_cwd(rng);
         let pid = self.next_process_id();
         let (control, placing, stand_in, placement) = self.wake.terminal(size);
-        let terminal =
-            Terminal::running(key.made, tag.clone(), size, cwd.clone(), pid, ends, control);
+        let terminal = Terminal::running(key, tag.clone(), size, cwd.clone(), pid, ends, control);
         let result = reserved.place(Ok((terminal, placing)));
         if self.ended.is_some() {
             assert_eq!(
