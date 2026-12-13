@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -39,10 +40,96 @@ pub struct FindingCounts {
     pub filed: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewMutationOp {
+    EditFindingDraft { id: FindingId, draft: String },
+    PickFindingWithDraft { id: FindingId, draft: String },
+    ToggleFindingPicked { id: FindingId },
+    EditReplyDraft { id: FindingId, draft: String },
+    PickReplyWithDraft { id: FindingId, draft: String },
+    ToggleReplyPicked { id: FindingId },
+    EditDraftAck { kind: DraftAckKind, note: String },
+    ToggleDraftAckKind,
+}
+
+impl ReviewMutationOp {
+    pub fn apply(&self, report: &mut ReviewReport) -> Result<(), String> {
+        match self {
+            ReviewMutationOp::EditFindingDraft { id, draft } => {
+                report.edit_finding_draft(id, draft)
+            }
+            ReviewMutationOp::PickFindingWithDraft { id, draft } => {
+                report.pick_finding_with_draft(id, draft)
+            }
+            ReviewMutationOp::ToggleFindingPicked { id } => {
+                report.toggle_finding_picked(id).map(|_| ())
+            }
+            ReviewMutationOp::EditReplyDraft { id, draft } => report.edit_reply_draft(id, draft),
+            ReviewMutationOp::PickReplyWithDraft { id, draft } => {
+                report.pick_reply_with_draft(id, draft)
+            }
+            ReviewMutationOp::ToggleReplyPicked { id } => {
+                report.toggle_reply_picked(id).map(|_| ())
+            }
+            ReviewMutationOp::EditDraftAck { kind, note } => report.edit_draft_ack(*kind, note),
+            ReviewMutationOp::ToggleDraftAckKind => {
+                let ack = report
+                    .draft_ack()
+                    .cloned()
+                    .ok_or_else(|| "no drafted ACK to update".to_owned())?;
+                let next_kind = ack.kind().toggle();
+                let note = ack.note_str().unwrap_or("").to_owned();
+                report.edit_draft_ack(next_kind, &note)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MutationOutcome {
-    Saved,
-    Conflict,
+pub enum ReviewMutationErrorKind {
+    ReviewSave,
+    FindingPick,
+    ReplyPick,
+    AckKind,
+}
+
+impl ReviewMutationErrorKind {
+    #[must_use]
+    pub fn format_notice(self, why: &str) -> String {
+        match self {
+            ReviewMutationErrorKind::ReviewSave => format!("review save failed: {why}"),
+            ReviewMutationErrorKind::FindingPick => format!("could not update pick: {why}"),
+            ReviewMutationErrorKind::ReplyPick => format!("could not update reply pick: {why}"),
+            ReviewMutationErrorKind::AckKind => format!("could not update ACK kind: {why}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewMutationOrigin {
+    FindingsPane,
+    ReviewPane,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewMutation {
+    pub origin: ReviewMutationOrigin,
+    pub dir: PathBuf,
+    pub head_sha: GitOid,
+    pub expected_revision: u64,
+    pub op: ReviewMutationOp,
+    pub error_kind: ReviewMutationErrorKind,
+    pub recovery_editor: Option<Box<DraftEditor>>,
+    pub keep_visible: bool,
+}
+
+pub fn execute_review_mutation(mutation: &ReviewMutation) -> Result<UpdateOutcome, String> {
+    review_store::update_review_dir(
+        &mutation.dir,
+        &mutation.head_sha,
+        mutation.expected_revision,
+        |report| mutation.op.apply(report),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,32 +173,6 @@ impl LoadedFindings {
             self.report.findings().len()
         );
         counts
-    }
-
-    pub fn mutate_and_save(
-        &mut self,
-        mutate: impl FnOnce(&mut ReviewReport) -> Result<(), String>,
-    ) -> Result<MutationOutcome, String> {
-        match review_store::update_review_dir(
-            &self.dir,
-            self.report.head_sha(),
-            self.report.revision(),
-            mutate,
-        )? {
-            UpdateOutcome::Saved { report, pr_summary } => {
-                self.report = report;
-                self.pr_summary = pr_summary;
-                Ok(MutationOutcome::Saved)
-            }
-            UpdateOutcome::Conflict {
-                latest_report,
-                latest_summary,
-            } => {
-                self.report = latest_report;
-                self.pr_summary = latest_summary;
-                Ok(MutationOutcome::Conflict)
-            }
-        }
     }
 }
 
@@ -177,7 +238,7 @@ impl DraftTarget {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftEditor {
     pub target: DraftTarget,
     pub location: String,
@@ -815,7 +876,7 @@ pub enum FindingsSyncTarget {
 pub enum FindingsAction {
     None,
     Redraw,
-    Mutated,
+    Mutate(Box<ReviewMutation>),
     Notice(String),
     JumpToDiff {
         finding_id: FindingId,
@@ -958,14 +1019,95 @@ impl FindingsPane {
         }
     }
 
-    pub fn pin_saved(
+    #[must_use]
+    pub fn pinned_refresh_source(&self, force: bool) -> Option<(GitHubPullPage, PathBuf, GitOid)> {
+        if let FindingsPaneState::Loaded(view) = &self.state
+            && view.pinned_past_review
+            && force
+            && view.editor.is_none()
+        {
+            Some((
+                view.pr.clone(),
+                view.loaded.dir.clone(),
+                view.loaded.report.head_sha().clone(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        matches!(
+            &self.state,
+            FindingsPaneState::Loaded(view) if view.pinned_past_review
+        )
+    }
+
+    #[must_use]
+    pub fn needs_sync(
+        &self,
+        pr: &GitHubPullPage,
+        exact_dir: Option<&Path>,
+        diff_head: Option<&GitOid>,
+        force: bool,
+    ) -> bool {
+        match &self.state {
+            FindingsPaneState::Loaded(view) if view.pinned_past_review => {
+                force && view.editor.is_none()
+            }
+            FindingsPaneState::Loaded(view) => {
+                if view.editor.is_some() {
+                    return false;
+                }
+                if force {
+                    return true;
+                }
+                if view.pr != *pr {
+                    return true;
+                }
+                match (exact_dir, diff_head) {
+                    (Some(dir), Some(head)) => {
+                        view.loaded.dir != dir || view.loaded.report.head_sha() != head
+                    }
+                    _ => false,
+                }
+            }
+            FindingsPaneState::Unavailable(_) => true,
+        }
+    }
+
+    pub fn update_worktree_head(&mut self, worktree_head: Option<GitOid>) -> bool {
+        if let FindingsPaneState::Loaded(view) = &mut self.state
+            && view.worktree_head != worktree_head
+        {
+            view.worktree_head = worktree_head;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_unavailable(&mut self, reason: FindingsUnavailableReason) -> bool {
+        if let FindingsPaneState::Loaded(view) = &self.state
+            && view.pinned_past_review
+        {
+            return false;
+        }
+        let changed = !matches!(
+            &self.state,
+            FindingsPaneState::Unavailable(current) if *current == reason
+        );
+        self.state = FindingsPaneState::Unavailable(reason);
+        changed
+    }
+
+    pub fn apply_pinned(
         &mut self,
         pr: GitHubPullPage,
-        dir: &Path,
-        head_sha: &GitOid,
         worktree_head: Option<GitOid>,
+        outcome: LoadOutcome,
     ) -> bool {
-        match load_review_dir(dir, head_sha) {
+        match outcome {
             LoadOutcome::Loaded(loaded) => {
                 self.state = FindingsPaneState::Loaded(Box::new(LoadedFindingsView {
                     pr,
@@ -991,7 +1133,49 @@ impl FindingsPane {
         }
     }
 
-    pub fn sync(&mut self, target: FindingsSyncTarget, force: bool) -> bool {
+    pub fn apply_pinned_refresh(
+        &mut self,
+        dir: &Path,
+        head_sha: &GitOid,
+        worktree_head: Option<GitOid>,
+        outcome: LoadOutcome,
+    ) -> bool {
+        let FindingsPaneState::Loaded(view) = &mut self.state else {
+            return false;
+        };
+        if !view.pinned_past_review
+            || view.loaded.dir != dir
+            || view.loaded.report.head_sha() != head_sha
+            || view.editor.is_some()
+        {
+            return false;
+        }
+        let mut dirty = false;
+        if view.worktree_head != worktree_head {
+            view.worktree_head = worktree_head;
+            dirty = true;
+        }
+        if let LoadOutcome::Loaded(fresh) = outcome
+            && *fresh != view.loaded
+        {
+            view.loaded = *fresh;
+            let total = selectable_items(&view.loaded.report).len();
+            if total == 0 {
+                view.cursor = 0;
+            } else {
+                view.cursor = view.cursor.min(total - 1);
+            }
+            dirty = true;
+        }
+        dirty
+    }
+
+    pub fn apply_sync(
+        &mut self,
+        target: FindingsSyncTarget,
+        outcome: Option<LoadOutcome>,
+        force: bool,
+    ) -> bool {
         if let FindingsPaneState::Loaded(view) = &mut self.state
             && view.pinned_past_review
         {
@@ -1004,9 +1188,9 @@ impl FindingsPane {
             if !force || view.editor.is_some() {
                 return false;
             }
-            let dir = view.loaded.dir.clone();
-            let head = view.loaded.report.head_sha().clone();
-            if let LoadOutcome::Loaded(fresh) = load_review_dir(&dir, &head)
+            if let Some(LoadOutcome::Loaded(fresh)) = outcome
+                && fresh.dir == view.loaded.dir
+                && fresh.report.head_sha() == view.loaded.report.head_sha()
                 && *fresh != view.loaded
             {
                 view.loaded = *fresh;
@@ -1054,6 +1238,9 @@ impl FindingsPane {
                         return false;
                     }
                 }
+                let Some(outcome) = outcome else {
+                    return false;
+                };
                 let (previous_selected, previous_scroll, previous_follow) = match &self.state {
                     FindingsPaneState::Loaded(view) if same_source => {
                         (selected_item_key(view), view.scroll, view.follow_cursor)
@@ -1061,7 +1248,7 @@ impl FindingsPane {
                     FindingsPaneState::Loaded(view) => (selected_item_key(view), 0, true),
                     FindingsPaneState::Unavailable(_) => (None, 0, true),
                 };
-                match load_review_dir(&dir, &head_sha) {
+                match outcome {
                     LoadOutcome::Loaded(loaded) => {
                         let cursor = previous_selected
                             .as_ref()
@@ -1125,6 +1312,93 @@ impl FindingsPane {
         }
     }
 
+    pub fn apply_mutation_result(
+        &mut self,
+        mutation: &ReviewMutation,
+        outcome: Result<UpdateOutcome, String>,
+    ) -> (bool, Option<String>) {
+        let FindingsPaneState::Loaded(view) = &mut self.state else {
+            return (false, None);
+        };
+        if view.loaded.dir != mutation.dir || *view.loaded.report.head_sha() != mutation.head_sha {
+            return (false, None);
+        }
+        match outcome {
+            Ok(UpdateOutcome::Saved { report, pr_summary }) => {
+                view.loaded.report = report;
+                view.loaded.pr_summary = pr_summary;
+                let total = selectable_items(&view.loaded.report).len();
+                if total == 0 {
+                    view.cursor = 0;
+                } else {
+                    view.cursor = view.cursor.min(total - 1);
+                }
+                (true, None)
+            }
+            Ok(UpdateOutcome::Conflict {
+                latest_report,
+                latest_summary,
+            }) => {
+                view.loaded.report = latest_report;
+                view.loaded.pr_summary = latest_summary;
+                let total = selectable_items(&view.loaded.report).len();
+                if total == 0 {
+                    view.cursor = 0;
+                } else {
+                    view.cursor = view.cursor.min(total - 1);
+                }
+                if let Some(mut editor) = mutation.recovery_editor.clone()
+                    && view.editor.is_none()
+                {
+                    editor.error = Some(
+                        "review.json changed on disk and was reloaded; press Ctrl+S again to apply"
+                            .to_owned(),
+                    );
+                    view.editor = Some(*editor);
+                }
+                (
+                    true,
+                    Some("review.json changed on disk; reloaded latest findings".to_owned()),
+                )
+            }
+            Err(why) => {
+                if let Some(mut editor) = mutation.recovery_editor.clone()
+                    && view.editor.is_none()
+                {
+                    editor.error = Some(format!("save failed: {why}"));
+                    view.editor = Some(*editor);
+                }
+                (true, Some(mutation.error_kind.format_notice(&why)))
+            }
+        }
+    }
+
+    pub fn apply_external_update(
+        &mut self,
+        dir: &Path,
+        report: &ReviewReport,
+        pr_summary: Option<&String>,
+    ) -> bool {
+        let FindingsPaneState::Loaded(view) = &mut self.state else {
+            return false;
+        };
+        if view.loaded.dir != dir || view.loaded.report.head_sha() != report.head_sha() {
+            return false;
+        }
+        if view.loaded.report == *report && view.loaded.pr_summary.as_ref() == pr_summary {
+            return false;
+        }
+        view.loaded.report = report.clone();
+        view.loaded.pr_summary = pr_summary.cloned();
+        let total = selectable_items(&view.loaded.report).len();
+        if total == 0 {
+            view.cursor = 0;
+        } else {
+            view.cursor = view.cursor.min(total - 1);
+        }
+        true
+    }
+
     pub fn select_finding(&mut self, id: &FindingId) -> bool {
         let FindingsPaneState::Loaded(view) = &mut self.state else {
             return false;
@@ -1173,43 +1447,33 @@ impl FindingsPane {
                 EditorOutcome::Save(draft) => {
                     let target = editor.target.clone();
                     let purpose = editor.purpose;
-                    let result =
-                        view.loaded
-                            .mutate_and_save(move |report| match (target, purpose) {
-                                (DraftTarget::Finding(finding_id), DraftPurpose::Edit { .. }) => {
-                                    report.edit_finding_draft(&finding_id, &draft)
-                                }
-                                (DraftTarget::Finding(finding_id), DraftPurpose::PickWithDraft) => {
-                                    report.pick_finding_with_draft(&finding_id, &draft)
-                                }
-                                (DraftTarget::Reply(reply_id), DraftPurpose::Edit { .. }) => {
-                                    report.edit_reply_draft(&reply_id, &draft)
-                                }
-                                (DraftTarget::Reply(reply_id), DraftPurpose::PickWithDraft) => {
-                                    report.pick_reply_with_draft(&reply_id, &draft)
-                                }
-                                (DraftTarget::DraftAck(kind), _) => {
-                                    report.edit_draft_ack(kind, &draft)
-                                }
-                            });
-                    return match result {
-                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
-                        Ok(MutationOutcome::Conflict) => {
-                            editor.error = Some(
-                                "review.json changed on disk and was reloaded; press Ctrl+S again to apply"
-                                    .to_owned(),
-                            );
-                            view.editor = Some(editor);
-                            FindingsAction::Notice(
-                                "review.json changed on disk; reloaded latest findings".to_owned(),
-                            )
+                    let op = match (target, purpose) {
+                        (DraftTarget::Finding(id), DraftPurpose::Edit { .. }) => {
+                            ReviewMutationOp::EditFindingDraft { id, draft }
                         }
-                        Err(why) => {
-                            editor.error = Some(format!("save failed: {why}"));
-                            view.editor = Some(editor);
-                            FindingsAction::Notice(format!("review save failed: {why}"))
+                        (DraftTarget::Finding(id), DraftPurpose::PickWithDraft) => {
+                            ReviewMutationOp::PickFindingWithDraft { id, draft }
+                        }
+                        (DraftTarget::Reply(id), DraftPurpose::Edit { .. }) => {
+                            ReviewMutationOp::EditReplyDraft { id, draft }
+                        }
+                        (DraftTarget::Reply(id), DraftPurpose::PickWithDraft) => {
+                            ReviewMutationOp::PickReplyWithDraft { id, draft }
+                        }
+                        (DraftTarget::DraftAck(kind), _) => {
+                            ReviewMutationOp::EditDraftAck { kind, note: draft }
                         }
                     };
+                    return FindingsAction::Mutate(Box::new(ReviewMutation {
+                        origin: ReviewMutationOrigin::FindingsPane,
+                        dir: view.loaded.dir.clone(),
+                        head_sha: view.loaded.report.head_sha().clone(),
+                        expected_revision: view.loaded.report.revision(),
+                        op,
+                        error_kind: ReviewMutationErrorKind::ReviewSave,
+                        recovery_editor: Some(Box::new(editor)),
+                        keep_visible: false,
+                    }));
                 }
             }
         }
@@ -1323,20 +1587,16 @@ impl FindingsPane {
                             "drafted ACK is already posted to GitHub".to_owned(),
                         );
                     }
-                    let next_kind = ack.kind().toggle();
-                    let note = ack.note_str().unwrap_or("").to_owned();
-                    match view
-                        .loaded
-                        .mutate_and_save(move |report| report.edit_draft_ack(next_kind, &note))
-                    {
-                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
-                        Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
-                            "review.json changed on disk; reloaded latest findings".to_owned(),
-                        ),
-                        Err(why) => {
-                            FindingsAction::Notice(format!("could not update ACK kind: {why}"))
-                        }
-                    }
+                    FindingsAction::Mutate(Box::new(ReviewMutation {
+                        origin: ReviewMutationOrigin::FindingsPane,
+                        dir: view.loaded.dir.clone(),
+                        head_sha: view.loaded.report.head_sha().clone(),
+                        expected_revision: view.loaded.report.revision(),
+                        op: ReviewMutationOp::ToggleDraftAckKind,
+                        error_kind: ReviewMutationErrorKind::AckKind,
+                        recovery_editor: None,
+                        keep_visible: false,
+                    }))
                 }
                 Some(SelectableItem::ThreadReply(idx)) => {
                     let reply = view.loaded.report.thread_replies()[*idx].clone();
@@ -1351,18 +1611,16 @@ impl FindingsPane {
                         return FindingsAction::Redraw;
                     }
                     let id = reply.id().clone();
-                    match view
-                        .loaded
-                        .mutate_and_save(move |report| report.toggle_reply_picked(&id).map(|_| ()))
-                    {
-                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
-                        Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
-                            "review.json changed on disk; reloaded latest findings".to_owned(),
-                        ),
-                        Err(why) => {
-                            FindingsAction::Notice(format!("could not update reply pick: {why}"))
-                        }
-                    }
+                    FindingsAction::Mutate(Box::new(ReviewMutation {
+                        origin: ReviewMutationOrigin::FindingsPane,
+                        dir: view.loaded.dir.clone(),
+                        head_sha: view.loaded.report.head_sha().clone(),
+                        expected_revision: view.loaded.report.revision(),
+                        op: ReviewMutationOp::ToggleReplyPicked { id },
+                        error_kind: ReviewMutationErrorKind::ReplyPick,
+                        recovery_editor: None,
+                        keep_visible: false,
+                    }))
                 }
                 Some(SelectableItem::Finding(idx)) => {
                     let mode = view.loaded.report.mode();
@@ -1391,15 +1649,16 @@ impl FindingsPane {
                         return FindingsAction::Redraw;
                     }
                     let id = finding.id().clone();
-                    match view.loaded.mutate_and_save(move |report| {
-                        report.toggle_finding_picked(&id).map(|_| ())
-                    }) {
-                        Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
-                        Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
-                            "review.json changed on disk; reloaded latest findings".to_owned(),
-                        ),
-                        Err(why) => FindingsAction::Notice(format!("could not update pick: {why}")),
-                    }
+                    FindingsAction::Mutate(Box::new(ReviewMutation {
+                        origin: ReviewMutationOrigin::FindingsPane,
+                        dir: view.loaded.dir.clone(),
+                        head_sha: view.loaded.report.head_sha().clone(),
+                        expected_revision: view.loaded.report.revision(),
+                        op: ReviewMutationOp::ToggleFindingPicked { id },
+                        error_kind: ReviewMutationErrorKind::FindingPick,
+                        recovery_editor: None,
+                        keep_visible: false,
+                    }))
                 }
             },
             KeyCode::Char('t') if bare => {
@@ -1414,18 +1673,16 @@ impl FindingsPane {
                         "drafted ACK is already posted to GitHub".to_owned(),
                     );
                 }
-                let next_kind = ack.kind().toggle();
-                let note = ack.note_str().unwrap_or("").to_owned();
-                match view
-                    .loaded
-                    .mutate_and_save(move |report| report.edit_draft_ack(next_kind, &note))
-                {
-                    Ok(MutationOutcome::Saved) => FindingsAction::Mutated,
-                    Ok(MutationOutcome::Conflict) => FindingsAction::Notice(
-                        "review.json changed on disk; reloaded latest findings".to_owned(),
-                    ),
-                    Err(why) => FindingsAction::Notice(format!("could not update ACK kind: {why}")),
-                }
+                FindingsAction::Mutate(Box::new(ReviewMutation {
+                    origin: ReviewMutationOrigin::FindingsPane,
+                    dir: view.loaded.dir.clone(),
+                    head_sha: view.loaded.report.head_sha().clone(),
+                    expected_revision: view.loaded.report.revision(),
+                    op: ReviewMutationOp::ToggleDraftAckKind,
+                    error_kind: ReviewMutationErrorKind::AckKind,
+                    recovery_editor: None,
+                    keep_visible: false,
+                }))
             }
             KeyCode::Char('e' | 'i') if bare => match items.get(view.cursor) {
                 None => FindingsAction::None,
@@ -2280,6 +2537,9 @@ pub enum PastReviewsOutcome {
 
 #[derive(Clone, Debug)]
 pub struct PastReviewsPicker {
+    token: Option<NonZeroU64>,
+    current_pr: Option<GitHubPullPage>,
+    loading: bool,
     reviews: Vec<SavedReview>,
     cursor: usize,
     scroll: usize,
@@ -2287,15 +2547,52 @@ pub struct PastReviewsPicker {
 
 impl PastReviewsPicker {
     #[must_use]
+    pub fn loading(token: NonZeroU64, current_pr: Option<GitHubPullPage>) -> Self {
+        PastReviewsPicker {
+            token: Some(token),
+            current_pr,
+            loading: true,
+            reviews: Vec::new(),
+            cursor: 0,
+            scroll: 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub fn open(mut reviews: Vec<SavedReview>, current_pr: Option<&GitHubPullPage>) -> Self {
         if let Some(pr) = current_pr {
             reviews.sort_by_key(|review| review.pr != *pr);
         }
         PastReviewsPicker {
+            token: None,
+            current_pr: current_pr.cloned(),
+            loading: false,
             reviews,
             cursor: 0,
             scroll: 0,
         }
+    }
+
+    #[must_use]
+    pub fn token(&self) -> Option<NonZeroU64> {
+        self.token
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn loaded(&mut self, mut reviews: Vec<SavedReview>) {
+        if let Some(pr) = &self.current_pr {
+            reviews.sort_by_key(|review| review.pr != *pr);
+        }
+        self.reviews = reviews;
+        self.loading = false;
+        self.cursor = 0;
+        self.scroll = 0;
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> PastReviewsOutcome {
@@ -2304,6 +2601,12 @@ impl PastReviewsPicker {
         }
         let bare = key.modifiers.is_empty();
         let shift = key.modifiers == KeyModifiers::SHIFT;
+        if self.loading {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('q') if bare => PastReviewsOutcome::Close,
+                _ => PastReviewsOutcome::Continue,
+            };
+        }
         let len = self.reviews.len();
         if len > 0 {
             self.cursor = self.cursor.min(len - 1);
@@ -2364,7 +2667,12 @@ impl PastReviewsPicker {
         ];
         let body_room = room.saturating_sub(footer.len()).max(1);
         let mut lines: Vec<Line<'static>> = Vec::new();
-        if self.reviews.is_empty() {
+        if self.loading {
+            lines.push(Line::styled(
+                " Loading saved reviews…",
+                Style::new().fg(moonlight::MUTE),
+            ));
+        } else if self.reviews.is_empty() {
             lines.push(Line::styled(
                 " No saved reviews found yet. Run Space r l on a PR link to start one.",
                 Style::new().fg(moonlight::MUTE),
@@ -2621,6 +2929,28 @@ mod tests {
         assert!(rendered.contains("check bounds"), "{rendered}");
     }
 
+    fn sync_from_disk(pane: &mut FindingsPane, target: FindingsSyncTarget, force: bool) -> bool {
+        let outcome = match &target {
+            FindingsSyncTarget::Available { dir, head_sha, .. } => {
+                Some(load_review_dir(dir, head_sha))
+            }
+            FindingsSyncTarget::Unavailable(_) => None,
+        };
+        pane.apply_sync(target, outcome, force)
+    }
+
+    fn key_and_apply_mutation(pane: &mut FindingsPane, key: &KeyEvent) -> FindingsAction {
+        let action = pane.key(key);
+        if let FindingsAction::Mutate(ref mutation) = action {
+            let outcome = execute_review_mutation(mutation);
+            let (_, notice) = pane.apply_mutation_result(mutation, outcome);
+            if let Some(msg) = notice {
+                return FindingsAction::Notice(msg);
+            }
+        }
+        action
+    }
+
     #[test]
     fn findings_pane_own_pr_toggles_picks_renders_outcomes_and_emits_start_fix() {
         let dir = tempfile::tempdir().unwrap();
@@ -2639,7 +2969,8 @@ mod tests {
         review_store::save_review_dir(dir.path(), &report, Some("Adds retry backoff")).unwrap();
 
         let mut pane = FindingsPane::empty();
-        assert!(pane.sync(
+        assert!(sync_from_disk(
+            &mut pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
                 dir: dir.path().to_path_buf(),
@@ -2677,19 +3008,19 @@ mod tests {
             pane.key(&KeyEvent::from(KeyCode::Char('j'))),
             FindingsAction::Redraw
         );
-        assert_eq!(
-            pane.key(&KeyEvent::from(KeyCode::Char('x'))),
-            FindingsAction::Mutated
-        );
+        assert!(matches!(
+            key_and_apply_mutation(&mut pane, &KeyEvent::from(KeyCode::Char('x'))),
+            FindingsAction::Mutate(_)
+        ));
 
         assert_eq!(
             pane.key(&KeyEvent::from(KeyCode::Char('j'))),
             FindingsAction::Redraw
         );
-        assert_eq!(
-            pane.key(&KeyEvent::from(KeyCode::Char('x'))),
-            FindingsAction::Mutated
-        );
+        assert!(matches!(
+            key_and_apply_mutation(&mut pane, &KeyEvent::from(KeyCode::Char('x'))),
+            FindingsAction::Mutate(_)
+        ));
 
         let act = pane.key(&KeyEvent::from(KeyCode::Char('a')));
         match act {
@@ -2724,7 +3055,8 @@ mod tests {
         review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
 
         let mut pane = FindingsPane::empty();
-        assert!(pane.sync(
+        assert!(sync_from_disk(
+            &mut pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
                 dir: dir.path().to_path_buf(),
@@ -2745,10 +3077,13 @@ mod tests {
             pane.is_capturing_keys(),
             "picking an undrafted follow-up on others' PR opens draft editor"
         );
-        assert_eq!(
-            pane.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
-            FindingsAction::Mutated
-        );
+        assert!(matches!(
+            key_and_apply_mutation(
+                &mut pane,
+                &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+            ),
+            FindingsAction::Mutate(_)
+        ));
         assert!(!pane.is_capturing_keys());
 
         let act = pane.key(&KeyEvent::from(KeyCode::Char('a')));
@@ -2818,14 +3153,14 @@ mod tests {
             worktree_head: Some(head.clone()),
         };
         let mut pane = FindingsPane::empty();
-        assert!(pane.sync(target.clone(), false));
+        assert!(sync_from_disk(&mut pane, target.clone(), false));
         assert_eq!(
             pane.key(&KeyEvent::from(KeyCode::Char('e'))),
             FindingsAction::Redraw
         );
         assert!(pane.is_capturing_keys());
         assert!(
-            !pane.sync(target, true),
+            !sync_from_disk(&mut pane, target, true),
             "forced sync must not discard an active draft editor"
         );
         assert!(pane.is_capturing_keys());
@@ -2914,7 +3249,8 @@ mod tests {
         review_store::save_review_dir(dir.path(), &report, None).unwrap();
 
         let mut pane = FindingsPane::empty();
-        assert!(pane.sync(
+        assert!(sync_from_disk(
+            &mut pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
                 dir: dir.path().to_path_buf(),
@@ -2928,10 +3264,10 @@ mod tests {
             pane.key(&KeyEvent::from(KeyCode::Char('a'))),
             FindingsAction::PostComments { pr: pr.clone() }
         );
-        assert_eq!(
-            pane.key(&KeyEvent::from(KeyCode::Char('x'))),
-            FindingsAction::Mutated
-        );
+        assert!(matches!(
+            key_and_apply_mutation(&mut pane, &KeyEvent::from(KeyCode::Char('x'))),
+            FindingsAction::Mutate(_)
+        ));
         assert_eq!(pane.tab_label(), "findings (1)");
 
         let ack_dir = tempfile::tempdir().unwrap();
@@ -2942,7 +3278,8 @@ mod tests {
         review_store::save_review_dir(ack_dir.path(), &ack_report, None).unwrap();
 
         let mut ack_pane = FindingsPane::empty();
-        assert!(ack_pane.sync(
+        assert!(sync_from_disk(
+            &mut ack_pane,
             FindingsSyncTarget::Available {
                 pr: pr.clone(),
                 dir: ack_dir.path().to_path_buf(),
@@ -2952,10 +3289,10 @@ mod tests {
             false,
         ));
         assert_eq!(ack_pane.tab_label(), "findings (ACK)");
-        assert_eq!(
-            ack_pane.key(&KeyEvent::from(KeyCode::Char('t'))),
-            FindingsAction::Mutated
-        );
+        assert!(matches!(
+            key_and_apply_mutation(&mut ack_pane, &KeyEvent::from(KeyCode::Char('t'))),
+            FindingsAction::Mutate(_)
+        ));
         assert_eq!(
             ack_pane.key(&KeyEvent::from(KeyCode::Char('a'))),
             FindingsAction::AckPull { pr }
@@ -2983,7 +3320,7 @@ mod tests {
             worktree_head: Some(head.clone()),
         };
         let mut pane = FindingsPane::empty();
-        assert!(pane.sync(target.clone(), false));
+        assert!(sync_from_disk(&mut pane, target.clone(), false));
 
         let draw_text = |pane: &mut FindingsPane| {
             let area = Rect::new(0, 0, 110, 24);
@@ -3033,7 +3370,7 @@ mod tests {
             lune_domain::reviews::IssueLink::parse("https://github.com/acme/widget/issues/360")
                 .unwrap();
         review_store::record_finding_issue(dir.path(), &head, &f2, issue_url).unwrap();
-        assert!(pane.sync(target, true));
+        assert!(sync_from_disk(&mut pane, target, true));
 
         let after = draw_text(&mut pane);
         assert!(after.contains("[filed: #360]"), "{after}");
