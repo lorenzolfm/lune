@@ -6,6 +6,7 @@ struct TerminalFont {
     static let readable: CGFloat = 11
     static let largest: CGFloat = 28
     static let smallest: CGFloat = 2
+    static let step: CGFloat = 2
     static let sideMax: UInt16 = terminalSideMax()
 
     private static let measured: CGFloat = 100
@@ -17,9 +18,21 @@ struct TerminalFont {
         CGSize(width: size * advance, height: size * leading)
     }
 
+    static func clamped(_ size: CGFloat) -> CGFloat {
+        min(max(size, smallest), largest)
+    }
+
+    static func zoomedIn(from size: CGFloat) -> CGFloat {
+        clamped(size + step)
+    }
+
+    static func zoomedOut(from size: CGFloat) -> CGFloat {
+        clamped(size - step)
+    }
+
     static func fitting(_ columns: UInt16, in width: CGFloat) -> CGFloat {
         let fit = width / (CGFloat(max(columns, 1)) * advance)
-        return min(max(fit, smallest), largest)
+        return clamped(fit)
     }
 
     static func cells(in bounds: CGSize, fontSize: CGFloat) -> TerminalSize? {
@@ -39,6 +52,12 @@ struct TerminalFont {
         let columns = UInt16(min(rawColumns, limit))
         let rows = UInt16(min(rawRows, limit))
         return try? TerminalSize(columns: columns, rows: rows)
+    }
+}
+
+extension TerminalGrid {
+    var halfPage: Int32 {
+        Int32(clamping: max(rows.count / 2, 1))
     }
 }
 
@@ -75,7 +94,7 @@ struct TerminalScreen: View {
 
     var body: some View {
         GeometryReader { outer in
-            let shown = min(max(size * pinched, TerminalFont.smallest), TerminalFont.largest)
+            let shown = TerminalFont.clamped(size * pinched)
             let cell = TerminalFont.cell(shown)
             let fit = TerminalFont.fitting(grid.width, in: outer.size.width)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
@@ -117,9 +136,7 @@ struct TerminalScreen: View {
                     MagnifyGesture()
                         .onChanged { pinched = $0.magnification }
                         .onEnded { ended in
-                            size = min(
-                                max(size * ended.magnification, TerminalFont.smallest),
-                                TerminalFont.largest)
+                            size = TerminalFont.clamped(size * ended.magnification)
                             pinched = 1
                         }
                 )
@@ -160,6 +177,47 @@ struct TerminalScreen: View {
                 }
             }
             .overlay(alignment: .top) { scrolledBack }
+            .accessibilityActions {
+                if size < TerminalFont.largest {
+                    Button("Zoom In") {
+                        size = TerminalFont.zoomedIn(from: size)
+                    }
+                }
+                if size > TerminalFont.smallest {
+                    Button("Zoom Out") {
+                        size = TerminalFont.zoomedOut(from: size)
+                    }
+                }
+                if abs(size - TerminalFont.readable) >= 0.01 {
+                    Button("Reset Zoom") {
+                        size = TerminalFont.readable
+                    }
+                }
+                if let input {
+                    if grid.scrolledBack < grid.scrollback {
+                        Button("Page Up") {
+                            input.scroll(grid.halfPage)
+                        }
+                    }
+                    if grid.scrolledBack > 0 {
+                        Button("Page Down") {
+                            input.scroll(-grid.halfPage)
+                        }
+                        Button("Jump to Live") {
+                            input.scroll(-Int32(clamping: grid.scrolledBack))
+                        }
+                    }
+                }
+            }
+            .onChange(of: size) { _, updated in
+                let points = Int(updated.rounded())
+                AccessibilityNotification.Announcement("Text size \(points) points").post()
+            }
+            .onChange(of: grid.scrolledBack) { _, updated in
+                let back = "\(updated) of \(grid.scrollback) lines back"
+                let message = updated == 0 ? "Live output" : back
+                AccessibilityNotification.Announcement(message).post()
+            }
             .background {
                 if let input {
                     KeyInput(typing: $typing, typed: input.typed, deleted: input.deleted)
@@ -172,14 +230,29 @@ struct TerminalScreen: View {
     @ViewBuilder
     private var scrolledBack: some View {
         if grid.scrolledBack > 0 {
-            HStack {
+            HStack(spacing: 8) {
                 Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
                     .font(.caption)
+                    .lineLimit(1)
                 if let input {
-                    Button("Now") { input.scroll(-Int32(clamping: grid.scrolledBack)) }
-                        .font(.caption.bold())
+                    Button("Page Up", systemImage: "chevron.up") {
+                        input.scroll(grid.halfPage)
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(grid.scrolledBack >= grid.scrollback)
+                    Button("Page Down", systemImage: "chevron.down") {
+                        input.scroll(-grid.halfPage)
+                    }
+                    .labelStyle(.iconOnly)
+                    Button("Now") {
+                        input.scroll(-Int32(clamping: grid.scrolledBack))
+                    }
+                    .font(.caption.bold())
+                    .accessibilityLabel("Jump to live")
                 }
             }
+            .buttonStyle(.borderless)
+            .font(.caption)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(Palette.surface, in: Capsule())
@@ -194,7 +267,7 @@ struct TerminalScreen: View {
             return
         }
         guard !pulled else { return }
-        let page = Int32(clamping: max(grid.rows.count / 2, 1))
+        let page = grid.halfPage
         if pull.pastTop >= far {
             pulled = true
             scroll(page)
@@ -306,6 +379,30 @@ final class KeyField: UIView, UIKeyInput {
 
     func deleteBackward() {
         deleted()
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.key?.modifierFlags.contains(.command) == true }) {
+            next?.pressesBegan(presses, with: event)
+            return
+        }
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.key?.modifierFlags.contains(.command) == true }) {
+            next?.pressesEnded(presses, with: event)
+            return
+        }
+        super.pressesEnded(presses, with: event)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if presses.contains(where: { $0.key?.modifierFlags.contains(.command) == true }) {
+            next?.pressesCancelled(presses, with: event)
+            return
+        }
+        super.pressesCancelled(presses, with: event)
     }
 
     override func resignFirstResponder() -> Bool {

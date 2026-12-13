@@ -16,6 +16,9 @@ struct MachineView: View {
                             ReachWords(reached: reach.reached)
                                 .font(.caption)
                         }
+                        .rowActionMenu(
+                            label: "Actions for \(reach.host)",
+                            actions: machineActions(for: reach))
                     }
                     .onDelete { offsets in
                         for host in offsets.map({ luned.hosts[$0] }) {
@@ -49,10 +52,43 @@ struct MachineView: View {
         }
         .navigationTitle("Machines")
         .toolbar {
-            if luned.reaches.count > 1 {
+            if !luned.reaches.isEmpty {
                 EditButton()
             }
         }
+    }
+
+    private func machineActions(for reach: Reach) -> [RowAction] {
+        var actions: [RowAction] = []
+        let hosts = luned.hosts
+        if hosts.count > 1, let index = hosts.firstIndex(of: reach.host) {
+            if index > 0 {
+                actions.append(
+                    RowAction("Move Up", systemImage: "arrow.up") {
+                        move(reach.host, by: -1)
+                    })
+            }
+            if index < hosts.count - 1 {
+                actions.append(
+                    RowAction("Move Down", systemImage: "arrow.down") {
+                        move(reach.host, by: 1)
+                    })
+            }
+        }
+        actions.append(
+            RowAction("Remove", systemImage: "trash", role: .destructive) {
+                luned.remove(reach.host)
+            })
+        return actions
+    }
+
+    private func move(_ host: String, by offset: Int) {
+        var hosts = luned.hosts
+        guard let index = hosts.firstIndex(of: host) else { return }
+        let target = index + offset
+        guard hosts.indices.contains(target) else { return }
+        hosts.swapAt(index, target)
+        luned.order(hosts)
     }
 
     private func add() {
