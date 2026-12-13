@@ -10,6 +10,7 @@ use crate::projects::spot;
 use crate::zoxide;
 
 mod github;
+mod made;
 
 pub use github::{
     CLONE_PATIENCE, CloneFolder, DESCRIPTION_CHARS_MAX, FoundGitHub, GITHUB_LIST_PATIENCE,
@@ -18,6 +19,8 @@ pub use github::{
 pub(crate) use github::{
     CloneError, clone_github, found_github, is_cloning_folder, is_reserved_owned_entry,
 };
+pub use made::NewFolder;
+pub(crate) use made::{Unmade, new_project};
 
 pub const OWNED_FOLDER: &str = "lune";
 

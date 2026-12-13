@@ -49,6 +49,7 @@ use crate::api::list_github_repositories_response::GithubRepository as ApiGitHub
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
+use crate::api::new_project_response::Landed as NewLanded;
 use crate::api::update_mux_response;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
@@ -65,15 +66,16 @@ use crate::api::{
     ListListeningPortsRequest, ListListeningPortsResponse, ListRepositoriesRequest,
     ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
     ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
-    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
-    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    MakeWorktreeResponse, NewProjectRequest, NewProjectResponse, OpenForwardRequest,
+    OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
+    ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
+    ShowResponse, StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -111,8 +113,8 @@ mod watching;
 use over_tailnet::OverTailnet;
 use status::{
     BridgeError, ChangeError, CloneUnopened, CoreError, DaemonError, HeldBridgeError, HoldersError,
-    IdField, InternalError, InvalidRequest, PreconditionFailed, RequestField, RootError,
-    StartError, UnsentBridge, UnservedCall, WorktreeUnopened,
+    IdField, InternalError, InvalidRequest, NewUnopened, PreconditionFailed, RequestField,
+    RootError, StartError, UnsentBridge, UnservedCall, WorktreeUnopened,
 };
 use watching::{Counted, Waits, Watching};
 
@@ -1114,13 +1116,20 @@ impl Daemon for Host {
         &self,
         request: Request<CloneRepositoryRequest>,
     ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
-        let CloneRepositoryRequest { on, owner, name } = request.into_inner();
+        let CloneRepositoryRequest {
+            on,
+            owner,
+            name,
+            opens,
+        } = request.into_inner();
         let repository = NameWithOwner::parse(&owner, &name).map_err(InvalidRequest::new)?;
+        let opens = opens_first(opens)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let asked = CloneRepositoryRequest {
                 on: None,
                 owner: repository.owner().to_owned(),
                 name: repository.name().to_owned(),
+                opens: Some(opens.to_api()),
             };
             let answer = daemon.clone_repository(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
@@ -1139,13 +1148,49 @@ impl Daemon for Host {
         let answer = late(move || -> Result<_, DaemonError> {
             let _guard = guard;
             let folder = repositories::clone_github(&repository, &kept_dirs)?;
-            let landed = match start_project(&layouts, &folder)
+            let landed = match start_project(&layouts, &folder, opens)
                 .map_err(|error| CloneUnopened { folder, error })?
             {
                 StartedLanding::Worktree(worktree) => ClonedLanded::Worktree(worktree.get()),
                 StartedLanding::Project(project) => ClonedLanded::Project(project.get()),
             };
             Ok(CloneRepositoryResponse {
+                landed: Some(landed),
+            })
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type NewProjectStream = Counted<Result<NewProjectResponse, Status>>;
+
+    async fn new_project(
+        &self,
+        request: Request<NewProjectRequest>,
+    ) -> Result<Response<Self::NewProjectStream>, Status> {
+        let NewProjectRequest { on, name, opens } = request.into_inner();
+        let folder = repositories::NewFolder::parse(&name).map_err(InvalidRequest::new)?;
+        let opens = opens_first(opens)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let asked = NewProjectRequest {
+                on: None,
+                name: folder.as_str().to_owned(),
+                opens: Some(opens.to_api()),
+            };
+            let answer = daemon.new_project(asked).await?.into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let layouts = self.layouts.clone();
+        let answer = late(move || -> Result<_, DaemonError> {
+            let worktree = repositories::new_project(&folder)?;
+            let landed =
+                match start_project(&layouts, &worktree, opens).map_err(|error| NewUnopened {
+                    folder: worktree,
+                    error,
+                })? {
+                    StartedLanding::Worktree(worktree) => NewLanded::Worktree(worktree.get()),
+                    StartedLanding::Project(project) => NewLanded::Project(project.get()),
+                };
+            Ok(NewProjectResponse {
                 landed: Some(landed),
             })
         });
@@ -3290,11 +3335,19 @@ enum StartedLanding {
     Project(ProjectId),
 }
 
+fn opens_first(opens: Option<api::Opens>) -> Result<Opens, InvalidRequest> {
+    match opens {
+        None => Ok(Opens::Shell),
+        Some(opens) => Opens::of_api(Some(opens)).map_err(InvalidRequest::new),
+    }
+}
+
 fn start_project(
     layouts: &SyncSender<layouts::Command>,
     folder: &Dir,
+    opens: Opens,
 ) -> Result<StartedLanding, StartError> {
-    let change = projects::start_ask(folder).map_err(InvalidRequest::new)?;
+    let change = projects::start_ask(folder, opens).map_err(InvalidRequest::new)?;
     let changed = ask_layouts(layouts, |answer| layouts::Command::Change {
         change,
         answer,
@@ -4274,6 +4327,7 @@ mod tests {
                     on: far(),
                     owner: "cashubtc".to_owned(),
                     name: "cdk".to_owned(),
+                    opens: None,
                 }))
                 .await
                 .err()

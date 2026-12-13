@@ -112,7 +112,7 @@ impl CloneFolder {
         self.0.as_str()
     }
 
-    fn to_subfolder(&self) -> Subfolder {
+    pub(super) fn to_subfolder(&self) -> Subfolder {
         self.0.to_subfolder()
     }
 }
@@ -147,6 +147,12 @@ impl GitHubRepository {
             folder,
             description: cleaned,
         }
+    }
+
+    #[must_use]
+    pub fn typed(repository: NameWithOwner) -> Option<GitHubRepository> {
+        let folder = primary_folder(&repository).or_else(|| owner_folder(&repository))?;
+        Some(GitHubRepository::new(repository, folder, ""))
     }
 
     #[must_use]
@@ -954,7 +960,7 @@ fn finish_worktree(container: &Dir, bare: &StagedBare, deadline: Instant) -> Res
     Ok(worktree_dir)
 }
 
-fn repository_var_set() -> Option<&'static str> {
+pub(super) fn repository_var_set() -> Option<&'static str> {
     git::REPOSITORY_VARS
         .into_iter()
         .find(|name| env::var_os(name).is_some())
@@ -1415,7 +1421,7 @@ fn owner_folder(repository: &NameWithOwner) -> Option<CloneFolder> {
     CloneFolder::parse(&format!("{head}{suffix}")).ok()
 }
 
-fn owned_root_dir() -> Option<Dir> {
+pub(super) fn owned_root_dir() -> Option<Dir> {
     let home = env::var_os("HOME")?;
     owned_root_dir_from(Some(&home))
 }

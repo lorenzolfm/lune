@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::projects::Dir;
+use lune_domain::projects::{Argv, Dir, Opens};
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::UsedPermille;
 use lune_protocol::watch::{HostVersion, WatchedAfter, WatchedLocalAfter};
@@ -23,8 +23,8 @@ use luned::api::{
     CreateIssueRequest, DaemonStanding, DraftIssueRequest, FileIssueRequest, HardwareRequest,
     IssueRepositoriesRequest, IssueRepository, KeepChecksRequest, KeepImageRequest,
     ListContentsRequest, ListGithubRepositoriesRequest, ListRepositoriesRequest, ListSkillsRequest,
-    On, PasteRequest, PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest,
-    WatchLocalChangesRequest,
+    NewProjectRequest, On, PasteRequest, PrintedFile as File, TranscriptEndsRequest,
+    WatchChangesRequest, WatchLocalChangesRequest,
 };
 use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
@@ -2088,6 +2088,7 @@ exit 2
                 on: None,
                 owner: "cashubtc".to_owned(),
                 name: "cdk".to_owned(),
+                opens: None,
             })
             .await
             .unwrap()
@@ -2121,6 +2122,7 @@ exit 2
                 on: on("far"),
                 owner: "bob".to_owned(),
                 name: "remote-app".to_owned(),
+                opens: None,
             })
             .await
             .unwrap()
@@ -2142,6 +2144,7 @@ exit 2
                 on: on("far"),
                 owner: "bob".to_owned(),
                 name: "remote-app".to_owned(),
+                opens: None,
             })
             .await
             .unwrap()
@@ -2158,10 +2161,130 @@ exit 2
                 on: None,
                 owner: "-flag".to_owned(),
                 name: "repo".to_owned(),
+                opens: None,
             })
             .await
             .unwrap_err();
         assert_eq!(bad.code(), Code::InvalidArgument, "{bad:?}");
+    });
+}
+
+#[test]
+fn a_new_project_is_made_with_wt_in_lune_here_and_on_another_machine() {
+    let here = Host::new();
+    let far = Host::new();
+    for host in [&here, &far] {
+        let bin = host.home.path().join(".local").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        script(&bin.join("wt"), "exit 0\n");
+    }
+    script(
+        &here.bin().join("new-agent"),
+        "touch agent-ran\nexec sleep 600\n",
+    );
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+    fs::create_dir_all(here.home.path().join("lune").join("taken")).unwrap();
+
+    let on = |destination: &str| {
+        Some(On {
+            destination: destination.to_owned(),
+        })
+    };
+    let asked = |on: Option<On>, name: &str| NewProjectRequest {
+        on,
+        name: name.to_owned(),
+        opens: None,
+    };
+    let agent = Opens::Command(Argv::parse(vec!["new-agent".to_owned()]).unwrap());
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        let ran = [
+            (None, &here.home, Some(agent)),
+            (on("far"), &far.home, None),
+        ];
+        for (on, home, opens) in ran {
+            let agent_ran = opens.is_some();
+            let asking = NewProjectRequest {
+                opens: opens.map(|opens| opens.to_api()),
+                ..asked(on, "notes")
+            };
+            let mut made = daemon.new_project(asking).await.unwrap().into_inner();
+            let landed = made.message().await.unwrap().unwrap().landed;
+            assert!(
+                matches!(
+                    landed,
+                    Some(luned::api::new_project_response::Landed::Worktree(id)) if id > 0
+                ),
+                "{landed:?}"
+            );
+            let notes = home.path().join("lune").join("notes");
+            assert!(notes.join(".bare").is_dir());
+            assert_eq!(
+                fs::read_to_string(notes.join(".git")).unwrap(),
+                "gitdir: ./.bare\n"
+            );
+            let mut log = Command::new("git");
+            luned::local_git(&mut log);
+            let log = log
+                .arg("-C")
+                .arg(notes.join("main"))
+                .args(["log", "--format=%s"])
+                .output()
+                .unwrap();
+            assert!(log.status.success(), "{log:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&log.stdout).trim(),
+                "Initial commit"
+            );
+            let ran_at = notes.join("main").join("agent-ran");
+            if agent_ran {
+                let ran = async || ran_at.is_file().then_some(());
+                lune_waits::eventually_async("the new project's agent runs in its worktree", ran)
+                    .await;
+            } else {
+                assert!(!ran_at.exists(), "a new project with no agent runs a shell");
+            }
+        }
+
+        let present = |name: &str| asked(None, name);
+        let mut again = daemon
+            .new_project(present("notes"))
+            .await
+            .unwrap()
+            .into_inner();
+        let again = again.message().await.unwrap_err();
+        assert_eq!(again.code(), Code::AlreadyExists, "{again:?}");
+        let mut taken = daemon
+            .new_project(present("taken"))
+            .await
+            .unwrap()
+            .into_inner();
+        let taken = taken.message().await.unwrap_err();
+        assert_eq!(taken.code(), Code::AlreadyExists, "{taken:?}");
+        assert!(
+            !here
+                .home
+                .path()
+                .join("lune")
+                .join("taken")
+                .join(".bare")
+                .exists(),
+            "a folder already there is left as it is"
+        );
+
+        for refused in ["", ".hidden", "-flag", "~", "a/b", ".bare"] {
+            let bad = daemon.new_project(present(refused)).await.unwrap_err();
+            assert_eq!(bad.code(), Code::InvalidArgument, "{refused}: {bad:?}");
+        }
     });
 }
 

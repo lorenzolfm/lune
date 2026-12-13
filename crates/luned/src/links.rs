@@ -235,6 +235,26 @@ impl Link {
     }
 }
 
+#[must_use]
+pub fn repository_typed(text: &str) -> Option<NameWithOwner> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = on_github(text) {
+        let path = rest.split(['?', '#']).next().unwrap_or_default();
+        let mut parts = path.split('/');
+        let (owner, name) = (parts.next()?, parts.next()?);
+        let name = name.strip_suffix(".git").unwrap_or(name);
+        return NameWithOwner::parse(owner, name).ok();
+    }
+    if text.contains(':') {
+        return github_repository_of(text, |_| None);
+    }
+    let (owner, name) = text.split_once('/')?;
+    NameWithOwner::parse(owner, name).ok()
+}
+
 pub(crate) fn remote_is_of(url: &str, repository: (&str, &str, &str)) -> bool {
     url_is_of(url, repository, ssh_host)
 }
@@ -4200,6 +4220,37 @@ mod tests {
         );
         assert_eq!(ready(At::There(2)).placed(&views), Err(2));
         assert_eq!(ready(At::Unopened).placed(&views), Ok(ready(At::Unopened)));
+    }
+
+    #[test]
+    fn a_repository_is_typed_as_owner_and_name_or_as_a_link_to_github() {
+        let cdk = NameWithOwner::parse("cashubtc", "cdk").unwrap();
+        for typed in [
+            "cashubtc/cdk",
+            " cashubtc/cdk ",
+            "https://github.com/cashubtc/cdk",
+            "https://www.github.com/cashubtc/cdk.git",
+            "github.com/cashubtc/cdk/pull/12",
+            "http://github.com/cashubtc/cdk?tab=readme",
+            "git@github.com:cashubtc/cdk.git",
+            "ssh://git@github.com/cashubtc/cdk",
+        ] {
+            assert_eq!(repository_typed(typed), Some(cdk.clone()), "{typed}");
+        }
+        for typed in [
+            "",
+            "cdk",
+            "~/code/cdk",
+            "/srv/cdk",
+            "code/app/src",
+            "cashubtc/cdk extra",
+            "-flag/cdk",
+            "https://gitlab.com/cashubtc/cdk",
+            "git@gitlab.com:cashubtc/cdk.git",
+            "https://github.com/cashubtc",
+        ] {
+            assert_eq!(repository_typed(typed), None, "{typed}");
+        }
     }
 
     #[test]

@@ -1119,6 +1119,7 @@ pub enum Change {
     Start {
         spot: Spot,
         name: Option<ProjectName>,
+        opens: Opens,
     },
     Pull {
         spot: Spot,
@@ -1319,6 +1320,7 @@ impl Ask {
                     .map(ProjectName::parse)
                     .transpose()
                     .map_err(field("name"))?,
+                opens: Opens::Shell,
             },
             Asked::Pull(asked::Pull {
                 folder,
@@ -1462,8 +1464,9 @@ impl Change {
     #[must_use]
     pub fn opens(&self) -> Option<Opens> {
         match self {
-            Change::AddWorktree { opens, .. } | Change::Join { opens, .. } => Some(opens.clone()),
-            Change::Start { .. } => Some(Opens::Shell),
+            Change::AddWorktree { opens, .. }
+            | Change::Join { opens, .. }
+            | Change::Start { opens, .. } => Some(opens.clone()),
             Change::Pull { agent, .. } => Some(Opens::first(agent.clone())),
             _ => None,
         }
@@ -1808,19 +1811,12 @@ impl Projects {
                 let made = self.landed(&mut changed, project, within, name, &opens, &mut draw)?;
                 Some(made.ok_or_else(|| held.unplaced(&spot))?.into_made())
             }
-            Change::Start { spot, name } => {
+            Change::Start { spot, name, opens } => {
                 let (project, within) = match self.inside(&spot) {
                     Some(found) => found,
                     None => changed.made_inside(&spot, name, &mut draw)?,
                 };
-                let made = self.landed(
-                    &mut changed,
-                    project,
-                    within,
-                    None,
-                    &Opens::Shell,
-                    &mut draw,
-                )?;
+                let made = self.landed(&mut changed, project, within, None, &opens, &mut draw)?;
                 match made {
                     Some(made) => Some(made.into_made()),
                     None => match changed.project_of(project).and_then(Project::last_used) {
@@ -2982,7 +2978,11 @@ mod tests {
     }
 
     fn starting(spot: Spot) -> Change {
-        Change::Start { spot, name: None }
+        Change::Start {
+            spot,
+            name: None,
+            opens: Opens::Shell,
+        }
     }
 
     fn joining(spot: Spot) -> Change {
@@ -3450,6 +3450,7 @@ mod tests {
         let named = Change::Start {
             spot,
             name: Some(project_name("elo-app")),
+            opens: Opens::Shell,
         };
         let Made::Worktree(elo_main) = add(&mut projects, named) else {
             panic!("a start in a worktree of no project makes its project and goes there");

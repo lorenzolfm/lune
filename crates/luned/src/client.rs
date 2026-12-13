@@ -800,6 +800,17 @@ impl Shared {
         .await
     }
 
+    pub async fn new_project(
+        &self,
+        answer: Answer,
+        request: api::NewProjectRequest,
+    ) -> Result<Held<Streaming<api::NewProjectResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.new_project(request).await
+        })
+        .await
+    }
+
     pub async fn list_contents(
         &self,
         answer: Answer,
@@ -2251,6 +2262,8 @@ mod tests {
         type AskStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
         type CloneRepositoryStream =
             Pin<Box<dyn Stream<Item = Result<CloneRepositoryResponse, Status>> + Send>>;
+        type NewProjectStream =
+            Pin<Box<dyn Stream<Item = Result<api::NewProjectResponse, Status>> + Send>>;
         type CreateIssueStream =
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type DraftIssueStream =
@@ -2469,6 +2482,13 @@ mod tests {
             &self,
             _: GrpcRequest<CloneRepositoryRequest>,
         ) -> Result<GrpcResponse<Self::CloneRepositoryStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn new_project(
+            &self,
+            _: GrpcRequest<api::NewProjectRequest>,
+        ) -> Result<GrpcResponse<Self::NewProjectStream>, Status> {
             Err(unserved())
         }
 

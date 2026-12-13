@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
-use lune_domain::projects::{Ask, BARE, Change, Dir, Id, Listed, PROJECTS_MAX, Spot};
+use lune_domain::projects::{Ask, BARE, Change, Dir, Id, Listed, Opens, PROJECTS_MAX, Spot};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
@@ -84,10 +84,14 @@ pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String
     Ask::of_api(change, spot)
 }
 
-pub fn start_ask(folder: &Dir) -> Result<Ask, String> {
+pub fn start_ask(folder: &Dir, opens: Opens) -> Result<Ask, String> {
     let dir = found(folder.as_str())?;
     let spot = spot::of(&dir, SPOT_LOOK)?;
-    Ok(Ask::Change(Change::Start { spot, name: None }))
+    Ok(Ask::Change(Change::Start {
+        spot,
+        name: None,
+        opens,
+    }))
 }
 
 pub fn follow(
