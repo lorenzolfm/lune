@@ -35,7 +35,7 @@ struct AskView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @State private var turns: [Turn] = []
-    @State private var words = ""
+    @State private var outbox = Outbox()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
     @State private var listener = Listener()
@@ -80,27 +80,9 @@ struct AskView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            HStack(alignment: .bottom) {
-                if typing {
-                    Button("Hide the keyboard", systemImage: "keyboard.chevron.compact.down") {
-                        typing = false
-                    }
-                    .labelStyle(.iconOnly)
-                    .font(.title3)
-                }
-                TextField(
-                    conversation?.resumes() == true ? "Answer" : "Ask", text: $words,
-                    axis: .vertical
-                )
-                .focused($typing)
-                .lineLimit(1...6)
-                .textFieldStyle(.roundedBorder)
-                Button("Send", systemImage: "arrow.up.circle.fill", action: send)
-                    .labelStyle(.iconOnly)
-                    .font(.title2)
-                    .disabled(
-                        asking != nil
-                            || words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            VStack(alignment: .leading) {
+                OutboxNote(outbox: outbox, enabled: asking == nil, retry: send)
+                box
             }
             .padding()
             .background {
@@ -116,42 +98,81 @@ struct AskView: View {
             guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
                 return
             }
-            start(asked) { try $0.tackle(marked: marked) }
+            do {
+                let talk = try conversed().tackle(marked: marked)
+                listen(to: talk, asked: asked)
+            } catch {
+                turns.append(Turn(words: asked, failed: reason(error)))
+            }
         }
+    }
+
+    private var box: some View {
+        HStack(alignment: .bottom) {
+            if typing {
+                Button("Hide the keyboard", systemImage: "keyboard.chevron.compact.down") {
+                    typing = false
+                }
+                .labelStyle(.iconOnly)
+                .font(.title3)
+            }
+            TextField(
+                conversation?.resumes() == true ? "Answer" : "Ask", text: $outbox.typed,
+                axis: .vertical
+            )
+            .focused($typing)
+            .lineLimit(1...6)
+            .textFieldStyle(.roundedBorder)
+            .typed(into: outbox)
+            SendButton(
+                title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
+                enabled: asking == nil, action: send
+            )
+            .labelStyle(.iconOnly)
+            .font(.title2)
+        }
+    }
+
+    private func conversed() throws -> Conversation {
+        let conversation = try conversation ?? luned.converse(on: place.machine, in: place.cwd)
+        self.conversation = conversation
+        return conversation
     }
 
     private func send() {
-        let asked = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !asked.isEmpty else { return }
-        words = ""
-        if GCKeyboard.coalesced == nil {
+        guard asking == nil else { return }
+        let keyboard = GCKeyboard.coalesced != nil
+        if !keyboard {
             typing = false
         }
-        start(asked) { try $0.ask(words: asked) }
+        let going: (String) async throws -> Void = { asked in
+            let talk = try conversed().ask(words: asked)
+            try await talk.arrived()
+            listen(to: talk, asked: asked)
+        }
+        Task {
+            await outbox.send(going)
+            if keyboard {
+                typing = true
+            }
+        }
     }
 
-    private func start(_ asked: String, _ ask: (Conversation) throws -> Asking) {
+    private func listen(to talk: Asking, asked: String) {
+        precondition(asking == nil)
         turns.append(Turn(words: asked))
         let index = turns.count - 1
-        let talk: Asking
-        do {
-            let conversation =
-                try self.conversation ?? luned.converse(on: place.machine, in: place.cwd)
-            self.conversation = conversation
-            talk = try ask(conversation)
-        } catch {
-            turns[index].failed = reason(error)
-            return
-        }
         asking = talk
         listener.listening = Task {
             do {
                 while !Task.isCancelled, let step = try await talk.next() {
+                    outbox.movedOn()
                     turns[index].steps.append(step)
                 }
             } catch {
                 turns[index].failed = reason(error)
             }
+            outbox.movedOn()
             precondition(asking === talk)
             asking = nil
         }
