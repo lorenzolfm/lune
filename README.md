@@ -22,6 +22,10 @@ and on the others you watch, and what the agent in each terminal is doing.
 
 ## Capabilities
 
+- **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
+  Flows (every flow by needs you, running, landing and done today), Reviews
+  (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
+  or `Tab` switch them, and a count says how many need you.
 - **Dashboard**: `Layout` › `Dashboard` (`Space l d`) shows what needs you,
   agents, flows and pull requests across every watched machine, with hardware
   gauges, sparklines, usage windows and session spend; `Enter` jumps to the
@@ -135,6 +139,19 @@ row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
 `a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
 rows, and `?` lists every key.
 
+A strip of tabs under the sidebar's title splits it into sections: **Work**
+(the tree of machines, projects, worktrees and views), **Flows** (every flow on
+every machine, grouped into needs you, running, landing and done today, each
+with its worktree, step and how long it has been there), **Reviews** (the pull
+requests `lune review` reviewed, grouped into findings to act on, ready to
+post, posted and ACKed) and **Dashboard** (opens the dashboard view). A count
+beside a section's name says how many there need you. In Normal in the
+sidebar, `1`, `2`, `3` and `4` pick a section, `Tab` and `Shift Tab` step to
+the next one and the one before, and a click on a tab picks it; so do `Space l
+w`, `Space l f`, `Space l r` and `Space l d`. `Enter` on a flow goes to its
+worktree and on a review opens its findings. Each section keeps its own
+cursor and scroll, and the sidebar opens on the section it showed last.
+
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen). `v`/`V` enter Visual by character or line, `y` copies the
@@ -150,19 +167,6 @@ palette. Both share the same domain-first commands: `Terminal`, `Worktree`,
 jump directly to worktrees and projects, and `Space c s` switches agents.
 
 ### Tabs, panes, and notices
-
-A strip of tabs under the sidebar's title splits it into sections: **Work**
-(the tree of machines, projects, worktrees and views), **Flows** (every flow on
-every machine, grouped into needs you, running, landing and done today, each
-with its worktree, step and how long it has been there), **Reviews** (the pull
-requests `lune review` reviewed, grouped into findings to act on, ready to
-post, posted and ACKed) and **Dashboard** (opens the dashboard view). A count
-beside a section's name says how many there need you. In Normal in the
-sidebar, `1`, `2`, `3` and `4` pick a section, `Tab` and `Shift Tab` step to
-the next one and the one before, and a click on a tab picks it; so do `Space l
-w`, `Space l f`, `Space l r` and `Space l d`. `Enter` on a flow goes to its
-worktree and on a review opens its findings. Each section keeps its own
-cursor and scroll, and the sidebar opens on the section it showed last.
 
 A worktree's views sit in tabs, and each tab holds its own split of panes.
 `Terminal` › `Split` (`Space t s`) opens a shell in a pane beside the focused

@@ -43,9 +43,9 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
+use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
-use crate::sections::{Section, Showing};
 use crate::sidebar::{
     self, ACCENT, LIT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey,
     WorktreePlace,

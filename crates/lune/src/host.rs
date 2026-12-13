@@ -111,6 +111,7 @@ use crate::review_findings::{
     FindingsSyncTarget, FindingsUnavailableReason, PastReviewsOutcome, PastReviewsPicker,
 };
 use crate::review_post::{self, ReviewPost, ReviewPostId};
+use crate::sections::{self, Showing};
 use crate::sidebar::{
     self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
     RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay, SidebarView,
@@ -129,9 +130,8 @@ use crate::viewed::{
 };
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
-use crate::sections::{self, Showing};
-use luned::flows::review_store::SavedReview;
 use crate::worktrees::{self, Arrival, Landing};
+use luned::flows::review_store::SavedReview;
 
 pub enum Made {
     Worktree {
@@ -4254,9 +4254,10 @@ impl App {
             initial_areas.0,
             now,
         );
-        let (section, section_unread) = state_folder
-            .as_ref()
-            .map_or_else(|| (sections::Kept::default(), None), sections::Kept::of_state);
+        let (section, section_unread) = state_folder.as_ref().map_or_else(
+            || (sections::Kept::default(), None),
+            sections::Kept::of_state,
+        );
         sidebar.show_section(section.showing(), now.system);
         if let Some(why) = section_unread {
             sidebar.notify(Level::Warn, format!("the sidebar opens on Work: {why}"));

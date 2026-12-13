@@ -1063,7 +1063,9 @@ impl Action {
                 Domain::Layout,
                 'r',
                 "Reviews section",
-                &["sidebar", "tab", "findings", "post", "ack", "pull", "requests"],
+                &[
+                    "sidebar", "tab", "findings", "post", "ack", "pull", "requests",
+                ],
             ),
             Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
             Action::Search => spec(

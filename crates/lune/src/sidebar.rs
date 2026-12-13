@@ -6671,11 +6671,10 @@ impl SidebarState {
                     let Some(flow) = worktree.flow.as_deref() else {
                         continue;
                     };
-                    let go = flow
-                        .active_view
-                        .map_or_else(|| Place::Worktree(worktree.place.clone()), |view| {
-                            worktree.place_of_view(view)
-                        });
+                    let go = flow.active_view.map_or_else(
+                        || Place::Worktree(worktree.place.clone()),
+                        |view| worktree.place_of_view(view),
+                    );
                     flows.push(FlowEntry {
                         on: machine.clone(),
                         machine: named.clone(),
@@ -6708,7 +6707,12 @@ impl SidebarState {
         sections::Counts {
             work: self.counts.waiting,
             flows: self.flows.entries().iter().filter(|it| it.waits()).count(),
-            reviews: self.reviews.entries().iter().filter(|it| it.waits()).count(),
+            reviews: self
+                .reviews
+                .entries()
+                .iter()
+                .filter(|it| it.waits())
+                .count(),
         }
     }
 
@@ -6804,7 +6808,11 @@ impl SidebarState {
         }
     }
 
-    fn sheet_laid(&self, width: usize, wall: SystemTime) -> Option<(sections::Laid, usize, Option<usize>)> {
+    fn sheet_laid(
+        &self,
+        width: usize,
+        wall: SystemTime,
+    ) -> Option<(sections::Laid, usize, Option<usize>)> {
         match self.showing {
             Showing::Work => None,
             Showing::Flows => Some((
@@ -6849,7 +6857,9 @@ impl SidebarState {
                     Showing::Work => None,
                     Showing::Flows => {
                         let line = self.flows.top() + shown;
-                        self.flows.entry_at(line, width).inspect(|at| self.flows.light(*at))
+                        self.flows
+                            .entry_at(line, width)
+                            .inspect(|at| self.flows.light(*at))
                     }
                     Showing::Reviews => {
                         let line = self.reviews.top() + shown;
@@ -28070,8 +28080,14 @@ mod tests {
         }
         let shown = drawn_whole(&mut sidebar, COLUMNS, 24);
         let strip = shown.lines().nth(1).expect("a strip under the title");
-        assert!(strip.contains("Work") && strip.contains("Flows 1"), "{shown}");
-        assert!(!strip.contains("Reviews") && !strip.contains('…'), "{shown}");
+        assert!(
+            strip.contains("Work") && strip.contains("Flows 1"),
+            "{shown}"
+        );
+        assert!(
+            !strip.contains("Reviews") && !strip.contains('…'),
+            "{shown}"
+        );
         assert_eq!(sidebar.showing(), Showing::Work);
 
         let asked = pressed(&mut sidebar, KeyCode::Char('2'));
@@ -28106,7 +28122,10 @@ mod tests {
             Asked::Section(Showing::Work)
         );
         let shown = drawn_whole(&mut sidebar, 40, 24);
-        assert!(shown.contains("Tab #1") && !shown.contains("Needs you"), "{shown}");
+        assert!(
+            shown.contains("Tab #1") && !shown.contains("Needs you"),
+            "{shown}"
+        );
         assert_eq!(
             pressed(&mut sidebar, KeyCode::Char('4')),
             Asked::Dashboard {
@@ -28166,7 +28185,10 @@ mod tests {
         drawn_whole(&mut sidebar, 40, 12);
         let _ = pressed(&mut sidebar, KeyCode::Char('G'));
         let shown = drawn_whole(&mut sidebar, 40, 12);
-        assert!(shown.contains("o/r #1"), "the last review, oldest, shows: {shown}");
+        assert!(
+            shown.contains("o/r #1"),
+            "the last review, oldest, shows: {shown}"
+        );
         let scrolled = sidebar.reviews.top();
         assert!(scrolled > 0);
 

@@ -418,7 +418,10 @@ impl<E: Entry> Default for Sheet<E> {
 
 impl<E: Entry> Sheet<E> {
     pub fn set(&mut self, entries: Vec<E>) {
-        assert!(entries.len() <= ENTRIES_MAX, "a sheet lists a bounded count");
+        assert!(
+            entries.len() <= ENTRIES_MAX,
+            "a sheet lists a bounded count"
+        );
         let was = self.lit_index();
         self.entries = entries;
         self.at = match &self.at {
@@ -594,7 +597,12 @@ impl Piece {
     }
 }
 
-fn pieced(mut pieces: Vec<Piece>, between: &str, indent: usize, width: usize) -> Vec<Line<'static>> {
+fn pieced(
+    mut pieces: Vec<Piece>,
+    between: &str,
+    indent: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
     let total = |pieces: &[Piece]| -> usize {
         let texts: usize = pieces.iter().map(|piece| cells(&piece.text)).sum();
         indent + texts + cells(between) * pieces.len().saturating_sub(1)
@@ -649,7 +657,12 @@ fn wrapped(text: &str, room: usize) -> Vec<String> {
     lines
 }
 
-fn named_lines(glyph: &Span<'static>, name: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+fn named_lines(
+    glyph: &Span<'static>,
+    name: &str,
+    style: Style,
+    width: usize,
+) -> Vec<Line<'static>> {
     let lead = NAME_INDENT + cells(&glyph.content);
     let room = width.saturating_sub(lead);
     wrapped(name, room)
@@ -729,9 +742,7 @@ impl Entry for FlowEntry {
             FlowStatus::Paused { .. }
             | FlowStatus::WaitingInteractive
             | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
-            FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => {
-                FlowGroup::Done
-            }
+            FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => FlowGroup::Done,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
                 FlowGroup::Landing
             }
@@ -898,8 +909,8 @@ mod tests {
     use std::path::Path;
 
     use lune_domain::flows::{GitOid, PauseReason};
-    use luned::flows::review_store::SavedReviewCounts;
     use lune_protocol::github::GitHubPullPage;
+    use luned::flows::review_store::SavedReviewCounts;
 
     use super::*;
     use crate::sidebar::WorktreePlace;
@@ -1055,7 +1066,10 @@ mod tests {
             "{lines:?}"
         );
         let wide = text(&long.lines(80, wall)).join("\n");
-        assert!(wide.contains("2/3 review · paused · 1m · lune · far-away-machine"), "{wide}");
+        assert!(
+            wide.contains("2/3 review · paused · 1m · lune · far-away-machine"),
+            "{wide}"
+        );
     }
 
     #[test]

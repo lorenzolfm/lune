@@ -3998,7 +3998,10 @@ mod tests {
             .unwrap();
         let summaries = h.actor.registry.summaries();
         h.actor.tell_core(&summaries);
-        assert!(h.actor.badges_since.is_empty(), "a gone flow keeps no since");
+        assert!(
+            h.actor.badges_since.is_empty(),
+            "a gone flow keeps no since"
+        );
     }
 
     #[test]
