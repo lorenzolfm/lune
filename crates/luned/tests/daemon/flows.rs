@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use lune_waits::eventually;
+use lune_waits::{eventually, eventually_or_stalled};
 use serde_json::json;
 
 use crate::host::{Host, LUNE, script};
@@ -43,6 +43,16 @@ fn fake_claude(bin: &Path) {
 
 fn logged(host: &Host) -> String {
     fs::read_to_string(host.home.path().join(".local/state/lune/lune.log")).unwrap_or_default()
+}
+
+fn flow_stood(host: &Host, dir: &Path) -> String {
+    let status = lune(host, dir, &["flow", "status"]);
+    format!(
+        "lune flow status said:\n{}{}\nlune.log:\n{}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr),
+        logged(host)
+    )
 }
 
 fn kept_outputs(host: &Host) -> Vec<PathBuf> {
@@ -669,13 +679,14 @@ fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase
     ));
     let second_dir = second.display().to_string();
     let second_said = |what: &str| format!("flow {second_dir}: {what}");
-    eventually(
+    eventually_or_stalled(
         "second hits a rebase conflict and pauses on ResolveRebase",
         || {
             let out = said(&lune(&owned.host, &second, &["flow", "status"]));
             out.contains("rebase state (.git/rebase-merge or rebase-apply) still remains")
                 .then_some(out)
         },
+        || flow_stood(&owned.host, &second),
     );
     let pauses_before = logged(&owned.host)
         .matches(&second_said("Flow paused"))
