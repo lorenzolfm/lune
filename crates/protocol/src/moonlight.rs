@@ -29,23 +29,43 @@ pub const ALL: [Rgb; 13] = [
     INK, TEXT, SURFACE, LIFTED, RAISED, RED, GREEN, YELLOW, BLUE, MAUVE, CYAN, PEACH, MUTE,
 ];
 
+const _: () = {
+    let mut first = 0;
+    while first < ALL.len() {
+        let mut second = first + 1;
+        while second < ALL.len() {
+            let one = ALL[first];
+            let other = ALL[second];
+            assert!(one.red != other.red || one.green != other.green || one.blue != other.blue);
+            second += 1;
+        }
+        first += 1;
+    }
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn linearize(channel: u8) -> f64 {
         let srgb = f64::from(channel) / 255.0;
-        if srgb <= 0.04045 {
+        let linear = if srgb <= 0.04045 {
             srgb / 12.92
         } else {
             ((srgb + 0.055) / 1.055).powf(2.4)
-        }
+        };
+        assert!(linear >= 0.0);
+        assert!(linear <= 1.0);
+        linear
     }
 
     fn relative_luminance(colour: Rgb) -> f64 {
-        0.2126 * linearize(colour.red)
+        let luminance = 0.2126 * linearize(colour.red)
             + 0.7152 * linearize(colour.green)
-            + 0.0722 * linearize(colour.blue)
+            + 0.0722 * linearize(colour.blue);
+        assert!(luminance >= 0.0);
+        assert!(luminance <= 1.0);
+        luminance
     }
 
     fn contrast_ratio(one: Rgb, other: Rgb) -> f64 {
@@ -56,7 +76,21 @@ mod tests {
         } else {
             (second, first)
         };
-        (lighter + 0.05) / (darker + 0.05)
+        let ratio = (lighter + 0.05) / (darker + 0.05);
+        assert!(ratio >= 1.0);
+        assert!(ratio <= 21.0);
+        ratio
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_endpoints_and_symmetry() {
+        let black = rgb(0x00, 0x00, 0x00);
+        let white = rgb(0xff, 0xff, 0xff);
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 1e-12);
+        assert!((contrast_ratio(white, black) - 21.0).abs() < 1e-12);
+        assert!((contrast_ratio(INK, INK) - 1.0).abs() < 1e-12);
+        assert!(contrast_ratio(INK, SURFACE) < 3.0);
+        assert!(contrast_ratio(rgb(0x7f, 0x7b, 0x99), SURFACE) < 4.5);
     }
 
     #[test]
@@ -75,23 +109,41 @@ mod tests {
         ];
         assert_eq!(grounds.len() + foregrounds.len(), ALL.len());
         for colour in ALL {
-            assert!(
-                grounds.contains(&colour) || foregrounds.iter().any(|(_, fg)| *fg == colour),
-                "{colour:?} in ALL is neither a ground nor a foreground"
+            let ground_hits = grounds.iter().filter(|ground| **ground == colour).count();
+            let foreground_hits = foregrounds
+                .iter()
+                .filter(|(_, foreground)| *foreground == colour)
+                .count();
+            assert_eq!(
+                ground_hits + foreground_hits,
+                1,
+                "{colour:?} in ALL must appear once across grounds and foregrounds"
             );
         }
+        assert!(
+            foregrounds
+                .iter()
+                .any(|(_, foreground)| *foreground == ACCENT)
+        );
 
         let floors = [
             ("INK", INK, 4.5),
             ("SURFACE", SURFACE, 4.5),
             ("LIFTED", LIFTED, 3.0),
         ];
-        for (fg_name, fg) in foregrounds {
-            for (bg_name, bg, floor) in floors {
-                let ratio = contrast_ratio(fg, bg);
+        for (ground_name, ground, floor) in floors {
+            assert!(
+                grounds.contains(&ground),
+                "{ground_name} in floors is not listed in grounds"
+            );
+            assert!(floor >= 1.0);
+        }
+        for (foreground_name, foreground) in foregrounds {
+            for (ground_name, ground, floor) in floors {
+                let ratio = contrast_ratio(foreground, ground);
                 assert!(
                     ratio >= floor,
-                    "{fg_name} on {bg_name} has contrast {ratio:.2}:1, below {floor}:1"
+                    "{foreground_name} on {ground_name} has contrast {ratio:.2}:1, below {floor}:1"
                 );
             }
         }
