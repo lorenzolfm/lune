@@ -1408,10 +1408,11 @@ fn new_worktree_in_from_the_palette_picks_another_project_and_makes_its_worktree
 
 #[test]
 fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view() {
-    const LOCK: &str = "\x1b[103;5u";
+    const LOCK: &str = "\x1b[108;3u";
     const CTRL_SPACE: &str = "\x1b[32;5u";
     const CTRL_A: &str = "\x1b[97;5u";
     const CTRL_B: &str = "\x1b[98;5u";
+    const CTRL_G: &str = "\x1b[103;5u";
     const CTRL_J: &str = "\x1b[106;5u";
     const CTRL_K: &str = "\x1b[107;5u";
     const CTRL_Q: &str = "\x1b[113;5u";
@@ -1442,7 +1443,7 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
         &format!(
             "stty raw -iexten -echo || exit 1\n\
              : > '{ready}'\n\
-             dd bs=1 count=15 2>/dev/null | od -An -tx1 > '{draft}'\n\
+             dd bs=1 count=16 2>/dev/null | od -An -tx1 > '{draft}'\n\
              stty sane\n\
              mv '{draft}' '{capture}'\n",
             ready = ready.display(),
@@ -1453,35 +1454,35 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     window.send(&format!("'{}'\r", capture_script.display()));
     eventually("raw capture is armed", || ready.is_file().then_some(()));
     window.send(&format!(
-        "{CTRL_SPACE}{CTRL_A}{CTRL_B}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
+        "{CTRL_SPACE}{CTRL_A}{CTRL_B}{CTRL_G}{LEFT}{CTRL_J}{CTRL_K}{RIGHT}{CTRL_Q}"
     ));
     window.send(LOCK);
-    eventually("Ctrl g locks the view", || {
-        window.shows("☾ LOCKED").then_some(())
+    eventually("Alt l locks the view", || {
+        window.shows("☾ LOCKED (Alt l)").then_some(())
     });
     window.send(&format!("{CTRL_SPACE}{ESC}{ALT_R}{ALT_U}{CTRL_V}"));
-    let hex = eventually("all 15 Insert and Locked bytes reached the program", || {
+    let hex = eventually("all 16 Insert and Locked bytes reached the program", || {
         fs::read_to_string(&capture).ok()
     });
     let bytes: Vec<&str> = hex.split_whitespace().collect();
     assert_eq!(
         bytes,
         [
-            "00", "01", "02", "08", "0a", "0b", "0c", "11", "00", "1b", "1b", "72", "1b", "75",
-            "16"
+            "00", "01", "02", "07", "08", "0a", "0b", "0c", "11", "00", "1b", "1b", "72", "1b",
+            "75", "16"
         ],
-        "Ctrl Space, Ctrl a/b/h/j/k/l/q in Insert and Ctrl Space, Esc, Alt r, Alt u, Ctrl v in Locked reached the PTY: {hex}"
+        "Ctrl Space, Ctrl a/b/g/h/j/k/l/q in Insert and Ctrl Space, Esc, Alt r, Alt u, Ctrl v in Locked reached the PTY: {hex}"
     );
     window.send(ALT_A);
     assert!(!window.shows(MENU_SHOWS), "Alt a does nothing in Locked");
 
     window.send(LOCK);
-    eventually("Ctrl g unlocks back to INSERT", || {
+    eventually("Alt l unlocks back to INSERT", || {
         window.shows("☾ INSERT").then_some(())
     });
     window.send(LOCK);
-    eventually("Ctrl g locks the right pane again", || {
-        window.shows("☾ LOCKED").then_some(())
+    eventually("Alt l locks the right pane again", || {
+        window.shows("☾ LOCKED (Alt l)").then_some(())
     });
 
     let seated_view_row = |window: &Window| {
@@ -1549,7 +1550,8 @@ fn insert_locked_and_normal_modes_route_keys_to_programs_and_keep_lock_per_view(
     );
     window.send("i");
     eventually("i on the locked right pane lands back in LOCKED", || {
-        (side(&window, split) == Some(Side::Right) && window.shows("☾ LOCKED")).then_some(())
+        (side(&window, split) == Some(Side::Right) && window.shows("☾ LOCKED (Alt l)"))
+            .then_some(())
     });
 }
 

@@ -162,8 +162,8 @@ The user does those in lune, whose which-key menu (`Space` in the sidebar —
 where `Esc` from Insert lands, opening the sidebar if collapsed — or in Normal
 on a view, review, diff panel or log) and two-step command palette (`Super k`)
 share the same domain-first commands. `Esc` pressed twice quickly in Insert on a
-terminal view sends the program one `Esc` and stays in Insert there. `Ctrl g`
-locks or unlocks a terminal view so every key (including `Esc`) except `Ctrl g`
+terminal view sends the program one `Esc` and stays in Insert there. `Alt l`
+locks or unlocks a terminal view so every key (including `Esc`) except `Alt l`
 and Super chords reaches the program, and `Space l c` collapses the sidebar. In
 Normal on a terminal view, `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/`
 (`n`/`N`) and `S` (text flash) move through scrollback, `v`/`V` enter Visual to

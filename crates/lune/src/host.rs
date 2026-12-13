@@ -19308,6 +19308,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             (KeyCode::Char(' '), KeyModifiers::CONTROL),
             (KeyCode::Char('a'), KeyModifiers::CONTROL),
             (KeyCode::Char('b'), KeyModifiers::CONTROL),
+            (KeyCode::Char('g'), KeyModifiers::CONTROL),
             (KeyCode::Char('h'), KeyModifiers::CONTROL),
             (KeyCode::Char('j'), KeyModifiers::CONTROL),
             (KeyCode::Char('k'), KeyModifiers::CONTROL),
@@ -19358,13 +19359,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.mode(), statusbar::Mode::Locked);
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ LOCKED"),
-            "Ctrl g shows LOCKED"
+            painted_bar_row(&mut app, 120, 24, now).contains("☾ LOCKED (Alt l)"),
+            "Alt l shows LOCKED (Alt l)"
         );
     }
 
     #[test]
-    fn locked_view_passes_ctrl_space_esc_alt_chords_and_ctrl_v_and_ctrl_g_unlocks() {
+    fn locked_view_passes_ctrl_space_esc_alt_chords_and_ctrl_v_and_alt_l_unlocks() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
@@ -19400,6 +19401,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             images::KEY,
             (KeyCode::Char('a'), KeyModifiers::CONTROL),
             (KeyCode::Char('b'), KeyModifiers::CONTROL),
+            (KeyCode::Char('g'), KeyModifiers::CONTROL),
             (KeyCode::Char('h'), KeyModifiers::CONTROL),
             (KeyCode::Char('q'), KeyModifiers::CONTROL),
         ] {
@@ -20274,7 +20276,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.mode(),
             statusbar::Mode::Insert,
-            "Ctrl g after dismissing waiting menu unlocks the locked view"
+            "Alt l after dismissing waiting menu unlocks the locked view"
         );
     }
 
