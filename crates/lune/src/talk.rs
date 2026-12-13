@@ -35,6 +35,8 @@ const LAST_TALK: &str = "last-talk";
 
 const SPEAKS: &str = "speaks";
 
+const HANDS_FREE: &str = "hands-free";
+
 const ANSWERED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 const HEARD_CHARS_PER_SEC: usize = 15;
@@ -121,6 +123,27 @@ const _: () = assert!(ANSWERED_BYTES_MAX as usize > BYTES_MAX);
 const _: () = assert!(HEARD_BYTES_MAX <= BYTES_MAX);
 const _: () = assert!(HEARD_BYTES_MAX > 2 * aloud::REST_ON_SCREEN.len());
 const _: () = assert!(SKILL.len() > "---\nname: lune-talk\n".len());
+
+fn marked(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn mark(root: &Path, name: &str, marked: bool) -> io::Result<()> {
+    let path = root.join(name);
+    if marked {
+        fs::create_dir_all(root)?;
+        return fs::write(path, "");
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 pub fn folder() -> Result<PathBuf, String> {
     let folder =
@@ -324,30 +347,39 @@ impl Folder {
     }
 
     pub fn speaks(&self) -> io::Result<bool> {
-        match fs::metadata(self.root.join(SPEAKS)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+        marked(&self.root.join(SPEAKS))
     }
 
     pub fn speak(&self, speaks: bool) -> io::Result<()> {
-        let path = self.root.join(SPEAKS);
-        if speaks {
-            fs::create_dir_all(&self.root)?;
-            return fs::write(path, "");
-        }
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        mark(&self.root, SPEAKS, speaks)
     }
 
     pub fn speak_otherwise(&self) -> io::Result<bool> {
         let speaks = !self.speaks()?;
         self.speak(speaks)?;
         Ok(speaks)
+    }
+
+    pub fn hands_free(&self) -> io::Result<bool> {
+        marked(&self.root.join(HANDS_FREE))
+    }
+
+    pub fn free_hands(&self, free: bool) -> io::Result<()> {
+        if free {
+            self.speak(true)?;
+        }
+        mark(&self.root, HANDS_FREE, free)?;
+        assert!(
+            !free || self.speaks()?,
+            "hands-free Talk speaks its answers"
+        );
+        Ok(())
+    }
+
+    pub fn free_hands_otherwise(&self) -> io::Result<bool> {
+        let free = !self.hands_free()?;
+        self.free_hands(free)?;
+        Ok(free)
     }
 
     pub fn away(&self, now: SystemTime) -> io::Result<bool> {
@@ -670,13 +702,12 @@ fn lines(briefed: bool) -> Result<String, String> {
     };
     let session = folder.session().map_err(failed)?;
     let session = session.map_or_else(|| "none yet".to_owned(), |it| it.to_string());
-    let speaks = if folder.speaks().map_err(failed)? {
-        "yes"
-    } else {
-        "no"
-    };
+    let said = |yes: bool| if yes { "yes" } else { "no" };
+    let speaks = said(folder.speaks().map_err(failed)?);
+    let hands_free = said(folder.hands_free().map_err(failed)?);
     Ok(format!(
-        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nfolder: {}",
+        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nhands-free: \
+         {hands_free}\nfolder: {}",
         folder.root().display()
     ))
 }
@@ -881,6 +912,30 @@ mod tests {
         assert!(said.ends_with(aloud::REST_ON_SCREEN), "{said}");
         let quick = "## Done\nNothing merged.\n## Needs you\nNothing.\n";
         assert_eq!(spoken(quick), "Done. Nothing merged. Needs you. Nothing.");
+    }
+
+    #[test]
+    fn hands_free_talk_speaks_and_keeps_both_choices() {
+        let root = scratch();
+        let folder = Folder::at(root.path().join("Talk"));
+        assert!(!folder.hands_free().unwrap(), "a new Talk waits on keys");
+        assert!(folder.free_hands_otherwise().unwrap());
+        let again = Folder::at(root.path().join("Talk"));
+        assert!(again.hands_free().unwrap());
+        assert!(again.speaks().unwrap(), "hands-free turns on Speak answers");
+        folder.prepare().unwrap();
+        assert!(
+            folder.hands_free().unwrap(),
+            "opening Talk keeps the choice"
+        );
+        assert!(!folder.free_hands_otherwise().unwrap());
+        assert!(!folder.hands_free().unwrap());
+        assert!(
+            folder.speaks().unwrap(),
+            "turning it off leaves Speak answers be"
+        );
+        folder.free_hands(false).unwrap();
+        assert!(!folder.hands_free().unwrap());
     }
 
     #[test]

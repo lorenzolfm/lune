@@ -35,6 +35,11 @@ about the first 55 seconds of your answer, then says "the rest is on screen".
 - Links may still follow, at the very end, after all that is said: the screen
   shows them, and lune leaves them out aloud.
 
+When `lune talk` says `hands-free: yes`, the user talks to you with no keys:
+each message is what they said, sent when they stopped, and they hear your
+answer rather than read it. Answer each turn in a few short sentences, and ask
+before a long list.
+
 Your folder is lune's own, under its state directory. It holds no project:
 the projects are where `lune flow list` and `lune agents` say.
 

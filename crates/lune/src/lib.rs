@@ -30,6 +30,7 @@ mod forward_cli;
 mod forwards;
 mod fuzzy;
 mod handoff;
+mod hands_free;
 mod hardware;
 mod home;
 mod host;

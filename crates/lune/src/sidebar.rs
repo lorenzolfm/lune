@@ -2840,6 +2840,7 @@ pub enum Asked {
     },
     Talk(crate::talk::Asked),
     TalkSpeaks,
+    TalkHandsFree,
     Arrange {
         asking: Held,
         on: Machine,
@@ -5190,6 +5191,10 @@ impl Sidebar {
         self.state().talk.as_ref().map_err(String::as_str)
     }
 
+    pub fn talk_agent(&self) -> Option<(TerminalKey, AgentStatus)> {
+        self.state().talk_agent()
+    }
+
     #[cfg(test)]
     pub fn talk_at(&mut self, at: Dir) {
         self.edit(|state| state.talk = Ok(at));
@@ -6069,6 +6074,18 @@ impl SidebarState {
         })
     }
 
+    fn talk_agent(&self) -> Option<(TerminalKey, AgentStatus)> {
+        let at = self.talk.as_ref().ok()?;
+        let seen = self.seen(&Machine::Local)?;
+        let seated = seen.seated();
+        let talks = seen.projects.iter().filter(|known| known.dir == *at);
+        talks.flat_map(Known::terminals).find_map(|view| {
+            let agent = seated.get(&view.key)?;
+            let claude = agents::of(agent) == Some(agents::Harness::ClaudeCode);
+            claude.then(|| (view.key, AgentStatus::of_api(agent)))
+        })
+    }
+
     fn find_worktree(
         &self,
         on: &Machine,
@@ -6179,6 +6196,7 @@ impl SidebarState {
             hardware,
             forwards: Vec::new(),
             update: None,
+            talk: None,
             project,
             worktree,
             view,
@@ -9788,6 +9806,7 @@ impl SidebarState {
             }
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
+            Done::TalkHandsFree => Asked::TalkHandsFree,
             Done::Arrange {
                 on,
                 worktree,
