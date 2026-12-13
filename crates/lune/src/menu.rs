@@ -201,6 +201,8 @@ impl std::fmt::Display for Label {
             KeyCode::Esc => f.write_str("Esc"),
             KeyCode::Tab => f.write_str("Tab"),
             KeyCode::BackTab => f.write_str("Shift Tab"),
+            KeyCode::PageUp => f.write_str("PgUp"),
+            KeyCode::PageDown => f.write_str("PgDn"),
             KeyCode::Backspace => f.write_str("BS"),
             other => write!(f, "{other:?}"),
         }
@@ -288,6 +290,16 @@ pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::char('v'), "Select diff lines"),
     (Label::char('e'), "Explain selected lines"),
     (Label::char('?'), "Ask about selected lines"),
+];
+
+pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
+    (Label::code(KeyCode::Tab), "Next section"),
+    (Label::code(KeyCode::BackTab), "Section before"),
+    (Label::two('j', 'k'), "Next row, row before"),
+    (Label::two('g', 'G'), "First, last row"),
+    (Label::code(KeyCode::PageUp), "Scroll section up"),
+    (Label::code(KeyCode::PageDown), "Scroll section down"),
+    (Label::code(KeyCode::Enter), "Open item or unfold"),
 ];
 
 pub const TITLE: &str = "lune";
@@ -6116,7 +6128,7 @@ const _: () = {
 };
 
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 9] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 10] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -6162,6 +6174,7 @@ impl AllKeys {
         ];
         let visual = named(&VISUAL_KEYS);
         let review = named(&REVIEW_KEYS);
+        let dashboard = named(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
             keys: command.key().to_string(),
             does: command.name().to_owned(),
@@ -6199,6 +6212,7 @@ impl AllKeys {
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
+            ("Dashboard", dashboard),
             ("Commands", commands),
             ("Pasted link", pasted.collect()),
             ("Anywhere", anywhere.collect()),
@@ -10897,5 +10911,27 @@ mod tests {
         assert!(on_finding.fits(Action::ReviewFileFollowUp));
         assert!(!summary_only.fits(Action::ReviewFileFollowUp));
         assert!(!with_list_only.fits(Action::ReviewFileFollowUp));
+    }
+
+    #[test]
+    fn dashboard_keys_appear_in_all_keys() {
+        let text: String = AllKeys::rows(80)
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Dashboard"),
+            "AllKeys has Dashboard group:\n{text}"
+        );
+        assert!(
+            text.contains("PgUp") && text.contains("Scroll section up"),
+            "{text}"
+        );
+        assert!(
+            text.contains("PgDn") && text.contains("Scroll section down"),
+            "{text}"
+        );
+        assert!(text.contains("Open item or unfold"), "{text}");
     }
 }

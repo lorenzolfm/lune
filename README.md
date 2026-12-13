@@ -44,10 +44,12 @@ and on the others you watch, and what the agent in each terminal is doing.
   Flows (every flow by needs you, running, landing and done today), Reviews
   (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
   or `Tab` switch them, and a count says how many need you.
-- **Dashboard**: `Layout` › `Dashboard` (`Space l d`) shows what needs you,
-  agents, flows and pull requests across every watched machine, with hardware
-  gauges, sparklines, usage windows and session spend; `Enter` jumps to the
-  selected view, worktree or machine.
+- **Dashboard**: `Layout` › `Dashboard` (`Space l d`) ranks six sections by
+  urgency — Needs you, Flows, Agents, Pull requests, Usage (quota meters with
+  pace markers and spend by project) and Machines (CPU/memory meters and 3m
+  sparkline) — with each item shown once, `Tab` / `Shift Tab` between sections,
+  `j`/`k` and `PgUp`/`PgDn` to move and scroll, and `Enter` to open an item or
+  unfold `+ N` rows.
 - **Status bar**: the bottom line tells you about the view you are on (its
   project, worktree, branch, pull request and agent), the machine's hardware,
   and how much of each AI subscription you have used: the focused agent's

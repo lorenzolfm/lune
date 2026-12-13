@@ -8025,6 +8025,13 @@ impl App {
                         self.open_flash(now.system);
                         return true;
                     }
+                    if self.viewed().is_some_and(Viewed::showing_dashboard)
+                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && key.code == KeyCode::Char(menu::ALL_KEYS)
+                    {
+                        self.open_all_keys(now.system);
+                        return true;
+                    }
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
                 if key.modifiers.is_empty() {
@@ -13099,6 +13106,18 @@ impl App {
         self.assert_flash_peek_invariant();
         self.hold_aloud();
         self.tell();
+    }
+
+    fn open_all_keys(&mut self, wall: SystemTime) {
+        if self.overlay() != PanelOverlay::None || self.sidebar.pressed() {
+            return;
+        }
+        let previous_side = self.pane.side();
+        if !previous_side.is_sidebar() || self.over.is_some() {
+            let target = SplitSide::Sidebar(previous_side.sidebar_browsing());
+            self.give(target, None, wall);
+        }
+        self.sidebar.open_all_keys();
     }
 
     fn open_flash(&mut self, wall: SystemTime) {
@@ -23741,6 +23760,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         let (mut terminal, _written) = test_terminal(140, 30);
         let (mut app, _inbox, _state) = test_app(140, 30);
+        app.here_name = "workstation".to_owned();
         let now = Moment::now();
         let mut host = busy_host(2, "work");
         let made_at = Some(prost_types::Timestamp::default());
@@ -23834,12 +23854,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
         assert!(app.viewed().is_some_and(Viewed::showing_dashboard));
         let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
-        assert!(shown.contains("Needs you (1)"), "{shown}");
-        assert!(
-            shown.contains("● asks first · lune/issue-7 · blocked (input)"),
-            "{shown}"
-        );
-        assert!(shown.contains("● work · lune/main · working"), "{shown}");
+        assert!(shown.contains("Needs you 1"), "{shown}");
+        assert!(shown.contains("asks first"), "{shown}");
+        assert!(shown.contains("lune/issue-7"), "{shown}");
+        assert!(shown.contains("waits for input"), "{shown}");
+        assert!(shown.contains("● work"), "{shown}");
+        assert!(shown.contains("lune/main"), "{shown}");
         assert!(shown.contains("hardware not read yet"), "{shown}");
         let _ = app.take_effects();
         app.tick(now);
@@ -23864,19 +23884,41 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
-        let gauge = |label: &str| {
-            let line = shown.lines().find(|line| line.contains(label));
-            let line = line.unwrap_or_else(|| panic!("no {label} gauge: {shown}"));
-            let read = line.split_once(label).expect("the label is on its line").1;
-            read.split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        assert_eq!(gauge(" cpu "), "43%");
-        assert_eq!(gauge(" mem "), "61%");
-        assert_eq!(gauge(" disk "), "30%");
+        assert!(shown.contains("cpu ") && shown.contains("43%"), "{shown}");
+        assert!(shown.contains("mem ") && shown.contains("61%"), "{shown}");
+        assert!(
+            shown.contains("disk  30%") || shown.contains("disk 30%"),
+            "{shown}"
+        );
 
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Tab,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::PageDown,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::PageUp,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+            now,
+        );
         press_key(
             &mut app,
             &mut terminal,
@@ -23887,7 +23929,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.viewed().map(Viewed::worktree),
             WorktreeId::of(200),
-            "Enter on the waiting agent goes to its worktree"
+            "Tab/PgDn/PgUp/Shift-Tab stayed on the dashboard and returned to Needs you, then Enter jumped"
         );
     }
 
