@@ -1875,6 +1875,8 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
             false,
         ),
         (&["auth", "-h", "github.com", "logout"], false),
+        (&["auth", "status"], false),
+        (&["auth", "status", "--show-token"], false),
         (
             &["config", "-h", "github.com", "set", "editor", "vim"],
             false,

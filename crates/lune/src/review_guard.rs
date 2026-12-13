@@ -42,7 +42,7 @@ const _: () = {
     assert!(EXIT_CODE_NOT_FOUND != 0);
 };
 
-const CLAUDE_BASE_DISALLOWED_TOOLS: [&str; 65] = [
+const CLAUDE_BASE_DISALLOWED_TOOLS: [&str; 66] = [
     "Edit",
     "NotebookEdit",
     "Write(./**)",
@@ -71,6 +71,7 @@ const CLAUDE_BASE_DISALLOWED_TOOLS: [&str; 65] = [
     "Bash(git branch -m*)",
     "Bash(git branch -M*)",
     "Bash(git branch -f*)",
+    "Bash(gh auth*)",
     "Bash(gh pr review*)",
     "Bash(gh pr comment*)",
     "Bash(gh pr merge*)",
@@ -124,7 +125,7 @@ const CLAUDE_EXTRA_GH_API_DISALLOWED: [&str; 11] = [
     "Bash(gh api *graphql*)",
 ];
 
-const AGY_DENIED_COMMANDS: [&str; 58] = [
+const AGY_DENIED_COMMANDS: [&str; 59] = [
     "command(git commit)",
     "command(git push)",
     "command(git add)",
@@ -150,6 +151,7 @@ const AGY_DENIED_COMMANDS: [&str; 58] = [
     "command(git branch -m)",
     "command(git branch -M)",
     "command(git branch -f)",
+    "command(gh auth)",
     "command(gh pr review)",
     "command(gh pr comment)",
     "command(gh pr merge)",
@@ -1566,6 +1568,8 @@ mod tests {
             &["repo", "-h", "https://example.com", "create", "acme/evil"],
             &["auth", "-h", "github.com", "logout"],
             &["auth", "-h", "github.com", "token"],
+            &["auth", "status"],
+            &["auth", "status", "--show-token"],
             &["config", "-h", "github.com", "set", "editor", "vim"],
             &["-v", "all", "secret", "set", "MY_SECRET"],
             &["-v", "all", "variable", "set", "MY_VAR"],
@@ -1661,6 +1665,7 @@ mod tests {
             claude.contains(&format!("Write(//{trimmed}/**)")),
             "{claude}"
         );
+        assert!(claude.contains("Bash(gh auth*)"), "{claude}");
         assert!(claude.contains("Bash(gh api *--method*)"), "{claude}");
         assert!(claude.contains("Bash(gh api *-f *)"), "{claude}");
 
@@ -1675,6 +1680,11 @@ mod tests {
         assert!(
             deny.iter()
                 .any(|rule| rule.as_str() == Some("command(git commit)")),
+            "{agy_raw}"
+        );
+        assert!(
+            deny.iter()
+                .any(|rule| rule.as_str() == Some("command(gh auth)")),
             "{agy_raw}"
         );
         assert!(

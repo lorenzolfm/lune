@@ -201,7 +201,6 @@
     "--path"
   ],
   "ghReadonlySubcommands": {
-    "auth": ["status"],
     "gist": ["list", "view"],
     "issue": ["list", "status", "view"],
     "label": ["list"],
