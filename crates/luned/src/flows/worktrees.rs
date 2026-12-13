@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use lune_domain::projects::{Dir, WorktreeId};
+use lune_domain::projects::{Dir, ProjectId, WorktreeId};
 
-use crate::layouts::Rooted;
+use crate::layouts::{Home, Rooted};
 use crate::projects::Revision;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,15 +28,33 @@ pub(super) struct Worktrees {
 #[derive(Debug)]
 struct Known {
     revision: Revision,
-    dirs: BTreeMap<WorktreeId, Dir>,
+    homes: BTreeMap<WorktreeId, Home>,
 }
 
 impl Worktrees {
     pub(super) fn folder(&self, worktree: WorktreeId) -> Option<&Dir> {
         match self.seen.get(&worktree) {
             Some(seen) => Some(&seen.dir),
-            None => self.known.as_ref()?.dirs.get(&worktree),
+            None => Some(&self.known.as_ref()?.homes.get(&worktree)?.dir),
         }
+    }
+
+    pub(super) fn projects(&self) -> Option<BTreeMap<WorktreeId, ProjectId>> {
+        let known = self
+            .known
+            .as_ref()?
+            .homes
+            .iter()
+            .map(|(&worktree, home)| (worktree, home.project));
+        let seen = self
+            .seen
+            .iter()
+            .map(|(&worktree, seen)| (worktree, seen.project));
+        Some(known.chain(seen).collect())
+    }
+
+    pub(super) fn is_known(&self) -> bool {
+        self.known.is_some()
     }
 
     pub(super) fn holds(&self, worktree: WorktreeId) -> bool {
@@ -62,7 +80,7 @@ impl Worktrees {
 
     pub(super) fn known_at(
         &mut self,
-        dirs: BTreeMap<WorktreeId, Dir>,
+        homes: BTreeMap<WorktreeId, Home>,
         revision: Revision,
     ) -> Snapshot {
         self.assert_seen_after_known();
@@ -74,7 +92,7 @@ impl Worktrees {
             return Snapshot::Older;
         }
         self.seen.retain(|_, seen| revision < seen.revision);
-        self.known = Some(Known { revision, dirs });
+        self.known = Some(Known { revision, homes });
         self.assert_seen_after_known();
         Snapshot::Taken
     }
@@ -110,6 +128,7 @@ mod tests {
     fn rooted(dir: &str, changes: u64) -> Rooted {
         Rooted {
             dir: Dir::parse(dir).unwrap(),
+            project: ProjectId::of(1).unwrap(),
             revision: revision(changes),
         }
     }

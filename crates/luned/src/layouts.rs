@@ -256,7 +256,14 @@ impl Root {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rooted {
     pub dir: Dir,
+    pub project: ProjectId,
     pub revision: projects::Revision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home {
+    pub dir: Dir,
+    pub project: ProjectId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2970,6 +2977,7 @@ impl Layouts {
             .ok_or(Unrooted::Unknown(worktree))?;
         Ok(Rooted {
             dir,
+            project: project.id(),
             revision: self.store.revision(),
         })
     }

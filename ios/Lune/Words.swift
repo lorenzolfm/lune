@@ -156,7 +156,7 @@ extension Flow {
     var canStartNew: Bool {
         switch state {
         case .merged, .readyToMerge, .reviewed: true
-        case .running, .waitingInteractive, .confirmMerge, .paused: false
+        case .queued, .running, .waitingInteractive, .confirmMerge, .paused: false
         }
     }
 
@@ -164,7 +164,7 @@ extension Flow {
         switch state {
         case .paused(let noticeDismissed): !noticeDismissed
         case .confirmMerge: true
-        case .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
+        case .queued, .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
 }

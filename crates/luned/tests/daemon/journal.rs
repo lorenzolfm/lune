@@ -223,7 +223,7 @@ fn a_flow_s_life_is_journaled_and_lune_journal_filters_it() {
     );
 }
 
-fn origin_on_github(up: &Path, clone: &Path) {
+pub fn origin_on_github(up: &Path, clone: &Path) {
     let bare = clone.join(".bare");
     let origin_url = "git@github.com:owner/repo.git";
     git(&bare, &["config", "remote.origin.url", origin_url]);

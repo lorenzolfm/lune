@@ -728,6 +728,7 @@ pub enum FlowGroup {
     NeedsYou,
     Running,
     Landing,
+    Queued,
     Done,
 }
 
@@ -785,6 +786,7 @@ impl Entry for FlowEntry {
             | FlowStatus::WaitingInteractive
             | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
             FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => FlowGroup::Done,
+            FlowStatus::Queued => FlowGroup::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
                 FlowGroup::Landing
             }
@@ -797,6 +799,7 @@ impl Entry for FlowEntry {
             FlowGroup::NeedsYou => "Needs you",
             FlowGroup::Running => "Running",
             FlowGroup::Landing => "Landing",
+            FlowGroup::Queued => "Queued",
             FlowGroup::Done => "Done today",
         }
     }
@@ -1065,19 +1068,35 @@ mod tests {
             landing,
             flow(5, "paused-late", paused(), 300),
             flow(6, "paused-early", paused(), 200),
+            flow(7, "queued-late", FlowStatus::Queued, 70),
+            flow(8, "queued-early", FlowStatus::Queued, 60),
         ];
         let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(day + 20);
         let sorted = sorted_flows(flows, wall);
         let names: Vec<&str> = sorted.iter().map(|it| it.name.as_str()).collect();
         assert_eq!(
             names,
-            ["paused-early", "paused-late", "runs", "lands", "merged-now"]
+            [
+                "paused-early",
+                "paused-late",
+                "runs",
+                "lands",
+                "queued-early",
+                "queued-late",
+                "merged-now"
+            ]
         );
         let mut sheet = Sheet::default();
         sheet.set(sorted);
         let laid = sheet.laid(32, wall, "no flows");
         let shown = text(&laid.lines).join("\n");
-        for heading in ["Needs you 2", "Running 1", "Landing 1", "Done today 1"] {
+        for heading in [
+            "Needs you 2",
+            "Running 1",
+            "Landing 1",
+            "Queued 2",
+            "Done today 1",
+        ] {
             assert!(shown.contains(heading), "{shown}");
         }
         assert!(shown.contains("2/3 review"), "{shown}");

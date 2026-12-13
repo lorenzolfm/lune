@@ -276,6 +276,7 @@ pub enum WorktreeFlow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum FlowState {
+    Queued,
     Running,
     WaitingInteractive,
     ConfirmMerge,
@@ -329,7 +330,8 @@ impl Flow {
         match self.state {
             FlowState::Paused { notice_dismissed } => !notice_dismissed,
             FlowState::WaitingInteractive | FlowState::ConfirmMerge => true,
-            FlowState::Running
+            FlowState::Queued
+            | FlowState::Running
             | FlowState::Merged
             | FlowState::ReadyToMerge
             | FlowState::Reviewed => false,
@@ -787,6 +789,7 @@ fn worktree_of(
 fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
     if let Some(status) = &said.status {
         return match status {
+            api::flow_summary::Status::Queued(()) => Ok(FlowState::Queued),
             api::flow_summary::Status::Running(())
             | api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowState::Running),
             api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowState::WaitingInteractive),
@@ -820,6 +823,7 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
         return Err("flow has a pause reason exactly when it is paused".to_owned());
     }
     Ok(match badge_kind {
+        FlowBadgeKind::Queued => FlowState::Queued,
         FlowBadgeKind::Running => FlowState::Running,
         FlowBadgeKind::WaitingInteractive => FlowState::WaitingInteractive,
         FlowBadgeKind::ConfirmMerge => FlowState::ConfirmMerge,

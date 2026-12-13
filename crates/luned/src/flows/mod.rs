@@ -20,7 +20,7 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, Alerted, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW,
     FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy,
-    FlowRegistry, FlowRun, FlowSpec, FlowSummary, LateView, PR_INDEX_SECS_MAX,
+    FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, LateView, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext,
     ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills,
     StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
@@ -38,7 +38,7 @@ use crate::agy_auth::{AuthEnv, AuthResolution};
 use crate::api;
 use crate::core;
 use crate::journal::{self, Kind, Noted};
-use crate::layouts::{self, Rooted};
+use crate::layouts::{self, Home, Rooted};
 use crate::log;
 use crate::panics::{self, Panicked};
 use crate::projects::Revision;
@@ -204,7 +204,7 @@ pub enum Command {
         exit: TerminalExit,
     },
     WorktreesKnown {
-        dirs: BTreeMap<WorktreeId, Dir>,
+        dirs: BTreeMap<WorktreeId, Home>,
         revision: Revision,
     },
     AgentSessions(BTreeMap<ViewId, String>),
@@ -450,13 +450,14 @@ fn loaded(store: &FlowStore) -> Loaded {
 
 impl Actor {
     fn new(
-        registry: FlowRegistry,
+        mut registry: FlowRegistry,
         store: FlowStore,
         config: LoadedFlows,
         core: SyncSender<core::Command>,
         layouts: SyncSender<layouts::Command>,
         wake_github: SyncSender<()>,
     ) -> Actor {
+        registry.set_slots(config.slots);
         Actor {
             registry,
             store,
@@ -880,6 +881,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
             actor.sweep(&worker_tx);
             last_sweep = Instant::now();
         }
+        actor.admit_queued(&worker_tx);
         actor.flush_dirty();
         actor.sync_review_watch();
         let summaries = actor.registry.summaries();
@@ -1106,8 +1108,40 @@ impl Actor {
         self.last_pr_poll.remove(&worktree);
     }
 
+    fn load_config(&mut self) {
+        self.config = config::load();
+        self.registry.set_slots(self.config.slots);
+    }
+
+    fn admit_queued(&mut self, worker_tx: &SyncSender<WorkerDone>) {
+        if !self.worktrees.is_known() {
+            return;
+        }
+        let queued = self.registry.queued();
+        if queued.is_empty() {
+            return;
+        }
+        let effects = self.registry.admit();
+        self.say_admitted(&queued);
+        if effects.is_empty() {
+            return;
+        }
+        self.dirty = true;
+        self.dispatch(effects, worker_tx);
+    }
+
+    fn say_admitted(&mut self, queued: &[WorktreeId]) {
+        let still = self.registry.queued();
+        for &worktree in queued.iter().filter(|worktree| !still.contains(worktree)) {
+            self.say(worktree, "leaves the queue: a slot is free");
+        }
+    }
+
     fn saw(&mut self, worktree: WorktreeId, folder: Rooted) -> Seen {
         let seen = self.worktrees.saw(worktree, folder);
+        if let Some(projects) = self.worktrees.projects() {
+            self.registry.place(projects);
+        }
         if seen == Seen::Gone {
             assert!(
                 self.registry.get(worktree).is_none(),
@@ -1201,7 +1235,9 @@ impl Actor {
             spec.policy.step_idle.secs(),
             spec.policy.step_timeout.secs(),
         );
+        let queued = self.registry.queued();
         let effects = self.registry.start(worktree, spec, mode, harness, entry)?;
+        self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
@@ -1243,9 +1279,11 @@ impl Actor {
             policy.step_idle.secs(),
             policy.step_timeout.secs(),
         );
+        let queued = self.registry.queued();
         let effects = self
             .registry
             .start_review(worktree, policy, harness, review, &skills)?;
+        self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
@@ -1310,9 +1348,11 @@ impl Actor {
             policy.step_idle.secs(),
             policy.step_timeout.secs(),
         );
+        let queued = self.registry.queued();
         let effects = self
             .registry
             .start_review_fix(worktree, policy, harness, fix)?;
+        self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
@@ -1323,8 +1363,17 @@ impl Actor {
         effects: Vec<FlowEffect>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        let noted = self.noted(worktree, Kind::FlowStarted).detail(started);
-        self.say_noted(worktree, started, noted);
+        let queued = self
+            .registry
+            .summary(worktree)
+            .filter(|summary| summary.status == FlowStatus::Queued)
+            .and_then(|summary| summary.detail);
+        let started = match queued {
+            Some(waits) => format!("{started}; it waits, {waits}"),
+            None => started.to_owned(),
+        };
+        let noted = self.noted(worktree, Kind::FlowStarted).detail(&started);
+        self.say_noted(worktree, &started, noted);
         self.stages_said.remove(&worktree);
         self.bump_generation(worktree);
         self.forget_flow_files(worktree);
@@ -1783,7 +1832,7 @@ impl Actor {
                 review_skills,
                 answer,
             } => {
-                self.config = config::load();
+                self.load_config();
                 log_config_warnings(&self.config.warnings);
                 let result = self.start_flow(
                     worktree,
@@ -1808,7 +1857,7 @@ impl Actor {
                 review_skills,
                 answer,
             } => {
-                self.config = config::load();
+                self.load_config();
                 log_config_warnings(&self.config.warnings);
                 let result = self.start_review_flow(
                     worktree,
@@ -1830,7 +1879,7 @@ impl Actor {
                 fix,
                 answer,
             } => {
-                self.config = config::load();
+                self.load_config();
                 log_config_warnings(&self.config.warnings);
                 let result = self.start_review_fix_flow(worktree, folder, harness, fix, worker_tx);
                 if let Err(why) = &result {
@@ -1889,7 +1938,7 @@ impl Actor {
                 let _caller_dropped = answer.send(result);
             }
             Command::List { answer } => {
-                self.config = config::load();
+                self.load_config();
                 let flows = self
                     .registry
                     .summaries()
@@ -1928,6 +1977,11 @@ impl Actor {
                 if self.worktrees.known_at(dirs, revision) == Snapshot::Older {
                     return;
                 }
+                let projects = self
+                    .worktrees
+                    .projects()
+                    .expect("a snapshot was just taken");
+                self.registry.place(projects);
                 self.say_held_alerts();
                 let before = self.registry.len();
                 let mut removed_files: Vec<WorktreeId> = self
@@ -3494,8 +3548,10 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use lune_domain::flows::{
-        FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageKind, StageSpec,
+        FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageKind,
+        StageSpec,
     };
+    use lune_domain::projects::ProjectId;
 
     use super::*;
 
@@ -3517,6 +3573,10 @@ mod tests {
 
     fn view(id: u64) -> ViewId {
         ViewId::of(id).unwrap()
+    }
+
+    fn project(id: u64) -> ProjectId {
+        ProjectId::of(id).unwrap()
     }
 
     fn fake_layouts(
@@ -3639,6 +3699,7 @@ mod tests {
         fn folder_at(&self, revision: Revision) -> Rooted {
             Rooted {
                 dir: Dir::parse(&self.dir()).unwrap(),
+                project: project(1),
                 revision,
             }
         }
@@ -3669,7 +3730,13 @@ mod tests {
         fn known(&mut self, dirs: BTreeMap<WorktreeId, String>, revision: Revision) {
             let dirs = dirs
                 .into_iter()
-                .map(|(worktree, dir)| (worktree, Dir::parse(&dir).unwrap()))
+                .map(|(worktree, dir)| {
+                    let home = Home {
+                        dir: Dir::parse(&dir).unwrap(),
+                        project: project(1),
+                    };
+                    (worktree, home)
+                })
                 .collect();
             self.actor
                 .handle_command(Command::WorktreesKnown { dirs, revision }, &self.worker_tx);
@@ -3894,6 +3961,91 @@ mod tests {
             h.phase(),
             FlowPhase::Landing(LandState::WaitingPr { .. })
         ));
+    }
+
+    #[test]
+    fn flows_past_the_limit_queue_and_open_their_steps_oldest_first_as_slots_free() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.actor.config.slots = FlowSlots::of(1, 1).unwrap();
+        h.actor.registry.set_slots(h.actor.config.slots);
+        let dirs: BTreeMap<WorktreeId, String> = (1..=3)
+            .map(|id| {
+                let dir = h.folder.path().join(format!("worktree-{id}"));
+                fs::create_dir(&dir).unwrap();
+                (wt(id), dir.to_string_lossy().into_owned())
+            })
+            .collect();
+        h.known(dirs.clone(), revision(1));
+        let start = |h: &mut Harnessed, id: u64| {
+            let rooted = Rooted {
+                dir: Dir::parse(&dirs[&wt(id)]).unwrap(),
+                project: project(1),
+                revision: revision(1),
+            };
+            let summary = h
+                .actor
+                .start_flow(
+                    wt(id),
+                    rooted,
+                    Some(&spec.name),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    &ShipReviewSkills::Default,
+                    &h.worker_tx,
+                )
+                .unwrap();
+            FlowStatus::of_api_summary(&summary).unwrap()
+        };
+        let opens = |h: &mut Harnessed, id: u64| {
+            let (view, done) = h.next_view_opened();
+            assert_eq!(done.worktree, wt(id), "the oldest queued flow opens first");
+            h.actor.handle_worker_done(done, &h.worker_tx);
+            view
+        };
+
+        assert_eq!(start(&mut h, 1), FlowStatus::Running);
+        let first_view = opens(&mut h, 1);
+        assert_eq!(start(&mut h, 2), FlowStatus::Queued);
+        assert_eq!(start(&mut h, 3), FlowStatus::Queued);
+        h.actor.admit_queued(&h.worker_tx);
+        assert!(
+            h.worker_rx.try_recv().is_err(),
+            "no queued flow opens a step"
+        );
+        let listed = h.actor.registry.summary(wt(3)).unwrap();
+        assert_eq!(
+            listed.detail.as_deref(),
+            Some("#2 in the queue: this machine runs 1 flow, at its limit of 1")
+        );
+
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: first_view,
+                exit: TerminalExit::Code(1),
+            },
+            &h.worker_tx,
+        );
+        h.actor.admit_queued(&h.worker_tx);
+        assert!(
+            h.worker_rx.try_recv().is_err(),
+            "a paused flow keeps its slot"
+        );
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        h.actor.admit_queued(&h.worker_tx);
+        opens(&mut h, 2);
+        assert_eq!(h.actor.registry.queued(), [wt(3)]);
+
+        h.actor
+            .control_flow(wt(2), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        h.actor.admit_queued(&h.worker_tx);
+        opens(&mut h, 3);
+        assert_eq!(h.actor.registry.queued(), []);
     }
 
     #[test]
@@ -5340,6 +5492,7 @@ mod tests {
 
         let rooted = Rooted {
             dir: work_dir.clone(),
+            project: project(1),
             revision: Revision::default(),
         };
         h.actor

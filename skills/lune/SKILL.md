@@ -111,7 +111,14 @@ lune update [--mux]
   (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
-  the branch's pull request open. A control the flow does not offer at that moment (its `controls:` line) is
+  the branch's pull request open. `[running_flows]` in `config.toml` caps the
+  flows that run at once: `machine_max` on this machine and `project_max` in
+  one project (each unlimited unless set). `flow start` and `start --ship` past either cap queue the flow, which
+  shows as `queued` with its place in the queue and runs no agent; luned starts
+  the oldest queued flow that fits once a running flow lands, is aborted, or has
+  its pause dismissed. A paused flow keeps its place until then, and one whose
+  notice was dismissed is refused `resume`, `retry`, `skip` and `takeover` while
+  the caps are full. A control the flow does not offer at that moment (its `controls:` line) is
   refused. `pause`, `takeover` and `abort` stop an unattended step that is
   running; `resume`, `retry` and `skip` refuse while a stopped step is still
   ending, so run them again once its view says it ended. `dismiss` clears a
