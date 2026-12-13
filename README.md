@@ -22,38 +22,38 @@ and on the others you watch, and what the agent in each terminal is doing.
 
 ## Capabilities
 
-- **Dashboard**: `Layout` › `Dashboard` (`Space l d`) shows live agent states
-  across every watched machine alongside hardware gauges, sparklines, and jump
-  navigation straight to any view, worktree, or machine.
-- **PR review findings and follow-ups**: `lune review` (or `Review` › `From
-  link…`, `Space r l`) runs multi-skill PR audits and triages them into a
-  `Findings` view (`Review` › `Findings`, `Space r f` or `o`) with draft
-  replies, fix or post actions (`lune review --post`), and `ACK`/`utACK`
-  (`lune review --ack` or `Space r a`). On watched PRs of others, luned runs
-  automated follow-up review cycles after author activity, tracking your open
-  threads and drafting replies or an ACK.
-- **Live split diff panel**: `Review` › `Diff panel` (`Space r p`, alongside
-  `Review` › `Diff`, `Space r d`) watches worktree changes in a live split diff
-  powered by `lune-diff`, with word-level emphasis, lexical syntax highlighting,
-  and Bezier connector ribbons.
-- **Ship flows**: `Ship` (`Space s`) and `lune flow` run automated worktree
-  flows through implement, review, CI-fix, rebase, and merge stages with 14
-  control actions (`status`, `list`, `start`, `advance`, `auto`, `pause`,
-  `resume`, `retry`, `skip`, `takeover`, `dismiss`, `limit`, `report`, `abort`).
-  Flows run on `claude`, `pi`, and `agy` (not `codex` yet).
+- **Dashboard**: `Layout` › `Dashboard` (`Space l d`) shows what needs you,
+  agents, flows and pull requests across every watched machine, with hardware
+  gauges, sparklines, usage windows and session spend; `Enter` jumps to the
+  selected view, worktree or machine.
+- **Pull request reviews and follow-ups**: `lune review` (or `Review` › `From
+  link…`, `Space r l`) runs multi-skill audits and triages them into a
+  `Findings` view (`Review` › `Findings`, `Space r f`, or `o` in the sidebar) to
+  run fixes on your own PRs or post comments on others' (`lune review --post`),
+  plus `ACK`/`utACK` (`Review` › `ACK`, `Space r a`, or `lune review --ack`).
+  After you post a review on someone else's PR, luned watches it (`Review` ›
+  `Unwatch`, `Space r u`) and runs follow-up cycles after author activity,
+  tracking your threads and drafting replies or an ACK.
+- **Diff view and live diff panel**: `Review` › `Diff` (`Space r d`) opens a
+  split or unified diff view powered by `lune-diff`, with word-level emphasis,
+  syntax highlighting and connector ribbons. `Review` › `Diff panel` (`Space r
+  p`, or `D` in the sidebar) opens a live side panel that watches the worktree's
+  changes.
+- **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
+  worktree flows through implement, review, CI-fix, rebase and merge stages,
+  unattended or interactive, with pause, takeover, retry and skip controls.
+  Flows run on `claude`, `pi` and `agy` (not `codex` yet).
 - **Remote SSH port forwarding**: `Forward` (`Space f`) and
-  `lune forward <open|ls|ports|close>` discover listening TCP ports inside
-  remote terminals on demand, forward them to localhost over `luned`'s SSH
-  bridge, and open them in a browser or yank the local URL.
-- **Local-first voice**: On-device dictation (`Alt r`) runs
-  `parakeet-unified-en-0.6b-Q8_0.gguf`, and local read-aloud (`Alt u` or
-  `lune say`) runs `gradium/phonon-31m-en` (`model.q8.gguf`).
-- **Linear issue support**: `lune start` and the `Issue` menu (`Space i`) parse
-  `linear.app` workspace and team-key URLs (`ENG-123`) alongside GitHub issues
-  to open dedicated worktrees and start an agent on them.
-- **iPhone companion app**: A three-tab SwiftUI app (`ios/`) with `Inbox` (with
-  a waiting-agent badge), `Tree`, and `Ask`, connecting to `luned` over
-  Tailscale.
+  `lune forward <open|ls|ports|close>` list listening TCP ports inside remote
+  terminals on demand, forward them to localhost over luned's ssh bridge, and
+  open them in a browser or yank the local URL.
+- **Local voice**: On-device dictation (`Alt r`) and read-aloud (`Alt u` or
+  `lune say`), using local models that lune fetches on demand.
+- **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
+  accept `linear.app` issue links (`ENG-123`) alongside GitHub issues to open a
+  worktree and start an agent on it.
+- **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
+  agents), `Tree` and `Ask`, talking to luned over Tailscale.
 
 ## Install
 
@@ -126,8 +126,9 @@ a plain label on a worktree or view row shows it on the right and keeps focus
 in the sidebar in Normal, a plain label on a tile focuses that tile in Normal, a
 plain label on a folded project unfolds it and stops on the row, and a Shift
 label jumps straight into Insert or Locked. In the sidebar, a click shows the
-row on the right in Normal, `Enter`, `i` or `a` shows it and enters Insert (or
-Locked), `za` (or `h`/`l`) folds and unfolds rows, and `?` lists every key.
+row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
+`a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
+rows, and `?` lists every key.
 
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
