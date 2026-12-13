@@ -8,6 +8,7 @@ use luned::api::terminal::State;
 
 use crate::host::{Host, LUNE, answered, script};
 use crate::own::Owned;
+use crate::projects::project;
 
 const BRIEF: &str = "brief me";
 
@@ -46,7 +47,17 @@ fn ran(home: &Path, run: u32) -> Vec<String> {
 }
 
 fn folder(home: &Path) -> PathBuf {
-    home.join(".local/state/lune/Talk")
+    home.canonicalize().unwrap().join(".local/state/lune/Talk")
+}
+
+fn dirs(host: &Host) -> Vec<String> {
+    let Some(Held::Kept(kept)) = host.host().projects.and_then(|projects| projects.held) else {
+        return Vec::new();
+    };
+    kept.projects
+        .into_iter()
+        .map(|project| project.dir)
+        .collect()
 }
 
 fn states(host: &Host) -> Option<Vec<Option<State>>> {
@@ -85,6 +96,9 @@ fn talk_opens_one_session_goes_to_it_and_resumes_it_after_luned_starts_again() {
     let home = owned.host.home.path().to_owned();
     script(&owned.host.bin().join("claude"), &fake_claude(&home));
     fs::create_dir_all(home.join(".claude/projects/-talk")).unwrap();
+    let notes = home.canonicalize().unwrap().join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    project(&owned.host, &notes, None);
 
     let opened = talk(&owned.host, "--open");
     let first = ran(&home, 1);
@@ -102,6 +116,12 @@ fn talk_opens_one_session_goes_to_it_and_resumes_it_after_luned_starts_again() {
     eventually("luned holds Talk's project with its agent", || {
         (running(&owned.host) == Some(1)).then_some(())
     });
+    let talk_dir = folder(&home).display().to_string();
+    let notes_dir = notes.display().to_string();
+    eventually(
+        "luned lists Talk before the projects made before it",
+        || (dirs(&owned.host) == [talk_dir.clone(), notes_dir.clone()]).then_some(()),
+    );
     let skill = folder(&home).join(".claude/skills/lune-talk/SKILL.md");
     assert!(
         fs::read_to_string(skill)

@@ -2509,13 +2509,9 @@ fn wanted<I: PartialEq + Copy>(all: &[I], listed: &[I]) -> Vec<I> {
     all.iter().map(|id| slot(id, &mut slots)).collect()
 }
 
-fn shelves(host: &Host, before: &[Shelf], talk: Option<&Dir>) -> Vec<Shelf> {
+fn shelves(host: &Host, before: &[Shelf]) -> Vec<Shelf> {
     let here = shelf(before, &Machine::Local);
-    let mut local = shelved(Machine::Local, host.projects.as_ref(), here);
-    if let (Some(talk), Shelving::Kept(projects)) = (talk, &mut local.shelving) {
-        projects.sort_by_key(|known| known.dir != *talk);
-    }
-    let mut shelves = vec![local];
+    let mut shelves = vec![shelved(Machine::Local, host.projects.as_ref(), here)];
     for (remote, destination) in host.remotes.iter().zip(machines::named_once(&host.remotes)) {
         let Some(destination) = destination else {
             continue;
@@ -5305,7 +5301,7 @@ impl SidebarState {
 
     fn shelve(&mut self, host: &Host) {
         self.live_lists = None;
-        self.shelves = shelves(host, &self.shelves, self.talk.as_ref().ok());
+        self.shelves = shelves(host, &self.shelves);
         let shelves = &mut self.shelves;
         self.unheard.retain(|unheard| {
             let on = shelves.iter().find(|shelf| shelf.machine == unheard.on);

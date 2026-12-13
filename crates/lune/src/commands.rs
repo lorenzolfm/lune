@@ -440,7 +440,7 @@ pub enum Command {
             long,
             conflicts_with = "new",
             help = "Open the Talk view, resuming its session, and take the lune on this \
-                    terminal there. luned is reached, and exits 5 where none runs"
+                    terminal there. luned is started where none runs"
         )]
         open: bool,
         #[arg(

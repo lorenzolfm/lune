@@ -6,13 +6,14 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
+use lune_domain::projects::{Argv, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
 use lune_protocol::telemetry::{UsedPermille, parse_rfc3339_utc};
 use luned::changes::Unchanged;
 use luned::{log, state};
 
 use crate::machines::Machine;
+use crate::sidebar::Reorder;
 use crate::worktrees::{self, Landed, Landing};
 
 pub const FOLDER: &str = "Talk";
@@ -78,7 +79,26 @@ const _: () = assert!(PROJECTS_LOOKED_MAX > 0);
 const _: () = assert!(SKILL.len() > "---\nname: lune-talk\n".len());
 
 pub fn folder() -> Result<PathBuf, String> {
-    state::path(FOLDER).map_err(|unset| format!("lune has no Talk folder: {unset}"))
+    let folder =
+        state::path(FOLDER).map_err(|unset| format!("lune has no Talk folder: {unset}"))?;
+    Ok(resolved(&folder))
+}
+
+fn resolved(folder: &Path) -> PathBuf {
+    assert!(folder.is_absolute(), "lune's state folder is absolute");
+    for there in folder.ancestors() {
+        let Ok(real) = fs::canonicalize(there) else {
+            continue;
+        };
+        let below = folder
+            .strip_prefix(there)
+            .expect("an ancestor of a path begins it");
+        if below.as_os_str().is_empty() {
+            return real;
+        }
+        return real.join(below);
+    }
+    folder.to_owned()
 }
 
 pub fn dir() -> Result<Dir, String> {
@@ -393,6 +413,11 @@ pub fn opened(
     let opens = Opens::Command(opening.argv());
     let Some(held) = held else {
         let landed = worktrees::joined_as(luned, at, FOLDER, &opens)?;
+        if let Landed::Made(_) = landed
+            && let Err(why) = listed_first(luned, at)
+        {
+            log::say(&format!("talk: {why}"));
+        }
         return Ok(Landing::Worktree(landed));
     };
     worktrees::opened_in_tab(luned, held.worktree, opens)?;
@@ -407,6 +432,33 @@ pub fn opened(
     Ok(Landing::Worktree(Landed::Found(held.worktree)))
 }
 
+fn listed_first(luned: &Path, at: &Dir) -> Result<(), String> {
+    let projects = worktrees::kept(luned)?;
+    let seen: Vec<ProjectId> = projects.iter().map(|project| project.id).collect();
+    let talk = projects.iter().find(|project| project.dir == *at);
+    let talk = talk.ok_or_else(|| format!("luned keeps no project at {at}"))?;
+    let Some(wanted) = first(&seen, talk.id) else {
+        return Ok(());
+    };
+    let order = Reorder::Projects { seen, wanted };
+    let reordered = worktrees::reordered(luned, &Machine::Local, &order);
+    reordered
+        .map(drop)
+        .map_err(|unchanged| unchanged.said("Talk is not listed first", "Talk may be listed first"))
+}
+
+fn first(order: &[ProjectId], talk: ProjectId) -> Option<Vec<ProjectId>> {
+    let at = order.iter().position(|id| *id == talk)?;
+    if at == 0 {
+        return None;
+    }
+    let mut wanted = Vec::with_capacity(order.len());
+    wanted.push(talk);
+    wanted.extend(order.iter().copied().filter(|id| *id != talk));
+    assert_eq!(wanted.len(), order.len(), "a reorder keeps every project");
+    Some(wanted)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Said {
     Last,
@@ -414,8 +466,8 @@ pub enum Said {
     Opened(Asked),
 }
 
-pub fn run(asked: Said, path: &Path) -> ExitCode {
-    let went = match asked {
+pub fn run(said: Said, path: &Path) -> ExitCode {
+    let went = match said {
         Said::Last | Said::Briefed => Ok(true),
         Said::Opened(asked) => cli_opened(asked, path),
     };
@@ -426,7 +478,7 @@ pub fn run(asked: Said, path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match said(asked == Said::Briefed) {
+    match lines(said == Said::Briefed) {
         Ok(lines) => println!("{lines}"),
         Err(why) => {
             eprintln!("lune: talk: {why}");
@@ -458,7 +510,7 @@ fn cli_opened(asked: Asked, path: &Path) -> Result<bool, String> {
     Ok(crate::start::went(path, worktree))
 }
 
-fn said(briefed: bool) -> Result<String, String> {
+fn lines(briefed: bool) -> Result<String, String> {
     let folder = Folder::at(folder()?);
     let failed = |error: io::Error| format!("{}: {error}", folder.root().display());
     let last = if briefed {
@@ -607,6 +659,30 @@ mod tests {
         let stamp = folder.briefed(at).unwrap();
         assert_eq!(folder.last_talk().unwrap(), Some(at));
         assert_eq!(read(LAST_TALK).trim(), stamp);
+    }
+
+    #[test]
+    fn talk_is_moved_first_in_the_order_luned_keeps() {
+        let id = |id: u64| ProjectId::of(id).unwrap();
+        let (a, b, talk) = (id(1), id(2), id(3));
+        assert_eq!(first(&[a, b, talk], talk), Some(vec![talk, a, b]));
+        assert_eq!(first(&[a, talk, b], talk), Some(vec![talk, a, b]));
+        assert_eq!(first(&[talk, a, b], talk), None, "Talk first stays put");
+        assert_eq!(first(&[a, b], talk), None, "no Talk kept, no move");
+    }
+
+    #[test]
+    fn the_talk_folder_is_named_as_luned_names_it_through_a_linked_state_folder() {
+        let root = scratch();
+        let real = root.path().canonicalize().unwrap().join("real");
+        fs::create_dir_all(real.join("lune")).unwrap();
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let talk = linked.join("lune").join(FOLDER);
+        assert_eq!(resolved(&talk), real.join("lune").join(FOLDER));
+        fs::create_dir_all(&talk).unwrap();
+        assert_eq!(resolved(&talk), real.join("lune").join(FOLDER));
+        assert_eq!(resolved(&real), real, "a real folder is its own name");
     }
 
     #[test]

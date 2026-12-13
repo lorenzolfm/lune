@@ -21777,7 +21777,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
-    fn talk_is_this_machines_first_project_and_the_menu_goes_to_its_one_session() {
+    fn the_menu_goes_to_talks_one_session_and_offers_a_fresh_one_when_full() {
         use crate::actions::Action;
 
         const TALK: &str = "/s/lune/Talk";
@@ -21785,17 +21785,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let now = Moment::now();
         app.sidebar.talk_at(Dir::parse(TALK).unwrap());
         app.handle_at(Event::Daemon(Ok(talk_host(TALK, 820))), now);
-        let shown = painted_text(&painted_buffer(&mut app, 120, 30, now));
-        let row = |name: &str| {
-            let row = shown.iter().position(|line| line.contains(name));
-            row.unwrap_or_else(|| panic!("no {name} row:\n{}", shown.join("\n")))
-        };
-        let project = |name: &str| format!("{} {name}", crate::icons::PROJECT);
-        assert!(
-            row(&project("Talk")) < row(&project("lune")),
-            "Talk is listed above the projects:\n{}",
-            shown.join("\n")
-        );
 
         let talk = WorktreeId::of(300).unwrap();
         let context = app.sidebar.worktree_context();
