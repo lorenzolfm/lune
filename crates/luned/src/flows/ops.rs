@@ -194,6 +194,35 @@ const CONTINUE_TRIAGE_PR_PROMPT: &str = "Continue from where you left off: finis
     saved for the user to read before anything reaches the PR, so leave repository files \
     untouched and do not commit, push, or post to GitHub.";
 
+const TRANSIENT_MARKERS: [&str; 20] = [
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "rate limit",
+    "something went wrong while executing your query",
+    "could not resolve host",
+    "connection reset",
+    "connection timed out",
+    "operation timed out",
+    "tls handshake timeout",
+    "i/o timeout",
+    "unexpected eof",
+    "the remote end hung up unexpectedly",
+    "early eof",
+    " but expected ",
+    ".lock': file exists",
+];
+
+const TRANSIENT_WAITS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(20),
+    Duration::from_secs(60),
+];
+
 const MERGE_RACE_MARKERS: [&str; 6] = [
     "base branch was modified",
     "head branch is out of date",
@@ -2284,6 +2313,40 @@ pub fn merge_pr(
 }
 
 #[must_use]
+pub fn is_transient(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+pub fn retried_while_transient<T>(
+    mut attempt: impl FnMut() -> Result<T, String>,
+    mut wait: impl FnMut(Duration),
+) -> Result<T, String> {
+    for pause in TRANSIENT_WAITS {
+        match attempt() {
+            Err(why) if is_transient(&why) => wait(pause),
+            done => return done,
+        }
+    }
+    attempt()
+}
+
+pub fn merged_unless_lasting(
+    mut attempt: impl FnMut() -> MergeOutcome,
+    mut wait: impl FnMut(Duration),
+) -> MergeOutcome {
+    for pause in TRANSIENT_WAITS {
+        match attempt() {
+            MergeOutcome::Failed(why) if is_transient(&why) => wait(pause),
+            outcome => return outcome,
+        }
+    }
+    attempt()
+}
+
+#[must_use]
 pub fn is_merge_race(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     MERGE_RACE_MARKERS
@@ -2726,6 +2789,90 @@ pub fn takeover_argv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_outages_and_ref_races_are_transient_and_refusals_are_not() {
+        for said in [
+            "gh: Bad Gateway (HTTP 502)",
+            "HTTP 503: Service Unavailable (https://api.github.com/graphql)",
+            "GraphQL: API rate limit exceeded for user ID 1.",
+            "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com",
+            "error: cannot lock ref 'refs/remotes/origin/main': is at a but expected b",
+            "fatal: the remote end hung up unexpectedly",
+        ] {
+            assert!(is_transient(said), "{said}");
+        }
+        for said in [
+            "gh pr merge: GraphQL: refusing to allow an OAuth App to create or update workflow \
+             `.github/workflows/ci.yaml` without `workflow` scope",
+            "gh pr merge: Pull request is not mergeable",
+            "! [rejected] issue-1 -> issue-1 (non-fast-forward)",
+            "no failing checks were found when fetching logs",
+        ] {
+            assert!(!is_transient(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_transient_failure_is_tried_again_after_each_wait_and_a_lasting_one_is_not() {
+        let mut waited = Vec::new();
+        let mut tries = 0;
+        let healed = retried_while_transient(
+            || {
+                tries += 1;
+                if tries < 3 {
+                    Err("gh: Gateway Timeout (HTTP 504)".to_owned())
+                } else {
+                    Ok(tries)
+                }
+            },
+            |pause| waited.push(pause),
+        );
+        assert_eq!(healed, Ok(3));
+        assert_eq!(waited, TRANSIENT_WAITS[..2]);
+
+        let mut waited = Vec::new();
+        let mut tries = 0;
+        let outage: Result<(), String> = retried_while_transient(
+            || {
+                tries += 1;
+                Err("gh: Bad Gateway (HTTP 502)".to_owned())
+            },
+            |pause| waited.push(pause),
+        );
+        assert_eq!(outage, Err("gh: Bad Gateway (HTTP 502)".to_owned()));
+        assert_eq!(tries, TRANSIENT_WAITS.len() + 1);
+        assert_eq!(waited, TRANSIENT_WAITS);
+
+        let mut tries = 0;
+        let lasting: Result<(), String> = retried_while_transient(
+            || {
+                tries += 1;
+                Err("Pull request is not mergeable".to_owned())
+            },
+            |_| unreachable!("a lasting failure is not waited on"),
+        );
+        assert!(lasting.is_err());
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn a_merge_github_fails_for_a_moment_is_tried_again_and_a_race_is_left_to_the_flow() {
+        let mut outcomes = vec![
+            MergeOutcome::Merged,
+            MergeOutcome::Failed("gh pr merge: HTTP 502: Bad Gateway".to_owned()),
+        ];
+        let mut waited = Vec::new();
+        let merged = merged_unless_lasting(|| outcomes.pop().unwrap(), |pause| waited.push(pause));
+        assert_eq!(merged, MergeOutcome::Merged);
+        assert_eq!(waited, TRANSIENT_WAITS[..1]);
+
+        let raced = merged_unless_lasting(
+            || MergeOutcome::BaseUpdatedRace,
+            |_| unreachable!("a race is not waited on"),
+        );
+        assert_eq!(raced, MergeOutcome::BaseUpdatedRace);
+    }
 
     #[test]
     fn unattended_step_argv_encodes_session_flags_by_runner_variant() {

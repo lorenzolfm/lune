@@ -3302,16 +3302,29 @@ impl PauseReason {
                 Remedy::TakeOver,
                 "take over, since the agent may have asked a question",
             ),
-            PauseReason::PullRequestClosed => (Remedy::Resume, "reopen it, then resume"),
-            PauseReason::PullRequestDraft => {
-                (Remedy::Resume, "mark it ready for review, then resume")
-            }
-            PauseReason::PullRequestBlocked => (Remedy::Resume, "resume once it can merge"),
-            PauseReason::PullRequestUnstable => (Remedy::Resume, "resume once GitHub settles"),
+            PauseReason::PullRequestClosed => (
+                Remedy::Resume,
+                "reopen it, then resume; it resumes itself once open",
+            ),
+            PauseReason::PullRequestDraft => (
+                Remedy::Resume,
+                "mark it ready, then resume; it resumes itself then",
+            ),
+            PauseReason::PullRequestBlocked => (
+                Remedy::Resume,
+                "resume once it can merge; it resumes itself then",
+            ),
+            PauseReason::PullRequestUnstable => (
+                Remedy::Resume,
+                "resume once GitHub settles; it resumes itself then",
+            ),
             PauseReason::PullRequestHeadMismatch | PauseReason::PullRequestStateUnknown => {
                 (Remedy::Resume, "resume to ask GitHub again")
             }
-            PauseReason::ChecksTimedOut => (Remedy::Resume, "resume to keep waiting"),
+            PauseReason::ChecksTimedOut => (
+                Remedy::Resume,
+                "resume to keep waiting; it resumes itself once they end",
+            ),
             PauseReason::RebaseFailed => {
                 (Remedy::TakeOver, "take over to rebase by hand, then resume")
             }
@@ -3336,6 +3349,53 @@ impl PauseReason {
             PauseReason::PushFailed => (Remedy::Resume, "resume to push again"),
             PauseReason::MergeFailed => (Remedy::Resume, "resume to try the merge again"),
         }
+    }
+
+    #[must_use]
+    pub const fn watches_github(self) -> bool {
+        matches!(
+            self,
+            PauseReason::PullRequestClosed
+                | PauseReason::PullRequestDraft
+                | PauseReason::PullRequestBlocked
+                | PauseReason::PullRequestUnstable
+                | PauseReason::ChecksTimedOut
+        )
+    }
+
+    #[must_use]
+    pub fn cleared(self, snapshot: &PrSnapshot) -> Option<&'static str> {
+        assert!(self.watches_github(), "only a GitHub wait clears on GitHub");
+        if snapshot.state == PrState::Merged {
+            return Some("the pull request was merged");
+        }
+        let open =
+            snapshot.state == PrState::Open && snapshot.merge_state != MergeStateStatus::Draft;
+        let settled = open && snapshot.merge_state != MergeStateStatus::Unknown;
+        let cleared = match self {
+            PauseReason::PullRequestClosed => open,
+            PauseReason::PullRequestDraft => open,
+            PauseReason::PullRequestBlocked => {
+                settled && !matches!(snapshot.merge_state, MergeStateStatus::Blocked(_))
+            }
+            PauseReason::PullRequestUnstable => {
+                settled && snapshot.merge_state != MergeStateStatus::Unstable
+            }
+            PauseReason::ChecksTimedOut => {
+                open && snapshot
+                    .checks
+                    .as_ref()
+                    .is_some_and(|checks| checks.pending == 0)
+            }
+            _ => unreachable!("{self:?} does not watch GitHub"),
+        };
+        cleared.then_some(match self {
+            PauseReason::PullRequestClosed => "the pull request was reopened",
+            PauseReason::PullRequestDraft => "the pull request is ready for review",
+            PauseReason::PullRequestBlocked => "GitHub no longer blocks the merge",
+            PauseReason::PullRequestUnstable => "GitHub settled the merge state",
+            _ => "the pending checks finished",
+        })
     }
 
     #[must_use]
@@ -6112,6 +6172,23 @@ impl FlowRun {
     }
 
     #[must_use]
+    pub fn waits_on_github(&self) -> bool {
+        let FlowPhase::Paused(paused) = &self.phase else {
+            return false;
+        };
+        paused.reason.watches_github()
+            && self.landing()
+            && matches!(
+                paused.body,
+                PauseBody::Stopped {
+                    resumes: StoppedResumes::Restart { step: None },
+                    taken_over_agent: false,
+                    ..
+                }
+            )
+    }
+
+    #[must_use]
     pub fn expects_pr_snapshots(&self) -> bool {
         matches!(
             self.phase,
@@ -7243,6 +7320,28 @@ impl FlowRun {
         *unknown_streak = streak;
     }
 
+    fn on_watched_snapshot(&mut self, snapshot: &PrSnapshot, effects: &mut Vec<FlowEffect>) {
+        let FlowPhase::Paused(paused) = &self.phase else {
+            unreachable!("only a paused flow watches GitHub");
+        };
+        let ours = self.last_pr_url.as_ref().is_some_and(|pr| {
+            pr.same_repository(&snapshot.url) && pr.number() == snapshot.url.number()
+        });
+        if !ours {
+            return;
+        }
+        let Some(cleared) = paused.reason.cleared(snapshot) else {
+            return;
+        };
+        effects.push(FlowEffect::Alert {
+            worktree: self.worktree,
+            title: "Flow resumed itself".to_owned(),
+            detail: cleared.to_owned(),
+            urgent: false,
+        });
+        self.enter_stage(self.stage_index, effects);
+    }
+
     fn on_pr_ended_on_github(
         &mut self,
         snapshot: &PrSnapshot,
@@ -7317,6 +7416,10 @@ impl FlowRun {
         turn_access: TurnAccess,
         effects: &mut Vec<FlowEffect>,
     ) {
+        if self.waits_on_github() {
+            self.on_watched_snapshot(&snapshot, effects);
+            return;
+        }
         if !self.expects_pr_snapshots() {
             return;
         }
@@ -11036,6 +11139,88 @@ mod tests {
             },
             at_secs + 1,
         );
+    }
+
+    #[test]
+    fn a_pull_request_waiting_on_a_review_resumes_itself_once_github_lets_it_merge() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let review = MergeStateStatus::Blocked(Blocker::ReviewRequired);
+        let paused = polled(&mut registry, 1, green('a', review), 1100);
+        assert!(
+            matches!(paused.as_slice(), [FlowEffect::Alert { urgent: true, .. }]),
+            "{paused:?}"
+        );
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(
+            run.summary().status.pause_reason(),
+            Some(PauseReason::PullRequestBlocked)
+        );
+        assert!(run.waits_on_github());
+        assert!(!run.expects_pr_snapshots());
+
+        assert_eq!(polled(&mut registry, 1, green('a', review), 1160), vec![]);
+        assert!(registry.get(wt(1)).unwrap().waits_on_github());
+
+        let resumed = polled(&mut registry, 1, green('a', MergeStateStatus::Clean), 1220);
+        let [
+            FlowEffect::Alert {
+                title,
+                detail,
+                urgent: false,
+                ..
+            },
+            FlowEffect::PushIfAhead { worktree },
+        ] = resumed.as_slice()
+        else {
+            panic!("the cleared wait lands again: {resumed:?}");
+        };
+        assert_eq!(title, "Flow resumed itself");
+        assert_eq!(detail, "GitHub no longer blocks the merge");
+        assert_eq!(*worktree, wt(1));
+        assert!(!registry.get(wt(1)).unwrap().waits_on_github());
+    }
+
+    #[test]
+    fn only_a_github_wait_the_flow_did_not_hand_over_watches_github() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let draft = pr(
+            'a',
+            PrState::Draft,
+            Mergeable::Mergeable,
+            MergeStateStatus::Draft,
+            0,
+            0,
+            3,
+        );
+        polled(&mut registry, 1, draft.clone(), 1100);
+        assert_eq!(
+            registry.summary(wt(1)).unwrap().status.pause_reason(),
+            Some(PauseReason::PullRequestDraft)
+        );
+        assert_eq!(polled(&mut registry, 1, draft, 1160), vec![]);
+        registry
+            .control(wt(1), FlowControl::TakeOver, 1170)
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+            1171,
+        );
+        assert!(!registry.get(wt(1)).unwrap().waits_on_github());
+        assert_eq!(
+            polled(&mut registry, 1, green('a', MergeStateStatus::Clean), 1220),
+            vec![]
+        );
+
+        for reason in PauseReason::ALL {
+            let mut run = land_only(FlowMode::Unattended);
+            run.last_pr_url = Some(page());
+            run.phase =
+                FlowPhase::Paused(PauseState::bare_restart(reason, "it stopped".to_owned()));
+            assert_eq!(run.waits_on_github(), reason.watches_github(), "{reason:?}");
+        }
     }
 
     #[test]
