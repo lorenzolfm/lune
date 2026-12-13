@@ -71,11 +71,8 @@ extension View {
             .background(Palette.ink.ignoresSafeArea())
     }
 
-    func touchTarget(
-        minWidth: CGFloat = 44, minHeight: CGFloat = 44, alignment: Alignment = .center
-    ) -> some View {
-        frame(minWidth: minWidth, minHeight: minHeight, alignment: alignment)
-            .contentShape(Rectangle())
+    func touchTarget() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
     }
 }
 
