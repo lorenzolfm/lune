@@ -1549,3 +1549,25 @@ fn wheel_over_the_narrow_layout_scrolls_the_whole_board() {
         moved.join("\n")
     );
 }
+
+#[test]
+fn a_key_that_cannot_move_the_cursor_still_brings_a_wheeled_board_back() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    unfold_agents(&mut pane, 80, 24);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('g'))),
+        DashboardAction::Redraw
+    );
+    let top = screen(&mut pane, 80, 24);
+    wheel(&mut pane, MouseEventKind::ScrollDown, 40, 12);
+    assert_ne!(screen(&mut pane, 80, 24), top);
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('k'))),
+        DashboardAction::Redraw,
+        "k cannot move above the first row, yet it brings the held board back"
+    );
+    assert_eq!(screen(&mut pane, 80, 24), top);
+    assert_eq!(pane.key(&press(KeyCode::Char('k'))), DashboardAction::None);
+}

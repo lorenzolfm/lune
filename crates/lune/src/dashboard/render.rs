@@ -200,6 +200,7 @@ impl Scroll {
             Notch::Up => top.saturating_sub(WHEEL_ROWS),
             Notch::Down => top.saturating_add(WHEEL_ROWS).min(most),
         };
+        assert!(wheeled <= most);
         if wheeled == self.top() {
             return self;
         }
@@ -908,6 +909,7 @@ fn draw_narrow(
     }
 
     assert_eq!(lines.len(), plan.narrow_lines());
+    assert!(focused_heading <= focused_cursor);
     *narrow_scroll = narrow_scroll.cursor_seen(focused_cursor, body_h, lines.len());
     if let Scroll::Follows(top) = *narrow_scroll
         && focused_heading < top
