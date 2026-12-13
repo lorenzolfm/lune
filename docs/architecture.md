@@ -310,4 +310,3 @@ model:
 The `projects` file (`domain/src/projects/kept.rs`) retains only the active
 layout schema family (`V15` to `V17`) and prunes prior schemas after a release
 cut.
-

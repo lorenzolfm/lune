@@ -78,10 +78,8 @@ struct Versioned {
 #[serde(deny_unknown_fields)]
 struct Kept {
     version: u32,
-    projects: Vec<Current>,
+    projects: Vec<KeptProject>,
 }
-
-type Current = KeptProject;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -238,39 +236,26 @@ enum KeptHarness {
     Codex,
 }
 
-pub struct Parsed {
-    pub projects: Projects,
-    pub migrated: bool,
-}
-
-pub fn parse(text: &str) -> Result<Parsed, String> {
+pub fn parse(text: &str) -> Result<Projects, String> {
     let Versioned { version } = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let schema = SchemaVersion::of(version)?;
     let kept: Kept = serde_json::from_str(text).map_err(|error| error.to_string())?;
     assert_eq!(kept.version, version, "a file says one version");
-    read_laid(schema, kept.projects)
+    bounded(schema, &kept.projects)?;
+    let projects = kept.projects.into_iter().map(KeptProject::read);
+    Projects::checked(projects.collect::<Result<_, String>>()?)
 }
 
-fn read_laid(version: SchemaVersion, kept: Vec<Current>) -> Result<Parsed, String> {
-    bounded(version, &kept)?;
-    let projects = kept.into_iter().map(Current::read);
-    let projects = projects.collect::<Result<_, String>>()?;
-    Ok(Parsed {
-        projects: Projects::checked(projects)?,
-        migrated: false,
-    })
-}
-
-fn bounded(version: SchemaVersion, kept: &[Current]) -> Result<(), String> {
+fn bounded(version: SchemaVersion, kept: &[KeptProject]) -> Result<(), String> {
     let number = version.number();
     if kept.len() > PROJECTS_MAX {
         return Err(format!("it holds over {PROJECTS_MAX} projects"));
     }
-    let worktrees: usize = kept.iter().map(Current::worktrees_count).sum();
+    let worktrees: usize = kept.iter().map(KeptProject::worktrees_count).sum();
     if worktrees > WORKTREES_MAX {
         return Err(format!("it holds over {WORKTREES_MAX} worktrees"));
     }
-    let nodes = || kept.iter().flat_map(Current::nodes);
+    let nodes = || kept.iter().flat_map(KeptProject::nodes);
     if nodes()
         .filter(|node| !matches!(node, KeptNode::Split(_)))
         .count()
@@ -291,7 +276,7 @@ fn bounded(version: SchemaVersion, kept: &[Current]) -> Result<(), String> {
     Ok(())
 }
 
-impl Current {
+impl KeptProject {
     fn worktrees_count(&self) -> usize {
         match &self.holds {
             KeptHolds::Folder(_) => 1,
@@ -327,7 +312,7 @@ impl Current {
         })
     }
 
-    fn of(project: &Project) -> Current {
+    fn of(project: &Project) -> KeptProject {
         let holds = match &project.holds {
             Holds::Folder(own) => KeptHolds::Folder(KeptFolderWorktree::of(own)),
             Holds::Clone(rows) => {
@@ -593,7 +578,7 @@ impl KeptHarness {
 }
 
 pub fn written(projects: &Projects) -> String {
-    let projects = projects.projects.iter().map(Current::of).collect();
+    let projects = projects.projects.iter().map(KeptProject::of).collect();
     let kept = Kept {
         version: VERSION,
         projects,
@@ -656,13 +641,6 @@ mod tests {
         Spot::in_clone(dir(root), listing(&[at]), Some(tree(at)))
     }
 
-    fn parse(text: &str) -> Result<Projects, String> {
-        super::parse(text).map(|read| {
-            assert!(!read.migrated, "reading a current file migrates nothing");
-            read.projects
-        })
-    }
-
     #[test]
     fn each_harness_is_kept_under_a_name_of_its_own_and_read_back() {
         let mut names = std::collections::BTreeSet::new();
@@ -683,7 +661,7 @@ mod tests {
         for version in [0, 1, 14, 18] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(
-                super::parse(&text).err(),
+                parse(&text).err(),
                 Some(format!(
                     "it is of version {version}, and this luned reads only 15 to 17"
                 ))
@@ -691,9 +669,7 @@ mod tests {
         }
         for version in [15, 16, 17] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
-            let read = super::parse(&text).unwrap();
-            assert_eq!(read.projects, Projects::default());
-            assert!(!read.migrated);
+            assert_eq!(parse(&text), Ok(Projects::default()));
         }
     }
 

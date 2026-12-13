@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::{
-    Change, Closing, Made, MoveTo, Parsed, ProjectId, Projects, ReviveWorktree, parse, written,
+    Change, Closing, Made, MoveTo, ProjectId, Projects, ReviveWorktree, parse, written,
 };
 use lune_domain::projects::{FILE_BYTES_MAX, PATH_BYTES_MAX};
 use lune_domain::projects::{Refused, Relaid, Size, TerminalViewId, ViewId, WorktreeId};
@@ -525,10 +525,7 @@ impl Store {
 impl Keeping {
     fn of(file: PathBuf) -> Keeping {
         match read(&file) {
-            Ok(Parsed {
-                projects,
-                migrated: false,
-            }) => {
+            Ok(projects) => {
                 let written = projects.clone();
                 Keeping::Kept {
                     file,
@@ -536,22 +533,6 @@ impl Keeping {
                     written,
                 }
             }
-            Ok(Parsed {
-                projects,
-                migrated: true,
-            }) => match write(&file, &projects) {
-                Ok(()) => {
-                    let written = projects.clone();
-                    Keeping::Kept {
-                        file,
-                        projects,
-                        written,
-                    }
-                }
-                Err(error) => {
-                    Keeping::Unkept(left(&file, &format!("migrated, it is unwritten: {error}")))
-                }
-            },
             Err(why) => Keeping::Unkept(left(&file, &why)),
         }
     }
@@ -608,8 +589,7 @@ fn held(lock: &File) -> io::Result<bool> {
 
 pub fn kept() -> Result<Projects, String> {
     let file = state::path(FILE).map_err(|unset| unset.to_string())?;
-    let read = read(&file).map_err(|why| format!("{}: {why}", file.display()))?;
-    Ok(read.projects)
+    read(&file).map_err(|why| format!("{}: {why}", file.display()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -647,7 +627,7 @@ fn forget_at(file: &Path) -> Result<Forgotten, String> {
         ));
     }
     let held = match read(file) {
-        Ok(Parsed { projects, .. }) => Forgotten::Read(projects),
+        Ok(projects) => Forgotten::Read(projects),
         Err(why) => Forgotten::Unread(why),
     };
     match fs::remove_file(file) {
@@ -664,10 +644,7 @@ fn forget_at(file: &Path) -> Result<Forgotten, String> {
 
 fn unchanged(file: &Path, projects: &Projects) -> Result<(), String> {
     match read(file) {
-        Ok(Parsed {
-            projects: now,
-            migrated: false,
-        }) if now == *projects => Ok(()),
+        Ok(now) if now == *projects => Ok(()),
         Ok(_) => Err(left(file, "it changed since luned read it")),
         Err(why) => Err(left(file, &why)),
     }
@@ -677,15 +654,12 @@ fn left(file: &Path, why: &str) -> String {
     format!("{}: {why}, and so it is left as it is", file.display())
 }
 
-fn read(file: &Path) -> Result<Parsed, String> {
+fn read(file: &Path) -> Result<Projects, String> {
     let mut text = String::new();
     let opened = match File::open(file) {
         Ok(opened) => opened,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Parsed {
-                projects: Projects::default(),
-                migrated: false,
-            });
+            return Ok(Projects::default());
         }
         Err(error) => return Err(error.to_string()),
     };
@@ -789,10 +763,6 @@ pub(crate) mod tests {
             r#""layout": {{"tabs": [{{"focus": {focus}, "tree": [{{"terminal": {terminal}}}]}}]}}"#
         );
         format!(r#"{{"id": "{id:016x}", "worktree": "{at}", {layout}}}"#)
-    }
-
-    fn parse(text: &str) -> Result<Projects, String> {
-        lune_domain::projects::parse(text).map(|read| read.projects)
     }
 
     fn channel() -> (SyncSender<Command>, Receiver<Command>) {
