@@ -4591,11 +4591,9 @@ mod tests {
         let scroll_down = mouse(MouseEventKind::ScrollDown);
         let scroll_up = mouse(MouseEventKind::ScrollUp);
 
-        // Border cell (row 1, col 0) is outside the inner pane area and ignored.
         assert_eq!(layout.moused(scroll_down, spot(1, 0), 40), Moused::Nothing);
         assert_eq!(layout.dashboards[&terminal(21)].top(), 0);
 
-        // Inside the inner area (row 2, col 2) scrolls down/up by 3 rows per event.
         assert_eq!(layout.moused(scroll_down, spot(2, 2), 40), Moused::Nothing);
         assert_eq!(layout.dashboards[&terminal(21)].top(), 3);
         assert_eq!(layout.moused(scroll_down, spot(2, 2), 40), Moused::Nothing);

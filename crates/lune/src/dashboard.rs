@@ -1970,13 +1970,11 @@ mod tests {
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
 
-        // PageDown moves by body height (9) and persists across subsequent draws.
         assert_eq!(pane.key(&press(KeyCode::PageDown)), DashboardAction::Redraw);
         assert_eq!(pane.top(), 9);
         let _ = screen(&mut pane, 120, 10);
         assert_eq!(pane.top(), 9, "manual scroll persists across draw");
 
-        // Another PageDown reaches the bottom and reveals Tokens and money + spend.
         assert_eq!(pane.key(&press(KeyCode::PageDown)), DashboardAction::Redraw);
         let bottom = screen(&mut pane, 120, 10).join("\n");
         assert!(bottom.contains("Tokens and money"), "{bottom}");
@@ -1986,11 +1984,9 @@ mod tests {
         let _ = screen(&mut pane, 120, 10);
         assert_eq!(pane.top(), max_top);
 
-        // PageUp scrolls back up by body height.
         assert_eq!(pane.key(&press(KeyCode::PageUp)), DashboardAction::Redraw);
         assert_eq!(pane.top(), max_top - 9);
 
-        // Reset to top and scroll down with Ctrl+d / Ctrl+u (half-page = 5).
         assert_eq!(
             pane.key(&press(KeyCode::Char('g'))),
             DashboardAction::Redraw
@@ -2005,7 +2001,6 @@ mod tests {
         assert!(via_ctrl_d.contains("Tokens and money"), "{via_ctrl_d}");
         assert!(via_ctrl_d.contains("$ running now"), "{via_ctrl_d}");
 
-        // G (with SHIFT) selects last jump and scrolls to the bottom of all lines.
         assert_eq!(pane.key(&press(KeyCode::Home)), DashboardAction::Redraw);
         assert_eq!(pane.top(), 0);
         assert_eq!(
@@ -2027,11 +2022,9 @@ mod tests {
         let _ = screen(&mut pane, 120, 10);
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
 
-        // Scroll to the bottom via PageDown while cursor stays at index 0.
         while pane.key(&press(KeyCode::PageDown)) == DashboardAction::Redraw {}
         assert!(pane.top() > 0);
 
-        // Pressing k at index 0 while in Manual mode re-enables FollowCursor and snaps back.
         assert_eq!(
             pane.key(&press(KeyCode::Char('k'))),
             DashboardAction::Redraw
@@ -2042,7 +2035,6 @@ mod tests {
             "selected item should be visible after k:\n{shown:#?}"
         );
 
-        // Scroll away again, then press Down to snap back.
         while pane.key(&press(KeyCode::PageDown)) == DashboardAction::Redraw {}
         assert_eq!(pane.key(&press(KeyCode::Down)), DashboardAction::Redraw);
         let shown = screen(&mut pane, 120, 10);
@@ -2051,7 +2043,6 @@ mod tests {
             "selected item should be visible after Down:\n{shown:#?}"
         );
 
-        // G jumps to bottom, then g returns to row 0 and first jump.
         assert_eq!(pane.key(&press(KeyCode::End)), DashboardAction::Redraw);
         assert!(pane.top() > 0);
         assert_eq!(
@@ -2077,7 +2068,6 @@ mod tests {
         pane.show(board);
         assert!(pane.chosen.is_none());
 
-        // 4-row viewport -> body height 3, footer 1.
         let initial = screen(&mut pane, 80, 4);
         assert!(
             !initial[..3]
@@ -2096,13 +2086,11 @@ mod tests {
             "{scrolled:#?}"
         );
 
-        // Mouse wheel also scrolls when chosen is None.
         pane.mouse(wheel(MouseEventKind::ScrollUp));
         assert_eq!(pane.top(), 0);
         pane.mouse(wheel(MouseEventKind::ScrollDown));
         assert!(pane.top() > 0);
 
-        // g returns to top; j/k/Enter are no-ops.
         assert_eq!(
             pane.key(&press(KeyCode::Char('g'))),
             DashboardAction::Redraw
@@ -2136,7 +2124,6 @@ mod tests {
         assert_eq!(pane.key(&press(KeyCode::End)), DashboardAction::Redraw);
         assert!(pane.top() > 10);
 
-        // Replace with a small board whose entries fit in the 9-row body.
         let small = board(vec![agent_at("only", State::Working, 3)]);
         let expected_max = small.entries().len().saturating_sub(9);
         pane.show(small);
@@ -2152,29 +2139,24 @@ mod tests {
         let mut pane = DashboardPane::default();
         pane.show(tall_board());
 
-        // Tall board on 10-row viewport -> footer on row 9 has hints and ↓ indicator.
         let top_view = screen(&mut pane, 100, 10);
         assert!(top_view[9].contains("j/k select"), "{:?}", top_view[9]);
         assert!(top_view[9].contains("↓ 1-9/"), "{:?}", top_view[9]);
 
-        // Middle of board -> ↕ indicator.
         let _ = pane.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         let mid_view = screen(&mut pane, 100, 10);
         assert!(mid_view[9].contains("↕ 6-14/"), "{:?}", mid_view[9]);
 
-        // Bottom of board -> ↑ indicator.
         let _ = pane.key(&KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         let bot_view = screen(&mut pane, 100, 10);
         assert!(bot_view[9].contains("↑ "), "{:?}", bot_view[9]);
 
-        // Viewport tall enough for all rows -> hints shown, no overflow arrows.
         let fit_view = screen(&mut pane, 100, 40);
         assert!(fit_view[39].contains("j/k select"), "{:?}", fit_view[39]);
         assert!(!fit_view[39].contains('↓'), "{:?}", fit_view[39]);
         assert!(!fit_view[39].contains('↑'), "{:?}", fit_view[39]);
         assert!(!fit_view[39].contains('↕'), "{:?}", fit_view[39]);
 
-        // 1-row viewport -> omits footer without panicking.
         let tiny_view = screen(&mut pane, 100, 1);
         assert_eq!(tiny_view.len(), 1);
         assert_eq!(tiny_view[0].trim_start(), "Needs you (1)");
