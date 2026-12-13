@@ -470,7 +470,7 @@ struct Shown {
 
 enum At {
     Bottom(Draw),
-    Back(Arc<View>),
+    Back { view: Arc<View>, fresh: bool },
 }
 
 struct Watcher {
@@ -478,7 +478,6 @@ struct Watcher {
     back: usize,
     shown: Option<Shown>,
     owed: bool,
-    scrolled_dirty: bool,
     copied: Option<Arc<ClipboardText>>,
 }
 
@@ -1214,7 +1213,6 @@ impl Thread {
                 back: 0,
                 shown: None,
                 owed: false,
-                scrolled_dirty: false,
                 copied: None,
             });
             self.dirty = true;
@@ -1417,7 +1415,7 @@ impl Thread {
         let scrollback = self.screen.scrollback();
         for watcher in &mut self.watchers {
             watcher.back = watcher.back.min(scrollback);
-            watcher.scrolled_dirty = true;
+            watcher.stale_back();
         }
         self.dirty = true;
         Ok(())
@@ -1517,7 +1515,7 @@ impl Thread {
         assert!(back <= scrollback);
         if back != watcher.back {
             watcher.back = back;
-            watcher.scrolled_dirty = true;
+            watcher.stale_back();
             self.dirty = true;
         }
     }
@@ -1782,11 +1780,15 @@ impl Thread {
         for &index in &ready {
             let watcher = &self.watchers[index];
             let back = watcher.back;
-            if back != 0 && !watcher.has_cached_back() && !views.iter().any(|(at, _)| *at == back) {
+            if back == 0 || watcher.fresh_back().is_some() {
+                continue;
+            }
+            if !views.iter().any(|(at, _)| *at == back) {
                 let view = Arc::new(self.screen.scrolled(back).map_err(io::Error::other)?);
                 views.push((back, view));
             }
         }
+        let size = self.screen.size();
         for &index in &ready {
             let watcher = &mut self.watchers[index];
             if watcher.back == 0 {
@@ -1798,11 +1800,13 @@ impl Thread {
                 scrollback: Scrollback::scrolled(watcher.back, scrollback)
                     .expect("a watcher's scrollback offset fits within the terminal's scrollback"),
             };
-            let change = if !watcher.scrolled_dirty
-                && let Some(shown) = watcher.shown.as_ref()
-                && let At::Back(before) = &shown.at
-            {
-                if shown.flags == flags {
+            let change = if let Some((before, flags_before)) = watcher.fresh_back() {
+                assert_eq!(
+                    before.size(),
+                    size,
+                    "a fresh look back is the screen's size"
+                );
+                if flags_before == flags {
                     None
                 } else {
                     Some((Since::Changed(Vec::new()), Arc::clone(before)))
@@ -1816,7 +1820,7 @@ impl Thread {
                 back_since(watcher.shown.as_ref(), flags, &view).map(|since| (since, view))
             };
             let Some((since, view)) = change else {
-                watcher.scrolled_dirty = false;
+                watcher.freshen_back();
                 watcher.owed = false;
                 continue;
             };
@@ -1824,10 +1828,9 @@ impl Thread {
             match sent(&watcher.viewer.frames, said) {
                 Sent::Taken => {
                     watcher.shown = Some(Shown {
-                        at: At::Back(view),
+                        at: At::Back { view, fresh: true },
                         flags,
                     });
-                    watcher.scrolled_dirty = false;
                     watcher.owed = false;
                 }
                 Sent::Full => watcher.owed = true,
@@ -1838,38 +1841,68 @@ impl Thread {
         Ok(())
     }
 
-    fn advance_watchers(&mut self, pushed: Pushed, any_resized: bool) {
+    fn advance_watchers(&mut self, pushed: Pushed, resized: bool) {
         let scrollback = self.screen.scrollback();
         let rows = usize::from(self.screen.size().get().1);
         for watcher in &mut self.watchers {
-            let old_back = watcher.back;
-            let new_back = pushed.moved(old_back, scrollback);
-            watcher.back = new_back;
-            if old_back > 0 {
-                let pinned = !any_resized
-                    && old_back >= rows
-                    && matches!(
-                        pushed,
-                        Pushed::Rows(n) if old_back.checked_add(n) == Some(new_back)
-                    );
-                if !pinned {
-                    watcher.scrolled_dirty = true;
+            let back_before = watcher.back;
+            let back_after = pushed.moved(back_before, scrollback);
+            assert!(back_after <= scrollback);
+            watcher.back = back_after;
+            if back_before == 0 {
+                assert_eq!(back_after, 0, "a watcher at the bottom stays there");
+                continue;
+            }
+            let pinned = match pushed {
+                Pushed::Rows(_) if resized => false,
+                Pushed::Rows(_) if back_before < rows => false,
+                Pushed::Rows(rows_pushed) => {
+                    back_before.checked_add(rows_pushed) == Some(back_after)
                 }
+                Pushed::Lost => false,
+            };
+            if pinned {
+                assert!(
+                    back_after >= rows,
+                    "a pinned look back shows only scrollback"
+                );
+            } else {
+                watcher.stale_back();
             }
         }
     }
 }
 
 impl Watcher {
-    fn has_cached_back(&self) -> bool {
-        !self.scrolled_dirty
-            && matches!(
-                self.shown,
-                Some(Shown {
-                    at: At::Back(_),
-                    ..
-                })
-            )
+    fn fresh_back(&self) -> Option<(&Arc<View>, Flags)> {
+        match &self.shown {
+            Some(Shown {
+                at: At::Back { view, fresh: true },
+                flags,
+            }) => Some((view, *flags)),
+            _ => None,
+        }
+    }
+
+    fn stale_back(&mut self) {
+        if let Some(Shown {
+            at: At::Back { fresh, .. },
+            ..
+        }) = &mut self.shown
+        {
+            *fresh = false;
+        }
+    }
+
+    fn freshen_back(&mut self) {
+        let Some(Shown {
+            at: At::Back { fresh, .. },
+            ..
+        }) = &mut self.shown
+        else {
+            unreachable!("a look back that needs no frame was shown from back");
+        };
+        *fresh = true;
     }
 }
 
@@ -1885,7 +1918,7 @@ fn bottom_since(shown: Option<&Shown>, flags: Flags, drawn: &Drawn<'_>) -> Optio
             }
             Some(drawn.since(*draw))
         }
-        At::Back(before) => Some(drawn.view().since(before)),
+        At::Back { view: before, .. } => Some(drawn.view().since(before)),
     }
 }
 
@@ -1895,7 +1928,7 @@ fn back_since(shown: Option<&Shown>, flags: Flags, view: &View) -> Option<Since>
         return Some(Since::Whole);
     };
     match &shown.at {
-        At::Back(before) => {
+        At::Back { view: before, .. } => {
             if shown.flags == flags && before.as_ref() == view {
                 return None;
             }
@@ -2365,7 +2398,6 @@ mod tests {
             back,
             shown: None,
             owed: false,
-            scrolled_dirty: false,
             copied: None,
         });
         rx
@@ -2382,12 +2414,17 @@ mod tests {
 
     fn cached_back(watcher: &Watcher) -> Arc<View> {
         let Some(Shown {
-            at: At::Back(view), ..
+            at: At::Back { view, .. },
+            ..
         }) = watcher.shown.as_ref()
         else {
             panic!("expected cached At::Back view");
         };
         Arc::clone(view)
+    }
+
+    fn fresh(watcher: &Watcher) -> bool {
+        watcher.fresh_back().is_some()
     }
 
     #[test]
@@ -2415,7 +2452,7 @@ mod tests {
             Some(api::frame::Rows::Whole(_))
         ));
         let cached = cached_back(&thread.watchers[1]);
-        assert!(!thread.watchers[1].scrolled_dirty);
+        assert!(fresh(&thread.watchers[1]));
 
         for index in 0..3 {
             let before_back = thread.watchers[1].back;
@@ -2425,7 +2462,7 @@ mod tests {
                 .unwrap();
             thread.advance_watchers(written.pushed, written.resized);
             assert!(thread.watchers[1].back > before_back);
-            assert!(!thread.watchers[1].scrolled_dirty);
+            assert!(fresh(&thread.watchers[1]));
             thread.dirty = true;
             thread.framed = past;
             thread.frame().unwrap();
@@ -2445,11 +2482,13 @@ mod tests {
                 thread.screen.scrollback()
             );
             assert!(Arc::ptr_eq(&cached, &cached_back(&thread.watchers[1])));
+            let back = thread.watchers[1].back;
+            assert_eq!(*cached, thread.screen.scrolled(back).unwrap());
         }
 
         let written = thread.screen.write(b"\ractive-only").unwrap();
         thread.advance_watchers(written.pushed, written.resized);
-        assert!(!thread.watchers[1].scrolled_dirty);
+        assert!(fresh(&thread.watchers[1]));
         thread.dirty = true;
         thread.framed = past;
         thread.frame().unwrap();
@@ -2461,6 +2500,8 @@ mod tests {
         ));
         assert!(scrolled_rx.try_recv().is_err());
         assert!(Arc::ptr_eq(&cached, &cached_back(&thread.watchers[1])));
+        let back = thread.watchers[1].back;
+        assert_eq!(*cached, thread.screen.scrolled(back).unwrap());
     }
 
     #[test]
@@ -2482,11 +2523,11 @@ mod tests {
         thread.frame().unwrap();
         let _ = take_frame(&mut scrolled_rx);
         let before = cached_back(&thread.watchers[0]);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
 
         let written = thread.screen.write(b"\x1b[1;1HCHANGED").unwrap();
         thread.advance_watchers(written.pushed, written.resized);
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
         thread.dirty = true;
         thread.framed = past;
         thread.frame().unwrap();
@@ -2496,7 +2537,7 @@ mod tests {
             panic!("expected Changed rows on partial overlap update");
         };
         assert_ne!(changed.rows, []);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
         assert!(!Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
     }
 
@@ -2522,18 +2563,18 @@ mod tests {
         thread.frame().unwrap();
         let _ = take_frame(&mut scrolled_rx);
         let before = cached_back(&thread.watchers[0]);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
 
         thread.advance_watchers(Pushed::Rows(5), false);
         assert_eq!(thread.watchers[0].back, scrollback);
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
 
         thread.dirty = true;
         thread.framed = past;
         thread.frame().unwrap();
         let frame = take_frame(&mut scrolled_rx);
         assert_eq!(usize::try_from(frame.scrolled_back).unwrap(), scrollback);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
         assert!(!Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
     }
 
@@ -2556,38 +2597,38 @@ mod tests {
 
         thread.frame().unwrap();
         let _ = take_frame(&mut scrolled_rx);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
 
         let written = thread.screen.write(b"\x1b[?40h\x1b[?3hwide").unwrap();
         assert!(written.resized);
         thread.advance_watchers(written.pushed, written.resized);
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
         thread.dirty = true;
         thread.framed = past;
         thread.frame().unwrap();
         while scrolled_rx.try_recv().is_ok() {}
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
 
         thread.resized(Size::new(24, 4).unwrap()).unwrap();
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
         thread.framed = past;
         thread.frame().unwrap();
         let _ = take_frame(&mut scrolled_rx);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
 
         thread.back(client, Some(1));
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
         thread.framed = past;
         thread.frame().unwrap();
         let _ = take_frame(&mut scrolled_rx);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
 
         thread.advance_watchers(Pushed::Lost, false);
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
     }
 
     #[test]
-    fn backpressure_preserves_shown_and_scrolled_dirty_until_retry() {
+    fn backpressure_keeps_the_shown_view_stale_until_retry() {
         let size = Size::new(20, 4).unwrap();
         let mut thread = test_thread(size, SCROLLBACK_BYTES);
         for index in 0..16 {
@@ -2606,10 +2647,10 @@ mod tests {
         thread.frame().unwrap();
         let _ = take_frame(&mut scrolled_rx);
         let before = cached_back(&thread.watchers[0]);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
 
         thread.back(client, Some(2));
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
 
         let out = thread.watchers[0].viewer.frames.clone();
         while out.capacity() > FOR_WORDS {
@@ -2618,7 +2659,7 @@ mod tests {
         thread.framed = past;
         thread.frame().unwrap();
         assert!(thread.watchers[0].owed);
-        assert!(thread.watchers[0].scrolled_dirty);
+        assert!(!fresh(&thread.watchers[0]));
         assert!(Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
 
         while scrolled_rx.try_recv().is_ok() {}
@@ -2627,7 +2668,7 @@ mod tests {
         let frame = take_frame(&mut scrolled_rx);
         assert_eq!(frame.scrolled_back, 8);
         assert!(!thread.watchers[0].owed);
-        assert!(!thread.watchers[0].scrolled_dirty);
+        assert!(fresh(&thread.watchers[0]));
         assert!(!Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
     }
 }
