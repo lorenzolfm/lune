@@ -40,10 +40,29 @@ the root of the repository.
   verbs. It watches the luned of each machine named in it, and shows them as
   one inbox and one tree.
 
+### Builds that differ
+
+lune, luned, lune-mux and the luned of another machine may each run another
+build. Each says its build and two protocol levels in `Info`: `PROTOCOL`, its
+own, and `PROTOCOL_MIN`, the oldest it talks to
+(`protocol/src/level.rs`). Two peers talk when each one's level is at least
+the other's `PROTOCOL_MIN`; a build from before levels says none and is too
+old for any. An incompatible peer is refused with both builds, both levels and
+what to update. lune replaces luned, and luned replaces lune-mux, only when it
+is too old to talk with, never because its build differs.
+
+Adding fields or RPCs raises nothing: protobuf and `buf breaking` keep them
+compatible. A change `buf breaking` rejects, or one that changes what a field
+means, raises `PROTOCOL`, and `PROTOCOL_MIN` too when older builds can't
+follow it; `dev lint --breaking` fails on a break that leaves `PROTOCOL_MIN`
+where it was. A call an older peer lacks answers `Unimplemented`, which the
+client turns into "luned on this machine is older and can't do X yet: update
+it" (`luned/src/client.rs`, `Older`).
+
 ### Who starts whom
 
 - `lune` finds luned's socket, asks its `Info`, and starts `luned --detached`
-  when none holds the lock, or ends an older build for its own
+  when none holds the lock, or ends one too old to talk with for its own
   (`lune/src/daemon.rs`). `start`, `watch` and `bridge` start luned when needed;
   the other subcommands only reach a running one, with `info`, `agents` and
   `say` exiting 5 when none runs.
@@ -93,6 +112,9 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 
 `skills/lune/SKILL.md` is built into luned, as what an agent in lune's ask box
 reads about the `lune` commands.
+`skills/lune-talk/SKILL.md` is built into lune, which writes it, with the lune
+skill, into the Talk folder under its state directory (`talk.rs`), for the
+Claude Code session of the Talk view to load.
 
 ## Inside luned
 
@@ -176,6 +198,16 @@ asks luned for the share of CPU, memory and disk in use on the machine it shows
 (`Hardware`). For another machine, luned asks that machine's luned over the
 bridge. A luned reads its machine only when asked, so the reading costs nothing
 while no lune shows it.
+
+Builds come the same way. Every 20s, lune asks luned which builds run and which
+are installed (`Builds`) on this machine and on each one it reaches. luned
+names its own build, the build of the lune-mux it last reached, and the build
+each of `lune`, `luned` and `lune-mux` on its `PATH` says with `--version`,
+read again only once the file changes. What runs older than installed shows as
+the status bar's update mark and in `Space u`. Updating lune-mux goes through
+luned (`UpdateMux`): luned starts the next lune-mux from the one installed, and
+the terminals it restores resume their agents. luned itself is restarted by the
+lune that asks, from the installed `luned`.
 
 ### Other machines
 
@@ -261,5 +293,5 @@ model:
 | Folder | Holds |
 | --- | --- |
 | `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.lock`, `alerts.sock`, `voice.lock`, `voice.sock`, ssh's control sockets |
-| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
+| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, `journal.jsonl` (luned's events, read by `lune journal`; each kept to 1 MiB with the one before it as `.1`), and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
 | `~/lune` | clones lune made, always listed beside what zoxide knows |

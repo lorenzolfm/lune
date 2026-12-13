@@ -31,6 +31,7 @@ use crate::claude;
 use crate::claude_status::ClaudeTelemetry;
 use crate::git;
 use crate::github::Found;
+use crate::journal::{self, Kind, Noted};
 use crate::mux::own::server::{self, Is};
 use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
@@ -1026,6 +1027,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 let before_projects = known.watched_projects();
                 known.projects = projects;
                 known.revision = revision;
+                journal::places(known.places());
                 if !known.dirs().is_subset(&before) {
                     wake(&wakes.git);
                 }
@@ -1909,6 +1911,19 @@ impl Known {
         self.publish_local(local);
     }
 
+    fn places(&self) -> BTreeMap<Dir, String> {
+        let Ok(projects) = self.projects.as_ref() else {
+            return BTreeMap::new();
+        };
+        let mut places = BTreeMap::new();
+        for project in projects.all() {
+            for (folder, _) in project.placed() {
+                places.insert(folder, project.name().as_str().to_owned());
+            }
+        }
+        places
+    }
+
     fn worktree_dirs(&self) -> Option<BTreeMap<WorktreeId, Dir>> {
         let projects = self.projects.as_ref().ok()?;
         let mut dirs = BTreeMap::new();
@@ -1983,6 +1998,9 @@ impl Known {
     }
 
     fn publish_local(&mut self, local: Local) {
+        for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
+            journal::say(&said, noted);
+        }
         self.versions.bump_local();
         self.local = Arc::new(local);
         let all = self.all_snapshot();
@@ -2280,6 +2298,104 @@ fn process_cwd_or_trouble(pid: AgentPid, troubles: &mut Troubles) -> Option<Cwd>
     }
 }
 
+fn still_runs(pid: u32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap_or(0)) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(error) => error != rustix::io::Errno::SRCH,
+    }
+}
+
+fn agent_waits(agent: &api::Agent) -> bool {
+    matches!(
+        lune_protocol::agent_status::AgentStatus::of_api(agent),
+        lune_protocol::agent_status::AgentStatus::Blocked { .. }
+    )
+}
+
+fn agent_named(agent: &api::Agent) -> String {
+    let named = agent
+        .name
+        .as_ref()
+        .map(|name| name.text.trim())
+        .filter(|text| !text.is_empty());
+    match named {
+        Some(name) => name.to_owned(),
+        None => format!("pid {}", agent.pid),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentChange {
+    Waits,
+    StopsWaiting,
+    Ends,
+}
+
+fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
+    let named = agent_named(agent);
+    let (kind, said, detail) = match change {
+        AgentChange::Waits => {
+            let waits = lune_protocol::agent_status::BlockedReason::of_api_waiting_for(
+                agent.waiting_for.as_ref(),
+            );
+            let detail = match waits {
+                lune_protocol::agent_status::BlockedReason::Permission => "a permission prompt",
+                lune_protocol::agent_status::BlockedReason::Question => "an answer",
+                lune_protocol::agent_status::BlockedReason::Auth => "a sign-in",
+                lune_protocol::agent_status::BlockedReason::Dialog => "a dialog",
+                lune_protocol::agent_status::BlockedReason::Other(_)
+                | lune_protocol::agent_status::BlockedReason::Unspecified => "you",
+            };
+            (
+                Kind::AgentWaiting,
+                format!("waits on {detail}"),
+                Some(detail),
+            )
+        }
+        AgentChange::StopsWaiting => (
+            Kind::AgentStoppedWaiting,
+            "no longer waits".to_owned(),
+            None,
+        ),
+        AgentChange::Ends => (Kind::AgentEnded, "ended".to_owned(), None),
+    };
+    let line = format!("agent pid {} in {} {said}", agent.pid, agent.cwd);
+    let noted = Noted::of(kind).agent(&named).worktree(&agent.cwd);
+    let noted = match detail {
+        Some(detail) => noted.detail(detail),
+        None => noted,
+    };
+    (line, noted)
+}
+
+fn agent_changes(
+    was: &[api::Agent],
+    now: &[api::Agent],
+    runs: impl Fn(u32) -> bool,
+) -> Vec<(String, Noted)> {
+    let now_by_pid: HashMap<u32, &api::Agent> =
+        now.iter().map(|agent| (agent.pid, agent)).collect();
+    let mut changes = Vec::new();
+    for agent in was {
+        match now_by_pid.get(&agent.pid) {
+            Some(after) if !agent_waits(agent) && agent_waits(after) => {
+                changes.push(agent_change(after, AgentChange::Waits));
+            }
+            Some(after) if agent_waits(agent) && !agent_waits(after) => {
+                changes.push(agent_change(after, AgentChange::StopsWaiting));
+            }
+            Some(_) => {}
+            None if runs(agent.pid) => {}
+            None => changes.push(agent_change(agent, AgentChange::Ends)),
+        }
+    }
+    assert!(changes.len() <= was.len());
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
@@ -2297,6 +2413,67 @@ mod tests {
     use super::*;
     use crate::agent::Sighting;
     use crate::statuses::{ActiveStatus, RungUpdate};
+
+    #[test]
+    fn agents_are_journaled_as_they_wait_stop_waiting_and_end() {
+        let agent = |pid: u32, status: api::Status| api::Agent {
+            pid,
+            session_id: Some(format!("session-{pid}")),
+            cwd: format!("/w/{pid}"),
+            status: Some(api::agent::Status::KnownStatus(status.into())),
+            ..api::Agent::default()
+        };
+        let asks = api::Agent {
+            waiting_for: Some(api::agent::WaitingFor::KnownWaitingFor(
+                api::WaitingFor::PermissionPrompt.into(),
+            )),
+            name: Some(api::Name {
+                text: "fix the bug".to_owned(),
+                source: None,
+            }),
+            ..agent(1, api::Status::Waiting)
+        };
+        let was = [
+            agent(1, api::Status::Busy),
+            agent(2, api::Status::Waiting),
+            agent(3, api::Status::Busy),
+            agent(4, api::Status::Busy),
+            agent(5, api::Status::Idle),
+        ];
+        let now = [
+            asks,
+            agent(2, api::Status::Busy),
+            agent(5, api::Status::Waiting),
+            agent(6, api::Status::Waiting),
+        ];
+        let runs = |pid| pid == 4;
+        let changes = agent_changes(&was, &now, runs);
+        let told: Vec<(Kind, Option<&str>, Option<&str>)> = changes
+            .iter()
+            .map(|(_, noted)| (noted.kind, noted.agent.as_deref(), noted.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (
+                    Kind::AgentWaiting,
+                    Some("fix the bug"),
+                    Some("a permission prompt")
+                ),
+                (Kind::AgentStoppedWaiting, Some("pid 2"), None),
+                (Kind::AgentEnded, Some("pid 3"), None),
+                (Kind::AgentWaiting, Some("pid 5"), Some("you")),
+            ]
+        );
+        let (line, noted) = &changes[0];
+        assert_eq!(line, "agent pid 1 in /w/1 waits on a permission prompt");
+        for (line, noted) in &changes {
+            assert!(!line.contains("session-"), "{line}");
+            assert!(!format!("{noted:?}").contains("session-"), "{noted:?}");
+        }
+        assert_eq!(noted.worktree.as_deref(), Some("/w/1"));
+        assert_eq!(agent_changes(&[], &now, runs), Vec::new());
+    }
 
     fn key(id: u32) -> TerminalKey {
         TerminalKey {

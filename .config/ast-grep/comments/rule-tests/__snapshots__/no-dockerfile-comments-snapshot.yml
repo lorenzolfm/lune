@@ -1,0 +1,10 @@
+id: no-dockerfile-comments
+snapshots:
+  ? |-
+    # a
+    FROM nginxinc/nginx-unprivileged:1.29-alpine
+  : labels:
+    - source: '# a'
+      style: primary
+      start: 0
+      end: 3

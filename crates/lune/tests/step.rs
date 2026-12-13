@@ -322,12 +322,35 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
 }
 
 #[test]
+fn a_step_whose_agent_is_silent_while_its_command_uses_cpu_outlives_its_idle_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "#!/bin/sh\n\
+        printf '%s\\n' '{\"type\":\"system\",\"session_id\":\"s-1\"}'\n\
+        sh -c 'while :; do :; done'\n";
+    write_script(dir.path(), "claude", body);
+    let mut child = step_command(dir.path(), "claude")
+        .args(["--idle-secs", "1", "--timeout-secs", "4"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = lune_waits::ended("the busy silent step ends at its cap", &mut child);
+    assert!(!status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(
+        stdout.contains("error: the step ran past its 4s limit"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("was idle"), "{stdout}");
+}
+
+#[test]
 fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let failure_out = dir.path().join("failure.json");
     let body = "#!/bin/sh\n\
         printf '%s\\n' '{\"type\":\"system\",\"session_id\":\"s-1\"}'\n\
-        exec sleep 300\n";
+        sleep 300\n";
     write_script(dir.path(), "claude", body);
     let mut child = step_command(dir.path(), "claude")
         .args(["--idle-secs", "1", "--failure-out"])
@@ -340,7 +363,8 @@ fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
     let mut stdout = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
     assert!(
-        stdout.contains("claude was idle: it printed nothing for 1s"),
+        stdout
+            .contains("claude was idle: it printed nothing, and its commands used no CPU, for 1s"),
         "{stdout}"
     );
     assert_eq!(
@@ -390,7 +414,7 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
             FlowEntry::PullRequest,
         )
         .unwrap();
-    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view }, 0);
     let alerts = flows.handle(
         worktree,
         FlowEvent::TerminalExited {
@@ -398,6 +422,7 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
             exit: TerminalExit::Code(1),
             failure,
         },
+        0,
     );
     let said = "review ran past its 1s limit; retry the step, or take over to see what went wrong";
     let [FlowEffect::Alert { detail, .. }] = alerts.as_slice() else {
@@ -748,13 +773,14 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
             FlowEntry::PullRequest,
         )
         .unwrap();
-    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view }, 0);
     flows.handle(
         worktree,
         FlowEvent::SessionCaptured {
             view: step_view,
             session_id: session.as_str().to_owned(),
         },
+        0,
     );
     let alerts = flows.handle(
         worktree,
@@ -763,6 +789,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
             exit: TerminalExit::Code(1),
             failure,
         },
+        0,
     );
     let said =
         "review ran past its 1s limit; resume to continue the same session, or retry to start over";
@@ -780,7 +807,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
     let resumed_effects = flows.control(worktree, FlowControl::Resume, 10).unwrap();
     let [
         FlowEffect::OpenUnattendedStage {
-            resume_session: Some(resumed_session),
+            resume: Some(resume),
             limits,
             ..
         },
@@ -788,6 +815,7 @@ fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
     else {
         panic!("resuming opens the same session: {resumed_effects:?}");
     };
+    let resumed_session = &resume.session;
     assert_eq!(resumed_session.as_str(), "sess-timeout");
     assert_eq!(*limits, raised);
 
@@ -1067,7 +1095,7 @@ fn agy_runtime_auth_error_writes_auth_failure_and_pauses_flow_with_auth_reason()
             FlowEntry::PullRequest,
         )
         .unwrap();
-    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view }, 0);
     let effects = flows.handle(
         worktree,
         FlowEvent::TerminalExited {
@@ -1075,6 +1103,7 @@ fn agy_runtime_auth_error_writes_auth_failure_and_pauses_flow_with_auth_reason()
             exit: TerminalExit::Code(1),
             failure: Some(failure),
         },
+        0,
     );
     let [FlowEffect::Alert { title, detail, .. }] = effects.as_slice() else {
         panic!("expected auth pause alert: {effects:?}");

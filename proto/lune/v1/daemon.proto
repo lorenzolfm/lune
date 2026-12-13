@@ -54,6 +54,9 @@ service Daemon {
   rpc ReportFlowStep(ReportFlowStepRequest) returns (ReportFlowStepResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
+  rpc Builds(BuildsRequest) returns (BuildsResponse);
+  rpc UpdateMux(UpdateMuxRequest) returns (UpdateMuxResponse);
+  rpc Journal(JournalRequest) returns (JournalResponse);
   rpc ListListeningPorts(ListListeningPortsRequest) returns (ListListeningPortsResponse);
   rpc OpenForward(OpenForwardRequest) returns (OpenForwardResponse);
   rpc CloseForward(CloseForwardRequest) returns (CloseForwardResponse);
@@ -444,7 +447,7 @@ message Remote {
       google.protobuf.Empty silent = 6;
       google.protobuf.Empty lost = 7;
       google.protobuf.Empty unwatched = 8;
-      google.protobuf.Empty unmatched = 10;
+      google.protobuf.Empty incompatible = 10;
     }
     Projects projects = 9;
     optional string ssh_said = 11;
@@ -623,6 +626,17 @@ message InfoResponse {
   optional bytes claude_folder = 5;
   optional uint64 built = 6;
   optional bytes agy_folder = 7;
+  optional uint32 protocol = 8;
+  optional uint32 protocol_min = 9;
+  RunningMux mux = 10;
+}
+
+message RunningMux {
+  string version = 1;
+  optional uint64 built = 2;
+  optional uint32 protocol = 3;
+  optional uint32 protocol_min = 4;
+  uint32 pid = 5;
 }
 
 message ListAgentsResponse {
@@ -1776,6 +1790,8 @@ message FlowSummary {
   optional FlowStepLimits step_limits = 25;
   bool stopping_for_take_over = 26;
   repeated string stage_skills = 29;
+  bool landing = 30;
+  optional uint64 since_secs = 31;
 }
 
 message FlowPastStep {
@@ -1876,6 +1892,72 @@ message HardwareResponse {
   uint32 cpu_permille = 1;
   uint32 memory_permille = 2;
   optional uint32 disk_permille = 3;
+}
+
+message BuildsRequest {
+  On on = 1;
+}
+
+message BuildsResponse {
+  Program luned = 1;
+  Program lune_mux = 2;
+  Program lune = 3;
+
+  message Program {
+    optional string running = 1;
+    optional uint32 pid = 2;
+    optional Installed installed = 3;
+  }
+
+  message Installed {
+    string build = 1;
+    bytes path = 2;
+  }
+}
+
+message UpdateMuxRequest {
+  On on = 1;
+}
+
+message UpdateMuxResponse {
+  string to = 1;
+  oneof did {
+    google.protobuf.Empty none_ran = 2;
+    google.protobuf.Empty kept = 3;
+    Stopped stopped = 4;
+  }
+
+  message Stopped {
+    uint32 pid = 1;
+    optional string from = 2;
+  }
+}
+
+message JournalRequest {
+  On on = 1;
+  google.protobuf.Timestamp since = 2;
+  repeated string kinds = 3;
+}
+
+message JournalEvent {
+  google.protobuf.Timestamp at = 1;
+  string machine = 2;
+  string kind = 3;
+  optional string project = 4;
+  optional string worktree = 5;
+  optional string flow = 6;
+  optional string step = 7;
+  optional string agent = 8;
+  optional string issue = 9;
+  optional string pr = 10;
+  optional string reason = 11;
+  optional string detail = 12;
+}
+
+message JournalResponse {
+  repeated JournalEvent events = 1;
+  bool cut = 2;
+  uint32 unread = 3;
 }
 
 message ListListeningPortsRequest {

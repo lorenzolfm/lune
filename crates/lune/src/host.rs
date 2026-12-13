@@ -111,6 +111,7 @@ use crate::review_findings::{
     FindingsSyncTarget, FindingsUnavailableReason, PastReviewsOutcome, PastReviewsPicker,
 };
 use crate::review_post::{self, ReviewPost, ReviewPostId};
+use crate::sections::{self, Showing};
 use crate::sidebar::{
     self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
     RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay, SidebarView,
@@ -121,7 +122,9 @@ use crate::speech::{self, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
+use crate::talk;
 use crate::toasts;
+use crate::update;
 use crate::viewed::{
     self, Across, CursorStyle, DrawnTiles, Heeded, Placing, Viewed, VisualExit, VisualKeyed,
     VisualSync,
@@ -129,6 +132,7 @@ use crate::viewed::{
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
+use luned::flows::review_store::SavedReview;
 
 pub enum Made {
     Worktree {
@@ -188,6 +192,10 @@ const CLOSE_PANICKED: &str = "lune could not ask luned for the close: asking pan
 const REVIVE_PANICKED: &str = "lune could not ask luned to revive the view: asking panicked";
 
 const WORK_PANICKED: &str = "lune could not ask luned for the work: asking panicked";
+
+const REVIEWS_PANICKED: &str = "lune could not list the reviews: listing panicked";
+
+const REVIEWS_EVERY: Duration = Duration::from_secs(10);
 
 const DIFF_PANICKED: &str = "lune could not ask luned for the changes: asking panicked";
 
@@ -311,6 +319,15 @@ pub enum Event {
         on: Machine,
         used: Result<luned::hardware::Use, String>,
     },
+    Builds {
+        on: Machine,
+        said: Result<luned::api::BuildsResponse, String>,
+    },
+    Updated {
+        on: Machine,
+        said: Result<String, String>,
+    },
+    Reviews(Result<Vec<SavedReview>, String>),
     ListeningPorts {
         on: Destination,
         token: FetchToken,
@@ -351,6 +368,7 @@ pub enum Event {
         repository: issue::Repository,
         to: OnGitHub,
         words: Said,
+        followup: Option<issue::FollowUpTarget>,
         filed: Result<Filed, Unfiled>,
     },
     AckInspected {
@@ -1172,6 +1190,7 @@ mod pane {
                         | Over::PastReviews(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
+                        | Over::Update(_)
                         | Over::Dictation(..),
                     ),
                     _,
@@ -1191,6 +1210,7 @@ mod pane {
                         | Over::PastReviews(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
+                        | Over::Update(_)
                         | Over::Dictation(..),
                     ),
                     _,
@@ -1213,6 +1233,7 @@ enum Over {
     PastReviews(PastReviewsPicker),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
+    Update(update::Modal),
     Dictation(Dictation, Where),
 }
 
@@ -1802,6 +1823,12 @@ enum MakeWorktree {
         harness: FlowHarness,
         start: FlowStart,
     },
+    Talk {
+        asked: talk::Asked,
+        folder: Dir,
+        held: Option<talk::Held>,
+        at: SystemTime,
+    },
 }
 
 impl MakeWorktree {
@@ -1811,7 +1838,8 @@ impl MakeWorktree {
             | MakeWorktree::Add { .. }
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
-            | MakeWorktree::Clone { .. } => None,
+            | MakeWorktree::Clone { .. }
+            | MakeWorktree::Talk { .. } => None,
             MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
                 Some(*menu)
             }
@@ -1931,6 +1959,13 @@ enum Effect {
     Hardware {
         on: Machine,
     },
+    Builds {
+        on: Machine,
+    },
+    Update {
+        on: Machine,
+        plan: update::Plan,
+    },
     Revive {
         on: Machine,
     },
@@ -1992,6 +2027,8 @@ enum Effect {
         id: luned::forwards::ForwardId,
     },
     KeepWidth,
+    KeepSection,
+    ListReviews(PathBuf),
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
 }
@@ -2007,6 +2044,7 @@ struct Effects {
     cancel_review_post_inspects: Vec<ReviewPostId>,
     retire_remotes: Option<HashSet<Destination>>,
     keep_width: bool,
+    keep_section: bool,
     panel_watch: Option<PanelWatch>,
     queued: VecDeque<Effect>,
 }
@@ -2040,6 +2078,10 @@ impl Effects {
             }
             Effect::KeepWidth => {
                 self.keep_width = true;
+                Ok(())
+            }
+            Effect::KeepSection => {
+                self.keep_section = true;
                 Ok(())
             }
             Effect::WatchDiffPanel(watch) => {
@@ -2168,6 +2210,7 @@ impl Effects {
                 + self.cancel_review_post_inspects.len()
                 + usize::from(self.retire_remotes.is_some())
                 + usize::from(self.keep_width)
+                + usize::from(self.keep_section)
                 + usize::from(self.panel_watch.is_some())
                 + self.queued.len(),
         );
@@ -2191,6 +2234,9 @@ impl Effects {
         if mem::take(&mut self.keep_width) {
             taken.push(Effect::KeepWidth);
         }
+        if mem::take(&mut self.keep_section) {
+            taken.push(Effect::KeepSection);
+        }
         if let Some(watch) = self.panel_watch.take() {
             taken.push(Effect::WatchDiffPanel(watch));
         }
@@ -2210,6 +2256,7 @@ impl Effects {
             && self.cancel_review_post_inspects.is_empty()
             && self.retire_remotes.is_none()
             && !self.keep_width
+            && !self.keep_section
             && self.panel_watch.is_none()
             && self.queued.is_empty()
     }
@@ -2246,6 +2293,9 @@ pub struct App {
     drawn_bar_links: Spots<pull::PageLink>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
     hardware: hardware::Poll,
+    updates: update::Updates,
+    restart: Option<update::Restart>,
+    mux_when_idle: Option<(Machine, update::Plan)>,
     work: dashboard::Work,
     here_name: String,
     pointer: Option<Position>,
@@ -2258,6 +2308,7 @@ pub struct App {
     asks: Option<AskId>,
     ask_turns: Option<ask::TurnId>,
     issues: Option<IssueId>,
+    filing_followups: HashMap<IssueId, issue::FollowUpTarget>,
     acks: Option<AckId>,
     posting_acks: HashMap<AckId, (Machine, PullPage)>,
     review_posts: Option<ReviewPostId>,
@@ -2278,6 +2329,8 @@ pub struct App {
     ribbons: Ribbons,
     events: Events,
     state_folder: Option<state::Folder>,
+    section: sections::Kept,
+    reviews_listing: ReviewsListing,
     dir: PathBuf,
     gave_up: Option<String>,
     naming: Naming,
@@ -2317,6 +2370,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
         Ok(luned) => luned,
         Err(why) => return did_not_start(why.as_str()),
     };
+    let restarts_with = luned.clone();
     let news = News::within(&luned);
     let cwd = match worktrees::real(&dir) {
         Ok(cwd) => cwd,
@@ -2406,8 +2460,24 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
     for event in iter::from_fn(|| inbox.try_next()) {
         match event {
             Event::Filed {
-                to, words, filed, ..
+                to,
+                words,
+                followup,
+                filed,
+                ..
             } => {
+                if let (Some(target), Ok(filed)) = (followup.as_ref(), filed.as_ref())
+                    && let Err(why) = record_followup_filed(target, filed)
+                {
+                    let url = filed.link().url();
+                    log::say(&format!(
+                        "followup: filed {url}, but could not update review.json: {why}"
+                    ));
+                    let _ = writeln!(
+                        said,
+                        "lune: filed {url}, but could not record it in review.json: {why}"
+                    );
+                }
                 let _ = writeln!(said, "{}", issue::on_quit(&to, &words, &filed));
             }
             Event::ReviewPostSubmitted { page, outcome, .. } => {
@@ -2416,9 +2486,23 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             _ => {}
         }
     }
-    match hidden.and(ran).and_then(|failed| put.map(|()| failed)) {
-        Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(failed)) => {
+    match hidden.and(ran).and_then(|ended| put.map(|()| ended)) {
+        Ok(Ended {
+            failure: None,
+            restart: Some(restart),
+        }) => {
+            let error = restart.exec(&restarts_with);
+            let _ = writeln!(said, "lune: it did not start again: {error}");
+            ExitCode::FAILURE
+        }
+        Ok(Ended {
+            failure: None,
+            restart: None,
+        }) => ExitCode::SUCCESS,
+        Ok(Ended {
+            failure: Some(failed),
+            ..
+        }) => {
             let _ = writeln!(said, "{failed}");
             ExitCode::FAILURE
         }
@@ -2427,6 +2511,18 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn record_followup_filed(target: &issue::FollowUpTarget, filed: &Filed) -> Result<(), String> {
+    let link =
+        lune_domain::reviews::IssueLink::on_github(filed.repository().clone(), filed.number());
+    luned::flows::review_store::record_finding_issue(
+        &target.review_dir,
+        &target.head_sha,
+        &target.finding_id,
+        link,
+    )
+    .map(|_| ())
 }
 
 fn did_not_start(why: &str) -> ExitCode {
@@ -2485,7 +2581,7 @@ fn run_in(
     events: Events,
     inbox: &mut Inbox,
     sent: &mut Vec<Job>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Ended> {
     let area = Rect::from((Position::ORIGIN, terminal.size()?));
     let (columns, rows) = (area.width, area.height);
     let launch = Launch {
@@ -2507,13 +2603,21 @@ fn put_away(
     mut runtime: Runner,
     ran: io::Result<()>,
     sent: &mut Vec<Job>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Ended> {
     if let Err(error) = app.clear_graphics(terminal.backend_mut()) {
         log::say(&format!("graphics cleanup failed: {error}"));
     }
     sent.extend(runtime.sent());
     ran?;
-    Ok(app.failure())
+    Ok(Ended {
+        failure: app.failure(),
+        restart: app.restart.take(),
+    })
+}
+
+struct Ended {
+    failure: Option<String>,
+    restart: Option<update::Restart>,
 }
 
 pub struct Launch {
@@ -2532,6 +2636,13 @@ struct Arriving {
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
+}
+
+#[derive(Debug, Default)]
+struct ReviewsListing {
+    asked: Option<Instant>,
+    in_flight: bool,
+    failed: Option<String>,
 }
 
 struct Parts {
@@ -3263,6 +3374,32 @@ impl Runner {
                     );
                 }
             }
+            Effect::Builds { on } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(Event::Builds { on, said: Err(why) }, now);
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = update::fetch(luned, &on, &self.events) {
+                    let said = Err(busy.to_string());
+                    app.apply_at(Event::Builds { on, said }, now);
+                }
+            }
+            Effect::Update { on, plan } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(Event::Updated { on, said: Err(why) }, now);
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = update::perform(luned, &on, plan, &self.events) {
+                    let said = Err(busy.to_string());
+                    app.apply_at(Event::Updated { on, said }, now);
+                }
+            }
             Effect::Revive { on } => self.perform_revive(app, on),
             Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
             Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
@@ -3436,6 +3573,28 @@ impl Runner {
                     );
                 }
             }
+            Effect::KeepSection => {
+                let showing = app.sidebar.showing();
+                if let Err(why) = app.section.keep(showing) {
+                    app.notice_at(
+                        Level::Warn,
+                        format!("the sidebar's section stays in this lune: {why}"),
+                        now,
+                    );
+                }
+            }
+            Effect::ListReviews(state_dir) => match jobs::try_slot() {
+                Ok(slot) => {
+                    let events = self.events.to_loop();
+                    slot.run(move || {
+                        let listed = caught(REVIEWS_PANICKED, || {
+                            luned::flows::review_store::list_reviews(&state_dir)
+                        });
+                        events.deliver(Event::Reviews(listed));
+                    });
+                }
+                Err(busy) => app.apply_at(Event::Reviews(Err(busy.to_string())), now),
+            },
             Effect::RaiseWindow(title) => {
                 desktop::raise(title.as_deref());
             }
@@ -3730,6 +3889,21 @@ impl Runner {
                         worktrees::cloned(&luned, &on, &repository)
                     });
                     Made::Worktree { on, made }
+                }
+                MakeWorktree::Talk {
+                    asked,
+                    folder,
+                    held,
+                    at,
+                } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "Talk view");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        talk::opened(&luned, &folder, asked, held.as_ref(), at)
+                    });
+                    Made::Worktree {
+                        on: Machine::Local,
+                        made,
+                    }
                 }
                 MakeWorktree::Pulled {
                     menu,
@@ -4103,6 +4277,14 @@ impl App {
             initial_areas.0,
             now,
         );
+        let (section, section_unread) = state_folder.as_ref().map_or_else(
+            || (sections::Kept::default(), None),
+            sections::Kept::of_state,
+        );
+        sidebar.show_section(section.showing(), now.system);
+        if let Some(why) = section_unread {
+            sidebar.notify(Level::Warn, format!("the sidebar opens on Work: {why}"));
+        }
         let pane = Pane::sidebar_only();
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
@@ -4139,6 +4321,9 @@ impl App {
             drawn_bar_links: Spots::default(),
             last_usage: None,
             hardware: hardware::Poll::default(),
+            updates: update::Updates::default(),
+            restart: None,
+            mux_when_idle: None,
             work: dashboard::Work::default(),
             here_name: machines::local_name(),
             pointer: None,
@@ -4151,6 +4336,7 @@ impl App {
             asks: None,
             ask_turns: None,
             issues: None,
+            filing_followups: HashMap::new(),
             acks: None,
             posting_acks: HashMap::new(),
             review_posts: None,
@@ -4173,6 +4359,8 @@ impl App {
             ribbons: Ribbons::new(graphics.supported()),
             events,
             state_folder,
+            section,
+            reviews_listing: ReviewsListing::default(),
             dir,
             gave_up: None,
             naming: Naming::Idle,
@@ -4543,6 +4731,8 @@ impl App {
             } => self.diff_panel_refused(on, worktree, revision, why, now),
             Effect::WatchDiffPanel(watch) => self.effects.panel_watch = Some(watch),
             Effect::Hardware { on } => self.apply_at(Event::Hardware { on, used: Err(why) }, now),
+            Effect::Builds { on } => self.apply_at(Event::Builds { on, said: Err(why) }, now),
+            Effect::Update { on, .. } => self.apply_at(Event::Updated { on, said: Err(why) }, now),
             Effect::Revive { .. } => self.revive_refused(why),
             Effect::Close { on, act, ticket } => self.apply_at(
                 Event::Unclosed {
@@ -4598,6 +4788,8 @@ impl App {
                 self.effects.retire_remotes = Some(configured);
             }
             Effect::KeepWidth => self.effects.keep_width = true,
+            Effect::KeepSection => self.effects.keep_section = true,
+            Effect::ListReviews(_) => self.apply_at(Event::Reviews(Err(why)), now),
         }
     }
 
@@ -5285,7 +5477,9 @@ impl App {
                 }
                 self.configured_remotes = configured;
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
+                self.updates.refused(update::remote_refused(&host.remotes));
                 self.work = dashboard::Work::of(&host, &self.projected, &self.here_name);
+                self.update_once_idle();
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
@@ -5508,6 +5702,31 @@ impl App {
                 let changed = self.hardware.heard(&on, used, now.steady);
                 changed || self.viewed().is_some_and(Viewed::has_dashboard)
             }
+            Event::Builds { on, said } => {
+                if let Some(told) = self.updates.heard(&on, said, now.steady) {
+                    self.sidebar.notify(Level::Info, told);
+                }
+                if let Some(Over::Update(modal)) = &mut self.over {
+                    modal.heard(self.updates.items());
+                }
+                true
+            }
+            Event::Updated { on, said } => {
+                match said {
+                    Ok(said) if said.is_empty() => {}
+                    Ok(said) => self.sidebar.notify(Level::Info, said),
+                    Err(why) => {
+                        let place = on
+                            .destination()
+                            .map_or_else(String::new, |destination| format!(" on {destination}"));
+                        self.sidebar
+                            .notify(Level::Error, format!("the update{place} failed: {why}"));
+                    }
+                }
+                self.updates.again(&on);
+                true
+            }
+            Event::Reviews(listed) => self.heard_reviews(listed),
             Event::ListeningPorts { on, token, ports } => {
                 if let Some(Over::Forwards(modal)) = &mut self.over {
                     modal.heard_ports(&on, token, ports);
@@ -5687,15 +5906,55 @@ impl App {
                 repository,
                 to,
                 words,
+                followup,
                 filed,
             } => {
-                self.sidebar.filed(number.get(), &to.to_string(), &filed);
-                self.desktop.tell(Told::issue(&to.to_string(), &filed));
+                self.filing_followups.remove(&number);
+                let repo_label = to.to_string();
+                if let Some(target) = &followup {
+                    self.sidebar.filed_followup(
+                        number.get(),
+                        &repo_label,
+                        &target.finding_id,
+                        &filed,
+                    );
+                    self.desktop.tell(Told::followup_issue(
+                        &repo_label,
+                        &target.finding_id,
+                        &filed,
+                    ));
+                } else {
+                    self.sidebar.filed(number.get(), &repo_label, &filed);
+                    self.desktop.tell(Told::issue(&repo_label, &filed));
+                }
                 match filed {
                     Ok(filed) => {
+                        if let Some(target) = followup {
+                            match record_followup_filed(&target, &filed) {
+                                Ok(()) => {
+                                    let _ = self.sync_review_findings(true);
+                                }
+                                Err(why) => {
+                                    let url = filed.link().url();
+                                    log::say(&format!(
+                                        "followup: filed {url}, but could not update review.json: {why}"
+                                    ));
+                                    self.sidebar.notify(
+                                        Level::Warn,
+                                        format!(
+                                            "filed {url}, but could not record it in review.json: {why}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         let _ = self.clip(Clip::Filed(filed));
                     }
-                    Err(_) => self.unfiled.keep(number, repository, to, words),
+                    Err(_) => {
+                        if followup.is_none() {
+                            self.unfiled.keep(number, repository, to, words);
+                        }
+                    }
                 }
                 true
             }
@@ -6027,6 +6286,7 @@ impl App {
                 | Over::PastReviews(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
+                | Over::Update(_)
                 | Over::Dictation(..),
             ) => Reported::Unfocused,
         }
@@ -6131,6 +6391,7 @@ impl App {
             focus,
             wall,
         );
+        snapshot.update = self.updates.mark();
         if let Machine::Remote(destination) = target.machine() {
             snapshot.forwards = self
                 .active_forwards
@@ -6217,6 +6478,7 @@ impl App {
             .into_iter()
             .chain(self.alerts.due())
             .chain(self.hardware.due())
+            .chain(self.updates.due())
             .chain(shows)
             .chain(home)
             .min()
@@ -6411,7 +6673,133 @@ impl App {
             TickOutcome::None => {}
         }
         self.ask_hardware(now);
+        self.ask_builds(now);
+        self.ask_reviews(now, false);
         dirty
+    }
+
+    fn ask_builds(&mut self, now: Instant) {
+        let mut wanted = vec![Machine::Local];
+        let reached = self.work.reached().into_iter();
+        wanted.extend(reached.filter(|on| *on != Machine::Local));
+        for on in self.updates.ask(&wanted, now) {
+            self.queue_effect(Effect::Builds { on });
+        }
+    }
+
+    fn update_once_idle(&mut self) {
+        if let Some((on, _)) = &self.mux_when_idle
+            && self.no_agent_works(on)
+            && let Some((on, plan)) = self.mux_when_idle.take()
+        {
+            self.update_now(on, plan);
+        }
+    }
+
+    fn no_agent_works(&self, on: &Machine) -> bool {
+        let machine = self.work.machines.iter().find(|work| work.on == *on);
+        machine.is_some_and(|work| {
+            work.agents
+                .iter()
+                .all(|agent| agent.state != dashboard::State::Working)
+        })
+    }
+
+    fn open_update(&mut self, wall: SystemTime) {
+        let modal = update::Modal::open(self.updates.items());
+        self.give(self.pane.side(), Some(Over::Update(modal)), wall);
+    }
+
+    fn updated(&mut self, keyed: update::Keyed, wall: SystemTime) {
+        match keyed {
+            update::Keyed::Nothing => {}
+            update::Keyed::Close => self.give(self.pane.side(), None, wall),
+            update::Keyed::Update { plan, on, idle } => {
+                self.give(self.pane.side(), None, wall);
+                if idle && !self.no_agent_works(&on) {
+                    let place = on
+                        .destination()
+                        .map_or_else(String::new, |destination| format!(" on {destination}"));
+                    self.sidebar.notify(
+                        Level::Info,
+                        format!(
+                            "lune-mux{place} updates once no agent works, while this lune is open"
+                        ),
+                    );
+                    self.mux_when_idle = Some((on, *plan));
+                    return;
+                }
+                self.update_now(on, *plan);
+            }
+        }
+    }
+
+    fn update_now(&mut self, on: Machine, plan: update::Plan) {
+        if on == Machine::Local && plan.has(update::Program::Lune) {
+            let worktree = match self.right_target() {
+                RightTarget::Worktree {
+                    on: Machine::Local,
+                    worktree,
+                    ..
+                } => Some(worktree),
+                _ => None,
+            };
+            match update::Restart::of(&plan, worktree, self.dir.clone()) {
+                Some(restart) => {
+                    self.restart = Some(restart);
+                    if !self.quit_asked {
+                        self.quit_asked = true;
+                    }
+                }
+                None => self.sidebar.notify(
+                    Level::Error,
+                    "no installed lune says where it is, so this one does not restart".to_owned(),
+                ),
+            }
+            return;
+        }
+        self.queue_effect(Effect::Update { on, plan });
+    }
+
+    fn ask_reviews(&mut self, now: Instant, at_once: bool) {
+        let listing = &mut self.reviews_listing;
+        if listing.in_flight {
+            return;
+        }
+        let recent = listing
+            .asked
+            .is_some_and(|asked| now.saturating_duration_since(asked) < REVIEWS_EVERY);
+        if recent && !at_once {
+            return;
+        }
+        let Some(Ok(state_dir)) = self.state_folder.as_ref().map(state::Folder::root) else {
+            return;
+        };
+        let state_dir = state_dir.to_path_buf();
+        listing.asked = Some(now);
+        listing.in_flight = true;
+        self.queue_effect(Effect::ListReviews(state_dir));
+    }
+
+    fn heard_reviews(&mut self, listed: Result<Vec<SavedReview>, String>) -> bool {
+        let listing = &mut self.reviews_listing;
+        assert!(listing.in_flight, "only an asked listing is heard");
+        assert!(listing.asked.is_some(), "a listing in flight was asked");
+        listing.in_flight = false;
+        match listed {
+            Ok(saved) => {
+                listing.failed = None;
+                self.sidebar.reviews_listed(saved);
+                true
+            }
+            Err(why) if listing.failed.as_ref() == Some(&why) => false,
+            Err(why) => {
+                listing.failed = Some(why.clone());
+                self.sidebar
+                    .notify(Level::Warn, format!("reviews are not listed: {why}"));
+                true
+            }
+        }
     }
 
     fn ask_hardware(&mut self, now: Instant) {
@@ -6501,6 +6889,7 @@ impl App {
                     | Over::ReviewPost(_)
                     | Over::PastReviews(_)
                     | Over::Forwards(_)
+                    | Over::Update(_)
                     | Over::Dictation(..),
                 ) => false,
                 None => {
@@ -6688,6 +7077,11 @@ impl App {
                 Some(Over::Forwards(modal)) => {
                     let keyed = modal.key(key);
                     self.forwarded(keyed, now.system);
+                    return true;
+                }
+                Some(Over::Update(modal)) => {
+                    let keyed = modal.key(key);
+                    self.updated(keyed, now.system);
                     return true;
                 }
                 Some(Over::Brief(briefing)) => {
@@ -7377,6 +7771,15 @@ impl App {
             }
             ReviewAction::AckPull { pr } => {
                 self.open_ack_from_view(pr, now);
+                true
+            }
+            ReviewAction::FileFollowUp {
+                pr,
+                review_dir,
+                head_sha,
+                finding_id,
+            } => {
+                self.open_followup_issue(pr, review_dir, head_sha, &finding_id, now);
                 true
             }
             ReviewAction::Jump(jump) => {
@@ -8124,6 +8527,7 @@ impl App {
                 | Over::PastReviews(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
+                | Over::Update(_)
                 | Over::Dictation(..),
             ) => {
                 return;
@@ -8566,6 +8970,7 @@ impl App {
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
             }
+            Asked::Talk(asked) => self.open_talk(asked, wall),
             Asked::Arrange {
                 asking,
                 on,
@@ -8791,6 +9196,7 @@ impl App {
                 self.give(self.pane.side(), Some(Over::Ask(ask)), wall);
             }
             Asked::Forward => self.open_forwards(wall),
+            Asked::Update => self.open_update(wall),
             Asked::FileIssue { on } => self.open_file_issue(on, wall),
             Asked::AckPull { on, page, dir } => self.open_ack(on, page, dir, wall),
             Asked::PostReviewComments { on, page, dir } => {
@@ -8807,6 +9213,15 @@ impl App {
             }
             Asked::PastReviews => {
                 self.open_past_reviews(wall);
+            }
+            Asked::OpenReview(saved) => self.open_saved_review(*saved, wall),
+            Asked::Section(showing) => {
+                self.effects.keep_section = true;
+                if showing == Showing::Reviews {
+                    self.ask_reviews(now.steady, true);
+                }
+                let keep = self.pane.side().sidebar_browsing();
+                self.give(SplitSide::Sidebar(keep), None, wall);
             }
             Asked::Ssh(destination) => self.queue_effect(Effect::Ssh(destination)),
             Asked::Forget(destination) => self.queue_effect(Effect::Forget(destination)),
@@ -9490,6 +9905,46 @@ impl App {
         self.show_board(wall);
     }
 
+    fn open_talk(&mut self, asked: talk::Asked, wall: SystemTime) {
+        let at = match self.sidebar.talk() {
+            Ok(at) => at.clone(),
+            Err(why) => return self.sidebar.notify(Level::Error, format!("talk: {why}")),
+        };
+        let projects = self.projected.projects(&Machine::Local);
+        match talk::found(projects, &at, asked) {
+            talk::Found::Shown { worktree, view } => {
+                self.go_worktree(&Machine::Local, worktree, Some(view), wall);
+                self.enter_insert(wall);
+                self.offer_fresh_talk(worktree, view);
+            }
+            talk::Found::Opens(held) => {
+                self.make_worktree(MakeWorktree::Talk {
+                    asked,
+                    folder: at,
+                    held,
+                    at: wall,
+                });
+            }
+        }
+    }
+
+    fn offer_fresh_talk(&mut self, worktree: WorktreeId, view: ViewId) {
+        let Some(used) = self.work.context_of(&Machine::Local, worktree, view) else {
+            return;
+        };
+        if used.get() < talk::FULL.get() {
+            return;
+        }
+        let percent = statusbar::format_percent(used, false);
+        self.sidebar.notify(
+            Level::Info,
+            format!(
+                "talk: its session is {percent} full. Talk › New (Space k n) starts a fresh \
+                 one, seeded with this one"
+            ),
+        );
+    }
+
     fn open_findings_shortcut(
         &mut self,
         fallback: Option<(Machine, WorktreeId)>,
@@ -9724,6 +10179,192 @@ impl App {
             return;
         };
         self.open_ack(on, page, dir, now);
+    }
+
+    fn is_followup_in_flight(&self, target: &issue::FollowUpTarget) -> bool {
+        self.filing_followups
+            .values()
+            .any(|active| active == target)
+    }
+
+    fn load_fileable_followup(
+        &mut self,
+        target: &issue::FollowUpTarget,
+    ) -> Option<lune_domain::reviews::ReviewFinding> {
+        use lune_domain::reviews::FollowUpBlocked;
+
+        match luned::flows::review_store::load_review_dir(&target.review_dir, &target.head_sha) {
+            luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } => {
+                match report.check_finding_fileable(&target.finding_id) {
+                    Ok(finding) => Some(finding.clone()),
+                    Err(blocked) => {
+                        let level = match &blocked {
+                            FollowUpBlocked::NotFound => Level::Error,
+                            FollowUpBlocked::PendingPost | FollowUpBlocked::WrongTag(_) => {
+                                Level::Warn
+                            }
+                            FollowUpBlocked::AlreadyFiled(_)
+                            | FollowUpBlocked::AlreadyPosted
+                            | FollowUpBlocked::AlreadyFixed => Level::Info,
+                        };
+                        let needs_sync = !matches!(blocked, FollowUpBlocked::PendingPost);
+                        self.sidebar
+                            .notify(level, blocked.message(&target.finding_id));
+                        if needs_sync {
+                            let _ = self.sync_review_findings(true);
+                        }
+                        None
+                    }
+                }
+            }
+            luned::flows::review_store::LoadReviewOutcome::Absent => {
+                self.sidebar.notify(
+                    Level::Error,
+                    "review.json no longer exists for this review".to_owned(),
+                );
+                let _ = self.sync_review_findings(true);
+                None
+            }
+            luned::flows::review_store::LoadReviewOutcome::Failed(why) => {
+                self.sidebar
+                    .notify(Level::Error, format!("could not read review.json: {why}"));
+                None
+            }
+        }
+    }
+
+    fn resolve_followup_repository(
+        &self,
+        pr: &GitHubPullPage,
+        review_dir: &Path,
+    ) -> Result<issue::Repository, &'static str> {
+        let matching_pr_repo =
+            self.projected
+                .projects(&Machine::Local)
+                .iter()
+                .find_map(|project| {
+                    project.worktrees().iter().find_map(|wt| {
+                        let wt_pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+                        let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
+                        (gh_pr == *pr).then(|| issue::Repository {
+                            on: Machine::Local,
+                            dir: wt.folder.clone(),
+                            home: project.dir.as_str().to_owned(),
+                            name: project.name.to_string(),
+                        })
+                    })
+                });
+        if let Some(repo) = matching_pr_repo {
+            return Ok(repo);
+        }
+        let viewed_local = self.viewed().and_then(|right| {
+            if *right.machine() != Machine::Local {
+                return None;
+            }
+            let (project, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
+            Some(issue::Repository {
+                on: Machine::Local,
+                dir: wt.folder.clone(),
+                home: project.dir.as_str().to_owned(),
+                name: project.name.to_string(),
+            })
+        });
+        if let Some(repo) = viewed_local {
+            return Ok(repo);
+        }
+        let any_local = self
+            .projected
+            .projects(&Machine::Local)
+            .iter()
+            .find_map(|project| {
+                project.worktrees().first().map(|wt| issue::Repository {
+                    on: Machine::Local,
+                    dir: wt.folder.clone(),
+                    home: project.dir.as_str().to_owned(),
+                    name: project.name.to_string(),
+                })
+            });
+        if let Some(repo) = any_local {
+            return Ok(repo);
+        }
+        let raw_dir = review_dir
+            .to_str()
+            .ok_or("file issue: review directory path is not valid UTF-8")?;
+        let dir = Dir::parse(raw_dir)
+            .map_err(|_| "file issue: could not resolve local working directory")?;
+        Ok(issue::Repository {
+            on: Machine::Local,
+            dir,
+            home: raw_dir.to_owned(),
+            name: pr.repository().to_string(),
+        })
+    }
+
+    fn open_followup_issue(
+        &mut self,
+        pr: Option<GitHubPullPage>,
+        review_dir: PathBuf,
+        head_sha: lune_domain::flows::GitOid,
+        finding_id: &lune_domain::reviews::FindingId,
+        now: SystemTime,
+    ) {
+        let resolved_pr = pr.or_else(|| {
+            self.viewed().and_then(|right| {
+                let on = right.machine();
+                let (_, wt) = self.projected.holding(on, right.worktree())?;
+                let page = self.sidebar.pull_request_for(on, &wt.folder)?;
+                GitHubPullPage::from_pull_page(page).ok()
+            })
+        });
+        let Some(pr) = resolved_pr else {
+            self.sidebar.notify(
+                Level::Error,
+                "file issue: could not determine pull request for this worktree".to_owned(),
+            );
+            return;
+        };
+        let followup = issue::FollowUpTarget {
+            review_dir,
+            head_sha,
+            finding_id: finding_id.clone(),
+        };
+        if self.is_followup_in_flight(&followup) {
+            self.sidebar.notify(
+                Level::Warn,
+                format!("finding {finding_id} is already being filed"),
+            );
+            return;
+        }
+        let Some(fresh_finding) = self.load_fileable_followup(&followup) else {
+            return;
+        };
+        let body = lune_domain::reviews::format_followup_issue_body(
+            &pr,
+            &followup.head_sha,
+            &fresh_finding,
+        );
+        let draft = match DraftIssue::new(fresh_finding.summary().as_str(), &body, None) {
+            Ok(draft) => draft,
+            Err(why) => {
+                self.sidebar
+                    .notify(Level::Error, format!("file issue: {why}"));
+                return;
+            }
+        };
+        let repository = match self.resolve_followup_repository(&pr, &followup.review_dir) {
+            Ok(repo) => repo,
+            Err(why) => {
+                self.sidebar.notify(Level::Error, why.to_owned());
+                return;
+            }
+        };
+        let number = self.next_issue();
+        let picked = self.sidebar.kept_harness();
+        let target_repo = OnGitHub::of(pr.repository().clone());
+        let (on, dir) = (repository.on.clone(), repository.dir.clone());
+        let modal = Issue::for_followup(number, repository, picked, target_repo, draft, followup);
+        self.give(self.pane.side(), Some(Over::Issue(modal)), now);
+        self.queue_effect(Effect::IssueRemotes { number, on, dir });
     }
 
     #[must_use]
@@ -10036,6 +10677,21 @@ impl App {
         };
         match issue.prepare(&mut self.unfiled) {
             Ok(prepared) => {
+                if let Some(target) = prepared.followup().cloned() {
+                    if self.is_followup_in_flight(&target) {
+                        self.sidebar.notify(
+                            Level::Warn,
+                            format!("finding {} is already being filed", target.finding_id),
+                        );
+                        self.give(self.pane.side(), None, now);
+                        return;
+                    }
+                    if self.load_fileable_followup(&target).is_none() {
+                        self.give(self.pane.side(), None, now);
+                        return;
+                    }
+                    self.filing_followups.insert(prepared.number(), target);
+                }
                 self.sidebar
                     .filing(prepared.number().get(), &prepared.to().to_string());
                 self.queue_effect(Effect::FileIssue(prepared));
@@ -11167,7 +11823,11 @@ impl App {
                 issue.close(&mut self.unfiled);
             }
             Some(
-                Over::Brief(_) | Over::PastReviews(_) | Over::Forwards(_) | Over::Dictation(..),
+                Over::Brief(_)
+                | Over::PastReviews(_)
+                | Over::Forwards(_)
+                | Over::Update(_)
+                | Over::Dictation(..),
             )
             | None => {}
         }
@@ -11679,6 +12339,10 @@ impl App {
             }
             Some(Over::Forwards(modal)) => {
                 cadence.merge(modal.draw(buffer, right, now.system));
+                Drawn::Nothing
+            }
+            Some(Over::Update(modal)) => {
+                modal.draw(buffer, right);
                 Drawn::Nothing
             }
             Some(Over::Dictation(dictation, under)) => {
@@ -13714,6 +14378,7 @@ mod tests {
             },
             to: OnGitHub::parse("lorenzolfm/lune").unwrap(),
             words: Said::new("the words".to_owned()).unwrap(),
+            followup: None,
             filed: Err(Unfiled::Refused("gh is not logged in".to_owned())),
         };
         let worker = {
@@ -15162,7 +15827,12 @@ mod tests {
         };
         let initial_bar = bottom_row(&written);
         assert!(
-            initial_bar.contains("☾ INSERT ⠋1 › lune › main"),
+            initial_bar.contains(&format!(
+                "{} ⠋1 › {} lune › {} main",
+                statusbar::mode_shown("INSERT"),
+                crate::icons::PROJECT,
+                crate::icons::WORKTREE
+            )),
             "{initial_bar}"
         );
         assert!(initial_bar.contains("5h 35%"), "{initial_bar}");
@@ -15971,6 +16641,8 @@ mod tests {
                 status: None,
                 step_limits: None,
                 stopping_for_take_over: false,
+                landing: false,
+                since_secs: None,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -16042,6 +16714,8 @@ mod tests {
             resume_session: None,
             controls: Vec::new(),
             step_limits: None,
+            landing: false,
+            since: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
             reason: flows::PauseReason::StepFailed,
@@ -19279,7 +19953,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")),
             "sidebar shows NORMAL"
         );
 
@@ -19299,7 +19973,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ INSERT"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("INSERT")),
             "terminal Insert shows INSERT"
         );
         let _ = app.shown().take_unsent_keys();
@@ -19308,6 +19982,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             (KeyCode::Char(' '), KeyModifiers::CONTROL),
             (KeyCode::Char('a'), KeyModifiers::CONTROL),
             (KeyCode::Char('b'), KeyModifiers::CONTROL),
+            (KeyCode::Char('g'), KeyModifiers::CONTROL),
             (KeyCode::Char('h'), KeyModifiers::CONTROL),
             (KeyCode::Char('j'), KeyModifiers::CONTROL),
             (KeyCode::Char('k'), KeyModifiers::CONTROL),
@@ -19340,7 +20015,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")),
             "Esc shows NORMAL"
         );
 
@@ -19358,13 +20033,14 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.mode(), statusbar::Mode::Locked);
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ LOCKED"),
-            "Ctrl g shows LOCKED"
+            painted_bar_row(&mut app, 120, 24, now)
+                .contains(&format!("{} (Alt l)", statusbar::mode_shown("LOCKED"))),
+            "Alt l shows LOCKED (Alt l)"
         );
     }
 
     #[test]
-    fn locked_view_passes_ctrl_space_esc_alt_chords_and_ctrl_v_and_ctrl_g_unlocks() {
+    fn locked_view_passes_ctrl_space_esc_alt_chords_and_ctrl_v_and_alt_l_unlocks() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
@@ -19400,6 +20076,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             images::KEY,
             (KeyCode::Char('a'), KeyModifiers::CONTROL),
             (KeyCode::Char('b'), KeyModifiers::CONTROL),
+            (KeyCode::Char('g'), KeyModifiers::CONTROL),
             (KeyCode::Char('h'), KeyModifiers::CONTROL),
             (KeyCode::Char('q'), KeyModifiers::CONTROL),
         ] {
@@ -19494,7 +20171,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "Esc Esc returns to the view it left"
         );
         assert!(
-            painted_bar_row(&mut app, 120, 24, soon).contains("☾ INSERT"),
+            painted_bar_row(&mut app, 120, 24, soon).contains(&statusbar::mode_shown("INSERT")),
             "Esc Esc shows INSERT again"
         );
 
@@ -20274,7 +20951,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.mode(),
             statusbar::Mode::Insert,
-            "Ctrl g after dismissing waiting menu unlocks the locked view"
+            "Alt l after dismissing waiting menu unlocks the locked view"
         );
     }
 
@@ -20673,7 +21350,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
-        assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
+        assert!(painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")));
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
 
@@ -20693,7 +21370,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(app.mode(), statusbar::Mode::Visual);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ VISUAL"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("VISUAL")),
             "status bar shows VISUAL while selecting"
         );
 
@@ -20730,7 +21407,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             statusbar::Mode::Normal,
             "y returns from Visual to Normal"
         );
-        assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
+        assert!(painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")));
 
         let visual_copied = take_copied_excerpt(&mut app).expect("y copied selection");
         assert_eq!(visual_copied, "beta  gamma\ndelta 日ep");
@@ -21044,6 +21721,154 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.pane.side(),
             SplitSide::Session(ViewMode::Normal),
             "moving between views with Ctrl h keeps focus on the right view in Normal"
+        );
+    }
+
+    fn talk_host(talk: &str, context: u32) -> Host {
+        use luned::api::{self, projects};
+        let mut host = busy_host(1, "work");
+        let made_at = Some(prost_types::Timestamp::default());
+        let Some(api::Projects {
+            held: Some(projects::Held::Kept(kept)),
+        }) = &mut host.projects
+        else {
+            panic!("busy_host keeps its projects");
+        };
+        kept.projects.push(api::Project {
+            id: 2,
+            name: "Talk".to_owned(),
+            dir: talk.to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                id: 300,
+                name: "Talk".to_owned(),
+                folder: talk.to_owned(),
+                seen: Some(api::worktree::Seen::Unread(())),
+                terminals: vec![api::Terminal {
+                    id: 30,
+                    found: Some(api::terminal::Found::Key(api::TerminalKey {
+                        id: 30,
+                        made_at,
+                    })),
+                    folder: talk.to_owned(),
+                    command: Some("claude".to_owned()),
+                    ..api::Terminal::default()
+                }],
+                ..api::Worktree::default()
+            })),
+        });
+        host.agents.push(api::Agent {
+            pid: 30,
+            harness: Some(api::Harness::ClaudeCode.into()),
+            cwd: talk.to_owned(),
+            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            terminal: Some(api::TerminalKey { id: 30, made_at }),
+            topic: Some("the morning brief".to_owned()),
+            telemetry: Some(api::AgentTelemetry {
+                context: Some(api::ContextWindow {
+                    used_permille: context,
+                    ..api::ContextWindow::default()
+                }),
+                ..api::AgentTelemetry::default()
+            }),
+            ..api::Agent::default()
+        });
+        host
+    }
+
+    #[test]
+    fn the_menu_goes_to_talks_one_session_and_offers_a_fresh_one_when_full() {
+        use crate::actions::Action;
+
+        const TALK: &str = "/s/lune/Talk";
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse(TALK).unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host(TALK, 820))), now);
+
+        let talk = WorktreeId::of(300).unwrap();
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+        assert_eq!(asked, Asked::Talk(talk::Asked::Open));
+        let _ = app.take_effects();
+        app.follow(asked, now);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(talk));
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Make(_))),
+            "a Talk that runs is gone to, not opened again"
+        );
+        let offered = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(offered.contains("82% full"), "{offered}");
+        assert!(offered.contains("Space k n"), "{offered}");
+
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkNew, agent, now.system);
+        assert_eq!(asked, Asked::Talk(talk::Asked::Fresh));
+        app.follow(asked, now);
+        let effects = app.take_effects();
+        let made = effects.iter().find_map(|effect| match effect {
+            Effect::Make(MakeWorktree::Talk {
+                asked,
+                folder,
+                held,
+                ..
+            }) => Some((*asked, folder.as_str().to_owned(), held.clone())),
+            _ => None,
+        });
+        let key = TerminalKey::of(&luned::api::TerminalKey {
+            id: 30,
+            made_at: Some(prost_types::Timestamp::default()),
+        })
+        .unwrap();
+        assert_eq!(
+            made,
+            Some((
+                talk::Asked::Fresh,
+                TALK.to_owned(),
+                Some(talk::Held {
+                    worktree: talk,
+                    closing: vec![key],
+                })
+            )),
+            "Talk › New opens a fresh session and closes the last: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn talk_with_no_project_yet_is_made_in_its_folder() {
+        use crate::actions::Action;
+
+        const TALK: &str = "/s/lune/Talk";
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse(TALK).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+        app.follow(asked, now);
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Talk {
+                    asked: talk::Asked::Open,
+                    held: None,
+                    folder,
+                    ..
+                }) if folder.as_str() == TALK
+            )),
+            "{effects:?}"
         );
     }
 
@@ -24168,5 +24993,295 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             other => panic!("expected PostAck, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn findings_view_files_followup_with_confirmation_records_url_and_blocks_duplicates() {
+        let (mut app, _inbox, state_root) = test_app(140, 28);
+        let now = Moment::now();
+        let pr_url = "https://github.com/lorenzolfm/lune/pull/42";
+        let reviewed_sha = "1111111111111111111111111111111111111111";
+        let review_dir = state_root
+            .path()
+            .join("reviews/lorenzolfm/lune/42")
+            .join(reviewed_sha);
+        std::fs::create_dir_all(&review_dir).unwrap();
+        let json = format!(
+            r#"{{"head_sha":"{reviewed_sha}","mode":"own-pr","summary":"Adds backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"Check shift","body":"Use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","start_line":10,"line":14,"side":"RIGHT","summary":"Add jitter to backoff","body":"Use bounded jitter between retries."}},
+                {{"id":"f3","tag":"follow-up","skill":"thermo-nuclear","path":"src/retry.rs","line":28,"side":"RIGHT","summary":"Expose retry metrics","body":"Emit retry counter."}}
+            ]}}"#
+        );
+        std::fs::write(review_dir.join("review.json"), json).unwrap();
+        std::fs::write(
+            review_dir.join("findings.md"),
+            "# Review Findings\n\nAdds backoff\n",
+        )
+        .unwrap();
+
+        let wt_id = WorktreeId::of(100).unwrap();
+        let pr = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(pr_url).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        let mut host = busy_host(2, "work");
+        host.pull_requests.push(pr.to_api("/w/lune"));
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        app.open_findings_for(&Machine::Local, wt_id, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: wt_id.get(),
+                size: Some(show_request::Size {
+                    columns: 100,
+                    rows: 28,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 100,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Findings(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(app.pane.side().session(ViewMode::Normal), None, now.system);
+        let _ = app.sync_review_findings(true);
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::Issue(_))),
+            "pressing f on a follow-up finding opens confirmation modal"
+        );
+        let modal_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            modal_screen.contains("File follow-up issue"),
+            "{modal_screen}"
+        );
+        assert!(
+            modal_screen.contains("Add jitter to backoff"),
+            "{modal_screen}"
+        );
+        assert!(
+            modal_screen.contains("src/client.rs:10-14"),
+            "{modal_screen}"
+        );
+        assert!(
+            modal_screen.contains("https://github.com/lorenzolfm/lune/pull/42"),
+            "{modal_screen}"
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::FileIssue(_))),
+            "opening confirmation modal must not create any issue"
+        );
+
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert!(app.over.is_none());
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(app.over.is_none());
+        let Some(prepared) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::FileIssue(prepared) => Some(prepared),
+                _ => None,
+            })
+        else {
+            panic!("confirming with Enter must emit Effect::FileIssue");
+        };
+        assert_eq!(prepared.to(), &OnGitHub::parse("lorenzolfm/lune").unwrap());
+        assert_eq!(prepared.draft().title(), "Add jitter to backoff");
+        assert!(
+            prepared
+                .draft()
+                .body()
+                .contains("Use bounded jitter between retries.")
+        );
+        assert!(prepared.draft().body().contains("src/client.rs:10-14"));
+        assert!(prepared.draft().body().contains(pr_url));
+        let followup_target = prepared.followup().cloned().expect("followup target");
+        assert_eq!(followup_target.finding_id.as_str(), "f2");
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(
+            app.over.is_none(),
+            "in-flight follow-up finding must not reopen modal"
+        );
+        assert!(app.take_effects().is_empty());
+
+        let issue_url = "https://github.com/lorenzolfm/lune/issues/360";
+        let filed = luned::issues::Filed::page(issue_url, prepared.draft().title()).unwrap();
+        app.handle_at(
+            Event::Filed {
+                number: prepared.number(),
+                repository: test_issue_repository(),
+                to: prepared.to().clone(),
+                words: Said::new(prepared.words().to_owned()).unwrap(),
+                followup: Some(followup_target),
+                filed: Ok(filed),
+            },
+            now,
+        );
+
+        let saved_report = lune_domain::reviews::ReviewReport::parse(
+            &std::fs::read_to_string(review_dir.join("review.json")).unwrap(),
+        )
+        .unwrap();
+        let f2_id = lune_domain::reviews::FindingId::parse("f2").unwrap();
+        assert_eq!(
+            saved_report
+                .finding(&f2_id)
+                .unwrap()
+                .issue_url()
+                .map(lune_domain::reviews::IssueLink::url),
+            Some(issue_url)
+        );
+        let saved_md = std::fs::read_to_string(review_dir.join("findings.md")).unwrap();
+        assert!(saved_md.contains("[filed: #360]"), "{saved_md}");
+        assert!(saved_md.contains(issue_url), "{saved_md}");
+
+        let after_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(after_screen.contains("[filed: #360]"), "{after_screen}");
+        assert!(after_screen.contains(issue_url), "{after_screen}");
+
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(
+            app.over.is_none(),
+            "already-filed finding must not reopen modal"
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::FileIssue(_)))
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::Issue(_))),
+            "second unfiled follow-up finding should still open confirmation modal"
+        );
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let Some(f3_prepared) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::FileIssue(prepared) => Some(prepared),
+                _ => None,
+            })
+        else {
+            panic!("confirming f3 must emit Effect::FileIssue");
+        };
+        let f3_target = f3_prepared.followup().cloned().expect("f3 followup target");
+        app.handle_at(
+            Event::Filed {
+                number: f3_prepared.number(),
+                repository: test_issue_repository(),
+                to: f3_prepared.to().clone(),
+                words: Said::new(f3_prepared.words().to_owned()).unwrap(),
+                followup: Some(f3_target),
+                filed: Err(Unfiled::Refused("gh not logged in".to_owned())),
+            },
+            now,
+        );
+        let failed_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            !failed_screen.contains("i has your words"),
+            "follow-up refusal must not promise words in i: {failed_screen}"
+        );
+        assert!(
+            failed_screen.contains("press f on f3"),
+            "follow-up refusal should tell user to retry with f: {failed_screen}"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Issue(_))));
+        let _ = app.take_effects();
+        let fixed_json = format!(
+            r#"{{"head_sha":"{reviewed_sha}","mode":"own-pr","summary":"Adds backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"Check shift","body":"Use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","start_line":10,"line":14,"side":"RIGHT","summary":"Add jitter to backoff","body":"Use bounded jitter between retries.","issue_url":"{issue_url}"}},
+                {{"id":"f3","tag":"follow-up","skill":"thermo-nuclear","path":"src/retry.rs","line":28,"side":"RIGHT","summary":"Expose retry metrics","body":"Emit retry counter.","fixed_sha":"2222222222222222222222222222222222222222"}}
+            ]}}"#
+        );
+        std::fs::write(review_dir.join("review.json"), fixed_json).unwrap();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(app.over.is_none());
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::FileIssue(_))),
+            "stale modal must not file an issue after disk finding became fixed"
+        );
     }
 }

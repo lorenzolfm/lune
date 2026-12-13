@@ -1630,11 +1630,11 @@ Its transcript was not read: it was not found, and /p/sessions/--w--: Permission
             [
                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
-                "zzz┌─ Brief of every session ─────────────────────────────────┐zzz",
+                "zzz╭─ Brief of every session ─────────────────────────────────╮zzz",
                 "zzz│ ⠋ Asking haiku…                                          │zzz",
                 "zzz│                                                          │zzz",
                 "zzz│ <ESC> - Close                                            │zzz",
-                "zzz└──────────────────────────────────────────────────────────┘zzz",
+                "zzz╰──────────────────────────────────────────────────────────╯zzz",
                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
                 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
             ]
@@ -1653,14 +1653,14 @@ Its transcript was not read: it was not found, and /p/sessions/--w--: Permission
         assert_eq!(
             shown(&briefing, 66, 9)[..8],
             [
-                "zzz┌─ Brief of every session ────────────────────── at 18:42 ─┐zzz",
+                "zzz╭─ Brief of every session ────────────────────── at 18:42 ─╮zzz",
                 "zzz│ You have 2 sessions open:                                │zzz",
                 "zzz│ - lune: the brief is back [31m                           │zzz",
                 "zzz│                                                          │zzz",
                 "zzz│ - elo: no agents                                         │zzz",
                 "zzz│                                                          │zzz",
                 "zzz│ <any key> - Close                                        │zzz",
-                "zzz└──────────────────────────────────────────────────────────┘zzz",
+                "zzz╰──────────────────────────────────────────────────────────╯zzz",
             ]
         );
         assert!(briefing.closes(&key(KeyCode::Char('j'))));
@@ -1764,14 +1764,14 @@ Its transcript was not read: it was not found, and /p/sessions/--w--: Permission
         assert_eq!(
             shown(&briefing, 40, 8),
             [
-                "┌─ Brief of lune ──────────────────────┐",
+                "╭─ Brief of lune ──────────────────────╮",
                 "│ - line 1                             │",
                 "│ - line 2                             │",
                 "│ - line 3                             │",
                 "│ …                                    │",
                 "│                                      │",
                 "│ <any key> - Close                    │",
-                "└──────────────────────────────────────┘",
+                "╰──────────────────────────────────────╯",
             ]
         );
         let mut briefing = asked(2, "Brief of lune");

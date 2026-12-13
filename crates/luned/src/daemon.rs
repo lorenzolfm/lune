@@ -49,30 +49,31 @@ use crate::api::list_github_repositories_response::GithubRepository as ApiGitHub
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
+use crate::api::update_mux_response;
 use crate::api::{
-    self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
-    ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, CloseForwardRequest,
-    CloseForwardResponse, ControlFlowRequest, CreateIssueRequest, DraftIssueRequest,
-    DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest,
-    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
-    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
-    InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
-    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
-    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListListeningPortsRequest,
-    ListListeningPortsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, OpenForwardRequest,
-    OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
-    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
-    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
-    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
-    ShowResponse, StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
+    ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
+    CloseForwardRequest, CloseForwardResponse, ControlFlowRequest, CreateIssueRequest,
+    DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse,
+    FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse,
+    InfoResponse, InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
+    InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest,
+    JournalResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
+    KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
+    ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListForwardsRequest,
+    ListForwardsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
+    ListListeningPortsRequest, ListListeningPortsResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
+    ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
+    MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
+    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
+    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
+    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
+    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartReviewFixFlowRequest,
+    StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
+    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -85,7 +86,7 @@ use crate::issues::{self, Creation, Filing, Unfiled};
 use crate::layouts::{self, Root, Rooted};
 use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
 use crate::mux::own::api::{FromViewer, ToViewer};
-use crate::mux::own::viewer;
+use crate::mux::own::{server, viewer};
 use crate::panics::Hooked;
 use crate::printed::Kept as KeptFile;
 use crate::projects::{Changed, Lock, Outcome, Store};
@@ -97,9 +98,10 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
-    github, keeps, log, machine, owns, pi, ports, printed, program, projects, release, remote,
-    repositories, review_watch, skills, state, tailnet, topics, watch, work,
+    agent, agy, builds, checks, claude, claude_status, client, codex, devices, eza, fetches, flows,
+    git, github, journal, keeps, log, machine, owns, pi, ports, printed, program, projects,
+    release, remote, repositories, review_watch, skills, state, tailnet, terminate, topics, watch,
+    work,
 };
 
 mod over_tailnet;
@@ -262,6 +264,11 @@ pub async fn serve(
         let machine = machine::kept();
         if let Err(why) = &machine {
             log::say(&format!("{why}, so luned tells no id of its own"));
+        }
+        if let Ok(machine) = &machine
+            && let Err(why) = journal::start(*machine)
+        {
+            log::say(&format!("{why}, so luned keeps no journal"));
         }
         machine.ok()
     } else {
@@ -864,6 +871,9 @@ impl Daemon for Host {
                 .as_ref()
                 .map(|it| it.as_os_str().as_bytes().to_vec()),
             built: release::built(),
+            protocol: Some(lune_protocol::PROTOCOL),
+            protocol_min: Some(lune_protocol::PROTOCOL_MIN),
+            mux: crate::mux::own::server::running(),
             agy_folder: self
                 .folders
                 .agy
@@ -1572,6 +1582,14 @@ impl Daemon for Host {
         let answer = late(move || {
             let _guard = guard;
             let link = submission.post()?;
+            journal::say(
+                &format!(
+                    "ACK posted on {} at {}",
+                    submission.page().url(),
+                    link.url()
+                ),
+                submission.noted(&link),
+            );
             ack::record_draft_ack_posted(submission.page(), submission.head(), &link);
             if let Ok(gh_page) =
                 lune_protocol::github::GitHubPullPage::of(submission.page().clone())
@@ -1633,6 +1651,7 @@ impl Daemon for Host {
         let answer = late(move || {
             let outcome = submission.post()?;
             if let crate::review_post::PostOutcome::Posted(ref posted) = outcome {
+                journal::say(&posted.said(), posted.noted(submission.dir()));
                 review_watch::notify_user_posted(
                     &review_watch,
                     posted.page(),
@@ -2631,6 +2650,67 @@ impl Daemon for Host {
         let mut gauge = Arc::clone(&self.hardware).lock_owned().await;
         let used = blocking(move || gauge.read()).await??;
         Ok(Response::new(used.to_api()))
+    }
+
+    async fn builds(
+        &self,
+        request: Request<BuildsRequest>,
+    ) -> Result<Response<BuildsResponse>, Status> {
+        let BuildsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.builds(BuildsRequest { on: None }).await;
+        }
+        let builds = blocking(builds::here).await?;
+        Ok(Response::new(builds))
+    }
+
+    async fn update_mux(
+        &self,
+        request: Request<UpdateMuxRequest>,
+    ) -> Result<Response<UpdateMuxResponse>, Status> {
+        let UpdateMuxRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.update_mux(UpdateMuxRequest { on: None }).await;
+        }
+        let installed = blocking(|| builds::installed(terminate::Program::Mux))
+            .await?
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "no lune-mux on luned's PATH says its build, so none is there to update to",
+                )
+            })?;
+        let updated = server::update(&installed.path, installed.build)
+            .await
+            .map_err(Status::internal)?;
+        let did = match updated {
+            server::Updated::NoneRan => update_mux_response::Did::NoneRan(()),
+            server::Updated::Kept => update_mux_response::Did::Kept(()),
+            server::Updated::Stopped { pid, from } => {
+                update_mux_response::Did::Stopped(update_mux_response::Stopped {
+                    pid: pid.as_raw_pid().cast_unsigned(),
+                    from: from.map(|build| build.to_string()),
+                })
+            }
+        };
+        Ok(Response::new(UpdateMuxResponse {
+            to: installed.build.to_string(),
+            did: Some(did),
+        }))
+    }
+
+    async fn journal(
+        &self,
+        request: Request<JournalRequest>,
+    ) -> Result<Response<JournalResponse>, Status> {
+        let request = request.into_inner();
+        let asked = journal::Asked::of(&request).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(request.on).await? {
+            return daemon.journal(asked.asked(None)).await;
+        }
+        let read = blocking(move || journal::read(&asked))
+            .await?
+            .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(read.answer()))
     }
 
     async fn list_listening_ports(

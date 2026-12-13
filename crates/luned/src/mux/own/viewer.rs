@@ -222,7 +222,9 @@ pub(crate) async fn relayed(
     let streams = match reached_at(&socket).await.map_err(unreached)? {
         Reached::Matched(matched) => matched.streams(room),
         Reached::Unreached => return Err(Unrelayed::Unreached("lune-mux does not run".to_owned())),
-        Reached::Unmatched(unmatched) => return Err(Unrelayed::Unreached(unmatched.to_string())),
+        Reached::Incompatible(incompatible) => {
+            return Err(Unrelayed::Unreached(incompatible.to_string()));
+        }
     };
     let heard = streams
         .show(said)
@@ -277,7 +279,7 @@ async fn hearing(
             let streams = match reached_at(socket).await {
                 Ok(Reached::Matched(matched)) => matched.streams(room),
                 Ok(Reached::Unreached) => return Err("lune-mux does not run".to_owned()),
-                Ok(Reached::Unmatched(unmatched)) => return Err(unmatched.to_string()),
+                Ok(Reached::Incompatible(incompatible)) => return Err(incompatible.to_string()),
                 Err(error) => return Err(unreached_at(socket, &error)),
             };
             let hello = from_viewer::Event::Hello(greeting.greeted(*runs_in));
@@ -290,7 +292,9 @@ async fn hearing(
         Reach::On { luned, destination } => {
             let daemon = match crate::reach(luned).await {
                 Ok(crate::Reached::Matched(daemon)) => daemon,
-                Ok(crate::Reached::Unmatched(unmatched)) => return Err(unmatched.to_string()),
+                Ok(crate::Reached::Incompatible(incompatible)) => {
+                    return Err(incompatible.to_string());
+                }
                 Err(error) => return Err(format!("luned is not reached: {error}")),
             };
             let on = Some(On {

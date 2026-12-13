@@ -74,7 +74,7 @@ fn inner(toast: &Notice, width_max: usize) -> usize {
 }
 
 fn titled(level: Level, width: usize) -> Line<'static> {
-    let dim = Style::new().fg(moonlight::LIFTED);
+    let dim = Style::new().fg(menu::BOX_EDGE);
     let name = level.name();
     let stretch = width.saturating_sub(name.width() + TITLE_CHROME);
     let title = Line::from(vec![
@@ -138,12 +138,12 @@ mod tests {
         assert_eq!(
             lines,
             [
-                format!("{left}┌─ error ───────┐"),
+                format!("{left}╭─ error ───────╮"),
                 format!("{left}│ width: denied │"),
-                format!("{left}└───────────────┘"),
-                format!("{left}┌─ warn ────────┐"),
+                format!("{left}╰───────────────╯"),
+                format!("{left}╭─ warn ────────╮"),
                 format!("{left}│ folds: unread │"),
-                format!("{left}└───────────────┘"),
+                format!("{left}╰───────────────╯"),
                 String::new(),
                 String::new(),
             ]

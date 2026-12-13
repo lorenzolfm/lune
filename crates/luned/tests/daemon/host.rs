@@ -293,6 +293,7 @@ if [ "$1 $2 $4 $5" = "issue view --json url,state" ]; then
 fi
 if [ "$1 $2" = "issue view" ]; then
     echo "$*" >> "$pulls/issues"
+    while [ -f "$pulls/issue-$3.hung" ]; do sleep 0.05; done
     [ -f "$pulls/issue-$3" ] && exec cat "$pulls/issue-$3"
     echo "GraphQL: Could not resolve to an issue or pull request with the number of $3." >&2
     exit 1
@@ -477,6 +478,14 @@ exec cat "$said"
             format!("{page}\n"),
         )
         .unwrap();
+    }
+
+    pub fn hang_issue(&self, number: u32) {
+        fs::write(self.pulls.join(format!("issue-{number}.hung")), "").unwrap();
+    }
+
+    pub fn answer_issue(&self, number: u32) {
+        fs::remove_file(self.pulls.join(format!("issue-{number}.hung"))).unwrap();
     }
 
     pub fn issues(&self) -> Vec<String> {

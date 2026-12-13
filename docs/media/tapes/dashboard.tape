@@ -36,6 +36,8 @@ Screenshot docs/media/dashboard.png
 Sleep 200ms
 Hide
 Escape
-Sleep 200ms
-Type " q"
+Wait+Screen@5s / NORMAL /
+Space
+Wait+Screen@5s / q  Quit/
+Type "q"
 Wait+Screen@15s /demo-done/

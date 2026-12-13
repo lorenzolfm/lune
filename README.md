@@ -3,7 +3,7 @@
 The terminals of a worktree beside a sidebar of every project, on this machine
 and on the others you watch, and what the agent in each terminal is doing.
 
-[Website](https://lorenzolfm.github.io/lune/)
+[Website](https://lune.lorenzo.sh)
 
 ![lune: multi-agent workspace with three projects, git worktrees, and split panes showing active and waiting agents](docs/media/lune.png)
 
@@ -27,6 +27,17 @@ More views: [Multi-agent workspace](docs/media/workspace-agents.png) ·
 
 ## Capabilities
 
+- **Talk**: `Talk` › `Open` (`Space k o`, or the Talk project at the top of
+  the sidebar) is one lasting Claude Code conversation with lune's own agent.
+  Ask it to "brief me" (it does on its own after 4 hours away) for what was
+  done, what needs you and what's next, then drill in and give orders: it runs
+  `lune flow`, `lune start` and `lune ask --to` under the `lune-talk` skill
+  (`skills/lune-talk/`). lune resumes its one session across restarts;
+  `Talk` › `New` (`Space k n`) starts a fresh one seeded with the last.
+- **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
+  Flows (every flow by needs you, running, landing and done today), Reviews
+  (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
+  or `Tab` switch them, and a count says how many need you.
 - **Dashboard**: `Layout` › `Dashboard` (`Space l d`) shows what needs you,
   agents, flows and pull requests across every watched machine, with hardware
   gauges, sparklines, usage windows and session spend; `Enter` jumps to the
@@ -48,6 +59,11 @@ More views: [Multi-agent workspace](docs/media/workspace-agents.png) ·
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
   Flows run on `claude`, `pi` and `agy` (not `codex` yet).
+- **Journal**: luned keeps one event per thing that matters, as flows starting,
+  pausing and landing, pull requests opening, failing checks and merging,
+  agents waiting on you and ending, and reviews and ACKs posted.
+  `lune journal [--since 2h] [--kind <kind>…] [--json]` reads it, oldest first,
+  from this machine and every other one reached.
 - **Remote SSH port forwarding**: `Forward` (`Space f`) and
   `lune forward <open|ls|ports|close>` list listening TCP ports inside remote
   terminals on demand, forward them to localhost over luned's ssh bridge, and
@@ -108,20 +124,20 @@ terminal.
 Lune has four modes, shown on the status bar:
 
 - **Normal**: lune has the keys, in the sidebar and on views.
-- **Insert**: the focused terminal has the keys, except `Esc`, `Ctrl g`,
+- **Insert**: the focused terminal has the keys, except `Esc`, `Alt l`,
   `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read aloud) and `Super`
   chords.
-- **Locked**: per view; the program gets every key except `Ctrl g` and `Super`
+- **Locked**: per view; the program gets every key except `Alt l` and `Super`
   chords.
 - **Visual**: selecting text in a terminal's scrollback.
 
 `Esc` moves from Insert to Normal in the sidebar (opening it if collapsed, on
-the row of the view you left), and `Ctrl g` switches between Insert and Locked.
+the row of the view you left), and `Alt l` switches between Insert and Locked.
 `i`, `a` or `Enter` on a view (or `Enter` in the sidebar) returns to Insert (or
 Locked) and snaps the scrollback to the bottom. To send the program one `Esc`
 (to interrupt Claude or leave vim's insert mode), press `Esc Esc` quickly: the
 second `Esc` within 300 ms goes to the view you just left and puts you back in
-Insert on it. Lock the view with `Ctrl g` when the program needs every `Esc`.
+Insert on it. Lock the view with `Alt l` when the program needs every `Esc`.
 
 ### Navigation and selection
 
@@ -135,6 +151,19 @@ row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
 `a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
 rows, and `?` lists every key.
 
+A strip of tabs under the sidebar's title splits it into sections: **Work**
+(the tree of machines, projects, worktrees and views), **Flows** (every flow on
+every machine, grouped into needs you, running, landing and done today, each
+with its worktree, step and how long it has been there), **Reviews** (the pull
+requests `lune review` reviewed, grouped into findings to act on, ready to
+post, posted and ACKed) and **Dashboard** (opens the dashboard view). A count
+beside a section's name says how many there need you. In Normal in the
+sidebar, `1`, `2`, `3` and `4` pick a section, `Tab` and `Shift Tab` step to
+the next one and the one before, and a click on a tab picks it; so do `Space l
+w`, `Space l f`, `Space l r` and `Space l d`. `Enter` on a flow goes to its
+worktree and on a review opens its findings. Each section keeps its own
+cursor and scroll, and the sidebar opens on the section it showed last.
+
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen). `v`/`V` enter Visual by character or line, `y` copies the
@@ -146,7 +175,7 @@ selection over OSC52 and returns to Normal, and `Esc` leaves Visual.
 view, the diff panel or the log window, and `Super k` opens the two-step command
 palette. Both share the same domain-first commands: `Terminal`, `Worktree`,
 `Project`, `Ship`, `Review`, `Ask`, `Issue`, `Agent`, `Brief`, `Machine`,
-`Forward`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j` and `Super o`
+`Forward`, `Update`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j` and `Super o`
 jump directly to worktrees and projects, and `Space c s` switches agents.
 
 ### Tabs, panes, and notices

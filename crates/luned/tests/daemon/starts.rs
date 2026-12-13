@@ -47,6 +47,8 @@ pub const SPLIT: &str = from_normal!(" ts");
 
 pub const TAB: &str = from_normal!(" tt");
 
+pub const PULL_REQUEST: &str = "\u{e728}";
+
 const NO_BUS: &str = "no notifications:";
 
 const DISMISS_NOTICE: &str = from_normal!("x\x1b[108;5ui");
@@ -178,7 +180,7 @@ impl Window {
         eventually("lune draws its sidebar", || {
             window.shows("☾ lune").then_some(())
         });
-        let dismissing = if window.shows("☾ INSERT") {
+        let dismissing = if window.shows(&mode("INSERT")) {
             DISMISS_NOTICE
         } else {
             "x"
@@ -298,18 +300,30 @@ impl Window {
     }
 }
 
+pub fn mode(label: &str) -> String {
+    format!("☾ \u{e0b6}{label}\u{e0b4}")
+}
+
+pub fn project_row(name: &str) -> String {
+    format!("\u{f07c} {name}")
+}
+
+pub fn worktree_row(name: &str) -> String {
+    format!("▾ \u{e725} {name}")
+}
+
 pub fn in_sidebar(line: &str) -> String {
     line.strip_prefix('│')
         .and_then(|rest| rest.split_once('│'))
         .map_or_else(String::new, |(inside, _)| inside.to_owned())
 }
 
-fn is_worktree_row(sidebar: &str) -> bool {
+pub fn is_worktree_row(sidebar: &str) -> bool {
     let body = sidebar
         .strip_prefix('▌')
         .or_else(|| sidebar.strip_prefix(' '))
         .unwrap_or(sidebar);
-    body.starts_with(" ▾ ") || body.starts_with(" ▸ ")
+    body.starts_with("▾ ") || body.starts_with("▸ ")
 }
 
 pub fn seats_in(screen: &[String], view: &str) -> bool {

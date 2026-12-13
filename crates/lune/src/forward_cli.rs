@@ -421,7 +421,7 @@ async fn remote_destinations(daemon: &Shared) -> Result<Vec<Destination>, String
     Ok(remotes)
 }
 
-async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
+pub(crate) async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
     let host = daemon
         .snapshot(luned::ANSWER, LocalWatch::Client)
         .await

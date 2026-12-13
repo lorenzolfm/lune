@@ -706,7 +706,7 @@ impl ForwardsModal {
         let y = over.y + (over.height.saturating_sub(height)) / 2;
         let box_rect = Rect::new(x, y, width, height);
 
-        let background = Style::new().bg(moonlight::SURFACE).fg(moonlight::TEXT);
+        let background = Style::new().bg(moonlight::RAISED).fg(moonlight::TEXT);
         buffer.set_style(box_rect, background);
         for row in box_rect.y..box_rect.y + box_rect.height {
             for col in box_rect.x..box_rect.x + box_rect.width {
@@ -738,8 +738,8 @@ impl ForwardsModal {
             &title,
             inner_width_usize,
             Style::new()
-                .bg(moonlight::SURFACE)
-                .fg(ACCENT)
+                .bg(moonlight::RAISED)
+                .fg(moonlight::TEXT)
                 .add_modifier(Modifier::BOLD),
         );
 
@@ -764,7 +764,7 @@ impl ForwardsModal {
         for col in box_rect.x + 1..box_rect.x + box_rect.width - 1 {
             if let Some(cell) = buffer.cell_mut((col, separator_y)) {
                 cell.set_symbol("─")
-                    .set_style(Style::new().bg(moonlight::SURFACE).fg(moonlight::LIFTED));
+                    .set_style(Style::new().bg(moonlight::RAISED).fg(menu::BOX_EDGE));
             }
         }
 
@@ -838,7 +838,7 @@ impl ForwardsModal {
 fn draw_border(buffer: &mut Buffer, rect: Rect) {
     assert!(rect.width >= 2);
     assert!(rect.height >= 2);
-    let style = Style::new().bg(moonlight::SURFACE).fg(moonlight::LIFTED);
+    let style = Style::new().bg(moonlight::RAISED).fg(menu::BOX_EDGE);
     let right = rect.x + rect.width - 1;
     let bottom = rect.y + rect.height - 1;
     for col in rect.x + 1..right {
@@ -873,7 +873,7 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
     let base = if selected {
         Style::new().bg(LIT).fg(moonlight::TEXT)
     } else {
-        Style::new().bg(moonlight::SURFACE).fg(moonlight::TEXT)
+        Style::new().bg(moonlight::RAISED).fg(moonlight::TEXT)
     };
     let mute = base.fg(moonlight::MUTE);
     let accent = base.fg(ACCENT).add_modifier(Modifier::BOLD);
