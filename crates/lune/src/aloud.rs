@@ -416,6 +416,127 @@ fn sentences(written: &str) -> String {
     sentences
 }
 
+const ID_CHARS_MIN: usize = 7;
+
+const LONG_WORD_CHARS_MIN: usize = 20;
+
+const WRAPS: &[char] = &['(', ')', '[', ']', '<', '>', '"', '\'', '`', '*', '_'];
+
+const _: () = assert!(LONG_WORD_CHARS_MIN > ID_CHARS_MIN);
+
+pub fn heard(written: &str, bytes_max: usize) -> String {
+    assert!(bytes_max > 0, "something may be said");
+    let mut kept = String::with_capacity(written.len());
+    for line in written.lines() {
+        let line = unlinked(line);
+        let mut said = String::with_capacity(line.len());
+        for word in line.split_whitespace() {
+            match unspeakable(word) {
+                None => {
+                    if !said.is_empty() {
+                        said.push(' ');
+                    }
+                    said.push_str(word);
+                }
+                Some(ends) => {
+                    if word.contains(')')
+                        && let Some(open) = said.rfind('(')
+                        && !said[open..].contains(')')
+                    {
+                        said.truncate(open);
+                        said.truncate(said.trim_end().len());
+                    }
+                    if !said.is_empty() && !said.ends_with(SENTENCE_ENDS) {
+                        said.extend(ends);
+                    }
+                }
+            }
+        }
+        if said.contains(char::is_alphanumeric) {
+            kept.push_str(&said);
+        }
+        kept.push('\n');
+    }
+    let spoken = sentences(&kept);
+    let spoken = within(&spoken, bytes_max);
+    assert!(spoken.len() <= bytes_max);
+    assert!(!spoken.contains("://"), "{spoken:?} says no link");
+    spoken.to_owned()
+}
+
+fn unlinked(line: &str) -> String {
+    let mut kept = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find("](") else {
+            break;
+        };
+        let text = &after[..close];
+        if text.contains(['[', ']']) {
+            kept.push_str(&rest[..=open]);
+            rest = after;
+            continue;
+        }
+        let target = &after[close + 2..];
+        let Some(end) = target.find(')') else {
+            break;
+        };
+        kept.push_str(&rest[..open]);
+        kept.push_str(text);
+        rest = &target[end + 1..];
+    }
+    kept.push_str(rest);
+    kept
+}
+
+fn unspeakable(word: &str) -> Option<Vec<char>> {
+    let wrap = |c: char| WRAPS.contains(&c) || SENTENCE_ENDS.contains(&c);
+    let core = word.trim_matches(wrap);
+    let bare: String = word
+        .chars()
+        .filter(|c| !matches!(c, '*' | '`') && !drawn(*c))
+        .collect();
+    if !(bare.contains("://") || core.starts_with("www.") || long_id(core) || path(core)) {
+        return None;
+    }
+    let trailing = &word[word.trim_end_matches(wrap).len()..];
+    Some(
+        trailing
+            .chars()
+            .filter(|c| SENTENCE_ENDS.contains(c))
+            .collect(),
+    )
+}
+
+fn long_id(word: &str) -> bool {
+    let chars = word.chars().count();
+    let digits = word.chars().any(|c| c.is_ascii_digit());
+    let hex = word.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && word.chars().any(|c| c.is_ascii_alphabetic());
+    digits && ((hex && chars >= ID_CHARS_MIN) || chars >= LONG_WORD_CHARS_MIN)
+}
+
+fn path(word: &str) -> bool {
+    let named = word.contains(char::is_alphabetic);
+    let home = word.starts_with("~/");
+    let nested = word.matches('/').count() >= 2;
+    named && (home || nested)
+}
+
+fn within(spoken: &str, bytes_max: usize) -> &str {
+    if spoken.len() <= bytes_max {
+        return spoken;
+    }
+    let mut end = bytes_max;
+    while !spoken.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = &spoken[..end];
+    let sentence = cut.rfind(['.', '!', '?']).map_or(end, |at| at + 1);
+    cut[..sentence].trim_end()
+}
+
 pub struct Aloud {
     voiced: Voiced,
     queue: Queue,
@@ -1258,6 +1379,59 @@ mod tests {
             sentences("#255 is merged\n- the glob `*.rs` stays\n"),
             "#255 is merged. the glob *.rs stays."
         );
+    }
+
+    #[test]
+    fn talk_s_brief_is_heard_in_its_three_parts_without_links_or_long_ids() {
+        let brief = "## Done\n\
+                     - [#1154](https://github.com/o/lune/pull/1183) merged as f3ba9a55.\n\
+                     - Filed #1190: https://github.com/o/lune/issues/1190\n\n\
+                     ## Needs you\n\
+                     1. **elo #159** is paused: run `gh auth refresh -s workflow` \
+                     (flow 0c5a2f3b-1d2e-4f00-9a8b-7c6d5e4f3a21).\n\n\
+                     ## Next\n\
+                     - Start #1176 on agy, 40% of its quota left <https://x.y/z>.\n\
+                     - See /home/u/.local/state/lune/flows-run/1176.log\n";
+        assert_eq!(
+            heard(brief, 4096),
+            "Done. #1154 merged as. Filed #1190: Needs you. 1. elo #159 is paused: run gh auth \
+             refresh -s workflow. Next. Start #1176 on agy, 40% of its quota left. See."
+        );
+        assert_eq!(heard("https://x.y/z\n- (f3ba9a55)\n", 4096), "");
+        assert_eq!(
+            heard(
+                "Issue 1175 on 2026-12-13, branch issue-1175, [the PR](u).",
+                4096
+            ),
+            "Issue 1175 on 2026-12-13, branch issue-1175, the PR."
+        );
+        assert_eq!(
+            heard("[x] done, [y](http://y) too", 4096),
+            "[x] done, y too."
+        );
+        assert_eq!(
+            heard(
+                "Edit crates/lune/src/talk.rs (see ~/.config/lune) and/or lorenzolfm/lune.",
+                4096
+            ),
+            "Edit and/or lorenzolfm/lune."
+        );
+    }
+
+    #[test]
+    fn a_scheme_s_mark_alone_is_left_out_too() {
+        assert_eq!(
+            heard("The `://` part, (://) or **:**//, ends.", 4096),
+            "The part, or, ends."
+        );
+    }
+
+    #[test]
+    fn what_is_heard_ends_on_a_sentence_within_its_bytes() {
+        let long = "One sentence here. Another one there. A third.";
+        assert_eq!(heard(long, 40), "One sentence here. Another one there.");
+        assert_eq!(heard(long, 10), "One senten");
+        assert_eq!(heard("ééé", 3), "é");
     }
 
     #[cfg(feature = "voice")]

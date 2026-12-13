@@ -59,6 +59,7 @@ lune say --stop
 lune talk [--briefed]
 lune talk --open
 lune talk --new
+lune talk --answered
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -158,11 +159,15 @@ lune update [--mux]
   `--json` prints one object a line. It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
-  Code session and its folder; `--briefed` keeps now as the last brief, which
+  Code session, whether it speaks its answers, and its folder; `--briefed`
+  keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>
   "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
-  last, and closes the last one's view.
+  last, and closes the last one's view. `--answered` is Talk's Stop hook: it
+  reads the answer in the hook's JSON on stdin aloud, without links and long
+  ids, where **Talk** => "Speak answers" (`k s`) is on, and does nothing where
+  it is off. Don't run it yourself.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.

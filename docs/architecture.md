@@ -114,7 +114,10 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 reads about the `lune` commands.
 `skills/lune-talk/SKILL.md` is built into lune, which writes it, with the lune
 skill, into the Talk folder under its state directory (`talk.rs`), for the
-Claude Code session of the Talk view to load.
+Claude Code session of the Talk view to load. The folder's settings give that
+session a Stop hook, `lune talk --answered`, which hands each finished answer
+to luned as a saying (as `lune say` does) while the folder holds `speaks`; the
+lune that holds the voice reads it.
 
 ## Inside luned
 

@@ -433,6 +433,7 @@ actions! {
     ReviewsSection,
     TalkOpen,
     TalkNew,
+    TalkSpeaks,
     Quit,
     Search,
     NeedsYou,
@@ -1094,6 +1095,14 @@ impl Action {
                 'n',
                 "New",
                 &["talk", "fresh", "session", "restart", "summary", "chat"],
+            ),
+            Action::TalkSpeaks => sub(
+                Domain::Talk,
+                's',
+                "Speak answers",
+                &[
+                    "talk", "voice", "read", "aloud", "spoken", "say", "toggle", "quiet",
+                ],
             ),
             Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
             Action::Search => spec(

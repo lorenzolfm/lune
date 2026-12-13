@@ -1850,6 +1850,7 @@ impl Chain {
             | Offer::Dashboard(_)
             | Offer::Section(_)
             | Offer::Talk(_)
+            | Offer::TalkSpeaks
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -2212,6 +2213,7 @@ enum Offer<'t> {
     Dashboard(Option<WorktreeId>),
     Section(Showing),
     Talk(talk::Asked),
+    TalkSpeaks,
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2917,6 +2919,7 @@ impl Context {
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
+            Action::TalkSpeaks => Offer::TalkSpeaks,
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3523,6 +3526,7 @@ pub enum Done {
     },
     Section(Showing),
     Talk(talk::Asked),
+    TalkSpeaks,
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -4057,6 +4061,7 @@ impl InteractiveMenu {
             }),
             Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
+            Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
