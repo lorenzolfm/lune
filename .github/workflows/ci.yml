@@ -604,7 +604,11 @@ jobs:
           nix run .#dev.commands.lint -- --breaking
 
   tested:
-    if: ${{ !github.event.pull_request.head.repo.fork }}
+    needs: code
+    if: >-
+      ${{ !cancelled() && needs.code.result == 'success'
+      && fromJSON(needs.code.outputs.plan).kind == 'code'
+      && !github.event.pull_request.head.repo.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
