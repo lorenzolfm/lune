@@ -6234,10 +6234,23 @@ impl SidebarState {
                 .collect()
         };
         let on_machine = self.seen(on).map(of_seen).unwrap_or_default();
-        if !on_machine.is_empty() || *on == Machine::Local {
+        if *on == Machine::Local {
             return on_machine;
         }
-        self.seen(&Machine::Local).map(of_seen).unwrap_or_default()
+        let on_local = self.seen(&Machine::Local).map(of_seen).unwrap_or_default();
+        let live: Vec<Subscription> = agents::Harness::ALL
+            .into_iter()
+            .filter_map(|harness| {
+                let of_harness = |subscription: &&Subscription| subscription.harness() == harness;
+                on_machine
+                    .iter()
+                    .find(of_harness)
+                    .or_else(|| on_local.iter().find(of_harness))
+                    .cloned()
+            })
+            .collect();
+        assert!(live.len() <= agents::Harness::ALL.len());
+        live
     }
 
     fn lit_machine(&self) -> Option<Machine> {

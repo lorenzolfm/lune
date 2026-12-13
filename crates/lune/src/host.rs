@@ -17171,6 +17171,62 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_on_another_machine_shows_this_one_s_harnesses_it_does_not_run() {
+        use luned::api::{self, Harness};
+
+        let (mut app, _inbox, _state) = test_app(160, 12);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007),
+        };
+        let wall = now.system;
+        let windowed = |label: &str, used_permille| api::AgentTelemetry {
+            usage: Some(api::AgentUsage {
+                windows: vec![api::UsageWindow {
+                    label: label.to_owned(),
+                    used_permille,
+                    resets_at: Some((wall + Duration::from_mins(90)).into()),
+                }],
+                session_cost_micro_usd: None,
+            }),
+            ..api::AgentTelemetry::default()
+        };
+        let mut host = busy_host(1, "Work on status bar");
+        let mut far_agent = host.agents[0].clone();
+        far_agent.harness = Some(Harness::Codex.into());
+        far_agent.telemetry = Some(windowed("5h", 120));
+        let far = api::remote::Host {
+            agents: vec![far_agent],
+            ..api::remote::Host::default()
+        };
+        host.agents[0].telemetry = Some(windowed("7d", 640));
+        host.remotes.push(api::Remote {
+            destination: "box.example".to_owned(),
+            reached: Some(api::remote::Reached::Host(far)),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        let remote = Machine::Remote("box.example".parse().unwrap());
+        let shown: Vec<(agents::Harness, u16)> = app
+            .sidebar
+            .live_subscriptions(&remote, wall)
+            .iter()
+            .map(|subscription| {
+                let window = &subscription.windows()[0];
+                (subscription.harness(), window.used_permille.get())
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (agents::Harness::ClaudeCode, 640),
+                (agents::Harness::Codex, 120)
+            ],
+            "this machine's Claude is live, not frozen at what was last heard"
+        );
+    }
+
+    #[test]
     fn status_bar_keeps_a_subscription_heard_once_its_agents_have_gone() {
         use luned::api;
 

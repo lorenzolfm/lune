@@ -24,9 +24,14 @@ impl Subscription {
         Self::running(harness, telemetry::freshest_windows(usages), wall)
     }
 
-    #[must_use]
-    pub fn still_running(&self, wall: SystemTime) -> Option<Self> {
-        Self::running(self.harness, self.windows.clone(), wall)
+    fn still_running_dated(&self, wall: SystemTime) -> Option<Self> {
+        let dated = self
+            .windows
+            .iter()
+            .filter(|window| window.resets_at.is_some())
+            .cloned()
+            .collect();
+        Self::running(self.harness, dated, wall)
     }
 
     fn running(harness: Harness, mut windows: Vec<UsageWindow>, wall: SystemTime) -> Option<Self> {
@@ -76,7 +81,7 @@ impl Heard {
         self.subscriptions
             .iter()
             .find(|known| known.harness == harness)
-            .and_then(|known| known.still_running(wall))
+            .and_then(|known| known.still_running_dated(wall))
     }
 }
 
@@ -146,5 +151,28 @@ mod tests {
         assert_eq!(heard.running(Harness::Antigravity, wall), None);
         let after = wall + Duration::from_mins(30);
         assert_eq!(heard.running(Harness::ClaudeCode, after), None);
+    }
+
+    #[test]
+    fn a_window_with_no_reset_is_not_kept_once_its_agents_have_gone() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let soon = Some(wall + Duration::from_mins(30));
+        let mixed =
+            AgentUsage::new(vec![window("5h", 100, None), window("7d", 300, soon)], None).unwrap();
+        let undated = AgentUsage::new(vec![window("5h", 900, None)], None).unwrap();
+
+        let mut heard = Heard::default();
+        heard.hear([
+            Subscription::of_agents(Harness::Antigravity, [&mixed], wall).unwrap(),
+            Subscription::of_agents(Harness::Codex, [&undated], wall).unwrap(),
+        ]);
+
+        let kept = heard.running(Harness::Antigravity, wall).unwrap();
+        assert_eq!(kept.windows(), [window("7d", 300, soon)]);
+        assert_eq!(
+            heard.running(Harness::Codex, wall),
+            None,
+            "a window that never resets would otherwise stay on the bar for good"
+        );
     }
 }
