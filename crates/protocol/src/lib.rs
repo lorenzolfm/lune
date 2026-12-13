@@ -10,6 +10,7 @@ pub mod forwards;
 pub mod git;
 pub mod github;
 pub mod grapheme;
+pub mod level;
 pub mod linear;
 pub mod machine;
 pub mod made;
@@ -31,6 +32,8 @@ pub mod watch;
 #[cfg(any(test, feature = "wire-fuzz"))]
 pub mod wire_fuzz;
 pub mod work;
+
+pub use level::{PROTOCOL, PROTOCOL_MIN};
 
 pub const TAILNET_PORT: u16 = 7473;
 

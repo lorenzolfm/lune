@@ -40,10 +40,29 @@ the root of the repository.
   verbs. It watches the luned of each machine named in it, and shows them as
   one inbox and one tree.
 
+### Builds that differ
+
+lune, luned, lune-mux and the luned of another machine may each run another
+build. Each says its build and two protocol levels in `Info`: `PROTOCOL`, its
+own, and `PROTOCOL_MIN`, the oldest it talks to
+(`protocol/src/level.rs`). Two peers talk when each one's level is at least
+the other's `PROTOCOL_MIN`; a build from before levels says none and is too
+old for any. An incompatible peer is refused with both builds, both levels and
+what to update. lune replaces luned, and luned replaces lune-mux, only when it
+is too old to talk with, never because its build differs.
+
+Adding fields or RPCs raises nothing: protobuf and `buf breaking` keep them
+compatible. A change `buf breaking` rejects, or one that changes what a field
+means, raises `PROTOCOL`, and `PROTOCOL_MIN` too when older builds can't
+follow it; `dev lint --breaking` fails on a break that leaves `PROTOCOL_MIN`
+where it was. A call an older peer lacks answers `Unimplemented`, which the
+client turns into "luned on this machine is older and can't do X yet: update
+it" (`luned/src/client.rs`, `Older`).
+
 ### Who starts whom
 
 - `lune` finds luned's socket, asks its `Info`, and starts `luned --detached`
-  when none holds the lock, or ends an older build for its own
+  when none holds the lock, or ends one too old to talk with for its own
   (`lune/src/daemon.rs`). `start`, `watch` and `bridge` start luned when needed;
   the other subcommands only reach a running one, with `info`, `agents` and
   `say` exiting 5 when none runs.

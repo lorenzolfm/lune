@@ -10,6 +10,7 @@ use clap::Subcommand;
 use lune_domain::mux::TerminalKey;
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::PullPage;
+use lune_protocol::level::{Levels, Speaks};
 use lune_protocol::unread::Unread;
 use lune_protocol::watch::HostVersion;
 use luned::api::projects::Held;
@@ -40,8 +41,9 @@ use crate::terminate;
 #[derive(Subcommand)]
 pub enum Command {
     #[command(
-        about = "Say which luned runs, and for how long it has, and whether it is another build \
-                 than this lune. Where none runs, it says so and exits 5"
+        about = "Say which luned, lune-mux and lune run, each one's build and protocol level, \
+                 and whether luned is too old or too new for this lune. Where no luned runs, it \
+                 says so and exits 5"
     )]
     Info,
     #[command(
@@ -65,8 +67,9 @@ pub enum Command {
     },
     #[command(
         about = "Wait for the host to change, and write it out as the protocol encodes it, for a \
-                 program to read. luned is started where none runs, and again where an older \
-                 one does. A luned of another build that it does not replace is refused"
+                 program to read. luned is started where none runs, and again where one too old \
+                 for this lune does. A luned this lune cannot talk with, and does not replace, \
+                 is refused"
     )]
     Watch {
         #[arg(
@@ -94,8 +97,9 @@ pub enum Command {
         hide = true,
         about = "Hand on what comes on stdin to luned's socket, and what comes on the socket to \
                  stdout, until either end hangs up, for a client on another host to ask it \
-                 through ssh. luned is started where none runs, and again where an older one \
-                 does, a luned of another build that it does not replace is refused, and once \
+                 through ssh. luned is started where none runs, and again where one too old for \
+                 this lune does, a luned it cannot talk with and does not replace is refused, \
+                 and once \
                  it answers, `luned` and a newline go to stdout before anything it says"
     )]
     Bridge,
@@ -814,16 +818,28 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
     let build = release::spelled(&info.version, info.built);
     let pid = PeerPid::new(info.pid);
     let pid_said = pid.map_or_default(|pid| format!(" (pid {pid})"));
+    let speaks = Speaks::said(info.protocol, info.protocol_min);
     match started.and_then(|at| at.elapsed().ok()) {
-        Some(up) => println!("luned {build}{pid_said}, up {}", span(up.as_secs())),
-        None => println!("luned {build}{pid_said}"),
+        Some(up) => println!(
+            "luned {build}{pid_said}, up {}, {speaks}",
+            span(up.as_secs())
+        ),
+        None => println!("luned {build}{pid_said}, {speaks}"),
     }
-    if let release::Of::Other(other) = release::of(&info.version, info.built) {
-        eprintln!("lune: {}", daemon::unmatched(&other, pid));
+    if let Some(mux) = &info.mux {
+        let build = release::spelled(&mux.version, mux.built);
+        let speaks = Speaks::said(mux.protocol, mux.protocol_min);
+        println!("lune-mux {build} (pid {}), {speaks}", mux.pid);
+    }
+    println!("lune {}, {}", release::said(), Levels::OWN);
+    if let release::Of::Incompatible(build) =
+        release::of(&info.version, info.built, info.protocol, info.protocol_min)
+    {
+        eprintln!("lune: {}", luned::Incompatible::of(build, pid));
     }
     match daemon::builds(folder).await {
         Ok(Some(said)) => {
-            for line in behind(&said) {
+            for line in behind(&said, info.mux.is_none()) {
                 println!("{line}");
             }
         }
@@ -833,13 +849,13 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn behind(said: &luned::api::BuildsResponse) -> Vec<String> {
+fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {
     use crate::update::{Builds, Program};
 
     let builds = Builds::of_api(said, None);
     let mut lines = Vec::new();
     let mux = builds.of(Program::Mux);
-    if let Some(build) = mux.build {
+    if mux_unsaid && let Some(build) = mux.build {
         let pid = mux.pid.map_or_default(|pid| format!(" (pid {pid})"));
         lines.push(format!("lune-mux {build}{pid}"));
     }

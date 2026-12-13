@@ -605,7 +605,7 @@ fn lune_watch_starts_a_daemon_of_its_version_in_the_place_of_an_older_one() {
         real.display()
     );
     assert!(
-        said.contains(&format!("luned {OLDER} (pid {})", older.pid())),
+        said.contains(&format!("luned {OLDER} (pid {}; ", older.pid())),
         "{said}"
     );
     assert!(said.contains(&kept), "{said}");
@@ -625,16 +625,13 @@ fn lune_watch_starts_a_daemon_of_its_version_in_the_place_of_an_older_one() {
 }
 
 #[test]
-fn lune_watch_goes_by_the_stamp_of_a_daemon_of_its_release() {
+fn lune_watch_replaces_a_daemon_of_no_level_only_with_a_newer_stamp() {
     let stamped = |built| release::spelled(release::VERSION, Some(built));
 
     let later = Host::new();
     let mut after = stand_in(&later, &stamped(u64::MAX), None);
     let said = refused(&later, Path::new(LUNE.as_str()));
-    assert!(
-        said.contains(&format!("is newer than this lune, {}", release::said())),
-        "{said}"
-    );
+    assert!(said.contains("no newer, so lune leaves it be"), "{said}");
     assert_eq!(after.exit_status(), None);
 
     let host = Host::new();
@@ -697,39 +694,69 @@ fn lunes_that_find_an_older_daemon_at_once_reach_the_one_in_its_place() {
 }
 
 #[test]
-fn lune_watch_refuses_a_daemon_newer_than_it_and_leaves_it_be() {
+fn lune_watch_refuses_a_daemon_of_a_newer_protocol_and_leaves_it_be() {
     let host = Host::new();
-    let mut newer = stand_in(&host, NEWER, None);
+    let mut newer = stand_in(&host, &ahead(NEWER), None);
     let said = refused(&host, Path::new(LUNE.as_str()));
-    let (pid, own) = (newer.pid(), release::said());
-    let both = format!("luned {NEWER} (pid {pid}) is newer than this lune, {own}");
+    let pid = newer.pid();
+    let next = lune_protocol::PROTOCOL + 1;
+    let both = format!(
+        "luned {NEWER} (pid {pid}; protocol {next}, talks to {next} and up) can't talk with this {}: \
+         update this lune",
+        release::own_named("lune")
+    );
     assert!(said.contains(&both), "{said}");
     assert!(said.contains(&format!("`kill {pid}`")), "{said}");
     assert_eq!(newer.exit_status(), None);
 }
 
 #[test]
-fn the_cli_asks_no_daemon_of_another_build_and_info_says_it_is_one() {
-    for version in [OLDER, NEWER] {
+fn the_cli_asks_no_incompatible_daemon_and_info_says_it_is_one() {
+    for says in [OLDER.to_owned(), ahead(NEWER)] {
         let host = Host::new();
-        let mut other = stand_in(&host, version, None);
+        let mut other = stand_in(&host, &says, None);
+        let build = says.split('/').next().unwrap();
         let output = answered(host.vars().command(&LUNE).arg("agents"));
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{said}");
-        let theirs = format!("luned {version} (pid {})", other.pid());
+        let theirs = format!("luned {build} (pid {}", other.pid());
         assert!(said.contains(&theirs), "{said}");
-        assert!(said.contains(release::said()), "{said}");
+        assert!(said.contains(&release::own_named("lune")), "{said}");
 
         let output = answered(host.vars().command(&LUNE).arg("info"));
         let out = String::from_utf8_lossy(&output.stdout);
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{said}");
-        assert!(out.starts_with(&theirs), "{out}");
+        assert!(out.starts_with(&format!("{theirs}), ")), "{out}");
         assert!(
-            said.contains(&theirs) && said.contains(release::said()),
+            said.contains(&theirs) && said.contains(&release::own_named("lune")),
             "{said}"
         );
         assert_eq!(other.exit_status(), None);
+    }
+}
+
+#[test]
+fn lune_works_with_a_daemon_of_another_build_at_a_compatible_level() {
+    for build in [OLDER, NEWER] {
+        let host = Host::new();
+        let mut other = stand_in(&host, &compatible(build), None);
+        let output = answered(host.vars().command(&LUNE).arg("agents"));
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{build}: {said}");
+
+        assert_eq!(pid(&watch(&host, Path::new(LUNE.as_str()))), other.pid());
+
+        let output = answered(host.vars().command(&LUNE).arg("info"));
+        let out = String::from_utf8_lossy(&output.stdout);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        assert!(said.is_empty(), "{build}: {said}");
+        let levels = lune_protocol::level::Levels::OWN;
+        let luned = format!("luned {build} (pid {}), {levels}\n", other.pid());
+        let lune = format!("lune {}, {levels}\n", release::said());
+        assert_eq!(out, format!("{luned}{lune}"));
+        assert_eq!(other.exit_status(), None, "lune leaves {build} running");
     }
 }
 
@@ -790,7 +817,7 @@ fn stand_in_luned() {
     let Some(folder) = env::var_os(STAND_IN) else {
         return;
     };
-    let (version, built) = build_of(env::var(STAND_IN_VERSION).unwrap());
+    let says = says(&env::var(STAND_IN_VERSION).unwrap());
     let pid = env::var(STAND_IN_PID).map_or(std::process::id(), |pid| pid.parse().unwrap());
     let claim = Claim::take(Path::new(&folder)).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -800,22 +827,55 @@ fn stand_in_luned() {
     runtime.block_on(async {
         let listener = tokio::net::UnixListener::bind(claim.socket()).unwrap();
         tonic::transport::Server::builder()
-            .add_service(DaemonServer::new(StandIn {
-                version,
-                built,
-                pid,
-            }))
+            .add_service(DaemonServer::new(StandIn { says, pid }))
             .serve_with_incoming(UnixListenerStream::new(listener))
             .await
             .unwrap();
     });
 }
 
-pub fn build_of(said: String) -> (String, Option<u64>) {
-    match said.split_once('+') {
-        Some((version, built)) => (version.to_owned(), Some(built.parse().unwrap())),
+#[derive(Clone)]
+pub struct Says {
+    pub version: String,
+    pub built: Option<u64>,
+    pub protocol: Option<u32>,
+    pub protocol_min: Option<u32>,
+}
+
+pub fn says(said: &str) -> Says {
+    let (spelled, levels) = match said.split_once('/') {
+        Some((spelled, levels)) => {
+            let (level, min) = levels.split_once('/').unwrap();
+            (
+                spelled,
+                Some((level.parse().unwrap(), min.parse().unwrap())),
+            )
+        }
         None => (said, None),
+    };
+    let (version, built) = match spelled.split_once('+') {
+        Some((version, stamp)) => (version.to_owned(), Some(stamp.parse().unwrap())),
+        None => (spelled.to_owned(), None),
+    };
+    Says {
+        version,
+        built,
+        protocol: levels.map(|(level, _)| level),
+        protocol_min: levels.map(|(_, min)| min),
     }
+}
+
+pub fn at_levels(build: &str, level: u32, min: u32) -> String {
+    format!("{build}/{level}/{min}")
+}
+
+pub fn ahead(build: &str) -> String {
+    let next = lune_protocol::PROTOCOL + 1;
+    at_levels(build, next, next)
+}
+
+pub fn compatible(build: &str) -> String {
+    at_levels(build, lune_protocol::PROTOCOL, lune_protocol::PROTOCOL_MIN)
 }
 
 pub fn bridged_stand_in(version: &str) -> String {
@@ -835,7 +895,7 @@ fn stand_in_bridged_luned() {
     let Ok(said) = env::var(STAND_IN_BRIDGED) else {
         return;
     };
-    let (version, built) = build_of(said);
+    let says = says(&said);
     let mut out = OpenOptions::new().write(true).open(BRIDGED_FD).unwrap();
     out.write_all(luned::BRIDGED).unwrap();
     let (served, relayed) = UnixStream::pair().unwrap();
@@ -854,11 +914,7 @@ fn stand_in_bridged_luned() {
     runtime.block_on(async {
         let served = tokio::net::UnixStream::from_std(served).unwrap();
         let pid = std::process::id();
-        let stand_in = StandIn {
-            version,
-            built,
-            pid,
-        };
+        let stand_in = StandIn { says, pid };
         tonic::transport::Server::builder()
             .add_service(DaemonServer::new(stand_in))
             .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(served)).chain(pending()))
@@ -877,19 +933,25 @@ fn relay(from: &mut impl Read, to: &mut impl Write) {
 }
 
 struct StandIn {
-    version: String,
-    built: Option<u64>,
+    says: Says,
     pid: u32,
 }
 
 #[tonic::async_trait]
 impl Daemon for StandIn {
     async fn info(&self, _: Request<()>) -> Result<Response<InfoResponse>, Status> {
-        let (version, built, pid) = (self.version.clone(), self.built, self.pid);
+        let Says {
+            version,
+            built,
+            protocol,
+            protocol_min,
+        } = self.says.clone();
         let info = InfoResponse {
             version,
             built,
-            pid,
+            pid: self.pid,
+            protocol,
+            protocol_min,
             ..InfoResponse::default()
         };
         Ok(Response::new(info))

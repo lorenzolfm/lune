@@ -1,6 +1,9 @@
 use std::fmt;
 use std::sync::OnceLock;
 
+pub use crate::level::Side;
+use crate::level::{Fit, Levels, Speaks};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const _: () = assert!(
@@ -154,45 +157,93 @@ pub fn talks(one: Build, other: Build) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Of {
-    Own,
-    Other(Other),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Other {
+pub struct Peer {
     spelled: String,
     build: Option<Build>,
+    speaks: Speaks,
 }
 
-impl Other {
+impl Peer {
+    #[must_use]
+    pub fn said(version: &str, built: Option<u64>, level: Option<u32>, min: Option<u32>) -> Peer {
+        Peer {
+            spelled: spelled(version, built),
+            build: Build::of(version, built),
+            speaks: Speaks::said(level, min),
+        }
+    }
+
     #[must_use]
     pub fn build(&self) -> Option<Build> {
         self.build
     }
 
     #[must_use]
-    pub fn is_newer(&self) -> bool {
-        self.build.is_some_and(|build| build > own())
+    pub fn named(&self, name: &str, pid: Option<impl fmt::Display>) -> String {
+        let pid = pid.map_or_default(|pid| format!("pid {pid}; "));
+        format!("{name} {self} ({pid}{})", self.speaks)
     }
 }
 
-impl fmt::Display for Other {
+impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.spelled)
     }
 }
 
-#[must_use]
-pub fn of(version: &str, built: Option<u64>) -> Of {
-    let theirs = Build::of(version, built);
-    if theirs == Some(own()) {
-        return Of::Own;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incompatible {
+    peer: Peer,
+    side: Side,
+}
+
+impl Incompatible {
+    #[must_use]
+    pub fn peer(&self) -> &Peer {
+        &self.peer
     }
-    Of::Other(Other {
-        spelled: spelled(version, built),
-        build: theirs,
-    })
+
+    #[must_use]
+    pub fn side(&self) -> Side {
+        self.side
+    }
+
+    #[must_use]
+    pub fn said(&self, name: &str, pid: Option<impl fmt::Display>, own: &str) -> String {
+        format!(
+            "{} can't talk with this {}",
+            self.peer.named(name, pid),
+            own_named(own)
+        )
+    }
+
+    #[must_use]
+    pub fn update(&self, name: &str, own: &str) -> String {
+        match self.side {
+            Side::Behind => format!("update {name}"),
+            Side::Ahead => format!("update this {own}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Of {
+    Compatible(Peer),
+    Incompatible(Incompatible),
+}
+
+#[must_use]
+pub fn of(version: &str, built: Option<u64>, level: Option<u32>, min: Option<u32>) -> Of {
+    let peer = Peer::said(version, built, level, min);
+    match peer.speaks.fit() {
+        Fit::Compatible => Of::Compatible(peer),
+        Fit::Incompatible(side) => Of::Incompatible(Incompatible { peer, side }),
+    }
+}
+
+#[must_use]
+pub fn own_named(name: &str) -> String {
+    format!("{name} {} ({})", said(), Levels::OWN)
 }
 
 #[must_use]
@@ -206,6 +257,7 @@ pub fn spelled(version: &str, built: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{PROTOCOL, PROTOCOL_MIN};
 
     #[test]
     fn a_build_reads_back_as_it_is_spelled() {
@@ -224,23 +276,54 @@ mod tests {
     }
 
     #[test]
-    fn only_this_build_is_own_and_another_says_how_it_is_spelled() {
+    fn another_build_at_a_compatible_level_is_compatible_and_says_how_it_is_spelled() {
         crate::stamp!();
-        assert_eq!(of(VERSION, built()), Of::Own);
-        let other = |version, built| match of(version, built) {
-            Of::Other(other) => other,
-            Of::Own => panic!(
-                "{} is another build than {}",
-                spelled(version, built),
-                said()
-            ),
+        let (level, min) = (Some(PROTOCOL), Some(PROTOCOL_MIN));
+        let Of::Compatible(own) = of(VERSION, built(), level, min) else {
+            panic!("this build is compatible with itself");
         };
+        assert_eq!(own.build(), Some(super::own()));
         let theirs = Some(built().map_or(0, |built| built + 1));
-        assert_eq!(other(VERSION, theirs).to_string(), spelled(VERSION, theirs));
-        let unread = other("0.3.0-rc.1", built());
-        assert_eq!((unread.build(), unread.is_newer()), (None, false));
-        assert!(other("999.0.0", built()).is_newer());
-        assert!(!other("0.0.0", built()).is_newer());
+        let Of::Compatible(other) = of("99.0.0", theirs, level, min) else {
+            panic!("another build at this level is compatible");
+        };
+        assert_ne!(other.build(), Some(super::own()));
+        assert_eq!(other.to_string(), spelled("99.0.0", theirs));
+        let unread = Peer::said("0.3.0-rc.1", built(), level, min);
+        assert_eq!(unread.build(), None);
+    }
+
+    #[test]
+    fn an_incompatible_peer_names_both_builds_and_levels_and_what_to_update() {
+        crate::stamp!();
+        let incompatible = |level, min| match of("99.0.0", None, level, min) {
+            Of::Incompatible(incompatible) => incompatible,
+            Of::Compatible(peer) => panic!("{peer} is incompatible"),
+        };
+        let ahead = incompatible(Some(PROTOCOL + 1), Some(PROTOCOL + 1));
+        assert_eq!(ahead.side(), Side::Ahead);
+        let next = PROTOCOL + 1;
+        assert_eq!(
+            ahead.said("luned", Some(7), "lune"),
+            format!(
+                "luned 99.0.0 (pid 7; protocol {next}, talks to {next} and up) can't talk with \
+                 this lune {} (protocol {PROTOCOL}, talks to {PROTOCOL_MIN} and up)",
+                said()
+            )
+        );
+        assert_eq!(ahead.update("luned", "lune"), "update this lune");
+        let unsaid = incompatible(None, None);
+        assert_eq!(unsaid.side(), Side::Behind);
+        assert_eq!(unsaid.update("luned", "lune"), "update luned");
+        let said = unsaid.said("luned", None::<u32>, "lune");
+        assert!(
+            said.starts_with("luned 99.0.0 (no protocol level, as builds before levels) can't"),
+            "{said}"
+        );
+        assert_eq!(
+            incompatible(Some(PROTOCOL_MIN - 1), Some(0)).side(),
+            Side::Behind
+        );
     }
 
     #[test]
@@ -259,6 +342,8 @@ mod tests {
             }
             bytes::encode(5, &b"/home/you/.claude".to_vec(), &mut said);
             uint64::encode(6, &1_793_301_121, &mut said);
+            uint32::encode(8, &3, &mut said);
+            uint32::encode(9, &2, &mut said);
             said
         };
         let info = InfoResponse {
@@ -268,6 +353,9 @@ mod tests {
             claude_folder: Some(b"/home/you/.claude".to_vec()),
             built: Some(1_793_301_121),
             agy_folder: None,
+            protocol: Some(3),
+            protocol_min: Some(2),
+            mux: None,
         };
         assert_eq!(
             info.encode_to_vec(),

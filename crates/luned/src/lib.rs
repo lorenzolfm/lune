@@ -75,8 +75,8 @@ pub use agy::folder as agy_folder;
 pub use answers::ANSWER_BYTES_MAX;
 pub use claude::{TORN, folder as claude_folder};
 pub use client::{
-    ANSWER, ASKED_MAX, Answer, BRIDGED, Daemon, HELD_MAX, Held, LocalWatch, PeerPid, REACH,
-    Reached, RoundTrip, Shared, Unasked, Unbridged, Unmatched, Unreached, Unsent, WatchError,
+    ANSWER, ASKED_MAX, Answer, BRIDGED, Daemon, HELD_MAX, Held, Incompatible, LocalWatch, PeerPid,
+    REACH, Reached, RoundTrip, Shared, Unasked, Unbridged, Unreached, Unsent, WatchError,
     WatchedHost, Watching, connect, info_of_any_build, kept, listening, reach, stream, through,
     unanswered,
 };

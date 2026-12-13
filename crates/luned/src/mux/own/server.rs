@@ -34,7 +34,7 @@ use super::api::{self, mux_client::MuxClient};
 use super::frames::{RowsRead, colours, size_heard};
 use super::in_no_terminal;
 use crate::changes::Unchanged;
-use crate::client::Within;
+use crate::client::{Older, Within};
 use crate::mux::{Failure, Runs};
 use crate::process::{self, AgentPid, Exit, ReadyLine, ReadyPrefix};
 use crate::watch::{FolderNames, FolderWatch};
@@ -125,7 +125,13 @@ pub(super) static RELAYED: Semaphore = Semaphore::const_new(RELAYED_MAX);
 
 static KEPT: Mutex<BTreeMap<PathBuf, Matched>> = Mutex::new(BTreeMap::new());
 
-static MATCHED: AtomicI32 = AtomicI32::new(0);
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct Running {
+    said: api::InfoResponse,
+    pid: Pid,
+}
 
 static STARTED: AtomicI32 = AtomicI32::new(0);
 
@@ -175,10 +181,18 @@ pub async fn update(installed: &Path, build: release::Build) -> Result<Updated, 
             ));
             return Ok(Updated::NoneRan);
         }
-        Reached::Matched(matched) => (matched.pid, Some(release::own())),
-        Reached::Unmatched(unmatched) => (
-            unmatched.pid,
-            unmatched.build.as_ref().and_then(release::Other::build),
+        Reached::Matched(matched) => (
+            matched.pid,
+            ran()
+                .filter(|ran| ran.pid == matched.pid)
+                .and_then(|ran| ran.build),
+        ),
+        Reached::Incompatible(incompatible) => (
+            incompatible.pid,
+            incompatible
+                .build
+                .as_ref()
+                .and_then(|build| build.peer().build()),
         ),
     };
     if from == Some(build) {
@@ -199,47 +213,46 @@ pub async fn update(installed: &Path, build: release::Build) -> Result<Updated, 
     Ok(Updated::Stopped { pid, from })
 }
 
-pub(super) struct Unmatched {
+pub(super) struct Incompatible {
     pid: Option<Pid>,
-    build: Option<release::Other>,
+    build: Option<release::Incompatible>,
 }
 
-impl Unmatched {
-    fn is_newer(&self) -> bool {
-        self.build.as_ref().is_some_and(release::Other::is_newer)
+impl Incompatible {
+    fn is_ahead(&self) -> bool {
+        self.build
+            .as_ref()
+            .is_some_and(|build| build.side() == release::Side::Ahead)
     }
 
     fn left_be(&self) -> String {
         let end = |pid| format!("end it (`kill {pid}`)");
         let end = self.pid.map_or_else(|| "end it".to_owned(), end);
         format!(
-            "{self}, so luned leaves it be: open a lune of its build, or {end} for this \
-             luned to start its own, which ends what its terminals run"
+            "{self}, so luned leaves it be: update this luned, or {end} for this luned to start \
+             its own, which ends what its terminals run"
         )
     }
 }
 
-impl fmt::Display for Unmatched {
+impl fmt::Display for Incompatible {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let pid = self.pid.map_or_default(|pid| format!(" (pid {pid})"));
-        let own = release::said();
-        match &self.build {
-            Some(build) if build.is_newer() => {
-                write!(f, "lune-mux {build}{pid} is newer than {own}")
-            }
-            Some(build) => write!(f, "lune-mux {build}{pid} is another build than {own}"),
-            None => write!(
-                f,
-                "lune-mux{pid} says no build, as one older than {own} does"
-            ),
+        if let Some(build) = &self.build {
+            return f.write_str(&build.said(PROGRAM, self.pid, "luned"));
         }
+        let pid = self.pid.map_or_default(|pid| format!(" (pid {pid})"));
+        write!(
+            f,
+            "lune-mux{pid} says no build, as one older than {} does",
+            release::said()
+        )
     }
 }
 
 pub(super) enum Reached {
     Unreached,
     Matched(Matched),
-    Unmatched(Unmatched),
+    Incompatible(Incompatible),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,7 +315,7 @@ pub(super) struct Matched {
 impl Matched {
     pub(super) fn streams(self, room: Room) -> Streams {
         Streams {
-            client: MuxClient::new(self.channel)
+            client: MuxClient::new(Older::new(self.channel, PROGRAM))
                 .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX),
             room,
         }
@@ -462,7 +475,7 @@ impl Drop for Tracked {
 }
 
 pub(super) struct Streams {
-    client: MuxClient<Channel>,
+    client: MuxClient<Older<Channel>>,
     room: Room,
 }
 
@@ -484,7 +497,7 @@ impl Streams {
 }
 
 struct Server {
-    client: MuxClient<Within<Channel>>,
+    client: MuxClient<Older<Within<Channel>>>,
     gone: Gone,
     pid: Option<Pid>,
 }
@@ -493,9 +506,12 @@ impl Server {
     fn matched(matched: Matched) -> Server {
         let Matched { channel, gone, pid } = matched;
         Server {
-            client: MuxClient::new(Within::new(channel, ANSWER, |within| {
-                Status::deadline_exceeded(unanswered(within))
-            }))
+            client: MuxClient::new(Older::new(
+                Within::new(channel, ANSWER, |within| {
+                    Status::deadline_exceeded(unanswered(within))
+                }),
+                PROGRAM,
+            ))
             .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX),
             gone,
             pid,
@@ -510,7 +526,7 @@ impl Server {
         match reached_by(socket).await? {
             Reached::Matched(matched) => Ok(Some(Server::matched(matched))),
             Reached::Unreached => Ok(None),
-            Reached::Unmatched(unmatched) => Err(Failure::Own(unmatched.to_string())),
+            Reached::Incompatible(incompatible) => Err(Failure::Own(incompatible.to_string())),
         }
     }
 
@@ -522,8 +538,8 @@ impl Server {
         match reached_here().await? {
             Reached::Matched(matched) => Ok(Some(Server::matched(matched))),
             Reached::Unreached => Ok(None),
-            Reached::Unmatched(unmatched) => {
-                stop(&unmatched).await?;
+            Reached::Incompatible(incompatible) => {
+                stop(&incompatible).await?;
                 Ok(None)
             }
         }
@@ -535,7 +551,7 @@ impl Server {
 
     async fn asked<T, F>(
         &self,
-        asking: impl FnOnce(MuxClient<Within<Channel>>) -> F,
+        asking: impl FnOnce(MuxClient<Older<Within<Channel>>>) -> F,
     ) -> Result<T, Status>
     where
         F: Future<Output = Result<Response<T>, Status>>,
@@ -556,7 +572,10 @@ impl Server {
         Ok(Roomed { heard, _room: room })
     }
 
-    fn ask<T, F>(&self, asking: impl FnOnce(MuxClient<Within<Channel>>) -> F) -> Result<T, Status>
+    fn ask<T, F>(
+        &self,
+        asking: impl FnOnce(MuxClient<Older<Within<Channel>>>) -> F,
+    ) -> Result<T, Status>
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
@@ -619,8 +638,8 @@ fn watch_exit(pid: Pid) -> WatchedExit {
     }
 }
 
-fn stop_blocking(unmatched: &Unmatched) -> Result<(), Failure> {
-    tasks::shared().block_on(stop(unmatched))
+fn stop_blocking(incompatible: &Incompatible) -> Result<(), Failure> {
+    tasks::shared().block_on(stop(incompatible))
 }
 
 enum StopWait {
@@ -629,21 +648,22 @@ enum StopWait {
     Poll,
 }
 
-async fn stop(unmatched: &Unmatched) -> Result<(), Failure> {
-    let unstopped = |why: String| Failure::Own(format!("{unmatched}, and is not stopped: {why}"));
-    if let Some(pid) = unmatched.pid
+async fn stop(incompatible: &Incompatible) -> Result<(), Failure> {
+    let unstopped =
+        |why: String| Failure::Own(format!("{incompatible}, and is not stopped: {why}"));
+    if let Some(pid) = incompatible.pid
         && Pid::from_raw(STARTED.load(Ordering::Relaxed)) == Some(pid)
     {
         let from = program();
         let from = from.display();
         return Err(Failure::Own(format!(
-            "{unmatched}, though luned started it from {from}"
+            "{incompatible}, though luned started it from {from}"
         )));
     }
-    if unmatched.is_newer() {
-        return Err(Failure::Own(unmatched.left_be()));
+    if incompatible.is_ahead() {
+        return Err(Failure::Own(incompatible.left_be()));
     }
-    let pid = unmatched
+    let pid = incompatible
         .pid
         .ok_or_else(|| unstopped("the kernel names no pid for it".to_owned()))?;
     if pid == rustix::process::getpid() {
@@ -673,7 +693,7 @@ async fn stop(unmatched: &Unmatched) -> Result<(), Failure> {
             }
         }
     };
-    log::say(&format!("{unmatched}, and is stopped"));
+    log::say(&format!("{incompatible}, and is stopped"));
     let stopped = Instant::now();
     let deadline = stopped + STOPPING;
     let mut answered = "it neither answers nor goes".to_owned();
@@ -696,10 +716,10 @@ async fn stop(unmatched: &Unmatched) -> Result<(), Failure> {
         };
         let check_until = deadline.max(Instant::now() + CONNECT);
         match tokio::time::timeout_at(check_until.into(), connect(&socket)).await {
-            Ok(Ok(Reached::Unmatched(still))) if still.pid == unmatched.pid => {
+            Ok(Ok(Reached::Incompatible(still))) if still.pid == incompatible.pid => {
                 "it still answers".clone_into(&mut answered);
             }
-            Ok(Ok(Reached::Unreached | Reached::Matched(_) | Reached::Unmatched(_))) => {
+            Ok(Ok(Reached::Unreached | Reached::Matched(_) | Reached::Incompatible(_))) => {
                 return Ok(());
             }
             Ok(Err(error)) => answered = format!("its socket says {error}"),
@@ -716,7 +736,7 @@ async fn stop(unmatched: &Unmatched) -> Result<(), Failure> {
         }
     }
     let waited = stopped.elapsed().as_millis();
-    let runs = format!("{unmatched}, and {waited}ms after it was stopped {answered}");
+    let runs = format!("{incompatible}, and {waited}ms after it was stopped {answered}");
     Err(Failure::Own(runs))
 }
 
@@ -829,6 +849,41 @@ fn listened_in() -> Result<PathBuf, Failure> {
     folder::find().map_err(|unfound| Failure::Own(unfound.to_string()))
 }
 
+fn running_pid() -> Option<Pid> {
+    let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    running.as_ref().map(|running| running.pid)
+}
+
+#[must_use]
+pub fn running() -> Option<crate::api::RunningMux> {
+    let running = RUNNING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
+    rustix::process::test_kill_process(running.pid).ok()?;
+    let api::InfoResponse {
+        version,
+        built,
+        protocol,
+        protocol_min,
+    } = running.said;
+    Some(crate::api::RunningMux {
+        version,
+        built,
+        protocol,
+        protocol_min,
+        pid: running.pid.as_raw_pid().unsigned_abs(),
+    })
+}
+
+fn running_build(pid: Option<Pid>) -> Option<release::Build> {
+    let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    let running = running
+        .as_ref()
+        .filter(|running| Some(running.pid) == pid)?;
+    release::Build::of(&running.said.version, running.said.built)
+}
+
 pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
     let (first, pid) = match UnixStream::connect(socket).await {
         Ok(stream) => mine(stream)?,
@@ -862,10 +917,10 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
         }))
         .await
         .map_err(io::Error::other)?;
-    if pid.is_some() && Pid::from_raw(MATCHED.load(Ordering::Relaxed)) == pid {
+    if pid.is_some() && running_pid() == pid {
         heard_ran(Some(Ran {
             pid,
-            build: release::own_if_stamped(),
+            build: running_build(pid),
         }));
         return Ok(Reached::Matched(Matched { channel, gone, pid }));
     }
@@ -877,19 +932,26 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
     };
     let build = match asked.map_err(|_| late())? {
         Ok(info) => {
-            let api::InfoResponse { version, built } = info.into_inner();
-            match release::of(&version, built) {
-                release::Of::Own => {
+            let said = info.into_inner();
+            let api::InfoResponse {
+                version,
+                built,
+                protocol,
+                protocol_min,
+            } = &said;
+            match release::of(version, *built, *protocol, *protocol_min) {
+                release::Of::Compatible(peer) => {
                     if let Some(pid) = pid {
-                        MATCHED.store(pid.as_raw_pid(), Ordering::Relaxed);
+                        let running = Running { said, pid };
+                        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(running);
                     }
                     heard_ran(Some(Ran {
                         pid,
-                        build: release::own_if_stamped(),
+                        build: peer.build(),
                     }));
                     return Ok(Reached::Matched(Matched { channel, gone, pid }));
                 }
-                release::Of::Other(other) => Some(other),
+                release::Of::Incompatible(incompatible) => Some(incompatible),
             }
         }
         Err(status) if status.code() == Code::Unimplemented => None,
@@ -897,9 +959,9 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
     };
     heard_ran(Some(Ran {
         pid,
-        build: build.as_ref().and_then(release::Other::build),
+        build: build.as_ref().and_then(|build| build.peer().build()),
     }));
-    Ok(Reached::Unmatched(Unmatched { pid, build }))
+    Ok(Reached::Incompatible(Incompatible { pid, build }))
 }
 
 fn mine(stream: UnixStream) -> io::Result<(UnixStream, Option<Pid>)> {
@@ -956,8 +1018,8 @@ fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Followed {
     Unreached { at: Instant },
-    Unmatched,
-    Newer(String),
+    Incompatible,
+    Ahead(String),
     Emptied { since: Instant },
     Lost(String),
     LetGo,
@@ -999,12 +1061,12 @@ pub fn followed(
     let matched = match reached_here_blocking()? {
         Reached::Matched(matched) => matched,
         Reached::Unreached => return Ok(Followed::Unreached { at }),
-        Reached::Unmatched(unmatched) if unmatched.is_newer() => {
-            return Ok(Followed::Newer(unmatched.left_be()));
+        Reached::Incompatible(incompatible) if incompatible.is_ahead() => {
+            return Ok(Followed::Ahead(incompatible.left_be()));
         }
-        Reached::Unmatched(unmatched) => {
-            stop_blocking(&unmatched)?;
-            return Ok(Followed::Unmatched);
+        Reached::Incompatible(incompatible) => {
+            stop_blocking(&incompatible)?;
+            return Ok(Followed::Incompatible);
         }
     };
     let streams = matched.streams(Room::asked().map_err(|status| refused(&status))?);
@@ -1764,8 +1826,8 @@ async fn listened(
         match reached_here().await? {
             Reached::Matched(matched) => return Ok(Some(Server::matched(matched))),
             Reached::Unreached => {}
-            Reached::Unmatched(unmatched) => {
-                stop(&unmatched).await?;
+            Reached::Incompatible(incompatible) => {
+                stop(&incompatible).await?;
                 continue;
             }
         }
@@ -1929,10 +1991,22 @@ mod tests {
 
     use super::*;
 
+    fn runs_here() {
+        lune_protocol::stamp!();
+        let said = api::InfoResponse {
+            version: release::VERSION.to_owned(),
+            built: release::built(),
+            protocol: Some(lune_protocol::PROTOCOL),
+            protocol_min: Some(lune_protocol::PROTOCOL_MIN),
+        };
+        let pid = rustix::process::getpid();
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { said, pid });
+    }
+
     #[test]
     fn luned_refuses_to_stop_a_lune_mux_whose_socket_leads_back_to_it() {
         lune_protocol::stamp!();
-        let itself = Unmatched {
+        let itself = Incompatible {
             pid: Some(rustix::process::getpid()),
             build: None,
         };
@@ -1953,10 +2027,10 @@ mod tests {
         let socket = folder.path().join(SOCKET);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let matched = || match tasks.block_on(reached_at(&socket)) {
             Ok(Reached::Matched(matched)) => matched,
-            Ok(Reached::Unreached | Reached::Unmatched(_)) => panic!("lune-mux is not matched"),
+            Ok(Reached::Unreached | Reached::Incompatible(_)) => panic!("lune-mux is not matched"),
             Err(error) => panic!("lune-mux is not reached: {error}"),
         };
         let first = matched();
@@ -1978,7 +2052,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join(SOCKET);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let goes = {
             let socket = socket.clone();
             thread::spawn(move || {
@@ -2020,7 +2094,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join(SOCKET);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let Ok(Reached::Matched(matched)) = tasks.block_on(reached_at(&socket)) else {
             panic!("lune-mux is not matched");
         };
@@ -2056,7 +2130,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join(SOCKET);
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let Ok(Reached::Matched(matched)) = tasks.block_on(reached_at(&socket)) else {
             panic!("lune-mux is not matched");
         };

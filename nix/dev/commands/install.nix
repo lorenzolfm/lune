@@ -99,7 +99,7 @@ in
       case "$ran" in
         0)
           [ "$build" = "$built" ] || {
-            echo "dev install: luned $build (pid $pid) runs, not yours ($built), as a lune of another build started it; start yours, and it ends one older than it" >&2
+            echo "dev install: luned $build (pid $pid) runs, not yours ($built), as a lune of another build started it, and a lune keeps any luned it can talk with: close that lune and end it (kill $pid) for yours" >&2
             exit 1
           }
           echo "dev install: luned $build (pid $pid) runs, started by a lune that was open" >&2
