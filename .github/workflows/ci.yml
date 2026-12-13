@@ -102,7 +102,7 @@ jobs:
           non_docs=""
           if [[ -n $files ]]; then
             status=0
-            non_docs="$(grep -vxE '.*\.md' <<<"$files")" || status=$?
+            non_docs="$(grep -vxE '(.*\.md|site/.*)' <<<"$files")" || status=$?
             case "$status" in
               0 | 1) ;;
               *) exit "$status" ;;

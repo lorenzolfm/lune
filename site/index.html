@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lune — Worktree terminals and AI agents, always running</title>
+  <meta name="description" content="The terminals of a worktree beside a sidebar of every project, on this machine and on the others you watch, and what the agent in each terminal is doing.">
+  <meta name="theme-color" content="#1c1b29">
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Lune home">
+        <img class="brand-icon" src="assets/icon.svg" alt="" width="28" height="28">
+        <span class="brand-name">Lune</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#architecture">Architecture</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <section class="hero" id="install" aria-labelledby="hero-heading">
+      <h1 id="hero-heading">Worktree terminals and AI agents, always running.</h1>
+      <p class="hero-lead">
+        The terminals of a worktree beside a sidebar of every project, on this machine and on the others you watch, and what the agent in each terminal is doing.
+      </p>
+
+      <div class="install-actions">
+        <div class="install-bar">
+          <code id="install-cmd" class="install-cmd">nix profile add github:lorenzolfm/lune</code>
+          <button id="copy-btn" class="btn-primary" type="button" aria-label="Copy Nix install command">Copy</button>
+        </div>
+        <a class="link-readme" href="https://github.com/lorenzolfm/lune#readme" target="_blank" rel="noopener noreferrer">
+          Read README
+        </a>
+      </div>
+      <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+
+      <p class="hero-meta">
+        Builds with Nix on <code>x86_64-linux</code>, <code>aarch64-linux</code>, and <code>aarch64-darwin</code> &mdash; includes <code>lune</code>, <code>luned</code>, and <code>lune-mux</code>.
+      </p>
+    </section>
+
+    <section class="preview-section" aria-label="Lune terminal interface preview">
+      <div class="terminal-frame">
+        <div class="terminal-chrome" aria-hidden="true">
+          <div class="chrome-dots">
+            <span class="chrome-dot"></span>
+            <span class="chrome-dot"></span>
+            <span class="chrome-dot"></span>
+          </div>
+          <span class="chrome-title">lune &mdash; NIXOS</span>
+          <span class="chrome-spacer"></span>
+        </div>
+        <figure class="terminal-figure">
+          <img
+            src="assets/lune.png"
+            alt="Lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
+            width="1400"
+            height="760"
+            decoding="async"
+          >
+        </figure>
+      </div>
+    </section>
+
+    <section class="modes-section" aria-labelledby="modes-heading">
+      <h2 id="modes-heading" class="sr-only">Interaction modes</h2>
+      <div class="modes-card">
+        <div class="mode-tabs" role="tablist" aria-label="Lune input modes">
+          <button
+            class="mode-tab is-active"
+            id="tab-normal"
+            role="tab"
+            type="button"
+            aria-selected="true"
+            aria-controls="mode-panel"
+            tabindex="0"
+            data-mode="Normal"
+          >Normal</button>
+          <button
+            class="mode-tab"
+            id="tab-insert"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="mode-panel"
+            tabindex="-1"
+            data-mode="Insert"
+          >Insert</button>
+          <button
+            class="mode-tab"
+            id="tab-locked"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="mode-panel"
+            tabindex="-1"
+            data-mode="Locked"
+          >Locked</button>
+          <button
+            class="mode-tab"
+            id="tab-visual"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="mode-panel"
+            tabindex="-1"
+            data-mode="Visual"
+          >Visual</button>
+        </div>
+
+        <div id="mode-panel" class="mode-panel" role="tabpanel" aria-labelledby="tab-normal">
+          <p id="mode-description" class="mode-description">
+            Lune holds the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
+          </p>
+          <div id="mode-keys" class="mode-keys" aria-label="Keybindings for selected mode">
+            <kbd>Esc</kbd>
+            <kbd>Space</kbd>
+            <kbd>Super k</kbd>
+            <kbd>s</kbd>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="capabilities-section" id="architecture" aria-labelledby="capabilities-heading">
+      <h2 id="capabilities-heading" class="sr-only">Capabilities</h2>
+      <div class="capabilities-grid">
+        <article class="capability-card">
+          <h3>Worktree Sidebar, luned &amp; lune-mux</h3>
+          <p>
+            A persistent Rust daemon (<code>luned</code>) keeps projects, worktrees, and <code>lune-mux</code> terminals alive after you close <code>lune</code>. Each worktree holds shells, agents, and diff review views across tabs and split panes powered by <code>libghostty-vt</code>.
+          </p>
+        </article>
+
+        <article class="capability-card">
+          <h3>Multi-Agent Orchestration (claude, pi, agy, codex)</h3>
+          <p>
+            Run Claude Code, pi, Antigravity, or Codex side by side in isolated git worktrees. Lune tracks each agent's state in the sidebar, starts issue worktrees with <code>lune start</code>, and coordinates agent briefs with <code>lune ask</code>.
+          </p>
+        </article>
+
+        <article class="capability-card">
+          <h3>Menu Bar &amp; Waybar System Tray (lune tray)</h3>
+          <p>
+            Places a moon and waiting-agent count in the macOS menu bar or Linux StatusNotifierItem tray (such as Waybar). Click any worktree or view in the menu to raise its Ghostty window or open a new <code>lune</code> session.
+          </p>
+        </article>
+
+        <article class="capability-card">
+          <h3>Remote SSH &amp; iPhone over Tailscale</h3>
+          <p>
+            Watch <code>luned</code> on other machines over SSH alongside local projects in one unified sidebar. Connect from the companion iPhone app over Tailscale to monitor hosts, view terminals, and check on running agents.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>Lune &mdash; Open-source under the <a href="https://github.com/lorenzolfm/lune/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>.</p>
+      <nav class="site-nav" aria-label="Footer">
+        <a href="#architecture">Architecture</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
