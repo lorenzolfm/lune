@@ -1593,6 +1593,7 @@ impl Known {
                             worktree.id(),
                             crate::layouts::Rooted {
                                 dir,
+                                project: project.id(),
                                 revision: self.revision,
                             },
                         ));
@@ -1602,6 +1603,7 @@ impl Known {
                             worktree.id(),
                             crate::layouts::Rooted {
                                 dir,
+                                project: project.id(),
                                 revision: self.revision,
                             },
                         ));
@@ -1930,12 +1932,16 @@ impl Known {
         places
     }
 
-    fn worktree_dirs(&self) -> Option<BTreeMap<WorktreeId, Dir>> {
+    fn worktree_dirs(&self) -> Option<BTreeMap<WorktreeId, crate::layouts::Home>> {
         let projects = self.projects.as_ref().ok()?;
         let mut dirs = BTreeMap::new();
         for project in projects.all() {
-            for (folder, worktree) in project.placed() {
-                dirs.insert(worktree.id(), folder);
+            for (dir, worktree) in project.placed() {
+                let home = crate::layouts::Home {
+                    dir,
+                    project: project.id(),
+                };
+                dirs.insert(worktree.id(), home);
             }
         }
         Some(dirs)
@@ -3386,7 +3392,7 @@ mod tests {
             .try_iter()
             .filter_map(|command| match command {
                 crate::flows::Command::WorktreesKnown { dirs, revision } => {
-                    Some((revision, dirs.into_values().collect()))
+                    Some((revision, dirs.into_values().map(|home| home.dir).collect()))
                 }
                 _ => None,
             })

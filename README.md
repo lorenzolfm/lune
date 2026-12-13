@@ -62,7 +62,10 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
-  Flows run on `claude`, `pi` and `agy` (not `codex` yet).
+  Flows run on `claude`, `pi` and `agy` (not `codex` yet). `[running_flows]`
+  in `config.toml` caps how many run at once on the machine (`machine_max`)
+  and in one project (`project_max`); flows past a cap wait, `queued`, and
+  start oldest first as running ones end.
 - **Journal**: luned keeps one event per thing that matters, as flows starting,
   pausing and landing, pull requests opening, failing checks and merging,
   agents waiting on you and ending, and reviews and ACKs posted.

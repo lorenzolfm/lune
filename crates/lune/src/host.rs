@@ -2091,8 +2091,23 @@ impl Pacing {
     }
 }
 
+fn queued_note(flow: &luned::api::FlowSummary) -> Option<Said> {
+    if !matches!(
+        flow.status,
+        Some(luned::api::flow_summary::Status::Queued(()))
+    ) {
+        return None;
+    }
+    let waits = flow
+        .detail
+        .as_deref()
+        .unwrap_or("it starts once a running flow ends");
+    Some(Said::new(format!("flow queued, {waits}")).expect("a queued flow says so"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FlowState {
+    Queued,
     Running,
     WaitingInteractive,
     ConfirmMerge,
@@ -2108,6 +2123,7 @@ enum FlowState {
 impl FlowState {
     fn of(status: flows::FlowStatus, detail: Option<&str>) -> FlowState {
         match status {
+            flows::FlowStatus::Queued => FlowState::Queued,
             flows::FlowStatus::Running | flows::FlowStatus::StoppingForTakeOver => {
                 FlowState::Running
             }
@@ -4488,9 +4504,17 @@ impl Runner {
                 let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
                 start.send(&mut client, worktree, harness)
             });
-            if let Err(why) = result {
-                let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
-                events.deliver(Event::Notice(Level::Error, note));
+            match result {
+                Err(why) => {
+                    let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+                Ok(Some(flow)) => {
+                    if let Some(note) = queued_note(&flow) {
+                        events.deliver(Event::Notice(Level::Info, note));
+                    }
+                }
+                Ok(None) => {}
             }
         }));
     }
@@ -13433,6 +13457,7 @@ fn flow_transition(
             notice_dismissed: true,
             ..
         }
+        | flows::FlowStatus::Queued
         | flows::FlowStatus::Running
         | flows::FlowStatus::StoppingForTakeOver
         | flows::FlowStatus::WaitingInteractive => None,
@@ -17764,6 +17789,34 @@ mod tests {
 
         let control_label = summary(2, "\x07", None);
         assert!(take_over_notice(&control_label).is_err());
+    }
+
+    #[test]
+    fn a_flow_started_past_the_limit_says_it_is_queued_and_why() {
+        let started = |status| luned::api::FlowSummary {
+            worktree: 1,
+            flow_name: "default".to_owned(),
+            mode: luned::api::FlowMode::Unattended.into(),
+            harness: luned::api::Harness::ClaudeCode.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "review".to_owned(),
+            badge: "queued".to_owned(),
+            badge_kind: luned::api::FlowBadgeKind::Running.into(),
+            detail: Some(
+                "#2 in the queue: this machine runs 4 flows, at its limit of 4".to_owned(),
+            ),
+            status: Some(status),
+            ..luned::api::FlowSummary::default()
+        };
+        assert_eq!(
+            queued_note(&started(luned::api::flow_summary::Status::Queued(()))).as_deref(),
+            Some("flow queued, #2 in the queue: this machine runs 4 flows, at its limit of 4")
+        );
+        assert_eq!(
+            queued_note(&started(luned::api::flow_summary::Status::Running(()))),
+            None
+        );
     }
 
     #[test]

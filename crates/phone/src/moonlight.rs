@@ -47,6 +47,7 @@ pub fn moonlight() -> Moonlight {
 #[must_use]
 pub fn flow_hue(state: FlowState) -> Rgb {
     match state {
+        FlowState::Queued => FlowBadgeKind::Queued.hue().into(),
         FlowState::Running => FlowBadgeKind::Running.hue().into(),
         FlowState::WaitingInteractive => FlowBadgeKind::WaitingInteractive.hue().into(),
         FlowState::ConfirmMerge => FlowBadgeKind::ConfirmMerge.hue().into(),

@@ -6,10 +6,11 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
-    CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FlowPolicy,
-    FlowSpec, InteractiveLandPolicy, MergeMethod, REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills,
-    STAGE_SKILLS_MAX, STAGES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName,
-    StageKind, StageSpec, StepIdle, StepTimeout, default_skill_label,
+    CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
+    FlowPolicy, FlowSlots, FlowSpec, InteractiveLandPolicy, MergeMethod,
+    REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills, STAGE_SKILLS_MAX, STAGES_MAX,
+    STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName, StageKind, StageSpec, StepIdle,
+    StepTimeout, default_skill_label,
 };
 use serde::Deserialize;
 use toml::Value;
@@ -22,6 +23,8 @@ const FLOWS_TABLE_ENTRIES_MAX: usize = 256;
 
 const CONFIG_WARNINGS_MAX: usize = 64;
 
+const RUNNING_FLOWS_KEYS: [&str; 2] = ["machine_max", "project_max"];
+
 const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(FLOWS_DEFINED_MAX > 0);
 const _: () = assert!(FLOWS_TABLE_ENTRIES_MAX >= FLOWS_DEFINED_MAX);
@@ -30,6 +33,7 @@ const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFlows {
     pub specs: BTreeMap<String, FlowSpec>,
+    pub slots: FlowSlots,
     pub warnings: Vec<String>,
 }
 
@@ -39,6 +43,7 @@ impl Default for LoadedFlows {
         specs.insert(FLOW_NAME_DEFAULT.to_owned(), FlowSpec::default_spec());
         LoadedFlows {
             specs,
+            slots: FlowSlots::UNLIMITED,
             warnings: Vec::new(),
         }
     }
@@ -102,6 +107,12 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             return loaded;
         }
     };
+    if let Some(running) = table.get("running_flows") {
+        match parse_slots(running) {
+            Ok(slots) => loaded.slots = slots,
+            Err(why) => push_warning(&mut loaded.warnings, format!("[running_flows] {why}")),
+        }
+    }
     let Some(flows) = table.get("flows") else {
         return loaded;
     };
@@ -146,6 +157,28 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < CONFIG_WARNINGS_MAX {
         warnings.push(message);
     }
+}
+
+fn parse_slots(value: &Value) -> Result<FlowSlots, String> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| "must be a table".to_owned())?;
+    if let Some(unknown) = table
+        .keys()
+        .find(|key| !RUNNING_FLOWS_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!(
+            "has {unknown:?}, which is neither machine_max nor project_max"
+        ));
+    }
+    let read = |key: &str| {
+        let unset = u64::try_from(FLOWS_MAX).expect("usize fits u64");
+        let max = read_u64(table, key, unset)?;
+        usize::try_from(max).map_err(|_| format!("{key} {max} must be in 1..={FLOWS_MAX}"))
+    };
+    let machine = read("machine_max")?;
+    let project = read("project_max")?;
+    FlowSlots::of(machine, project)
 }
 
 fn parse_flow_spec(name: &str, value: &Value) -> Result<FlowSpec, String> {
@@ -439,6 +472,29 @@ interactive_land = "stop"
             fast.policy.interactive_land,
             InteractiveLandPolicy::StopReadyToMerge
         );
+    }
+
+    #[test]
+    fn running_flows_limit_the_machine_and_each_project_or_warn_and_keep_defaults() {
+        let loaded = parse_flows_toml("[running_flows]\nmachine_max = 6\nproject_max = 2\n");
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.slots, FlowSlots::of(6, 2).unwrap());
+
+        let machine_only = parse_flows_toml("[running_flows]\nmachine_max = 1\n");
+        assert_eq!(machine_only.slots, FlowSlots::of(1, FLOWS_MAX).unwrap());
+        assert_eq!(parse_flows_toml("").slots, FlowSlots::UNLIMITED);
+
+        for broken in [
+            "[running_flows]\nmachine_max = 0\n",
+            "[running_flows]\nproject_max = -1\n",
+            "[running_flows]\nmachines = 4\n",
+            "running_flows = 4\n",
+        ] {
+            let loaded = parse_flows_toml(broken);
+            assert_eq!(loaded.warnings.len(), 1, "{broken}: {:?}", loaded.warnings);
+            assert!(loaded.warnings[0].starts_with("[running_flows] "));
+            assert_eq!(loaded.slots, FlowSlots::UNLIMITED, "{broken}");
+        }
     }
 
     #[test]

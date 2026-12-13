@@ -455,6 +455,99 @@ fn head_oid(dir: &Path) -> String {
 }
 
 #[test]
+fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    crate::journal::origin_on_github(&up, &clone);
+    let main = clone.join("main");
+    git(&main, &["merge", "-q", "--ff-only", "origin/main"]);
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[running_flows]\nmachine_max = 1\n\n[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+    fake_claude(owned.host.bin());
+    let mut branches = Vec::new();
+    for (number, name) in [(1, "first"), (2, "second")] {
+        said(&lune(&owned.host, &main, &["start", name]));
+        let dir = clone.join(name);
+        fs::write(dir.join(format!("{name}.txt")), "changed\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", name]);
+        git(&dir, &["push", "-q", "-u", "origin", name]);
+        owned.host.gh.open(
+            name,
+            &json!({
+                "state": "OPEN",
+                "isDraft": false,
+                "url": format!("https://github.com/owner/repo/pull/{number}"),
+                "baseRefName": "main",
+                "headRefName": name,
+                "headRefOid": head_oid(&dir),
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [{
+                    "__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"
+                }]
+            }),
+        );
+        branches.push(dir);
+    }
+    let [first, second] = <[PathBuf; 2]>::try_from(branches).unwrap();
+    let start = [
+        "flow",
+        "start",
+        "--flow",
+        "land",
+        "--harness",
+        "claude",
+        "--interactive",
+    ];
+    let ready = |dir: &Path| {
+        eventually("the flow waits to be told to merge", || {
+            let out = said(&lune(&owned.host, dir, &["flow", "status"]));
+            out.contains("ready to merge").then_some(out)
+        })
+    };
+
+    said(&lune(&owned.host, &first, &start));
+    ready(&first);
+    let queued = said(&lune(&owned.host, &second, &start));
+    assert!(queued.contains("status: queued\n"), "{queued}");
+    assert!(
+        queued.contains("detail: #1 in the queue: this machine runs 1 flow, at its limit of 1\n"),
+        "{queued}"
+    );
+    assert!(queued.contains("controls: abort\n"), "{queued}");
+    let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
+    assert!(
+        listed.contains(&format!(
+            "{}  land (interactive)  queued\n",
+            second.display()
+        )),
+        "{listed}"
+    );
+
+    said(&lune(&owned.host, &first, &["flow", "abort"]));
+    ready(&second);
+    assert!(
+        logged(&owned.host).contains(&format!(
+            "flow {}: leaves the queue: a slot is free",
+            second.display()
+        )),
+        "{}",
+        logged(&owned.host)
+    );
+    said(&lune(&owned.host, &second, &["flow", "abort"]));
+}
+
+#[test]
 fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});

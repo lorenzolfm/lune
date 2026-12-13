@@ -6545,6 +6545,7 @@ impl SidebarState {
                         notice_dismissed: true,
                         ..
                     }
+                    | FlowStatus::Queued
                     | FlowStatus::Running
                     | FlowStatus::WaitingInteractive
                     | FlowStatus::StoppingForTakeOver
@@ -13712,6 +13713,7 @@ fn checkout_line(
 
 pub(crate) const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
     match kind {
+        FlowBadgeKind::Queued => ("◦ ", false),
         FlowBadgeKind::Running => ("▸ ", false),
         FlowBadgeKind::WaitingInteractive => ("◈ ", false),
         FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
@@ -13723,6 +13725,7 @@ pub(crate) const fn text_flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool)
 
 fn flow_glyph(kind: FlowBadgeKind, spinner_frame: SpinnerFrame) -> (String, Style, bool) {
     match kind {
+        FlowBadgeKind::Queued => ("◦".to_owned(), Style::new().fg(SECONDARY), false),
         FlowBadgeKind::Running => {
             let (glyph, style) = Mark::Busy.glyph(spinner_frame);
             (glyph, style, false)

@@ -1786,6 +1786,7 @@ message FlowSummary {
     google.protobuf.Empty ready_to_merge = 24;
     google.protobuf.Empty stopping_take_over = 27;
     google.protobuf.Empty reviewed = 28;
+    google.protobuf.Empty queued = 32;
   }
   optional FlowStepLimits step_limits = 25;
   bool stopping_for_take_over = 26;

@@ -1561,6 +1561,7 @@ mod tests {
                             lune_domain::projects::WorktreeId::of(7).unwrap(),
                             crate::layouts::Rooted {
                                 dir: core_work_dir.clone(),
+                                project: lune_domain::projects::ProjectId::of(1).unwrap(),
                                 revision: crate::projects::Revision::default(),
                             },
                         )));

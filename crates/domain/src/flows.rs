@@ -10,7 +10,7 @@ use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::FlowHarness;
-use crate::projects::{ViewId, WORKTREES_MAX, WorktreeId};
+use crate::projects::{ProjectId, ViewId, WORKTREES_MAX, WorktreeId};
 use crate::reviews::{FINDINGS_MAX, FindingId, ReviewArtifact, ReviewMode};
 
 pub const STAGES_MAX: usize = 16;
@@ -4499,6 +4499,9 @@ pub enum FlowDone {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum FlowPhase {
+    Queued {
+        order: u64,
+    },
     OpeningInteractive {
         view_name: FlowLabel,
     },
@@ -4548,7 +4551,8 @@ impl FlowPhase {
                 | LandState::FixingChecks { .. }
                 | LandState::CheckingFixChecks { .. } => None,
             },
-            FlowPhase::OpeningInteractive { .. }
+            FlowPhase::Queued { .. }
+            | FlowPhase::OpeningInteractive { .. }
             | FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
             | FlowPhase::StoppingForTakeOver { .. }
@@ -4592,7 +4596,8 @@ impl FlowPhase {
                 | LandState::FixingChecks { place, .. }
                 | LandState::CheckingFixChecks { place, .. } => place.as_ref(),
             },
-            FlowPhase::OpeningInteractive { .. }
+            FlowPhase::Queued { .. }
+            | FlowPhase::OpeningInteractive { .. }
             | FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
             | FlowPhase::StoppingForTakeOver { .. }
@@ -4605,6 +4610,7 @@ impl FlowPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FlowBadgeKind {
+    Queued,
     Running,
     WaitingInteractive,
     ConfirmMerge,
@@ -4617,6 +4623,7 @@ impl FlowBadgeKind {
     #[must_use]
     pub const fn hue(self) -> Rgb {
         match self {
+            FlowBadgeKind::Queued => moonlight::MUTE,
             FlowBadgeKind::Running => moonlight::CYAN,
             FlowBadgeKind::WaitingInteractive => moonlight::ACCENT,
             FlowBadgeKind::ConfirmMerge | FlowBadgeKind::ReadyToMerge => moonlight::GREEN,
@@ -4630,14 +4637,17 @@ impl FlowBadgeKind {
             FlowBadgeKind::WaitingInteractive
             | FlowBadgeKind::ConfirmMerge
             | FlowBadgeKind::Paused => true,
-            FlowBadgeKind::Running | FlowBadgeKind::Merged | FlowBadgeKind::ReadyToMerge => false,
+            FlowBadgeKind::Queued
+            | FlowBadgeKind::Running
+            | FlowBadgeKind::Merged
+            | FlowBadgeKind::ReadyToMerge => false,
         }
     }
 
     #[must_use]
     pub const fn to_api(self) -> api::FlowBadgeKind {
         match self {
-            FlowBadgeKind::Running => api::FlowBadgeKind::Running,
+            FlowBadgeKind::Queued | FlowBadgeKind::Running => api::FlowBadgeKind::Running,
             FlowBadgeKind::WaitingInteractive => api::FlowBadgeKind::WaitingInteractive,
             FlowBadgeKind::ConfirmMerge => api::FlowBadgeKind::ConfirmMerge,
             FlowBadgeKind::Paused => api::FlowBadgeKind::Paused,
@@ -4663,6 +4673,7 @@ impl FlowBadgeKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowStatus {
+    Queued,
     Running,
     StoppingForTakeOver,
     WaitingInteractive,
@@ -4681,6 +4692,7 @@ impl FlowStatus {
     #[must_use]
     pub const fn kind(self) -> FlowBadgeKind {
         match self {
+            FlowStatus::Queued => FlowBadgeKind::Queued,
             FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowBadgeKind::Running,
             FlowStatus::WaitingInteractive => FlowBadgeKind::WaitingInteractive,
             FlowStatus::ConfirmMerge => FlowBadgeKind::ConfirmMerge,
@@ -4716,7 +4728,8 @@ impl FlowStatus {
     pub const fn pause_reason(self) -> Option<PauseReason> {
         match self {
             FlowStatus::Paused { reason, .. } => Some(reason),
-            FlowStatus::Running
+            FlowStatus::Queued
+            | FlowStatus::Running
             | FlowStatus::StoppingForTakeOver
             | FlowStatus::WaitingInteractive
             | FlowStatus::ConfirmMerge
@@ -4756,6 +4769,7 @@ impl FlowStatus {
     #[must_use]
     pub const fn to_api_status(self) -> api::flow_summary::Status {
         match self {
+            FlowStatus::Queued => api::flow_summary::Status::Queued(()),
             FlowStatus::Running => api::flow_summary::Status::Running(()),
             FlowStatus::StoppingForTakeOver => api::flow_summary::Status::StoppingTakeOver(()),
             FlowStatus::WaitingInteractive => api::flow_summary::Status::WaitingInteractive(()),
@@ -4778,6 +4792,7 @@ impl FlowStatus {
     pub fn of_api_summary(said: &api::FlowSummary) -> Result<FlowStatus, String> {
         if let Some(status) = &said.status {
             return match status {
+                api::flow_summary::Status::Queued(()) => Ok(FlowStatus::Queued),
                 api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
                 api::flow_summary::Status::StoppingTakeOver(()) => {
                     Ok(FlowStatus::StoppingForTakeOver)
@@ -4842,6 +4857,7 @@ impl FlowStatus {
                 Ok(FlowStatus::StoppingForTakeOver)
             }
             (FlowBadgeKind::Running, None, false, false, false) => Ok(FlowStatus::Running),
+            (FlowBadgeKind::Queued, None, false, false, false) => Ok(FlowStatus::Queued),
             (_, None, false, false, true) => {
                 Err("only a running flow can be stopping for take-over".to_owned())
             }
@@ -5148,6 +5164,9 @@ struct ConfirmingMergeOnDisk {
 
 #[derive(Deserialize)]
 enum FlowPhaseOnDisk {
+    Queued {
+        order: u64,
+    },
     OpeningInteractive {
         view_name: FlowLabel,
     },
@@ -5186,6 +5205,7 @@ impl FlowPhaseOnDisk {
                 None => legacy_ticket(last_pr_url, state).map(|turn| (turn, true)),
             };
         match self {
+            FlowPhaseOnDisk::Queued { order } => Ok((FlowPhase::Queued { order }, false)),
             FlowPhaseOnDisk::OpeningInteractive { view_name } => {
                 Ok((FlowPhase::OpeningInteractive { view_name }, false))
             }
@@ -5579,27 +5599,20 @@ impl Entering<'_> {
 }
 
 impl FlowRun {
-    fn start(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one constructor for every kind of flow"
+    )]
+    fn queued_with(
         worktree: WorktreeId,
-        spec: FlowSpec,
+        flow_name: FlowLabel,
+        policy: FlowPolicy,
+        stages: Vec<RunStage>,
         mode: FlowMode,
         harness: FlowHarness,
-        entry: FlowEntry,
-    ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
-        let stages = spec.effective_stages(entry)?;
-        let FlowSpec { name, policy, .. } = spec;
-        let flow_name = FlowLabel::parse("flow name", &name)?;
-        let mut effects = Vec::new();
-        let context = FlowContext::Ship;
-        let phase = Entering {
-            worktree,
-            stages: &stages,
-            mode,
-            harness,
-            policy: &policy,
-            context: &context,
-        }
-        .phase(0, &mut effects);
+        context: FlowContext,
+        order: u64,
+    ) -> FlowRun {
         let run = FlowRun {
             worktree,
             flow_name,
@@ -5608,7 +5621,7 @@ impl FlowRun {
             stage_index: 0,
             mode,
             harness,
-            phase,
+            phase: FlowPhase::Queued { order },
             rebase_attempts: 0,
             fix_checks_attempts: 0,
             merge_race_repolls: 0,
@@ -5619,16 +5632,40 @@ impl FlowRun {
             resumed: None,
         };
         run.assert_invariants();
-        Ok((run, effects))
+        run
     }
 
-    fn start_review(
+    fn queued(
+        worktree: WorktreeId,
+        spec: FlowSpec,
+        mode: FlowMode,
+        harness: FlowHarness,
+        entry: FlowEntry,
+        order: u64,
+    ) -> Result<FlowRun, String> {
+        let stages = spec.effective_stages(entry)?;
+        let FlowSpec { name, policy, .. } = spec;
+        let flow_name = FlowLabel::parse("flow name", &name)?;
+        Ok(FlowRun::queued_with(
+            worktree,
+            flow_name,
+            policy,
+            stages,
+            mode,
+            harness,
+            FlowContext::Ship,
+            order,
+        ))
+    }
+
+    fn queued_review(
         worktree: WorktreeId,
         policy: FlowPolicy,
         harness: FlowHarness,
         review: ReviewContext,
         skills: &ReviewSkills,
-    ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
+        order: u64,
+    ) -> Result<FlowRun, String> {
         policy.validate(FLOW_NAME_REVIEW)?;
         let include_audits = review.has_new_commits();
         let stages = review_stages_for(skills, include_audits);
@@ -5639,79 +5676,88 @@ impl FlowRun {
         };
         validate_run_stages(FLOW_NAME_REVIEW, &stages, kind)?;
         let flow_name = FlowLabel::parse("flow name", FLOW_NAME_REVIEW)?;
-        let context = FlowContext::Review(ReviewRun::new(review));
-        let mut effects = Vec::new();
-        let phase = Entering {
-            worktree,
-            stages: &stages,
-            mode: FlowMode::Unattended,
-            harness,
-            policy: &policy,
-            context: &context,
-        }
-        .phase(0, &mut effects);
-        let run = FlowRun {
+        Ok(FlowRun::queued_with(
             worktree,
             flow_name,
             policy,
             stages,
-            stage_index: 0,
-            mode: FlowMode::Unattended,
+            FlowMode::Unattended,
             harness,
-            phase,
-            rebase_attempts: 0,
-            fix_checks_attempts: 0,
-            merge_race_repolls: 0,
-            last_pr_url: None,
-            context,
-            past_steps: Vec::new(),
-            heals: Heals::default(),
-            resumed: None,
-        };
-        run.assert_invariants();
+            FlowContext::Review(ReviewRun::new(review)),
+            order,
+        ))
+    }
+
+    fn queued_review_fix(
+        worktree: WorktreeId,
+        policy: FlowPolicy,
+        harness: FlowHarness,
+        fix: ReviewFixContext,
+        order: u64,
+    ) -> Result<FlowRun, String> {
+        policy.validate(FLOW_NAME_FIX)?;
+        let stages = review_fix_stages();
+        validate_run_stages(FLOW_NAME_FIX, &stages, FlowKind::ReviewFix)?;
+        let flow_name = FlowLabel::parse("flow name", FLOW_NAME_FIX)?;
+        Ok(FlowRun::queued_with(
+            worktree,
+            flow_name,
+            policy,
+            stages,
+            FlowMode::Unattended,
+            harness,
+            FlowContext::ReviewFix(fix),
+            order,
+        ))
+    }
+
+    fn leave_queue(&mut self) -> Vec<FlowEffect> {
+        assert!(
+            matches!(self.phase, FlowPhase::Queued { .. }),
+            "only a queued flow leaves the queue"
+        );
+        assert_eq!(self.stage_index, 0, "a queued flow has not entered a stage");
+        let mut effects = Vec::new();
+        self.phase = self.entering().phase(0, &mut effects);
+        self.assert_invariants();
+        effects
+    }
+
+    #[cfg(test)]
+    fn start(
+        worktree: WorktreeId,
+        spec: FlowSpec,
+        mode: FlowMode,
+        harness: FlowHarness,
+        entry: FlowEntry,
+    ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
+        let mut run = FlowRun::queued(worktree, spec, mode, harness, entry, 0)?;
+        let effects = run.leave_queue();
         Ok((run, effects))
     }
 
+    #[cfg(test)]
+    fn start_review(
+        worktree: WorktreeId,
+        policy: FlowPolicy,
+        harness: FlowHarness,
+        review: ReviewContext,
+        skills: &ReviewSkills,
+    ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
+        let mut run = FlowRun::queued_review(worktree, policy, harness, review, skills, 0)?;
+        let effects = run.leave_queue();
+        Ok((run, effects))
+    }
+
+    #[cfg(test)]
     fn start_review_fix(
         worktree: WorktreeId,
         policy: FlowPolicy,
         harness: FlowHarness,
         fix: ReviewFixContext,
     ) -> Result<(FlowRun, Vec<FlowEffect>), String> {
-        policy.validate(FLOW_NAME_FIX)?;
-        let stages = review_fix_stages();
-        validate_run_stages(FLOW_NAME_FIX, &stages, FlowKind::ReviewFix)?;
-        let flow_name = FlowLabel::parse("flow name", FLOW_NAME_FIX)?;
-        let context = FlowContext::ReviewFix(fix);
-        let mut effects = Vec::new();
-        let phase = Entering {
-            worktree,
-            stages: &stages,
-            mode: FlowMode::Unattended,
-            harness,
-            policy: &policy,
-            context: &context,
-        }
-        .phase(0, &mut effects);
-        let run = FlowRun {
-            worktree,
-            flow_name,
-            policy,
-            stages,
-            stage_index: 0,
-            mode: FlowMode::Unattended,
-            harness,
-            phase,
-            rebase_attempts: 0,
-            fix_checks_attempts: 0,
-            merge_race_repolls: 0,
-            last_pr_url: None,
-            context,
-            past_steps: Vec::new(),
-            heals: Heals::default(),
-            resumed: None,
-        };
-        run.assert_invariants();
+        let mut run = FlowRun::queued_review_fix(worktree, policy, harness, fix, 0)?;
+        let effects = run.leave_queue();
         Ok((run, effects))
     }
 
@@ -5896,6 +5942,7 @@ impl FlowRun {
             validate_label("step name", step.view_name)?;
         }
         match &self.phase {
+            FlowPhase::Queued { .. } => self.validate_queued(),
             FlowPhase::OpeningInteractive { .. }
             | FlowPhase::RunningStage(_)
             | FlowPhase::CheckingStage(_)
@@ -5965,6 +6012,25 @@ impl FlowRun {
             | FlowPhase::ConfirmingMerge { .. }
             | FlowPhase::Done(_) => Ok(()),
         }
+    }
+
+    fn validate_queued(&self) -> Result<(), String> {
+        if self.stage_index != 0 {
+            return Err("a queued flow has not entered a stage yet".to_owned());
+        }
+        if self.last_pr_url.is_some() || !self.past_steps.is_empty() || self.resumed.is_some() {
+            return Err("a queued flow has not run a step yet".to_owned());
+        }
+        if self.rebase_attempts != 0
+            || self.fix_checks_attempts != 0
+            || self.merge_race_repolls != 0
+        {
+            return Err("a queued flow has not tried to land yet".to_owned());
+        }
+        if self.heals != Heals::default() {
+            return Err("a queued flow has not been healed yet".to_owned());
+        }
+        Ok(())
     }
 
     fn validate_land(&self, land: &LandState) -> Result<(), String> {
@@ -6140,6 +6206,33 @@ impl FlowRun {
     }
 
     #[must_use]
+    pub fn is_queued(&self) -> bool {
+        matches!(self.phase, FlowPhase::Queued { .. })
+    }
+
+    #[must_use]
+    pub fn holds_slot(&self) -> bool {
+        match &self.phase {
+            FlowPhase::Queued { .. } | FlowPhase::Done(_) => false,
+            FlowPhase::Paused(paused) => !paused.notice_dismissed,
+            FlowPhase::OpeningInteractive { .. }
+            | FlowPhase::RunningStage(_)
+            | FlowPhase::CheckingStage(_)
+            | FlowPhase::StoppingForTakeOver { .. }
+            | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::Landing(_)
+            | FlowPhase::ConfirmingMerge { .. } => true,
+        }
+    }
+
+    fn queue_order(&self) -> Option<u64> {
+        match self.phase {
+            FlowPhase::Queued { order } => Some(order),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn current_stage(&self) -> &RunStage {
         let offset = self.stage_offset();
         assert!(offset < self.stages.len());
@@ -6202,7 +6295,8 @@ impl FlowRun {
                 owned: true,
             }),
             FlowPhase::Paused(paused) => paused.held_step(),
-            FlowPhase::WaitingInteractive { .. }
+            FlowPhase::Queued { .. }
+            | FlowPhase::WaitingInteractive { .. }
             | FlowPhase::Landing(_)
             | FlowPhase::ConfirmingMerge { .. }
             | FlowPhase::Done(_) => None,
@@ -6284,7 +6378,8 @@ impl FlowRun {
             FlowPhase::Landing(LandState::WaitingPr { .. } | LandState::WaitingTurn { .. }) => {
                 vec![FlowControl::Pause, FlowControl::Abort]
             }
-            FlowPhase::CheckingStage(_)
+            FlowPhase::Queued { .. }
+            | FlowPhase::CheckingStage(_)
             | FlowPhase::StoppingForTakeOver { .. }
             | FlowPhase::Landing(
                 LandState::Pushing { .. }
@@ -6343,6 +6438,7 @@ impl FlowRun {
         let stage_label = stage.label.clone();
         let stage_skills = stage.skills();
         let (badge, status, detail) = match &self.phase {
+            FlowPhase::Queued { .. } => ("queued".to_owned(), FlowStatus::Queued, None),
             FlowPhase::Done(FlowDone::Merged) => ("merged".to_owned(), FlowStatus::Merged, None),
             FlowPhase::Done(FlowDone::ReadyToMerge) => {
                 ("ready".to_owned(), FlowStatus::ReadyToMerge, None)
@@ -6955,7 +7051,8 @@ impl FlowRun {
     fn on_worker_failed(&mut self, why: &str, effects: &mut Vec<FlowEffect>) {
         let why = why.to_owned();
         let paused = match &self.phase {
-            FlowPhase::Done(_)
+            FlowPhase::Queued { .. }
+            | FlowPhase::Done(_)
             | FlowPhase::Paused(_)
             | FlowPhase::WaitingInteractive { .. }
             | FlowPhase::ConfirmingMerge { .. } => {
@@ -8610,7 +8707,8 @@ impl FlowRun {
         let reason = PauseReason::DaemonRestarted;
         let land_detail = "luned restarted while the flow was landing".to_owned();
         let paused = match &self.phase {
-            FlowPhase::WaitingInteractive { .. }
+            FlowPhase::Queued { .. }
+            | FlowPhase::WaitingInteractive { .. }
             | FlowPhase::ConfirmingMerge { .. }
             | FlowPhase::Paused(_)
             | FlowPhase::Done(_) => {
@@ -8680,11 +8778,102 @@ impl FlowRun {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowSlots {
+    machine: usize,
+    project: usize,
+}
+
+impl Default for FlowSlots {
+    fn default() -> FlowSlots {
+        FlowSlots::UNLIMITED
+    }
+}
+
+impl FlowSlots {
+    pub const UNLIMITED: FlowSlots = FlowSlots {
+        machine: FLOWS_MAX,
+        project: FLOWS_MAX,
+    };
+
+    pub fn of(machine: usize, project: usize) -> Result<FlowSlots, String> {
+        for (name, max) in [("machine_max", machine), ("project_max", project)] {
+            if max == 0 || max > FLOWS_MAX {
+                return Err(format!("{name} {max} must be in 1..={FLOWS_MAX}"));
+            }
+        }
+        Ok(FlowSlots { machine, project })
+    }
+
+    #[must_use]
+    pub const fn machine(self) -> usize {
+        self.machine
+    }
+
+    #[must_use]
+    pub const fn project(self) -> usize {
+        self.project
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Full {
+    Machine { running: usize, max: usize },
+    Project { running: usize, max: usize },
+}
+
+impl fmt::Display for Full {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (place, running, max) = match *self {
+            Full::Machine { running, max } => ("this machine", running, max),
+            Full::Project { running, max } => ("this project", running, max),
+        };
+        let flows = if running == 1 { "flow" } else { "flows" };
+        write!(f, "{place} runs {running} {flows}, at its limit of {max}")
+    }
+}
+
+#[derive(Debug, Default)]
+struct Running {
+    machine: usize,
+    projects: BTreeMap<ProjectId, usize>,
+}
+
+impl Running {
+    fn take(&mut self, project: Option<ProjectId>) {
+        self.machine += 1;
+        if let Some(project) = project {
+            *self.projects.entry(project).or_default() += 1;
+        }
+        assert!(self.machine <= FLOWS_MAX);
+    }
+
+    fn full_for(&self, slots: FlowSlots, project: Option<ProjectId>) -> Option<Full> {
+        if self.machine >= slots.machine {
+            return Some(Full::Machine {
+                running: self.machine,
+                max: slots.machine,
+            });
+        }
+        let running = project.map_or(0, |project| {
+            self.projects.get(&project).copied().unwrap_or_default()
+        });
+        (running >= slots.project).then_some(Full::Project {
+            running,
+            max: slots.project,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "FlowRegistryOnDisk")]
 pub struct FlowRegistry {
     #[serde(serialize_with = "flow_map_serde::serialize")]
     flows: BTreeMap<WorktreeId, FlowRun>,
+    #[serde(skip)]
+    slots: FlowSlots,
+    #[serde(skip)]
+    projects: BTreeMap<WorktreeId, ProjectId>,
 }
 
 #[derive(Deserialize)]
@@ -8762,7 +8951,11 @@ impl TryFrom<FlowRegistryOnDisk> for FlowRegistry {
             flows.insert(item.run.worktree, item.run);
         }
         assert!(flows.len() <= FLOWS_MAX);
-        let registry = FlowRegistry { flows };
+        let registry = FlowRegistry {
+            flows,
+            slots: FlowSlots::UNLIMITED,
+            projects: BTreeMap::new(),
+        };
         registry.validate()?;
         Ok(registry)
     }
@@ -8929,7 +9122,105 @@ impl FlowRegistry {
         if let Some(detail) = self.line_detail(worktree, run) {
             summary.detail = Some(detail);
         }
+        if let Some(detail) = self.queue_said(worktree) {
+            summary.detail = Some(detail);
+        }
         summary
+    }
+
+    fn running(&self) -> Running {
+        let mut running = Running::default();
+        for (&worktree, run) in &self.flows {
+            if run.holds_slot() {
+                running.take(self.projects.get(&worktree).copied());
+            }
+        }
+        running
+    }
+
+    fn queue(&self) -> Vec<WorktreeId> {
+        let mut queued: Vec<(u64, WorktreeId)> = self
+            .flows
+            .iter()
+            .filter_map(|(&worktree, run)| Some((run.queue_order()?, worktree)))
+            .collect();
+        queued.sort_unstable();
+        assert!(queued.len() <= FLOWS_MAX);
+        queued.into_iter().map(|(_, worktree)| worktree).collect()
+    }
+
+    fn next_queue_order(&self) -> u64 {
+        self.flows
+            .values()
+            .filter_map(FlowRun::queue_order)
+            .max()
+            .map_or(1, |last| {
+                last.checked_add(1)
+                    .expect("a u64 of queue places is never used up")
+            })
+    }
+
+    fn queue_said(&self, worktree: WorktreeId) -> Option<String> {
+        if !self.flows.get(&worktree)?.is_queued() {
+            return None;
+        }
+        let place = 1 + self
+            .queue()
+            .iter()
+            .position(|&queued| queued == worktree)
+            .expect("a queued flow is in the queue");
+        let waits = match self
+            .running()
+            .full_for(self.slots, self.projects.get(&worktree).copied())
+        {
+            Some(full) => format!("{full}"),
+            None => "it starts next".to_owned(),
+        };
+        Some(clamp_reason(&format!("#{place} in the queue: {waits}")))
+    }
+
+    pub fn set_slots(&mut self, slots: FlowSlots) {
+        self.slots = slots;
+    }
+
+    pub fn place(&mut self, projects: BTreeMap<WorktreeId, ProjectId>) {
+        self.projects = projects;
+    }
+
+    #[must_use]
+    pub fn queued(&self) -> Vec<WorktreeId> {
+        self.queue()
+    }
+
+    pub fn admit(&mut self) -> Vec<FlowEffect> {
+        let mut running = self.running();
+        let mut effects = Vec::new();
+        for worktree in self.queue() {
+            let project = self.projects.get(&worktree).copied();
+            match running.full_for(self.slots, project) {
+                Some(Full::Machine { .. }) => break,
+                Some(Full::Project { .. }) => continue,
+                None => {}
+            }
+            let run = self
+                .flows
+                .get_mut(&worktree)
+                .expect("a queued flow is in the registry");
+            effects.extend(run.leave_queue());
+            running.take(project);
+        }
+        assert!(self.flows.len() <= FLOWS_MAX);
+        effects
+    }
+
+    fn room_for(&self, worktree: WorktreeId) -> Result<(), String> {
+        let running = self.running();
+        match running.full_for(self.slots, self.projects.get(&worktree).copied()) {
+            Some(full) => Err(format!(
+                "{full}, so this flow runs no step until one ends or the limit rises"
+            )),
+            None => Ok(()),
+        }
     }
 
     #[must_use]
@@ -8952,10 +9243,11 @@ impl FlowRegistry {
         if !self.flows.contains_key(&worktree) && self.flows.len() >= FLOWS_MAX {
             return Err(format!("active flow limit of {FLOWS_MAX} reached"));
         }
-        let (run, effects) = FlowRun::start(worktree, spec, mode, harness, entry)?;
+        let order = self.next_queue_order();
+        let run = FlowRun::queued(worktree, spec, mode, harness, entry, order)?;
         self.flows.insert(worktree, run);
         assert!(self.flows.len() <= FLOWS_MAX);
-        Ok(effects)
+        Ok(self.admit())
     }
 
     pub fn start_review(
@@ -8987,11 +9279,12 @@ impl FlowRegistry {
                 review.head_sha()
             ));
         }
-        let (run, effects) = FlowRun::start_review(worktree, policy, harness, review, skills)?;
+        let order = self.next_queue_order();
+        let run = FlowRun::queued_review(worktree, policy, harness, review, skills, order)?;
         self.flows.insert(worktree, run);
         assert!(self.flows.len() <= FLOWS_MAX);
         assert_eq!(self.validate_active_reviews(), Ok(()));
-        Ok(effects)
+        Ok(self.admit())
     }
 
     pub fn start_review_fix(
@@ -9022,11 +9315,12 @@ impl FlowRegistry {
                 fix.reviewed_head_sha()
             ));
         }
-        let (run, effects) = FlowRun::start_review_fix(worktree, policy, harness, fix)?;
+        let order = self.next_queue_order();
+        let run = FlowRun::queued_review_fix(worktree, policy, harness, fix, order)?;
         self.flows.insert(worktree, run);
         assert!(self.flows.len() <= FLOWS_MAX);
         assert_eq!(self.validate_active_reviews(), Ok(()));
-        Ok(effects)
+        Ok(self.admit())
     }
 
     #[must_use]
@@ -9119,6 +9413,12 @@ impl FlowRegistry {
                 return Err("worktree has no active flow".to_owned());
             };
             run.available(control)?;
+            if control != FlowControl::Abort
+                && matches!(run.phase, FlowPhase::Paused(_))
+                && !run.holds_slot()
+            {
+                self.room_for(worktree)?;
+            }
             match &run.phase {
                 FlowPhase::Paused(paused)
                     if matches!(control, FlowControl::Resume | FlowControl::AutoRest)
@@ -11216,6 +11516,181 @@ mod tests {
             },
             at_secs + 1,
         );
+    }
+
+    fn queue_spec(land_only: bool) -> FlowSpec {
+        let mut spec = FlowSpec::default_spec();
+        if land_only {
+            spec.stages = vec![StageSpec {
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            }];
+        }
+        spec
+    }
+
+    fn started(registry: &mut FlowRegistry, worktree: u64, land_only: bool) -> Vec<FlowEffect> {
+        registry
+            .start(
+                wt(worktree),
+                queue_spec(land_only),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap()
+    }
+
+    fn opens_its_step(effects: &[FlowEffect], worktree: u64) -> bool {
+        matches!(
+            effects,
+            [FlowEffect::OpenUnattendedStage { worktree: opened, .. }] if *opened == wt(worktree)
+        )
+    }
+
+    fn queued_as(registry: &FlowRegistry, worktree: u64) -> String {
+        let summary = registry.summary(wt(worktree)).unwrap();
+        assert_eq!(summary.status, FlowStatus::Queued);
+        assert_eq!(summary.badge, "queued");
+        assert_eq!(summary.controls, [FlowControl::Abort]);
+        summary.detail.unwrap()
+    }
+
+    #[test]
+    fn flows_past_the_machine_limit_queue_and_start_oldest_first_as_slots_free() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(2, 2).unwrap());
+
+        assert_eq!(
+            started(&mut registry, 1, true),
+            [FlowEffect::PushIfAhead { worktree: wt(1) }]
+        );
+        assert!(opens_its_step(&started(&mut registry, 2, false), 2));
+        assert_eq!(started(&mut registry, 3, false), []);
+        assert_eq!(started(&mut registry, 4, false), []);
+        assert_eq!(registry.queued(), [wt(3), wt(4)]);
+        assert_eq!(
+            queued_as(&registry, 3),
+            "#1 in the queue: this machine runs 2 flows, at its limit of 2"
+        );
+        assert!(queued_as(&registry, 4).starts_with("#2 in the queue: "));
+        assert!(
+            registry.control(wt(3), FlowControl::Resume, 0).is_err(),
+            "a queued flow offers only Abort"
+        );
+
+        let mut registry: FlowRegistry =
+            serde_json::from_value(serde_json::to_value(&registry).unwrap()).unwrap();
+        registry.set_slots(FlowSlots::of(2, 2).unwrap());
+        assert_eq!(registry.admit(), [], "the queue outlives luned");
+        assert_eq!(registry.queued(), [wt(3), wt(4)]);
+
+        registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Ok(oid('a')),
+                now_secs: 1000,
+            },
+            1000,
+        );
+        let merging = polled(&mut registry, 1, green('a', MergeStateStatus::Clean), 1010);
+        assert!(matches!(merging.as_slice(), [FlowEffect::MergePr { .. }]));
+        registry.handle(
+            wt(1),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Merged,
+                now_secs: 1020,
+            },
+            1020,
+        );
+        assert!(!registry.get(wt(1)).unwrap().is_active());
+        assert!(
+            opens_its_step(&registry.admit(), 3),
+            "a landed flow frees its slot"
+        );
+        assert_eq!(registry.queued(), [wt(4)]);
+        assert!(queued_as(&registry, 4).starts_with("#1 in the queue: "));
+
+        registry.handle(wt(2), FlowEvent::ViewOpened { view: view(20) }, 1030);
+        let failed = registry.handle(
+            wt(2),
+            FlowEvent::TerminalExited {
+                view: view(20),
+                exit: TerminalExit::Code(1),
+                failure: None,
+            },
+            1040,
+        );
+        assert!(matches!(failed.as_slice(), [FlowEffect::Alert { .. }]));
+        assert_eq!(registry.admit(), [], "a paused flow keeps its slot");
+
+        registry
+            .control(wt(2), FlowControl::DismissNotice, 1050)
+            .unwrap();
+        assert!(
+            opens_its_step(&registry.admit(), 4),
+            "a dismissed pause lets its slot go"
+        );
+        assert_eq!(registry.queued(), []);
+        assert_eq!(
+            registry.control(wt(2), FlowControl::Resume, 1060),
+            Err(
+                "this machine runs 2 flows, at its limit of 2, so this flow runs no step until \
+                 one ends or the limit rises"
+                    .to_owned()
+            )
+        );
+        assert!(
+            registry
+                .summary(wt(2))
+                .unwrap()
+                .status
+                .is_notice_dismissed()
+        );
+
+        registry.control(wt(3), FlowControl::Abort, 1070).unwrap();
+        assert_eq!(registry.admit(), []);
+        assert!(registry.control(wt(2), FlowControl::Resume, 1080).is_ok());
+    }
+
+    #[test]
+    fn a_full_project_queues_its_own_flows_and_lets_other_projects_by() {
+        let project = |id| ProjectId::of(id).unwrap();
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(3, 1).unwrap());
+        registry.place(BTreeMap::from([
+            (wt(1), project(1)),
+            (wt(2), project(1)),
+            (wt(3), project(2)),
+        ]));
+
+        assert!(opens_its_step(&started(&mut registry, 1, false), 1));
+        assert_eq!(started(&mut registry, 2, false), []);
+        assert_eq!(
+            queued_as(&registry, 2),
+            "#1 in the queue: this project runs 1 flow, at its limit of 1"
+        );
+        assert!(
+            opens_its_step(&started(&mut registry, 3, false), 3),
+            "a flow of another project starts past one queued ahead of it"
+        );
+        assert_eq!(registry.queued(), [wt(2)]);
+
+        registry.control(wt(1), FlowControl::Abort, 10).unwrap();
+        assert!(opens_its_step(&registry.admit(), 2));
+        assert_eq!(registry.queued(), []);
+    }
+
+    #[test]
+    fn running_flow_limits_stay_within_the_flows_a_machine_holds() {
+        assert_eq!(
+            FlowSlots::of(1, 1).map(|slots| (slots.machine(), slots.project())),
+            Ok((1, 1))
+        );
+        assert!(FlowSlots::of(0, 1).is_err());
+        assert!(FlowSlots::of(1, 0).is_err());
+        assert!(FlowSlots::of(FLOWS_MAX + 1, 1).is_err());
+        assert_eq!(FlowSlots::default(), FlowSlots::UNLIMITED);
     }
 
     #[test]
