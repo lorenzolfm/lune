@@ -119,7 +119,7 @@ struct TalkBriefContent: View {
             EmptyView()
         case .failed(_, let message, _):
             Section {
-                ErrorNotice(message, retry: retry)
+                ErrorRow(message, retry: retry)
             }
         }
     }

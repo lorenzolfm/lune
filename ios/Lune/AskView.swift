@@ -65,6 +65,7 @@ struct AskView: View {
             }
             if asking != nil || resending {
                 LabeledProgressView("Waiting for Claude")
+                    .announceStatus("Waiting for Claude", priority: .default)
             }
         }
         .defaultScrollAnchor(.bottom)

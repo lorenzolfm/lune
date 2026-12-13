@@ -150,6 +150,7 @@ struct NewAgentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(landed.words)
                         .foregroundStyle(Palette.text)
+                        .announceStatus(landed.words, priority: .default)
                     if !trimmedBranch.isEmpty {
                         Text(trimmedBranch)
                             .font(.subheadline.monospaced())

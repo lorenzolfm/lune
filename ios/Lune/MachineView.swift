@@ -86,7 +86,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    ErrorNotice(refused)
+                    ErrorRow(refused)
                 }
             } header: {
                 Text("Add a machine")

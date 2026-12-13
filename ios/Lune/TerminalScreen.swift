@@ -30,10 +30,12 @@ struct TerminalScreen: View {
     @State private var pulled = false
     @State private var followUntil: ContinuousClock.Instant?
     @State private var visibleRows: Range<Int>?
+    @State private var scrollbackStatus: String?
 
     private static let cursorAt = "cursor"
     private static let pullFar: CGFloat = 48
     private static let echoWait = Duration.seconds(1)
+    private static let scrollbackDebounce = Duration.milliseconds(400)
 
     private static func visibleHeight(_ geometry: ScrollGeometry) -> CGFloat {
         geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
@@ -143,6 +145,16 @@ struct TerminalScreen: View {
                 }
             }
             .overlay(alignment: .top) { scrolledBack }
+            .onChange(of: grid.scrolledBack) { previous, current in
+                if current > 0 {
+                    scrollbackStatus = "\(current) of \(grid.scrollback) lines back"
+                } else if previous > 0 {
+                    scrollbackStatus = "Returned to live view"
+                }
+            }
+            .announceStatus(
+                scrollbackStatus, priority: .default,
+                debounce: TerminalScreen.scrollbackDebounce)
             .toolbar {
                 if isActive {
                     TerminalControls(

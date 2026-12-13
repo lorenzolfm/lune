@@ -20,7 +20,7 @@ struct WorkView: View {
         MoonList {
             if case .failed(let failed) = request {
                 Section {
-                    ErrorNotice(failed, retry: { Task { await load() } })
+                    ErrorRow(failed, retry: { Task { await load() } })
                 }
             }
             switch listing?.listed {

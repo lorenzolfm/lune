@@ -56,12 +56,12 @@ struct AgentView: View {
             AgentStatusHeader(agent: agent, machine: terminal.machine())
             if let unanswered {
                 Section {
-                    ErrorNotice(unanswered, dismiss: { self.unanswered = nil })
+                    ErrorRow(unanswered, dismiss: { self.unanswered = nil })
                 }
             }
             if let unread {
                 Section {
-                    ErrorNotice(
+                    ErrorRow(
                         unread,
                         retry: {
                             self.unread = nil
