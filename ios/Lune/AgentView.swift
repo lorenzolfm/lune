@@ -8,7 +8,8 @@ struct AgentView: View {
     @State private var unread: String?
     @State private var unanswered: String?
     @State private var loads: UInt64 = 0
-    @State private var words = ""
+    @State private var outbox = Outbox()
+    @State private var sentOn: UInt64?
     @State private var answering = false
     @State private var asking: AskPlace?
 
@@ -61,9 +62,10 @@ struct AgentView: View {
                 }
                 Section("Answer") {
                     answers(to: waiting)
+                    OutboxNote(outbox: outbox) { send(on: waiting.at) }
                     Button("Escape", role: .destructive) { answer(.escape, on: waiting.at) }
                 }
-                .disabled(answering)
+                .disabled(answering || outbox.locked)
             } else if unread == nil {
                 ProgressView()
             }
@@ -113,10 +115,12 @@ struct AgentView: View {
                 }
             }
         case .words:
-            TextField("Your words", text: $words, axis: .vertical)
+            TextField("Your words", text: $outbox.typed, axis: .vertical)
                 .lineLimit(1...8)
-            Button("Send") { answer(.text(text: words), on: waiting.at) }
-                .disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .typed(into: outbox)
+            SendButton(title: "Send", systemImage: "paperplane", outbox: outbox) {
+                send(on: waiting.at)
+            }
         case .unread(let why):
             Text(why).foregroundStyle(Palette.mute)
         }
@@ -134,6 +138,10 @@ struct AgentView: View {
         guard load == loads else { return }
         switch read {
         case .success(let read):
+            if let sentOn, read.at.shown != sentOn, !busy {
+                outbox.movedOn()
+                self.sentOn = nil
+            }
             waiting = read
             unread = nil
         case .failure(let error):
@@ -141,13 +149,31 @@ struct AgentView: View {
         }
     }
 
-    private func answer(_ answer: Answer, on screen: Screen) {
+    private var busy: Bool {
+        if case .busy = luned.agent(at: terminal)?.status { true } else { false }
+    }
+
+    private func send(on screen: Screen) {
         precondition(!answering)
+        let going: (String) async throws -> Void = { words in
+            try await luned.answer(.text(text: words), on: screen)
+        }
+        Task {
+            await outbox.send(going)
+            sentOn = nil
+            await load()
+            if outbox.outgoing.clears() {
+                sentOn = waiting?.at.shown
+            }
+        }
+    }
+
+    private func answer(_ answer: Answer, on screen: Screen) {
+        precondition(!answering && !outbox.locked)
         answering = true
         Task {
             do {
                 try await luned.answer(answer, on: screen)
-                words = ""
                 unanswered = nil
             } catch {
                 unanswered = reason(error)
