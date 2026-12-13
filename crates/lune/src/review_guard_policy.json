@@ -233,5 +233,31 @@
     "--preview",
     "--cache",
     "--hostname"
+  ],
+  "shellReadonlyCommands": [
+    "basename",
+    "cat",
+    "cut",
+    "diff",
+    "dirname",
+    "echo",
+    "false",
+    "file",
+    "grep",
+    "head",
+    "ls",
+    "nl",
+    "printf",
+    "pwd",
+    "readlink",
+    "realpath",
+    "rg",
+    "sort",
+    "stat",
+    "tail",
+    "tr",
+    "true",
+    "uniq",
+    "wc"
   ]
 }

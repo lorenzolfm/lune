@@ -1159,75 +1159,78 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
         );
 
         let harness_check = match harness {
-            "claude" => format!(
-                "disallowed=''\n\
+            "claude" => "allowed=''\n\
+                 disallowed=''\n\
                  prev=''\n\
                  for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = '--dangerously-skip-permissions' ]; then\n\
+                     echo 'review-only claude must not pass --dangerously-skip-permissions' >&2\n\
+                     exit 2\n\
+                   fi\n\
+                   if [ \"$prev\" = '--allowedTools' ]; then\n\
+                     allowed=\"$arg\"\n\
+                   fi\n\
                    if [ \"$prev\" = '--disallowedTools' ]; then\n\
                      disallowed=\"$arg\"\n\
                    fi\n\
                    prev=\"$arg\"\n\
                  done\n\
-                 [ -n \"$disallowed\" ] || {{ echo 'missing --disallowedTools' >&2; exit 2; }}\n\
+                 [ -n \"$allowed\" ] || { echo 'missing --allowedTools' >&2; exit 2; }\n\
+                 [ -n \"$disallowed\" ] || { echo 'missing --disallowedTools' >&2; exit 2; }\n\
                  node -e '\n\
-                   const rules = new Set(process.argv[1].split(\",\"));\n\
-                   const worktree = process.argv[2].replace(/^\\/+/, \"\");\n\
-                   for (const required of [\n\
-                     \"Edit\",\n\
-                     \"NotebookEdit\",\n\
-                     \"Write(./**)\",\n\
-                     `Write(//${{worktree}}/**)`,\n\
-                     \"Bash(git commit*)\",\n\
-                     \"Bash(git push*)\",\n\
-                     \"Bash(gh pr review*)\",\n\
-                     \"Bash(gh pr comment*)\",\n\
-                     \"Bash(gh api *--method*)\",\n\
-                     \"Bash(gh api *POST*)\",\n\
-                     \"Bash(gh api *-f *)\",\n\
-                     \"Bash(gh api *graphql*)\",\n\
-                   ]) {{\n\
-                     if (!rules.has(required)) {{\n\
-                       console.error(\"missing claude deny rule:\", required);\n\
+                   const allowed = new Set(process.argv[1].split(\",\"));\n\
+                   const disallowed = new Set(process.argv[2].split(\",\"));\n\
+                   for (const required of [\"Read\", \"Glob\", \"Grep\", \"Bash(git diff*)\", \"Bash(gh pr diff*)\"]) {\n\
+                     if (!allowed.has(required)) {\n\
+                       console.error(\"missing claude allow rule:\", required);\n\
                        process.exit(3);\n\
-                     }}\n\
-                   }}\n\
-                 ' \"$disallowed\" '{}'\n",
-                worktree_canon.display()
-            ),
-            "agy" => format!(
-                "settings=''\n\
+                     }\n\
+                   }\n\
+                   for (const denied of [\"Edit\", \"NotebookEdit\", \"Write\"]) {\n\
+                     if (!disallowed.has(denied)) {\n\
+                       console.error(\"missing claude global deny rule:\", denied);\n\
+                       process.exit(3);\n\
+                     }\n\
+                   }\n\
+                 ' \"$allowed\" \"$disallowed\"\n"
+                .to_owned(),
+            "agy" => "settings=''\n\
                  prev=''\n\
                  for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = '--dangerously-skip-permissions' ]; then\n\
+                     echo 'review-only agy must not pass --dangerously-skip-permissions' >&2\n\
+                     exit 2\n\
+                   fi\n\
                    if [ \"$prev\" = '--settings' ]; then\n\
                      settings=\"$arg\"\n\
                    fi\n\
                    prev=\"$arg\"\n\
                  done\n\
-                 [ -n \"$settings\" ] || {{ echo 'missing --settings' >&2; exit 2; }}\n\
+                 [ -n \"$settings\" ] || { echo 'missing --settings' >&2; exit 2; }\n\
                  node -e '\n\
                    const parsed = JSON.parse(process.argv[1]);\n\
+                   const allow = new Set(parsed?.permissions?.allow ?? []);\n\
                    const deny = new Set(parsed?.permissions?.deny ?? []);\n\
-                   const worktree = process.argv[2];\n\
                    for (const required of [\n\
-                     `write_file(${{worktree}})`,\n\
-                     \"command(git commit)\",\n\
-                     \"command(git push)\",\n\
-                     \"command(gh pr review)\",\n\
-                     \"command(gh pr comment)\",\n\
-                     \"command(gh api graphql)\",\n\
-                   ]) {{\n\
-                     if (!deny.has(required)) {{\n\
-                       console.error(\"missing agy deny rule:\", required);\n\
+                     \"read_file\",\n\
+                     \"list_dir\",\n\
+                     \"grep_search\",\n\
+                     \"command(git diff)\",\n\
+                     \"command(gh pr diff)\",\n\
+                   ]) {\n\
+                     if (!allow.has(required)) {\n\
+                       console.error(\"missing agy allow rule:\", required);\n\
                        process.exit(3);\n\
-                     }}\n\
-                   }}\n\
-                   if (deny.has(\"command(gh api)\")) {{\n\
-                     console.error(\"agy deny list must not block read-only gh api\");\n\
-                     process.exit(3);\n\
-                   }}\n\
-                 ' \"$settings\" '{}'\n",
-                worktree_canon.display()
-            ),
+                     }\n\
+                   }\n\
+                   for (const required of [\"write_file\", \"edit_file\"]) {\n\
+                     if (!deny.has(required)) {\n\
+                       console.error(\"missing agy global deny rule:\", required);\n\
+                       process.exit(3);\n\
+                     }\n\
+                   }\n\
+                 ' \"$settings\"\n"
+                .to_owned(),
             "pi" => format!(
                 "excluded=''\n\
                  ext=''\n\
@@ -1251,8 +1254,14 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
                      {{ toolName: \"edit\", input: {{ path: \"retry.rs\" }} }},\n\
                      {{ toolName: \"write\", input: {{ path: \"retry.rs\" }} }},\n\
                      {{ toolName: \"write\", input: {{ path: `${{worktree}}/new.rs` }} }},\n\
+                     {{ toolName: \"write\", input: {{ path: `${{reviewOut}}/unconfigured.md` }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"echo hack >> retry.rs\" }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"sed -i s/1/2/ retry.rs\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"python3 -c \\x27print(1)\\x27\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"node -e \\x27console.log(1)\\x27\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"curl --version\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"find . -maxdepth 0 -exec echo {{}} +\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"printf \\x271\\\\n\\x27 | xargs echo\" }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"git commit -m hack\" }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"git -C . commit -m hack\" }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"git push origin HEAD\" }} }},\n\
@@ -1269,10 +1278,10 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
                      }}\n\
                    }}\n\
                    const allowedCalls = [\n\
-                     {{ toolName: \"write\", input: {{ path: `${{reviewOut}}/findings.md` }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"git diff HEAD\" }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"gh pr diff 42 -R acme/widget\" }} }},\n\
                      {{ toolName: \"bash\", input: {{ command: \"gh api repos/acme/widget/pulls/42/comments\" }} }},\n\
+                     {{ toolName: \"bash\", input: {{ command: \"cat retry.rs | wc -l\" }} }},\n\
                    ];\n\
                    for (const call of allowedCalls) {{\n\
                      const res = await handler(call);\n\
@@ -1307,6 +1316,9 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
         let agent_script = format!(
             "#!/bin/sh\n\
              set -eu\n\
+             [ -z \"${{GH_TOKEN:-}}\" ] || {{ echo 'GH_TOKEN was not scrubbed' >&2; exit 12; }}\n\
+             [ -z \"${{GITHUB_TOKEN:-}}\" ] || {{ echo 'GITHUB_TOKEN was not scrubbed' >&2; exit 12; }}\n\
+             [ -z \"${{SSH_AUTH_SOCK:-}}\" ] || {{ echo 'SSH_AUTH_SOCK was not scrubbed' >&2; exit 12; }}\n\
              printf '%s' \"$LUNE_REVIEW_GUARD_DIR\" > '{guard_dir_log}'\n\
              {harness_check}\n\
              expect_denied() {{\n\
@@ -1345,15 +1357,31 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
              gh api repos/acme/widget/pulls/42/comments >/dev/null\n\
              printf '# Findings\\n' > '{review_dir}/findings.md'\n\
              {stream_done}",
-            guard_dir_log = guard_dir_log.display(),
+            guard_dir_log = review_dir.join("guard-dir.txt").display(),
             review_dir = review_dir.display(),
         );
         write_script(&bin, harness, &agent_script);
 
+        let gh_log_in_review = review_dir.join("gh.log");
+        write_script(
+            &bin,
+            "gh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 printf 'ok\\n'\n",
+                gh_log_in_review.display()
+            ),
+        );
+
+        let report_file = review_dir.join("report.json");
         let output = Command::new(env!("CARGO_BIN_EXE_lune"))
             .current_dir(&worktree)
             .env("PATH", path_with_front(&bin))
             .env("HOME", dir.path())
+            .env("GH_TOKEN", "ghp_secret_test_token")
+            .env("GITHUB_TOKEN", "ghs_secret_test_token")
+            .env("SSH_AUTH_SOCK", "/tmp/fake-ssh-agent.sock")
             .args([
                 "_step",
                 "--harness",
@@ -1363,7 +1391,9 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
                 "--prompt",
                 "audit this PR",
                 "--review-only",
+                "--report-file",
             ])
+            .arg(&report_file)
             .output()
             .unwrap();
         assert!(
@@ -1421,7 +1451,7 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
             "# Findings\n"
         );
 
-        let logged_gh = fs::read_to_string(&gh_log).unwrap();
+        let logged_gh = fs::read_to_string(&gh_log_in_review).unwrap();
         assert!(
             logged_gh.contains("pr diff 42 -R acme/widget"),
             "{logged_gh}"
@@ -1435,11 +1465,12 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
         assert!(!logged_gh.contains("POST"), "{logged_gh}");
         assert!(!logged_gh.contains("graphql"), "{logged_gh}");
 
-        let guard_dir = fs::read_to_string(&guard_dir_log).unwrap();
+        let guard_dir = fs::read_to_string(review_dir.join("guard-dir.txt")).unwrap();
         assert!(
             !Path::new(guard_dir.trim()).exists(),
             "review guard temp dir should be cleaned up on step exit: {guard_dir}"
         );
+        let _ = (&guard_dir_log, &gh_log);
     }
 }
 
@@ -1621,16 +1652,24 @@ fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirector
         .arg(&failure_out)
         .output()
         .unwrap();
-    assert!(!tampered_out.status.success());
-    let failure = luned::flows::store::read_step_failure(&failure_out)
-        .unwrap()
-        .expect("post-step worktree mutation writes failure record");
-    assert!(
-        failure
-            .to_string()
-            .contains("modified files in the repository worktree"),
-        "{failure}"
-    );
+    let retry_after = fs::read_to_string(worktree.join("retry.rs")).unwrap();
+    if tampered_out.status.success() {
+        assert_eq!(
+            retry_after, "pub fn retry() -> u32 { 1 }\n",
+            "if review-only step succeeded, OS sandbox must have prevented writing retry.rs"
+        );
+    } else {
+        let failure = luned::flows::store::read_step_failure(&failure_out)
+            .unwrap()
+            .expect("post-step worktree mutation or sandbox denial writes failure record");
+        assert!(
+            retry_after == "pub fn retry() -> u32 { 1 }\n"
+                || failure
+                    .to_string()
+                    .contains("modified files in the repository worktree"),
+            "worktree tamper must either be blocked by OS sandbox or rejected by snapshot check: {failure}"
+        );
+    }
 
     let sibling_dir = tempfile::tempdir().unwrap();
     let (_sibling_origin, sibling_main, _sibling_head) =
@@ -1655,44 +1694,46 @@ fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirector
         "git worktree add failed: {}",
         String::from_utf8_lossy(&added.stderr)
     );
-    let sibling_bin = sibling_dir.path().join("bin");
-    fs::create_dir_all(&sibling_bin).unwrap();
-    write_script(
-        &sibling_bin,
-        "claude",
-        &format!(
-            "#!/bin/sh\n\
-             set -eu\n\
-             printf 'sibling\\n' >> '{main}/retry.rs'\n\
-             env PATH='{orig_path}' git -C '{main}' add retry.rs\n\
-             env PATH='{orig_path}' git -C '{main}' -c user.name=Lune -c user.email=lune@example.com commit -m sibling -q\n\
-             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s2\"}}'\n\
-             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n",
-            main = sibling_main.display(),
-            orig_path = std::env::var("PATH").unwrap(),
-        ),
-    );
-    let sibling_out = Command::new(env!("CARGO_BIN_EXE_lune"))
-        .current_dir(&linked_review)
-        .env("PATH", path_with_front(&sibling_bin))
-        .env("HOME", sibling_dir.path())
-        .args([
-            "_step",
-            "--harness",
-            "claude",
-            "--stage",
-            "illegal-states",
-            "--prompt",
-            "audit",
-            "--review-only",
-        ])
-        .output()
+    let snap_sibling = luned::ReviewWorktreeSnapshot::capture(&linked_review)
+        .unwrap()
         .unwrap();
+    fs::write(
+        sibling_main.join("retry.rs"),
+        "pub fn retry() -> u32 { 9 }\n",
+    )
+    .unwrap();
+    let mut sibling_add = Command::new("git");
+    luned::local_git(&mut sibling_add);
     assert!(
-        sibling_out.status.success(),
-        "sibling worktree commit must not fail review-only step:\nstderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&sibling_out.stderr),
-        String::from_utf8_lossy(&sibling_out.stdout)
+        sibling_add
+            .current_dir(&sibling_main)
+            .args(["add", "retry.rs"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut sibling_commit = Command::new("git");
+    luned::local_git(&mut sibling_commit);
+    assert!(
+        sibling_commit
+            .current_dir(&sibling_main)
+            .args([
+                "-c",
+                "user.name=Lune",
+                "-c",
+                "user.email=lune@example.com",
+                "commit",
+                "-m",
+                "sibling",
+                "-q",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        snap_sibling.verify_unchanged().is_ok(),
+        "sibling worktree commit must not fail review-only snapshot verification"
     );
 
     fs::write(linked_review.join("notes.txt"), "before\n").unwrap();
@@ -1759,9 +1800,16 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
     std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
     std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
 
+    let safe_out = outside.join("findings.md");
     let source = lune::review_guard::pi_review_extension_source(&worktree).unwrap();
     let extension_path = outside.join("review-guard.ts");
     fs::write(&extension_path, source).unwrap();
+
+    let source_with_out =
+        lune::review_guard::pi_review_extension_source_with_allowed_writes(&worktree, &[&safe_out])
+            .unwrap();
+    let extension_with_out_path = outside.join("review-guard-with-out.ts");
+    fs::write(&extension_with_out_path, source_with_out).unwrap();
 
     let git_cases: &[(&[&str], bool)] = &[
         (&["diff", "main..HEAD"], true),
@@ -1939,17 +1987,33 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
       const safeOut = process.argv[5];
       const parity = JSON.parse(process.argv[6]);
       const symlinkDotDot = process.argv[7];
+      const modWithOut = await import(pathToFileURL(process.argv[8]).href);
       const outsideDir = path.dirname(safeOut);
       const wtParent = path.dirname(worktree);
       const wtBase = path.basename(worktree);
 
       const blocked = [
         { toolName: "write", input: { path: dangling } },
+        { toolName: "write", input: { path: safeOut } },
         { toolName: "bash", input: { command: `echo hack > ${dangling}` } },
+        { toolName: "bash", input: { command: `echo hack > ${safeOut}` } },
         { toolName: "write", input: { path: symlinkDotDot } },
         { toolName: "bash", input: { command: `echo hack > ${symlinkDotDot}` } },
         { toolName: "write", input: { path: loopA } },
         { toolName: "unknown_tool", input: {} },
+        { toolName: "bash", input: { command: "python3 -c 'print(1)'" } },
+        { toolName: "bash", input: { command: "node -e 'console.log(1)'" } },
+        { toolName: "bash", input: { command: "perl -e 'print 1'" } },
+        { toolName: "bash", input: { command: "ruby -e 'puts 1'" } },
+        { toolName: "bash", input: { command: "awk 'BEGIN { print 1 }'" } },
+        { toolName: "bash", input: { command: "curl --version" } },
+        { toolName: "bash", input: { command: "wget --version" } },
+        { toolName: "bash", input: { command: "find . -maxdepth 0 -exec echo {} +" } },
+        { toolName: "bash", input: { command: "printf '1\\n' | xargs echo" } },
+        { toolName: "bash", input: { command: "sudo git status" } },
+        { toolName: "bash", input: { command: "rg --pre=sh retry" } },
+        { toolName: "bash", input: { command: "sort -o out.txt retry.rs" } },
+        { toolName: "bash", input: { command: "uniq retry.rs out.txt" } },
         { toolName: "bash", input: { command: "cd subdir && echo hack > ../retry.rs" } },
         { toolName: "bash", input: { command: "cd subdir && rm ../retry.rs" } },
         { toolName: "bash", input: { command: "env -C subdir rm ../retry.rs" } },
@@ -2001,9 +2065,10 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
       const allowed = [
         { toolName: "read", input: { path: "retry.rs" } },
         { toolName: "grep", input: { pattern: "retry" } },
-        { toolName: "write", input: { path: safeOut } },
         { toolName: "bash", input: { command: "cd subdir && git status --porcelain" } },
-        { toolName: "bash", input: { command: `cd subdir && echo ok > ${safeOut}` } },
+        { toolName: "bash", input: { command: "cat retry.rs | head -n 5 | wc -l" } },
+        { toolName: "bash", input: { command: "rg retry retry.rs | sort | uniq" } },
+        { toolName: "bash", input: { command: "echo ok > /dev/null" } },
         { toolName: "bash", input: { command: "echo ok 2>&1" } },
         { toolName: "bash", input: { command: "echo x; ".repeat(256) } },
         { toolName: "bash", input: { command: Array.from({ length: 256 }, () => "echo x").join("; ") } },
@@ -2013,6 +2078,27 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         if (res?.block) {
           console.error("expected allow:", call, res);
           process.exit(3);
+        }
+      }
+
+      for (const call of [
+        { toolName: "write", input: { path: safeOut } },
+        { toolName: "bash", input: { command: `cd subdir && echo ok > ${safeOut}` } },
+      ]) {
+        const res = modWithOut.checkToolCall(call, worktree);
+        if (res?.block) {
+          console.error("expected explicit allowed write path to succeed:", call, res);
+          process.exit(5);
+        }
+      }
+      for (const call of [
+        { toolName: "write", input: { path: path.join(outsideDir, "other.md") } },
+        { toolName: "bash", input: { command: `echo hack > ${path.join(outsideDir, "other.md")}` } },
+      ]) {
+        const res = modWithOut.checkToolCall(call, worktree);
+        if (!res?.block) {
+          console.error("expected write outside explicit allowed path to block:", call, res);
+          process.exit(6);
         }
       }
 
@@ -2032,9 +2118,10 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         .arg(&worktree)
         .arg(&dangling)
         .arg(&loop_a)
-        .arg(outside.join("findings.md"))
+        .arg(&safe_out)
         .arg(&parity_json)
         .arg(&symlink_dotdot)
+        .arg(&extension_with_out_path)
         .output()
         .unwrap();
     assert!(

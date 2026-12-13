@@ -20,9 +20,11 @@ const PI_REVIEW_GUARD_TEMPLATE: &str = include_str!("pi_review_guard.ts");
 const REVIEW_GUARD_POLICY_JSON: &str = include_str!("review_guard_policy.json");
 const PI_WORKTREE_ROOTS_PLACEHOLDER: &str = "\"LUNE_WORKTREE_ROOTS\"";
 const PI_POLICY_PLACEHOLDER: &str = "\"LUNE_REVIEW_GUARD_POLICY\"";
+const PI_ALLOWED_WRITE_PATHS_PLACEHOLDER: &str = "\"LUNE_ALLOWED_WRITE_PATHS\"";
 const GUARD_DIR_ENV: &str = "LUNE_REVIEW_GUARD_DIR";
 const GUARD_DIR_ATTEMPTS_MAX: u64 = 64;
 const WORKTREE_ROOTS_MAX: usize = 2;
+const ALLOWED_WRITE_PATHS_MAX: usize = 4;
 const PATH_ENTRIES_MAX: usize = 256;
 const ENV_VARS_MAX: usize = 4096;
 const SHIM_ARGS_MAX: usize = 4096;
@@ -35,6 +37,7 @@ static REVIEW_GUARD_POLICY: OnceLock<ReviewGuardPolicy> = OnceLock::new();
 const _: () = {
     assert!(GUARD_DIR_ATTEMPTS_MAX > 0);
     assert!(WORKTREE_ROOTS_MAX == 2);
+    assert!(ALLOWED_WRITE_PATHS_MAX > 0);
     assert!(PATH_ENTRIES_MAX > 0);
     assert!(ENV_VARS_MAX > 0);
     assert!(SHIM_ARGS_MAX > 0);
@@ -42,147 +45,114 @@ const _: () = {
     assert!(EXIT_CODE_NOT_FOUND != 0);
 };
 
-const CLAUDE_BASE_DISALLOWED_TOOLS: [&str; 65] = [
-    "Edit",
-    "NotebookEdit",
-    "Write(./**)",
-    "Bash(git commit*)",
-    "Bash(git push*)",
-    "Bash(git add*)",
-    "Bash(git checkout*)",
-    "Bash(git switch*)",
-    "Bash(git reset*)",
-    "Bash(git rebase*)",
-    "Bash(git merge*)",
-    "Bash(git rm*)",
-    "Bash(git mv*)",
-    "Bash(git clean*)",
-    "Bash(git restore*)",
-    "Bash(git apply*)",
-    "Bash(git am*)",
-    "Bash(git cherry-pick*)",
-    "Bash(git revert*)",
-    "Bash(git stash*)",
-    "Bash(git pull*)",
-    "Bash(git tag*)",
-    "Bash(git update-ref*)",
-    "Bash(git branch -d*)",
-    "Bash(git branch -D*)",
-    "Bash(git branch -m*)",
-    "Bash(git branch -M*)",
-    "Bash(git branch -f*)",
-    "Bash(gh pr review*)",
-    "Bash(gh pr comment*)",
-    "Bash(gh pr merge*)",
-    "Bash(gh pr edit*)",
-    "Bash(gh pr close*)",
-    "Bash(gh pr create*)",
-    "Bash(gh pr reopen*)",
-    "Bash(gh pr ready*)",
-    "Bash(gh pr lock*)",
-    "Bash(gh pr unlock*)",
-    "Bash(gh issue create*)",
-    "Bash(gh issue comment*)",
-    "Bash(gh issue edit*)",
-    "Bash(gh issue close*)",
-    "Bash(gh issue reopen*)",
-    "Bash(gh issue delete*)",
-    "Bash(gh issue transfer*)",
-    "Bash(gh issue lock*)",
-    "Bash(gh issue unlock*)",
-    "Bash(gh release create*)",
-    "Bash(gh release edit*)",
-    "Bash(gh release delete*)",
-    "Bash(gh gist create*)",
-    "Bash(gh gist edit*)",
-    "Bash(gh gist delete*)",
-    "Bash(gh repo create*)",
-    "Bash(gh repo delete*)",
-    "Bash(gh repo edit*)",
-    "Bash(gh repo fork*)",
-    "Bash(gh workflow run*)",
-    "Bash(gh run rerun*)",
-    "Bash(gh run cancel*)",
-    "Bash(gh api *POST*)",
-    "Bash(gh api *PUT*)",
-    "Bash(gh api *PATCH*)",
-    "Bash(gh api *DELETE*)",
-    "Bash(gh api *post*)",
+const CLAUDE_ALLOWED_TOOLS: [&str; 43] = [
+    "Read",
+    "Glob",
+    "Grep",
+    "Bash(git annotate*)",
+    "Bash(git blame*)",
+    "Bash(git branch --list*)",
+    "Bash(git branch --show-current*)",
+    "Bash(git branch -a*)",
+    "Bash(git branch -l*)",
+    "Bash(git branch -r*)",
+    "Bash(git branch -v*)",
+    "Bash(git cat-file*)",
+    "Bash(git describe*)",
+    "Bash(git diff*)",
+    "Bash(git for-each-ref*)",
+    "Bash(git grep*)",
+    "Bash(git log*)",
+    "Bash(git ls-files*)",
+    "Bash(git ls-tree*)",
+    "Bash(git merge-base*)",
+    "Bash(git name-rev*)",
+    "Bash(git remote -v*)",
+    "Bash(git rev-list*)",
+    "Bash(git rev-parse*)",
+    "Bash(git shortlog*)",
+    "Bash(git show*)",
+    "Bash(git show-ref*)",
+    "Bash(git status*)",
+    "Bash(git tag -l*)",
+    "Bash(git version*)",
+    "Bash(gh auth status*)",
+    "Bash(gh issue list*)",
+    "Bash(gh issue status*)",
+    "Bash(gh issue view*)",
+    "Bash(gh pr checks*)",
+    "Bash(gh pr diff*)",
+    "Bash(gh pr list*)",
+    "Bash(gh pr status*)",
+    "Bash(gh pr view*)",
+    "Bash(gh repo view*)",
+    "Bash(gh run list*)",
+    "Bash(gh run view*)",
+    "Bash(gh version*)",
 ];
 
-const CLAUDE_EXTRA_GH_API_DISALLOWED: [&str; 11] = [
-    "Bash(gh api *put*)",
-    "Bash(gh api *patch*)",
-    "Bash(gh api *delete*)",
-    "Bash(gh api *-X*)",
-    "Bash(gh api *--method*)",
-    "Bash(gh api *-f *)",
-    "Bash(gh api *-F *)",
-    "Bash(gh api *--field*)",
-    "Bash(gh api *--raw-field*)",
-    "Bash(gh api *--input*)",
-    "Bash(gh api *graphql*)",
+const CLAUDE_DISALLOWED_TOOLS: [&str; 3] = ["Edit", "NotebookEdit", "Write"];
+
+const AGY_ALLOWED_PERMISSIONS: [&str; 44] = [
+    "read_file",
+    "list_dir",
+    "grep_search",
+    "find_by_name",
+    "command(git annotate)",
+    "command(git blame)",
+    "command(git branch --list)",
+    "command(git branch --show-current)",
+    "command(git branch -a)",
+    "command(git branch -l)",
+    "command(git branch -r)",
+    "command(git branch -v)",
+    "command(git cat-file)",
+    "command(git describe)",
+    "command(git diff)",
+    "command(git for-each-ref)",
+    "command(git grep)",
+    "command(git log)",
+    "command(git ls-files)",
+    "command(git ls-tree)",
+    "command(git merge-base)",
+    "command(git name-rev)",
+    "command(git remote -v)",
+    "command(git rev-list)",
+    "command(git rev-parse)",
+    "command(git shortlog)",
+    "command(git show)",
+    "command(git show-ref)",
+    "command(git status)",
+    "command(git tag -l)",
+    "command(git version)",
+    "command(gh auth status)",
+    "command(gh issue list)",
+    "command(gh issue status)",
+    "command(gh issue view)",
+    "command(gh pr checks)",
+    "command(gh pr diff)",
+    "command(gh pr list)",
+    "command(gh pr status)",
+    "command(gh pr view)",
+    "command(gh repo view)",
+    "command(gh run list)",
+    "command(gh run view)",
+    "command(gh version)",
 ];
 
-const AGY_DENIED_COMMANDS: [&str; 58] = [
-    "command(git commit)",
-    "command(git push)",
-    "command(git add)",
-    "command(git checkout)",
-    "command(git switch)",
-    "command(git reset)",
-    "command(git rebase)",
-    "command(git merge)",
-    "command(git rm)",
-    "command(git mv)",
-    "command(git clean)",
-    "command(git restore)",
-    "command(git apply)",
-    "command(git am)",
-    "command(git cherry-pick)",
-    "command(git revert)",
-    "command(git stash)",
-    "command(git pull)",
-    "command(git tag)",
-    "command(git update-ref)",
-    "command(git branch -d)",
-    "command(git branch -D)",
-    "command(git branch -m)",
-    "command(git branch -M)",
-    "command(git branch -f)",
-    "command(gh pr review)",
-    "command(gh pr comment)",
-    "command(gh pr merge)",
-    "command(gh pr edit)",
-    "command(gh pr close)",
-    "command(gh pr create)",
-    "command(gh pr reopen)",
-    "command(gh pr ready)",
-    "command(gh pr lock)",
-    "command(gh pr unlock)",
-    "command(gh issue create)",
-    "command(gh issue comment)",
-    "command(gh issue edit)",
-    "command(gh issue close)",
-    "command(gh issue reopen)",
-    "command(gh issue delete)",
-    "command(gh issue transfer)",
-    "command(gh issue lock)",
-    "command(gh issue unlock)",
-    "command(gh release create)",
-    "command(gh release edit)",
-    "command(gh release delete)",
-    "command(gh gist create)",
-    "command(gh gist edit)",
-    "command(gh gist delete)",
-    "command(gh repo create)",
-    "command(gh repo delete)",
-    "command(gh repo edit)",
-    "command(gh repo fork)",
-    "command(gh workflow run)",
-    "command(gh run rerun)",
-    "command(gh run cancel)",
-    "command(gh api graphql)",
+const AGY_DENIED_PERMISSIONS: [&str; 2] = ["write_file", "edit_file"];
+
+const REVIEW_SCRUBBED_ENV_VARS: [&str; 10] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +177,7 @@ struct ReviewGuardPolicy {
     gh_readonly_subcommands: BTreeMap<String, BTreeSet<String>>,
     gh_api_readonly_bool_flags: BTreeSet<String>,
     gh_api_readonly_value_flags: BTreeSet<String>,
+    shell_readonly_commands: BTreeSet<String>,
 }
 
 fn policy() -> &'static ReviewGuardPolicy {
@@ -240,6 +211,7 @@ fn policy() -> &'static ReviewGuardPolicy {
         assert!(!parsed.gh_readonly_subcommands.is_empty());
         assert!(!parsed.gh_api_readonly_bool_flags.is_empty());
         assert!(!parsed.gh_api_readonly_value_flags.is_empty());
+        assert!(!parsed.shell_readonly_commands.is_empty());
         parsed
     })
 }
@@ -356,19 +328,45 @@ impl ReadOnlyHttpMethod {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OsSandbox {
+    #[cfg(target_os = "linux")]
+    Bubblewrap {
+        program: PathBuf,
+        scratch_tmp: PathBuf,
+        writable_bind: Option<PathBuf>,
+        unshare_net: bool,
+    },
+    #[cfg(target_os = "macos")]
+    SandboxExec {
+        program: PathBuf,
+        profile_path: PathBuf,
+    },
+    Unavailable,
+}
+
 #[derive(Debug)]
 pub struct ReviewGuard {
     guard_dir: GuardDir,
+    scratch_tmp: PathBuf,
     shim_path: OsString,
     snapshot: Option<Box<ReviewWorktreeSnapshot>>,
     harness: HarnessGuard,
+    sandbox: OsSandbox,
 }
 
 #[derive(Debug)]
 enum HarnessGuard {
-    Claude { disallowed_tools: String },
-    Agy { settings_json: String },
-    Pi { extension_path: PathBuf },
+    Claude {
+        allowed_tools: String,
+        disallowed_tools: String,
+    },
+    Agy {
+        settings_json: String,
+    },
+    Pi {
+        extension_path: PathBuf,
+    },
 }
 
 impl Drop for ReviewGuard {
@@ -379,7 +377,18 @@ impl Drop for ReviewGuard {
 
 impl ReviewGuard {
     pub fn prepare(harness: StepHarness, worktree: &Path) -> Result<Self, String> {
+        Self::prepare_with_report_file(harness, worktree, None)
+    }
+
+    pub fn prepare_with_report_file(
+        harness: StepHarness,
+        worktree: &Path,
+        report_file: Option<&Path>,
+    ) -> Result<Self, String> {
         let roots = WorktreeRoots::resolve(worktree)?;
+        let allowed_write = report_file
+            .map(|path| resolve_allowed_write_path(path, &roots))
+            .transpose()?;
         let snapshot = ReviewWorktreeSnapshot::capture(worktree)?.map(Box::new);
         let executable = std::env::current_exe()
             .map_err(|error| format!("review-only guard could not locate lune: {error}"))?;
@@ -388,35 +397,51 @@ impl ReviewGuard {
             .ok_or_else(|| format!("review-only guard: {} is not UTF-8", executable.display()))?;
         let guard_dir = make_guard_dir()?;
 
-        let setup = (|| -> Result<(OsString, HarnessGuard), String> {
+        let setup = (|| -> Result<(PathBuf, OsString, HarnessGuard, OsSandbox), String> {
+            let scratch_tmp = guard_dir.as_path().join("tmp");
+            let mut tmp_builder = fs::DirBuilder::new();
+            tmp_builder.mode(0o700);
+            tmp_builder
+                .create(&scratch_tmp)
+                .map_err(|error| format!("{}: {error}", scratch_tmp.display()))?;
             let shim_path = build_shim_path(&guard_dir)?;
             write_tool_shim(&guard_dir, GuardedTool::Git, executable_path)?;
             write_tool_shim(&guard_dir, GuardedTool::Gh, executable_path)?;
             let harness_guard = match harness {
                 StepHarness::Claude => HarnessGuard::Claude {
+                    allowed_tools: claude_allowed_tools_for_roots(&roots)?,
                     disallowed_tools: claude_disallowed_tools_for_roots(&roots)?,
                 },
                 StepHarness::Agy => HarnessGuard::Agy {
                     settings_json: agy_review_settings_for_roots(&roots)?,
                 },
                 StepHarness::Pi => {
-                    let source = pi_review_extension_source_for_roots(&roots);
+                    let allowed_paths: Vec<&str> = allowed_write
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .into_iter()
+                        .collect();
+                    let source = pi_review_extension_source_for_roots(&roots, &allowed_paths)?;
                     let extension_path = guard_dir.as_path().join("review-guard.ts");
                     fs::write(&extension_path, source)
                         .map_err(|error| format!("{}: {error}", extension_path.display()))?;
                     HarnessGuard::Pi { extension_path }
                 }
             };
-            Ok((shim_path, harness_guard))
+            let sandbox =
+                detect_os_sandbox(&guard_dir, &scratch_tmp, allowed_write.as_deref(), &roots)?;
+            Ok((scratch_tmp, shim_path, harness_guard, sandbox))
         })();
 
         match setup {
-            Ok((shim_path, harness_guard)) => {
+            Ok((scratch_tmp, shim_path, harness_guard, sandbox)) => {
                 let guard = Self {
                     guard_dir,
+                    scratch_tmp,
                     shim_path,
                     snapshot,
                     harness: harness_guard,
+                    sandbox,
                 };
                 assert_eq!(guard.harness(), harness);
                 assert!(!guard.shim_path.is_empty());
@@ -443,11 +468,58 @@ impl ReviewGuard {
         self.guard_dir.as_path()
     }
 
+    #[must_use]
+    pub const fn os_sandbox_active(&self) -> bool {
+        !matches!(self.sandbox, OsSandbox::Unavailable)
+    }
+
+    #[must_use]
+    pub fn sandboxed_command(&self, harness_program: &str) -> Command {
+        assert_ne!(harness_program, "");
+        match &self.sandbox {
+            #[cfg(target_os = "linux")]
+            OsSandbox::Bubblewrap {
+                program,
+                scratch_tmp,
+                writable_bind,
+                unshare_net,
+            } => {
+                let mut command = Command::new(program);
+                command.args(bwrap_args(
+                    scratch_tmp,
+                    writable_bind.as_deref(),
+                    *unshare_net,
+                    harness_program,
+                ));
+                command
+            }
+            #[cfg(target_os = "macos")]
+            OsSandbox::SandboxExec {
+                program,
+                profile_path,
+            } => {
+                let mut command = Command::new(program);
+                command.arg("-f").arg(profile_path).arg(harness_program);
+                command
+            }
+            OsSandbox::Unavailable => Command::new(harness_program),
+        }
+    }
+
     pub fn apply_harness_args(&self, command: &mut Command) {
         match &self.harness {
-            HarnessGuard::Claude { disallowed_tools } => {
+            HarnessGuard::Claude {
+                allowed_tools,
+                disallowed_tools,
+            } => {
+                assert_ne!(allowed_tools, "");
                 assert_ne!(disallowed_tools, "");
-                command.args(["--disallowedTools", disallowed_tools.as_str()]);
+                command.args([
+                    "--allowedTools",
+                    allowed_tools.as_str(),
+                    "--disallowedTools",
+                    disallowed_tools.as_str(),
+                ]);
             }
             HarnessGuard::Agy { settings_json } => {
                 assert_ne!(settings_json, "");
@@ -465,6 +537,9 @@ impl ReviewGuard {
         assert!(!self.shim_path.is_empty());
         command.env("PATH", &self.shim_path);
         command.env(GUARD_DIR_ENV, self.guard_dir.as_path());
+        command.env("TMPDIR", &self.scratch_tmp);
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        scrub_review_env(command, policy());
     }
 
     pub fn verify_worktree_unchanged(&self) -> Result<(), String> {
@@ -473,6 +548,11 @@ impl ReviewGuard {
             None => Ok(()),
         }
     }
+}
+
+pub fn claude_allowed_tools(worktree: &Path) -> Result<String, String> {
+    let roots = WorktreeRoots::resolve(worktree)?;
+    claude_allowed_tools_for_roots(&roots)
 }
 
 pub fn claude_disallowed_tools(worktree: &Path) -> Result<String, String> {
@@ -486,8 +566,30 @@ pub fn agy_review_settings(worktree: &Path) -> Result<String, String> {
 }
 
 pub fn pi_review_extension_source(worktree: &Path) -> Result<String, String> {
+    pi_review_extension_source_with_allowed_writes(worktree, &[])
+}
+
+pub fn pi_review_extension_source_with_allowed_writes(
+    worktree: &Path,
+    allowed_writes: &[&Path],
+) -> Result<String, String> {
     let roots = WorktreeRoots::resolve(worktree)?;
-    Ok(pi_review_extension_source_for_roots(&roots))
+    if allowed_writes.len() > ALLOWED_WRITE_PATHS_MAX {
+        return Err(format!(
+            "review-only guard: allowed write paths exceed {ALLOWED_WRITE_PATHS_MAX}"
+        ));
+    }
+    let mut resolved_paths = Vec::with_capacity(allowed_writes.len());
+    for path in allowed_writes {
+        let resolved = resolve_allowed_write_path(path, &roots)?;
+        let utf8 = resolved
+            .to_str()
+            .ok_or_else(|| format!("review-only guard: {} is not UTF-8", resolved.display()))?
+            .to_owned();
+        resolved_paths.push(utf8);
+    }
+    let refs: Vec<&str> = resolved_paths.iter().map(String::as_str).collect();
+    pi_review_extension_source_for_roots(&roots, &refs)
 }
 
 fn build_shim_path(guard_dir: &GuardDir) -> Result<OsString, String> {
@@ -540,53 +642,42 @@ fn validate_rule_path(path: &str, harness: RulePathHarness) -> Result<(), String
     Ok(())
 }
 
-fn claude_disallowed_tools_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
-    let root_list = roots.as_vec();
-    let expected_count =
-        CLAUDE_BASE_DISALLOWED_TOOLS.len() + CLAUDE_EXTRA_GH_API_DISALLOWED.len() + root_list.len();
-    let mut rules = Vec::with_capacity(expected_count);
-    rules.extend(
-        CLAUDE_BASE_DISALLOWED_TOOLS
-            .iter()
-            .map(|rule| (*rule).to_owned()),
-    );
-    for root in root_list {
+fn claude_allowed_tools_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
+    for root in roots.as_vec() {
         validate_rule_path(root, RulePathHarness::Claude)?;
-        let trimmed = root.trim_end_matches('/');
-        let without_leading = trimmed.trim_start_matches('/');
-        assert_ne!(without_leading, "");
-        rules.push(format!("Write(//{without_leading}/**)"));
     }
-    rules.extend(
-        CLAUDE_EXTRA_GH_API_DISALLOWED
-            .iter()
-            .map(|rule| (*rule).to_owned()),
-    );
-    assert_eq!(rules.len(), expected_count);
-    Ok(rules.join(","))
+    Ok(CLAUDE_ALLOWED_TOOLS.join(","))
+}
+
+fn claude_disallowed_tools_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
+    for root in roots.as_vec() {
+        validate_rule_path(root, RulePathHarness::Claude)?;
+    }
+    Ok(CLAUDE_DISALLOWED_TOOLS.join(","))
 }
 
 fn agy_review_settings_for_roots(roots: &WorktreeRoots) -> Result<String, String> {
-    let root_list = roots.as_vec();
-    let expected_count = root_list.len() + AGY_DENIED_COMMANDS.len();
-    let mut deny = Vec::with_capacity(expected_count);
-    for root in root_list {
+    for root in roots.as_vec() {
         validate_rule_path(root, RulePathHarness::Agy)?;
-        let trimmed = root.trim_end_matches('/');
-        assert_ne!(trimmed, "");
-        deny.push(format!("write_file({trimmed})"));
     }
-    deny.extend(AGY_DENIED_COMMANDS.iter().map(|rule| (*rule).to_owned()));
-    assert_eq!(deny.len(), expected_count);
     let settings = json!({
         "permissions": {
-            "deny": deny,
+            "allow": AGY_ALLOWED_PERMISSIONS.as_slice(),
+            "deny": AGY_DENIED_PERMISSIONS.as_slice(),
         }
     });
-    Ok(serde_json::to_string(&settings).expect("agy deny settings JSON serializes"))
+    Ok(serde_json::to_string(&settings).expect("agy review settings JSON serializes"))
 }
 
-fn pi_review_extension_source_for_roots(roots: &WorktreeRoots) -> String {
+fn pi_review_extension_source_for_roots(
+    roots: &WorktreeRoots,
+    allowed_write_paths: &[&str],
+) -> Result<String, String> {
+    if allowed_write_paths.len() > ALLOWED_WRITE_PATHS_MAX {
+        return Err(format!(
+            "review-only guard: allowed write paths exceed {ALLOWED_WRITE_PATHS_MAX}"
+        ));
+    }
     assert!(
         PI_REVIEW_GUARD_TEMPLATE.contains(PI_WORKTREE_ROOTS_PLACEHOLDER),
         "pi review guard template contains worktree roots placeholder"
@@ -595,14 +686,23 @@ fn pi_review_extension_source_for_roots(roots: &WorktreeRoots) -> String {
         PI_REVIEW_GUARD_TEMPLATE.contains(PI_POLICY_PLACEHOLDER),
         "pi review guard template contains policy placeholder"
     );
+    assert!(
+        PI_REVIEW_GUARD_TEMPLATE.contains(PI_ALLOWED_WRITE_PATHS_PLACEHOLDER),
+        "pi review guard template contains allowed write paths placeholder"
+    );
     let roots_json =
         serde_json::to_string(&roots.as_vec()).expect("UTF-8 worktree roots serialize to JSON");
     let roots_literal = serde_json::to_string(&roots_json).expect("JSON string literal serializes");
     let policy_literal = serde_json::to_string(REVIEW_GUARD_POLICY_JSON)
         .expect("embedded policy JSON string literal serializes");
+    let allowed_json = serde_json::to_string(allowed_write_paths)
+        .expect("UTF-8 allowed write paths serialize to JSON");
+    let allowed_literal =
+        serde_json::to_string(&allowed_json).expect("JSON string literal serializes");
     let with_roots =
         PI_REVIEW_GUARD_TEMPLATE.replacen(PI_WORKTREE_ROOTS_PLACEHOLDER, &roots_literal, 1);
-    let rendered = with_roots.replacen(PI_POLICY_PLACEHOLDER, &policy_literal, 1);
+    let with_policy = with_roots.replacen(PI_POLICY_PLACEHOLDER, &policy_literal, 1);
+    let rendered = with_policy.replacen(PI_ALLOWED_WRITE_PATHS_PLACEHOLDER, &allowed_literal, 1);
     assert!(
         !rendered.contains(PI_WORKTREE_ROOTS_PLACEHOLDER),
         "pi review guard template must not retain unreplaced worktree roots placeholder"
@@ -611,7 +711,288 @@ fn pi_review_extension_source_for_roots(roots: &WorktreeRoots) -> String {
         !rendered.contains(PI_POLICY_PLACEHOLDER),
         "pi review guard template must not retain unreplaced policy placeholder"
     );
-    rendered
+    assert!(
+        !rendered.contains(PI_ALLOWED_WRITE_PATHS_PLACEHOLDER),
+        "pi review guard template must not retain unreplaced allowed write paths placeholder"
+    );
+    Ok(rendered)
+}
+
+fn is_path_inside_roots(candidate: &Path, roots: &WorktreeRoots) -> bool {
+    let canonical_candidate = fs::canonicalize(candidate).ok();
+    for root in roots.as_vec() {
+        let root_path = Path::new(root);
+        if candidate == root_path || candidate.starts_with(root_path) {
+            return true;
+        }
+        if let Some(canon) = &canonical_candidate
+            && (canon == root_path || canon.starts_with(root_path))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_allowed_write_path(path: &Path, roots: &WorktreeRoots) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("review-only guard: allowed write path must not be empty".to_owned());
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("review-only guard could not read cwd: {error}"))?
+            .join(path)
+    };
+    let resolved = if let Ok(canon) = fs::canonicalize(&absolute) {
+        canon
+    } else if let (Some(parent), Some(file_name)) = (absolute.parent(), absolute.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        canon_parent.join(file_name)
+    } else {
+        absolute
+    };
+    let Some(as_str) = resolved.to_str() else {
+        return Err(format!(
+            "review-only guard: {} is not UTF-8",
+            resolved.display()
+        ));
+    };
+    if as_str.trim_end_matches('/').is_empty() {
+        return Err(
+            "review-only step refused: allowed write path cannot be filesystem root".to_owned(),
+        );
+    }
+    if is_path_inside_roots(&resolved, roots) {
+        return Err(format!(
+            "review-only step refused: allowed write path {} cannot be inside the worktree",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn safe_writable_bind_target(report_file: &Path, roots: &WorktreeRoots) -> Option<PathBuf> {
+    if is_path_inside_roots(report_file, roots) {
+        return None;
+    }
+    if report_file.exists() {
+        return Some(report_file.to_path_buf());
+    }
+    let parent = report_file.parent()?;
+    if !parent.is_dir() || is_path_inside_roots(parent, roots) {
+        return None;
+    }
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let denied_broad_dirs: [&Path; 4] = [
+        Path::new("/"),
+        Path::new("/tmp"),
+        Path::new("/var/tmp"),
+        Path::new("/private/tmp"),
+    ];
+    if denied_broad_dirs.contains(&canon_parent.as_path()) {
+        return None;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        if canon_parent == home_path
+            || fs::canonicalize(&home_path).is_ok_and(|canon_home| canon_home == canon_parent)
+        {
+            return None;
+        }
+    }
+    Some(canon_parent)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn bwrap_args(
+    scratch_tmp: &Path,
+    writable_bind: Option<&Path>,
+    unshare_net: bool,
+    harness_program: &str,
+) -> Vec<OsString> {
+    assert_ne!(harness_program, "");
+    let mut args = vec![
+        OsString::from("--ro-bind"),
+        OsString::from("/"),
+        OsString::from("/"),
+        OsString::from("--dev"),
+        OsString::from("/dev"),
+        OsString::from("--proc"),
+        OsString::from("/proc"),
+        OsString::from("--bind"),
+        scratch_tmp.as_os_str().to_os_string(),
+        scratch_tmp.as_os_str().to_os_string(),
+    ];
+    if let Some(bind) = writable_bind {
+        args.push(OsString::from("--bind"));
+        args.push(bind.as_os_str().to_os_string());
+        args.push(bind.as_os_str().to_os_string());
+    }
+    if unshare_net {
+        args.push(OsString::from("--unshare-net"));
+    }
+    args.push(OsString::from("--die-with-parent"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(harness_program));
+    args
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_quote_path(path: &Path) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("review-only sandbox: {} is not UTF-8", path.display()))?;
+    if raw.is_empty()
+        || raw.contains('"')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains('\n')
+        || raw.contains('\r')
+    {
+        return Err(format!(
+            "review-only sandbox: path {raw:?} cannot be safely encoded in Seatbelt profile"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_profile(
+    scratch_tmp: &Path,
+    report_file: Option<&Path>,
+    deny_network: bool,
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    let tmp_quoted = seatbelt_quote_path(scratch_tmp)?;
+    let mut profile = format!(
+        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"{tmp_quoted}\"))\n"
+    );
+    if let Some(report) = report_file {
+        let report_quoted = seatbelt_quote_path(report)?;
+        let _ = writeln!(profile, "(allow file-write* (literal \"{report_quoted}\"))");
+    }
+    if deny_network {
+        profile.push_str("(deny network*)\n");
+    }
+    Ok(profile)
+}
+
+#[cfg(target_os = "linux")]
+fn find_executable_on_path(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for (scanned, entry) in std::env::split_paths(&path_var).enumerate() {
+        if scanned >= PATH_ENTRIES_MAX {
+            break;
+        }
+        let candidate = entry.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "macOS Seatbelt profile setup is fallible"
+)]
+fn detect_os_sandbox(
+    _guard_dir: &GuardDir,
+    scratch_tmp: &Path,
+    report_file: Option<&Path>,
+    roots: &WorktreeRoots,
+) -> Result<OsSandbox, String> {
+    let Some(bwrap) = find_executable_on_path("bwrap") else {
+        return Ok(OsSandbox::Unavailable);
+    };
+    let probe = Command::new(&bwrap)
+        .args(["--ro-bind", "/", "/", "--unshare-net", "--", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match probe {
+        Ok(status) if status.success() => Ok(OsSandbox::Bubblewrap {
+            program: bwrap,
+            scratch_tmp: scratch_tmp.to_path_buf(),
+            writable_bind: report_file.and_then(|path| safe_writable_bind_target(path, roots)),
+            unshare_net: true,
+        }),
+        _ => Ok(OsSandbox::Unavailable),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_os_sandbox(
+    guard_dir: &GuardDir,
+    scratch_tmp: &Path,
+    report_file: Option<&Path>,
+    _roots: &WorktreeRoots,
+) -> Result<OsSandbox, String> {
+    let program = PathBuf::from("/usr/bin/sandbox-exec");
+    if !is_executable_file(&program) {
+        return Ok(OsSandbox::Unavailable);
+    }
+    let profile = seatbelt_profile(scratch_tmp, report_file, true)?;
+    let profile_path = guard_dir.as_path().join("review-sandbox.sb");
+    fs::write(&profile_path, profile)
+        .map_err(|error| format!("{}: {error}", profile_path.display()))?;
+    let probe = Command::new(&program)
+        .arg("-f")
+        .arg(&profile_path)
+        .arg("/usr/bin/true")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match probe {
+        Ok(status) if status.success() => Ok(OsSandbox::SandboxExec {
+            program,
+            profile_path,
+        }),
+        _ => Ok(OsSandbox::Unavailable),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "macOS Seatbelt profile setup is fallible"
+)]
+fn detect_os_sandbox(
+    _guard_dir: &GuardDir,
+    _scratch_tmp: &Path,
+    _report_file: Option<&Path>,
+    _roots: &WorktreeRoots,
+) -> Result<OsSandbox, String> {
+    Ok(OsSandbox::Unavailable)
+}
+
+fn scrub_review_env(command: &mut Command, rules: &ReviewGuardPolicy) {
+    for var in REVIEW_SCRUBBED_ENV_VARS {
+        command.env_remove(var);
+    }
+    for var in &rules.git_dangerous_env_vars {
+        command.env_remove(var);
+    }
+    for (count, (key, _)) in std::env::vars_os().enumerate() {
+        if count >= ENV_VARS_MAX {
+            break;
+        }
+        let Some(name) = key.to_str() else {
+            command.env_remove(&key);
+            continue;
+        };
+        if is_dangerous_env_name(name, rules) {
+            command.env_remove(&key);
+        }
+    }
 }
 
 fn make_guard_dir() -> Result<GuardDir, String> {
@@ -1652,50 +2033,77 @@ mod tests {
     #[test]
     fn harness_guard_configs_encode_worktree_and_refuse_unsafe_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let claude = claude_disallowed_tools(dir.path()).unwrap();
-        assert!(claude.contains("Edit"), "{claude}");
-        assert!(claude.contains("NotebookEdit"), "{claude}");
-        assert!(claude.contains("Write(./**)"), "{claude}");
-        let trimmed = dir.path().to_str().unwrap().trim_start_matches('/');
+        let claude_allowed = claude_allowed_tools(dir.path()).unwrap();
+        assert!(claude_allowed.contains("Read"), "{claude_allowed}");
+        assert!(claude_allowed.contains("Glob"), "{claude_allowed}");
+        assert!(claude_allowed.contains("Grep"), "{claude_allowed}");
         assert!(
-            claude.contains(&format!("Write(//{trimmed}/**)")),
-            "{claude}"
+            claude_allowed.contains("Bash(git diff*)"),
+            "{claude_allowed}"
         );
-        assert!(claude.contains("Bash(gh api *--method*)"), "{claude}");
-        assert!(claude.contains("Bash(gh api *-f *)"), "{claude}");
+        assert!(
+            claude_allowed.contains("Bash(gh pr diff*)"),
+            "{claude_allowed}"
+        );
+        assert!(!claude_allowed.contains("Write"), "{claude_allowed}");
+        assert!(!claude_allowed.contains("Edit"), "{claude_allowed}");
+
+        let claude_disallowed = claude_disallowed_tools(dir.path()).unwrap();
+        assert_eq!(claude_disallowed, "Edit,NotebookEdit,Write");
 
         let agy_raw = agy_review_settings(dir.path()).unwrap();
         let agy_json: serde_json::Value = serde_json::from_str(&agy_raw).unwrap();
+        let allow = agy_json["permissions"]["allow"].as_array().unwrap();
         let deny = agy_json["permissions"]["deny"].as_array().unwrap();
         assert!(
-            deny.iter()
-                .any(|rule| rule.as_str() == Some(&format!("write_file({})", dir.path().display()))),
+            allow.iter().any(|rule| rule.as_str() == Some("read_file")),
             "{agy_raw}"
         );
         assert!(
-            deny.iter()
-                .any(|rule| rule.as_str() == Some("command(git commit)")),
+            allow
+                .iter()
+                .any(|rule| rule.as_str() == Some("command(git diff)")),
             "{agy_raw}"
         );
         assert!(
-            deny.iter()
-                .any(|rule| rule.as_str() == Some("command(gh api graphql)")),
+            allow
+                .iter()
+                .any(|rule| rule.as_str() == Some("command(gh pr diff)")),
+            "{agy_raw}"
+        );
+        assert!(
+            deny.iter().any(|rule| rule.as_str() == Some("write_file")),
+            "{agy_raw}"
+        );
+        assert!(
+            deny.iter().any(|rule| rule.as_str() == Some("edit_file")),
             "{agy_raw}"
         );
         assert!(
             !deny
                 .iter()
-                .any(|rule| rule.as_str() == Some("command(gh api)")),
-            "{agy_raw}"
+                .any(|rule| rule.as_str() == Some(&format!("write_file({})", dir.path().display()))),
+            "write_file must be denied globally, not only for worktree: {agy_raw}"
         );
 
         let pi_source = pi_review_extension_source(dir.path()).unwrap();
         assert!(!pi_source.contains(PI_WORKTREE_ROOTS_PLACEHOLDER));
         assert!(!pi_source.contains(PI_POLICY_PLACEHOLDER));
+        assert!(!pi_source.contains(PI_ALLOWED_WRITE_PATHS_PLACEHOLDER));
+
+        let inside_report = dir.path().join("report.json");
+        assert!(
+            pi_review_extension_source_with_allowed_writes(dir.path(), &[&inside_report]).is_err(),
+            "allowed write path inside worktree must be refused"
+        );
 
         for bad_name in ["bad,path", "bad)path", "bad*path", "bad?path", "bad[a]path"] {
             let bad_dir = dir.path().join(bad_name);
             fs::create_dir_all(&bad_dir).unwrap();
+            assert!(
+                claude_allowed_tools(&bad_dir).is_err(),
+                "claude should refuse {bad_name}"
+            );
             assert!(
                 claude_disallowed_tools(&bad_dir).is_err(),
                 "claude should refuse {bad_name}"
@@ -1705,9 +2113,109 @@ mod tests {
         fs::create_dir_all(&agy_bad).unwrap();
         assert!(agy_review_settings(&agy_bad).is_err());
 
+        assert!(claude_allowed_tools(Path::new("/")).is_err());
         assert!(claude_disallowed_tools(Path::new("/")).is_err());
         assert!(agy_review_settings(Path::new("/")).is_err());
         assert!(pi_review_extension_source(Path::new("/")).is_err());
         assert!(ReviewGuard::prepare(StepHarness::Claude, &dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn os_sandbox_args_and_seatbelt_profile_enforce_readonly_and_network_isolation() {
+        let scratch = Path::new("/tmp/lune-guard-test/tmp");
+        let report_dir = Path::new("/tmp/lune-run-123");
+        let args = bwrap_args(scratch, Some(report_dir), true, "claude");
+        let as_strs: Vec<&str> = args.iter().map(|s| s.to_str().unwrap()).collect();
+        assert!(as_strs.windows(3).any(|w| w == ["--ro-bind", "/", "/"]));
+        assert!(as_strs.windows(3).any(|w| w
+            == [
+                "--bind",
+                "/tmp/lune-guard-test/tmp",
+                "/tmp/lune-guard-test/tmp"
+            ]));
+        assert!(
+            as_strs
+                .windows(3)
+                .any(|w| w == ["--bind", "/tmp/lune-run-123", "/tmp/lune-run-123"])
+        );
+        assert!(as_strs.contains(&"--unshare-net"));
+        assert!(as_strs.contains(&"--die-with-parent"));
+        assert_eq!(as_strs.last().copied(), Some("claude"));
+
+        let profile = seatbelt_profile(
+            scratch,
+            Some(Path::new("/tmp/lune-run-123/report.json")),
+            true,
+        )
+        .unwrap();
+        assert!(profile.contains("(deny file-write*)"), "{profile}");
+        assert!(
+            profile.contains("(allow file-write* (subpath \"/tmp/lune-guard-test/tmp\"))"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-write* (literal \"/tmp/lune-run-123/report.json\"))"),
+            "{profile}"
+        );
+        assert!(profile.contains("(deny network*)"), "{profile}");
+
+        assert!(seatbelt_profile(Path::new("/tmp/bad\"quote"), None, true).is_err());
+        assert!(seatbelt_profile(Path::new("/tmp/bad\nline"), None, true).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let roots = WorktreeRoots::resolve(&worktree).unwrap();
+        assert_eq!(
+            safe_writable_bind_target(&run_dir.join("report.json"), &roots),
+            Some(fs::canonicalize(&run_dir).unwrap())
+        );
+        assert_eq!(
+            safe_writable_bind_target(&worktree.join("report.json"), &roots),
+            None
+        );
+        assert_eq!(
+            safe_writable_bind_target(Path::new("/tmp/report.json"), &roots),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_env_scrubs_credentials_and_sets_sandbox_tmpdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ReviewGuard::prepare(StepHarness::Claude, dir.path()).unwrap();
+        let mut command = Command::new("claude");
+        guard.apply_env(&mut command);
+
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        for scrubbed in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+        ] {
+            assert_eq!(
+                envs.get(OsStr::new(scrubbed)),
+                Some(&None),
+                "{scrubbed} must be explicitly removed"
+            );
+        }
+        assert_eq!(
+            envs.get(OsStr::new("GIT_TERMINAL_PROMPT")),
+            Some(&Some(OsStr::new("0")))
+        );
+        let tmpdir = envs
+            .get(OsStr::new("TMPDIR"))
+            .and_then(|v| *v)
+            .expect("TMPDIR must be set");
+        assert!(Path::new(tmpdir).starts_with(guard.shim_dir()));
     }
 }

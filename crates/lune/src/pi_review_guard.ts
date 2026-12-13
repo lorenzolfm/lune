@@ -3,7 +3,9 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 const WORKTREE_ROOTS_RAW: unknown = JSON.parse("LUNE_WORKTREE_ROOTS");
 const POLICY_RAW: unknown = JSON.parse("LUNE_REVIEW_GUARD_POLICY");
+const ALLOWED_WRITE_PATHS_RAW: unknown = JSON.parse("LUNE_ALLOWED_WRITE_PATHS");
 const WORKTREE_ROOTS_MAX = 2;
+const ALLOWED_WRITE_PATHS_MAX = 4;
 const COMMAND_BYTES_MAX = 16 * 1024;
 const TOKENS_MAX = 4096;
 const SEGMENTS_MAX = 256;
@@ -83,6 +85,7 @@ type ReviewGuardPolicy = {
   readonly ghReadonlySubcommands: Readonly<Record<string, ReadonlySet<string>>>;
   readonly ghApiReadonlyBoolFlags: ReadonlySet<string>;
   readonly ghApiReadonlyValueFlags: ReadonlySet<string>;
+  readonly shellReadonlyCommands: ReadonlySet<string>;
 };
 
 const ALLOW: GuardDecision = { kind: "allow" };
@@ -166,6 +169,7 @@ function parsePolicy(raw: unknown): ReviewGuardPolicy {
     ghReadonlySubcommands: parseGhReadonlyMap(raw, "ghReadonlySubcommands"),
     ghApiReadonlyBoolFlags: parseStringSet(raw, "ghApiReadonlyBoolFlags"),
     ghApiReadonlyValueFlags: parseStringSet(raw, "ghApiReadonlyValueFlags"),
+    shellReadonlyCommands: parseStringSet(raw, "shellReadonlyCommands"),
   };
 }
 
@@ -192,31 +196,11 @@ const TRANSPARENT_WRAPPERS = new Set<string>([
   "exec",
   "nice",
   "nohup",
-  "sudo",
   "time",
   "timeout",
 ]);
 
 const DIR_CHANGING_COMMANDS = new Set<string>(["cd", "pushd", "popd"]);
-
-const FILE_MUTATING_COMMANDS = new Set<string>([
-  "chgrp",
-  "chmod",
-  "chown",
-  "cp",
-  "dd",
-  "install",
-  "ln",
-  "mkdir",
-  "mv",
-  "patch",
-  "rm",
-  "rmdir",
-  "shred",
-  "tee",
-  "touch",
-  "truncate",
-]);
 
 function isNotFoundError(error: unknown): boolean {
   if (!isRecord(error)) {
@@ -251,6 +235,37 @@ function resolveCanonicalRoots(raw: unknown): readonly string[] {
 
 const POLICY: ReviewGuardPolicy = parsePolicy(POLICY_RAW);
 const CANONICAL_WORKTREE_ROOTS: readonly string[] = resolveCanonicalRoots(WORKTREE_ROOTS_RAW);
+
+function resolveAllowedWritePaths(
+  raw: unknown,
+  roots: readonly string[],
+): ReadonlySet<string> {
+  invariant(Array.isArray(raw), "allowedWritePaths must be an array");
+  invariant(raw.length <= ALLOWED_WRITE_PATHS_MAX, "allowedWritePaths exceeds limit");
+  const allowed = new Set<string>();
+  for (const item of raw) {
+    invariant(
+      typeof item === "string" && item.length > 0 && isAbsolute(item),
+      "allowedWritePaths entry must be a non-empty absolute path",
+    );
+    const normalized = resolve(item);
+    invariant(normalized !== sep, "allowed write path cannot be filesystem root");
+    const resolved = resolveWithExistingAncestor(normalized, sep);
+    invariant(resolved.ok, "allowed write path must resolve safely");
+    invariant(
+      !isInsideWorktree(resolved.path, sep, roots),
+      "allowed write path must not be inside the worktree",
+    );
+    allowed.add(normalized);
+    allowed.add(resolved.path);
+  }
+  return allowed;
+}
+
+const ALLOWED_WRITE_PATHS: ReadonlySet<string> = resolveAllowedWritePaths(
+  ALLOWED_WRITE_PATHS_RAW,
+  CANONICAL_WORKTREE_ROOTS,
+);
 
 function pushPathComponents(stack: string[], rawPath: string): boolean {
   const parts = rawPath.split(sep);
@@ -362,6 +377,25 @@ function isDangerousEnvName(name: string): boolean {
   );
 }
 
+function isAllowedWriteTarget(
+  targetPath: string,
+  cwd: string,
+  roots: readonly string[],
+  allowedPaths: ReadonlySet<string>,
+): boolean {
+  if (targetPath.length === 0 || allowedPaths.size === 0) {
+    return false;
+  }
+  if (isInsideWorktree(targetPath, cwd, roots)) {
+    return false;
+  }
+  const resolved = resolveWithExistingAncestor(targetPath, cwd);
+  if (!resolved.ok) {
+    return false;
+  }
+  return allowedPaths.has(resolved.path);
+}
+
 function checkShellWriteTarget(
   target: string,
   cwd: string,
@@ -382,6 +416,11 @@ function checkShellWriteTarget(
   }
   if (isInsideWorktree(target, cwd, roots)) {
     return block(description);
+  }
+  if (!isAllowedWriteTarget(target, cwd, roots, ALLOWED_WRITE_PATHS)) {
+    return block(
+      `review-only step: output redirection to ${target} outside allowed write paths is not allowed`,
+    );
   }
   return ALLOW;
 }
@@ -1505,39 +1544,6 @@ function unwrapSegment(words: readonly string[]): UnwrappedSegment {
           wordIndex += 1;
         }
       }
-    } else if (base === "sudo") {
-      while (wordIndex < words.length) {
-        const flag = words[wordIndex];
-        if (flag === undefined || !flag.startsWith("-")) break;
-        if (flag === "--") {
-          wordIndex += 1;
-          break;
-        }
-        if (flag === "-D" || flag === "--chdir") {
-          changedDir = true;
-          wordIndex += 2;
-          continue;
-        }
-        if (flag.startsWith("--chdir=") || (flag.startsWith("-D") && flag.length > 2)) {
-          changedDir = true;
-          wordIndex += 1;
-          continue;
-        }
-        if (
-          flag === "-u" ||
-          flag === "-g" ||
-          flag === "-C" ||
-          flag === "-h" ||
-          flag === "-p" ||
-          flag === "-r" ||
-          flag === "-t" ||
-          flag === "-U"
-        ) {
-          wordIndex += 2;
-        } else {
-          wordIndex += 1;
-        }
-      }
     } else if (base === "exec") {
       while (wordIndex < words.length) {
         const flag = words[wordIndex];
@@ -1593,134 +1599,72 @@ function unwrapSegment(words: readonly string[]): UnwrappedSegment {
   return { ok: true, words: words.slice(wordIndex), changedDir };
 }
 
-function extractMutatingTargets(commandName: string, args: readonly string[]): readonly string[] {
-  const targets: string[] = [];
-  let afterDoubleDash = false;
-  for (const arg of args) {
-    if (!afterDoubleDash && arg === "--") {
-      afterDoubleDash = true;
-      continue;
-    }
-    if (afterDoubleDash || !arg.startsWith("-")) {
-      targets.push(arg);
-      continue;
-    }
-    if (
-      commandName === "cp" ||
-      commandName === "mv" ||
-      commandName === "ln" ||
-      commandName === "install"
-    ) {
-      if (arg.startsWith("--target-directory=")) {
-        targets.push(arg.slice("--target-directory=".length));
-      } else if (arg.startsWith("-t") && arg.length > 2) {
-        targets.push(arg.slice(2));
-      }
-    }
-    if (commandName === "patch") {
-      if (arg.startsWith("--directory=")) {
-        targets.push(arg.slice("--directory=".length));
-      } else if (arg.startsWith("-d") && arg.length > 2) {
-        targets.push(arg.slice(2));
-      } else if (arg.startsWith("--output=")) {
-        targets.push(arg.slice("--output=".length));
-      } else if (arg.startsWith("-o") && arg.length > 2) {
-        targets.push(arg.slice(2));
-      }
-    }
-  }
-  return targets;
-}
-
-function hasShortOrLongInPlaceFlag(args: readonly string[]): boolean {
-  for (const arg of args) {
-    if (arg === "--") {
-      break;
-    }
-    if (arg === "--in-place" || arg.startsWith("--in-place=")) {
-      return true;
-    }
-    if (arg.startsWith("-") && !arg.startsWith("--") && arg.slice(1).includes("i")) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function checkWorktreeMutation(
+function checkReadonlyShellCommand(
   commandName: string,
   args: readonly string[],
-  cwd: string,
-  roots: readonly string[],
-  cwdDirty: boolean,
 ): GuardDecision {
   invariant(commandName.length > 0, "command name must not be empty");
-  invariant(roots.length > 0, "worktree roots must not be empty");
-  if (commandName === "sed" || commandName === "perl" || commandName === "ruby") {
-    if (hasShortOrLongInPlaceFlag(args)) {
-      return block(`review-only step: ${commandName} in-place edit is not allowed`);
-    }
-    return ALLOW;
+  if (!POLICY.shellReadonlyCommands.has(commandName)) {
+    return block(`review-only step: shell command \`${commandName}\` is not in the read-only allowlist`);
   }
 
-  if (commandName === "dd") {
+  if (commandName === "rg") {
     for (const arg of args) {
-      if (arg.startsWith("of=")) {
-        const target = arg.slice(3);
-        const decision = checkShellWriteTarget(
-          target,
-          cwd,
-          roots,
-          cwdDirty,
-          "review-only step: writing inside the worktree via dd is not allowed",
-        );
-        if (decision.kind === "block") return decision;
+      if (arg === "--") break;
+      if (
+        arg === "--pre" ||
+        arg.startsWith("--pre=") ||
+        arg === "--pre-glob" ||
+        arg.startsWith("--pre-glob=")
+      ) {
+        return block(`review-only step: rg ${arg} is not allowed`);
       }
     }
-    return ALLOW;
+  } else if (commandName === "sort") {
+    for (const arg of args) {
+      if (arg === "--") break;
+      if (
+        arg === "-o" ||
+        arg === "--output" ||
+        arg.startsWith("--output=") ||
+        (arg.startsWith("-") && !arg.startsWith("--") && arg.slice(1).includes("o"))
+      ) {
+        return block(`review-only step: sort ${arg} is not allowed`);
+      }
+    }
+  } else if (commandName === "uniq") {
+    let positionals = 0;
+    let afterDoubleDash = false;
+    let skipNext = false;
+    for (const arg of args) {
+      if (skipNext) {
+        skipNext = false;
+        continue;
+      }
+      if (!afterDoubleDash && arg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
+        if (
+          arg === "-f" ||
+          arg === "-s" ||
+          arg === "-w" ||
+          arg === "--skip-fields" ||
+          arg === "--skip-chars" ||
+          arg === "--check-chars"
+        ) {
+          skipNext = true;
+        }
+        continue;
+      }
+      positionals += 1;
+      if (positionals > 1) {
+        return block("review-only step: uniq output file argument is not allowed");
+      }
+    }
   }
 
-  if (commandName === "tee") {
-    const targets = extractMutatingTargets(commandName, args);
-    for (const target of targets) {
-      const decision = checkShellWriteTarget(
-        target,
-        cwd,
-        roots,
-        cwdDirty,
-        `review-only step: writing ${target} inside the worktree is not allowed`,
-      );
-      if (decision.kind === "block") return decision;
-    }
-    return ALLOW;
-  }
-
-  if (FILE_MUTATING_COMMANDS.has(commandName)) {
-    if (commandName === "patch") {
-      const cwdDecision = checkShellWriteTarget(
-        ".",
-        cwd,
-        roots,
-        cwdDirty,
-        "review-only step: patch targeting the worktree is not allowed",
-      );
-      if (cwdDecision.kind === "block") return cwdDecision;
-    }
-    const paths = extractMutatingTargets(commandName, args);
-    if (paths.length === 0) {
-      return block(`review-only step: ${commandName} is not allowed in the worktree`);
-    }
-    for (const target of paths) {
-      const decision = checkShellWriteTarget(
-        target,
-        cwd,
-        roots,
-        cwdDirty,
-        `review-only step: ${commandName} targeting the worktree (${target}) is not allowed`,
-      );
-      if (decision.kind === "block") return decision;
-    }
-  }
   return ALLOW;
 }
 
@@ -1866,14 +1810,8 @@ function checkShellCommand(
         if (enqueueDecision.kind === "block") return enqueueDecision;
         continue;
       }
-      const mutationDecision = checkWorktreeMutation(
-        commandName,
-        args,
-        cwd,
-        roots,
-        effectiveCwdDirty,
-      );
-      if (mutationDecision.kind === "block") return mutationDecision;
+      const allowlistDecision = checkReadonlyShellCommand(commandName, args);
+      if (allowlistDecision.kind === "block") return allowlistDecision;
     }
 
     for (const nestedCommand of parsed.nested) {
@@ -1935,6 +1873,12 @@ export function checkToolCall(
         return {
           block: true,
           reason: `review-only step: writing inside the worktree (${parsed.path}) is not allowed`,
+        };
+      }
+      if (!isAllowedWriteTarget(parsed.path, cwd, CANONICAL_WORKTREE_ROOTS, ALLOWED_WRITE_PATHS)) {
+        return {
+          block: true,
+          reason: `review-only step: writing outside allowed output paths (${parsed.path}) is not allowed`,
         };
       }
       return undefined;
