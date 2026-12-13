@@ -50,8 +50,8 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Local voice**: On-device dictation (`Alt r`) and read-aloud (`Alt u` or
   `lune say`), using local models that lune fetches on demand.
 - **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
-  accept `linear.app` issue links (`ENG-123`) alongside GitHub issues to open a
-  worktree and start an agent on it.
+  accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
+  to open a worktree and start an agent on it.
 - **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
   agents), `Tree` and `Ask`, talking to luned over Tailscale.
 
@@ -172,10 +172,10 @@ copies the one under the cursor, or the whole log when the window is closed.
 `lune tray` puts a moon in the macOS menu bar or a Linux StatusNotifierItem
 tray (such as Waybar's `tray` module) with a count of waiting agents and
 commands, and `⊘` while luned does not answer. Its menu lists worktrees with
-those that need you on top, and clicking an entry raises its Ghostty window (or
-opens a new one). See [`docs/tray.md`](docs/tray.md) for Linux
-StatusNotifierItem behavior and full `launchd` (`nix-darwin`) and `systemd`
-(NixOS) login service units.
+those that need you on top, and clicking an entry takes lune to that worktree
+or view and raises its window (or opens Ghostty on a new lune). See
+[`docs/tray.md`](docs/tray.md) for Linux StatusNotifierItem behavior and full
+`launchd` (`nix-darwin`) and `systemd` (NixOS) login service units.
 
 [`skills/lune/SKILL.md`](skills/lune/SKILL.md) teaches an agent the `lune`
 commands, and is the best tour of what they do.
