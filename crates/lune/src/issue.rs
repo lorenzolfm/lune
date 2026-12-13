@@ -526,10 +526,19 @@ struct Found {
 }
 
 #[derive(Debug)]
+struct FollowUpModal {
+    target_repo: OnGitHub,
+    gh_user: Option<GitHubOwner>,
+    followup: FollowUpTarget,
+    review: ReviewState,
+}
+
+#[derive(Debug)]
 enum Stage {
     Listing { prefer: Option<OnGitHub> },
     Nowhere(String),
     Found(Box<Found>),
+    FollowUp(Box<FollowUpModal>),
 }
 
 #[derive(Debug)]
@@ -539,7 +548,6 @@ pub struct Issue {
     harness: Harness,
     typed: String,
     kept: Option<IssueId>,
-    followup: Option<FollowUpTarget>,
     stage: Stage,
 }
 
@@ -555,7 +563,6 @@ impl Issue {
             harness,
             typed,
             kept,
-            followup: None,
             stage: Stage::Listing { prefer },
         }
     }
@@ -570,23 +577,17 @@ impl Issue {
         followup: FollowUpTarget,
     ) -> Self {
         let words = Said::new(draft.title().to_owned()).expect("DraftIssue title is non-empty");
-        let remote = Remote {
-            name: Said::new("pr".to_owned()).expect("static remote label is non-empty"),
-            on: target_repo,
-        };
-        let remotes = NonEmptyRemotes::try_new(vec![remote]).expect("one remote is non-empty");
         Issue {
             number,
             repository,
             harness,
             typed: String::new(),
             kept: None,
-            followup: Some(followup),
-            stage: Stage::Found(Box::new(Found {
-                remotes: Remotes::new(remotes, None),
+            stage: Stage::FollowUp(Box::new(FollowUpModal {
+                target_repo,
                 gh_user: None,
-                drafts: None,
-                step: FoundStep::Review(ReviewState::new(draft, words)),
+                followup,
+                review: ReviewState::new(draft, words),
             })),
         }
     }
@@ -602,7 +603,7 @@ impl Issue {
         match &self.stage {
             Stage::Listing { .. } => true,
             Stage::Found(found) => matches!(found.step, FoundStep::Writing { .. }),
-            Stage::Nowhere(_) => false,
+            Stage::Nowhere(_) | Stage::FollowUp(_) => false,
         }
     }
 
@@ -613,7 +614,7 @@ impl Issue {
                 FoundStep::Writing { attempt, .. } => Some(attempt),
                 FoundStep::Picking | FoundStep::Typing { .. } | FoundStep::Review(_) => None,
             },
-            Stage::Listing { .. } | Stage::Nowhere(_) => None,
+            Stage::Listing { .. } | Stage::Nowhere(_) | Stage::FollowUp(_) => None,
         }
     }
 
@@ -630,43 +631,42 @@ impl Issue {
             Stage::Found(found) => {
                 matches!(found.step, FoundStep::Picking | FoundStep::Typing { .. })
             }
-            Stage::Nowhere(_) => false,
+            Stage::Nowhere(_) | Stage::FollowUp(_) => false,
         }
     }
 
     pub fn listed(&mut self, remotes: Result<ListedRemotes, String>) {
-        if self.followup.is_some() {
-            if let Stage::Found(found) = &mut self.stage
-                && let Ok(ListedRemotes::Found { gh_user, .. }) = remotes
-            {
-                found.gh_user = gh_user;
+        match &mut self.stage {
+            Stage::FollowUp(modal) => {
+                if let Ok(ListedRemotes::Found { gh_user, .. }) = remotes {
+                    modal.gh_user = gh_user;
+                }
             }
-            return;
-        }
-        let Stage::Listing { prefer } = &mut self.stage else {
-            return;
-        };
-        let prefer = prefer.take();
-        self.stage = match remotes {
-            Err(why) => Stage::Nowhere(why),
-            Ok(ListedRemotes::None) => {
-                Stage::Nowhere(format!("{} has no remote on GitHub.", self.repository.name))
-            }
-            Ok(ListedRemotes::Found { remotes, gh_user }) => {
-                let remotes = Remotes::new(remotes, prefer.as_ref());
-                let step = if remotes.multiple() {
-                    FoundStep::Picking
-                } else {
-                    FoundStep::Typing { error: None }
+            Stage::Listing { prefer } => {
+                let prefer = prefer.take();
+                self.stage = match remotes {
+                    Err(why) => Stage::Nowhere(why),
+                    Ok(ListedRemotes::None) => {
+                        Stage::Nowhere(format!("{} has no remote on GitHub.", self.repository.name))
+                    }
+                    Ok(ListedRemotes::Found { remotes, gh_user }) => {
+                        let remotes = Remotes::new(remotes, prefer.as_ref());
+                        let step = if remotes.multiple() {
+                            FoundStep::Picking
+                        } else {
+                            FoundStep::Typing { error: None }
+                        };
+                        Stage::Found(Box::new(Found {
+                            remotes,
+                            gh_user,
+                            drafts: None,
+                            step,
+                        }))
+                    }
                 };
-                Stage::Found(Box::new(Found {
-                    remotes,
-                    gh_user,
-                    drafts: None,
-                    step,
-                }))
             }
-        };
+            Stage::Nowhere(_) | Stage::Found(_) => {}
+        }
     }
 
     pub fn drafted(&mut self, attempt: DraftId, drafted: Result<DraftIssue, String>) -> bool {
@@ -701,6 +701,7 @@ impl Issue {
                 }
                 FoundStep::Picking => None,
             },
+            Stage::FollowUp(modal) => Some(&modal.target_repo),
             Stage::Listing { .. } | Stage::Nowhere(_) => None,
         }
     }
@@ -805,47 +806,40 @@ impl Issue {
                     }
                     FoundStep::Review(review) => {
                         if key.code == KeyCode::Esc && bare {
-                            if self.followup.is_some() {
-                                return Keyed::Close;
-                            }
                             *step = FoundStep::Typing { error: None };
                             return Keyed::Nothing;
                         }
                         if key.code == KeyCode::Enter && bare {
                             return Keyed::File;
                         }
-                        let half_page = review.half_page_lines();
-                        let page = review.page_lines();
-                        match key.code {
-                            KeyCode::Up | KeyCode::Char('k') if bare => review.scroll_up(1),
-                            KeyCode::Char('p') if control => review.scroll_up(1),
-                            KeyCode::Down | KeyCode::Char('j') if bare => review.scroll_down(1),
-                            KeyCode::Char('n') if control => review.scroll_down(1),
-                            KeyCode::PageUp if bare => review.scroll_up(page),
-                            KeyCode::PageDown if bare => review.scroll_down(page),
-                            KeyCode::Char('u') if control => review.scroll_up(half_page),
-                            KeyCode::Char('d') if control => review.scroll_down(half_page),
-                            KeyCode::Home | KeyCode::Char('g') if bare => {
-                                review.scroll = ReviewScroll::FromTop(0);
-                            }
-                            KeyCode::End | KeyCode::Char('G') if bare => {
-                                review.scroll = ReviewScroll::FromBottom(0);
-                            }
-                            _ => {}
-                        }
+                        handle_review_scroll_key(review, key, bare, control);
                         Keyed::Nothing
                     }
                 }
+            }
+            Stage::FollowUp(modal) => {
+                if key.code == KeyCode::Esc && bare {
+                    return Keyed::Close;
+                }
+                if key.code == KeyCode::Enter && bare {
+                    return Keyed::File;
+                }
+                handle_review_scroll_key(&mut modal.review, key, bare, control);
+                Keyed::Nothing
             }
         }
     }
 
     pub fn scroll(&mut self, delta: isize) {
-        let Stage::Found(found) = &mut self.stage else {
-            return;
-        };
-        let FoundStep::Review(review) = &mut found.step else {
-            return;
+        let review = match &mut self.stage {
+            Stage::Found(found) => match &mut found.step {
+                FoundStep::Review(review) => review,
+                FoundStep::Picking | FoundStep::Typing { .. } | FoundStep::Writing { .. } => {
+                    return;
+                }
+            },
+            Stage::FollowUp(modal) => &mut modal.review,
+            Stage::Listing { .. } | Stage::Nowhere(_) => return,
         };
         let lines = delta.unsigned_abs();
         if delta < 0 {
@@ -866,7 +860,7 @@ impl Issue {
                 }
                 FoundStep::Writing { .. } | FoundStep::Review(_) => {}
             },
-            Stage::Nowhere(_) => {}
+            Stage::Nowhere(_) | Stage::FollowUp(_) => {}
         }
     }
 
@@ -919,38 +913,58 @@ impl Issue {
     }
 
     pub fn prepare(self, kept: &mut Kept) -> Result<Prepared, Self> {
-        let Stage::Found(found) = self.stage else {
-            return Err(self);
-        };
-        let Found {
-            remotes,
-            gh_user,
-            drafts,
-            step,
-        } = *found;
-        let FoundStep::Review(review) = step else {
-            return Err(Issue {
-                stage: Stage::Found(Box::new(Found {
+        match self.stage {
+            Stage::FollowUp(modal) => {
+                let FollowUpModal {
+                    target_repo,
+                    followup,
+                    review,
+                    ..
+                } = *modal;
+                assert!(self.kept.is_none());
+                let creation =
+                    Creation::new(self.repository.dir.clone(), target_repo, review.draft);
+                Ok(Prepared {
+                    number: self.number,
+                    repository: self.repository,
+                    creation,
+                    words: review.words,
+                    followup: Some(followup),
+                })
+            }
+            Stage::Found(found) => {
+                let Found {
                     remotes,
                     gh_user,
                     drafts,
                     step,
-                })),
-                ..self
-            });
-        };
-        let to = remotes.selected().clone();
-        let creation = Creation::new(self.repository.dir.clone(), to, review.draft);
-        if let Some(number) = self.kept {
-            kept.0.remove(&number);
+                } = *found;
+                let FoundStep::Review(review) = step else {
+                    return Err(Issue {
+                        stage: Stage::Found(Box::new(Found {
+                            remotes,
+                            gh_user,
+                            drafts,
+                            step,
+                        })),
+                        ..self
+                    });
+                };
+                let to = remotes.selected().clone();
+                let creation = Creation::new(self.repository.dir.clone(), to, review.draft);
+                if let Some(number) = self.kept {
+                    kept.0.remove(&number);
+                }
+                Ok(Prepared {
+                    number: self.number,
+                    repository: self.repository,
+                    creation,
+                    words: review.words,
+                    followup: None,
+                })
+            }
+            Stage::Listing { .. } | Stage::Nowhere(_) => Err(self),
         }
-        Ok(Prepared {
-            number: self.number,
-            repository: self.repository,
-            creation,
-            words: review.words,
-            followup: self.followup,
-        })
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
@@ -964,20 +978,23 @@ impl Issue {
         let content_room = room.saturating_sub(footer_lines);
         let mut lines = Vec::new();
         let mut spinner_visible = false;
-        let title = if self.followup.is_some() {
-            FOLLOWUP_TITLE
-        } else {
-            TITLE
+        let (title, right) = match &self.stage {
+            Stage::FollowUp(modal) => (
+                FOLLOWUP_TITLE,
+                format!(
+                    "{} · {}",
+                    named_target(&self.repository.on, &modal.target_repo.to_string()),
+                    modal.followup.finding_id.as_str()
+                ),
+            ),
+            Stage::Listing { .. } | Stage::Nowhere(_) | Stage::Found(_) => {
+                let right = match self.picked() {
+                    Some(on) => named_target(&self.repository.on, &on.to_string()),
+                    None => named_target(&self.repository.on, &self.repository.name),
+                };
+                (TITLE, right)
+            }
         };
-        let mut right = match self.picked() {
-            Some(on) => named_target(&self.repository.on, &on.to_string()),
-            None => named_target(&self.repository.on, &self.repository.name),
-        };
-        if let Some(followup) = &self.followup {
-            right.push_str(" · ");
-            right.push_str(followup.finding_id.as_str());
-        }
-        let is_followup = self.followup.is_some();
         let machine = &self.repository.on;
         let repository_name = &self.repository.name;
         let harness = self.harness;
@@ -1011,6 +1028,17 @@ impl Issue {
                 lines.extend(drawn_body);
                 vec![(Hint::Esc, "Close")]
             }
+            Stage::FollowUp(modal) => draw_review_confirmation(
+                &mut lines,
+                machine,
+                modal.gh_user.as_ref(),
+                &modal.target_repo,
+                &mut modal.review,
+                inner,
+                content_room,
+                dim,
+                "Cancel",
+            ),
             Stage::Found(found) => {
                 let Found {
                     remotes,
@@ -1090,37 +1118,17 @@ impl Issue {
                         lines.extend(drawn_body);
                         vec![(Hint::Esc, "Back")]
                     }
-                    FoundStep::Review(review) => {
-                        let on = remotes.selected();
-                        let mut header = target_header(machine, gh_user.as_ref(), on, inner);
-                        header.push(Line::default());
-                        let title_style = Style::new().add_modifier(Modifier::BOLD);
-                        let mut body = brief::paragraphs(review.draft.title(), inner, title_style);
-                        if let Some(label) = review.draft.label() {
-                            body.extend(menu::wrap(&format!("label: {label}"), inner, dim));
-                        }
-                        if !review.draft.body().is_empty() {
-                            body.push(Line::default());
-                            body.extend(brief::paragraphs(
-                                review.draft.body(),
-                                inner,
-                                Style::new(),
-                            ));
-                        }
-                        let header_room = header.len().min(content_room);
-                        header.truncate(header_room);
-                        let body_room = content_room.saturating_sub(header.len());
-                        let (start, end) = review.clamp_for_draw(body.len(), body_room);
-                        let scrollable = review.scrollable();
-                        lines.extend(header);
-                        lines.extend(body.drain(start..end));
-                        let mut keys = vec![(Hint::Enter, "File")];
-                        if scrollable {
-                            keys.push((Hint::Moves, "Scroll"));
-                        }
-                        keys.push((Hint::Esc, if is_followup { "Cancel" } else { "Back" }));
-                        keys
-                    }
+                    FoundStep::Review(review) => draw_review_confirmation(
+                        &mut lines,
+                        machine,
+                        gh_user.as_ref(),
+                        remotes.selected(),
+                        review,
+                        inner,
+                        content_room,
+                        dim,
+                        "Back",
+                    ),
                 }
             }
         };
@@ -1132,6 +1140,65 @@ impl Issue {
         }
         cadence
     }
+}
+
+fn handle_review_scroll_key(review: &mut ReviewState, key: &KeyEvent, bare: bool, control: bool) {
+    let half_page = review.half_page_lines();
+    let page = review.page_lines();
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') if bare => review.scroll_up(1),
+        KeyCode::Char('p') if control => review.scroll_up(1),
+        KeyCode::Down | KeyCode::Char('j') if bare => review.scroll_down(1),
+        KeyCode::Char('n') if control => review.scroll_down(1),
+        KeyCode::PageUp if bare => review.scroll_up(page),
+        KeyCode::PageDown if bare => review.scroll_down(page),
+        KeyCode::Char('u') if control => review.scroll_up(half_page),
+        KeyCode::Char('d') if control => review.scroll_down(half_page),
+        KeyCode::Home | KeyCode::Char('g') if bare => {
+            review.scroll = ReviewScroll::FromTop(0);
+        }
+        KeyCode::End | KeyCode::Char('G') if bare => {
+            review.scroll = ReviewScroll::FromBottom(0);
+        }
+        _ => {}
+    }
+}
+
+fn draw_review_confirmation(
+    lines: &mut Vec<Line<'static>>,
+    machine: &Machine,
+    gh_user: Option<&GitHubOwner>,
+    on: &OnGitHub,
+    review: &mut ReviewState,
+    inner: usize,
+    content_room: usize,
+    dim: Style,
+    cancel_label: &'static str,
+) -> Vec<(Hint, &'static str)> {
+    let mut header = target_header(machine, gh_user, on, inner);
+    header.push(Line::default());
+    let title_style = Style::new().add_modifier(Modifier::BOLD);
+    let mut body = brief::paragraphs(review.draft.title(), inner, title_style);
+    if let Some(label) = review.draft.label() {
+        body.extend(menu::wrap(&format!("label: {label}"), inner, dim));
+    }
+    if !review.draft.body().is_empty() {
+        body.push(Line::default());
+        body.extend(brief::paragraphs(review.draft.body(), inner, Style::new()));
+    }
+    let header_room = header.len().min(content_room);
+    header.truncate(header_room);
+    let body_room = content_room.saturating_sub(header.len());
+    let (start, end) = review.clamp_for_draw(body.len(), body_room);
+    let scrollable = review.scrollable();
+    lines.extend(header);
+    lines.extend(body.drain(start..end));
+    let mut keys = vec![(Hint::Enter, "File")];
+    if scrollable {
+        keys.push((Hint::Moves, "Scroll"));
+    }
+    keys.push((Hint::Esc, cancel_label));
+    keys
 }
 
 fn named_target(on: &Machine, name: &str) -> String {

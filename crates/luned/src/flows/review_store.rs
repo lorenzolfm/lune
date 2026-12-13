@@ -518,6 +518,7 @@ pub fn record_finding_issue(
     report.mark_finding_filed(finding_id, issue_url)?;
     report.bump_revision()?;
     write_review_pair_locked(dir, &report, pr_summary.as_deref(), None)?;
+    assert!(report.revision() > 0);
     assert!(
         report
             .finding(finding_id)

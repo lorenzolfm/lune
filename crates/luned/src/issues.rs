@@ -951,6 +951,11 @@ impl Filed {
     }
 
     #[must_use]
+    pub fn repository(&self) -> &NameWithOwner {
+        &self.repository
+    }
+
+    #[must_use]
     pub const fn number(&self) -> IssueNumber {
         self.number
     }

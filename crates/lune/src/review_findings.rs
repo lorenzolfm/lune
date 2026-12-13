@@ -1548,45 +1548,15 @@ impl FindingsPane {
             }
             KeyCode::Char('f') if bare => match items.get(view.cursor) {
                 Some(SelectableItem::Finding(idx)) => {
-                    let finding = &view.loaded.report.findings()[*idx];
-                    if let Some(url) = finding.issue_url() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already filed as {} ({})",
-                            finding.id(),
-                            url.issue_number(),
-                            url.url()
-                        ));
-                    }
-                    if finding.is_posted() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already posted to GitHub",
-                            finding.id()
-                        ));
-                    }
-                    if finding.is_fixed() {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is already fixed",
-                            finding.id()
-                        ));
-                    }
-                    if view.loaded.report.is_finding_pending_post(finding.id()) {
-                        return FindingsAction::Notice(format!(
-                            "finding {} cannot be filed while a review post is pending verification",
-                            finding.id()
-                        ));
-                    }
-                    if finding.tag() != FindingTag::FollowUp {
-                        return FindingsAction::Notice(format!(
-                            "finding {} is tagged {} — select a follow-up finding to file as an issue",
-                            finding.id(),
-                            finding.tag()
-                        ));
+                    let finding_id = view.loaded.report.findings()[*idx].id().clone();
+                    if let Err(blocked) = view.loaded.report.check_finding_fileable(&finding_id) {
+                        return FindingsAction::Notice(blocked.message(&finding_id));
                     }
                     FindingsAction::FileFollowUp {
                         pr: view.pr.clone(),
                         review_dir: view.loaded.dir.clone(),
                         head_sha: view.loaded.report.head_sha().clone(),
-                        finding_id: finding.id().clone(),
+                        finding_id,
                     }
                 }
                 Some(SelectableItem::DraftAck | SelectableItem::ThreadReply(_)) | None => {
@@ -2425,14 +2395,19 @@ impl PastReviewsPicker {
                 let pr_label = format!("{}{}", review.pr.repository(), review.pr.number());
                 let sha = short_sha(&review.head_sha);
                 let mode_tag = if review.mode.is_own_pr() { "own" } else { "pr" };
+                let filed_stat = if review.counts.filed > 0 {
+                    format!("/{}filed", review.counts.filed)
+                } else {
+                    String::new()
+                };
                 let stats = if review.mode.is_own_pr() {
                     format!(
-                        "{}p/{}fix/{}t",
+                        "{}p/{}fix{filed_stat}/{}t",
                         review.counts.picked, review.counts.fixed, review.counts.total
                     )
                 } else {
                     format!(
-                        "{}p/{}post/{}t",
+                        "{}p/{}post{filed_stat}/{}t",
                         review.counts.picked, review.counts.posted, review.counts.total
                     )
                 };
@@ -2880,13 +2855,28 @@ mod tests {
                 mode: ReviewMode::OwnPr,
                 summary: Some("clean \x1b[31mred\x1b[0m text".to_owned()),
                 modified: std::time::SystemTime::UNIX_EPOCH,
-                counts: review_store::SavedReviewCounts::default(),
+                counts: review_store::SavedReviewCounts {
+                    total: 2,
+                    picked: 1,
+                    fixed: 0,
+                    posted: 0,
+                    filed: 1,
+                },
             }],
             None,
         );
         let area = Rect::new(0, 0, 100, 12);
         let mut buf = Buffer::empty(area);
         picker.draw(&mut buf, area);
+        let picker_text = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(picker_text.contains("1p/0fix/1filed/2t"), "{picker_text}");
         let screen: String = (0..area.height)
             .map(|y| {
                 (0..area.width)

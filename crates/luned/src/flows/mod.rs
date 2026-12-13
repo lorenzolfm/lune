@@ -1191,7 +1191,7 @@ impl Actor {
             };
             if finding.is_terminal() {
                 return Err(format!(
-                    "finding {id} is already fixed or posted and cannot be re-run"
+                    "finding {id} is already fixed, posted, or filed and cannot be re-run"
                 ));
             }
         }

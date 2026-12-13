@@ -4799,7 +4799,17 @@ impl Sidebar {
     }
 
     pub fn filed(&mut self, number: u64, repository: &str, filed: &Result<Filed, Unfiled>) {
-        self.edit(|state| state.filed(number, repository, filed));
+        self.edit(|state| state.filed(number, repository, None, filed));
+    }
+
+    pub fn filed_followup(
+        &mut self,
+        number: u64,
+        repository: &str,
+        finding_id: &lune_domain::reviews::FindingId,
+        filed: &Result<Filed, Unfiled>,
+    ) {
+        self.edit(|state| state.filed(number, repository, Some(finding_id), filed));
     }
 
     #[must_use]
@@ -6438,7 +6448,13 @@ impl SidebarState {
         self.filing.insert(number, repository.to_owned());
     }
 
-    fn filed(&mut self, number: u64, repository: &str, filed: &Result<Filed, Unfiled>) {
+    fn filed(
+        &mut self,
+        number: u64,
+        repository: &str,
+        followup: Option<&lune_domain::reviews::FindingId>,
+        filed: &Result<Filed, Unfiled>,
+    ) {
         self.filing.remove(&number);
         match filed {
             Ok(filed) => {
@@ -6450,17 +6466,22 @@ impl SidebarState {
                 );
             }
             Err(Unfiled::Refused(why)) => {
+                let tail = match followup {
+                    Some(id) => format!("press f on {id} to try again"),
+                    None => "i has your words again".to_owned(),
+                };
                 self.notify(
                     Level::Error,
-                    format!("issue in {repository}: {why}; i has your words again"),
+                    format!("issue in {repository}: {why}; {tail}"),
                 );
             }
             Err(Unfiled::InDoubt(why)) => {
                 let doubt = format!("issue in {repository} may be filed: {why}");
-                self.notify(
-                    Level::Warn,
-                    format!("{doubt}; i has your words, look first"),
-                );
+                let tail = match followup {
+                    Some(id) => format!("check GitHub before re-filing {id}"),
+                    None => "i has your words, look first".to_owned(),
+                };
+                self.notify(Level::Warn, format!("{doubt}; {tail}"));
             }
         }
     }

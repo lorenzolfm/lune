@@ -2414,24 +2414,17 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
                 filed,
                 ..
             } => {
-                if let (Some(target), Ok(filed)) = (followup.as_ref(), filed.as_ref()) {
+                if let (Some(target), Ok(filed)) = (followup.as_ref(), filed.as_ref())
+                    && let Err(why) = record_followup_filed(target, filed)
+                {
                     let url = filed.link().url();
-                    match lune_domain::reviews::IssueLink::parse(&url).and_then(|link| {
-                        luned::flows::review_store::record_finding_issue(
-                            &target.review_dir,
-                            &target.head_sha,
-                            &target.finding_id,
-                            link,
-                        )
-                    }) {
-                        Ok(_) => {}
-                        Err(why) => {
-                            let _ = writeln!(
-                                said,
-                                "lune: filed {url}, but could not record it in review.json: {why}"
-                            );
-                        }
-                    }
+                    log::say(&format!(
+                        "followup: filed {url}, but could not update review.json: {why}"
+                    ));
+                    let _ = writeln!(
+                        said,
+                        "lune: filed {url}, but could not record it in review.json: {why}"
+                    );
                 }
                 let _ = writeln!(said, "{}", issue::on_quit(&to, &words, &filed));
             }
@@ -2452,6 +2445,18 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn record_followup_filed(target: &issue::FollowUpTarget, filed: &Filed) -> Result<(), String> {
+    let link =
+        lune_domain::reviews::IssueLink::on_github(filed.repository().clone(), filed.number());
+    luned::flows::review_store::record_finding_issue(
+        &target.review_dir,
+        &target.head_sha,
+        &target.finding_id,
+        link,
+    )
+    .map(|_| ())
 }
 
 fn did_not_start(why: &str) -> ExitCode {
@@ -5717,24 +5722,32 @@ impl App {
                 filed,
             } => {
                 self.filing_followups.remove(&number);
-                self.sidebar.filed(number.get(), &to.to_string(), &filed);
-                self.desktop.tell(Told::issue(&to.to_string(), &filed));
+                let repo_label = to.to_string();
+                if let Some(target) = &followup {
+                    self.sidebar.filed_followup(
+                        number.get(),
+                        &repo_label,
+                        &target.finding_id,
+                        &filed,
+                    );
+                    self.desktop.tell(Told::followup_issue(
+                        &repo_label,
+                        &target.finding_id,
+                        &filed,
+                    ));
+                } else {
+                    self.sidebar.filed(number.get(), &repo_label, &filed);
+                    self.desktop.tell(Told::issue(&repo_label, &filed));
+                }
                 match filed {
                     Ok(filed) => {
                         if let Some(target) = followup {
-                            let url = filed.link().url();
-                            match lune_domain::reviews::IssueLink::parse(&url).and_then(|link| {
-                                luned::flows::review_store::record_finding_issue(
-                                    &target.review_dir,
-                                    &target.head_sha,
-                                    &target.finding_id,
-                                    link,
-                                )
-                            }) {
-                                Ok(_) => {
+                            match record_followup_filed(&target, &filed) {
+                                Ok(()) => {
                                     let _ = self.sync_review_findings(true);
                                 }
                                 Err(why) => {
+                                    let url = filed.link().url();
                                     log::say(&format!(
                                         "followup: filed {url}, but could not update review.json: {why}"
                                     ));
@@ -9793,6 +9806,125 @@ impl App {
         self.open_ack(on, page, dir, now);
     }
 
+    fn is_followup_in_flight(&self, target: &issue::FollowUpTarget) -> bool {
+        self.filing_followups
+            .values()
+            .any(|active| active == target)
+    }
+
+    fn load_fileable_followup(
+        &mut self,
+        target: &issue::FollowUpTarget,
+    ) -> Option<lune_domain::reviews::ReviewFinding> {
+        use lune_domain::reviews::FollowUpBlocked;
+
+        match luned::flows::review_store::load_review_dir(&target.review_dir, &target.head_sha) {
+            luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } => {
+                match report.check_finding_fileable(&target.finding_id) {
+                    Ok(finding) => Some(finding.clone()),
+                    Err(blocked) => {
+                        let level = match &blocked {
+                            FollowUpBlocked::NotFound => Level::Error,
+                            FollowUpBlocked::PendingPost | FollowUpBlocked::WrongTag(_) => {
+                                Level::Warn
+                            }
+                            FollowUpBlocked::AlreadyFiled(_)
+                            | FollowUpBlocked::AlreadyPosted
+                            | FollowUpBlocked::AlreadyFixed => Level::Info,
+                        };
+                        let needs_sync = !matches!(blocked, FollowUpBlocked::PendingPost);
+                        self.sidebar
+                            .notify(level, blocked.message(&target.finding_id));
+                        if needs_sync {
+                            let _ = self.sync_review_findings(true);
+                        }
+                        None
+                    }
+                }
+            }
+            luned::flows::review_store::LoadReviewOutcome::Absent => {
+                self.sidebar.notify(
+                    Level::Error,
+                    "review.json no longer exists for this review".to_owned(),
+                );
+                let _ = self.sync_review_findings(true);
+                None
+            }
+            luned::flows::review_store::LoadReviewOutcome::Failed(why) => {
+                self.sidebar
+                    .notify(Level::Error, format!("could not read review.json: {why}"));
+                None
+            }
+        }
+    }
+
+    fn resolve_followup_repository(
+        &self,
+        pr: &GitHubPullPage,
+        review_dir: &Path,
+    ) -> Result<issue::Repository, &'static str> {
+        let matching_pr_repo =
+            self.projected
+                .projects(&Machine::Local)
+                .iter()
+                .find_map(|project| {
+                    project.worktrees().iter().find_map(|wt| {
+                        let wt_pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+                        let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
+                        (gh_pr == *pr).then(|| issue::Repository {
+                            on: Machine::Local,
+                            dir: wt.folder.clone(),
+                            home: project.dir.as_str().to_owned(),
+                            name: project.name.to_string(),
+                        })
+                    })
+                });
+        if let Some(repo) = matching_pr_repo {
+            return Ok(repo);
+        }
+        let viewed_local = self.viewed().and_then(|right| {
+            if *right.machine() != Machine::Local {
+                return None;
+            }
+            let (project, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
+            Some(issue::Repository {
+                on: Machine::Local,
+                dir: wt.folder.clone(),
+                home: project.dir.as_str().to_owned(),
+                name: project.name.to_string(),
+            })
+        });
+        if let Some(repo) = viewed_local {
+            return Ok(repo);
+        }
+        let any_local = self
+            .projected
+            .projects(&Machine::Local)
+            .iter()
+            .find_map(|project| {
+                project.worktrees().first().map(|wt| issue::Repository {
+                    on: Machine::Local,
+                    dir: wt.folder.clone(),
+                    home: project.dir.as_str().to_owned(),
+                    name: project.name.to_string(),
+                })
+            });
+        if let Some(repo) = any_local {
+            return Ok(repo);
+        }
+        let raw_dir = review_dir
+            .to_str()
+            .ok_or("file issue: review directory path is not valid UTF-8")?;
+        let dir = Dir::parse(raw_dir)
+            .map_err(|_| "file issue: could not resolve local working directory")?;
+        Ok(issue::Repository {
+            on: Machine::Local,
+            dir,
+            home: raw_dir.to_owned(),
+            name: pr.repository().to_string(),
+        })
+    }
+
     fn open_followup_issue(
         &mut self,
         pr: Option<GitHubPullPage>,
@@ -9816,86 +9948,26 @@ impl App {
             );
             return;
         };
-        if self
-            .filing_followups
-            .values()
-            .any(|active| active.review_dir == review_dir && active.finding_id == *finding_id)
-        {
+        let followup = issue::FollowUpTarget {
+            review_dir,
+            head_sha,
+            finding_id: finding_id.clone(),
+        };
+        if self.is_followup_in_flight(&followup) {
             self.sidebar.notify(
                 Level::Warn,
                 format!("finding {finding_id} is already being filed"),
             );
             return;
         }
-        let fresh_finding = match luned::flows::review_store::load_review_dir(
-            &review_dir,
-            &head_sha,
-        ) {
-            luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } => {
-                let Some(current) = report.finding(finding_id) else {
-                    self.sidebar.notify(
-                        Level::Error,
-                        format!("finding {finding_id} no longer exists in review.json"),
-                    );
-                    let _ = self.sync_review_findings(true);
-                    return;
-                };
-                if let Some(url) = current.issue_url() {
-                    self.sidebar.notify(
-                        Level::Info,
-                        format!(
-                            "finding {} is already filed as {} ({})",
-                            current.id(),
-                            url.issue_number(),
-                            url.url()
-                        ),
-                    );
-                    let _ = self.sync_review_findings(true);
-                    return;
-                }
-                if current.is_posted() {
-                    self.sidebar.notify(
-                        Level::Info,
-                        format!("finding {} is already posted to GitHub", current.id()),
-                    );
-                    let _ = self.sync_review_findings(true);
-                    return;
-                }
-                if current.is_fixed() {
-                    self.sidebar.notify(
-                        Level::Info,
-                        format!("finding {} is already fixed", current.id()),
-                    );
-                    let _ = self.sync_review_findings(true);
-                    return;
-                }
-                if report.is_finding_pending_post(current.id()) {
-                    self.sidebar.notify(
-                            Level::Warn,
-                            format!(
-                                "finding {} cannot be filed while a review post is pending verification",
-                                current.id()
-                            ),
-                        );
-                    return;
-                }
-                current.clone()
-            }
-            luned::flows::review_store::LoadReviewOutcome::Absent => {
-                self.sidebar.notify(
-                    Level::Error,
-                    "review.json no longer exists for this review".to_owned(),
-                );
-                let _ = self.sync_review_findings(true);
-                return;
-            }
-            luned::flows::review_store::LoadReviewOutcome::Failed(why) => {
-                self.sidebar
-                    .notify(Level::Error, format!("could not read review.json: {why}"));
-                return;
-            }
+        let Some(fresh_finding) = self.load_fileable_followup(&followup) else {
+            return;
         };
-        let body = lune_domain::reviews::format_followup_issue_body(&pr, &head_sha, &fresh_finding);
+        let body = lune_domain::reviews::format_followup_issue_body(
+            &pr,
+            &followup.head_sha,
+            &fresh_finding,
+        );
         let draft = match DraftIssue::new(fresh_finding.summary().as_str(), &body, None) {
             Ok(draft) => draft,
             Err(why) => {
@@ -9904,44 +9976,16 @@ impl App {
                 return;
             }
         };
-        let local_repo = self.viewed().and_then(|right| {
-            if *right.machine() != Machine::Local {
-                return None;
-            }
-            let (project, wt) = self.projected.holding(&Machine::Local, right.worktree())?;
-            Some(issue::Repository {
-                on: Machine::Local,
-                dir: wt.folder.clone(),
-                home: project.dir.as_str().to_owned(),
-                name: project.name.to_string(),
-            })
-        });
-        let repository = if let Some(repo) = local_repo {
-            repo
-        } else {
-            let raw_dir = review_dir.to_string_lossy();
-            let Ok(dir) = Dir::parse(&raw_dir) else {
-                self.sidebar.notify(
-                    Level::Error,
-                    "file issue: could not resolve local working directory".to_owned(),
-                );
+        let repository = match self.resolve_followup_repository(&pr, &followup.review_dir) {
+            Ok(repo) => repo,
+            Err(why) => {
+                self.sidebar.notify(Level::Error, why.to_owned());
                 return;
-            };
-            issue::Repository {
-                on: Machine::Local,
-                dir,
-                home: raw_dir.into_owned(),
-                name: pr.repository().to_string(),
             }
         };
         let number = self.next_issue();
         let picked = self.sidebar.kept_harness();
         let target_repo = OnGitHub::of(pr.repository().clone());
-        let followup = issue::FollowUpTarget {
-            review_dir,
-            head_sha,
-            finding_id: fresh_finding.id().clone(),
-        };
         let (on, dir) = (repository.on.clone(), repository.dir.clone());
         let modal = Issue::for_followup(number, repository, picked, target_repo, draft, followup);
         self.give(self.pane.side(), Some(Over::Issue(modal)), now);
@@ -10258,11 +10302,8 @@ impl App {
         };
         match issue.prepare(&mut self.unfiled) {
             Ok(prepared) => {
-                if let Some(target) = prepared.followup() {
-                    if self.filing_followups.values().any(|active| {
-                        active.review_dir == target.review_dir
-                            && active.finding_id == target.finding_id
-                    }) {
+                if let Some(target) = prepared.followup().cloned() {
+                    if self.is_followup_in_flight(&target) {
                         self.sidebar.notify(
                             Level::Warn,
                             format!("finding {} is already being filed", target.finding_id),
@@ -10270,29 +10311,11 @@ impl App {
                         self.give(self.pane.side(), None, now);
                         return;
                     }
-                    if let luned::flows::review_store::LoadReviewOutcome::Loaded { report, .. } =
-                        luned::flows::review_store::load_review_dir(
-                            &target.review_dir,
-                            &target.head_sha,
-                        )
-                        && let Some(existing) = report.finding(&target.finding_id)
-                        && let Some(url) = existing.issue_url()
-                    {
-                        self.sidebar.notify(
-                            Level::Info,
-                            format!(
-                                "finding {} is already filed as {} ({})",
-                                target.finding_id,
-                                url.issue_number(),
-                                url.url()
-                            ),
-                        );
-                        let _ = self.sync_review_findings(true);
+                    if self.load_fileable_followup(&target).is_none() {
                         self.give(self.pane.side(), None, now);
                         return;
                     }
-                    self.filing_followups
-                        .insert(prepared.number(), target.clone());
+                    self.filing_followups.insert(prepared.number(), target);
                 }
                 self.sidebar
                     .filing(prepared.number().get(), &prepared.to().to_string());
@@ -24665,6 +24688,73 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(
             matches!(app.over, Some(Over::Issue(_))),
             "second unfiled follow-up finding should still open confirmation modal"
+        );
+        let _ = app.take_effects();
+
+        // Confirm f3 and simulate a failed gh issue create; the error notice must not falsely
+        // claim "i has your words again" and must clear in-flight tracking so f3 can retry.
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        let Some(f3_prepared) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::FileIssue(prepared) => Some(prepared),
+                _ => None,
+            })
+        else {
+            panic!("confirming f3 must emit Effect::FileIssue");
+        };
+        let f3_target = f3_prepared.followup().cloned().expect("f3 followup target");
+        app.handle_at(
+            Event::Filed {
+                number: f3_prepared.number(),
+                repository: test_issue_repository(),
+                to: f3_prepared.to().clone(),
+                words: Said::new(f3_prepared.words().to_owned()).unwrap(),
+                followup: Some(f3_target),
+                filed: Err(Unfiled::Refused("gh not logged in".to_owned())),
+            },
+            now,
+        );
+        let failed_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
+        assert!(
+            !failed_screen.contains("i has your words"),
+            "follow-up refusal must not promise words in i: {failed_screen}"
+        );
+        assert!(
+            failed_screen.contains("press f on f3"),
+            "follow-up refusal should tell user to retry with f: {failed_screen}"
+        );
+
+        // Reopen modal for f3, then mutate review.json on disk so f3 is now fixed before Enter.
+        // Confirming must re-check disk state and abort without emitting Effect::FileIssue.
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::Issue(_))));
+        let _ = app.take_effects();
+        let fixed_json = format!(
+            r#"{{"head_sha":"{reviewed_sha}","mode":"own-pr","summary":"Adds backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"Check shift","body":"Use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","start_line":10,"line":14,"side":"RIGHT","summary":"Add jitter to backoff","body":"Use bounded jitter between retries.","issue_url":"{issue_url}"}},
+                {{"id":"f3","tag":"follow-up","skill":"thermo-nuclear","path":"src/retry.rs","line":28,"side":"RIGHT","summary":"Expose retry metrics","body":"Emit retry counter.","fixed_sha":"2222222222222222222222222222222222222222"}}
+            ]}}"#
+        );
+        std::fs::write(review_dir.join("review.json"), fixed_json).unwrap();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(app.over.is_none());
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::FileIssue(_))),
+            "stale modal must not file an issue after disk finding became fixed"
         );
     }
 }

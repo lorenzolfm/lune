@@ -1232,21 +1232,25 @@ fn render_triage_context(
         out.push_str(
             "\n## Hand-edited findings to preserve\n\
              The user already edited or marked the findings below by hand. \
-             Do NOT overwrite their `tag`, `body`, `skipped`, `posted_url`, or `edited: true` flag:\n",
+             Do NOT overwrite their `tag`, `body`, `skipped`, `posted_url`, `issue_url`, or `edited: true` flag:\n",
         );
         for finding in curated {
             let body_preview = finding.body_str().map_or("", |text| {
                 clamp_utf8(text.trim(), REVIEW_COMMENT_BODY_BYTES_MAX).0
             });
+            let issue_suffix = finding
+                .issue_url()
+                .map_or_else(String::new, |url| format!(" issue_url={:?}", url.url()));
             let _ = writeln!(
                 out,
-                "- id={} location={} [{}] tag={} edited={} skipped={} body={body_preview:?}",
+                "- id={} location={} [{}] tag={} edited={} skipped={}{} body={body_preview:?}",
                 finding.id(),
                 finding.location_label(),
                 finding.side(),
                 finding.tag(),
                 finding.is_edited(),
                 finding.is_skipped(),
+                issue_suffix,
             );
         }
     }
@@ -1440,7 +1444,7 @@ fn render_triage_prompt(
                  - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
                  - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
                  - `body` is required and non-empty for every `comment` finding; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
-                 - Optional boolean fields `edited`, `picked`, and `skipped` and optional `posted_url` may be present on previously hand-edited findings; preserve them.\n\
+                 - Optional boolean fields `edited`, `picked`, and `skipped` and optional `posted_url` or `issue_url` may be present on previously hand-edited findings; preserve them.\n\
                  - If there are zero findings, write `\"findings\": []`.",
                 review.head_sha(),
                 review.head_sha()

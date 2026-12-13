@@ -23,7 +23,7 @@ use lune_diff::viewer::{
 use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
-    DiffSide, FINDINGS_MAX, FindingId, FindingTag, REVIEW_JSON_FILE, ReviewFinding, ReviewReport,
+    DiffSide, FINDINGS_MAX, FindingId, REVIEW_JSON_FILE, ReviewFinding, ReviewReport,
 };
 use lune_protocol::diff::ReadDiff;
 use lune_protocol::said::Said;
@@ -1131,39 +1131,11 @@ impl ReviewPane {
             return ReviewAction::None;
         };
         state.selected_finding = Some(id.clone());
-        let Some(finding) = state.loaded.finding(&id) else {
-            return ReviewAction::None;
+        let finding = match state.loaded.report.check_finding_fileable(&id) {
+            Ok(finding) => finding,
+            Err(lune_domain::reviews::FollowUpBlocked::NotFound) => return ReviewAction::None,
+            Err(blocked) => return ReviewAction::Notice(blocked.message(&id)),
         };
-        if let Some(url) = finding.issue_url() {
-            return ReviewAction::Notice(format!(
-                "finding {} is already filed as {} ({})",
-                finding.id(),
-                url.issue_number(),
-                url.url()
-            ));
-        }
-        if finding.is_posted() {
-            return ReviewAction::Notice(format!(
-                "finding {} is already posted to GitHub",
-                finding.id()
-            ));
-        }
-        if finding.is_fixed() {
-            return ReviewAction::Notice(format!("finding {} is already fixed", finding.id()));
-        }
-        if state.loaded.report.is_finding_pending_post(finding.id()) {
-            return ReviewAction::Notice(format!(
-                "finding {} cannot be filed while a review post is pending verification",
-                finding.id()
-            ));
-        }
-        if finding.tag() != FindingTag::FollowUp {
-            return ReviewAction::Notice(format!(
-                "finding {} is tagged {} — select a follow-up finding to file as an issue",
-                finding.id(),
-                finding.tag()
-            ));
-        }
         ReviewAction::FileFollowUp {
             pr: None,
             review_dir: state.loaded.dir.clone(),
