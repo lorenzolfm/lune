@@ -2545,7 +2545,16 @@ pub enum FlowEffect {
         title: String,
         detail: String,
         urgent: bool,
+        about: Alerted,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alerted {
+    Paused(PauseReason),
+    Resumed,
+    Done(FlowDone),
+    Notice,
 }
 
 impl FlowEffect {
@@ -5555,6 +5564,7 @@ impl Entering<'_> {
                 title: "Flow ready to merge".to_owned(),
                 detail: "Review stages finished in interactive mode".to_owned(),
                 urgent: false,
+                about: Alerted::Done(FlowDone::ReadyToMerge),
             });
             return FlowPhase::Done(FlowDone::ReadyToMerge);
         }
@@ -6695,6 +6705,7 @@ impl FlowRun {
                         title: "Review complete".to_owned(),
                         detail: "Findings ready".to_owned(),
                         urgent: false,
+                        about: Alerted::Done(FlowDone::Reviewed),
                     });
                 }
                 FlowContext::ReviewFix(_) => {
@@ -6707,6 +6718,7 @@ impl FlowRun {
                         title: "Fixes complete".to_owned(),
                         detail: "Fix outcomes saved to findings".to_owned(),
                         urgent: false,
+                        about: Alerted::Done(FlowDone::Reviewed),
                     });
                 }
                 FlowContext::Ship => {
@@ -6716,6 +6728,7 @@ impl FlowRun {
                         title: "Flow complete".to_owned(),
                         detail: "All stages finished; PR is ready to merge".to_owned(),
                         urgent: false,
+                        about: Alerted::Done(FlowDone::ReadyToMerge),
                     });
                 }
             }
@@ -6753,12 +6766,14 @@ impl FlowRun {
         let title = format!("Flow paused: {}", paused.reason.label());
         let paused = paused.clamp_detail();
         let detail = self.pause_said(&paused);
+        let about = Alerted::Paused(paused.reason);
         self.phase = FlowPhase::Paused(paused);
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
             title,
             detail,
             urgent,
+            about,
         });
     }
 
@@ -7016,6 +7031,7 @@ impl FlowRun {
                         "view {view} reported an unusable session id ({why}); Take over starts a fresh session"
                     )),
                     urgent: false,
+                    about: Alerted::Notice,
                 });
                 return;
             }
@@ -7391,6 +7407,7 @@ impl FlowRun {
             title: "Flow resumed itself".to_owned(),
             detail: cleared.to_owned(),
             urgent: false,
+            about: Alerted::Resumed,
         });
         self.enter_stage(self.stage_index, effects);
     }
@@ -7416,6 +7433,7 @@ impl FlowRun {
                     title: "Pull request merged".to_owned(),
                     detail: snapshot.url.url().to_owned(),
                     urgent: false,
+                    about: Alerted::Done(FlowDone::Merged),
                 });
                 true
             }
@@ -7783,6 +7801,7 @@ impl FlowRun {
                             "{url} is clean; advance the flow to merge it"
                         )),
                         urgent: false,
+                        about: Alerted::Notice,
                     });
                 } else {
                     self.set_waiting_turn(WaitTurn::InLine(ticket_now));
@@ -7982,6 +8001,7 @@ impl FlowRun {
                     title: "Pull request merged".to_owned(),
                     detail,
                     urgent: false,
+                    about: Alerted::Done(FlowDone::Merged),
                 });
             }
             MergeOutcome::BaseUpdatedRace if self.merge_race_repolls < MERGE_RACE_REPOLL_MAX => {
@@ -8486,6 +8506,7 @@ impl FlowRun {
             title: "Flow resumed itself".to_owned(),
             detail: format!("{detail}; it nudged the same session once"),
             urgent: false,
+            about: Alerted::Resumed,
         });
         true
     }

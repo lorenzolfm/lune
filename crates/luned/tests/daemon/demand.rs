@@ -1279,6 +1279,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in says no builds"))
     }
 
+    async fn journal(
+        &self,
+        _: Request<api::JournalRequest>,
+    ) -> Result<Response<api::JournalResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no journal"))
+    }
+
     async fn list_listening_ports(
         &self,
         _: Request<api::ListListeningPortsRequest>,

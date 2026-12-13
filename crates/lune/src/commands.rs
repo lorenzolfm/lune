@@ -29,6 +29,7 @@ use crate::daemon::{self, Unreached};
 use crate::flow;
 use crate::forward_cli;
 use crate::handoff;
+use crate::journal_cli;
 use crate::machines::{self, Added};
 use crate::prune;
 use crate::rebase;
@@ -459,6 +460,35 @@ pub enum Command {
         #[command(subcommand)]
         action: forward_cli::Action,
     },
+    #[command(
+        about = "Say what happened: the flows, pull requests, agents and reviews luned's \
+                 journal holds, oldest first, from this machine and every other one reached. \
+                 Exits 5 where no luned runs"
+    )]
+    Journal {
+        #[arg(
+            long,
+            value_name = "WHEN",
+            value_parser = journal_cli::since,
+            help = "Only what happened since then: a span back from now, as 30m, 2h, 1d or \
+                    1h30m, or a time, as 2026-12-13T01:00:00Z"
+        )]
+        since: Option<journal_cli::Since>,
+        #[arg(
+            long = "kind",
+            value_name = "KIND",
+            help = "Only events of this kind, as flow_paused or pr_merged; give it again for more"
+        )]
+        kinds: Vec<luned::journal::Kind>,
+        #[arg(long, help = "One JSON object a line, for a program to read")]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "MACHINE",
+            help = "Only the journal of this machine of the hosts file"
+        )]
+        on: Option<Destination>,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -591,6 +621,20 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Journal {
+            since,
+            kinds,
+            json,
+            on,
+        } => journal_cli::run(
+            &journal_cli::Args {
+                since: *since,
+                kinds: kinds.clone(),
+                json: *json,
+                on: on.clone(),
+            },
+            folder,
+        ),
     }
 }
 

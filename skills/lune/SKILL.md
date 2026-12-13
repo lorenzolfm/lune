@@ -53,6 +53,7 @@ lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
+lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
 lune say [--now] [<text>]
 lune say --stop
 lune resume [--rules] [--reload] [--terminal <id>]
@@ -141,6 +142,17 @@ lune update [--mux]
   `lune forward ports [machine]` lists listening TCP ports detected inside remote
   terminals; `lune forward close <port|all>` stops forwards. In the TUI, `Forward`
   (`f`) opens the unified ports and forwards picker.
+- `journal` says what happened, oldest first, from luned's journal on this machine
+  and every other one reached (`--on` reads one): flows started, steps started,
+  paused (with why), resumed, retried, taken over, aborted, landed and done, step
+  reports, pull requests opened, merged and closed, checks failing and passing,
+  agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
+  and issues filed. `--kind` takes `flow_started`, `step_started`, `flow_paused`,
+  `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
+  `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
+  `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
+  `agent_ended`, `review_posted`, `ack_posted` or `issue_filed`, again for more.
+  `--json` prints one object a line. It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with

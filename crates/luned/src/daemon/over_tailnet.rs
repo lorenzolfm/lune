@@ -488,6 +488,13 @@ impl Daemon for OverTailnet {
         Err(unserved("UpdateMux").into())
     }
 
+    async fn journal(
+        &self,
+        _: Request<api::JournalRequest>,
+    ) -> Result<Response<api::JournalResponse>, Status> {
+        Err(unserved("Journal").into())
+    }
+
     async fn list_listening_ports(
         &self,
         _: Request<ListListeningPortsRequest>,
@@ -798,6 +805,13 @@ mod tests {
                     "UpdateMux",
                     device
                         .update_mux(api::UpdateMuxRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "Journal",
+                    device
+                        .journal(api::JournalRequest::default())
                         .await
                         .map(drop),
                 ),
@@ -1477,6 +1491,12 @@ mod tests {
                 &self,
                 _: Request<api::UpdateMuxRequest>,
             ) -> Result<Response<api::UpdateMuxResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn journal(
+                &self,
+                _: Request<api::JournalRequest>,
+            ) -> Result<Response<api::JournalResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_listening_ports(

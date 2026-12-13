@@ -18,13 +18,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
-    FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry,
-    FlowRun, FlowSpec, FlowSummary, LateView, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
-    PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
-    ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StepFailure, StepLimits,
-    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
-    TerminalExit, UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
+    AgentStage, Alerted, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW,
+    FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy,
+    FlowRegistry, FlowRun, FlowSpec, FlowSummary, LateView, PR_INDEX_SECS_MAX,
+    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext,
+    ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills,
+    StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
+    TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage, default_review_skills,
+    review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -36,6 +37,7 @@ use tokio::sync::oneshot;
 use crate::agy_auth::{AuthEnv, AuthResolution};
 use crate::api;
 use crate::core;
+use crate::journal::{self, Kind, Noted};
 use crate::layouts::{self, Rooted};
 use crate::log;
 use crate::panics::{self, Panicked};
@@ -509,7 +511,15 @@ fn unknown_worktree(worktree: WorktreeId) -> String {
     format!("no worktree has the id {worktree}")
 }
 
-fn alerts_said(effects: Vec<FlowEffect>) -> Vec<(WorktreeId, String)> {
+#[derive(Debug, PartialEq, Eq)]
+struct AlertSaid {
+    worktree: WorktreeId,
+    title: String,
+    detail: String,
+    about: Alerted,
+}
+
+fn alerts_said(effects: Vec<FlowEffect>) -> Vec<AlertSaid> {
     effects
         .into_iter()
         .map(|effect| {
@@ -517,14 +527,46 @@ fn alerts_said(effects: Vec<FlowEffect>) -> Vec<(WorktreeId, String)> {
                 worktree,
                 title,
                 detail,
+                about,
                 ..
             } = effect
             else {
                 unreachable!("this event only alerts: {effect:?}");
             };
-            (worktree, format!("{title} — {detail}"))
+            AlertSaid {
+                worktree,
+                title,
+                detail,
+                about,
+            }
         })
         .collect()
+}
+
+fn alert_kind(about: Alerted) -> Option<Kind> {
+    match about {
+        Alerted::Paused(_) => Some(Kind::FlowPaused),
+        Alerted::Resumed => Some(Kind::FlowResumed),
+        Alerted::Done(lune_domain::flows::FlowDone::Merged) => Some(Kind::FlowLanded),
+        Alerted::Done(
+            lune_domain::flows::FlowDone::ReadyToMerge | lune_domain::flows::FlowDone::Reviewed,
+        ) => Some(Kind::FlowDone),
+        Alerted::Notice => None,
+    }
+}
+
+fn control_kind(control: FlowControl) -> Option<Kind> {
+    match control {
+        FlowControl::Resume => Some(Kind::FlowResumed),
+        FlowControl::RetryStep => Some(Kind::FlowRetried),
+        FlowControl::TakeOver => Some(Kind::FlowTakenOver),
+        FlowControl::Abort => Some(Kind::FlowAborted),
+        FlowControl::Advance
+        | FlowControl::AutoRest
+        | FlowControl::Pause
+        | FlowControl::SkipStep
+        | FlowControl::DismissNotice => None,
+    }
 }
 
 fn stage_said(summary: &FlowSummary) -> String {
@@ -606,7 +648,7 @@ struct Actor {
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
     stages_said: BTreeMap<WorktreeId, String>,
-    held_alerts: Vec<(WorktreeId, String)>,
+    held_alerts: Vec<AlertSaid>,
     workers_active: Arc<AtomicUsize>,
     dirty: bool,
     load_warning: Option<String>,
@@ -848,9 +890,45 @@ impl Actor {
         flow_said(&self.named(worktree), what);
     }
 
+    fn noted(&self, worktree: WorktreeId, kind: Kind) -> Noted {
+        let mut noted = Noted::of(kind).worktree(&self.named(worktree));
+        if let Some(summary) = self.registry.summary(worktree) {
+            noted = noted
+                .flow(summary.flow_name.as_str())
+                .step(summary.stage_label.as_str());
+        }
+        if let Some(pr) = self.registry.get(worktree).and_then(FlowRun::last_pr_url) {
+            noted = noted.pr(pr.url());
+        }
+        noted
+    }
+
+    fn say_noted(&self, worktree: WorktreeId, what: &str, noted: Noted) {
+        journal::say(&format!("flow {}: {what}", self.named(worktree)), noted);
+    }
+
+    fn say_alert(&self, alert: AlertSaid) {
+        let AlertSaid {
+            worktree,
+            title,
+            detail,
+            about,
+        } = alert;
+        let said = format!("{title} — {detail}");
+        let Some(kind) = alert_kind(about) else {
+            self.say(worktree, &said);
+            return;
+        };
+        let mut noted = self.noted(worktree, kind).detail(&detail);
+        if let Alerted::Paused(reason) = about {
+            noted = noted.reason(reason.label());
+        }
+        self.say_noted(worktree, &said, noted);
+    }
+
     fn log_alerts(&self, effects: Vec<FlowEffect>) {
-        for (worktree, alert) in alerts_said(effects) {
-            self.say(worktree, &alert);
+        for alert in alerts_said(effects) {
+            self.say_alert(alert);
         }
     }
 
@@ -864,8 +942,8 @@ impl Actor {
     }
 
     fn say_held_alerts(&mut self) {
-        for (worktree, alert) in std::mem::take(&mut self.held_alerts) {
-            self.say(worktree, &alert);
+        for alert in std::mem::take(&mut self.held_alerts) {
+            self.say_alert(alert);
         }
         assert_eq!(self.held_alerts, Vec::new());
     }
@@ -1222,7 +1300,8 @@ impl Actor {
         effects: Vec<FlowEffect>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        self.say(worktree, started);
+        let noted = self.noted(worktree, Kind::FlowStarted).detail(started);
+        self.say_noted(worktree, started, noted);
         self.stages_said.remove(&worktree);
         self.bump_generation(worktree);
         self.forget_flow_files(worktree);
@@ -1379,13 +1458,18 @@ impl Actor {
                 self.say(worktree, &err);
                 return Err(err);
             }
-            self.say(
+            let noted = self
+                .noted(worktree, Kind::StepReported)
+                .step(reported.step_name.as_str())
+                .detail(reason.as_str());
+            self.say_noted(
                 worktree,
                 &format!(
                     "{} reported: {}",
                     reported.step_name.as_str(),
                     reason.as_str()
                 ),
+                noted,
             );
         }
         let summary = self
@@ -1436,6 +1520,7 @@ impl Actor {
         }
         let before = run.phase().clone();
         let was_dirty = self.dirty;
+        let noted = control_kind(control).map(|kind| self.noted(worktree, kind));
         let effects = match self.registry.control(worktree, control, unix_now_secs()) {
             Ok(effects) => effects,
             Err(why) => return ControlOutcome::done(Err(why)),
@@ -1517,7 +1602,11 @@ impl Actor {
                 Some(summary) => summary.badge,
                 None => "the flow is gone".to_owned(),
             };
-            self.say(worktree, &format!("{} — {now}", control.label()));
+            let said = format!("{} — {now}", control.label());
+            match noted {
+                Some(noted) => self.say_noted(worktree, &said, noted.detail(&now)),
+                None => self.say(worktree, &said),
+            }
         }
         self.settle_ended(worktree);
         self.flush_dirty();
@@ -2159,9 +2248,15 @@ impl Actor {
                 worktree,
                 title,
                 detail,
+                about,
                 ..
             } => {
-                self.say(worktree, &format!("{title} — {detail}"));
+                self.say_alert(AlertSaid {
+                    worktree,
+                    title,
+                    detail,
+                    about,
+                });
                 Vec::new()
             }
             FlowEffect::OpenInteractiveStage {
@@ -2172,12 +2267,17 @@ impl Actor {
                 replaces,
             } => {
                 self.failure_files.remove(&worktree);
-                self.say(
+                let noted = self
+                    .noted(worktree, Kind::StepStarted)
+                    .step(&view_name)
+                    .detail(&format!("{} for you", harness.program()));
+                self.say_noted(
                     worktree,
                     &format!(
                         "step {view_name} opens {} for you, with no time limit",
                         harness.program()
                     ),
+                    noted,
                 );
                 let pr_url = self
                     .registry
@@ -2871,7 +2971,11 @@ impl Actor {
                 files.output.display()
             ),
         };
-        self.say(worktree, &opening_line);
+        let noted = self
+            .noted(worktree, Kind::StepStarted)
+            .step(&opening.view_name)
+            .detail(&format!("{} unattended", harness.program()));
+        self.say_noted(worktree, &opening_line, noted);
         let run_files = StepRunFiles {
             stamp: stamp.clone(),
             files: files.clone(),

@@ -1537,6 +1537,13 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn journal(
+            &self,
+            _: Request<api::JournalRequest>,
+        ) -> Result<Response<api::JournalResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn list_listening_ports(
             &self,
             _: Request<api::ListListeningPortsRequest>,

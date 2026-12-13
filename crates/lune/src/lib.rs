@@ -38,6 +38,7 @@ mod images;
 mod input;
 mod issue;
 mod jobs;
+mod journal_cli;
 mod ledger;
 mod live;
 mod log_window;

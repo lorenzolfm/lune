@@ -29,6 +29,7 @@ pub mod headless;
 pub mod helper;
 pub mod images;
 pub mod issues;
+pub mod journal;
 mod keeps;
 mod layouts;
 pub mod links;

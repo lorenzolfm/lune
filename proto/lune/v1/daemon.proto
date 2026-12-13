@@ -56,6 +56,7 @@ service Daemon {
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
   rpc Builds(BuildsRequest) returns (BuildsResponse);
   rpc UpdateMux(UpdateMuxRequest) returns (UpdateMuxResponse);
+  rpc Journal(JournalRequest) returns (JournalResponse);
   rpc ListListeningPorts(ListListeningPortsRequest) returns (ListListeningPortsResponse);
   rpc OpenForward(OpenForwardRequest) returns (OpenForwardResponse);
   rpc CloseForward(CloseForwardRequest) returns (CloseForwardResponse);
@@ -1928,6 +1929,33 @@ message UpdateMuxResponse {
     uint32 pid = 1;
     optional string from = 2;
   }
+}
+
+message JournalRequest {
+  On on = 1;
+  google.protobuf.Timestamp since = 2;
+  repeated string kinds = 3;
+}
+
+message JournalEvent {
+  google.protobuf.Timestamp at = 1;
+  string machine = 2;
+  string kind = 3;
+  optional string project = 4;
+  optional string worktree = 5;
+  optional string flow = 6;
+  optional string step = 7;
+  optional string agent = 8;
+  optional string issue = 9;
+  optional string pr = 10;
+  optional string reason = 11;
+  optional string detail = 12;
+}
+
+message JournalResponse {
+  repeated JournalEvent events = 1;
+  bool cut = 2;
+  uint32 unread = 3;
 }
 
 message ListListeningPortsRequest {
