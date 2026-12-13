@@ -3124,6 +3124,10 @@ struct Heals {
 }
 
 impl Heals {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip_serializing_if passes by reference"
+    )]
     const fn is_unused(&self) -> bool {
         !self.went_quiet && !self.no_pull_request
     }
@@ -3404,8 +3408,7 @@ impl PauseReason {
             snapshot.state == PrState::Open && snapshot.merge_state != MergeStateStatus::Draft;
         let settled = open && snapshot.merge_state != MergeStateStatus::Unknown;
         let cleared = match self {
-            PauseReason::PullRequestClosed => open,
-            PauseReason::PullRequestDraft => open,
+            PauseReason::PullRequestClosed | PauseReason::PullRequestDraft => open,
             PauseReason::PullRequestBlocked => {
                 settled && !matches!(snapshot.merge_state, MergeStateStatus::Blocked(_))
             }
@@ -4165,6 +4168,10 @@ enum PauseTakeOverOnDisk {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is its own on-disk field, checked against the rest in try_from"
+)]
 struct PauseStateOnDisk {
     reason: PauseReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
