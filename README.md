@@ -151,6 +151,19 @@ jump directly to worktrees and projects, and `Space c s` switches agents.
 
 ### Tabs, panes, and notices
 
+A strip of tabs under the sidebar's title splits it into sections: **Work**
+(the tree of machines, projects, worktrees and views), **Flows** (every flow on
+every machine, grouped into needs you, running, landing and done today, each
+with its worktree, step and how long it has been there), **Reviews** (the pull
+requests `lune review` reviewed, grouped into findings to act on, ready to
+post, posted and ACKed) and **Dashboard** (opens the dashboard view). A count
+beside a section's name says how many there need you. In Normal in the
+sidebar, `1`, `2`, `3` and `4` pick a section, `Tab` and `Shift Tab` step to
+the next one and the one before, and a click on a tab picks it; so do `Space l
+w`, `Space l f`, `Space l r` and `Space l d`. `Enter` on a flow goes to its
+worktree and on a review opens its findings. Each section keeps its own
+cursor and scroll, and the sidebar opens on the section it showed last.
+
 A worktree's views sit in tabs, and each tab holds its own split of panes.
 `Terminal` › `Split` (`Space t s`) opens a shell in a pane beside the focused
 view, and `Terminal` › `Tab` (`Space t t`) opens one in a new tab after the

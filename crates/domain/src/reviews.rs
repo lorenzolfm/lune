@@ -1763,6 +1763,41 @@ impl fmt::Display for ReviewNextStep {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewStage {
+    Findings,
+    ReadyToPost,
+    Posted,
+    Acked,
+}
+
+impl ReviewStage {
+    pub const ALL: [ReviewStage; 4] = [
+        ReviewStage::Findings,
+        ReviewStage::ReadyToPost,
+        ReviewStage::Posted,
+        ReviewStage::Acked,
+    ];
+
+    #[must_use]
+    pub const fn needs_you(self) -> bool {
+        match self {
+            ReviewStage::Findings | ReviewStage::ReadyToPost => true,
+            ReviewStage::Posted | ReviewStage::Acked => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            ReviewStage::Findings => "Findings to act on",
+            ReviewStage::ReadyToPost => "Ready to post",
+            ReviewStage::Posted => "Posted",
+            ReviewStage::Acked => "ACKed",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThreadStatus {
@@ -3289,6 +3324,34 @@ impl ReviewReport {
     }
 
     #[must_use]
+    pub fn stage(&self) -> ReviewStage {
+        assert!(self.findings.len() <= FINDINGS_MAX);
+        assert!(self.thread_replies.len() <= THREAD_REPLIES_MAX);
+        if self.draft_ack.as_ref().is_some_and(DraftAck::is_posted) {
+            return ReviewStage::Acked;
+        }
+        let ack_waits = self.mode == ReviewMode::OthersPr
+            && self.next_step == Some(ReviewNextStep::Ack)
+            && self.draft_ack.is_some();
+        let postable =
+            self.postable_comments().next().is_some() || self.postable_replies().next().is_some();
+        if postable || ack_waits {
+            return ReviewStage::ReadyToPost;
+        }
+        let open = self
+            .findings
+            .iter()
+            .any(|finding| finding.is_picked() && !finding.is_terminal());
+        let done = self.findings.iter().any(ReviewFinding::is_terminal)
+            || self.thread_replies.iter().any(ThreadReply::is_posted);
+        if done && !open {
+            ReviewStage::Posted
+        } else {
+            ReviewStage::Findings
+        }
+    }
+
+    #[must_use]
     pub fn cycle_step_ready(&self) -> Option<CycleStepReady> {
         if self.mode != ReviewMode::OthersPr {
             return None;
@@ -4470,6 +4533,50 @@ mod tests {
   ]
 }}"#
         )
+    }
+
+    #[test]
+    fn a_review_s_stage_says_what_is_next_for_it() {
+        let fresh = ReviewReport::parse(&valid_json()).unwrap();
+        assert_eq!(fresh.stage(), ReviewStage::ReadyToPost);
+        assert!(fresh.stage().needs_you());
+
+        let mut own = ReviewReport::parse(&valid_json()).unwrap();
+        own.set_mode(ReviewMode::OwnPr).unwrap();
+        assert_eq!(own.stage(), ReviewStage::Findings);
+
+        let undrafted = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"follow-up","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"later","body":"later","picked":true}}]}}"#
+        );
+        let mut undrafted = ReviewReport::parse(&undrafted).unwrap();
+        assert_eq!(undrafted.stage(), ReviewStage::ReadyToPost);
+        undrafted
+            .set_finding_picked(&FindingId::parse("f1").unwrap(), false)
+            .unwrap();
+        assert_eq!(undrafted.stage(), ReviewStage::Findings);
+
+        let posted = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"a.rs","line":1,"side":"RIGHT","summary":"bug","body":"fix?","posted_url":"https://github.com/o/r/pull/1#discussion_r1"}}]}}"#
+        );
+        let posted = ReviewReport::parse(&posted).unwrap();
+        assert_eq!(posted.stage(), ReviewStage::Posted);
+        assert!(!posted.stage().needs_you());
+
+        let acking = format!(
+            r#"{{"head_sha":"{SHA_A}","next_step":"ack","findings":[],"draft_ack":{{"kind":"ack"}}}}"#
+        );
+        assert_eq!(
+            ReviewReport::parse(&acking).unwrap().stage(),
+            ReviewStage::ReadyToPost
+        );
+        let acked = format!(
+            r#"{{"head_sha":"{SHA_A}","next_step":"ack","findings":[],"draft_ack":{{"kind":"ack","posted_url":"https://github.com/o/r/pull/1#pullrequestreview-9"}}}}"#
+        );
+        let acked = ReviewReport::parse(&acked).unwrap();
+        assert_eq!(acked.stage(), ReviewStage::Acked);
+        let mut stages = ReviewStage::ALL;
+        stages.sort();
+        assert_eq!(stages, ReviewStage::ALL, "stages sort in the order shown");
     }
 
     #[test]

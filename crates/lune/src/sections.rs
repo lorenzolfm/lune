@@ -1,0 +1,1172 @@
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use lune_domain::flows::FlowStatus;
+use lune_domain::projects::WorktreeId;
+use lune_domain::reviews::{ReviewMode, ReviewStage};
+use luned::flows::review_store::SavedReview;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::icons;
+use crate::machines::Machine;
+use crate::moonlight;
+use crate::sidebar::{self, Place};
+use crate::state;
+use crate::sweep::cells;
+
+pub const FILE: &str = "section";
+
+pub const DONE_FOR: Duration = Duration::from_hours(24);
+
+pub const ENTRIES_MAX: usize = 1024;
+
+const NAME_INDENT: usize = 1;
+
+const DETAIL_INDENT: usize = 3;
+
+const DOT: &str = " · ";
+
+const TAB_GAP_WIDE: usize = 2;
+
+const TAB_GAP_NARROW: usize = 1;
+
+const _: () = assert!(DETAIL_INDENT > NAME_INDENT);
+const _: () = assert!(ENTRIES_MAX >= 512);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Work,
+    Flows,
+    Reviews,
+    Dashboard,
+}
+
+impl Section {
+    pub const ALL: [Section; 4] = [
+        Section::Work,
+        Section::Flows,
+        Section::Reviews,
+        Section::Dashboard,
+    ];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Section::Work => "Work",
+            Section::Flows => "Flows",
+            Section::Reviews => "Reviews",
+            Section::Dashboard => "Dashboard",
+        }
+    }
+
+    #[must_use]
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Section::Work => icons::WORK,
+            Section::Flows => icons::FLOWS,
+            Section::Reviews => icons::REVIEWS,
+            Section::Dashboard => icons::DASHBOARD,
+        }
+    }
+
+    #[must_use]
+    pub const fn key(self) -> char {
+        match self {
+            Section::Work => '1',
+            Section::Flows => '2',
+            Section::Reviews => '3',
+            Section::Dashboard => '4',
+        }
+    }
+
+    #[must_use]
+    pub const fn keyed(key: char) -> Option<Section> {
+        let mut i = 0;
+        while i < Section::ALL.len() {
+            if Section::ALL[i].key() == key {
+                return Some(Section::ALL[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[must_use]
+    pub const fn showing(self) -> Option<Showing> {
+        match self {
+            Section::Work => Some(Showing::Work),
+            Section::Flows => Some(Showing::Flows),
+            Section::Reviews => Some(Showing::Reviews),
+            Section::Dashboard => None,
+        }
+    }
+}
+
+const _: () = {
+    let mut a = 0;
+    while a < Section::ALL.len() {
+        let mut b = a + 1;
+        while b < Section::ALL.len() {
+            assert!(
+                Section::ALL[a].key() != Section::ALL[b].key(),
+                "each section has a key of its own"
+            );
+            b += 1;
+        }
+        a += 1;
+    }
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Showing {
+    #[default]
+    Work,
+    Flows,
+    Reviews,
+}
+
+impl Showing {
+    pub const ALL: [Showing; 3] = [Showing::Work, Showing::Flows, Showing::Reviews];
+
+    #[must_use]
+    pub const fn section(self) -> Section {
+        match self {
+            Showing::Work => Section::Work,
+            Showing::Flows => Section::Flows,
+            Showing::Reviews => Section::Reviews,
+        }
+    }
+
+    #[must_use]
+    pub fn next(self) -> Showing {
+        self.by(1)
+    }
+
+    #[must_use]
+    pub fn before(self) -> Showing {
+        self.by(Showing::ALL.len() - 1)
+    }
+
+    fn by(self, step: usize) -> Showing {
+        let at = Showing::ALL
+            .iter()
+            .position(|showing| *showing == self)
+            .expect("every showing is listed");
+        Showing::ALL[(at + step) % Showing::ALL.len()]
+    }
+
+    const fn word(self) -> &'static str {
+        match self {
+            Showing::Work => "work",
+            Showing::Flows => "flows",
+            Showing::Reviews => "reviews",
+        }
+    }
+
+    fn of_word(word: &str) -> Option<Showing> {
+        Showing::ALL
+            .into_iter()
+            .find(|showing| showing.word() == word)
+    }
+}
+
+pub struct Kept {
+    showing: Showing,
+    file: Result<PathBuf, state::Unset>,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Kept {
+            showing: Showing::Work,
+            file: Err(state::Unset),
+        }
+    }
+}
+
+impl Kept {
+    pub fn of_state(state_folder: &state::Folder) -> (Self, Option<String>) {
+        match state_folder.path(FILE) {
+            Ok(file) => Kept::within(file),
+            Err(unset) => (
+                Kept {
+                    showing: Showing::Work,
+                    file: Err(unset),
+                },
+                None,
+            ),
+        }
+    }
+
+    fn within(file: PathBuf) -> (Self, Option<String>) {
+        let read = match fs::read_to_string(&file) {
+            Ok(text) => Showing::of_word(text.trim())
+                .ok_or_else(|| format!("{:?} names no section", text.trim())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Showing::Work),
+            Err(error) => Err(error.to_string()),
+        };
+        let (showing, unread) = match read {
+            Ok(showing) => (showing, None),
+            Err(why) => (Showing::Work, Some(format!("{}: {why}", file.display()))),
+        };
+        (
+            Kept {
+                showing,
+                file: Ok(file),
+            },
+            unread,
+        )
+    }
+
+    #[must_use]
+    pub fn showing(&self) -> Showing {
+        self.showing
+    }
+
+    pub fn keep(&mut self, showing: Showing) -> Result<(), String> {
+        self.showing = showing;
+        let file = self.file.as_ref().map_err(ToString::to_string)?;
+        let folder = file.parent().expect("a file of the state folder is in it");
+        let unfinished = folder.join(format!("{FILE}.{}", state::unfinished()));
+        fs::create_dir_all(folder)
+            .and_then(|()| fs::write(&unfinished, format!("{}\n", showing.word())))
+            .and_then(|()| fs::rename(&unfinished, file))
+            .map_err(|error| format!("{}: {error}", file.display()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub work: usize,
+    pub flows: usize,
+    pub reviews: usize,
+}
+
+impl Counts {
+    #[must_use]
+    pub const fn of(self, section: Section) -> usize {
+        match section {
+            Section::Work => self.work,
+            Section::Flows => self.flows,
+            Section::Reviews => self.reviews,
+            Section::Dashboard => 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Strip {
+    pub line: Line<'static>,
+    pub tabs: Vec<(Range<usize>, Section)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Every,
+    Counted,
+    Shown,
+    None,
+}
+
+#[must_use]
+pub fn strip(width: usize, showing: Showing, counts: Counts, focused: bool) -> Strip {
+    let tries = [
+        (Named::Every, TAB_GAP_WIDE),
+        (Named::Every, TAB_GAP_NARROW),
+        (Named::Counted, TAB_GAP_NARROW),
+        (Named::Shown, TAB_GAP_NARROW),
+        (Named::None, TAB_GAP_NARROW),
+    ];
+    for (named, gap) in tries {
+        let tabs = tabs(showing, counts, named);
+        if strip_width(&tabs, gap) <= width {
+            return laid_strip(&tabs, gap, showing, focused);
+        }
+    }
+    let mut tabs = tabs(showing, counts, Named::None);
+    while !tabs.is_empty() && strip_width(&tabs, TAB_GAP_NARROW) > width {
+        let shed = tabs
+            .iter()
+            .rposition(|tab| tab.section != showing.section())
+            .unwrap_or(tabs.len() - 1);
+        tabs.remove(shed);
+    }
+    laid_strip(&tabs, TAB_GAP_NARROW, showing, focused)
+}
+
+struct Tab {
+    section: Section,
+    name: Option<&'static str>,
+    count: Option<String>,
+}
+
+impl Tab {
+    fn width(&self) -> usize {
+        let name = self.name.map_or(0, |name| 1 + cells(name));
+        let count = self.count.as_ref().map_or(0, |count| 1 + cells(count));
+        cells(self.section.icon()) + name + count
+    }
+}
+
+fn tabs(showing: Showing, counts: Counts, named: Named) -> Vec<Tab> {
+    Section::ALL
+        .into_iter()
+        .map(|section| {
+            let shown = section == showing.section();
+            let count = counts.of(section);
+            let name = match named {
+                Named::Every => true,
+                Named::Counted => shown || count > 0,
+                Named::Shown => shown,
+                Named::None => false,
+            };
+            Tab {
+                section,
+                name: name.then(|| section.name()),
+                count: (count > 0).then(|| count.to_string()),
+            }
+        })
+        .collect()
+}
+
+fn strip_width(tabs: &[Tab], gap: usize) -> usize {
+    let tabs_width: usize = tabs.iter().map(Tab::width).sum();
+    1 + tabs_width + gap * tabs.len().saturating_sub(1)
+}
+
+fn laid_strip(tabs: &[Tab], gap: usize, showing: Showing, focused: bool) -> Strip {
+    let mut spans = vec![Span::raw(" ")];
+    let mut laid = Vec::with_capacity(tabs.len());
+    let mut at = 1;
+    for (index, tab) in tabs.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+            at += gap;
+        }
+        let shown = tab.section == showing.section();
+        let style = match (shown, focused) {
+            (true, true) => Style::new()
+                .fg(moonlight::ACCENT)
+                .add_modifier(Modifier::BOLD),
+            (true, false) => Style::new()
+                .fg(moonlight::TEXT)
+                .add_modifier(Modifier::BOLD),
+            (false, _) => Style::new().fg(moonlight::MUTE),
+        };
+        spans.push(Span::styled(tab.section.icon(), style));
+        if let Some(name) = tab.name {
+            spans.push(Span::styled(format!(" {name}"), style));
+        }
+        if let Some(count) = &tab.count {
+            spans.push(Span::styled(
+                format!(" {count}"),
+                Style::new()
+                    .fg(moonlight::YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        laid.push((at..at + tab.width(), tab.section));
+        at += tab.width();
+    }
+    let line = Line::from(spans);
+    assert_eq!(cells(&line.to_string()), at, "the strip is as wide as laid");
+    Strip { line, tabs: laid }
+}
+
+pub trait Entry {
+    type Key: Clone + PartialEq + fmt::Debug;
+    type Group: Copy + PartialEq + fmt::Debug;
+
+    fn key(&self) -> Self::Key;
+
+    fn group(&self) -> Self::Group;
+
+    fn heading(group: Self::Group) -> &'static str;
+
+    fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>>;
+
+    fn since(&self) -> Option<SystemTime>;
+}
+
+pub struct Laid {
+    pub lines: Vec<Line<'static>>,
+    pub entries: Vec<Range<usize>>,
+    pub sinces: Vec<(usize, SystemTime)>,
+}
+
+pub struct Sheet<E: Entry> {
+    entries: Vec<E>,
+    at: Option<(E::Key, usize)>,
+    top: usize,
+}
+
+impl<E: Entry> Default for Sheet<E> {
+    fn default() -> Self {
+        Sheet {
+            entries: Vec::new(),
+            at: None,
+            top: 0,
+        }
+    }
+}
+
+impl<E: Entry> Sheet<E> {
+    pub fn set(&mut self, entries: Vec<E>) {
+        assert!(entries.len() <= ENTRIES_MAX, "a sheet lists a bounded count");
+        let was = self.lit_index();
+        self.entries = entries;
+        self.at = match &self.at {
+            Some((key, _)) => match self.entries.iter().position(|it| it.key() == *key) {
+                Some(found) => Some((key.clone(), found)),
+                None => was
+                    .and_then(|was| self.entries.len().checked_sub(1).map(|last| was.min(last)))
+                    .map(|at| (self.entries[at].key(), at)),
+            },
+            None => None,
+        };
+        self.assert_invariants();
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[E] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn lit(&self) -> Option<&E> {
+        self.lit_index().map(|at| &self.entries[at])
+    }
+
+    #[must_use]
+    pub fn lit_index(&self) -> Option<usize> {
+        match &self.at {
+            Some((_, at)) => Some(*at),
+            None => (!self.entries.is_empty()).then_some(0),
+        }
+    }
+
+    pub fn light(&mut self, at: usize) {
+        assert!(at < self.entries.len(), "only a listed entry lights");
+        self.at = Some((self.entries[at].key(), at));
+        self.assert_invariants();
+    }
+
+    pub fn step(&mut self, by: isize) {
+        let Some(at) = self.lit_index() else {
+            return;
+        };
+        let last = self.entries.len() - 1;
+        self.light(at.saturating_add_signed(by).min(last));
+    }
+
+    pub fn end(&mut self, last: bool) {
+        let Some(end) = self.entries.len().checked_sub(1) else {
+            return;
+        };
+        self.light(if last { end } else { 0 });
+    }
+
+    #[must_use]
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    #[must_use]
+    pub fn laid(&self, width: usize, wall: SystemTime, empty: &str) -> Laid {
+        let mut lines = Vec::new();
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut sinces = Vec::new();
+        if self.entries.is_empty() {
+            lines.push(Line::styled(
+                format!(" {empty}"),
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+        }
+        let mut group = None;
+        for entry in &self.entries {
+            let this = entry.group();
+            if group != Some(this) {
+                if group.is_some() {
+                    lines.push(Line::default());
+                }
+                let count = self.entries.iter().filter(|it| it.group() == this).count();
+                lines.extend(heading(E::heading(this), count, width));
+                group = Some(this);
+            }
+            let start = lines.len();
+            lines.extend(entry.lines(width, wall));
+            assert!(lines.len() > start, "an entry takes a line at least");
+            if let Some(since) = entry.since() {
+                sinces.push((start, since));
+            }
+            entries.push(start..lines.len());
+        }
+        assert_eq!(entries.len(), self.entries.len());
+        Laid {
+            lines,
+            entries,
+            sinces,
+        }
+    }
+
+    pub fn reveal(&mut self, width: usize, room: usize) {
+        let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
+        let lines = laid.lines.len();
+        if let Some(at) = self.lit_index() {
+            let shown = &laid.entries[at];
+            let headed = at == 0 || self.entries[at - 1].group() != self.entries[at].group();
+            let start = if headed {
+                laid.entries
+                    .get(at.wrapping_sub(1))
+                    .map_or(0, |before| before.end + 1)
+            } else {
+                shown.start
+            };
+            if start < self.top {
+                self.top = start;
+            } else if shown.end > self.top + room {
+                self.top = shown.end.saturating_sub(room).min(start);
+            }
+        }
+        self.top = self.top.min(lines.saturating_sub(room.max(1)));
+    }
+
+    pub fn scroll(&mut self, by: isize, width: usize, room: usize) {
+        let lines = self.laid(width, SystemTime::UNIX_EPOCH, "").lines.len();
+        let most = lines.saturating_sub(room.max(1));
+        self.top = self.top.saturating_add_signed(by).min(most);
+    }
+
+    #[must_use]
+    pub fn entry_at(&self, line: usize, width: usize) -> Option<usize> {
+        let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
+        laid.entries.iter().position(|span| span.contains(&line))
+    }
+
+    fn assert_invariants(&self) {
+        if let Some((key, at)) = &self.at {
+            assert!(*at < self.entries.len(), "the cursor is on a listed entry");
+            assert_eq!(self.entries[*at].key(), *key, "the cursor keeps its entry");
+        }
+    }
+}
+
+fn heading(name: &str, count: usize, width: usize) -> Vec<Line<'static>> {
+    let style = Style::new()
+        .fg(moonlight::MUTE)
+        .add_modifier(Modifier::BOLD);
+    let counted = format!(" {count}");
+    let pieces = vec![
+        Piece::kept(name.to_owned(), style),
+        Piece::shed(counted, Style::new().fg(moonlight::MUTE)),
+    ];
+    pieced(pieces, "", NAME_INDENT, width)
+}
+
+#[derive(Clone)]
+struct Piece {
+    text: String,
+    style: Style,
+    kept: bool,
+}
+
+impl Piece {
+    fn kept(text: String, style: Style) -> Piece {
+        Piece {
+            text,
+            style,
+            kept: true,
+        }
+    }
+
+    fn shed(text: String, style: Style) -> Piece {
+        Piece {
+            text,
+            style,
+            kept: false,
+        }
+    }
+}
+
+fn pieced(mut pieces: Vec<Piece>, between: &str, indent: usize, width: usize) -> Vec<Line<'static>> {
+    let total = |pieces: &[Piece]| -> usize {
+        let texts: usize = pieces.iter().map(|piece| cells(&piece.text)).sum();
+        indent + texts + cells(between) * pieces.len().saturating_sub(1)
+    };
+    while total(&pieces) > width {
+        let Some(shed) = pieces.iter().rposition(|piece| !piece.kept) else {
+            break;
+        };
+        pieces.remove(shed);
+    }
+    if total(&pieces) <= width {
+        let mut spans = vec![Span::raw(" ".repeat(indent))];
+        for (at, piece) in pieces.into_iter().enumerate() {
+            if at > 0 && !between.is_empty() {
+                spans.push(Span::styled(
+                    between.to_owned(),
+                    Style::new().fg(moonlight::MUTE),
+                ));
+            }
+            spans.push(Span::styled(piece.text, piece.style));
+        }
+        return vec![Line::from(spans)];
+    }
+    let mut lines = Vec::new();
+    for piece in pieces {
+        for part in wrapped(&piece.text, width.saturating_sub(indent)) {
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(part, piece.style),
+            ]));
+        }
+    }
+    lines
+}
+
+fn wrapped(text: &str, room: usize) -> Vec<String> {
+    let room = room.max(1);
+    let mut lines = vec![String::new()];
+    let mut taken = 0;
+    for grapheme in text.graphemes(true) {
+        let width = cells(grapheme);
+        if taken + width > room && taken > 0 {
+            lines.push(String::new());
+            taken = 0;
+        }
+        lines
+            .last_mut()
+            .expect("wrapped text keeps a line")
+            .push_str(grapheme);
+        taken += width;
+    }
+    lines
+}
+
+fn named_lines(glyph: &Span<'static>, name: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+    let lead = NAME_INDENT + cells(&glyph.content);
+    let room = width.saturating_sub(lead);
+    wrapped(name, room)
+        .into_iter()
+        .enumerate()
+        .map(|(at, part)| {
+            let first = if at == 0 {
+                vec![Span::raw(" ".repeat(NAME_INDENT)), glyph.clone()]
+            } else {
+                vec![Span::raw(" ".repeat(lead))]
+            };
+            let mut spans = first;
+            spans.push(Span::styled(part, style));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FlowGroup {
+    NeedsYou,
+    Running,
+    Landing,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowEntry {
+    pub on: Machine,
+    pub machine: Option<String>,
+    pub go: Place,
+    pub worktree: WorktreeId,
+    pub project: String,
+    pub name: String,
+    pub step: String,
+    pub stage: String,
+    pub badge: String,
+    pub status: FlowStatus,
+    pub landing: bool,
+    pub since: Option<SystemTime>,
+}
+
+impl FlowEntry {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.status.needs_you()
+    }
+
+    #[must_use]
+    pub fn done_long_ago(&self, wall: SystemTime) -> bool {
+        self.group() == FlowGroup::Done
+            && self.since.is_some_and(|since| {
+                wall.duration_since(since)
+                    .is_ok_and(|done_for| done_for > DONE_FOR)
+            })
+    }
+
+    fn told(&self) -> String {
+        if self.badge.starts_with(&self.step) {
+            self.badge.clone()
+        } else {
+            format!("{} {}{DOT}{}", self.step, self.stage, self.badge)
+        }
+    }
+}
+
+impl Entry for FlowEntry {
+    type Key = (Machine, WorktreeId);
+    type Group = FlowGroup;
+
+    fn key(&self) -> (Machine, WorktreeId) {
+        (self.on.clone(), self.worktree)
+    }
+
+    fn group(&self) -> FlowGroup {
+        match self.status {
+            FlowStatus::Paused { .. }
+            | FlowStatus::WaitingInteractive
+            | FlowStatus::ConfirmMerge => FlowGroup::NeedsYou,
+            FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => {
+                FlowGroup::Done
+            }
+            FlowStatus::Running | FlowStatus::StoppingForTakeOver if self.landing => {
+                FlowGroup::Landing
+            }
+            FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowGroup::Running,
+        }
+    }
+
+    fn heading(group: FlowGroup) -> &'static str {
+        match group {
+            FlowGroup::NeedsYou => "Needs you",
+            FlowGroup::Running => "Running",
+            FlowGroup::Landing => "Landing",
+            FlowGroup::Done => "Done today",
+        }
+    }
+
+    fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
+        let (glyph, bold) = sidebar::flow_glyph(self.status.kind());
+        let weight = if bold && self.waits() {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
+        let hue = Style::new()
+            .fg(moonlight::colour_of(self.status.hue()))
+            .add_modifier(weight);
+        let name = Style::new().fg(moonlight::TEXT);
+        let mut lines = named_lines(&Span::styled(glyph, hue), &self.name, name, width);
+        let mute = Style::new().fg(moonlight::MUTE);
+        let mut pieces = vec![Piece::kept(self.told(), hue)];
+        if let Some(since) = self.since {
+            pieces.push(Piece::shed(sidebar::age(since, wall), mute));
+        }
+        pieces.push(Piece::shed(self.project.clone(), mute));
+        if let Some(machine) = &self.machine {
+            pieces.push(Piece::shed(machine.clone(), mute));
+        }
+        lines.extend(pieced(pieces, DOT, DETAIL_INDENT, width));
+        lines
+    }
+
+    fn since(&self) -> Option<SystemTime> {
+        self.since
+    }
+}
+
+#[must_use]
+pub fn sorted_flows(mut flows: Vec<FlowEntry>, wall: SystemTime) -> Vec<FlowEntry> {
+    flows.retain(|flow| !flow.done_long_ago(wall));
+    flows.sort_by(|a, b| {
+        a.group()
+            .cmp(&b.group())
+            .then_with(|| match (a.since, b.since) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.project.cmp(&b.project))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    flows.truncate(ENTRIES_MAX);
+    flows
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewEntry {
+    pub saved: SavedReview,
+}
+
+impl ReviewEntry {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.saved.stage.needs_you()
+    }
+
+    fn named(&self) -> String {
+        let pr = &self.saved.pr;
+        format!("{} #{}", pr.repository(), pr.number().get())
+    }
+}
+
+impl Entry for ReviewEntry {
+    type Key = String;
+    type Group = ReviewStage;
+
+    fn key(&self) -> String {
+        self.saved.pr.url().to_owned()
+    }
+
+    fn group(&self) -> ReviewStage {
+        self.saved.stage
+    }
+
+    fn heading(group: ReviewStage) -> &'static str {
+        group.name()
+    }
+
+    fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
+        let (glyph, hue) = match self.saved.stage {
+            ReviewStage::Findings => ("● ", moonlight::YELLOW),
+            ReviewStage::ReadyToPost => ("⇡ ", moonlight::ACCENT),
+            ReviewStage::Posted => ("✓ ", moonlight::GREEN),
+            ReviewStage::Acked => ("✓ ", moonlight::BLUE),
+        };
+        let bold = if self.waits() {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
+        let glyph = Span::styled(glyph, Style::new().fg(hue).add_modifier(bold));
+        let name = Style::new().fg(moonlight::TEXT);
+        let mut lines = named_lines(&glyph, &self.named(), name, width);
+        let mute = Style::new().fg(moonlight::MUTE);
+        let counts = self.saved.counts;
+        let found = match counts.total {
+            1 => "1 finding".to_owned(),
+            total => format!("{total} findings"),
+        };
+        let mut pieces = vec![Piece::kept(found, mute)];
+        if counts.posted > 0 {
+            pieces.push(Piece::shed(format!("{} posted", counts.posted), mute));
+        }
+        if counts.fixed > 0 {
+            pieces.push(Piece::shed(format!("{} fixed", counts.fixed), mute));
+        }
+        pieces.push(Piece::shed(sidebar::age(self.saved.modified, wall), mute));
+        if self.saved.mode == ReviewMode::OwnPr {
+            pieces.push(Piece::shed("own PR".to_owned(), mute));
+        }
+        lines.extend(pieced(pieces, DOT, DETAIL_INDENT, width));
+        lines
+    }
+
+    fn since(&self) -> Option<SystemTime> {
+        Some(self.saved.modified)
+    }
+}
+
+#[must_use]
+pub fn sorted_reviews(saved: Vec<SavedReview>) -> Vec<ReviewEntry> {
+    let mut entries: Vec<ReviewEntry> = Vec::with_capacity(saved.len());
+    for saved in saved {
+        let newer = entries.iter_mut().find(|it| it.saved.pr == saved.pr);
+        match newer {
+            Some(kept) if kept.saved.modified >= saved.modified => {}
+            Some(kept) => kept.saved = saved,
+            None => entries.push(ReviewEntry { saved }),
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.saved
+            .stage
+            .cmp(&b.saved.stage)
+            .then_with(|| b.saved.modified.cmp(&a.saved.modified))
+            .then_with(|| a.saved.pr.url().cmp(b.saved.pr.url()))
+    });
+    entries.truncate(ENTRIES_MAX);
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use lune_domain::flows::{GitOid, PauseReason};
+    use luned::flows::review_store::SavedReviewCounts;
+    use lune_protocol::github::GitHubPullPage;
+
+    use super::*;
+    use crate::sidebar::WorktreePlace;
+
+    fn flow(worktree: u64, name: &str, status: FlowStatus, since: u64) -> FlowEntry {
+        let id = WorktreeId::of(worktree).unwrap();
+        FlowEntry {
+            on: Machine::Local,
+            machine: None,
+            go: Place::Worktree(WorktreePlace {
+                project: sidebar::ProjectRow::new("lune", 1),
+                worktree: id,
+            }),
+            worktree: id,
+            project: "lune".to_owned(),
+            name: name.to_owned(),
+            step: "2/3".to_owned(),
+            stage: "review".to_owned(),
+            badge: "2/3 review".to_owned(),
+            status,
+            landing: false,
+            since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(since)),
+        }
+    }
+
+    fn paused() -> FlowStatus {
+        FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: false,
+        }
+    }
+
+    fn review(number: u64, stage: ReviewStage, modified: u64) -> SavedReview {
+        SavedReview {
+            pr: GitHubPullPage::parse(&format!("https://github.com/o/r/pull/{number}")).unwrap(),
+            head_sha: GitOid::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            dir: Path::new("/state/reviews").to_path_buf(),
+            mode: ReviewMode::OthersPr,
+            summary: None,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(modified),
+            counts: SavedReviewCounts {
+                total: 3,
+                picked: 1,
+                fixed: 0,
+                posted: 0,
+                filed: 0,
+            },
+            stage,
+        }
+    }
+
+    fn text(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_strip_names_every_section_when_it_fits_and_sheds_names_before_tabs() {
+        let counts = Counts {
+            work: 0,
+            flows: 2,
+            reviews: 0,
+        };
+        let wide = strip(60, Showing::Work, counts, true);
+        let shown = wide.line.to_string();
+        for section in Section::ALL {
+            assert!(shown.contains(section.name()), "{shown}");
+        }
+        assert!(shown.contains("Flows 2"), "{shown}");
+        assert_eq!(wide.tabs.len(), 4);
+
+        let narrow = strip(31, Showing::Flows, counts, true);
+        let shown = narrow.line.to_string();
+        assert!(shown.contains("Flows 2"), "{shown}");
+        assert!(!shown.contains("Work"), "{shown}");
+        assert!(!shown.contains('…'), "{shown}");
+        assert!(cells(&shown) <= 31, "{shown}");
+        assert_eq!(narrow.tabs.len(), 4);
+
+        let tiny = strip(6, Showing::Reviews, counts, false);
+        let shown = tiny.line.to_string();
+        assert!(cells(&shown) <= 6, "{shown}");
+        assert!(
+            tiny.tabs.iter().any(|(_, it)| *it == Section::Reviews),
+            "the shown section's tab stays"
+        );
+        for pair in tiny.tabs.windows(2) {
+            assert!(pair[0].0.end < pair[1].0.start, "tabs do not overlap");
+        }
+    }
+
+    #[test]
+    fn a_tab_spans_the_columns_it_is_drawn_in() {
+        let laid = strip(60, Showing::Reviews, Counts::default(), true);
+        let shown = laid.line.to_string();
+        for (span, section) in &laid.tabs {
+            let drawn: String = shown.chars().skip(span.start).take(span.len()).collect();
+            assert!(drawn.contains(section.name()), "{drawn:?} for {section:?}");
+        }
+    }
+
+    #[test]
+    fn flows_group_by_what_they_wait_on_and_done_ones_leave_after_a_day() {
+        let day = DONE_FOR.as_secs();
+        let mut landing = flow(4, "lands", FlowStatus::Running, 50);
+        landing.landing = true;
+        let flows = vec![
+            flow(1, "runs", FlowStatus::Running, 100),
+            flow(2, "merged-long-ago", FlowStatus::Merged, 10),
+            flow(3, "merged-now", FlowStatus::Merged, day + 5),
+            landing,
+            flow(5, "paused-late", paused(), 300),
+            flow(6, "paused-early", paused(), 200),
+        ];
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(day + 20);
+        let sorted = sorted_flows(flows, wall);
+        let names: Vec<&str> = sorted.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["paused-early", "paused-late", "runs", "lands", "merged-now"]
+        );
+        let mut sheet = Sheet::default();
+        sheet.set(sorted);
+        let laid = sheet.laid(32, wall, "no flows");
+        let shown = text(&laid.lines).join("\n");
+        for heading in ["Needs you 2", "Running 1", "Landing 1", "Done today 1"] {
+            assert!(shown.contains(heading), "{shown}");
+        }
+        assert!(shown.contains("2/3 review"), "{shown}");
+        assert!(!shown.contains('…'), "{shown}");
+    }
+
+    #[test]
+    fn a_long_name_wraps_whole_and_details_shed_before_the_step() {
+        let mut long = flow(1, "a-worktree-with-a-very-long-name-indeed", paused(), 0);
+        long.badge = "paused".to_owned();
+        long.machine = Some("far-away-machine".to_owned());
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(90);
+        let lines = text(&long.lines(20, wall));
+        let joined: String = lines.iter().map(|line| line.trim()).collect();
+        assert!(
+            joined.contains("a-worktree-with-a-very-long-name-indeed"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|line| cells(line) <= 20), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains('…')), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("2/3 review")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("far-away-machine")),
+            "{lines:?}"
+        );
+        let wide = text(&long.lines(80, wall)).join("\n");
+        assert!(wide.contains("2/3 review · paused · 1m · lune · far-away-machine"), "{wide}");
+    }
+
+    #[test]
+    fn the_cursor_keeps_its_entry_as_the_list_changes() {
+        let mut sheet = Sheet::default();
+        sheet.set(vec![
+            flow(1, "one", FlowStatus::Running, 1),
+            flow(2, "two", FlowStatus::Running, 2),
+            flow(3, "three", FlowStatus::Running, 3),
+        ]);
+        assert_eq!(sheet.lit().map(|it| it.name.as_str()), Some("one"));
+        sheet.step(1);
+        assert_eq!(sheet.lit().map(|it| it.name.as_str()), Some("two"));
+        sheet.set(vec![
+            flow(10, "zero", FlowStatus::Running, 0),
+            flow(1, "one", FlowStatus::Running, 1),
+            flow(2, "two", FlowStatus::Running, 2),
+        ]);
+        assert_eq!(sheet.lit().map(|it| it.name.as_str()), Some("two"));
+        sheet.set(vec![
+            flow(10, "zero", FlowStatus::Running, 0),
+            flow(1, "one", FlowStatus::Running, 1),
+        ]);
+        assert_eq!(sheet.lit().map(|it| it.name.as_str()), Some("one"));
+        sheet.end(false);
+        assert_eq!(sheet.lit().map(|it| it.name.as_str()), Some("zero"));
+        sheet.step(-5);
+        assert_eq!(sheet.lit().map(|it| it.name.as_str()), Some("zero"));
+        sheet.set(Vec::new());
+        assert!(sheet.lit().is_none());
+    }
+
+    #[test]
+    fn reveal_scrolls_the_lit_entry_into_room() {
+        let mut sheet = Sheet::default();
+        let flows = (1..=10)
+            .map(|at| flow(at, &format!("flow-{at}"), FlowStatus::Running, at))
+            .collect();
+        sheet.set(flows);
+        sheet.end(true);
+        sheet.reveal(32, 6);
+        let laid = sheet.laid(32, SystemTime::UNIX_EPOCH, "");
+        let lit = &laid.entries[9];
+        assert!(lit.start >= sheet.top() && lit.end <= sheet.top() + 6);
+        assert_eq!(sheet.entry_at(lit.start, 32), Some(9));
+        sheet.end(false);
+        sheet.reveal(32, 6);
+        assert_eq!(sheet.top(), 0);
+        sheet.scroll(100, 32, 6);
+        assert_eq!(sheet.top(), laid.lines.len() - 6);
+    }
+
+    #[test]
+    fn reviews_list_each_pull_request_once_grouped_by_what_is_next() {
+        let saved = vec![
+            review(7, ReviewStage::Posted, 50),
+            review(8, ReviewStage::Findings, 40),
+            review(7, ReviewStage::ReadyToPost, 60),
+            review(9, ReviewStage::Acked, 70),
+            review(10, ReviewStage::Findings, 80),
+        ];
+        let entries = sorted_reviews(saved);
+        let listed: Vec<(u64, ReviewStage)> = entries
+            .iter()
+            .map(|it| (u64::from(it.saved.pr.number().get().get()), it.saved.stage))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (10, ReviewStage::Findings),
+                (8, ReviewStage::Findings),
+                (7, ReviewStage::ReadyToPost),
+                (9, ReviewStage::Acked),
+            ]
+        );
+        assert_eq!(entries.iter().filter(|it| it.waits()).count(), 3);
+        let mut sheet = Sheet::default();
+        sheet.set(entries);
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let shown = text(&sheet.laid(32, wall, "").lines).join("\n");
+        for heading in ["Findings to act on 2", "Ready to post 1", "ACKed 1"] {
+            assert!(shown.contains(heading), "{shown}");
+        }
+        assert!(shown.contains("o/r #10"), "{shown}");
+        assert!(shown.contains("3 findings"), "{shown}");
+    }
+
+    #[test]
+    fn the_section_kept_comes_back_and_a_bad_file_says_so() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join(FILE);
+        let (mut kept, unread) = Kept::within(file.clone());
+        assert_eq!((kept.showing(), unread), (Showing::Work, None));
+        kept.keep(Showing::Reviews).unwrap();
+        let (again, unread) = Kept::within(file.clone());
+        assert_eq!((again.showing(), unread), (Showing::Reviews, None));
+        fs::write(&file, "dashboard\n").unwrap();
+        let (bad, unread) = Kept::within(file);
+        assert_eq!(bad.showing(), Showing::Work);
+        assert!(unread.is_some_and(|why| why.contains("names no section")));
+    }
+
+    #[test]
+    fn keys_switch_to_one_section_each_and_next_cycles_the_shown_ones() {
+        for section in Section::ALL {
+            assert_eq!(Section::keyed(section.key()), Some(section));
+        }
+        assert_eq!(Section::keyed('5'), None);
+        assert_eq!(Showing::Work.next(), Showing::Flows);
+        assert_eq!(Showing::Reviews.next(), Showing::Work);
+        assert_eq!(Showing::Work.before(), Showing::Reviews);
+        assert_eq!(Section::Dashboard.showing(), None);
+    }
+}

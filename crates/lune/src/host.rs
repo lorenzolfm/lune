@@ -129,6 +129,8 @@ use crate::viewed::{
 };
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
+use crate::sections::{self, Showing};
+use luned::flows::review_store::SavedReview;
 use crate::worktrees::{self, Arrival, Landing};
 
 pub enum Made {
@@ -189,6 +191,10 @@ const CLOSE_PANICKED: &str = "lune could not ask luned for the close: asking pan
 const REVIVE_PANICKED: &str = "lune could not ask luned to revive the view: asking panicked";
 
 const WORK_PANICKED: &str = "lune could not ask luned for the work: asking panicked";
+
+const REVIEWS_PANICKED: &str = "lune could not list the reviews: listing panicked";
+
+const REVIEWS_EVERY: Duration = Duration::from_secs(10);
 
 const DIFF_PANICKED: &str = "lune could not ask luned for the changes: asking panicked";
 
@@ -320,6 +326,7 @@ pub enum Event {
         on: Machine,
         said: Result<String, String>,
     },
+    Reviews(Result<Vec<SavedReview>, String>),
     ListeningPorts {
         on: Destination,
         token: FetchToken,
@@ -2012,6 +2019,8 @@ enum Effect {
         id: luned::forwards::ForwardId,
     },
     KeepWidth,
+    KeepSection,
+    ListReviews(PathBuf),
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
 }
@@ -2027,6 +2036,7 @@ struct Effects {
     cancel_review_post_inspects: Vec<ReviewPostId>,
     retire_remotes: Option<HashSet<Destination>>,
     keep_width: bool,
+    keep_section: bool,
     panel_watch: Option<PanelWatch>,
     queued: VecDeque<Effect>,
 }
@@ -2060,6 +2070,10 @@ impl Effects {
             }
             Effect::KeepWidth => {
                 self.keep_width = true;
+                Ok(())
+            }
+            Effect::KeepSection => {
+                self.keep_section = true;
                 Ok(())
             }
             Effect::WatchDiffPanel(watch) => {
@@ -2188,6 +2202,7 @@ impl Effects {
                 + self.cancel_review_post_inspects.len()
                 + usize::from(self.retire_remotes.is_some())
                 + usize::from(self.keep_width)
+                + usize::from(self.keep_section)
                 + usize::from(self.panel_watch.is_some())
                 + self.queued.len(),
         );
@@ -2211,6 +2226,9 @@ impl Effects {
         if mem::take(&mut self.keep_width) {
             taken.push(Effect::KeepWidth);
         }
+        if mem::take(&mut self.keep_section) {
+            taken.push(Effect::KeepSection);
+        }
         if let Some(watch) = self.panel_watch.take() {
             taken.push(Effect::WatchDiffPanel(watch));
         }
@@ -2230,6 +2248,7 @@ impl Effects {
             && self.cancel_review_post_inspects.is_empty()
             && self.retire_remotes.is_none()
             && !self.keep_width
+            && !self.keep_section
             && self.panel_watch.is_none()
             && self.queued.is_empty()
     }
@@ -2302,6 +2321,8 @@ pub struct App {
     ribbons: Ribbons,
     events: Events,
     state_folder: Option<state::Folder>,
+    section: sections::Kept,
+    reviews_listing: ReviewsListing,
     dir: PathBuf,
     gave_up: Option<String>,
     naming: Naming,
@@ -2607,6 +2628,13 @@ struct Arriving {
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
+}
+
+#[derive(Debug, Default)]
+struct ReviewsListing {
+    asked: Option<Instant>,
+    in_flight: bool,
+    failed: Option<String>,
 }
 
 struct Parts {
@@ -3537,6 +3565,28 @@ impl Runner {
                     );
                 }
             }
+            Effect::KeepSection => {
+                let showing = app.sidebar.showing();
+                if let Err(why) = app.section.keep(showing) {
+                    app.notice_at(
+                        Level::Warn,
+                        format!("the sidebar's section stays in this lune: {why}"),
+                        now,
+                    );
+                }
+            }
+            Effect::ListReviews(state_dir) => match jobs::try_slot() {
+                Ok(slot) => {
+                    let events = self.events.to_loop();
+                    slot.run(move || {
+                        let listed = caught(REVIEWS_PANICKED, || {
+                            luned::flows::review_store::list_reviews(&state_dir)
+                        });
+                        events.deliver(Event::Reviews(listed));
+                    });
+                }
+                Err(busy) => app.apply_at(Event::Reviews(Err(busy.to_string())), now),
+            },
             Effect::RaiseWindow(title) => {
                 desktop::raise(title.as_deref());
             }
@@ -4204,6 +4254,13 @@ impl App {
             initial_areas.0,
             now,
         );
+        let (section, section_unread) = state_folder
+            .as_ref()
+            .map_or_else(|| (sections::Kept::default(), None), sections::Kept::of_state);
+        sidebar.show_section(section.showing(), now.system);
+        if let Some(why) = section_unread {
+            sidebar.notify(Level::Warn, format!("the sidebar opens on Work: {why}"));
+        }
         let pane = Pane::sidebar_only();
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
@@ -4278,6 +4335,8 @@ impl App {
             ribbons: Ribbons::new(graphics.supported()),
             events,
             state_folder,
+            section,
+            reviews_listing: ReviewsListing::default(),
             dir,
             gave_up: None,
             naming: Naming::Idle,
@@ -4705,6 +4764,8 @@ impl App {
                 self.effects.retire_remotes = Some(configured);
             }
             Effect::KeepWidth => self.effects.keep_width = true,
+            Effect::KeepSection => self.effects.keep_section = true,
+            Effect::ListReviews(_) => self.apply_at(Event::Reviews(Err(why)), now),
         }
     }
 
@@ -5641,6 +5702,7 @@ impl App {
                 self.updates.again(&on);
                 true
             }
+            Event::Reviews(listed) => self.heard_reviews(listed),
             Event::ListeningPorts { on, token, ports } => {
                 if let Some(Over::Forwards(modal)) = &mut self.over {
                     modal.heard_ports(&on, token, ports);
@@ -6588,6 +6650,7 @@ impl App {
         }
         self.ask_hardware(now);
         self.ask_builds(now);
+        self.ask_reviews(now, false);
         dirty
     }
 
@@ -6672,6 +6735,45 @@ impl App {
             return;
         }
         self.queue_effect(Effect::Update { on, plan });
+    }
+
+    fn ask_reviews(&mut self, now: Instant, at_once: bool) {
+        let listing = &mut self.reviews_listing;
+        if listing.in_flight {
+            return;
+        }
+        let recent = listing
+            .asked
+            .is_some_and(|asked| now.saturating_duration_since(asked) < REVIEWS_EVERY);
+        if recent && !at_once {
+            return;
+        }
+        let Some(Ok(state_dir)) = self.state_folder.as_ref().map(state::Folder::root) else {
+            return;
+        };
+        let state_dir = state_dir.to_path_buf();
+        listing.asked = Some(now);
+        listing.in_flight = true;
+        self.queue_effect(Effect::ListReviews(state_dir));
+    }
+
+    fn heard_reviews(&mut self, listed: Result<Vec<SavedReview>, String>) -> bool {
+        let listing = &mut self.reviews_listing;
+        listing.in_flight = false;
+        match listed {
+            Ok(saved) => {
+                listing.failed = None;
+                self.sidebar.reviews_listed(saved);
+                true
+            }
+            Err(why) if listing.failed.as_ref() == Some(&why) => false,
+            Err(why) => {
+                listing.failed = Some(why.clone());
+                self.sidebar
+                    .notify(Level::Warn, format!("reviews are not listed: {why}"));
+                true
+            }
+        }
     }
 
     fn ask_hardware(&mut self, now: Instant) {
@@ -9084,6 +9186,15 @@ impl App {
             }
             Asked::PastReviews => {
                 self.open_past_reviews(wall);
+            }
+            Asked::OpenReview(saved) => self.open_saved_review(*saved, wall),
+            Asked::Section(showing) => {
+                self.effects.keep_section = true;
+                if showing == Showing::Reviews {
+                    self.ask_reviews(now.steady, true);
+                }
+                let keep = self.pane.side().sidebar_browsing();
+                self.give(SplitSide::Sidebar(keep), None, wall);
             }
             Asked::Ssh(destination) => self.queue_effect(Effect::Ssh(destination)),
             Asked::Forget(destination) => self.queue_effect(Effect::Forget(destination)),
@@ -16458,6 +16569,8 @@ mod tests {
                 status: None,
                 step_limits: None,
                 stopping_for_take_over: false,
+                landing: false,
+                since_secs: None,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -16529,6 +16642,8 @@ mod tests {
             resume_session: None,
             controls: Vec::new(),
             step_limits: None,
+            landing: false,
+            since: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
             reason: flows::PauseReason::StepFailed,

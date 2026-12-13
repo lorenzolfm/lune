@@ -194,8 +194,12 @@ shows the row on the right and keeps the focus in the sidebar in Normal, while
 labels: a plain label on a worktree or view row shows it on the right and keeps
 the focus in the sidebar in Normal (unfolding a folded project and stopping on
 it), a plain label on a tile on the right focuses that tile in Normal, and a
-Shift label jumps straight into Insert (or Locked). When they ask you for one,
-tell them which:
+Shift label jumps straight into Insert (or Locked). The sidebar's tab strip
+picks a section: Work (the tree), Flows (every flow, by needs you, running,
+landing and done today), Reviews (what `lune review` reviewed, by findings to
+act on, ready to post, posted and ACKed) and Dashboard; `1`–`4`, `Tab`/`Shift
+Tab`, a click on a tab, or `Space l w`/`f`/`r`/`d` switch them. When they ask
+you for one, tell them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
   first, then the clones `wt clone` made that are no project yet, and takes a

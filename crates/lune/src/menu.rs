@@ -45,6 +45,7 @@ use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
+use crate::sections::{Section, Showing};
 use crate::sidebar::{
     self, ACCENT, LIT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey,
     WorktreePlace,
@@ -189,13 +190,14 @@ impl std::fmt::Display for Label {
             KeyCode::Enter => f.write_str("Enter"),
             KeyCode::Esc => f.write_str("Esc"),
             KeyCode::Tab => f.write_str("Tab"),
+            KeyCode::BackTab => f.write_str("Shift Tab"),
             KeyCode::Backspace => f.write_str("BS"),
             other => write!(f, "{other:?}"),
         }
     }
 }
 
-pub(crate) const MOVES: [(Label, &str); 13] = [
+pub(crate) const MOVES: [(Label, &str); 19] = [
     (Label::two('j', 'k'), "Next row, row before"),
     (SidebarChord::Go.label(), "First row"),
     (SidebarChord::Close.label(), "Close the view or worktree"),
@@ -209,6 +211,12 @@ pub(crate) const MOVES: [(Label, &str); 13] = [
     (Label::two('J', 'K'), "Move what v holds"),
     (Label::code(KeyCode::Enter), "Show and enter Insert"),
     (Label::two('i', 'a'), "Show and enter Insert"),
+    (Label::char(Section::Work.key()), "Work section"),
+    (Label::char(Section::Flows.key()), "Flows section"),
+    (Label::char(Section::Reviews.key()), "Reviews section"),
+    (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::code(KeyCode::Tab), "Next section"),
+    (Label::code(KeyCode::BackTab), "Section before"),
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
     (Label::code(KeyCode::Esc), "Cancel pending"),
@@ -310,11 +318,15 @@ pub enum Top {
     Insert,
     Menu,
     AllKeys,
+    Section(Section),
     Command(Command),
 }
 
 impl Top {
     const fn moves(key: char) -> Option<Top> {
+        if let Some(section) = Section::keyed(key) {
+            return Some(Top::Section(section));
+        }
         match key {
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
@@ -1831,6 +1843,7 @@ impl Chain {
             | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
             | Offer::Dashboard(_)
+            | Offer::Section(_)
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -2191,6 +2204,7 @@ enum Offer<'t> {
     ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
     Dashboard(Option<WorktreeId>),
+    Section(Showing),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2891,6 +2905,9 @@ impl Context {
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
+            Action::WorkSection => Offer::Section(Showing::Work),
+            Action::FlowsSection => Offer::Section(Showing::Flows),
+            Action::ReviewsSection => Offer::Section(Showing::Reviews),
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3495,6 +3512,7 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    Section(Showing),
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -4027,6 +4045,7 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
             }),
+            Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
@@ -7234,6 +7253,8 @@ mod tests {
                 FlowControl::Abort,
             ],
             step_limits: None,
+            landing: false,
+            since: None,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -10007,6 +10028,8 @@ mod tests {
                 FlowControl::Abort,
             ],
             step_limits: None,
+            landing: false,
+            since: None,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));

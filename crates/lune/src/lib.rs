@@ -66,6 +66,7 @@ pub mod review_guard;
 mod review_post;
 mod review_post_cli;
 mod screen;
+mod sections;
 mod sidebar;
 mod skills;
 mod speech;
