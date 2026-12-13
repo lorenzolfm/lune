@@ -1,12 +1,14 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use lune_waits::eventually;
 use luned::api::projects::Held;
+use luned::api::say::Does;
 use luned::api::terminal::State;
 
-use crate::host::{Host, LUNE, answered, script};
+use crate::host::{Host, LUNE, answered, script, start};
 use crate::own::Owned;
 use crate::projects::project;
 
@@ -175,4 +177,83 @@ fn talk_opens_one_session_goes_to_it_and_resumes_it_after_luned_starts_again() {
     eventually("the last Talk's view closes", || {
         (running(&owned.host) == Some(1)).then_some(())
     });
+}
+
+fn stop_hook(host: &Host, json: &str) -> Output {
+    let mut command = host.vars().command(&LUNE);
+    command
+        .args(["talk", "--answered"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let (Ok(()) | Err(_)) = stdin.write_all(json.as_bytes());
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "lune talk --answered: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn sayings(host: &Host) -> Vec<String> {
+    let does = host
+        .host()
+        .sayings
+        .into_iter()
+        .filter_map(|saying| saying.say?.does);
+    does.map(|does| match does {
+        Does::InTurn(utterance) => utterance.text,
+        Does::Now(utterance) => format!("now: {}", utterance.text),
+        Does::Stop(()) => "stop".to_owned(),
+    })
+    .collect()
+}
+
+#[test]
+fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
+    let host = Host::new();
+    let _daemon = start(host.vars()).unwrap();
+    let stop = serde_json::json!({
+        "session_id": "0c5a2f3b-1d2e-4f00-9a8b-7c6d5e4f3a21",
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "## Done\n\
+            - [#1154](https://github.com/o/lune/pull/1183) merged as f3ba9a55.\n\n\
+            ## Needs you\n\
+            Nothing.\n",
+    })
+    .to_string();
+
+    stop_hook(&host, &stop);
+    assert_eq!(
+        sayings(&host),
+        Vec::<String>::new(),
+        "a quiet Talk says nothing"
+    );
+    let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
+    assert!(said.contains("speaks answers: no"), "{said}");
+
+    let talk_folder = folder(host.home.path());
+    fs::create_dir_all(&talk_folder).unwrap();
+    fs::write(talk_folder.join("speaks"), "").unwrap();
+    let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
+    assert!(said.contains("speaks answers: yes"), "{said}");
+    stop_hook(&host, &stop);
+    assert_eq!(
+        sayings(&host),
+        ["Done. #1154 merged as. Needs you. Nothing."],
+        "the answer is read in turn, without its link or its commit"
+    );
+
+    let quiet = serde_json::json!({ "last_assistant_message": "https://x.y/z" }).to_string();
+    stop_hook(&host, &quiet);
+    assert_eq!(
+        sayings(&host).len(),
+        1,
+        "an answer of links alone says nothing"
+    );
 }

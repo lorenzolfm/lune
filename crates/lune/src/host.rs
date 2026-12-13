@@ -2031,6 +2031,7 @@ enum Effect {
     ListReviews(PathBuf),
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
+    TalkSpeaks(PathBuf),
 }
 
 const EFFECTS_QUEUE_FULL: &str = "lune has too many pending effects already";
@@ -3598,6 +3599,10 @@ impl Runner {
             Effect::RaiseWindow(title) => {
                 desktop::raise(title.as_deref());
             }
+            Effect::TalkSpeaks(root) => {
+                let (level, said) = talk_speaks(&talk::Folder::at(root));
+                app.notice_at(level, said, now);
+            }
             Effect::ReadAlert(due) => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
                 if let Some(read) = alerts::read(due, luned, &self.events) {
@@ -4763,6 +4768,9 @@ impl App {
                 let notice = unrenamed(&rename, Unchanged::Refused(why));
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
+            }
+            Effect::TalkSpeaks(_) => {
+                self.notice_at(Level::Error, format!("talk: {why}"), now);
             }
             Effect::Ssh(_)
             | Effect::Forget(_)
@@ -7632,6 +7640,9 @@ impl App {
 
     #[must_use]
     fn key_to_session(&mut self, key: &PressedKey, now: SystemTime) -> bool {
+        if self.in_talk() {
+            self.hush();
+        }
         if key.code() == KeyCode::Enter
             && key.modifiers().is_empty()
             && let Some(Right::Worktree(right)) = self.pane.right()
@@ -8971,6 +8982,16 @@ impl App {
                 self.open_dashboard(&on, worktree, wall);
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
+            Asked::TalkSpeaks => match self.sidebar.talk() {
+                Ok(at) => {
+                    let root = PathBuf::from(at.as_str());
+                    self.queue_effect(Effect::TalkSpeaks(root));
+                }
+                Err(why) => {
+                    let why = format!("talk: {why}");
+                    self.sidebar.notify(Level::Error, why);
+                }
+            },
             Asked::Arrange {
                 asking,
                 on,
@@ -10818,6 +10839,10 @@ impl App {
         let Some(under) = self.take_dictation_target() else {
             return false;
         };
+        let stopping = self.dictation_stopping(&under);
+        if stopping == dictation::Stopping::Sends {
+            self.hush();
+        }
         assert!(
             self.over.is_none(),
             "dictation takes any prior overlay before opening"
@@ -10836,7 +10861,14 @@ impl App {
                 }
                 let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
                 let listening = speech.listen(number, &self.events);
-                Dictation::hearing(number, listening, skills, self.releases, now.steady)
+                Dictation::hearing(
+                    number,
+                    listening,
+                    skills,
+                    stopping,
+                    self.releases,
+                    now.steady,
+                )
             }
             Ok(voiced) => {
                 if let Some(fetch) = &self.fetching {
@@ -11006,6 +11038,46 @@ impl App {
             }
         }
         dirty
+    }
+
+    fn hush(&mut self) {
+        match self.desktop.reader() {
+            Reader::This(_) => {
+                if let Some(aloud) = &mut self.aloud
+                    && aloud.shown().is_some()
+                {
+                    aloud.press(aloud::Button::Stop);
+                }
+            }
+            Reader::Another(holder) => holder.stopped(),
+            Reader::Nobody(_) => {}
+        }
+    }
+
+    fn dictation_stopping(&self, under: &Where) -> dictation::Stopping {
+        if matches!(under, Where::Session(_)) && self.in_talk() {
+            dictation::Stopping::Sends
+        } else {
+            dictation::Stopping::Writes
+        }
+    }
+
+    fn in_talk(&self) -> bool {
+        let Some(viewed) = self.viewed() else {
+            return false;
+        };
+        let Ok(at) = self.sidebar.talk() else {
+            return false;
+        };
+        let projects = self.projected.projects(&Machine::Local);
+        *viewed.machine() == Machine::Local
+            && projects.iter().any(|project| {
+                project.dir == *at
+                    && project
+                        .worktrees()
+                        .iter()
+                        .any(|worktree| worktree.id == viewed.worktree())
+            })
     }
 
     fn say_nobody(&mut self, nobody: desktop::Nobody) {
@@ -12566,6 +12638,34 @@ fn cursor_style(style: CursorStyle) -> SetCursorStyle {
     }
 }
 
+fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
+    match (folder.speak_otherwise(), voiced::VOICE) {
+        (Ok(true), Ok(_)) => (
+            Level::Info,
+            "talk: Talk's answers are read aloud as they finish. A key in Talk, or Alt r, \
+             stops the reading"
+                .to_owned(),
+        ),
+        (Ok(true), Err(voiced::NoVoice)) => (
+            Level::Warn,
+            format!(
+                "talk: Talk's answers are read aloud as they finish, by a lune with a voice: {}",
+                voiced::NoVoice::TEXT
+            ),
+        ),
+        (Ok(false), _) => (
+            Level::Info,
+            "talk: Talk's answers are no longer read aloud".to_owned(),
+        ),
+        (Err(error), _) => (
+            Level::Error,
+            format!(
+                "talk: whether Talk speaks its answers stays as it was: {}: {error}",
+                folder.root().display()
+            ),
+        ),
+    }
+}
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -13331,6 +13431,7 @@ mod tests {
             NonZeroU64::MIN,
             listening,
             Skills::Found(Vec::new()),
+            dictation::Stopping::Writes,
             true,
             now.steady,
         );
@@ -16310,6 +16411,7 @@ mod tests {
             NonZeroU64::MIN,
             listening,
             Skills::Found(Vec::new()),
+            dictation::Stopping::Writes,
             false,
             now.steady,
         );
@@ -21840,6 +21942,122 @@ diff --git a/src/two.rs b/src/two.rs\n\
             )),
             "Talk › New opens a fresh session and closes the last: {effects:?}"
         );
+    }
+
+    fn opened_talk(app: &mut App, at: &str, now: Moment) {
+        use crate::actions::Action;
+
+        app.sidebar.talk_at(Dir::parse(at).unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host(at, 100))), now);
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+        app.follow(asked, now);
+        assert_eq!(
+            app.viewed().map(Viewed::worktree),
+            Some(WorktreeId::of(300).unwrap())
+        );
+    }
+
+    #[test]
+    fn dictation_sends_in_talk_and_writes_elsewhere() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        opened_talk(&mut app, "/s/lune/Talk", now);
+        assert!(app.in_talk());
+        let session = Where::Session(None);
+        assert_eq!(app.dictation_stopping(&session), dictation::Stopping::Sends);
+
+        let work = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, work, None, now.system);
+        app.enter_insert(now.system);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(work));
+        assert!(!app.in_talk());
+        assert_eq!(
+            app.dictation_stopping(&session),
+            dictation::Stopping::Writes
+        );
+    }
+
+    #[test]
+    fn talk_speaks_its_answers_from_the_menu_and_keeps_it() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        for (speaks, said) in [
+            (true, "read aloud as they finish"),
+            (false, "no longer read aloud"),
+        ] {
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkSpeaks, agent, now.system);
+            assert_eq!(asked, Asked::TalkSpeaks);
+            app.follow(asked, now);
+            runner.perform(&mut app, &mut out, now).unwrap();
+            assert_eq!(talk::Folder::at(root.clone()).speaks().unwrap(), speaks);
+            let told = app.sidebar.notices().newest().unwrap_or_default();
+            assert!(told.contains(said), "{told}");
+        }
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_key_in_talk_stops_the_reading_and_a_key_elsewhere_does_not() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        let mut peers = peers::VoicePeers::default();
+        let stopped = |peers: &mut peers::VoicePeers| {
+            let mut stopped = false;
+            while let Ok(event) = holder_heard.try_recv() {
+                match event {
+                    Event::VoicePeers(peers::VoiceHeard::Peer(_, number, peered)) => {
+                        peers.heard(number, peered);
+                    }
+                    Event::StopAloud(_) => stopped = true,
+                    _ => {}
+                }
+            }
+            stopped
+        };
+        lune_waits::eventually("the peer reaches the voice holder", || {
+            let _ = stopped(&mut peers);
+            matches!(app.desktop.reader(), Reader::Another(_)).then_some(())
+        });
+
+        opened_talk(&mut app, "/s/lune/Talk", now);
+        let typed = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        app.handle_at(Event::Input(Input::Key(typed)), now);
+        lune_waits::eventually("a key in Talk stops the reading", || {
+            stopped(&mut peers).then_some(())
+        });
+
+        let work = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, work, None, now.system);
+        app.enter_insert(now.system);
+        app.handle_at(Event::Input(Input::Key(typed)), now);
+        lune_waits::never("a key elsewhere reads on", || {
+            stopped(&mut peers).then_some(())
+        });
     }
 
     #[test]

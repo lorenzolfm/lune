@@ -427,7 +427,8 @@ pub enum Command {
     },
     #[command(
         about = "Say when the user last had a brief in lune's Talk view, its Claude Code \
-                 session, and its folder, which lune keeps under its state directory"
+                 session, whether it speaks its answers, and its folder, which lune keeps \
+                 under its state directory"
     )]
     Talk {
         #[arg(
@@ -449,6 +450,14 @@ pub enum Command {
                     view of the last"
         )]
         new: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["briefed", "open", "new"],
+            help = "Read Talk's last answer aloud where Talk speaks its answers (Talk › Speak \
+                    answers), with links and long ids left out. Claude Code's Stop hook in \
+                    Talk's folder runs it, with the hook's JSON on stdin"
+        )]
+        answered: bool,
     },
     #[command(
         about = "Inspect program resume rules and per-terminal OSC 7577 resume records, or \
@@ -543,12 +552,18 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
         Command::Say { text, now, stop } => say(text.as_deref(), *now, *stop, folder),
-        Command::Talk { briefed, open, new } => {
-            let said = match (*briefed, *open, *new) {
-                (true, _, _) => crate::talk::Said::Briefed,
-                (false, true, _) => crate::talk::Said::Opened(crate::talk::Asked::Open),
-                (false, false, true) => crate::talk::Said::Opened(crate::talk::Asked::Fresh),
-                (false, false, false) => crate::talk::Said::Last,
+        Command::Talk {
+            briefed,
+            open,
+            new,
+            answered,
+        } => {
+            let said = match (*answered, *briefed, *open, *new) {
+                (true, _, _, _) => crate::talk::Said::Answered,
+                (false, true, _, _) => crate::talk::Said::Briefed,
+                (false, false, true, _) => crate::talk::Said::Opened(crate::talk::Asked::Open),
+                (false, false, false, true) => crate::talk::Said::Opened(crate::talk::Asked::Fresh),
+                (false, false, false, false) => crate::talk::Said::Last,
             };
             crate::talk::run(said, folder)
         }
@@ -697,7 +712,7 @@ where
     ExitCode::SUCCESS
 }
 
-fn say(text: Option<&str>, now: bool, stop: bool, folder: &Path) -> ExitCode {
+pub fn say(text: Option<&str>, now: bool, stop: bool, folder: &Path) -> ExitCode {
     let does = if stop {
         Does::Stop(())
     } else {

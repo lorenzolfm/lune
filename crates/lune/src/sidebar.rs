@@ -2749,6 +2749,7 @@ pub enum Asked {
         worktree: Option<WorktreeId>,
     },
     Talk(crate::talk::Asked),
+    TalkSpeaks,
     Arrange {
         asking: Held,
         on: Machine,
@@ -9675,6 +9676,7 @@ impl SidebarState {
                 Asked::Section(showing)
             }
             Done::Talk(asked) => Asked::Talk(asked),
+            Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::Arrange {
                 on,
                 worktree,

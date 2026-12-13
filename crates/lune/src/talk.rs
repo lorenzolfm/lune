@@ -10,8 +10,11 @@ use lune_domain::projects::{Argv, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
 use lune_protocol::telemetry::{UsedPermille, parse_rfc3339_utc};
 use luned::changes::Unchanged;
+use luned::sayings::BYTES_MAX;
 use luned::{log, state};
+use serde::Deserialize;
 
+use crate::aloud;
 use crate::machines::Machine;
 use crate::sidebar::Reorder;
 use crate::worktrees::{self, Landed, Landing};
@@ -29,6 +32,10 @@ pub const BRIEF: &str = "brief me";
 const SESSION: &str = "session";
 
 const LAST_TALK: &str = "last-talk";
+
+const SPEAKS: &str = "speaks";
+
+const ANSWERED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 const KEPT_BYTES_MAX: u64 = 128;
 
@@ -69,6 +76,18 @@ const SETTINGS: &str = r#"{
       "Bash(agy usage:*)",
       "Bash(df:*)"
     ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lune talk --answered"
+          }
+        ]
+      }
+    ]
   }
 }
 "#;
@@ -76,6 +95,7 @@ const SETTINGS: &str = r#"{
 const _: () = assert!(AWAY.as_secs() > 0);
 const _: () = assert!(KEPT_BYTES_MAX as usize > UUID_BYTES);
 const _: () = assert!(PROJECTS_LOOKED_MAX > 0);
+const _: () = assert!(ANSWERED_BYTES_MAX as usize > BYTES_MAX);
 const _: () = assert!(SKILL.len() > "---\nname: lune-talk\n".len());
 
 pub fn folder() -> Result<PathBuf, String> {
@@ -279,6 +299,33 @@ impl Folder {
         Ok(stamp)
     }
 
+    pub fn speaks(&self) -> io::Result<bool> {
+        match fs::metadata(self.root.join(SPEAKS)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn speak(&self, speaks: bool) -> io::Result<()> {
+        let path = self.root.join(SPEAKS);
+        if speaks {
+            fs::create_dir_all(&self.root)?;
+            return fs::write(path, "");
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn speak_otherwise(&self) -> io::Result<bool> {
+        let speaks = !self.speaks()?;
+        self.speak(speaks)?;
+        Ok(speaks)
+    }
+
     pub fn away(&self, now: SystemTime) -> io::Result<bool> {
         let last = self.last_talk()?;
         Ok(last.is_none_or(|at| now.duration_since(at).is_ok_and(|away| away >= AWAY)))
@@ -464,10 +511,12 @@ pub enum Said {
     Last,
     Briefed,
     Opened(Asked),
+    Answered,
 }
 
 pub fn run(said: Said, path: &Path) -> ExitCode {
     let went = match said {
+        Said::Answered => return answered(path),
         Said::Last | Said::Briefed => Ok(true),
         Said::Opened(asked) => cli_opened(asked, path),
     };
@@ -489,6 +538,39 @@ pub fn run(said: Said, path: &Path) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(crate::start::UNFINISHED)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Stopped {
+    last_assistant_message: Option<String>,
+}
+
+fn answered(path: &Path) -> ExitCode {
+    let spoken = folder().and_then(|root| {
+        let folder = Folder::at(root);
+        let failed = |error: io::Error| format!("{}: {error}", folder.root().display());
+        if !folder.speaks().map_err(failed)? {
+            return Ok(None);
+        }
+        let mut read = Vec::new();
+        let stdin = io::stdin().take(ANSWERED_BYTES_MAX).read_to_end(&mut read);
+        stdin.map_err(|error| format!("the Stop hook's JSON does not read: {error}"))?;
+        let stopped: Stopped = serde_json::from_slice(&read)
+            .map_err(|error| format!("the Stop hook's JSON does not parse: {error}"))?;
+        let answer = stopped.last_assistant_message.ok_or_else(|| {
+            "the Stop hook's JSON holds no last_assistant_message: claude may be too old".to_owned()
+        })?;
+        Ok(Some(aloud::heard(&answer, BYTES_MAX)))
+    });
+    match spoken {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(spoken)) if spoken.is_empty() => ExitCode::SUCCESS,
+        Ok(Some(spoken)) => crate::commands::say(Some(&spoken), false, false, path),
+        Err(why) => {
+            eprintln!("lune: talk: {why}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -523,8 +605,13 @@ fn lines(briefed: bool) -> Result<String, String> {
     };
     let session = folder.session().map_err(failed)?;
     let session = session.map_or_else(|| "none yet".to_owned(), |it| it.to_string());
+    let speaks = if folder.speaks().map_err(failed)? {
+        "yes"
+    } else {
+        "no"
+    };
     Ok(format!(
-        "last talk: {last}\nsession: {session}\nfolder: {}",
+        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nfolder: {}",
         folder.root().display()
     ))
 }
@@ -652,6 +739,10 @@ mod tests {
         let settings: serde_json::Value =
             serde_json::from_str(&read(".claude/settings.json")).unwrap();
         assert!(settings["permissions"]["allow"].is_array());
+        assert_eq!(
+            settings["hooks"]["Stop"][0]["hooks"][0]["command"], "lune talk --answered",
+            "every finished answer goes to lune, which reads it where Talk speaks"
+        );
         assert!(read("CLAUDE.md").contains("lune-talk"));
         assert!(SKILL.starts_with("---\nname: lune-talk\n"));
         assert_eq!(folder.last_talk().unwrap(), None);
@@ -659,6 +750,21 @@ mod tests {
         let stamp = folder.briefed(at).unwrap();
         assert_eq!(folder.last_talk().unwrap(), Some(at));
         assert_eq!(read(LAST_TALK).trim(), stamp);
+    }
+
+    #[test]
+    fn talk_speaks_its_answers_once_told_to_and_keeps_it() {
+        let root = scratch();
+        let folder = Folder::at(root.path().join("Talk"));
+        assert!(!folder.speaks().unwrap(), "a new Talk is quiet");
+        assert!(folder.speak_otherwise().unwrap());
+        assert!(Folder::at(root.path().join("Talk")).speaks().unwrap());
+        folder.prepare().unwrap();
+        assert!(folder.speaks().unwrap(), "opening Talk keeps the choice");
+        assert!(!folder.speak_otherwise().unwrap());
+        assert!(!folder.speaks().unwrap());
+        folder.speak(false).unwrap();
+        assert!(!folder.speaks().unwrap());
     }
 
     #[test]
