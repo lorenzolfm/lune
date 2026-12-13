@@ -56,6 +56,9 @@ lune forward <open|ls|ports|close> ...
 lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
 lune say [--now] [<text>]
 lune say --stop
+lune talk [--briefed]
+lune talk --open
+lune talk --new
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -154,6 +157,12 @@ lune update [--mux]
   `agent_ended`, `review_posted`, `ack_posted` or `issue_filed`, again for more.
   `--json` prints one object a line. It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
+- `talk` says when the user last had a brief in lune's Talk view, its Claude
+  Code session and its folder; `--briefed` keeps now as the last brief, which
+  Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
+  view, resuming its one session, and takes the user there, as **Talk** =>
+  "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
+  last, and closes the last one's view.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
@@ -218,6 +227,12 @@ and `Space l d`. When they ask you for one, tell them which:
   dot on the focused terminal; **Terminal** => "Close" (`t d`), **Worktree** =>
   "Close" (`w d`) and **Project** => "Close" (`p d`) end the shells and agents
   in them.
+- "Talk" (`k`) opens "Open" (`k o`), lune's Talk view: one lasting Claude Code
+  conversation with lune's own agent, which briefs the user on what the flows
+  and agents did, what needs them and what's next, and takes their orders. It
+  is the first project of this machine in the sidebar, and lune resumes its
+  one session each time it opens. "New" (`k n`) starts a fresh session, seeded
+  with the last one.
 - "Agent" (`c`) opens "New" (`c n`), a terminal running the picked agent with
   no prompt in a new tab, as "Tab" (`t t`) would open a shell, starts "/tigerstyle"
   (`c t`) or "/make-illegal-states-unrepresentable" (`c m`), searches any

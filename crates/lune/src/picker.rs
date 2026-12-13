@@ -9875,8 +9875,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Terminal", "Worktree", "Project", "Ship", "Review", "Ask", "Issue", "Agent",
-                "Brief", "Machine", "Forward", "Update", "Git", "Voice", "Layout", "Log",
+                "Terminal", "Worktree", "Project", "Ship", "Review", "Ask", "Talk", "Issue",
+                "Agent", "Brief", "Machine", "Forward", "Update", "Git", "Voice", "Layout",
             ]
         );
         assert!(
@@ -9889,15 +9889,16 @@ mod tests {
             "direct leaves show their shortcut: {}",
             shown[5]
         );
+        assert!(shown[6].ends_with('▸'), "Talk is a group: {}", shown[6]);
         assert!(
-            shown[10].ends_with("Space f"),
+            shown[11].ends_with("Space f"),
             "Forward is a direct leaf: {}",
-            shown[10]
+            shown[11]
         );
         assert!(
-            shown[11].ends_with("Space u"),
+            shown[12].ends_with("Space u"),
             "Update is a direct leaf: {}",
-            shown[11]
+            shown[12]
         );
 
         typed(&mut picker, "fix");
@@ -10377,6 +10378,35 @@ mod tests {
                 Picked::Menu {
                     context: fix_context(Origin::Views),
                     action: expected,
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_palette_opens_talk_and_a_fresh_talk_from_anywhere() {
+        let context = Context::of_machine(Machine::Local, Origin::Views);
+        let unplaced = || {
+            palette_on(
+                Listing::default(),
+                Palette {
+                    context: context.clone(),
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            )
+        };
+        for (typing, action) in [("open", Action::TalkOpen), ("new", Action::TalkNew)] {
+            let mut picker = unplaced();
+            typed(&mut picker, "talk");
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            assert_eq!(picker.active_domain(), Some(Domain::Talk));
+            typed(&mut picker, typing);
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Menu {
+                    context: context.clone(),
+                    action,
                     agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
                 }
             );

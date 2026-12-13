@@ -122,6 +122,7 @@ use crate::speech::{self, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
+use crate::talk;
 use crate::toasts;
 use crate::update;
 use crate::viewed::{
@@ -1822,6 +1823,12 @@ enum MakeWorktree {
         harness: FlowHarness,
         start: FlowStart,
     },
+    Talk {
+        asked: talk::Asked,
+        folder: Dir,
+        held: Option<talk::Held>,
+        at: SystemTime,
+    },
 }
 
 impl MakeWorktree {
@@ -1831,7 +1838,8 @@ impl MakeWorktree {
             | MakeWorktree::Add { .. }
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
-            | MakeWorktree::Clone { .. } => None,
+            | MakeWorktree::Clone { .. }
+            | MakeWorktree::Talk { .. } => None,
             MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
                 Some(*menu)
             }
@@ -3881,6 +3889,21 @@ impl Runner {
                         worktrees::cloned(&luned, &on, &repository)
                     });
                     Made::Worktree { on, made }
+                }
+                MakeWorktree::Talk {
+                    asked,
+                    folder,
+                    held,
+                    at,
+                } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "Talk view");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        talk::opened(&luned, &folder, asked, held.as_ref(), at)
+                    });
+                    Made::Worktree {
+                        on: Machine::Local,
+                        made,
+                    }
                 }
                 MakeWorktree::Pulled {
                     menu,
@@ -8947,6 +8970,7 @@ impl App {
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
             }
+            Asked::Talk(asked) => self.open_talk(asked, wall),
             Asked::Arrange {
                 asking,
                 on,
@@ -9879,6 +9903,46 @@ impl App {
         self.with_shown(Viewed::dashboard);
         self.give(self.pane.side().session(ViewMode::Normal), None, wall);
         self.show_board(wall);
+    }
+
+    fn open_talk(&mut self, asked: talk::Asked, wall: SystemTime) {
+        let at = match self.sidebar.talk() {
+            Ok(at) => at.clone(),
+            Err(why) => return self.sidebar.notify(Level::Error, format!("talk: {why}")),
+        };
+        let projects = self.projected.projects(&Machine::Local);
+        match talk::found(projects, &at, asked) {
+            talk::Found::Shown { worktree, view } => {
+                self.go_worktree(&Machine::Local, worktree, Some(view), wall);
+                self.enter_insert(wall);
+                self.offer_fresh_talk(worktree, view);
+            }
+            talk::Found::Opens(held) => {
+                self.make_worktree(MakeWorktree::Talk {
+                    asked,
+                    folder: at,
+                    held,
+                    at: wall,
+                });
+            }
+        }
+    }
+
+    fn offer_fresh_talk(&mut self, worktree: WorktreeId, view: ViewId) {
+        let Some(used) = self.work.context_of(&Machine::Local, worktree, view) else {
+            return;
+        };
+        if used.get() < talk::FULL.get() {
+            return;
+        }
+        let percent = statusbar::format_percent(used, false);
+        self.sidebar.notify(
+            Level::Info,
+            format!(
+                "talk: its session is {percent} full. Talk › New (Space k n) starts a fresh \
+                 one, seeded with this one"
+            ),
+        );
     }
 
     fn open_findings_shortcut(
@@ -21657,6 +21721,154 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.pane.side(),
             SplitSide::Session(ViewMode::Normal),
             "moving between views with Ctrl h keeps focus on the right view in Normal"
+        );
+    }
+
+    fn talk_host(talk: &str, context: u32) -> Host {
+        use luned::api::{self, projects};
+        let mut host = busy_host(1, "work");
+        let made_at = Some(prost_types::Timestamp::default());
+        let Some(api::Projects {
+            held: Some(projects::Held::Kept(kept)),
+        }) = &mut host.projects
+        else {
+            panic!("busy_host keeps its projects");
+        };
+        kept.projects.push(api::Project {
+            id: 2,
+            name: "Talk".to_owned(),
+            dir: talk.to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                id: 300,
+                name: "Talk".to_owned(),
+                folder: talk.to_owned(),
+                seen: Some(api::worktree::Seen::Unread(())),
+                terminals: vec![api::Terminal {
+                    id: 30,
+                    found: Some(api::terminal::Found::Key(api::TerminalKey {
+                        id: 30,
+                        made_at,
+                    })),
+                    folder: talk.to_owned(),
+                    command: Some("claude".to_owned()),
+                    ..api::Terminal::default()
+                }],
+                ..api::Worktree::default()
+            })),
+        });
+        host.agents.push(api::Agent {
+            pid: 30,
+            harness: Some(api::Harness::ClaudeCode.into()),
+            cwd: talk.to_owned(),
+            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            terminal: Some(api::TerminalKey { id: 30, made_at }),
+            topic: Some("the morning brief".to_owned()),
+            telemetry: Some(api::AgentTelemetry {
+                context: Some(api::ContextWindow {
+                    used_permille: context,
+                    ..api::ContextWindow::default()
+                }),
+                ..api::AgentTelemetry::default()
+            }),
+            ..api::Agent::default()
+        });
+        host
+    }
+
+    #[test]
+    fn the_menu_goes_to_talks_one_session_and_offers_a_fresh_one_when_full() {
+        use crate::actions::Action;
+
+        const TALK: &str = "/s/lune/Talk";
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse(TALK).unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host(TALK, 820))), now);
+
+        let talk = WorktreeId::of(300).unwrap();
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+        assert_eq!(asked, Asked::Talk(talk::Asked::Open));
+        let _ = app.take_effects();
+        app.follow(asked, now);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(talk));
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Make(_))),
+            "a Talk that runs is gone to, not opened again"
+        );
+        let offered = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(offered.contains("82% full"), "{offered}");
+        assert!(offered.contains("Space k n"), "{offered}");
+
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkNew, agent, now.system);
+        assert_eq!(asked, Asked::Talk(talk::Asked::Fresh));
+        app.follow(asked, now);
+        let effects = app.take_effects();
+        let made = effects.iter().find_map(|effect| match effect {
+            Effect::Make(MakeWorktree::Talk {
+                asked,
+                folder,
+                held,
+                ..
+            }) => Some((*asked, folder.as_str().to_owned(), held.clone())),
+            _ => None,
+        });
+        let key = TerminalKey::of(&luned::api::TerminalKey {
+            id: 30,
+            made_at: Some(prost_types::Timestamp::default()),
+        })
+        .unwrap();
+        assert_eq!(
+            made,
+            Some((
+                talk::Asked::Fresh,
+                TALK.to_owned(),
+                Some(talk::Held {
+                    worktree: talk,
+                    closing: vec![key],
+                })
+            )),
+            "Talk › New opens a fresh session and closes the last: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn talk_with_no_project_yet_is_made_in_its_folder() {
+        use crate::actions::Action;
+
+        const TALK: &str = "/s/lune/Talk";
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse(TALK).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let context = app.sidebar.worktree_context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkOpen, agent, now.system);
+        app.follow(asked, now);
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Talk {
+                    asked: talk::Asked::Open,
+                    held: None,
+                    folder,
+                    ..
+                }) if folder.as_str() == TALK
+            )),
+            "{effects:?}"
         );
     }
 

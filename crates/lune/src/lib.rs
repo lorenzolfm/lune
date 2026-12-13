@@ -76,6 +76,7 @@ mod state;
 mod statusbar;
 pub mod step;
 mod sweep;
+mod talk;
 mod terminate;
 mod toasts;
 mod told;

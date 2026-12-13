@@ -49,6 +49,8 @@ mod say;
 #[cfg(test)]
 mod starts;
 #[cfg(test)]
+mod talk;
+#[cfg(test)]
 mod terminate;
 #[cfg(test)]
 mod topics;

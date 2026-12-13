@@ -2748,6 +2748,7 @@ pub enum Asked {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    Talk(crate::talk::Asked),
     Arrange {
         asking: Held,
         on: Machine,
@@ -3911,6 +3912,7 @@ use row_list::Rows;
 pub struct SidebarState {
     host: Option<Host>,
     this: String,
+    talk: Result<Dir, String>,
     away: Option<String>,
     seat: Option<Seat>,
     seat_name: Option<String>,
@@ -5094,6 +5096,15 @@ impl Sidebar {
         self.edit_without_layout(SidebarState::ticket)
     }
 
+    pub fn talk(&self) -> Result<&Dir, &str> {
+        self.state().talk.as_ref().map_err(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub fn talk_at(&mut self, at: Dir) {
+        self.edit(|state| state.talk = Ok(at));
+    }
+
     pub fn finish_making(&mut self, menu: MenuId) -> Option<String> {
         self.edit(|state| state.finish_making(menu))
     }
@@ -5176,6 +5187,7 @@ impl SidebarState {
         let mut state = SidebarState {
             host: None,
             this,
+            talk: crate::talk::dir(),
             away: None,
             seat: None,
             seat_name: None,
@@ -9662,6 +9674,7 @@ impl SidebarState {
                 self.showing = showing;
                 Asked::Section(showing)
             }
+            Done::Talk(asked) => Asked::Talk(asked),
             Done::Arrange {
                 on,
                 worktree,
@@ -23273,7 +23286,7 @@ mod tests {
 
     #[test]
     fn a_sweep_stays_while_only_the_notes_below_it_change() {
-        let area = Rect::new(0, 0, 32, 26);
+        let area = Rect::new(0, 0, 32, 27);
         let mut sidebar = searched();
         noted(&mut sidebar, "first");
         framed(&mut sidebar, area);
@@ -24043,7 +24056,7 @@ mod tests {
     #[test]
     fn another_machine_s_rows_go_there_and_open_there() {
         let mut sidebar = fresh();
-        let area = Rect::new(0, 0, 32, 32);
+        let area = Rect::new(0, 0, 32, 33);
         sidebar.place_rows(area);
         let mut host = machines();
         host.remotes[0] = remote(

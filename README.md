@@ -22,6 +22,13 @@ and on the others you watch, and what the agent in each terminal is doing.
 
 ## Capabilities
 
+- **Talk**: `Talk` › `Open` (`Space k o`, or the Talk project at the top of
+  the sidebar) is one lasting Claude Code conversation with lune's own agent.
+  Ask it to "brief me" (it does on its own after 4 hours away) for what was
+  done, what needs you and what's next, then drill in and give orders: it runs
+  `lune flow`, `lune start` and `lune ask --to` under the `lune-talk` skill
+  (`skills/lune-talk/`). lune resumes its one session across restarts;
+  `Talk` › `New` (`Space k n`) starts a fresh one seeded with the last.
 - **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
   Flows (every flow by needs you, running, landing and done today), Reviews
   (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`

@@ -121,6 +121,7 @@ pub enum Domain {
     Ship,
     Review,
     Ask,
+    Talk,
     Issue,
     Agent,
     Brief,
@@ -150,13 +151,14 @@ pub struct DirectLeaf {
 }
 
 impl Domain {
-    pub const ALL: [Domain; 17] = [
+    pub const ALL: [Domain; 18] = [
         Domain::Terminal,
         Domain::Worktree,
         Domain::Project,
         Domain::Ship,
         Domain::Review,
         Domain::Ask,
+        Domain::Talk,
         Domain::Issue,
         Domain::Agent,
         Domain::Brief,
@@ -173,6 +175,7 @@ impl Domain {
     #[must_use]
     pub const fn key(self) -> char {
         match self {
+            Domain::Talk => 'k',
             Domain::Terminal => 't',
             Domain::Worktree => 'w',
             Domain::Project => 'p',
@@ -196,6 +199,7 @@ impl Domain {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Domain::Talk => "Talk",
             Domain::Terminal => "Terminal",
             Domain::Worktree => "Worktree",
             Domain::Project => "Project",
@@ -235,7 +239,8 @@ impl Domain {
                 action: Action::Quit,
                 summary: "quit / detach lune",
             },
-            Domain::Terminal
+            Domain::Talk
+            | Domain::Terminal
             | Domain::Worktree
             | Domain::Project
             | Domain::Ship
@@ -426,6 +431,8 @@ actions! {
     WorkSection,
     FlowsSection,
     ReviewsSection,
+    TalkOpen,
+    TalkNew,
     Quit,
     Search,
     NeedsYou,
@@ -1067,6 +1074,27 @@ impl Action {
                     "sidebar", "tab", "findings", "post", "ack", "pull", "requests",
                 ],
             ),
+            Action::TalkOpen => sub(
+                Domain::Talk,
+                'o',
+                "Open",
+                &[
+                    "talk",
+                    "brief",
+                    "chat",
+                    "conversation",
+                    "lune",
+                    "orders",
+                    "news",
+                    "since",
+                ],
+            ),
+            Action::TalkNew => sub(
+                Domain::Talk,
+                'n',
+                "New",
+                &["talk", "fresh", "session", "restart", "summary", "chat"],
+            ),
             Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
             Action::Search => spec(
                 "Search",
@@ -1527,12 +1555,13 @@ mod tests {
     }
 
     #[test]
-    fn seventeen_domain_commands_have_exact_root_keys() {
+    fn eighteen_domain_commands_have_exact_root_keys() {
         let keys: Vec<char> = Domain::ALL.into_iter().map(Domain::key).collect();
         assert_eq!(
             keys,
             [
-                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'b', 'm', 'f', 'u', 'g', 'v', 'l', 'n', 'q'
+                't', 'w', 'p', 's', 'r', 'a', 'k', 'i', 'c', 'b', 'm', 'f', 'u', 'g', 'v', 'l',
+                'n', 'q'
             ]
         );
     }
