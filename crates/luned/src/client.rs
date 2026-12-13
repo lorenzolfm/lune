@@ -2223,7 +2223,7 @@ mod tests {
     use std::time::Duration;
 
     use lune_protocol::socket::SocketId;
-    use lune_waits::{Began, Patience, eventually_async};
+    use lune_waits::{Began, Gap, Lasted, Patience, eventually_async};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Notify, mpsc, oneshot};
@@ -3992,20 +3992,19 @@ mod tests {
         );
     }
 
-    fn spawn_delay_pipe<R, W>(mut src: R, mut dst: W, one_way: Duration)
+    fn spawn_delay_pipe<R, W>(mut src: R, mut dst: W, one_way: Gap)
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(Began, Vec<u8>)>();
         tokio::spawn(async move {
             let mut buf = vec![0_u8; 64 * 1024];
             loop {
                 match src.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
-                        let deliver_at = Instant::now() + one_way;
-                        if tx.send((deliver_at, buf[..read].to_vec())).is_err() {
+                        if tx.send((Began::now(), buf[..read].to_vec())).is_err() {
                             break;
                         }
                     }
@@ -4013,10 +4012,8 @@ mod tests {
             }
         });
         tokio::spawn(async move {
-            while let Some((deliver_at, chunk)) = rx.recv().await {
-                if deliver_at > Instant::now() {
-                    tokio::time::sleep_until(deliver_at).await;
-                }
+            while let Some((sent, chunk)) = rx.recv().await {
+                lune_waits::apart_since(one_way, sent).await;
                 if dst.write_all(&chunk).await.is_err() {
                     break;
                 }
@@ -4025,7 +4022,7 @@ mod tests {
         });
     }
 
-    async fn connect_bridged_with_delay(folder: &Folder, one_way: Duration) -> super::Daemon {
+    async fn connect_bridged_with_delay(folder: &Folder, one_way: Gap) -> super::Daemon {
         let mut socket = Some(folder.socket());
         let round_trip = RoundTrip::of(Duration::from_secs(30));
         let channel = super::bridged_endpoint(round_trip)
@@ -4047,12 +4044,12 @@ mod tests {
         super::daemon(channel, None, round_trip.answer, super::THERE)
     }
 
-    async fn measure_tunnel_download_mb_s(
+    async fn measure_tunnel_download(
         forwards: &Arc<crate::forwards::Forwards>,
         destination: &Destination,
         total_bytes: usize,
         connections: usize,
-    ) -> f64 {
+    ) -> Lasted {
         use std::net::Ipv4Addr;
 
         use lune_protocol::forwards::{BindAddress, Port, RemoteHost};
@@ -4098,7 +4095,7 @@ mod tests {
             .unwrap();
         let local_port = opened.entry.local_port.get();
 
-        let started = Instant::now();
+        let began = Began::now();
         let mut clients = JoinSet::new();
         for _ in 0..connections {
             clients.spawn(async move {
@@ -4120,21 +4117,21 @@ mod tests {
         while let Some(res) = clients.join_next().await {
             res.unwrap();
         }
-        let elapsed = started.elapsed();
+        let lasted = began.lasted();
         backend_task.await.unwrap();
         assert_eq!(
             forwards.close(&crate::forwards::CloseTarget::Id(opened.entry.id)),
             1
         );
-        (total_bytes as f64) / elapsed.as_secs_f64() / 1_000_000.0
+        lasted
     }
 
-    async fn measure_tunnel_upload_mb_s(
+    async fn measure_tunnel_upload(
         forwards: &Arc<crate::forwards::Forwards>,
         destination: &Destination,
         total_bytes: usize,
         connections: usize,
-    ) -> f64 {
+    ) -> Lasted {
         use std::net::Ipv4Addr;
 
         use lune_protocol::forwards::{BindAddress, Port, RemoteHost};
@@ -4183,7 +4180,7 @@ mod tests {
             .unwrap();
         let local_port = opened.entry.local_port.get();
 
-        let started = Instant::now();
+        let began = Began::now();
         let chunk = vec![0xCD_u8; 64 * 1024];
         let mut clients = JoinSet::new();
         for _ in 0..connections {
@@ -4207,20 +4204,20 @@ mod tests {
         while let Some(res) = clients.join_next().await {
             res.unwrap();
         }
-        let elapsed = started.elapsed();
+        let lasted = began.lasted();
         backend_task.await.unwrap();
         assert_eq!(
             forwards.close(&crate::forwards::CloseTarget::Id(opened.entry.id)),
             1
         );
-        (total_bytes as f64) / elapsed.as_secs_f64() / 1_000_000.0
+        lasted
     }
 
     #[test]
     fn bridged_tunnel_scales_past_fixed_window_ceiling_over_50ms_rtt() {
         const TOTAL_BYTES: usize = 16 * 1024 * 1024;
-        const ONE_WAY: Duration = Duration::from_millis(25);
-        const MIN_MB_PER_SEC: f64 = 10.0;
+        const ONE_WAY: Gap = Gap::of(Duration::from_millis(25));
+        const MAX_TRANSFER_TIME: Duration = Duration::from_millis(1_677);
 
         let (_dir, folder) = temp_folder();
         let stub = Stub::own();
@@ -4239,30 +4236,30 @@ mod tests {
             let active = Arc::new(AtomicBool::new(false));
             let forwards = Arc::new(crate::forwards::Forwards::new(bridges, core_tx, active));
 
-            let dl_1 = measure_tunnel_download_mb_s(&forwards, &destination, TOTAL_BYTES, 1).await;
-            let ul_1 = measure_tunnel_upload_mb_s(&forwards, &destination, TOTAL_BYTES, 1).await;
-            let dl_16 = measure_tunnel_download_mb_s(&forwards, &destination, TOTAL_BYTES, 16).await;
-            let ul_16 = measure_tunnel_upload_mb_s(&forwards, &destination, TOTAL_BYTES, 16).await;
+            let dl_1 = measure_tunnel_download(&forwards, &destination, TOTAL_BYTES, 1).await;
+            let ul_1 = measure_tunnel_upload(&forwards, &destination, TOTAL_BYTES, 1).await;
+            let dl_16 = measure_tunnel_download(&forwards, &destination, TOTAL_BYTES, 16).await;
+            let ul_16 = measure_tunnel_upload(&forwards, &destination, TOTAL_BYTES, 16).await;
 
             eprintln!(
-                "50ms RTT 16 MiB tunnel throughput: dl_1={dl_1:.2} MB/s, ul_1={ul_1:.2} MB/s, dl_16={dl_16:.2} MB/s, ul_16={ul_16:.2} MB/s"
+                "50ms RTT 16 MiB tunnel transfer durations: dl_1={dl_1:?}, ul_1={ul_1:?}, dl_16={dl_16:?}, ul_16={ul_16:?}"
             );
 
             assert!(
-                dl_1 > MIN_MB_PER_SEC,
-                "1-conn download {dl_1:.2} MB/s did not exceed {MIN_MB_PER_SEC} MB/s"
+                dl_1.is_under(MAX_TRANSFER_TIME),
+                "1-conn download took {dl_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
             );
             assert!(
-                ul_1 > MIN_MB_PER_SEC,
-                "1-conn upload {ul_1:.2} MB/s did not exceed {MIN_MB_PER_SEC} MB/s"
+                ul_1.is_under(MAX_TRANSFER_TIME),
+                "1-conn upload took {ul_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
             );
             assert!(
-                dl_16 > MIN_MB_PER_SEC,
-                "16-conn download {dl_16:.2} MB/s did not exceed {MIN_MB_PER_SEC} MB/s"
+                dl_16.is_under(MAX_TRANSFER_TIME),
+                "16-conn download took {dl_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
             );
             assert!(
-                ul_16 > MIN_MB_PER_SEC,
-                "16-conn upload {ul_16:.2} MB/s did not exceed {MIN_MB_PER_SEC} MB/s"
+                ul_16.is_under(MAX_TRANSFER_TIME),
+                "16-conn upload took {ul_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
             );
 
             drop(test_bridge);
@@ -4273,7 +4270,7 @@ mod tests {
     #[test]
     fn unary_rpcs_succeed_on_bridged_channel_during_bulk_tunnel_transfer() {
         const TOTAL_BYTES: usize = 16 * 1024 * 1024;
-        const ONE_WAY: Duration = Duration::from_millis(25);
+        const ONE_WAY: Gap = Gap::of(Duration::from_millis(25));
 
         let (_dir, folder) = temp_folder();
         let stub = Stub::own();
@@ -4297,7 +4294,7 @@ mod tests {
                 let forwards = Arc::clone(&forwards);
                 let destination = destination.clone();
                 async move {
-                    measure_tunnel_download_mb_s(&forwards, &destination, TOTAL_BYTES, 4).await
+                    measure_tunnel_download(&forwards, &destination, TOTAL_BYTES, 4).await
                 }
             });
 
@@ -4317,8 +4314,7 @@ mod tests {
                 assert_eq!(listed.listed.len(), stub.contents.len());
             }
 
-            let throughput = transfer.await.unwrap();
-            assert!(throughput > 0.0);
+            let _lasted = transfer.await.unwrap();
             assert_eq!(served.accepted(), 1);
 
             drop(test_bridge);

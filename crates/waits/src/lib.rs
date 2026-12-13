@@ -343,6 +343,11 @@ pub fn apart(gap: Gap) {
     thread::sleep(gap.0);
 }
 
+pub async fn apart_since(gap: Gap, since: Began) {
+    let deadline = tokio::time::Instant::from_std(since.0 + gap.0);
+    tokio::time::sleep_until(deadline).await;
+}
+
 fn blocks_no_runtime() {
     let inside = tokio::runtime::Handle::try_current().is_ok();
     assert!(
