@@ -197,7 +197,7 @@ impl std::fmt::Display for Label {
     }
 }
 
-pub(crate) const MOVES: [(Label, &str); 19] = [
+pub(crate) const MOVES: [(Label, &str); 13] = [
     (Label::two('j', 'k'), "Next row, row before"),
     (SidebarChord::Go.label(), "First row"),
     (SidebarChord::Close.label(), "Close the view or worktree"),
@@ -211,15 +211,18 @@ pub(crate) const MOVES: [(Label, &str); 19] = [
     (Label::two('J', 'K'), "Move what v holds"),
     (Label::code(KeyCode::Enter), "Show and enter Insert"),
     (Label::two('i', 'a'), "Show and enter Insert"),
-    (Label::char(Section::Work.key()), "Work section"),
-    (Label::char(Section::Flows.key()), "Flows section"),
-    (Label::char(Section::Reviews.key()), "Reviews section"),
-    (Label::char(Section::Dashboard.key()), "Dashboard"),
-    (Label::code(KeyCode::Tab), "Next section"),
-    (Label::code(KeyCode::BackTab), "Section before"),
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
     (Label::code(KeyCode::Esc), "Cancel pending"),
+];
+
+pub(crate) const SECTION_KEYS: [(Label, &str); 6] = [
+    (Label::char(Section::Work.key()), "Work"),
+    (Label::char(Section::Flows.key()), "Flows"),
+    (Label::char(Section::Reviews.key()), "Reviews"),
+    (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::code(KeyCode::Tab), "Next section"),
+    (Label::code(KeyCode::BackTab), "Section before"),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -6057,7 +6060,7 @@ const _: () = {
 };
 
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 8] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 9] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -6136,6 +6139,7 @@ impl AllKeys {
         [
             ("Modes", modes),
             ("Move", named(&MOVES)),
+            ("Sections", named(&SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -6917,6 +6921,7 @@ mod tests {
         let mut chords = Vec::new();
         let named: Vec<char> = MOVES
             .iter()
+            .chain(SECTION_KEYS.iter())
             .flat_map(|(label, _)| match *label {
                 Label::Key(KeyCode::Char(c), _) => vec![c],
                 Label::Two(first, second) => vec![first.get(), second.get()],

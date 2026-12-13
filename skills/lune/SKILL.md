@@ -197,9 +197,10 @@ it), a plain label on a tile on the right focuses that tile in Normal, and a
 Shift label jumps straight into Insert (or Locked). The sidebar's tab strip
 picks a section: Work (the tree), Flows (every flow, by needs you, running,
 landing and done today), Reviews (what `lune review` reviewed, by findings to
-act on, ready to post, posted and ACKed) and Dashboard; `1`–`4`, `Tab`/`Shift
-Tab`, a click on a tab, or `Space l w`/`f`/`r`/`d` switch them. When they ask
-you for one, tell them which:
+act on, ready to post, posted and ACKed) and Dashboard. In Normal in the
+sidebar, `1`, `2`, `3` and `4` pick one, `Tab` and `Shift Tab` step through
+them, and so do a click on a tab and `Space l w`, `Space l f`, `Space l r`
+and `Space l d`. When they ask you for one, tell them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
   first, then the clones `wt clone` made that are no project yet, and takes a

@@ -6744,7 +6744,10 @@ impl SidebarState {
         let width = usize::from(area.width.saturating_sub(1));
         let height = usize::from(area.height);
         let NotesAt { notes, .. } = self.notes_at(width, height, SpinnerFrame::REST);
-        Some((width, notes_geometry(area, notes.len()).room))
+        Some((
+            width.saturating_sub(TRAILING),
+            notes_geometry(area, notes.len()).room,
+        ))
     }
 
     fn section_step(&mut self, by: isize) {
@@ -6813,6 +6816,7 @@ impl SidebarState {
         width: usize,
         wall: SystemTime,
     ) -> Option<(sections::Laid, usize, Option<usize>)> {
+        let width = width.saturating_sub(TRAILING);
         match self.showing {
             Showing::Work => None,
             Showing::Flows => Some((
@@ -6829,8 +6833,9 @@ impl SidebarState {
     }
 
     fn section_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Asked {
-        let width = usize::from(area.width.saturating_sub(1));
-        let room = self.sheet_room().map_or(0, |(_, room)| room);
+        let Some((width, room)) = self.sheet_room() else {
+            return Asked::Nothing;
+        };
         match mouse.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let by = if mouse.kind == MouseEventKind::ScrollDown {
@@ -11381,12 +11386,16 @@ impl SidebarState {
                     .enumerate()
                     .skip(sheet_top)
                     .take(room)
-                    .map(|(line, drawn_line)| {
-                        if lit_lines.as_ref().is_some_and(|lit| lit.contains(&line)) {
-                            drawn_line.patch_style(Style::new().bg(background))
-                        } else {
-                            drawn_line
+                    .map(|(line, mut drawn_line)| {
+                        if !lit_lines.as_ref().is_some_and(|lit| lit.contains(&line)) {
+                            return drawn_line;
                         }
+                        let filled = width.saturating_sub(TRAILING);
+                        let pad = filled.saturating_sub(drawn_line.width());
+                        if pad > 0 {
+                            drawn_line.spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        drawn_line.patch_style(Style::new().bg(background))
                     })
                     .collect();
                 marks = sheet
@@ -19763,6 +19772,7 @@ mod tests {
             [
                 " Modes",
                 " Move",
+                " Sections",
                 " Sidebar",
                 " Visual",
                 " Review",
@@ -19785,11 +19795,11 @@ mod tests {
             " V       Visual select by line",
             " y       Copy selection (OSC52) to Normal",
             " S       Text flash on screen (Normal, Visual)",
-            " g g        First row",
-            " z a        Fold or unfold",
-            " Space      Commands",
-            " ?          All keys",
-            " 2          Flows section",
+            " g g    First row",
+            " z a    Fold or unfold",
+            " Space  Commands",
+            " ?      All keys",
+            " 2          Flows",
             " Shift Tab  Section before",
             " t s  Terminal: Split",
             " t t  Terminal: Tab",
@@ -19810,7 +19820,7 @@ mod tests {
             );
         }
         assert!(
-            !listed.iter().any(|shown| shown == " m          Commands"),
+            !listed.iter().any(|shown| shown == " m      Commands"),
             "m is no longer listed in All keys: {listed:#?}"
         );
         assert!(

@@ -489,6 +489,7 @@ mod tests {
         let moves = menu::MOVES
             .iter()
             .chain(&menu::MENU_MOVES)
+            .chain(&menu::SECTION_KEYS)
             .chain(&menu::VISUAL_KEYS)
             .map(|(label, _)| label.to_string());
         let bound: Vec<String> = spelled

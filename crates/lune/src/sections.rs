@@ -642,17 +642,34 @@ fn wrapped(text: &str, room: usize) -> Vec<String> {
     let room = room.max(1);
     let mut lines = vec![String::new()];
     let mut taken = 0;
-    for grapheme in text.graphemes(true) {
-        let width = cells(grapheme);
-        if taken + width > room && taken > 0 {
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let width = cells(word);
+        let gap = usize::from(taken > 0);
+        if taken + gap + width <= room {
+            let line = lines.last_mut().expect("wrapped text keeps a line");
+            if gap > 0 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            taken += gap + width;
+            continue;
+        }
+        if taken > 0 {
             lines.push(String::new());
             taken = 0;
         }
-        lines
-            .last_mut()
-            .expect("wrapped text keeps a line")
-            .push_str(grapheme);
-        taken += width;
+        for grapheme in word.graphemes(true) {
+            let width = cells(grapheme);
+            if taken + width > room && taken > 0 {
+                lines.push(String::new());
+                taken = 0;
+            }
+            lines
+                .last_mut()
+                .expect("wrapped text keeps a line")
+                .push_str(grapheme);
+            taken += width;
+        }
     }
     lines
 }
@@ -1065,6 +1082,12 @@ mod tests {
             !lines.iter().any(|line| line.contains("far-away-machine")),
             "{lines:?}"
         );
+        assert_eq!(
+            wrapped("1/3 implement · step failed", 26),
+            ["1/3 implement · step", "failed"],
+            "a long step wraps between words"
+        );
+        assert_eq!(wrapped("abcdef", 4), ["abcd", "ef"]);
         let wide = text(&long.lines(80, wall)).join("\n");
         assert!(
             wide.contains("2/3 review · paused · 1m · lune · far-away-machine"),
