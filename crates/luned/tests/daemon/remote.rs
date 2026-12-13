@@ -1585,6 +1585,7 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
     );
     fs::write(dir.join(".gitignore"), ".env\n").unwrap();
     fs::write(dir.join(".env"), "TOKEN=secret\n").unwrap();
+    project(&far, &dir, None);
 
     let folder = folder_in(here.runtime.path()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1735,8 +1736,15 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
         let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
         let denied = settings["permissions"]["deny"].as_array().unwrap();
         for rule in [
+            "Read(../**)".to_owned(),
+            "Grep(../**)".to_owned(),
+            "Glob(../**)".to_owned(),
             format!("Read(/{there}/.env)"),
+            format!("Grep(/{there}/.env)"),
+            format!("Glob(/{there}/.env)"),
             format!("Read(/{there}/**/.git/**)"),
+            format!("Grep(/{there}/**/.git/**)"),
+            format!("Glob(/{there}/**/.git/**)"),
         ] {
             let rule = serde_json::Value::from(rule);
             assert!(denied.contains(&rule), "{rule} in {denied:?}");

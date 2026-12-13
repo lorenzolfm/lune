@@ -1456,6 +1456,8 @@ impl Daemon for Host {
             let answer = daemon.file_issue(filing.asked(None)).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
+        self.validate_issue_target(filing.dir().clone(), filing.on().clone())
+            .await?;
         let answer = late(move || Ok::<_, Unfiled>(filing.file()?.answer()));
         Ok(Response::new(self.counted(answer)))
     }
@@ -1474,6 +1476,8 @@ impl Daemon for Host {
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
+        self.validate_issue_target(filing.dir().clone(), filing.on().clone())
+            .await?;
         let answer = late_cancellable(move |wanted| {
             let draft = filing.draft_while(wanted)?;
             Some(
@@ -3066,6 +3070,63 @@ fn holders(projects: &api::projects::Held) -> Result<Holders, HoldersError> {
     }
 }
 
+fn registered_issue_dirs(
+    projects: &api::projects::Held,
+) -> Result<Vec<PathBuf>, PreconditionFailed> {
+    let api::projects::Held::Kept(kept) = projects else {
+        return Err(PreconditionFailed::new("luned keeps no projects"));
+    };
+    let mut dirs = Vec::new();
+    for project in &kept.projects {
+        if !project.dir.is_empty() {
+            dirs.push(PathBuf::from(&project.dir));
+        }
+        match &project.holds {
+            Some(api::project::Holds::Folder(worktree)) => {
+                if !worktree.folder.is_empty() {
+                    dirs.push(PathBuf::from(&worktree.folder));
+                }
+            }
+            Some(api::project::Holds::Clone(clone)) => {
+                for worktree in &clone.worktrees {
+                    if !worktree.folder.is_empty() {
+                        dirs.push(PathBuf::from(&worktree.folder));
+                    }
+                }
+                if let Some(api::project::clone::Listing::Unopened(unopened)) = &clone.listing
+                    && !project.dir.is_empty()
+                {
+                    let root = Path::new(&project.dir);
+                    for subfolder in &unopened.subfolders {
+                        let mut components = Path::new(subfolder).components();
+                        if matches!(components.next(), Some(std::path::Component::Normal(_)))
+                            && components.next().is_none()
+                        {
+                            dirs.push(root.join(subfolder));
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(dirs)
+}
+
+fn dir_is_registered(dir: &Dir, registered: &[PathBuf]) -> bool {
+    let target = Path::new(dir.as_str());
+    let target_real = fs::canonicalize(target).ok();
+    registered.iter().any(|candidate| {
+        if candidate == target {
+            return true;
+        }
+        match (&target_real, fs::canonicalize(candidate)) {
+            (Some(target_real), Ok(candidate_real)) => candidate_real == *target_real,
+            _ => false,
+        }
+    })
+}
+
 fn talked<T>(
     sessions: Arc<SessionModes>,
     mode: AskMode,
@@ -3479,6 +3540,26 @@ impl Host {
 
     async fn host_local(&self) -> Result<LocalSnapshot, CoreError> {
         self.ask(Command::HostLocal).await
+    }
+
+    async fn validate_issue_target(
+        &self,
+        dir: Dir,
+        repository: issues::OnGitHub,
+    ) -> Result<(), Status> {
+        let local = self.host_local().await?.into_local();
+        let registered = registered_issue_dirs(&local.projects)?;
+        blocking(move || {
+            if !dir_is_registered(&dir, &registered) {
+                return Err(PreconditionFailed::new(format!(
+                    "{dir} is not a registered project or worktree"
+                )));
+            }
+            issues::check_remote(&dir, &repository).map_err(PreconditionFailed::new)?;
+            Ok(())
+        })
+        .await??;
+        Ok(())
     }
 
     async fn watch_all(

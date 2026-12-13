@@ -61,6 +61,8 @@ const SHOWN: &str = "5";
 
 const TOOLS: &str = "Read,Grep,Glob";
 
+const READ_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
+
 fn schema(labels: &[String]) -> String {
     let label: Vec<Value> = labels
         .iter()
@@ -511,6 +513,17 @@ pub(crate) fn remotes(dir: &Dir) -> Result<Vec<Remote>, String> {
     }
 }
 
+pub(crate) fn check_remote(dir: &Dir, repository: &OnGitHub) -> Result<(), String> {
+    let remotes = remotes(dir)?;
+    if remotes.iter().any(|remote| &remote.on == repository) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{repository} is not a configured GitHub remote of {dir}"
+        ))
+    }
+}
+
 fn on_github(listed: &str, mut ssh_host: impl FnMut(&str) -> Option<String>) -> Vec<Remote> {
     let mut urls = Vec::new();
     let mut resolved = Vec::new();
@@ -576,6 +589,11 @@ impl Filing {
     #[must_use]
     pub fn runs_in(&self) -> Harness {
         self.harness
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Dir {
+        &self.dir
     }
 
     #[must_use]
@@ -702,7 +720,7 @@ impl Filing {
         }
         match self.harness {
             Harness::ClaudeCode => {
-                let settings = match settings(&unread(&self.dir)) {
+                let settings = match settings(&permissions(&self.dir)) {
                     Ok(settings) => settings,
                     Err(error) => {
                         return Some(Err(format!(
@@ -1218,24 +1236,29 @@ fn filed_none(why: &str, status: ExitStatus) -> bool {
         || why.ends_with(" repository has disabled issues")
 }
 
-fn unread(dir: &Dir) -> Vec<String> {
-    let said = ignored(dir).unwrap_or_else(|why| {
-        log::say(&format!(
-            "issue: git did not say what it ignores in {dir}: {why}"
-        ));
-        b"./\0".to_vec()
-    });
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Permissions {
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+fn permissions(dir: &Dir) -> Permissions {
     let real = fs::canonicalize(dir.as_str()).ok();
     let real = real
         .as_deref()
         .and_then(Path::to_str)
         .filter(|real| *real != dir.as_str());
-    let bases = [Some(dir.as_str()), real];
-    bases
-        .into_iter()
-        .flatten()
-        .flat_map(|base| rules(base, &said))
-        .collect()
+    let bases: Vec<&str> = [Some(dir.as_str()), real].into_iter().flatten().collect();
+    let said = match ignored(dir) {
+        Ok(said) => said,
+        Err(why) => {
+            log::say(&format!(
+                "issue: git did not say what it ignores in {dir}: {why}"
+            ));
+            return fail_closed_permissions(&bases);
+        }
+    };
+    permissions_for_bases(&bases, &said)
 }
 
 fn ignored(dir: &Dir) -> Result<Vec<u8>, String> {
@@ -1257,29 +1280,71 @@ fn ignored(dir: &Dir) -> Result<Vec<u8>, String> {
     }
 }
 
-fn rules(base: &str, ignored: &[u8]) -> Vec<String> {
-    let base = base.trim_end_matches('/');
+fn fail_closed_permissions(bases: &[&str]) -> Permissions {
+    let mut deny = Vec::new();
+    for tool in READ_TOOLS {
+        deny.push(format!("{tool}(//**)"));
+        deny.push(format!("{tool}(**)"));
+    }
+    for base in bases {
+        let base = base.trim_end_matches('/');
+        if !base.is_empty() {
+            deny.extend(denied_path(&format!("{base}/")));
+        }
+    }
+    Permissions {
+        allow: Vec::new(),
+        deny,
+    }
+}
+
+fn permissions_for_bases(bases: &[&str], ignored: &[u8]) -> Permissions {
+    if bases.is_empty()
+        || bases
+            .iter()
+            .any(|base| base.trim_end_matches('/').is_empty())
+    {
+        return fail_closed_permissions(bases);
+    }
     let mut paths = Vec::new();
     for listed in ignored
         .split(|byte| *byte == 0)
         .filter(|listed| !listed.is_empty())
     {
         let Ok(listed) = std::str::from_utf8(listed) else {
-            return vec![denied(&format!("{base}/"))];
+            return fail_closed_permissions(bases);
         };
-        paths.push(listed.strip_prefix("./").unwrap_or(listed));
+        let stripped = listed.strip_prefix("./").unwrap_or(listed);
+        if stripped.is_empty() {
+            return fail_closed_permissions(bases);
+        }
+        paths.push(stripped);
     }
-    let mut rules: Vec<String> = paths
-        .iter()
-        .map(|path| denied(&format!("{base}/{path}")))
-        .collect();
-    rules.push(format!("Read(/{}/**/.git/**)", escaped(base)));
-    rules
+    let mut allow = Vec::new();
+    let mut deny = Vec::new();
+    for tool in READ_TOOLS {
+        deny.push(format!("{tool}(../**)"));
+    }
+    for base in bases {
+        let base = base.trim_end_matches('/');
+        let escaped_base = escaped(base);
+        for tool in READ_TOOLS {
+            allow.push(format!("{tool}(/{escaped_base}/**)"));
+        }
+        for path in &paths {
+            deny.extend(denied_path(&format!("{base}/{path}")));
+        }
+        for tool in READ_TOOLS {
+            deny.push(format!("{tool}(/{escaped_base}/**/.git/**)"));
+        }
+    }
+    Permissions { allow, deny }
 }
 
-fn denied(path: &str) -> String {
+fn denied_path(path: &str) -> [String; 3] {
     let all = if path.ends_with('/') { "**" } else { "" };
-    format!("Read(/{}{all})", escaped(path))
+    let escaped_path = escaped(path);
+    READ_TOOLS.map(|tool| format!("{tool}(/{escaped_path}{all})"))
 }
 
 fn escaped(path: &str) -> String {
@@ -1293,12 +1358,17 @@ fn escaped(path: &str) -> String {
     escaped
 }
 
-fn settings(unread: &[String]) -> io::Result<NamedTempFile> {
+fn settings(permissions: &Permissions) -> io::Result<NamedTempFile> {
     let mut file = tempfile::Builder::new()
         .prefix("lune-issue-")
         .suffix(".json")
         .tempfile()?;
-    let settings = json!({"permissions": {"deny": unread}});
+    let settings = json!({
+        "permissions": {
+            "allow": permissions.allow,
+            "deny": permissions.deny,
+        }
+    });
     file.write_all(settings.to_string().as_bytes())?;
     file.flush()?;
     Ok(file)
@@ -1781,36 +1851,128 @@ mod tests {
     #[test]
     fn the_agent_may_read_nothing_git_ignores_nor_a_git_directory() {
         let ignored = b".env\0target/\0a*b(1).secret\0";
+        let perms = permissions_for_bases(&["/w/n/"], ignored);
         assert_eq!(
-            rules("/w/n/", ignored),
+            perms.allow,
+            ["Read(//w/n/**)", "Grep(//w/n/**)", "Glob(//w/n/**)"]
+        );
+        assert_eq!(
+            perms.deny,
             [
+                "Read(../**)",
+                "Grep(../**)",
+                "Glob(../**)",
                 "Read(//w/n/.env)",
+                "Grep(//w/n/.env)",
+                "Glob(//w/n/.env)",
                 "Read(//w/n/target/**)",
+                "Grep(//w/n/target/**)",
+                "Glob(//w/n/target/**)",
                 r"Read(//w/n/a\*b\(1\).secret)",
+                r"Grep(//w/n/a\*b\(1\).secret)",
+                r"Glob(//w/n/a\*b\(1\).secret)",
                 "Read(//w/n/**/.git/**)",
+                "Grep(//w/n/**/.git/**)",
+                "Glob(//w/n/**/.git/**)",
             ]
         );
-        assert_eq!(rules("/w/[n]", b""), [r"Read(//w/\[n\]/**/.git/**)"]);
+        let bracketed = permissions_for_bases(&["/w/[n]"], b"");
         assert_eq!(
-            rules("/w/n", b"./\0.env\0"),
+            bracketed.allow,
             [
-                "Read(//w/n/**)",
-                "Read(//w/n/.env)",
-                "Read(//w/n/**/.git/**)",
+                r"Read(//w/\[n\]/**)",
+                r"Grep(//w/\[n\]/**)",
+                r"Glob(//w/\[n\]/**)",
             ]
         );
-        assert_eq!(rules("/w/n", b".env\0\xff.env\0"), ["Read(//w/n/**)"]);
+        assert_eq!(
+            bracketed.deny,
+            [
+                "Read(../**)",
+                "Grep(../**)",
+                "Glob(../**)",
+                r"Read(//w/\[n\]/**/.git/**)",
+                r"Grep(//w/\[n\]/**/.git/**)",
+                r"Glob(//w/\[n\]/**/.git/**)",
+            ]
+        );
+        for fail_closed in [
+            permissions_for_bases(&["/w/n"], b"./\0.env\0"),
+            permissions_for_bases(&["/w/n"], b".env\0\xff.env\0"),
+            permissions_for_bases(&["/"], b""),
+        ] {
+            assert!(fail_closed.allow.is_empty(), "{fail_closed:?}");
+            for rule in [
+                "Read(//**)",
+                "Grep(//**)",
+                "Glob(//**)",
+                "Read(**)",
+                "Grep(**)",
+                "Glob(**)",
+            ] {
+                assert!(
+                    fail_closed.deny.iter().any(|r| r == rule),
+                    "{rule} in {:?}",
+                    fail_closed.deny
+                );
+            }
+        }
         let bare = tempfile::tempdir().unwrap();
         let real = bare.path().canonicalize().unwrap().display().to_string();
         git::scratch(&real, &["init", "--quiet", "--bare"]).unwrap();
-        let all = denied(&format!("{real}/"));
-        assert!(unread(&Dir::parse(&real).unwrap()).contains(&all), "{all}");
-        let file = settings(&["Read(//w/n/.env)".to_owned()]).unwrap();
+        let bare_perms = permissions(&Dir::parse(&real).unwrap());
+        assert_eq!(bare_perms.allow, Vec::<String>::new());
+        for rule in denied_path(&format!("{real}/")) {
+            assert!(bare_perms.deny.contains(&rule), "{rule}");
+        }
+        assert!(bare_perms.deny.iter().any(|r| r == "Read(//**)"));
+        assert!(bare_perms.deny.iter().any(|r| r == "Grep(//**)"));
+        assert!(bare_perms.deny.iter().any(|r| r == "Glob(//**)"));
+
+        let non_git = tempfile::tempdir().unwrap();
+        let non_git_real = non_git.path().canonicalize().unwrap().display().to_string();
+        let non_git_perms = permissions(&Dir::parse(&non_git_real).unwrap());
+        assert_eq!(non_git_perms.allow, Vec::<String>::new());
+        assert!(non_git_perms.deny.iter().any(|r| r == "Read(//**)"));
+        assert!(non_git_perms.deny.iter().any(|r| r == "Grep(//**)"));
+        assert!(non_git_perms.deny.iter().any(|r| r == "Glob(//**)"));
+
+        let file = settings(&perms).unwrap();
         let written: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
         assert_eq!(
             written,
-            json!({"permissions": {"deny": ["Read(//w/n/.env)"]}})
+            json!({"permissions": {"allow": perms.allow, "deny": perms.deny}})
         );
+    }
+
+    #[test]
+    fn check_remote_accepts_only_configured_github_remotes() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_real = repo.path().canonicalize().unwrap().display().to_string();
+        git::scratch(&repo_real, &["init", "--quiet"]).unwrap();
+        git::scratch(
+            &repo_real,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/Owner/Repo.git",
+            ],
+        )
+        .unwrap();
+        let dir = Dir::parse(&repo_real).unwrap();
+        assert!(check_remote(&dir, &on("owner/repo")).is_ok());
+        assert!(check_remote(&dir, &on("Owner/Repo")).is_ok());
+        let unrelated = check_remote(&dir, &on("arbitrary-owner/arbitrary-repo")).unwrap_err();
+        assert!(
+            unrelated.contains("not a configured GitHub remote"),
+            "{unrelated}"
+        );
+
+        let non_git = tempfile::tempdir().unwrap();
+        let non_git_dir =
+            Dir::parse(&non_git.path().canonicalize().unwrap().display().to_string()).unwrap();
+        assert!(check_remote(&non_git_dir, &on("owner/repo")).is_err());
     }
 
     #[test]

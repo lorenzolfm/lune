@@ -1609,4 +1609,192 @@ mod tests {
             drop(bridge);
         });
     }
+
+    #[test]
+    fn file_issue_and_draft_issue_reject_unregistered_dirs_and_unconfigured_remotes() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        use lune_domain::projects::{Change as ProjectChange, Dir, Id, Projects, Spot};
+
+        use crate::api::{DraftIssueRequest, FileIssueRequest};
+        use crate::core::{self, Command, Wakes};
+        use crate::daemon::Daemon as _;
+        use crate::projects::Revision;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let registered = root.path().join("registered");
+            let unregistered = root.path().join("unregistered");
+            let alias = root.path().join("alias");
+            fs::create_dir(&registered).unwrap();
+            fs::create_dir(&unregistered).unwrap();
+            symlink(&registered, &alias).unwrap();
+
+            for repo in [&registered, &unregistered] {
+                let path = repo.canonicalize().unwrap().display().to_string();
+                crate::git::scratch(&path, &["init", "--quiet"]).unwrap();
+                crate::git::scratch(
+                    &path,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://github.com/owner/repo.git",
+                    ],
+                )
+                .unwrap();
+            }
+
+            let wake = || mpsc::sync_channel(1).0;
+            let core = core::start(Wakes {
+                git: wake(),
+                github: wake(),
+                projects: wake(),
+            })
+            .unwrap();
+            let mut next_id = 0u64;
+            let mut fresh = || -> std::io::Result<Id> {
+                next_id += 1;
+                Ok(Id::of(next_id).unwrap())
+            };
+            let reg_dir = Dir::parse(&registered.display().to_string()).unwrap();
+            let (projects, _) = Projects::default()
+                .changed(
+                    ProjectChange::AddProject {
+                        spot: Spot::in_folder(reg_dir, None),
+                        name: None,
+                    },
+                    None,
+                    &mut fresh,
+                )
+                .unwrap();
+            core.send(Command::Projects {
+                projects: Ok(projects),
+                revision: Revision::default(),
+            })
+            .unwrap();
+
+            let (layouts, _laid) = mpsc::sync_channel(1);
+            let (flows, _flows) = mpsc::sync_channel(1);
+            let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let bridges = Arc::default();
+            let forwards = Arc::new(crate::forwards::Forwards::new(
+                Arc::clone(&bridges),
+                core.clone(),
+                Arc::default(),
+            ));
+            let host = Arc::new(Host {
+                started: SystemTime::now(),
+                machine: None,
+                folders: crate::transcripts::Folders::default(),
+                core,
+                watchers: Arc::default(),
+                bridges,
+                layouts,
+                flows,
+                review_watch,
+                listings: Arc::default(),
+                git_refresher: crate::git::Refresher::disconnected(),
+                ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
+                hardware: Arc::default(),
+                cloning: Arc::default(),
+                ack_posts: Arc::default(),
+                forwards,
+            });
+            let tailnet = OverTailnet(Arc::clone(&host));
+
+            let unreg_err = tailnet
+                .file_issue(tonic::Request::new(FileIssueRequest {
+                    on: None,
+                    dir: unregistered.display().to_string(),
+                    words: "bug".to_owned(),
+                    repository: "owner/repo".to_owned(),
+                    harness: None,
+                }))
+                .await
+                .err()
+                .expect("unregistered dir must be rejected over tailnet");
+            assert_eq!(unreg_err.code(), Code::FailedPrecondition, "{unreg_err:?}");
+            assert!(
+                unreg_err.message().contains("not a registered project"),
+                "{unreg_err:?}"
+            );
+
+            let draft_unreg_err = host
+                .draft_issue(tonic::Request::new(DraftIssueRequest {
+                    on: None,
+                    dir: unregistered.display().to_string(),
+                    words: "bug".to_owned(),
+                    repository: "owner/repo".to_owned(),
+                    harness: None,
+                }))
+                .await
+                .err()
+                .expect("unregistered dir must be rejected by draft_issue");
+            assert_eq!(
+                draft_unreg_err.code(),
+                Code::FailedPrecondition,
+                "{draft_unreg_err:?}"
+            );
+            assert!(
+                draft_unreg_err
+                    .message()
+                    .contains("not a registered project"),
+                "{draft_unreg_err:?}"
+            );
+
+            for dir in [&registered, &alias] {
+                let bad_repo_err = tailnet
+                    .file_issue(tonic::Request::new(FileIssueRequest {
+                        on: None,
+                        dir: dir.display().to_string(),
+                        words: "bug".to_owned(),
+                        repository: "arbitrary-owner/arbitrary-repo".to_owned(),
+                        harness: None,
+                    }))
+                    .await
+                    .err()
+                    .expect("non-remote repository must be rejected");
+                assert_eq!(
+                    bad_repo_err.code(),
+                    Code::FailedPrecondition,
+                    "{bad_repo_err:?}"
+                );
+                assert!(
+                    bad_repo_err
+                        .message()
+                        .contains("not a configured GitHub remote"),
+                    "{bad_repo_err:?}"
+                );
+            }
+
+            let draft_bad_repo_err = host
+                .draft_issue(tonic::Request::new(DraftIssueRequest {
+                    on: None,
+                    dir: registered.display().to_string(),
+                    words: "bug".to_owned(),
+                    repository: "arbitrary-owner/arbitrary-repo".to_owned(),
+                    harness: None,
+                }))
+                .await
+                .err()
+                .expect("non-remote repository must be rejected by draft_issue");
+            assert_eq!(
+                draft_bad_repo_err.code(),
+                Code::FailedPrecondition,
+                "{draft_bad_repo_err:?}"
+            );
+            assert!(
+                draft_bad_repo_err
+                    .message()
+                    .contains("not a configured GitHub remote"),
+                "{draft_bad_repo_err:?}"
+            );
+        });
+    }
 }
