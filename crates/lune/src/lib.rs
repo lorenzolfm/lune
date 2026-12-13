@@ -22,6 +22,7 @@ mod dashboard;
 mod desktop;
 mod dictation;
 mod diff_panel;
+mod doctor;
 mod due;
 mod flash;
 mod flow;

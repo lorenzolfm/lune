@@ -4692,6 +4692,14 @@ impl Sidebar {
         self.state().agent.harness()
     }
 
+    #[must_use]
+    pub fn has_projects(&self) -> bool {
+        self.state()
+            .shelves
+            .iter()
+            .any(|shelf| !shelf.projects().is_empty())
+    }
+
     pub fn new(
         folds: Folds,
         news: News,

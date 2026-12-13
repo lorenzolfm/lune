@@ -64,6 +64,7 @@ lune talk --asked
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
+lune doctor
 lune update [--mux]
 ```
 
@@ -188,6 +189,10 @@ lune update [--mux]
 - `info` says which luned, lune-mux and lune run, each one's build and
   protocol level, whether luned is too old or too new for this lune, and which
   of them runs older than the build installed on PATH.
+- `doctor` checks external tools (`git`, `gh`, `gh auth status`, `zoxide`, `eza`,
+  and agent harnesses) and reports `luned` and `lune-mux` socket readiness
+  read-only without starting either daemon, exiting 1 only when `git` or a
+  required socket fails.
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
