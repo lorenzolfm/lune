@@ -303,6 +303,44 @@ fn blend_over(target: &mut [u8], source: Rgb, source_alpha: f32) {
     target[3] = (output_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
+const MIN_CELL_SPAN: f32 = 0.24;
+const ROW_BOUND_PAD: f32 = 0.13;
+
+const _: () = assert!(ROW_BOUND_PAD >= MIN_CELL_SPAN * 0.5);
+
+#[derive(Clone, Copy)]
+struct ActiveRibbon {
+    left_start: f32,
+    left_end: f32,
+    right_start: f32,
+    right_end: f32,
+    min_y: f32,
+    max_y: f32,
+    kind: RibbonKind,
+}
+
+impl ActiveRibbon {
+    fn from_visible(ribbon: &Ribbon, scroll: usize, visible_rows: usize) -> Option<ActiveRibbon> {
+        let (left_start, left_end, right_start, right_end) =
+            visible_ribbon(ribbon, scroll, visible_rows)?;
+        let min_y = left_start.min(left_end).min(right_start).min(right_end) - ROW_BOUND_PAD;
+        let max_y = left_start.max(left_end).max(right_start).max(right_end) + ROW_BOUND_PAD;
+        Some(ActiveRibbon {
+            left_start,
+            left_end,
+            right_start,
+            right_end,
+            min_y,
+            max_y,
+            kind: ribbon.shape.kind(),
+        })
+    }
+
+    fn overlaps_row(self, top_y: f32, bottom_y: f32) -> bool {
+        bottom_y >= self.min_y && top_y <= self.max_y
+    }
+}
+
 #[must_use]
 pub fn rasterize_cells(
     ribbons: &[Ribbon],
@@ -316,19 +354,9 @@ pub fn rasterize_cells(
     if visible_rows == 0 || cols == 0 {
         return grid;
     }
-    let active: Vec<(f32, f32, f32, f32, RibbonKind)> = ribbons
+    let active: Vec<ActiveRibbon> = ribbons
         .iter()
-        .filter_map(|ribbon| {
-            let (left_start, left_end, right_start, right_end) =
-                visible_ribbon(ribbon, scroll, visible_rows)?;
-            Some((
-                left_start,
-                left_end,
-                right_start,
-                right_end,
-                ribbon.shape.kind(),
-            ))
-        })
+        .filter_map(|ribbon| ActiveRibbon::from_visible(ribbon, scroll, visible_rows))
         .collect();
     if active.is_empty() {
         return grid;
@@ -337,29 +365,42 @@ pub fn rasterize_cells(
     for (row, grid_row) in grid.iter_mut().enumerate() {
         let top_y = row as f32 + 0.25;
         let bottom_y = row as f32 + 0.75;
+        if !active
+            .iter()
+            .any(|ribbon| ribbon.overlaps_row(top_y, bottom_y))
+        {
+            continue;
+        }
         for (col, cell) in grid_row.iter_mut().enumerate() {
             let ratio = (col as f32 + 0.5) / (denom + 1.0);
             let curve = smoothstep(ratio);
             let mut top_color = None;
             let mut bottom_color = None;
-            for &(left_start, left_end, right_start, right_end, kind) in &active {
-                let y_start = left_start + (right_start - left_start) * curve;
-                let y_end = left_end + (right_end - left_end) * curve;
+            for &ribbon in &active {
+                if !ribbon.overlaps_row(top_y, bottom_y) {
+                    continue;
+                }
+                let y_start = ribbon.left_start + (ribbon.right_start - ribbon.left_start) * curve;
+                let y_end = ribbon.left_end + (ribbon.right_end - ribbon.left_end) * curve;
                 let (lo, hi) = if y_end >= y_start {
                     (y_start, y_end)
                 } else {
                     (y_end, y_start)
                 };
-                let span = (hi - lo).max(0.24);
+                let span = (hi - lo).max(MIN_CELL_SPAN);
                 let midpoint = f32::midpoint(lo, hi);
                 let lo = midpoint - 0.5 * span;
                 let hi = midpoint + 0.5 * span;
-                let color = ribbon_color(kind, ratio, palette);
-                if top_y >= lo && top_y <= hi {
-                    top_color = Some(color);
-                }
-                if bottom_y >= lo && bottom_y <= hi {
-                    bottom_color = Some(color);
+                let hit_top = top_y >= lo && top_y <= hi;
+                let hit_bottom = bottom_y >= lo && bottom_y <= hi;
+                if hit_top || hit_bottom {
+                    let color = ribbon_color(ribbon.kind, ratio, palette);
+                    if hit_top {
+                        top_color = Some(color);
+                    }
+                    if hit_bottom {
+                        bottom_color = Some(color);
+                    }
                 }
             }
             *cell = match (top_color, bottom_color) {
@@ -463,6 +504,64 @@ mod tests {
         assert_eq!(
             image.rgba().len(),
             usize::try_from(image.width().get() * image.height().get() * 4).unwrap()
+        );
+    }
+
+    #[test]
+    fn batched_cell_rasterization_matches_single_row_across_shapes() {
+        let ribbons = vec![
+            Ribbon {
+                shape: RibbonShape::Modified {
+                    left: RowSpan::from_range(0, 2).unwrap(),
+                    right: RowSpan::from_range(1, 5).unwrap(),
+                },
+                file: 0,
+                hunk: 0,
+            },
+            Ribbon {
+                shape: RibbonShape::Inserted {
+                    left_seam: 5,
+                    right: RowSpan::from_range(5, 7).unwrap(),
+                },
+                file: 0,
+                hunk: 1,
+            },
+            Ribbon {
+                shape: RibbonShape::Deleted {
+                    left: RowSpan::from_range(8, 10).unwrap(),
+                    right_seam: 8,
+                },
+                file: 0,
+                hunk: 2,
+            },
+            Ribbon {
+                shape: RibbonShape::Modified {
+                    left: RowSpan::from_range(9, 12).unwrap(),
+                    right: RowSpan::from_range(11, 13).unwrap(),
+                },
+                file: 1,
+                hunk: 0,
+            },
+        ];
+        let pal = palette();
+        let mut non_empty = 0usize;
+        for scroll in 0..14 {
+            let batched = rasterize_cells(&ribbons, scroll, 6, GUTTER_COLS, pal);
+            for (offset, batched_row) in batched.iter().enumerate() {
+                let single = rasterize_cells(&ribbons, scroll + offset, 1, GUTTER_COLS, pal);
+                assert_eq!(
+                    batched_row, &single[0],
+                    "mismatch at scroll={scroll} offset={offset}"
+                );
+                non_empty += batched_row
+                    .iter()
+                    .filter(|&&cell| cell != RibbonCell::EMPTY)
+                    .count();
+            }
+        }
+        assert!(
+            non_empty > 0,
+            "expected non-empty cells across ribbon shapes"
         );
     }
 }

@@ -2508,10 +2508,15 @@ fn draw_with_comment_boxes(
             }
         }
         let (first_row, last_row) = diff_span?;
+        let span_rows = last_row - first_row + 1;
+        assert!(
+            span_rows <= visible_rows,
+            "visible diff rows fit in viewport"
+        );
         let grid = rasterize_cells(
             &viewer.split().ribbons,
             first_row,
-            last_row - first_row + 1,
+            span_rows,
             GUTTER_COLS,
             RIBBON_PALETTE,
         );
@@ -4263,6 +4268,11 @@ diff --git a/src/lib.rs b/src/lib.rs
             comment_scroll,
             None,
             true,
+        );
+        let comment_screen = buffer_text(&comment_only_buf, comment_only_area);
+        assert!(
+            comment_screen.contains("╭─") && comment_screen.contains("f_off"),
+            "comment-box-only viewport still draws the box:\n{comment_screen}"
         );
     }
 }
