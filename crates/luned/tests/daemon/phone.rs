@@ -760,6 +760,7 @@ fn the_phone_files_an_issue_on_the_machine_it_names() {
     ] {
         git(&dir, args);
     }
+    project(&far, &dir, None);
     let dir = dir.to_str().unwrap().to_owned();
     let phone = Phone::of(&here);
     let far_on = || Some("far".to_owned());
