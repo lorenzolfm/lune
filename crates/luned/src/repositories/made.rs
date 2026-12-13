@@ -72,6 +72,12 @@ pub(crate) fn new_project(folder: &NewFolder) -> Result<Dir, Unmade> {
             "{var} is set in luned's environment, so lune makes no repository at {named}"
         )));
     }
+    if wt::hook::install_target().is_err() {
+        return Err(Unmade::Failed(format!(
+            "lune makes {named} with wt new, and no wt is installed where its hook runs it: \
+             ~/.local/bin/wt, ~/.nix-profile/bin/wt or /run/current-system/sw/bin/wt"
+        )));
+    }
     let Some(owned_root) = owned_root_dir() else {
         return Err(Unmade::Failed(format!(
             "HOME is not set to an absolute path, so lune cannot make {named}"
