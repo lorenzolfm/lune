@@ -7,7 +7,7 @@ use transcribe_cpp::{Model, RunOptions, Session, SessionOptions, Stream, StreamO
 
 use crate::echo::Echo;
 use crate::mic::{self, Mic};
-use crate::over::{self, Mode, Over, PreRoll};
+use crate::over::{self, Over, PreRoll};
 
 const TAIL: Duration = Duration::from_millis(200);
 
@@ -102,7 +102,7 @@ fn heard(
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
     let (sender, heard) = mpsc::channel();
-    let (mic, aec) = Mic::open_for(sender, echo, ends == Ends::Over)?;
+    let (mic, mode) = Mic::open_for(sender, echo, ends == Ends::Over)?;
     let session = if let Some(session) = loaded {
         session
     } else {
@@ -118,19 +118,11 @@ fn heard(
     let mut leveled: Option<Instant> = None;
     let mut off: Option<Instant> = None;
     let mut pause = Pause::default();
-    let mut taking = ends != Ends::Over;
-    let mut over = (ends == Ends::Over).then(|| {
-        let mode = if aec {
-            Mode::EchoCancelled
-        } else {
-            Mode::Fallback
-        };
-        (Over::new(mode), PreRoll::new(over::PREROLL))
-    });
+    let mut waiting = (ends == Ends::Over).then(|| (Over::new(mode), PreRoll::new(over::PREROLL)));
     loop {
         match stop.try_recv() {
             Ok(()) => {
-                if !taking {
+                if waiting.is_some() {
                     drop(mic);
                     return Ok(String::new());
                 }
@@ -142,7 +134,7 @@ fn heard(
         let now = Instant::now();
         if off.is_some_and(|off| now >= off)
             || now - started >= LONGEST
-            || (taking && pause.over(ends, started, now))
+            || (waiting.is_none() && pause.over(ends, started, now))
         {
             break;
         }
@@ -155,30 +147,21 @@ fn heard(
             said(Hearing::Level(level(&samples)));
             leveled = Some(now);
         }
-        if !taking {
-            if let Some((detector, preroll)) = &mut over {
-                preroll.push(&samples);
-                if detector.hear(&samples, echo.recent_playback_rms()) {
-                    taking = true;
-                    started = now;
-                    said(Hearing::CutIn);
-                    let kept = preroll.take_recent(detector.onset_samples());
-                    loudest.hear(&kept);
-                    batch.extend(kept);
-                    if batch.len() >= BATCH {
-                        fed += batch.len();
-                        if let Some(words) = feed(&mut stream, &batch)? {
-                            pause.heard(&words, now);
-                            said(Hearing::Words(words));
-                        }
-                        batch.clear();
-                    }
-                }
-            }
-            continue;
-        }
-        loudest.hear(&samples);
-        batch.extend(samples);
+        let incoming = if let Some((detector, preroll)) = &mut waiting {
+            preroll.push(&samples);
+            let Some(onset) = detector.hear(&samples, echo.recent_playback_rms()) else {
+                continue;
+            };
+            let kept = preroll.take_recent(onset);
+            waiting = None;
+            started = now;
+            said(Hearing::CutIn);
+            kept
+        } else {
+            samples
+        };
+        loudest.hear(&incoming);
+        batch.extend(incoming);
         if batch.len() >= BATCH {
             fed += batch.len();
             if let Some(words) = feed(&mut stream, &batch)? {
@@ -189,7 +172,7 @@ fn heard(
         }
     }
     drop(mic);
-    if !taking {
+    if waiting.is_some() {
         return Ok(String::new());
     }
     for samples in heard.try_iter().flatten() {

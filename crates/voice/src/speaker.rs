@@ -72,6 +72,7 @@ impl Speaker {
                 rate: u64::from(out_rate),
             });
         }
+        let guard = echo.cpal_guard();
         let device = default_output()?;
         let config = chosen(&device, rate)?;
         let meter = echo.meter();
@@ -90,7 +91,6 @@ impl Speaker {
         stream
             .play()
             .map_err(|error| format!("the speakers do not start: {error}"))?;
-        let guard = echo.cpal_guard();
         let up = Up::new(rate, config.sample_rate(), config.channels());
         let channels = u64::from(config.channels().max(1));
         let rate = u64::from(config.sample_rate()) * channels;

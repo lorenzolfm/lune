@@ -128,6 +128,7 @@ impl Loop {
             return false;
         }
         self.stage = Some(Stage::Listening);
+        assert_eq!(self.stage, Some(Stage::Listening));
         true
     }
 

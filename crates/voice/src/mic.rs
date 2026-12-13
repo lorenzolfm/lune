@@ -4,6 +4,7 @@ use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStreamConfig};
 
 use crate::echo::Echo;
+use crate::over::Mode;
 
 pub const RATE: u32 = 16_000;
 
@@ -30,7 +31,7 @@ impl Mic {
         heard: Sender<Samples>,
         echo: &Echo,
         over: bool,
-    ) -> Result<(Mic, bool), String> {
+    ) -> Result<(Mic, Mode), String> {
         #[cfg(target_os = "macos")]
         if over
             && echo.wants_cancel()
@@ -41,12 +42,12 @@ impl Mic {
                 Mic {
                     _inner: MicKind::Vpio(lease),
                 },
-                true,
+                Mode::EchoCancelled,
             ));
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (echo, over);
-        Self::open_cpal(heard).map(|mic| (mic, false))
+        Self::open_cpal(heard).map(|mic| (mic, Mode::Fallback))
     }
 
     fn open_cpal(heard: Sender<Samples>) -> Result<Mic, String> {

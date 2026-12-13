@@ -65,6 +65,13 @@ const _: () = assert!(WINDOW_FALLBACK * 20 <= 500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "constructed on macOS by VoiceProcessingIO and in tests"
+        )
+    )]
     EchoCancelled,
     Fallback,
 }
@@ -78,9 +85,11 @@ struct BandPass {
 
 impl BandPass {
     fn step(&mut self, sample: f32) -> f32 {
+        let sample = if sample.is_finite() { sample } else { 0.0 };
         self.hp = HP_ALPHA * (self.hp + sample - self.prev_in);
         self.prev_in = sample;
         self.lp += LP_ALPHA * (self.hp - self.lp);
+        assert!(self.lp.is_finite());
         self.lp
     }
 }
@@ -105,6 +114,7 @@ impl PreRoll {
         if samples.len() >= self.cap {
             self.samples.clear();
             self.samples.extend(&samples[samples.len() - self.cap..]);
+            assert_eq!(self.samples.len(), self.cap);
             return;
         }
         let drop_count = (self.samples.len() + samples.len()).saturating_sub(self.cap);
@@ -112,28 +122,38 @@ impl PreRoll {
             self.samples.drain(..drop_count);
         }
         self.samples.extend(samples);
+        assert!(self.samples.len() <= self.cap);
     }
 
     pub fn take_recent(&mut self, count: usize) -> Vec<f32> {
         let keep = count.min(self.samples.len());
         let skip = self.samples.len() - keep;
-        self.samples.drain(..).skip(skip).collect()
+        let kept: Vec<f32> = self.samples.drain(..).skip(skip).collect();
+        assert!(self.samples.is_empty());
+        assert_eq!(kept.len(), keep);
+        kept
     }
 }
 
 #[derive(Debug)]
+enum ModeState {
+    EchoCancelled,
+    Fallback {
+        playback_frames: usize,
+        echo_gain: f32,
+    },
+}
+
+#[derive(Debug)]
 pub struct Over {
-    mode: Mode,
+    mode: ModeState,
     band: BandPass,
     sum_sq: f32,
     crossings: usize,
     prev_filtered: f32,
     frame_samples: usize,
     total_frames: usize,
-    playback_frames: usize,
-    ambient_floor: f32,
-    ambient_seeded: bool,
-    echo_gain: f32,
+    ambient_floor: Option<f32>,
     window: VecDeque<bool>,
     active_count: usize,
     triggered: bool,
@@ -142,9 +162,15 @@ pub struct Over {
 impl Over {
     #[must_use]
     pub fn new(mode: Mode) -> Self {
-        let cap = match mode {
-            Mode::EchoCancelled => WINDOW_AEC,
-            Mode::Fallback => WINDOW_FALLBACK,
+        let (cap, mode) = match mode {
+            Mode::EchoCancelled => (WINDOW_AEC, ModeState::EchoCancelled),
+            Mode::Fallback => (
+                WINDOW_FALLBACK,
+                ModeState::Fallback {
+                    playback_frames: 0,
+                    echo_gain: INITIAL_ECHO_GAIN,
+                },
+            ),
         };
         Self {
             mode,
@@ -154,21 +180,23 @@ impl Over {
             prev_filtered: 0.0,
             frame_samples: 0,
             total_frames: 0,
-            playback_frames: 0,
-            ambient_floor: 0.0,
-            ambient_seeded: false,
-            echo_gain: INITIAL_ECHO_GAIN,
+            ambient_floor: None,
             window: VecDeque::with_capacity(cap),
             active_count: 0,
             triggered: false,
         }
     }
 
-    pub fn hear(&mut self, samples: &[f32], playback_rms: f32) -> bool {
+    pub fn hear(&mut self, samples: &[f32], playback_rms: f32) -> Option<usize> {
         if self.triggered {
-            return true;
+            return Some(self.onset_samples(samples.len()));
         }
-        for &sample in samples {
+        let playback_rms = if playback_rms.is_finite() && playback_rms > 0.0 {
+            playback_rms
+        } else {
+            0.0
+        };
+        for (index, &sample) in samples.iter().enumerate() {
             let filtered = self.band.step(sample);
             self.sum_sq += filtered * filtered;
             if self.frame_samples > 0
@@ -187,35 +215,46 @@ impl Over {
                 self.frame_samples = 0;
                 self.evaluate(rms, zcr, playback_rms);
                 if self.triggered {
-                    return true;
+                    let trailing = samples.len() - (index + 1);
+                    return Some(self.onset_samples(trailing));
                 }
             }
         }
-        false
+        assert!(self.frame_samples < FRAME);
+        None
     }
 
-    #[must_use]
-    pub fn onset_samples(&self) -> usize {
+    fn onset_samples(&self, trailing: usize) -> usize {
         let frames = self
             .window
             .iter()
             .position(|&active| active)
             .map_or(self.window.len(), |first| self.window.len() - first);
-        (frames * FRAME + LEAD_IN).min(PREROLL)
+        let onset = frames
+            .saturating_mul(FRAME)
+            .saturating_add(LEAD_IN)
+            .saturating_add(trailing)
+            .min(PREROLL);
+        assert!(onset <= PREROLL);
+        onset
     }
 
     fn evaluate(&mut self, rms: f32, zcr: f32, playback_rms: f32) {
+        assert!(rms.is_finite() && rms >= 0.0);
+        assert!(zcr.is_finite() && (0.0..=1.0).contains(&zcr));
+        assert!(playback_rms.is_finite() && playback_rms >= 0.0);
         let voice_like = zcr <= MAX_SPEECH_ZCR;
         let playback_active = playback_rms >= PLAYBACK_ACTIVE;
+        let ambient = self.ambient_floor.unwrap_or(0.0);
         match self.mode {
-            Mode::EchoCancelled => {
+            ModeState::EchoCancelled => {
                 if self.total_frames < WARMUP_AEC {
                     self.seed_ambient(rms);
-                    self.total_frames += 1;
+                    self.total_frames = self.total_frames.saturating_add(1);
                     return;
                 }
                 let threshold = MIN_VOICE_AEC
-                    .max(self.ambient_floor * FLOOR_RATIO_AEC)
+                    .max(ambient * FLOOR_RATIO_AEC)
                     .max(playback_rms * RESIDUAL_GUARD_AEC);
                 let active = voice_like && rms >= threshold;
                 self.push_window(active, WINDOW_AEC);
@@ -225,28 +264,31 @@ impl Over {
                     self.adapt_ambient(rms);
                 }
             }
-            Mode::Fallback => {
+            ModeState::Fallback {
+                ref mut playback_frames,
+                ref mut echo_gain,
+            } => {
                 if playback_active {
                     let ratio = (rms / playback_rms).clamp(0.0, MAX_ECHO_GAIN);
-                    if self.playback_frames < WARMUP_PLAYBACK {
-                        self.echo_gain = self.echo_gain.max(ratio);
-                        self.playback_frames += 1;
+                    if *playback_frames < WARMUP_PLAYBACK {
+                        *echo_gain = echo_gain.max(ratio);
+                        *playback_frames = playback_frames.saturating_add(1);
                         self.clear_window();
-                        self.total_frames += 1;
+                        self.total_frames = self.total_frames.saturating_add(1);
                         return;
                     }
                 } else if self.total_frames < WARMUP_AEC {
                     self.seed_ambient(rms);
-                    self.total_frames += 1;
+                    self.total_frames = self.total_frames.saturating_add(1);
                     return;
                 }
                 let expected_echo = if playback_active {
-                    self.echo_gain * playback_rms
+                    *echo_gain * playback_rms
                 } else {
                     0.0
                 };
                 let threshold = MIN_VOICE_FALLBACK
-                    .max(self.ambient_floor * FLOOR_RATIO_FALLBACK)
+                    .max(ambient * FLOOR_RATIO_FALLBACK)
                     .max(expected_echo * OVER_PLAYBACK_RATIO);
                 let active = voice_like && rms >= threshold;
                 self.push_window(active, WINDOW_FALLBACK);
@@ -254,34 +296,41 @@ impl Over {
                     self.triggered = true;
                 } else if !active && self.active_count <= ADAPT_ACTIVE_MAX {
                     if playback_active {
-                        let ratio = (rms / playback_rms).clamp(0.0, MAX_ECHO_GAIN);
-                        let rate = if ratio > self.echo_gain {
-                            GAIN_RISE
-                        } else {
-                            GAIN_FALL
-                        };
-                        self.echo_gain =
-                            (self.echo_gain + rate * (ratio - self.echo_gain)).min(MAX_ECHO_GAIN);
+                        if let ModeState::Fallback { echo_gain, .. } = &mut self.mode {
+                            let ratio = (rms / playback_rms).clamp(0.0, MAX_ECHO_GAIN);
+                            let rate = if ratio > *echo_gain {
+                                GAIN_RISE
+                            } else {
+                                GAIN_FALL
+                            };
+                            *echo_gain =
+                                (*echo_gain + rate * (ratio - *echo_gain)).min(MAX_ECHO_GAIN);
+                        }
                     } else {
                         self.adapt_ambient(rms);
                     }
                 }
             }
         }
-        self.total_frames += 1;
+        self.total_frames = self.total_frames.saturating_add(1);
+        assert!(self.active_count <= self.window.len());
     }
 
     fn push_window(&mut self, active: bool, cap: usize) {
+        assert!(cap > 0);
         if self.window.len() == cap
             && let Some(old) = self.window.pop_front()
             && old
         {
+            assert!(self.active_count > 0);
             self.active_count -= 1;
         }
         self.window.push_back(active);
         if active {
             self.active_count += 1;
         }
+        assert!(self.window.len() <= cap);
+        assert!(self.active_count <= self.window.len());
     }
 
     fn clear_window(&mut self) {
@@ -290,27 +339,19 @@ impl Over {
     }
 
     fn seed_ambient(&mut self, rms: f32) {
-        if self.ambient_seeded {
-            self.ambient_floor = (self.ambient_floor + 0.25 * (rms - self.ambient_floor))
-                .clamp(0.0, MAX_AMBIENT_FLOOR);
-        } else {
-            self.ambient_floor = rms.min(MAX_AMBIENT_FLOOR);
-            self.ambient_seeded = true;
-        }
+        self.ambient_floor = Some(match self.ambient_floor {
+            Some(floor) => (floor + 0.25 * (rms - floor)).clamp(0.0, MAX_AMBIENT_FLOOR),
+            None => rms.clamp(0.0, MAX_AMBIENT_FLOOR),
+        });
     }
 
     fn adapt_ambient(&mut self, rms: f32) {
-        if !self.ambient_seeded {
+        let Some(floor) = self.ambient_floor else {
             self.seed_ambient(rms);
             return;
-        }
-        let rate = if rms < self.ambient_floor {
-            FLOOR_FALL
-        } else {
-            FLOOR_RISE
         };
-        self.ambient_floor =
-            (self.ambient_floor + rate * (rms - self.ambient_floor)).clamp(0.0, MAX_AMBIENT_FLOOR);
+        let rate = if rms < floor { FLOOR_FALL } else { FLOOR_RISE };
+        self.ambient_floor = Some((floor + rate * (rms - floor)).clamp(0.0, MAX_AMBIENT_FLOOR));
     }
 }
 
@@ -390,7 +431,7 @@ mod tests {
         for end in (FRAME..=mic.len()).step_by(FRAME) {
             let chunk = &mic[end - FRAME..end];
             let pb = recent_playback_rms(playback, end);
-            if over.hear(chunk, pb) {
+            if over.hear(chunk, pb).is_some() {
                 return Some(end);
             }
         }
@@ -557,22 +598,81 @@ mod tests {
         let onset = (RATE * 2.0) as usize;
         add_voice(&mut mic, 2.0, 1.5, 0.20);
 
-        let mut triggered_at = None;
+        let mut triggered = None;
         for end in (FRAME..=mic.len()).step_by(FRAME) {
             let chunk = &mic[end - FRAME..end];
             preroll.push(chunk);
-            if over.hear(chunk, recent_playback_rms(&playback, end)) {
-                triggered_at = Some(end);
+            if let Some(onset_len) = over.hear(chunk, recent_playback_rms(&playback, end)) {
+                triggered = Some((end, onset_len));
                 break;
             }
         }
-        let triggered_at = triggered_at.expect("voice triggered cut-in");
-        let kept = preroll.take_recent(over.onset_samples());
+        let (triggered_at, onset_len) = triggered.expect("voice triggered cut-in");
+        let kept = preroll.take_recent(onset_len);
         assert!(kept.len() >= triggered_at - onset);
         assert!(kept.len() <= PREROLL);
         assert_eq!(
             &kept[kept.len() - FRAME..],
             &mic[triggered_at - FRAME..triggered_at]
         );
+    }
+
+    #[test]
+    fn large_audio_chunks_do_not_clip_preroll_lead_in() {
+        let chunk_len = FRAME * 8;
+        let mut preroll = PreRoll::new(PREROLL);
+        let mut over = Over::new(Mode::EchoCancelled);
+        let playback = spoken_brief(4.0, 190.0, 0.30);
+        let mut mic = room_echo(&playback, 0.02, 50, 0.003);
+        let onset = (RATE * 2.0) as usize;
+        add_voice(&mut mic, 2.0, 1.5, 0.20);
+
+        let mut triggered = None;
+        for end in (chunk_len..=mic.len()).step_by(chunk_len) {
+            let chunk = &mic[end - chunk_len..end];
+            preroll.push(chunk);
+            if let Some(onset_len) = over.hear(chunk, recent_playback_rms(&playback, end)) {
+                triggered = Some((end, onset_len));
+                break;
+            }
+        }
+        let (chunk_end, onset_len) = triggered.expect("voice triggered cut-in");
+        let kept = preroll.take_recent(onset_len);
+        assert!(
+            kept.len() >= chunk_end - onset,
+            "kept {} samples, need at least {} to cover onset in large chunk",
+            kept.len(),
+            chunk_end - onset
+        );
+        assert_eq!(
+            &kept[kept.len() - chunk_len..],
+            &mic[chunk_end - chunk_len..chunk_end]
+        );
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_poison_detection() {
+        let playback = spoken_brief(5.0, 190.0, 0.30);
+        let mut mic = room_echo(&playback, 0.02, 50, 0.003);
+        mic[100] = f32::NAN;
+        mic[500] = f32::INFINITY;
+        mic[900] = f32::NEG_INFINITY;
+        add_voice(&mut mic, 2.0, 1.5, 0.20);
+
+        let mut over = Over::new(Mode::EchoCancelled);
+        let mut triggered = false;
+        for end in (FRAME..=mic.len()).step_by(FRAME) {
+            let chunk = &mic[end - FRAME..end];
+            let pb = if end == FRAME * 5 {
+                f32::NAN
+            } else {
+                recent_playback_rms(&playback, end)
+            };
+            if over.hear(chunk, pb).is_some() {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "detector recovers cleanly from non-finite audio");
     }
 }

@@ -12058,6 +12058,11 @@ impl App {
         }
     }
 
+    fn sync_echo(&self) {
+        self.echo
+            .set_cancel(self.hands_free.talk.on() && self.hands_free.interrupts);
+    }
+
     fn hands_free_turned(
         &mut self,
         folder: &talk::Folder,
@@ -12069,6 +12074,7 @@ impl App {
             Ok(true) => {
                 let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
                 self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
                 let said = match (voiced::VOICE, self.desktop.reads_aloud()) {
                     (Err(voiced::NoVoice), _) => format!(
                         "talk: hands-free is on, for a lune with a voice: {}",
@@ -12088,6 +12094,7 @@ impl App {
                 let _ = self.hands_free.talk.turn(false);
                 self.hands_free.ear = None;
                 self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
                 if turn == HandsTurn::Off {
                     return;
                 }
@@ -12114,7 +12121,7 @@ impl App {
             Ok(on) => {
                 self.hands_free.interrupts = on;
                 self.hands_free.looked = Some(now.steady);
-                self.echo.set_cancel(self.hands_free.talk.on() && on);
+                self.sync_echo();
                 let said = if on {
                     if voiced::ECHO_CANCELLATION {
                         "talk: interrupt reading is on: speak over a reading to stop it and \
@@ -12205,6 +12212,7 @@ impl App {
     fn hands_free_off(&mut self) {
         let _ = self.hands_free.talk.turn(false);
         self.hands_free.ear = None;
+        self.sync_echo();
         if let Ok(at) = self.sidebar.talk() {
             let root = PathBuf::from(at.as_str());
             self.queue_effect(Effect::TalkHandsFree {
@@ -12240,8 +12248,7 @@ impl App {
         } else if !holds {
             dirty |= self.hands_free.talk.turn(false);
         }
-        self.echo
-            .set_cancel(self.hands_free.talk.on() && self.hands_free.interrupts);
+        self.sync_echo();
         let reading = self.aloud_shown().is_some();
         let status = self.sidebar.talk_agent().map(|(_, status)| status);
         let talking = Talking::of(status.as_ref());

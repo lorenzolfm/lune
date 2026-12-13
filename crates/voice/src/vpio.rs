@@ -34,7 +34,10 @@ const FALLBACK_RATE: f64 = 48_000.0;
 
 const MAX_FRAMES: u32 = 4096;
 
+const MAX_FRAMES_HARD: usize = 65_536;
+
 const _: () = assert!(MAX_FRAMES >= 512);
+const _: () = assert!(MAX_FRAMES_HARD >= MAX_FRAMES as usize);
 
 pub(crate) struct PlaybackSlot {
     pub feed: Arc<Feed>,
@@ -167,14 +170,14 @@ impl Unit {
             "enable voice processing output",
         )?;
         let bypass: u32 = 0;
-        let _ = set_prop(
+        set_prop(
             self.raw,
             kAUVoiceIOProperty_BypassVoiceProcessing,
             kAudioUnitScope_Global,
             OUTPUT_BUS,
             &bypass,
             "enable echo cancellation",
-        );
+        )?;
 
         let out_hw_rate = hardware_rate(self.raw, kAudioUnitScope_Output, OUTPUT_BUS);
         let in_hw_rate = hardware_rate(self.raw, kAudioUnitScope_Input, INPUT_BUS);
@@ -182,6 +185,8 @@ impl Unit {
         let in_rate = in_hw_rate.or(out_hw_rate).unwrap_or(FALLBACK_RATE);
         self.out_rate = out_rate.round().max(1.0) as u32;
         self.in_rate = in_rate.round().max(1.0) as u32;
+        assert!((8_000..=192_000).contains(&self.out_rate));
+        assert!((8_000..=192_000).contains(&self.in_rate));
 
         let out_format = mono_f32(out_rate);
         set_prop(
@@ -202,6 +207,7 @@ impl Unit {
             "set voice processing input format",
         )?;
         let max_frames = MAX_FRAMES;
+        // Advisory: CoreAudio HAL may own slice size; input_proc enforces MAX_FRAMES_HARD.
         let _ = set_prop(
             self.raw,
             kAudioUnitProperty_MaximumFramesPerSlice,
@@ -298,7 +304,11 @@ fn set_prop<T>(
     value: &T,
     action: &str,
 ) -> Result<(), String> {
-    let size = u32::try_from(mem::size_of::<T>()).unwrap_or(u32::MAX);
+    const {
+        assert!(mem::size_of::<T>() > 0);
+        assert!(mem::size_of::<T>() <= u32::MAX as usize);
+    }
+    let size = mem::size_of::<T>() as u32;
     #[expect(unsafe_code, reason = "CoreAudio AudioUnitSetProperty FFI call")]
     let status = unsafe {
         AudioUnitSetProperty(
@@ -325,7 +335,10 @@ fn hardware_rate(unit: AudioUnit, scope: u32, element: u32) -> Option<f64> {
         mBitsPerChannel: 0,
         mReserved: 0,
     };
-    let mut size = u32::try_from(mem::size_of::<AudioStreamBasicDescription>()).unwrap_or(u32::MAX);
+    const {
+        assert!(mem::size_of::<AudioStreamBasicDescription>() <= u32::MAX as usize);
+    }
+    let mut size = mem::size_of::<AudioStreamBasicDescription>() as u32;
     #[expect(unsafe_code, reason = "CoreAudio AudioUnitGetProperty FFI call")]
     let status = unsafe {
         AudioUnitGetProperty(
@@ -345,6 +358,7 @@ fn hardware_rate(unit: AudioUnit, scope: u32, element: u32) -> Option<f64> {
 }
 
 fn mono_f32(rate: f64) -> AudioStreamBasicDescription {
+    assert!(rate.is_finite() && rate > 0.0);
     let bytes = mem::size_of::<f32>() as u32;
     AudioStreamBasicDescription {
         mSampleRate: rate,
@@ -371,7 +385,8 @@ unsafe extern "C-unwind" fn render_proc(
     in_number_frames: u32,
     io_data: *mut AudioBufferList,
 ) -> i32 {
-    if io_data.is_null() {
+    let frames = in_number_frames as usize;
+    if io_data.is_null() || frames == 0 {
         return 0;
     }
     let ctx = unsafe { in_ref_con.cast::<RenderCtx>().as_ref() };
@@ -381,12 +396,14 @@ unsafe extern "C-unwind" fn render_proc(
         }
         (*io_data).mBuffers[0]
     };
-    let frames = in_number_frames as usize;
-    let byte_len = frames.saturating_mul(mem::size_of::<f32>());
-    if buffer.mData.is_null() || (buffer.mDataByteSize as usize) < byte_len {
+    let Some(byte_len) = frames.checked_mul(mem::size_of::<f32>()) else {
+        return 0;
+    };
+    let data = buffer.mData.cast::<f32>();
+    if data.is_null() || !data.is_aligned() || (buffer.mDataByteSize as usize) < byte_len {
         return 0;
     }
-    let out = unsafe { slice::from_raw_parts_mut(buffer.mData.cast::<f32>(), frames) };
+    let out = unsafe { slice::from_raw_parts_mut(data, frames) };
     let mut sum_sq = 0.0f32;
     let output_guard = ctx
         .shared
@@ -414,11 +431,7 @@ unsafe extern "C-unwind" fn render_proc(
         out.fill(0.0);
     }
     drop(output_guard);
-    let rms = if frames > 0 {
-        (sum_sq / frames as f32).sqrt()
-    } else {
-        0.0
-    };
+    let rms = (sum_sq / frames as f32).sqrt();
     ctx.shared.meter.record_rms(rms);
     0
 }
@@ -435,15 +448,17 @@ unsafe extern "C-unwind" fn input_proc(
     in_number_frames: u32,
     _io_data: *mut AudioBufferList,
 ) -> i32 {
-    let ctx = unsafe { in_ref_con.cast::<InputCtx>().as_mut() };
     let frames = in_number_frames as usize;
-    if frames == 0 {
+    if frames == 0 || frames > MAX_FRAMES_HARD {
         return 0;
     }
+    let ctx = unsafe { in_ref_con.cast::<InputCtx>().as_mut() };
     if ctx.scratch.len() < frames {
         ctx.scratch.resize(frames, 0.0);
     }
-    let byte_len = frames.saturating_mul(mem::size_of::<f32>());
+    let Some(byte_len) = frames.checked_mul(mem::size_of::<f32>()) else {
+        return 0;
+    };
     let Ok(data_byte_size) = u32::try_from(byte_len) else {
         return 0;
     };
@@ -468,15 +483,20 @@ unsafe extern "C-unwind" fn input_proc(
     if status != 0 {
         return status;
     }
+    let rendered =
+        (buffer_list.mBuffers[0].mDataByteSize as usize / mem::size_of::<f32>()).min(frames);
+    if rendered == 0 {
+        return 0;
+    }
     let mut input_guard = ctx
         .shared
         .input
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(slot) = input_guard.as_mut() {
-        let mut batch = Vec::with_capacity(frames);
+        let mut batch = Vec::with_capacity(rendered);
         slot.down
-            .push(ctx.scratch[..frames].iter().copied(), &mut batch);
+            .push(ctx.scratch[..rendered].iter().copied(), &mut batch);
         if !batch.is_empty() {
             let _ = slot.heard.send(Ok(batch));
         }
