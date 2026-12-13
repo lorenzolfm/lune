@@ -655,11 +655,11 @@ fn mouse(code: u8, column: u16, row: u16, released: bool) -> Parsed {
         (1, true) => MouseEventKind::Drag(MouseButton::Middle),
         (2, true) => MouseEventKind::Drag(MouseButton::Right),
         (3, false) => MouseEventKind::Up(MouseButton::Left),
-        (3..=5, true) => MouseEventKind::Moved,
-        (4, false) => MouseEventKind::ScrollUp,
-        (5, false) => MouseEventKind::ScrollDown,
-        (6, false) => MouseEventKind::ScrollLeft,
-        (7, false) => MouseEventKind::ScrollRight,
+        (3, true) => MouseEventKind::Moved,
+        (4, _) => MouseEventKind::ScrollUp,
+        (5, _) => MouseEventKind::ScrollDown,
+        (6, _) => MouseEventKind::ScrollLeft,
+        (7, _) => MouseEventKind::ScrollRight,
         _ => return Parsed::Unknown,
     };
     let kind = match kind {
@@ -1091,6 +1091,22 @@ mod tests {
             (
                 b"\x1b[<65;1;1M",
                 at(MouseEventKind::ScrollDown, 0, 0, KeyModifiers::NONE),
+            ),
+            (
+                b"\x1b[<96;1;1M",
+                at(MouseEventKind::ScrollUp, 0, 0, KeyModifiers::NONE),
+            ),
+            (
+                b"\x1b[<97;1;1M",
+                at(MouseEventKind::ScrollDown, 0, 0, KeyModifiers::NONE),
+            ),
+            (
+                b"\x1b[<98;1;1M",
+                at(MouseEventKind::ScrollLeft, 0, 0, KeyModifiers::NONE),
+            ),
+            (
+                b"\x1b[<99;1;1M",
+                at(MouseEventKind::ScrollRight, 0, 0, KeyModifiers::NONE),
             ),
             (
                 b"\x1b[M !!",

@@ -49,7 +49,8 @@ use crate::review::{
     RibbonOverlay,
 };
 use crate::review_findings::{
-    self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason,
+    self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome,
+    ReviewMutation, ReviewMutationOrigin,
 };
 use crate::sidebar::colour_of;
 use crate::visual::{
@@ -2453,10 +2454,25 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn sync_review_findings(
+    pub fn review_needs_findings_sync(
+        &self,
+        dir: &Path,
+        expected_head: &lune_domain::flows::GitOid,
+        force: bool,
+    ) -> bool {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        self.layout
+            .reviews
+            .values()
+            .any(|pane| pane.needs_findings_sync(dir, expected_head, force))
+    }
+
+    #[must_use]
+    pub fn apply_review_findings_sync(
         &mut self,
         dir: &Path,
         expected_head: &lune_domain::flows::GitOid,
+        outcome: &LoadOutcome,
         force: bool,
     ) -> bool {
         assert!(
@@ -2467,7 +2483,12 @@ impl Viewed {
         assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         let mut dirty = false;
         for pane in self.layout.reviews.values_mut() {
-            dirty |= pane.sync_findings(dir, expected_head, force);
+            dirty |= pane.apply_findings_sync(
+                dir.to_path_buf(),
+                expected_head.clone(),
+                outcome.clone(),
+                force,
+            );
         }
         dirty
     }
@@ -2483,27 +2504,176 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn sync_findings_panes(&mut self, target: &FindingsSyncTarget, force: bool) -> bool {
+    pub fn set_findings_unavailable(&mut self, reason: &FindingsUnavailableReason) -> bool {
         let mut dirty = false;
         for pane in self.layout.findings.values_mut() {
-            dirty |= pane.sync(target.clone(), force);
+            dirty |= pane.set_unavailable(reason.clone());
         }
         dirty
     }
 
     #[must_use]
-    pub fn pin_findings_pane(
+    pub fn update_findings_worktree_head(
         &mut self,
-        pr: &lune_protocol::github::GitHubPullPage,
-        dir: &std::path::Path,
-        head_sha: &lune_domain::flows::GitOid,
         worktree_head: Option<&lune_domain::flows::GitOid>,
     ) -> bool {
         let mut dirty = false;
         for pane in self.layout.findings.values_mut() {
-            dirty |= pane.pin_saved(pr.clone(), dir, head_sha, worktree_head.cloned());
+            dirty |= pane.update_worktree_head(worktree_head.cloned());
         }
         dirty
+    }
+
+    #[must_use]
+    pub fn findings_pinned_refresh_source(
+        &self,
+        force: bool,
+    ) -> Option<(
+        lune_protocol::github::GitHubPullPage,
+        PathBuf,
+        lune_domain::flows::GitOid,
+    )> {
+        self.layout
+            .findings
+            .values()
+            .find_map(|pane| pane.pinned_refresh_source(force))
+    }
+
+    #[must_use]
+    pub fn all_findings_pinned(&self) -> bool {
+        !self.layout.findings.is_empty()
+            && self.layout.findings.values().all(FindingsPane::is_pinned)
+    }
+
+    #[must_use]
+    pub fn findings_needs_sync(
+        &self,
+        pr: &lune_protocol::github::GitHubPullPage,
+        exact_dir: Option<&Path>,
+        diff_head: Option<&lune_domain::flows::GitOid>,
+        force: bool,
+    ) -> bool {
+        self.layout
+            .findings
+            .values()
+            .any(|pane| pane.needs_sync(pr, exact_dir, diff_head, force))
+    }
+
+    #[must_use]
+    pub fn apply_findings_sync(
+        &mut self,
+        target: &FindingsSyncTarget,
+        outcome: Option<&LoadOutcome>,
+        force: bool,
+    ) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.apply_sync(target.clone(), outcome.cloned(), force);
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn apply_pinned_findings(
+        &mut self,
+        pr: &lune_protocol::github::GitHubPullPage,
+        worktree_head: Option<&lune_domain::flows::GitOid>,
+        outcome: &LoadOutcome,
+    ) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |= pane.apply_pinned(pr.clone(), worktree_head.cloned(), outcome.clone());
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn apply_pinned_findings_refresh(
+        &mut self,
+        dir: &Path,
+        head_sha: &lune_domain::flows::GitOid,
+        worktree_head: Option<&lune_domain::flows::GitOid>,
+        outcome: &LoadOutcome,
+    ) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.findings.values_mut() {
+            dirty |=
+                pane.apply_pinned_refresh(dir, head_sha, worktree_head.cloned(), outcome.clone());
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn apply_review_mutation_result(
+        &mut self,
+        mutation: &ReviewMutation,
+        outcome: &Result<luned::flows::review_store::UpdateOutcome, String>,
+    ) -> (bool, Option<String>) {
+        let mut dirty = false;
+        let mut notice = None;
+        let updated_report = match outcome {
+            Ok(luned::flows::review_store::UpdateOutcome::Saved { report, pr_summary }) => {
+                Some((report.clone(), pr_summary.clone()))
+            }
+            Ok(luned::flows::review_store::UpdateOutcome::Conflict {
+                latest_report,
+                latest_summary,
+            }) => Some((latest_report.clone(), latest_summary.clone())),
+            Err(_) => None,
+        };
+        match mutation.origin {
+            ReviewMutationOrigin::FindingsPane => {
+                let mut applied_primary = false;
+                for pane in self.layout.findings.values_mut() {
+                    if !applied_primary {
+                        let (pane_dirty, pane_notice) =
+                            pane.apply_mutation_result(mutation, outcome.clone());
+                        if pane_dirty || pane_notice.is_some() {
+                            dirty |= pane_dirty;
+                            notice = pane_notice;
+                            applied_primary = true;
+                            continue;
+                        }
+                    }
+                    if let Some((report, summary)) = &updated_report {
+                        dirty |=
+                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                    }
+                }
+                if let Some((report, summary)) = &updated_report {
+                    for pane in self.layout.reviews.values_mut() {
+                        dirty |=
+                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                    }
+                }
+            }
+            ReviewMutationOrigin::ReviewPane => {
+                let mut applied_primary = false;
+                for pane in self.layout.reviews.values_mut() {
+                    if !applied_primary {
+                        let (pane_dirty, pane_notice) =
+                            pane.apply_mutation_result(mutation, outcome.clone());
+                        if pane_dirty || pane_notice.is_some() {
+                            dirty |= pane_dirty;
+                            notice = pane_notice;
+                            applied_primary = true;
+                            continue;
+                        }
+                    }
+                    if let Some((report, summary)) = &updated_report {
+                        dirty |=
+                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                    }
+                }
+                if let Some((report, summary)) = &updated_report {
+                    for pane in self.layout.findings.values_mut() {
+                        dirty |=
+                            pane.apply_external_update(&mutation.dir, report, summary.as_ref());
+                    }
+                }
+            }
+        }
+        (dirty, notice)
     }
 
     #[must_use]
@@ -2546,7 +2716,7 @@ impl Viewed {
         if let Some(pane) = self.layout.findings.get_mut(&view) {
             return match pane.run_command(command) {
                 FindingsAction::None | FindingsAction::Redraw => ReviewAction::None,
-                FindingsAction::Mutated => ReviewAction::FindingsMutated,
+                FindingsAction::Mutate(mutation) => ReviewAction::MutateFindings(mutation),
                 FindingsAction::Notice(message) => ReviewAction::Notice(message),
                 FindingsAction::JumpToDiff {
                     finding_id,
@@ -2581,37 +2751,10 @@ impl Viewed {
                 },
             };
         }
-        let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
-            Some(pane) => {
-                let before = pane.findings_revision();
-                let action = pane.run_command(command);
-                let target = (pane.findings_revision() != before)
-                    .then(|| {
-                        pane.findings_target()
-                            .map(|(d, h)| (d.to_path_buf(), h.clone()))
-                    })
-                    .flatten();
-                (action, target)
-            }
-            None => (ReviewAction::None, None),
-        };
-        if let Some((dir, head_oid)) = synced_target {
-            self.sync_sibling_reviews(view, &dir, &head_oid);
-        }
-        action
-    }
-
-    fn sync_sibling_reviews(
-        &mut self,
-        source: ViewId,
-        dir: &Path,
-        head_oid: &lune_domain::flows::GitOid,
-    ) {
-        for (&id, pane) in &mut self.layout.reviews {
-            if id != source {
-                let _ = pane.sync_findings(dir, head_oid, true);
-            }
-        }
+        self.layout
+            .reviews
+            .get_mut(&view)
+            .map_or(ReviewAction::None, |pane| pane.run_command(command))
     }
 
     #[must_use]
@@ -3195,7 +3338,9 @@ impl Viewed {
             let (heeded, action) = match findings_action {
                 FindingsAction::None => (plain, ReviewAction::None),
                 FindingsAction::Redraw => (Heeded::Changed, ReviewAction::None),
-                FindingsAction::Mutated => (Heeded::Changed, ReviewAction::FindingsMutated),
+                FindingsAction::Mutate(mutation) => {
+                    (Heeded::Changed, ReviewAction::MutateFindings(mutation))
+                }
                 FindingsAction::Notice(msg) => (Heeded::Changed, ReviewAction::Notice(msg)),
                 FindingsAction::JumpToDiff {
                     finding_id,
@@ -3259,23 +3404,11 @@ impl Viewed {
                 self.ask_focus(FocusAsked::Close(closed));
                 return (plain, ReviewAction::None);
             }
-            let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
-                Some(pane) => {
-                    let before = pane.findings_revision();
-                    let action = pane.key(key);
-                    let target = (pane.findings_revision() != before)
-                        .then(|| {
-                            pane.findings_target()
-                                .map(|(d, h)| (d.to_path_buf(), h.clone()))
-                        })
-                        .flatten();
-                    (action, target)
-                }
-                None => (ReviewAction::None, None),
-            };
-            if let Some((dir, head_oid)) = synced_target {
-                self.sync_sibling_reviews(view, &dir, &head_oid);
-            }
+            let action = self
+                .layout
+                .reviews
+                .get_mut(&view)
+                .map_or(ReviewAction::None, |pane| pane.key(key));
             let heeded = if key.kind != KeyEventKind::Release || unselected {
                 Heeded::Changed
             } else {

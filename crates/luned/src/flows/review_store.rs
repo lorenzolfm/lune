@@ -289,21 +289,78 @@ pub fn latest_review_for_pull(
     state_dir: &Path,
     pr: &GitHubPullPage,
 ) -> Result<Option<SavedReview>, String> {
+    Ok(latest_loaded_review_for_pull(state_dir, pr)?.map(|(saved, _, _)| saved))
+}
+
+pub type LoadedSavedReview = (SavedReview, Box<ReviewReport>, Option<String>);
+
+pub fn latest_loaded_review_for_pull(
+    state_dir: &Path,
+    pr: &GitHubPullPage,
+) -> Result<Option<LoadedSavedReview>, String> {
     let pr_dir = pr_reviews_dir(state_dir, pr)?;
-    let mut found = Vec::new();
     let mut dirs_scanned = 0usize;
-    collect_pull_reviews(&pr_dir, pr, &mut found, &mut dirs_scanned)?;
-    sort_saved_reviews(&mut found);
-    Ok(found.into_iter().next())
+    let mut best: Option<LoadedSavedReview> = None;
+    let mut loaded_count = 0usize;
+    for (sha_name, sha_dir) in read_real_subdirs(&pr_dir, &mut dirs_scanned)? {
+        if loaded_count >= SAVED_REVIEWS_MAX {
+            break;
+        }
+        let Some(loaded) = load_pull_review(pr, &sha_name, sha_dir) else {
+            continue;
+        };
+        loaded_count += 1;
+        let is_newer = best
+            .as_ref()
+            .is_none_or(|(current, _, _)| compare_saved_reviews(&loaded.0, current).is_lt());
+        if is_newer {
+            best = Some(loaded);
+        }
+    }
+    assert!(loaded_count <= SAVED_REVIEWS_MAX);
+    assert!(dirs_scanned <= DIRS_SCANNED_MAX);
+    Ok(best)
+}
+
+fn compare_saved_reviews(left: &SavedReview, right: &SavedReview) -> std::cmp::Ordering {
+    Reverse(left.modified)
+        .cmp(&Reverse(right.modified))
+        .then_with(|| left.pr.url().cmp(right.pr.url()))
+        .then_with(|| left.head_sha.as_str().cmp(right.head_sha.as_str()))
 }
 
 fn sort_saved_reviews(reviews: &mut [SavedReview]) {
-    reviews.sort_by(|left, right| {
-        Reverse(left.modified)
-            .cmp(&Reverse(right.modified))
-            .then_with(|| left.pr.url().cmp(right.pr.url()))
-            .then_with(|| left.head_sha.as_str().cmp(right.head_sha.as_str()))
-    });
+    reviews.sort_by(compare_saved_reviews);
+}
+
+fn load_pull_review(
+    pr: &GitHubPullPage,
+    sha_name: &str,
+    sha_dir: PathBuf,
+) -> Option<LoadedSavedReview> {
+    let head_sha = GitOid::parse(sha_name).ok()?;
+    let json_path = sha_dir.join(REVIEW_JSON_FILE);
+    let modified = match fs::symlink_metadata(&json_path) {
+        Ok(meta) if meta.file_type().is_file() => meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        Ok(_) | Err(_) => return None,
+    };
+    let LoadReviewOutcome::Loaded { report, pr_summary } = load_review_dir(&sha_dir, &head_sha)
+    else {
+        return None;
+    };
+    let saved = SavedReview {
+        pr: pr.clone(),
+        head_sha,
+        dir: sha_dir,
+        mode: report.mode(),
+        summary: pr_summary
+            .clone()
+            .or_else(|| report.summary_str().map(str::to_owned)),
+        modified,
+        counts: SavedReviewCounts::of(&report),
+        stage: report.stage(),
+    };
+    Some((saved, report, pr_summary))
 }
 
 fn collect_pull_reviews(
@@ -316,30 +373,9 @@ fn collect_pull_reviews(
         if out.len() >= SAVED_REVIEWS_MAX {
             break;
         }
-        let Ok(head_sha) = GitOid::parse(&sha_name) else {
-            continue;
-        };
-        let json_path = sha_dir.join(REVIEW_JSON_FILE);
-        let modified = match fs::symlink_metadata(&json_path) {
-            Ok(meta) if meta.file_type().is_file() => {
-                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
-            }
-            Ok(_) | Err(_) => continue,
-        };
-        let LoadReviewOutcome::Loaded { report, pr_summary } = load_review_dir(&sha_dir, &head_sha)
-        else {
-            continue;
-        };
-        out.push(SavedReview {
-            pr: pr.clone(),
-            head_sha,
-            dir: sha_dir,
-            mode: report.mode(),
-            summary: pr_summary.or_else(|| report.summary_str().map(str::to_owned)),
-            modified,
-            counts: SavedReviewCounts::of(&report),
-            stage: report.stage(),
-        });
+        if let Some((saved, _, _)) = load_pull_review(pr, &sha_name, sha_dir) {
+            out.push(saved);
+        }
     }
     Ok(())
 }

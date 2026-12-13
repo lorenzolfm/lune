@@ -51,6 +51,7 @@ Type@1ms `demo="$(mktemp -d)"` Enter
 Type@1ms `[ -n "$demo" ]; [ -d "$demo" ]` Enter
 Type@1ms `demo="$(cd -- "$demo" && pwd -P)"` Enter
 Type@1ms `[[ $demo == /* ]]; [ -d "$demo" ]` Enter
+Type@1ms `shell=$$; ( (trap '' HUP INT; while kill -0 "$shell" 2>/dev/null; do sleep 0.2; done; cleanup) </dev/null >/dev/null 2>&1 & )` Enter
 Type@1ms `export HOME="$demo/home" XDG_RUNTIME_DIR="$demo/run"` Enter
 Type@1ms `mkdir -p -m 700 "$XDG_RUNTIME_DIR"` Enter
 Type@1ms `mkdir -p "$HOME/.config/fish" "$HOME/code/notes" "$HOME/code/dotfiles"` Enter
