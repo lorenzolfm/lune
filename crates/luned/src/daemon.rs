@@ -62,16 +62,18 @@ use crate::api::{
     KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
     ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListForwardsRequest,
     ListForwardsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
-    ListListeningPortsRequest, ListListeningPortsResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
-    ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
-    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
-    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
+    ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
+    ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, OpenForwardRequest,
+    OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
+    ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
+    ShowResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
+    StopOrchestratorResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
     TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
     UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
@@ -99,9 +101,9 @@ use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
-    fetches, flows, git, github, journal, keeps, log, machine, owns, pi, ports, printed, program,
-    projects, release, remote, repositories, review_watch, skills, state, tailnet, terminate,
-    topics, watch, work,
+    fetches, flows, git, github, journal, keeps, log, machine, orchestrators, owns, pi, ports,
+    printed, program, projects, release, remote, repositories, review_watch, skills, state,
+    tailnet, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -337,6 +339,7 @@ pub async fn serve(
     let (flows, flows_wake) = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
+    let orchestrators = orchestrators::start(core.clone(), layouts.clone(), projects_kept)?;
     flows
         .send(flows::Command::AttachReviewWatch(review_watch.clone()))
         .map_err(|_| io::Error::other("flows stopped before attaching review watch"))?;
@@ -392,6 +395,7 @@ pub async fn serve(
         layouts,
         flows,
         review_watch,
+        orchestrators,
         listings,
         git_refresher,
         ask_sessions,
@@ -788,6 +792,7 @@ struct Host {
     layouts: SyncSender<layouts::Command>,
     flows: SyncSender<flows::Command>,
     review_watch: SyncSender<review_watch::Command>,
+    orchestrators: SyncSender<orchestrators::Command>,
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
@@ -1738,6 +1743,89 @@ impl Daemon for Host {
         })
         .await??;
         Ok(Response::new(UnwatchReviewResponse { removed }))
+    }
+
+    async fn start_orchestrator(
+        &self,
+        request: Request<StartOrchestratorRequest>,
+    ) -> Result<Response<StartOrchestratorResponse>, Status> {
+        let StartOrchestratorRequest {
+            on,
+            target,
+            harness,
+        } = request.into_inner();
+        let parsed_target =
+            orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
+        let parsed_harness = Harness::said(harness).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .start_orchestrator(StartOrchestratorRequest {
+                    on: None,
+                    target,
+                    harness,
+                })
+                .await;
+        }
+        let orchestrators = self.orchestrators.clone();
+        let response = blocking(move || -> Result<StartOrchestratorResponse, DaemonError> {
+            let reply =
+                orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Start {
+                    target: parsed_target,
+                    harness: parsed_harness,
+                    answer,
+                })
+                .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
+            reply.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn stop_orchestrator(
+        &self,
+        request: Request<StopOrchestratorRequest>,
+    ) -> Result<Response<StopOrchestratorResponse>, Status> {
+        let StopOrchestratorRequest { on, target } = request.into_inner();
+        let parsed_target =
+            orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .stop_orchestrator(StopOrchestratorRequest { on: None, target })
+                .await;
+        }
+        let orchestrators = self.orchestrators.clone();
+        let response = blocking(move || -> Result<StopOrchestratorResponse, DaemonError> {
+            let reply = orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Stop {
+                target: parsed_target,
+                answer,
+            })
+            .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
+            reply.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn list_orchestrators(
+        &self,
+        request: Request<ListOrchestratorsRequest>,
+    ) -> Result<Response<ListOrchestratorsResponse>, Status> {
+        let ListOrchestratorsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_orchestrators(ListOrchestratorsRequest { on: None })
+                .await;
+        }
+        let orchestrators = self.orchestrators.clone();
+        let response = blocking(move || -> Result<ListOrchestratorsResponse, DaemonError> {
+            let reply = orchestrators::ask(&orchestrators, |answer| orchestrators::Command::List {
+                answer,
+            })
+            .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
+            reply.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -3848,6 +3936,7 @@ mod tests {
             let (layouts, _laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
             let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
             let bridges = Arc::default();
             let forwards = Arc::new(crate::forwards::Forwards::new(
@@ -3865,6 +3954,7 @@ mod tests {
                 layouts,
                 flows,
                 review_watch,
+                orchestrators,
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
@@ -4213,6 +4303,7 @@ mod tests {
         let (layouts, _layouts_rx) = mpsc::sync_channel(1);
         let (flows, _flows_rx) = mpsc::sync_channel(1);
         let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
+        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
         let bridges = Arc::default();
         let forwards = Arc::new(crate::forwards::Forwards::new(
             Arc::clone(&bridges),
@@ -4229,6 +4320,7 @@ mod tests {
             layouts,
             flows,
             review_watch,
+            orchestrators,
             listings: Arc::default(),
             git_refresher: crate::git::Refresher::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),

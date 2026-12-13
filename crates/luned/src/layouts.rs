@@ -15,7 +15,7 @@ use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
 use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
     Ask, Change, CloneTarget, CloseTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name,
-    Placed, ReviveWorktree, Subfolder,
+    Placed, ReviveWorktree, Role, Spot, Subfolder,
 };
 use lune_domain::projects::{Holds, ProjectName, Tab, WorktreeRef};
 use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
@@ -226,6 +226,11 @@ pub enum Command {
     },
     RunningTerminals {
         answer: oneshot::Sender<Vec<RunningTerminal>>,
+    },
+    OpenOrchestrator {
+        target: crate::orchestrators::Target,
+        harness: Harness,
+        answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
 }
 
@@ -1033,11 +1038,36 @@ struct Opening {
     inner: Size,
 }
 
+enum OrchestratorOutcome {
+    Ready(crate::orchestrators::OpenedOrchestrator),
+    Opening {
+        pending: Pending<MakeCall, Opening>,
+        opened: crate::orchestrators::OpenedOrchestrator,
+    },
+}
+
+enum MainWorktree {
+    Open(WorktreeId),
+    Unopened(Dir),
+}
+
+fn default_branch_subfolder(project_dir: &Dir) -> Option<String> {
+    let head_path = Path::new(project_dir.as_str()).join(BARE).join("HEAD");
+    let text = std::fs::read_to_string(head_path).ok()?;
+    let trimmed = text.trim();
+    let branch = trimmed.strip_prefix("ref: refs/heads/")?;
+    (!branch.is_empty()).then(|| branch.to_owned())
+}
+
 enum Opener {
     Client(ClientId),
     Flow {
         replaces: Option<ViewId>,
         answer: oneshot::Sender<Result<ViewId, String>>,
+    },
+    Orchestrator {
+        opened: crate::orchestrators::OpenedOrchestrator,
+        answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
     Change(ChangeOpens, Answering),
 }
@@ -1603,6 +1633,22 @@ impl Layouts {
             Command::RunningTerminals { answer } => {
                 let _ = answer.send(self.running_terminals());
             }
+            Command::OpenOrchestrator {
+                target,
+                harness,
+                answer,
+            } => match self.open_orchestrator(target, harness) {
+                Ok(OrchestratorOutcome::Ready(opened)) => {
+                    let _ = answer.send(Ok(opened));
+                }
+                Ok(OrchestratorOutcome::Opening { pending, opened }) => {
+                    let opener = Opener::Orchestrator { opened, answer };
+                    self.awaits_made(pending.call, OnMade::Open(pending.then, opener));
+                }
+                Err(why) => {
+                    let _ = answer.send(Err(why));
+                }
+            },
             Command::Rooted { root, listed } => {
                 let rooted = Change::Rooted {
                     root: root.clone(),
@@ -1889,6 +1935,9 @@ impl Layouts {
             }
             Opener::Flow { replaces, answer } => {
                 self.replace(replaces, made.map(|()| view), answer);
+            }
+            Opener::Orchestrator { opened, answer } => {
+                let _ = answer.send(made.map(|()| opened));
             }
             Opener::Change(ChangeOpens::Found(worktree), answer) => {
                 let said = match made {
@@ -3072,6 +3121,335 @@ impl Layouts {
             env,
         };
         self.spawned_runs(terminal, &cwd, runs, inner)
+    }
+
+    fn is_orchestrator_live(&self, terminal: TerminalViewId) -> bool {
+        let view = terminal.view();
+        if !self.looked
+            || self.sleep_store.contains(view)
+            || self.awaiting.makes(terminal)
+            || self.awaiting.sleeps(terminal)
+            || self.restore_round.contains(&terminal)
+        {
+            return true;
+        }
+        match self.known.get(&terminal) {
+            Some(known) => self
+                .listed
+                .get(&known.key)
+                .is_none_or(|listed| matches!(listed.is, Is::Running { .. })),
+            None => false,
+        }
+    }
+
+    fn open_orchestrator(
+        &mut self,
+        target: crate::orchestrators::Target,
+        harness: Harness,
+    ) -> Result<OrchestratorOutcome, String> {
+        let argv = Argv::bare(harness);
+        match target {
+            crate::orchestrators::Target::Main => self.open_main_orchestrator(&argv),
+            crate::orchestrators::Target::Project(name) => {
+                self.open_project_orchestrator(&name, &argv)
+            }
+        }
+    }
+
+    fn open_main_orchestrator(&mut self, argv: &Argv) -> Result<OrchestratorOutcome, String> {
+        let role = Role::MainOrchestrator;
+        let existing = self.kept()?.main_orchestrator().map(|(project, wt, term)| {
+            (
+                project.id(),
+                project.name().as_str().to_owned(),
+                wt,
+                term.id(),
+            )
+        });
+        let mut replaced = None;
+        if let Some((project, project_name, worktree, terminal)) = existing {
+            let view = terminal.view();
+            if self.is_orchestrator_live(terminal) {
+                let _ = self.focus_view(view);
+                self.wake_focused_view(view);
+                return Ok(OrchestratorOutcome::Ready(
+                    crate::orchestrators::OpenedOrchestrator {
+                        project,
+                        project_name,
+                        worktree,
+                        view,
+                        role,
+                        created: false,
+                        replaced: None,
+                    },
+                ));
+            }
+            self.changed(Change::SetRole {
+                terminal: view,
+                role: None,
+            })?;
+            self.close_flow_view(view, Asker::Flow);
+            replaced = Some(view);
+        }
+        let dir = crate::orchestrators::config::main_folder()?;
+        let (project, project_name, worktree) = if let Some(held) = self.kept()?.project_at(&dir) {
+            let worktree = held
+                .worktrees()
+                .next()
+                .ok_or_else(|| format!("project {} has no worktree", held.name()))?
+                .id();
+            (held.id(), held.name().as_str().to_owned(), worktree)
+        } else {
+            let name = ProjectName::parse(crate::orchestrators::config::MAIN_STATE_FOLDER)?;
+            let spot = Spot::in_folder(dir.clone(), None);
+            let made = self
+                .store
+                .change(Change::AddProject {
+                    spot,
+                    name: Some(name),
+                })
+                .map_err(Failed::said)?;
+            let Some(Made::Project(project)) = made else {
+                return Err("adding the main orchestrator folder returned no project".to_owned());
+            };
+            let projects = self.kept()?;
+            let held = projects
+                .project_of(project)
+                .ok_or_else(|| format!("no project has the id {project}"))?;
+            let worktree = held
+                .worktrees()
+                .next()
+                .ok_or_else(|| format!("project {} has no worktree", held.name()))?
+                .id();
+            (project, held.name().as_str().to_owned(), worktree)
+        };
+        self.open_orchestrator_in_worktree(project, project_name, worktree, role, argv, replaced)
+    }
+
+    fn open_project_orchestrator(
+        &mut self,
+        name: &str,
+        argv: &Argv,
+    ) -> Result<OrchestratorOutcome, String> {
+        let role = Role::ProjectOrchestrator;
+        let (project_id, project_name) = {
+            let projects = self.kept()?;
+            let held = projects
+                .project_named(name)
+                .or_else(|| {
+                    let dir = crate::projects::found(name).ok()?;
+                    projects.project_at(&dir)
+                })
+                .ok_or_else(|| format!("no project named {name:?} in lune"))?;
+            (held.id(), held.name().as_str().to_owned())
+        };
+        let existing = self
+            .kept()?
+            .orchestrator_in(project_id)
+            .map(|(wt, term)| (wt, term.id()));
+        let mut replaced = None;
+        if let Some((worktree, terminal)) = existing {
+            let view = terminal.view();
+            if self.is_orchestrator_live(terminal) {
+                let _ = self.focus_view(view);
+                self.wake_focused_view(view);
+                return Ok(OrchestratorOutcome::Ready(
+                    crate::orchestrators::OpenedOrchestrator {
+                        project: project_id,
+                        project_name,
+                        worktree,
+                        view,
+                        role,
+                        created: false,
+                        replaced: None,
+                    },
+                ));
+            }
+            self.changed(Change::SetRole {
+                terminal: view,
+                role: None,
+            })?;
+            self.close_flow_view(view, Asker::Flow);
+            replaced = Some(view);
+        }
+        match self.resolve_main_worktree(project_id)? {
+            MainWorktree::Open(worktree) => self.open_orchestrator_in_worktree(
+                project_id,
+                project_name,
+                worktree,
+                role,
+                argv,
+                replaced,
+            ),
+            MainWorktree::Unopened(folder) => self.open_orchestrator_in_new_worktree(
+                project_id,
+                project_name,
+                &folder,
+                role,
+                argv,
+                replaced,
+            ),
+        }
+    }
+
+    fn resolve_main_worktree(&self, project_id: ProjectId) -> Result<MainWorktree, String> {
+        let projects = self.kept()?;
+        let project = projects
+            .project_of(project_id)
+            .ok_or_else(|| format!("no project has the id {project_id}"))?;
+        match project.holds() {
+            Holds::Folder(own) => Ok(MainWorktree::Open(own.id())),
+            Holds::Clone(rows) => {
+                let mut candidates = vec!["main".to_owned()];
+                if let Some(branch) = default_branch_subfolder(project.dir())
+                    && branch != "main"
+                {
+                    candidates.push(branch);
+                }
+                for candidate in &candidates {
+                    if let Some((_, wt)) = rows.iter().find(|(sub, _)| sub.as_str() == candidate) {
+                        return Ok(MainWorktree::Open(wt.id()));
+                    }
+                }
+                for candidate in &candidates {
+                    if let Ok(sub) = Subfolder::parse(candidate)
+                        && let Ok(folder) = project.dir().try_at(&sub)
+                        && Path::new(folder.as_str()).is_dir()
+                    {
+                        return Ok(MainWorktree::Unopened(folder));
+                    }
+                }
+                Err(format!("project {} has no main worktree", project.name()))
+            }
+        }
+    }
+
+    fn open_orchestrator_in_worktree(
+        &mut self,
+        project: ProjectId,
+        project_name: String,
+        worktree: WorktreeId,
+        role: Role,
+        argv: &Argv,
+        replaced: Option<ViewId>,
+    ) -> Result<OrchestratorOutcome, String> {
+        let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
+        let projects = self.kept()?;
+        let (held_project, found) = projects
+            .find(worktree)
+            .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
+        let shown = self
+            .clients
+            .values()
+            .filter(|it| it.showing_worktree(worktree));
+        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let view = terminal.view();
+        let (placed, inner) = if found.layout().is_empty() {
+            (Placed::Alone, size)
+        } else {
+            placement(found.layout(), None, BesideLaid::Tab, view, size)?
+        };
+        let folder = held_project
+            .folder(worktree)
+            .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
+        let cwd = folder.clone();
+        let label = Name::parse("orchestrator")?;
+        let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs())
+            .named(Some(label))
+            .roled(Some(role));
+        self.changed(Change::Open {
+            worktree,
+            view: View::Terminal(made),
+            placed,
+            size,
+        })?;
+        self.focus_on(None, view);
+        let runs = RunsOwned::Command {
+            program: argv.program().to_owned(),
+            args: argv.args().to_vec(),
+            env: MuxEnv::default(),
+        };
+        let pending = self.spawned_runs(terminal, &cwd, runs, inner)?;
+        Ok(OrchestratorOutcome::Opening {
+            pending,
+            opened: crate::orchestrators::OpenedOrchestrator {
+                project,
+                project_name,
+                worktree,
+                view,
+                role,
+                created: true,
+                replaced,
+            },
+        })
+    }
+
+    fn open_orchestrator_in_new_worktree(
+        &mut self,
+        project: ProjectId,
+        project_name: String,
+        folder: &Dir,
+        role: Role,
+        argv: &Argv,
+        replaced: Option<ViewId>,
+    ) -> Result<OrchestratorOutcome, String> {
+        let spot = crate::projects::spot(folder.as_str())?;
+        let made = self
+            .store
+            .change(Change::AddWorktree {
+                project,
+                spot,
+                name: None,
+                opens: Opens::Command(argv.clone()),
+            })
+            .map_err(Failed::said)?;
+        let Some(Made::Worktree(worktree)) = made else {
+            return Err(format!("could not open main worktree {folder}"));
+        };
+        let (terminal, cwd, inner) = {
+            let projects = self.kept()?;
+            let (held_project, found) = projects
+                .find(worktree)
+                .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
+            let first = found
+                .layout()
+                .terminals()
+                .next()
+                .ok_or_else(|| format!("main worktree {folder} opened no terminal"))?;
+            let cwd = held_project
+                .folder(worktree)
+                .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
+            (first.id(), cwd, UNSHOWN_SIZE)
+        };
+        let view = terminal.view();
+        self.changed(Change::SetRole {
+            terminal: view,
+            role: Some(role),
+        })?;
+        let label = Name::parse("orchestrator")?;
+        self.changed(Change::RenameTerminal {
+            terminal: view,
+            to: Some(label),
+        })?;
+        self.focus_on(None, view);
+        let runs = RunsOwned::Command {
+            program: argv.program().to_owned(),
+            args: argv.args().to_vec(),
+            env: MuxEnv::default(),
+        };
+        let pending = self.spawned_runs(terminal, &cwd, runs, inner)?;
+        Ok(OrchestratorOutcome::Opening {
+            pending,
+            opened: crate::orchestrators::OpenedOrchestrator {
+                project,
+                project_name,
+                worktree,
+                view,
+                role,
+                created: true,
+                replaced,
+            },
+        })
     }
 
     fn running_terminals(&self) -> Vec<RunningTerminal> {
@@ -5587,6 +5965,8 @@ impl Layouts {
                 Some(sleep::SleepBlocker::HostTerminal)
             } else if facts.flow_views.contains(&terminal.view()) {
                 Some(sleep::SleepBlocker::FlowOwned)
+            } else if facts.orchestrator_views.contains(&terminal.view()) {
+                Some(sleep::SleepBlocker::Orchestrator)
             } else if !can_resume {
                 Some(sleep::SleepBlocker::NotResumable)
             } else if !in_foreground {

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 
 use crate::api::{WaitingResponse, answer_request, waiting_response};
@@ -194,6 +195,84 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
             entered_at(key, &menu, index, style)
         }
     }
+}
+
+const DELIVER_TRIES_MAX: u32 = 8;
+
+const DELIVER_PAUSE: Duration = Duration::from_millis(250);
+
+const _: () = assert!(DELIVER_TRIES_MAX > 0);
+
+pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<(), Unanswered> {
+    if text.trim().is_empty() {
+        return Err(Unanswered::Refused("the prompt is blank".to_owned()));
+    }
+    if text.len() > ANSWER_BYTES_MAX {
+        return Err(Unanswered::Refused(format!(
+            "the prompt is over {ANSWER_BYTES_MAX} bytes"
+        )));
+    }
+    for _ in 0..DELIVER_TRIES_MAX {
+        match harness {
+            Harness::ClaudeCode => {
+                let runs = Runs::Claude { transcript: None };
+                let waited = waiting(key, &runs)?;
+                match waited.asks {
+                    Some(waiting_response::Asks::Words(())) => {}
+                    Some(waiting_response::Asks::Menu(_)) => {
+                        return Err(Unanswered::Refused(
+                            "terminal shows a menu instead of its input box".to_owned(),
+                        ));
+                    }
+                    Some(waiting_response::Asks::Unread(why)) => {
+                        return Err(Unanswered::Refused(why));
+                    }
+                    None => {
+                        return Err(Unanswered::Refused(
+                            "luned read nothing from the terminal screen".to_owned(),
+                        ));
+                    }
+                }
+                let answer_req = Answer {
+                    shown: Shown::of(waited.shown),
+                    asked: Asked::Text(text.to_owned()),
+                };
+                match answer(key, &runs, answer_req) {
+                    Ok(()) => return Ok(()),
+                    Err(Unanswered::Changed) => thread::sleep(DELIVER_PAUSE),
+                    Err(other) => return Err(other),
+                }
+            }
+            Harness::Pi | Harness::Antigravity | Harness::Codex => {
+                let looked = Terminals.looked(key)?;
+                let pasted = pressed::Event::Paste(mux::Paste {
+                    text: text.to_owned(),
+                });
+                match press(key, looked.shown, vec![pasted]) {
+                    Ok(()) => return enter_after_raw_paste(key),
+                    Err(Unanswered::Changed) => thread::sleep(DELIVER_PAUSE),
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+    }
+    Err(Unanswered::Changed)
+}
+
+fn enter_after_raw_paste(key: TerminalKey) -> Result<(), Unanswered> {
+    thread::sleep(PASTE_SETTLE);
+    for _ in 0..MOVED_LOOKS_MAX {
+        let looked = Terminals.looked(key)?;
+        match Terminals.pressed(key, looked.shown, vec![named_key(Named::Enter)])? {
+            Pressed::Done => return Ok(()),
+            Pressed::Changed => thread::sleep(MOVED_LOOK),
+        }
+    }
+    Err(Unanswered::LeftUnsent(
+        "the words were pasted and left unsent: the screen changed each time Enter was to be \
+         pressed"
+            .to_owned(),
+    ))
 }
 
 fn press(key: TerminalKey, shown: Shown, events: Vec<pressed::Event>) -> Result<(), Unanswered> {

@@ -37,6 +37,10 @@ static STARTED: OnceLock<Journal> = OnceLock::new();
 
 static PLACES: RwLock<BTreeMap<Dir, String>> = RwLock::new(BTreeMap::new());
 
+type Subscriber = Box<dyn Fn(&Noted) + Send + Sync>;
+
+static SUBSCRIBER: RwLock<Option<Subscriber>> = RwLock::new(None);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -327,20 +331,28 @@ pub fn start(machine: MachineId) -> Result<(), String> {
     Ok(())
 }
 
+pub fn subscribe(on_note: impl Fn(&Noted) + Send + Sync + 'static) {
+    *SUBSCRIBER.write().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(on_note));
+}
+
 pub fn note(noted: Noted) {
     note_at(noted, SystemTime::now());
 }
 
 pub fn note_at(noted: Noted, at: SystemTime) {
-    let Some(journal) = STARTED.get() else {
-        return;
-    };
     let noted = {
         let places = PLACES.read().unwrap_or_else(PoisonError::into_inner);
         noted.placed(&places)
     };
-    if let Err(error) = journal.write(noted, at) {
+    let notified = noted.clone();
+    if let Some(journal) = STARTED.get()
+        && let Err(error) = journal.write(noted, at)
+    {
         log::say(&format!("{NAME} is not written: {error}"));
+    }
+    let subscriber = SUBSCRIBER.read().unwrap_or_else(PoisonError::into_inner);
+    if let Some(on_note) = subscriber.as_ref() {
+        on_note(&notified);
     }
 }
 
