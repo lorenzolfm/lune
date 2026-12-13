@@ -72,6 +72,7 @@ use crate::brief::{self, Asking, BriefId, Briefing, ReadAloud, Written};
 use crate::browser::Browser;
 use crate::cadence::Cadence;
 use crate::checks;
+use crate::clipboard;
 use crate::clock::Moment;
 use crate::close::Act;
 use crate::copied::{self, Clip, Copies, Excerpt};
@@ -2299,6 +2300,7 @@ impl TerminalWrite {
 #[derive(Debug)]
 enum Effect {
     WriteTerminal(TerminalWrite),
+    CopyClipboard(String),
     Pull {
         menu: MenuId,
         asking: pull::Asking,
@@ -3287,6 +3289,20 @@ impl Runner {
             Effect::WriteTerminal(write) => {
                 terminal.write_all(write.as_bytes())?;
                 terminal.flush()?;
+            }
+            Effect::CopyClipboard(text) => {
+                if !desktop::elsewhere() {
+                    match jobs::try_slot() {
+                        Ok(slot) => {
+                            self.keep_change(slot.run(move || {
+                                clipboard::copy(&text);
+                            }));
+                        }
+                        Err(busy) => {
+                            log::say(&format!("clipboard: skipped native copy: {busy}"));
+                        }
+                    }
+                }
             }
             Effect::Pull { menu, asking } => {
                 let luned = match self.luned() {
@@ -5203,7 +5219,7 @@ impl App {
 
     fn refuse_effect(&mut self, effect: Effect, why: String, now: Moment) {
         match effect {
-            Effect::WriteTerminal(_) | Effect::RaiseWindow(_) => {
+            Effect::WriteTerminal(_) | Effect::CopyClipboard(_) | Effect::RaiseWindow(_) => {
                 log::say(&format!("lune dropped a queued effect: {why}"));
             }
             Effect::ReadAlert(due) => {
@@ -8909,7 +8925,7 @@ impl App {
             log::say("lune refused an effect because pending effects are at EFFECTS_MAX");
             return false;
         }
-        let (bytes, copied) = self.copies.prepare(clip);
+        let (bytes, text, copied) = self.copies.prepare(clip);
         let pushed = self
             .effects
             .try_push(Effect::WriteTerminal(TerminalWrite::Osc52(bytes)));
@@ -8917,6 +8933,7 @@ impl App {
             pushed.is_ok(),
             "checked effects room accepts the clip write"
         );
+        self.queue_effect(Effect::CopyClipboard(text));
         if let Some(copied) = copied {
             self.sidebar.copied(&copied);
             return true;
@@ -18471,6 +18488,18 @@ mod tests {
         assert!(
             written[0].starts_with(b"\x1b]52;c;"),
             "copy emits OSC 52 bytes"
+        );
+        let copied_native: Vec<&str> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::CopyClipboard(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            copied_native,
+            vec!["headless copy"],
+            "copy also emits a native clipboard effect: {effects:?}"
         );
         assert_eq!(app.copies.excerpt(), Some("headless copy"));
 

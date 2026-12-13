@@ -1,12 +1,15 @@
-use std::io::ErrorKind;
-use std::process::Command;
-use std::time::Duration;
+use std::io::{ErrorKind, Write as _};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use luned::images::{self, Png, Refused};
 use luned::log;
 use luned::program::{self, Ran};
 
 const READ: Duration = Duration::from_secs(10);
+const WRITE: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(5);
 
 const PRINTED_MAX: u64 = 2 * images::BYTES_MAX + 32;
 
@@ -39,6 +42,37 @@ const XCLIP: Tool = Tool {
     args: &["-selection", "clipboard", "-t", "image/png", "-o"],
     says: Says::Bytes,
 };
+
+struct WriteTool<'a> {
+    program: &'a str,
+    args: &'a [&'a str],
+}
+
+const PBCOPY: WriteTool<'static> = WriteTool {
+    program: "pbcopy",
+    args: &[],
+};
+
+const WL_COPY: WriteTool<'static> = WriteTool {
+    program: "wl-copy",
+    args: &[],
+};
+
+const XCLIP_WRITE: WriteTool<'static> = WriteTool {
+    program: "xclip",
+    args: &["-selection", "clipboard"],
+};
+
+const XSEL: WriteTool<'static> = WriteTool {
+    program: "xsel",
+    args: &["--clipboard", "--input"],
+};
+
+enum Write {
+    Absent,
+    Failed,
+    Copied,
+}
 
 enum Read {
     Absent,
@@ -90,6 +124,96 @@ impl Tool {
             Some(Err(Refused::NotPng)) | None => Read::Nothing,
         }
     }
+}
+
+impl WriteTool<'_> {
+    fn write(&self, text: &str, timeout: Duration) -> Write {
+        let mut child = match Command::new(self.program)
+            .args(self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Write::Absent,
+            Err(error) => {
+                log::say(&format!("clipboard: {}: {error}", self.program));
+                return Write::Failed;
+            }
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Write::Failed;
+        };
+        let bytes = text.as_bytes().to_vec();
+        if let Err(error) = thread::Builder::new().spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            log::say(&format!("clipboard: {}: {error}", self.program));
+            return Write::Failed;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Write::Copied,
+                Ok(Some(status)) => {
+                    log::say(&format!("clipboard: {} exited with {status}", self.program));
+                    return Write::Failed;
+                }
+                Ok(None) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        log::say(&format!(
+                            "clipboard: {} did not answer in {}s",
+                            self.program,
+                            timeout.as_secs()
+                        ));
+                        return Write::Failed;
+                    }
+                    thread::sleep(left.min(POLL));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    log::say(&format!("clipboard: {}: {error}", self.program));
+                    return Write::Failed;
+                }
+            }
+        }
+    }
+}
+
+pub fn copy(text: &str) {
+    let tools: &[WriteTool<'static>] = if cfg!(target_os = "macos") {
+        &[PBCOPY]
+    } else {
+        &[WL_COPY, XCLIP_WRITE, XSEL]
+    };
+    copy_by(tools, text, WRITE);
+}
+
+fn copy_by(tools: &[WriteTool<'_>], text: &str, timeout: Duration) -> bool {
+    let mut absent = Vec::new();
+    for tool in tools {
+        match tool.write(text, timeout) {
+            Write::Absent => absent.push(tool.program),
+            Write::Failed => {}
+            Write::Copied => return true,
+        }
+    }
+    if absent.len() == tools.len() && !absent.is_empty() {
+        log::say(&format!(
+            "clipboard: none of {} is on the PATH",
+            absent.join(", ")
+        ));
+    }
+    false
 }
 
 pub fn image() -> Result<Option<Png>, String> {
@@ -233,6 +357,102 @@ mod tests {
         assert_eq!(
             refused.as_deref(),
             Some("the image on the clipboard is over 64 MiB")
+        );
+    }
+
+    #[test]
+    fn the_first_copy_tool_that_succeeds_receives_the_utf8_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("first.txt");
+        let second_path = dir.path().join("second.txt");
+        let first_arg = first_path.to_str().unwrap();
+        let second_arg = second_path.to_str().unwrap();
+
+        let absent = WriteTool {
+            program: "lune-no-such-copy-tool",
+            args: &[],
+        };
+        let fails = WriteTool {
+            program: "sh",
+            args: &["-c", "exit 1"],
+        };
+        let first_args = ["-c", r#"cat > "$1""#, "sh", first_arg];
+        let second_args = ["-c", r#"cat > "$1""#, "sh", second_arg];
+        let good = WriteTool {
+            program: "sh",
+            args: &first_args,
+        };
+        let second = WriteTool {
+            program: "sh",
+            args: &second_args,
+        };
+
+        let payload = "hello world\n日本語のテキスト — \"quoted\"\n";
+        assert!(copy_by(&[absent, fails, good, second], payload, WRITE));
+        assert_eq!(std::fs::read_to_string(&first_path).unwrap(), payload);
+        assert!(
+            !second_path.exists(),
+            "copy stops after the first succeeding tool"
+        );
+    }
+
+    #[test]
+    fn copy_returns_false_when_all_tools_are_missing_or_fail() {
+        let absent = WriteTool {
+            program: "lune-no-such-copy-tool",
+            args: &[],
+        };
+        assert!(!copy_by(&[absent], "text", WRITE));
+
+        let fails_one = WriteTool {
+            program: "sh",
+            args: &["-c", "exit 1"],
+        };
+        let fails_two = WriteTool {
+            program: "sh",
+            args: &["-c", "exit 2"],
+        };
+        assert!(!copy_by(&[fails_one, fails_two], "text", WRITE));
+    }
+
+    #[test]
+    fn copy_does_not_hang_when_a_tool_forks_a_background_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("daemon.txt");
+        let out_arg = out_path.to_str().unwrap();
+        let daemon_args = ["-c", r#"cat > "$1"; (sleep 30) & exit 0"#, "sh", out_arg];
+        let daemon = WriteTool {
+            program: "sh",
+            args: &daemon_args,
+        };
+
+        let started = Instant::now();
+        assert!(copy_by(&[daemon], "forked clipboard text", WRITE));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "detached stdout/stderr lets a forking clipboard daemon return immediately"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out_path).unwrap(),
+            "forked clipboard text"
+        );
+    }
+
+    #[test]
+    fn copy_kills_a_stuck_tool_after_timeout() {
+        let stuck = WriteTool {
+            program: "sh",
+            args: &["-c", "sleep 10"],
+        };
+        let started = Instant::now();
+        assert!(!copy_by(
+            &[stuck],
+            "timeout text",
+            Duration::from_millis(100)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stuck clipboard tool is killed promptly at timeout"
         );
     }
 }
