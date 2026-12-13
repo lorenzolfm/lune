@@ -2612,6 +2612,17 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
     hosts(&here, "far\n");
     let _here = start(here.vars()).unwrap();
     reached(&here, "far", |_| true);
+    const LOOKING: &str = "looking for a clone of o/n";
+    const ASKING: &str = "asking GitHub what #7 is";
+    let unlooked = scratch.join("unlooked");
+    fs::write(&unlooked, "").unwrap();
+    let main = clone.join("main").display().to_string();
+    let zoxide = format!(
+        "while [ -f '{}' ]; do sleep 0.05; done\necho '{main}'\n",
+        unlooked.display()
+    );
+    script(&far.bin().join("zoxide"), &zoxide);
+    far.gh.hang_issue(7);
 
     let folder = folder_in(here.runtime.path()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2619,16 +2630,26 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
         .build()
         .unwrap();
     let mut told: Vec<Progress> = Vec::new();
+    let mut unasked = true;
+    let mut heard = |now: Progress| {
+        let says = |said: &str| now.now().iter().any(|it| it.as_str() == said);
+        if says(LOOKING) && unlooked.exists() {
+            fs::remove_file(&unlooked).unwrap();
+        }
+        if says(ASKING) && unasked {
+            unasked = false;
+            far.gh.answer_issue(7);
+        }
+        told.push(now);
+    };
     let ready = runtime.block_on(async {
         let luned::Reached::Matched(daemon) = luned::reach(&folder).await.unwrap() else {
             panic!("the own build did not match");
         };
         let issue = Link::parse("https://github.com/o/n/issues/7").unwrap();
         let pasted = Pasted::new(Work::Link(issue), Vec::new());
-        let far = Some(&"far".parse().unwrap());
-        pasted
-            .ready_through(&daemon, far, PATIENT, |now| told.push(now))
-            .await
+        let on = Some(&"far".parse().unwrap());
+        pasted.ready_through(&daemon, on, PATIENT, &mut heard).await
     });
     let ready = ready.unwrap();
     assert_eq!(ready.at, At::Unopened);
@@ -2637,15 +2658,22 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
         told.iter()
             .position(|it| it.now().iter().any(|it| it.as_str() == said))
     };
-    let looking = begun("looking for a clone of o/n").expect("it looked for the clone");
-    let asking = begun("asking GitHub what #7 is").expect("it asked GitHub");
-    let making = begun("making the worktree").expect("it made the worktree");
-    assert!(looking < asking && asking < making, "{told:?}");
-    let branched = told
-        .iter()
-        .flat_map(Progress::now)
-        .any(|said| said.starts_with("making the branch issue-7 from "));
-    assert!(branched, "{told:?}");
+    let looking = begun(LOOKING).expect("it looked for the clone");
+    let asking = begun(ASKING).expect("it asked GitHub");
+    assert!(looking < asking, "{told:?}");
+    let branching = told.iter().position(|it| {
+        it.now()
+            .iter()
+            .any(|said| said.starts_with("making the branch issue-7 from "))
+    });
+    let later: Vec<usize> = [branching, begun("making the worktree")]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        later.iter().all(|at| asking < *at) && later.is_sorted(),
+        "{told:?}"
+    );
     assert_eq!(
         told.last(),
         Some(&Progress::default()),
