@@ -5125,6 +5125,17 @@ enum Cause {
     Forced,
 }
 
+impl Cause {
+    fn then(self, now: Cause) -> Cause {
+        match (self, now) {
+            (_, Cause::Forced) => Cause::Forced,
+            (Cause::Moved(None), Cause::Heard) => Cause::Moved(Some(Why::Heard)),
+            (Cause::Moved(None), Cause::Moved(why)) => Cause::Moved(why),
+            (was, Cause::Heard | Cause::Moved(_)) => was,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
     Swept,
@@ -5167,7 +5178,7 @@ impl Asked {
                 cause: was,
                 since: was_since,
             } => Next::After {
-                cause: if cause == Cause::Forced { cause } else { was },
+                cause: was.then(cause),
                 since: was_since.max(since),
             },
         };
@@ -7194,6 +7205,33 @@ mod tests {
         let overflow = NonEmptyPathBuf::new(PathBuf::from("/repo/dir-overflow")).unwrap();
         dirs.record(&overflow);
         assert!(matches!(dirs, Dirs::All));
+    }
+
+    #[test]
+    fn a_change_heard_after_a_first_ask_that_moved_is_said_to_be_heard() {
+        let landed = std::time::Instant::now();
+        let first_ask_landed = || {
+            let mut was = super::Asked::new();
+            was.fly(super::FlightId(0));
+            was.flight = None;
+            was.last = Some(super::Last {
+                ended: landed,
+                took: Duration::from_millis(1),
+                trouble: None,
+            });
+            was.rerun(super::Cause::Moved(None), landed);
+            assert_eq!(was.why(), None);
+            was
+        };
+
+        let mut heard = first_ask_landed();
+        heard.rerun(super::Cause::Heard, landed);
+        assert_eq!(heard.why(), Some(super::Why::Heard));
+
+        let mut forced = first_ask_landed();
+        forced.rerun(super::Cause::Heard, landed);
+        forced.rerun(super::Cause::Forced, landed);
+        assert_eq!(forced.why(), None);
     }
 
     #[test]
