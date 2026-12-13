@@ -21439,7 +21439,7 @@ mod tests {
         );
         sidebar.keys_clicked(Keyed::Legend, &char(' '), moment(160_000));
         sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
-        let clicked = clicks(&mut sidebar, 11);
+        let clicked = clicks(&mut sidebar, 9);
         let menu: Vec<(&str, Option<Hit>)> = clicked
             .iter()
             .map(|(text, hit)| (text.as_str(), hit.clone()))
@@ -21449,6 +21449,8 @@ mod tests {
             [
                 ("─ Terminal ──────── lune/main ─", None),
                 (" s  Split", Some(on_menu(KeyCode::Char('s')))),
+                (" v  Split right", Some(on_menu(KeyCode::Char('v')))),
+                (" x  Split down", Some(on_menu(KeyCode::Char('x')))),
                 (" t  Tab", Some(on_menu(KeyCode::Char('t')))),
                 (" d  Close", Some(on_menu(KeyCode::Char('d')))),
                 (" r  Rename…", Some(on_menu(KeyCode::Char('r')))),
@@ -21639,7 +21641,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 250);
+        let every = screen(&mut sidebar, true, 56, 280);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -23307,7 +23309,7 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(view_of("s", 10, 1)));
         type_in(&mut sidebar, " t");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 14, moment(160_000));
-        assert_eq!(lines[5], "─ Terminal ──────── lune/main ─", "{lines:?}");
+        assert_eq!(lines[3], "─ Terminal ──────── lune/main ─", "{lines:?}");
         let (project, beside) = (listed("s", 10).project(), view_key(10, 1));
         let opens = Opens::Shell;
         let view = Asked::Open {
@@ -28454,7 +28456,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..200 {
+        for _ in 0..260 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         assert_eq!(sidebar.key(&char('k'), now), Asked::Nothing);
@@ -28570,7 +28572,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..200 {
+        for _ in 0..300 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         let note = "a long error note ".repeat(8);

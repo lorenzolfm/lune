@@ -25,7 +25,7 @@ use luned::mux::own::server::{RowsReader, Terminals};
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen, Viewer};
 use luned::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
-    Order, Rect as Placed, Show, Shows, View, Where,
+    Order, Rect as Placed, Show, Shows, Sides, Step, Towards, View, Where,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -110,6 +110,8 @@ const _: () = assert!((PHONE_CARD_WIDTH_MIN as usize) - 2 >= PHONE_IN_CONTROL.le
 
 const CLOSE: char = 'd';
 
+const ZOOM_BADGE: &str = " ZOOM ";
+
 const UNSENT_MAX: usize = 256;
 
 const UNSENT_FOR: Duration = Duration::from_secs(10);
@@ -119,6 +121,7 @@ const _: () = assert!(UNSENT_MAX <= viewer::SAID_MAX / 4);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placing {
     Split,
+    SplitTowards(Towards),
     Tab,
 }
 
@@ -1752,6 +1755,9 @@ impl Layout {
             Some((id, harness))
         });
         let focused = self.focused();
+        let zoomed = self
+            .laid()
+            .is_some_and(|laid| laid.shows() == Some(Shows::Full));
         let selection = self.pointer.selection();
         let pointed = hover.and_then(|at| self.pointed(at));
         let drawn_views: Vec<(ViewId, Found, Placed)> = self
@@ -1830,6 +1836,9 @@ impl Layout {
                 focused.unwrap_or(view_id),
                 colour,
             );
+            if zoomed && mine {
+                draw_zoom_badge(buffer, views, outer);
+            }
             let seen = screen_rect(outer).intersection(views);
             if seen.is_empty() {
                 continue;
@@ -2031,6 +2040,30 @@ fn draw_pending_go_border(buffer: &mut Buffer, views: Rect, outer: Rect) {
             right_scroll: None,
         },
     );
+}
+
+fn draw_zoom_badge(buffer: &mut Buffer, views: Rect, outer: Rect) {
+    if outer.height == 0 || outer.width < 4 {
+        return;
+    }
+    let top = outer.top();
+    let inner_left = outer.left().saturating_add(1);
+    let inner_right = outer
+        .right()
+        .saturating_sub(1)
+        .min(views.right())
+        .min(buffer.area.right());
+    if inner_left >= inner_right || !views.contains(Position::new(inner_left, top)) {
+        return;
+    }
+    let badge_width = u16::try_from(ZOOM_BADGE.width()).expect("zoom badge fits in u16");
+    let start = inner_right.saturating_sub(badge_width).max(inner_left);
+    let room = usize::from(inner_right - start);
+    let style = Style::new()
+        .fg(moonlight::INK)
+        .bg(moonlight::YELLOW)
+        .add_modifier(Modifier::BOLD);
+    buffer.set_stringn(start, top, ZOOM_BADGE, room, style);
 }
 
 fn draw_view_tabs(
@@ -3168,7 +3201,32 @@ impl Viewed {
     }
 
     pub fn grow(&mut self, growth: Growth) {
-        self.ask(LayoutAsked::Resize(growth));
+        self.resize_pane(Sides::Every, growth);
+    }
+
+    pub fn resize_pane(&mut self, sides: Sides, growth: Growth) {
+        self.ask(LayoutAsked::Resize { sides, growth });
+    }
+
+    pub fn move_pane(&mut self, step: Step) {
+        self.ask(LayoutAsked::Move(step));
+    }
+
+    #[must_use]
+    pub fn can_zoom(&self) -> bool {
+        self.layout.laid().is_some_and(|laid| {
+            laid.shows() == Some(Shows::Full)
+                || laid
+                    .tab()
+                    .and_then(|at| laid.tabs().get(at))
+                    .is_some_and(|tab| tab.views.len() > 1)
+        })
+    }
+
+    pub fn fullscreen(&mut self) {
+        if self.can_zoom() {
+            self.ask(LayoutAsked::Fullscreen);
+        }
     }
 
     pub fn step(&mut self, direction: Direction) {
@@ -3288,6 +3346,7 @@ impl Viewed {
         self.mark_opening();
         let beside = match placing {
             Placing::Split => Beside::Focused,
+            Placing::SplitTowards(towards) => Beside::Towards(towards),
             Placing::Tab => Beside::Tab,
         };
         self.ask_focus(FocusAsked::Open { beside, opens });
@@ -4411,7 +4470,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(row(&buffer, 1, 0, 20), "╭ p2 ──────────────╮");
+        assert_eq!(row(&buffer, 1, 0, 20), "╭ p2 ──────── ZOOM ╮");
         assert_eq!(row(&buffer, 2, 0, 10), "│qrstuvwx ");
         let mut here = Layout::new(worktree(1), Some(key(2)));
         let lost = vec![
@@ -7215,5 +7274,137 @@ diff --git a/src/lib.rs b/src/lib.rs
             !viewed.visual_pending_go(),
             "switching to a non-terminal view clears pending g"
         );
+    }
+
+    #[test]
+    fn zoom_badge_draws_only_when_layout_shows_full_and_can_zoom_requires_multiple_panes() {
+        use show_response::laid::Shown as Said;
+        let views = vec![
+            view(11, (0, 0, 12, 6), Some(1)),
+            view(12, (12, 0, 12, 6), Some(2)),
+        ];
+        let mut layout = Layout::new(worktree(1), None);
+        let tiled = show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 24,
+                rows: 6,
+            }),
+            views: views.clone(),
+            shown: Some(Said::Tiled(11)),
+            version: None,
+            tabs: vec![luned::api::LaidTab {
+                views: vec![11, 12],
+                focus: 11,
+                full: false,
+            }],
+        };
+        assert_eq!(layout.laid_out(Laid::heard(tiled).unwrap()), LaidOut::Shown);
+        let area = Rect::new(0, 0, 24, 7);
+        let mut tiled_buf = Buffer::empty(area);
+        let _ = layout.draw(Clean::of_empty(&mut tiled_buf, area), None, None);
+        let tiled_top = row(&tiled_buf, 1, 0, 24);
+        assert!(
+            !tiled_top.contains("ZOOM"),
+            "tiled layout draws no zoom badge: {tiled_top}"
+        );
+
+        let full = show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 24,
+                rows: 6,
+            }),
+            views,
+            shown: Some(Said::Full(11)),
+            version: None,
+            tabs: vec![luned::api::LaidTab {
+                views: vec![11, 12],
+                focus: 11,
+                full: true,
+            }],
+        };
+        assert_eq!(layout.laid_out(Laid::heard(full).unwrap()), LaidOut::Shown);
+        let mut full_buf = Buffer::empty(area);
+        let _ = layout.draw(Clean::of_empty(&mut full_buf, area), None, None);
+        let full_top = row(&full_buf, 1, 0, 24);
+        assert!(
+            full_top.contains(" ZOOM "),
+            "full layout draws a visible zoom badge on the top border: {full_top}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let served = dir.path().join("served");
+        luned::folder::make(&served).unwrap();
+        let (events, _heard) = crate::host::events();
+        let size = layout_size(NonZeroU16::new(24).unwrap(), NonZeroU16::new(6).unwrap());
+        let greeting = Greeting {
+            foreground: None,
+            background: None,
+        };
+        let (mut viewed, shown) = Viewed::start(
+            1,
+            RuntimeFolder::new(served),
+            Machine::Local,
+            worktree(1),
+            size,
+            greeting,
+            None,
+            &events,
+        );
+        shown.unwrap();
+        viewed.watched_at = Some(Instant::now());
+        let single = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![view(11, (0, 0, 24, 6), Some(1))],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                tabs: vec![luned::api::LaidTab {
+                    views: vec![11],
+                    focus: 11,
+                    full: false,
+                }],
+            })
+            .unwrap(),
+            heard: Echoed::Through(AskNumber::HELLO),
+        };
+        assert!(matches!(viewed.heard(single), Heeded::Changed));
+        assert!(!viewed.can_zoom(), "single-pane tab cannot be zoomed");
+        viewed.fullscreen();
+
+        let split = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![
+                    view(11, (0, 0, 12, 6), Some(1)),
+                    view(12, (12, 0, 12, 6), Some(2)),
+                ],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                tabs: vec![luned::api::LaidTab {
+                    views: vec![11, 12],
+                    focus: 11,
+                    full: false,
+                }],
+            })
+            .unwrap(),
+            heard: Echoed::Unnumbered,
+        };
+        assert!(matches!(viewed.heard(split), Heeded::Changed));
+        assert!(viewed.can_zoom(), "multi-pane tab can be zoomed");
+        viewed.fullscreen();
+        viewed.resize_pane(Sides::One(Direction::Right), Growth::Grow);
+        viewed.move_pane(Step::Direction(Direction::Right));
+        viewed.open(Opens::Shell, Placing::SplitTowards(Towards::Right));
+        viewed.open(Opens::Shell, Placing::SplitTowards(Towards::Down));
     }
 }
