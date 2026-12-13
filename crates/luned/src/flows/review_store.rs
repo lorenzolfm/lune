@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime};
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
     FINDINGS_FILE, FINDINGS_INCOMING_FILE, FIX_OUTCOMES_INCOMING_FILE, FindingId, FixOutcome,
-    FixOutcomesReport, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE, REVIEW_JSON_BYTES_MAX,
-    REVIEW_JSON_FILE, REVIEW_LOCK_FILE, REVIEWS_DIR, ReviewFinding, ReviewMode, ReviewReport,
-    extract_findings_summary, pr_reviews_dir, preserve_edited_findings, render_findings_markdown,
+    FixOutcomesReport, IssueLink, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
+    REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, REVIEWS_DIR, ReviewFinding,
+    ReviewMode, ReviewReport, extract_findings_summary, pr_reviews_dir, preserve_edited_findings,
+    render_findings_markdown,
 };
 use lune_protocol::github::GitHubPullPage;
 
@@ -211,6 +212,7 @@ pub struct SavedReviewCounts {
     pub picked: usize,
     pub fixed: usize,
     pub posted: usize,
+    pub filed: usize,
 }
 
 impl SavedReviewCounts {
@@ -229,6 +231,9 @@ impl SavedReviewCounts {
             }
             if finding.is_posted() {
                 counts.posted += 1;
+            }
+            if finding.is_filed() {
+                counts.filed += 1;
             }
         }
         counts
@@ -442,6 +447,7 @@ pub fn commit_triage_staging_for_pull(
         };
     incoming.validate_incoming_posted_urls(previous.as_ref())?;
     incoming.validate_incoming_fix_outcomes(previous.as_ref())?;
+    incoming.validate_incoming_issue_urls(previous.as_ref())?;
 
     let override_markdown = if let Some(previous) = &previous {
         let preserved = preserve_edited_findings(previous, &mut incoming)?;
@@ -492,6 +498,31 @@ pub fn commit_fix_outcomes(
     report.bump_revision()?;
     write_review_pair_locked(dir, &report, pr_summary.as_deref(), None)?;
     remove_if_present(&staged_path)?;
+    Ok(report)
+}
+
+pub fn record_finding_issue(
+    dir: &Path,
+    expected_head: &GitOid,
+    finding_id: &FindingId,
+    issue_url: IssueLink,
+) -> Result<ReviewReport, String> {
+    let _lock = ReviewLock::acquire_exclusive(dir)?;
+    let (mut report, pr_summary) = match load_review_dir_locked(dir, expected_head) {
+        LoadReviewOutcome::Loaded { report, pr_summary } => (*report, pr_summary),
+        LoadReviewOutcome::Absent => {
+            return Err(format!("{REVIEW_JSON_FILE} no longer exists"));
+        }
+        LoadReviewOutcome::Failed(why) => return Err(why),
+    };
+    report.mark_finding_filed(finding_id, issue_url)?;
+    report.bump_revision()?;
+    write_review_pair_locked(dir, &report, pr_summary.as_deref(), None)?;
+    assert!(
+        report
+            .finding(finding_id)
+            .is_some_and(ReviewFinding::is_filed)
+    );
     Ok(report)
 }
 
@@ -829,5 +860,67 @@ mod tests {
         let markdown = fs::read_to_string(dir.path().join(FINDINGS_FILE)).unwrap();
         assert!(markdown.contains(&fix_sha.as_str()[..7]), "{markdown}");
         assert!(markdown.contains("needs API decision"), "{markdown}");
+    }
+
+    #[test]
+    fn record_finding_issue_updates_json_and_markdown_atomically_and_blocks_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = GitOid::parse(&"c".repeat(40)).unwrap();
+        let report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Adds backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"add jitter","body":"use bounded jitter"}}
+            ]}}"#
+        ))
+        .unwrap();
+        save_review_dir(dir.path(), &report, Some("Adds backoff")).unwrap();
+
+        let f1 = FindingId::parse("f1").unwrap();
+        let f2 = FindingId::parse("f2").unwrap();
+        let _ = update_review_dir(dir.path(), &head, 0, |rep| {
+            rep.edit_finding_draft(&f1, "concurrent edit on f1")
+        })
+        .unwrap();
+
+        let issue_url = IssueLink::parse("https://github.com/acme/widget/issues/360").unwrap();
+        let saved = record_finding_issue(dir.path(), &head, &f2, issue_url.clone()).unwrap();
+        assert_eq!(saved.revision(), 2);
+        assert_eq!(saved.finding(&f2).unwrap().issue_url(), Some(&issue_url));
+        assert_eq!(
+            saved.finding(&f1).unwrap().body_str(),
+            Some("concurrent edit on f1")
+        );
+
+        let markdown = fs::read_to_string(dir.path().join(FINDINGS_FILE)).unwrap();
+        assert!(markdown.contains("[filed: #360]"), "{markdown}");
+        assert!(
+            markdown.contains("  - Issue: https://github.com/acme/widget/issues/360"),
+            "{markdown}"
+        );
+
+        let second_url = IssueLink::parse("https://github.com/acme/widget/issues/361").unwrap();
+        assert!(
+            record_finding_issue(dir.path(), &head, &f2, second_url).is_err(),
+            "already-filed finding must reject a second issue URL"
+        );
+
+        fs::write(
+            dir.path().join(FINDINGS_INCOMING_FILE),
+            "# Review Findings\n\nAdds backoff\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(REVIEW_INCOMING_JSON_FILE),
+            format!(
+                r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Adds backoff","findings":[
+                    {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"add jitter","issue_url":"https://github.com/acme/widget/issues/999"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(
+            commit_triage_staging_for_pull(dir.path(), None, &head, ReviewMode::OwnPr).is_err(),
+            "triage cannot fabricate a different issue_url"
+        );
     }
 }

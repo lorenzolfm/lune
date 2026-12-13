@@ -2492,6 +2492,17 @@ impl Viewed {
                 },
                 FindingsAction::PostComments { pr } => ReviewAction::PostComments { pr: Some(pr) },
                 FindingsAction::AckPull { pr } => ReviewAction::AckPull { pr: Some(pr) },
+                FindingsAction::FileFollowUp {
+                    pr,
+                    review_dir,
+                    head_sha,
+                    finding_id,
+                } => ReviewAction::FileFollowUp {
+                    pr: Some(pr),
+                    review_dir,
+                    head_sha,
+                    finding_id,
+                },
             };
         }
         let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
@@ -3140,6 +3151,20 @@ impl Viewed {
                 FindingsAction::AckPull { pr } => {
                     (Heeded::Changed, ReviewAction::AckPull { pr: Some(pr) })
                 }
+                FindingsAction::FileFollowUp {
+                    pr,
+                    review_dir,
+                    head_sha,
+                    finding_id,
+                } => (
+                    Heeded::Changed,
+                    ReviewAction::FileFollowUp {
+                        pr: Some(pr),
+                        review_dir,
+                        head_sha,
+                        finding_id,
+                    },
+                ),
             };
             return (heeded, action);
         }

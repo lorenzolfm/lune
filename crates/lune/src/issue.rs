@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
+use lune_domain::reviews::FindingId;
 use lune_protocol::github::GitHubOwner;
 use lune_protocol::said::Said;
 use luned::headless::{self, Harness};
@@ -28,6 +30,15 @@ use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR, LIT};
 
 const TITLE: &str = "File issue";
+
+const FOLLOWUP_TITLE: &str = "File follow-up issue";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowUpTarget {
+    pub review_dir: PathBuf,
+    pub head_sha: GitOid,
+    pub finding_id: FindingId,
+}
 
 const LISTING: &str = "Finding the remotes on GitHub…";
 
@@ -163,6 +174,7 @@ pub struct Prepared {
     repository: Repository,
     creation: Creation,
     words: Said,
+    followup: Option<FollowUpTarget>,
 }
 
 impl Prepared {
@@ -174,6 +186,11 @@ impl Prepared {
     #[must_use]
     pub fn to(&self) -> &OnGitHub {
         self.creation.on()
+    }
+
+    #[must_use]
+    pub fn followup(&self) -> Option<&FollowUpTarget> {
+        self.followup.as_ref()
     }
 
     #[cfg(test)]
@@ -196,6 +213,7 @@ impl Prepared {
             repository: self.repository,
             to,
             words: self.words,
+            followup: self.followup,
             filed: Err(Unfiled::Refused(why)),
         }
     }
@@ -279,6 +297,7 @@ pub fn start(
         repository,
         creation,
         words,
+        followup,
     } = prepared;
     let on = repository.on.clone();
     let luned = luned.to_owned();
@@ -292,6 +311,7 @@ pub fn start(
                 repository,
                 to: sent_to,
                 words,
+                followup,
                 filed,
             }
         },
@@ -519,6 +539,7 @@ pub struct Issue {
     harness: Harness,
     typed: String,
     kept: Option<IssueId>,
+    followup: Option<FollowUpTarget>,
     stage: Stage,
 }
 
@@ -534,7 +555,39 @@ impl Issue {
             harness,
             typed,
             kept,
+            followup: None,
             stage: Stage::Listing { prefer },
+        }
+    }
+
+    #[must_use]
+    pub fn for_followup(
+        number: IssueId,
+        repository: Repository,
+        harness: Harness,
+        target_repo: OnGitHub,
+        draft: DraftIssue,
+        followup: FollowUpTarget,
+    ) -> Self {
+        let words = Said::new(draft.title().to_owned()).expect("DraftIssue title is non-empty");
+        let remote = Remote {
+            name: Said::new("pr".to_owned()).expect("static remote label is non-empty"),
+            on: target_repo,
+        };
+        let remotes = NonEmptyRemotes::try_new(vec![remote]).expect("one remote is non-empty");
+        Issue {
+            number,
+            repository,
+            harness,
+            typed: String::new(),
+            kept: None,
+            followup: Some(followup),
+            stage: Stage::Found(Box::new(Found {
+                remotes: Remotes::new(remotes, None),
+                gh_user: None,
+                drafts: None,
+                step: FoundStep::Review(ReviewState::new(draft, words)),
+            })),
         }
     }
 
@@ -582,6 +635,14 @@ impl Issue {
     }
 
     pub fn listed(&mut self, remotes: Result<ListedRemotes, String>) {
+        if self.followup.is_some() {
+            if let Stage::Found(found) = &mut self.stage
+                && let Ok(ListedRemotes::Found { gh_user, .. }) = remotes
+            {
+                found.gh_user = gh_user;
+            }
+            return;
+        }
         let Stage::Listing { prefer } = &mut self.stage else {
             return;
         };
@@ -744,6 +805,9 @@ impl Issue {
                     }
                     FoundStep::Review(review) => {
                         if key.code == KeyCode::Esc && bare {
+                            if self.followup.is_some() {
+                                return Keyed::Close;
+                            }
                             *step = FoundStep::Typing { error: None };
                             return Keyed::Nothing;
                         }
@@ -885,6 +949,7 @@ impl Issue {
             repository: self.repository,
             creation,
             words: review.words,
+            followup: self.followup,
         })
     }
 
@@ -899,10 +964,20 @@ impl Issue {
         let content_room = room.saturating_sub(footer_lines);
         let mut lines = Vec::new();
         let mut spinner_visible = false;
-        let right = match self.picked() {
+        let title = if self.followup.is_some() {
+            FOLLOWUP_TITLE
+        } else {
+            TITLE
+        };
+        let mut right = match self.picked() {
             Some(on) => named_target(&self.repository.on, &on.to_string()),
             None => named_target(&self.repository.on, &self.repository.name),
         };
+        if let Some(followup) = &self.followup {
+            right.push_str(" · ");
+            right.push_str(followup.finding_id.as_str());
+        }
+        let is_followup = self.followup.is_some();
         let machine = &self.repository.on;
         let repository_name = &self.repository.name;
         let harness = self.harness;
@@ -1043,7 +1118,7 @@ impl Issue {
                         if scrollable {
                             keys.push((Hint::Moves, "Scroll"));
                         }
-                        keys.push((Hint::Esc, "Back"));
+                        keys.push((Hint::Esc, if is_followup { "Cancel" } else { "Back" }));
                         keys
                     }
                 }
@@ -1051,7 +1126,7 @@ impl Issue {
         };
         lines.push(Line::default());
         lines.push(menu::keys_line(inner, &keys));
-        brief::boxed(buffer, over, TITLE, &right, &lines);
+        brief::boxed(buffer, over, title, &right, &lines);
         if spinner_visible {
             cadence.spin();
         }
@@ -1798,5 +1873,70 @@ mod tests {
         assert!(issue.ready());
         let drafting = issue.start_draft().unwrap();
         assert_eq!(drafting.words(), "spoken while remotes loadedand pasted");
+    }
+
+    #[test]
+    fn followup_issue_modal_opens_in_confirmation_cancels_on_esc_and_updates_owner_warning() {
+        let draft = DraftIssue::new(
+            "Add retry jitter",
+            "Use bounded jitter.\n\n### Context\n- **Pull request**: https://github.com/cashubtc/lune/pull/42 (`1111111`)",
+            None,
+        )
+        .unwrap();
+        let target = FollowUpTarget {
+            review_dir: PathBuf::from(
+                "/tmp/reviews/cashubtc/lune/42/1111111111111111111111111111111111111111",
+            ),
+            head_sha: GitOid::parse(&"1".repeat(40)).unwrap(),
+            finding_id: FindingId::parse("f2").unwrap(),
+        };
+        let mut issue = Issue::for_followup(
+            IssueId::of(7),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            github("cashubtc/lune"),
+            draft.clone(),
+            target.clone(),
+        );
+        assert!(!issue.turning());
+        assert!(!issue.accepts_dictation());
+
+        let initial = shown(&mut issue, 72, 14);
+        let initial_text = initial.join("\n");
+        assert!(
+            initial_text.contains("File follow-up issue"),
+            "{initial_text}"
+        );
+        assert!(initial_text.contains("cashubtc/lune"), "{initial_text}");
+        assert!(initial_text.contains("Add retry jitter"), "{initial_text}");
+        assert!(initial_text.contains("File"), "{initial_text}");
+        assert!(initial_text.contains("Cancel"), "{initial_text}");
+        assert!(!initial_text.contains("Warning:"), "{initial_text}");
+
+        issue.listed(Ok(listed(fork(), Some("lorenzolfm"))));
+        let warned = shown(&mut issue, 72, 14).join("\n");
+        assert!(
+            warned.contains("Warning: owned by cashubtc, not lorenzolfm."),
+            "{warned}"
+        );
+
+        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Close);
+        let mut kept = Kept::default();
+        issue.close(&mut kept);
+        assert!(kept.0.is_empty());
+
+        let mut confirm = Issue::for_followup(
+            IssueId::of(8),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            github("cashubtc/lune"),
+            draft.clone(),
+            target.clone(),
+        );
+        assert_eq!(confirm.key(&key(KeyCode::Enter)), Keyed::File);
+        let prepared = confirm.prepare(&mut kept).unwrap();
+        assert_eq!(prepared.followup(), Some(&target));
+        assert_eq!(prepared.to(), &github("cashubtc/lune"));
+        assert_eq!(prepared.draft(), &draft);
     }
 }
