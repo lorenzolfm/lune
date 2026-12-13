@@ -111,6 +111,6 @@ pub use remote::{
 };
 pub use shows::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
-    Order, Rect, Show, Shows, Tab, View, Where, show,
+    Order, Rect, Show, Shows, Sides, Step, Tab, Towards, View, Where, show,
 };
 pub use watch::{FolderMark, FolderNames, FolderWatch, SETTLE, Troubles};

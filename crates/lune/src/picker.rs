@@ -9929,6 +9929,8 @@ mod tests {
             names,
             [
                 "Split",
+                "Split right",
+                "Split down",
                 "Tab",
                 "Close",
                 "Rename…",

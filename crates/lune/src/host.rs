@@ -50,7 +50,7 @@ use luned::review_post::{
 };
 use luned::tasks::AbortOnDrop;
 use luned::work;
-use luned::{Destination, Direction, Growth};
+use luned::{Destination, Direction, Growth, Sides, Step, Towards};
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -753,19 +753,103 @@ fn stepped(chord: Chord) -> Option<Direction> {
     }
 }
 
-fn window_direction(code: KeyCode, modifiers: KeyModifiers) -> Option<Direction> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowCommand {
+    Step(Direction),
+    Zoom,
+    Split(Towards),
+    Swap(Direction),
+    Resize(Sides, Growth),
+}
+
+fn window_command(code: KeyCode, modifiers: KeyModifiers) -> Option<WindowCommand> {
     let bare_or_ctrl = modifiers.is_empty() || modifiers == KeyModifiers::CONTROL;
+    let bare_or_shift = modifiers.is_empty() || modifiers == KeyModifiers::SHIFT;
     if bare_or_ctrl {
         match code {
-            KeyCode::Char('h') | KeyCode::Left => Some(Direction::Left),
-            KeyCode::Char('j') | KeyCode::Down => Some(Direction::Down),
-            KeyCode::Char('k') | KeyCode::Up => Some(Direction::Up),
-            KeyCode::Char('l') | KeyCode::Right => Some(Direction::Right),
-            _ => None,
+            KeyCode::Char('h') | KeyCode::Left => {
+                return Some(WindowCommand::Step(Direction::Left));
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                return Some(WindowCommand::Step(Direction::Down));
+            }
+            KeyCode::Char('k') | KeyCode::Up => return Some(WindowCommand::Step(Direction::Up)),
+            KeyCode::Char('l') | KeyCode::Right => {
+                return Some(WindowCommand::Step(Direction::Right));
+            }
+            KeyCode::Char('z') => return Some(WindowCommand::Zoom),
+            KeyCode::Char('v') => return Some(WindowCommand::Split(Towards::Right)),
+            KeyCode::Char('s') => return Some(WindowCommand::Split(Towards::Down)),
+            KeyCode::Char('-') => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Down),
+                    Growth::Shrink,
+                ));
+            }
+            _ => {}
         }
-    } else {
-        None
     }
+    if bare_or_shift {
+        match code {
+            KeyCode::Char('H') => return Some(WindowCommand::Swap(Direction::Left)),
+            KeyCode::Char('J') => return Some(WindowCommand::Swap(Direction::Down)),
+            KeyCode::Char('K') => return Some(WindowCommand::Swap(Direction::Up)),
+            KeyCode::Char('L') => return Some(WindowCommand::Swap(Direction::Right)),
+            KeyCode::Char('>') => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Right),
+                    Growth::Grow,
+                ));
+            }
+            KeyCode::Char('<') => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Right),
+                    Growth::Shrink,
+                ));
+            }
+            KeyCode::Char('+') => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Down),
+                    Growth::Grow,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if modifiers == KeyModifiers::SHIFT {
+        match code {
+            KeyCode::Char('h') => return Some(WindowCommand::Swap(Direction::Left)),
+            KeyCode::Char('j') => return Some(WindowCommand::Swap(Direction::Down)),
+            KeyCode::Char('k') => return Some(WindowCommand::Swap(Direction::Up)),
+            KeyCode::Char('l') => return Some(WindowCommand::Swap(Direction::Right)),
+            KeyCode::Left => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Left),
+                    Growth::Grow,
+                ));
+            }
+            KeyCode::Down => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Down),
+                    Growth::Grow,
+                ));
+            }
+            KeyCode::Up => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Up),
+                    Growth::Grow,
+                ));
+            }
+            KeyCode::Right => {
+                return Some(WindowCommand::Resize(
+                    Sides::One(Direction::Right),
+                    Growth::Grow,
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn resized(chord: Chord) -> Option<Growth> {
@@ -7909,8 +7993,15 @@ impl App {
                 return dirty;
             }
             *window_move = WindowMove::Idle;
-            if let Some(direction) = window_direction(key.code, key.modifiers) {
-                self.step(direction, no_box, now.system);
+            match window_command(key.code, key.modifiers) {
+                Some(WindowCommand::Step(direction)) => self.step(direction, no_box, now.system),
+                Some(WindowCommand::Zoom) => self.zoom_pane(now.system),
+                Some(WindowCommand::Split(towards)) => self.split_towards(towards, now.system),
+                Some(WindowCommand::Swap(direction)) => self.swap_pane(direction, now.system),
+                Some(WindowCommand::Resize(sides, growth)) => {
+                    self.resize_pane(sides, growth, now.system);
+                }
+                None => {}
             }
             return true;
         }
@@ -8302,6 +8393,40 @@ impl App {
         let _ = self.pane.with_viewed_mut(|right| right.grow(change));
     }
 
+    fn resize_pane(&mut self, sides: Sides, change: Growth, now: SystemTime) {
+        if self.pane.is_sidebar() {
+            self.enter_normal(now);
+        }
+        let _ = self
+            .pane
+            .with_viewed_mut(|right| right.resize_pane(sides, change));
+    }
+
+    fn zoom_pane(&mut self, now: SystemTime) {
+        if self.pane.is_sidebar() {
+            self.enter_normal(now);
+        }
+        let _ = self.pane.with_viewed_mut(Viewed::fullscreen);
+    }
+
+    fn swap_pane(&mut self, direction: Direction, now: SystemTime) {
+        if self.pane.is_sidebar() {
+            self.enter_normal(now);
+        }
+        let _ = self
+            .pane
+            .with_viewed_mut(|right| right.move_pane(Step::Direction(direction)));
+    }
+
+    fn split_towards(&mut self, towards: Towards, now: SystemTime) {
+        if self.pane.is_sidebar() {
+            self.enter_normal(now);
+        }
+        let _ = self
+            .pane
+            .with_viewed_mut(|right| right.open(Opens::Shell, Placing::SplitTowards(towards)));
+    }
+
     fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
         match shortcut {
             Shortcut::Revive => self.revive_view(),
@@ -8318,6 +8443,29 @@ impl App {
             Shortcut::Swap => self.swap_focus(wall),
             Shortcut::Grow => self.resize_view(Growth::Grow, wall),
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
+            Shortcut::ZoomPane => self.zoom_pane(wall),
+            Shortcut::SwapLeft => self.swap_pane(Direction::Left, wall),
+            Shortcut::SwapDown => self.swap_pane(Direction::Down, wall),
+            Shortcut::SwapUp => self.swap_pane(Direction::Up, wall),
+            Shortcut::SwapRight => self.swap_pane(Direction::Right, wall),
+            Shortcut::GrowLeft => self.resize_pane(Sides::One(Direction::Left), Growth::Grow, wall),
+            Shortcut::GrowDown => self.resize_pane(Sides::One(Direction::Down), Growth::Grow, wall),
+            Shortcut::GrowUp => self.resize_pane(Sides::One(Direction::Up), Growth::Grow, wall),
+            Shortcut::GrowRight => {
+                self.resize_pane(Sides::One(Direction::Right), Growth::Grow, wall);
+            }
+            Shortcut::ShrinkLeft => {
+                self.resize_pane(Sides::One(Direction::Left), Growth::Shrink, wall);
+            }
+            Shortcut::ShrinkDown => {
+                self.resize_pane(Sides::One(Direction::Down), Growth::Shrink, wall);
+            }
+            Shortcut::ShrinkUp => {
+                self.resize_pane(Sides::One(Direction::Up), Growth::Shrink, wall);
+            }
+            Shortcut::ShrinkRight => {
+                self.resize_pane(Sides::One(Direction::Right), Growth::Shrink, wall);
+            }
         }
     }
 
@@ -28110,6 +28258,126 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::FileIssue(_))),
             "stale modal must not file an issue after disk finding became fixed"
+        );
+    }
+
+    #[test]
+    fn window_command_maps_focus_zoom_split_swap_and_single_border_resize() {
+        assert_eq!(
+            window_command(KeyCode::Char('h'), KeyModifiers::NONE),
+            Some(WindowCommand::Step(Direction::Left))
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            Some(WindowCommand::Step(Direction::Down))
+        );
+        assert_eq!(
+            window_command(KeyCode::Up, KeyModifiers::NONE),
+            Some(WindowCommand::Step(Direction::Up))
+        );
+        assert_eq!(
+            window_command(KeyCode::Right, KeyModifiers::CONTROL),
+            Some(WindowCommand::Step(Direction::Right))
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('z'), KeyModifiers::NONE),
+            Some(WindowCommand::Zoom)
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('z'), KeyModifiers::CONTROL),
+            Some(WindowCommand::Zoom)
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('v'), KeyModifiers::NONE),
+            Some(WindowCommand::Split(Towards::Right))
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('s'), KeyModifiers::NONE),
+            Some(WindowCommand::Split(Towards::Down))
+        );
+        for (code, dir) in [
+            (KeyCode::Char('H'), Direction::Left),
+            (KeyCode::Char('J'), Direction::Down),
+            (KeyCode::Char('K'), Direction::Up),
+            (KeyCode::Char('L'), Direction::Right),
+        ] {
+            assert_eq!(
+                window_command(code, KeyModifiers::SHIFT),
+                Some(WindowCommand::Swap(dir))
+            );
+            assert_eq!(
+                window_command(code, KeyModifiers::NONE),
+                Some(WindowCommand::Swap(dir))
+            );
+        }
+        assert_eq!(
+            window_command(KeyCode::Char('>'), KeyModifiers::SHIFT),
+            Some(WindowCommand::Resize(
+                Sides::One(Direction::Right),
+                Growth::Grow
+            ))
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('<'), KeyModifiers::SHIFT),
+            Some(WindowCommand::Resize(
+                Sides::One(Direction::Right),
+                Growth::Shrink
+            ))
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('+'), KeyModifiers::SHIFT),
+            Some(WindowCommand::Resize(
+                Sides::One(Direction::Down),
+                Growth::Grow
+            ))
+        );
+        assert_eq!(
+            window_command(KeyCode::Char('-'), KeyModifiers::NONE),
+            Some(WindowCommand::Resize(
+                Sides::One(Direction::Down),
+                Growth::Shrink
+            ))
+        );
+        assert_eq!(
+            window_command(KeyCode::Left, KeyModifiers::SHIFT),
+            Some(WindowCommand::Resize(
+                Sides::One(Direction::Left),
+                Growth::Grow
+            ))
+        );
+        assert_eq!(window_command(KeyCode::Char('q'), KeyModifiers::NONE), None);
+    }
+
+    #[test]
+    fn ctrl_w_prefix_dispatches_new_pane_commands_and_clears_pending_state() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        for (code, modifiers) in [
+            (KeyCode::Char('z'), KeyModifiers::NONE),
+            (KeyCode::Char('v'), KeyModifiers::NONE),
+            (KeyCode::Char('s'), KeyModifiers::NONE),
+            (KeyCode::Char('H'), KeyModifiers::SHIFT),
+            (KeyCode::Char('J'), KeyModifiers::SHIFT),
+            (KeyCode::Char('K'), KeyModifiers::SHIFT),
+            (KeyCode::Char('L'), KeyModifiers::SHIFT),
+            (KeyCode::Char('>'), KeyModifiers::SHIFT),
+            (KeyCode::Char('<'), KeyModifiers::SHIFT),
+            (KeyCode::Char('+'), KeyModifiers::SHIFT),
+            (KeyCode::Char('-'), KeyModifiers::NONE),
+        ] {
+            press_key(&mut app, &mut terminal, WINDOW.0, WINDOW.1, now);
+            assert_eq!(app.window_move(), WindowMove::Pending);
+            press_key(&mut app, &mut terminal, code, modifiers, now);
+            assert_eq!(app.window_move(), WindowMove::Idle);
+        }
+
+        app.run_shortcut(Shortcut::Swap, now.system);
+        assert!(
+            app.pane.is_sidebar(),
+            "Shortcut::Swap continues to swap focus to the sidebar"
         );
     }
 }
