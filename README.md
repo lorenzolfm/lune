@@ -20,6 +20,41 @@ and on the others you watch, and what the agent in each terminal is doing.
 - luned can watch other machines over ssh, and an iPhone app reaches it over
   Tailscale.
 
+## Capabilities
+
+- **Dashboard**: `Layout` › `Dashboard` (`Space l d`) shows what needs you,
+  agents, flows and pull requests across every watched machine, with hardware
+  gauges, sparklines, usage windows and session spend; `Enter` jumps to the
+  selected view, worktree or machine.
+- **Pull request reviews and follow-ups**: `lune review` (or `Review` › `From
+  link…`, `Space r l`) runs multi-skill audits and triages them into a
+  `Findings` view (`Review` › `Findings`, `Space r f`, or `o` in the sidebar) to
+  run fixes on your own PRs or post comments on others' (`lune review --post`),
+  plus `ACK`/`utACK` (`Review` › `ACK`, `Space r a`, or `lune review --ack`).
+  After you post a review on someone else's PR, luned watches it (`Review` ›
+  `Unwatch`, `Space r u`) and runs follow-up cycles after author activity,
+  tracking your threads and drafting replies or an ACK.
+- **Diff view and live diff panel**: `Review` › `Diff` (`Space r d`) opens a
+  split or unified diff view powered by `lune-diff`, with word-level emphasis,
+  syntax highlighting and connector ribbons. `Review` › `Diff panel` (`Space r
+  p`, or `D` in the sidebar) opens a live side panel that watches the worktree's
+  changes.
+- **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
+  worktree flows through implement, review, CI-fix, rebase and merge stages,
+  unattended or interactive, with pause, takeover, retry and skip controls.
+  Flows run on `claude`, `pi` and `agy` (not `codex` yet).
+- **Remote SSH port forwarding**: `Forward` (`Space f`) and
+  `lune forward <open|ls|ports|close>` list listening TCP ports inside remote
+  terminals on demand, forward them to localhost over luned's ssh bridge, and
+  open them in a browser or yank the local URL.
+- **Local voice**: On-device dictation (`Alt r`) and read-aloud (`Alt u` or
+  `lune say`), using local models that lune fetches on demand.
+- **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
+  accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
+  to open a worktree and start an agent on it.
+- **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
+  agents), `Tree` and `Ask`, talking to luned over Tailscale.
+
 ## Install
 
 lune builds with Nix, on `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`.
@@ -61,50 +96,70 @@ lune --help          # every command
 ```
 
 `lune` starts luned if none runs, and luned starts `lune-mux` when it needs a
-terminal. Lune has four modes, shown on the status bar: **Normal** (lune has
-the keys, in the sidebar and on views), **Insert** (the focused terminal has the
-keys), **Locked** (per view: the program gets every key except `Ctrl g` and
-`Super` chords) and **Visual** (selecting text in a terminal's scrollback).
+terminal.
+
+### Modes
+
+Lune has four modes, shown on the status bar:
+
+- **Normal**: lune has the keys, in the sidebar and on views.
+- **Insert**: the focused terminal has the keys, except `Esc`, `Ctrl g`,
+  `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read aloud) and `Super`
+  chords.
+- **Locked**: per view; the program gets every key except `Ctrl g` and `Super`
+  chords.
+- **Visual**: selecting text in a terminal's scrollback.
+
 `Esc` moves from Insert to Normal in the sidebar (opening it if collapsed, on
-the row of the view you left), `Ctrl g` switches between Insert and Locked, and
+the row of the view you left), and `Ctrl g` switches between Insert and Locked.
 `i`, `a` or `Enter` on a view (or `Enter` in the sidebar) returns to Insert (or
-Locked) and snaps the scrollback to the bottom. In Insert, lune takes only
-`Esc`, `Ctrl g`, `Ctrl v` (image paste), `Alt r` (dictation), `Alt u` (read
-aloud) and `Super` chords. To send the program one `Esc` (to interrupt Claude
-or leave vim's insert mode), press `Esc Esc` quickly: the second `Esc` within
-300 ms goes to the view you just left and puts you back in Insert on it. Lock
-the view with `Ctrl g` when the program needs every `Esc`. In Normal, `Ctrl w
-h/j/k/l` and `Ctrl h/j/k/l` move between views and the sidebar, `s` opens flash labels (a plain label on a worktree or view row shows
-it on the right and keeps the focus in the sidebar in Normal, a plain label on
-a tile on the right focuses that tile in Normal, a plain label on a folded
-project unfolds it and stops on the row, and a Shift label jumps straight into
-Insert or Locked), and `Space` opens the which-key command menu from the
-sidebar, a view, the review view, the diff panel or the log window. In Normal on
-a terminal view, a cursor moves through the screen and scrollback with
-`h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
-flash on screen); `v`/`V` enter Visual by character or line, `y` copies the
-selection over OSC52 and returns to Normal, and `Esc` leaves Visual. In the
-sidebar, a click shows the row on the right and keeps the focus in the sidebar
-in Normal, `Enter`, `i` or `a` shows the row and enters Insert (or Locked),
-`za` (or `h`/`l`) folds and unfolds rows, and `?` lists every key.
-`Super k` opens the two-step command palette — both share the same domain-first
-commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
-`Agent`, `Brief`, `Machine`, `Forward`, `Git`, `Voice`, `Layout`, `Log`,
-`Quit`). `Super j` and `Super o` jump directly to worktrees and projects,
-`Space c s` switches agents and `Space l c` collapses the sidebar.
+Locked) and snaps the scrollback to the bottom. To send the program one `Esc`
+(to interrupt Claude or leave vim's insert mode), press `Esc Esc` quickly: the
+second `Esc` within 300 ms goes to the view you just left and puts you back in
+Insert on it. Lock the view with `Ctrl g` when the program needs every `Esc`.
+
+### Navigation and selection
+
+In Normal, `Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move between views and the
+sidebar, and `Space l c` collapses the sidebar. Pressing `s` opens flash labels:
+a plain label on a worktree or view row shows it on the right and keeps focus
+in the sidebar in Normal, a plain label on a tile focuses that tile in Normal, a
+plain label on a folded project unfolds it and stops on the row, and a Shift
+label jumps straight into Insert or Locked. In the sidebar, a click shows the
+row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
+`a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
+rows, and `?` lists every key.
+
+In Normal on a terminal view, a cursor moves through the screen and scrollback
+with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
+flash on screen). `v`/`V` enter Visual by character or line, `y` copies the
+selection over OSC52 and returns to Normal, and `Esc` leaves Visual.
+
+### Commands
+
+`Space` opens the which-key command menu from the sidebar, a view, the review
+view, the diff panel or the log window, and `Super k` opens the two-step command
+palette. Both share the same domain-first commands: `Terminal`, `Worktree`,
+`Project`, `Ship`, `Review`, `Ask`, `Issue`, `Agent`, `Brief`, `Machine`,
+`Forward`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j` and `Super o`
+jump directly to worktrees and projects, and `Space c s` switches agents.
+
+### Tabs, panes, and notices
 
 A worktree's views sit in tabs, and each tab holds its own split of panes.
 `Terminal` › `Split` (`Space t s`) opens a shell in a pane beside the focused
 view, and `Terminal` › `Tab` (`Space t t`) opens one in a new tab after the
 current one. A split with no room left says so in a notice; it never opens a
 tab instead. `Agent` › `New`, briefs, flow steps and `lune start` open a new
-tab, and a brief or a flow step leaves the tab you are on in front. The tab
-bar on top of the views shows one entry per tab, named for its focused view
-with a pane count when it holds more than one; a click switches to it, and so
-do `g t` and `g T` in Normal on a view. `Ctrl w h/j/k/l` moves only between the
-panes of the tab shown. Closing a tab's last view closes the tab and shows the
-next one (the one before when it was last). `Layout` › `Show as tabs` puts each
-view in a tab of its own, and `Show as panes` gathers them all into one tab.
+tab, and a brief or a flow step leaves the tab you are on in front.
+
+The tab bar on top of the views shows one entry per tab, named for its focused
+view with a pane count when it holds more than one; a click switches to it, and
+so do `g t` and `g T` in Normal on a view. `Ctrl w h/j/k/l` moves only between
+the panes of the tab shown. Closing a tab's last view closes the tab and shows
+the next one (the one before when it was last). `Layout` › `Show as tabs` puts
+each view in a tab of its own, and `Show as panes` gathers them all into one
+tab.
 
 Notices pop up as toasts in the top-right corner of the views. Info fades after
 3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or
@@ -115,62 +170,12 @@ copies the one under the cursor, or the whole log when the window is closed.
 ### The menu bar and system tray
 
 `lune tray` puts a moon in the macOS menu bar or a Linux StatusNotifierItem
-tray (such as Waybar's `tray` module), with a count of the agents and commands
-that wait on you beside it, and `⊘` while luned does not answer. Its menu holds
-the sidebar's worktrees, the ones that need you on top, each with its views in
-a submenu, marked and named as the sidebar marks and names them. A click takes
-the lune that is open to that worktree or view and raises its window (Ghostty
-on macOS, `hyprctl` on Hyprland), or opens Ghostty on a new lune when none is
-open.
-
-On Linux, the tray publishes a StatusNotifierItem over D-Bus, renders the moon
-and badge into a 20 px pixmap, and sets `NeedsAttention` while anything waits
-or luned is out of reach (which Waybar exposes as `#tray .needs-attention`). It
-waits for a tray host to appear and registers again after the bar restarts, so
-it does not need to start after Waybar.
-
-To have it start at login with nix-darwin:
-
-```nix
-launchd.user.agents.lune-tray = {
-  path = [ config.environment.systemPath ];
-  serviceConfig = {
-    ProgramArguments = [ "${lune.packages.${pkgs.system}.default}/bin/lune" "tray" ];
-    RunAtLoad = true;
-    KeepAlive.SuccessfulExit = false;
-  };
-};
-```
-
-To have it start at login with a systemd user unit on NixOS:
-
-```ini
-[Unit]
-Description=lune system tray
-Requires=dbus.socket
-After=dbus.socket graphical-session.target
-StartLimitIntervalSec=0
-
-[Service]
-Environment=PATH=/home/you/.nix-profile/bin:/run/current-system/sw/bin
-ExecStart=%h/.nix-profile/bin/lune tray
-KillMode=process
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=graphical-session.target
-```
-
-launchd and systemd start the tray again when it fails, but not after "Quit the
-tray"; `KillMode=process` keeps quitting or restarting the tray from taking down
-luned, its terminals, or Ghostty windows it opened. The tray starts luned when
-none runs, and that luned keeps the tray's environment, so give the unit the
-`PATH` your shell has: under launchd or a NixOS user unit alone it finds none of
-`git`, `gh`, `ghostty`, `hyprctl` or the agents. Starting with
-`graphical-session.target` gives luned and its terminals the session's
-`WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE`, and the tray also finds
-them in `$XDG_RUNTIME_DIR` when unset.
+tray (such as Waybar's `tray` module) with a count of waiting agents and
+commands, and `⊘` while luned does not answer. Its menu lists worktrees with
+those that need you on top, and clicking an entry takes lune to that worktree
+or view and raises its window (or opens Ghostty on a new lune). See
+[`docs/tray.md`](docs/tray.md) for Linux StatusNotifierItem behavior and full
+`launchd` (`nix-darwin`) and `systemd` (NixOS) login service units.
 
 [`skills/lune/SKILL.md`](skills/lune/SKILL.md) teaches an agent the `lune`
 commands, and is the best tour of what they do.
