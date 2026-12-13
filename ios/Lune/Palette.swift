@@ -33,84 +33,11 @@ struct MoonList<Content: View>: View {
     }
 }
 
-struct RowAction: Identifiable {
-    let id: String
-    let title: String
-    let systemImage: String
-    let role: ButtonRole?
-    let disabled: Bool
-    let perform: () -> Void
-
-    init(
-        _ title: String,
-        systemImage: String,
-        role: ButtonRole? = nil,
-        disabled: Bool = false,
-        perform: @escaping () -> Void
-    ) {
-        self.id = title
-        self.title = title
-        self.systemImage = systemImage
-        self.role = role
-        self.disabled = disabled
-        self.perform = perform
-    }
-}
-
-struct RowActionMenu: ViewModifier {
-    let label: String
-    let actions: [RowAction]
-
-    func body(content: Content) -> some View {
-        if actions.isEmpty {
-            content
-        } else {
-            HStack(spacing: 8) {
-                content
-                Spacer(minLength: 0)
-                Menu {
-                    menuItems
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .accessibilityLabel(label)
-                }
-                .buttonStyle(.borderless)
-            }
-            .contextMenu {
-                menuItems
-            }
-            .accessibilityActions {
-                ForEach(actions) { action in
-                    if !action.disabled {
-                        Button(action.title, role: action.role, action: action.perform)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var menuItems: some View {
-        ForEach(actions) { action in
-            Button(
-                action.title,
-                systemImage: action.systemImage,
-                role: action.role,
-                action: action.perform)
-                .disabled(action.disabled)
-        }
-    }
-}
-
 extension View {
     func moonlit() -> some View {
         frame(maxWidth: .infinity, maxHeight: .infinity)
             .scrollContentBackground(.hidden)
             .background(Palette.ink.ignoresSafeArea())
-    }
-
-    func rowActionMenu(label: String, actions: [RowAction]) -> some View {
-        modifier(RowActionMenu(label: label, actions: actions))
     }
 }
 

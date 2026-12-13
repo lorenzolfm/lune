@@ -82,14 +82,6 @@ struct TerminalPage: View {
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
-    private var activeTerminal: (grid: TerminalGrid, view: TerminalView?)? {
-        switch seeing {
-        case .shown(let grid, let view): (grid, view)
-        case .paused(let grid): (grid, nil)
-        case .opening, .closed, .ended: nil
-        }
-    }
-
     var body: some View {
         content
             .moonlit()
@@ -104,14 +96,6 @@ struct TerminalPage: View {
                             sizeMode.wantsPhone ? "Desktop size" : "Fit phone",
                             systemImage: sizeMode.wantsPhone ? "desktopcomputer" : "iphone")
                     }
-                }
-                if let active = activeTerminal {
-                    terminalControlsMenu(grid: active.grid, view: active.view)
-                }
-            }
-            .background {
-                if let active = activeTerminal {
-                    terminalShortcuts(grid: active.grid, view: active.view)
                 }
             }
             .safeAreaInset(edge: .top) {
@@ -294,102 +278,6 @@ struct TerminalPage: View {
                 return
             }
         }
-    }
-
-    private func terminalControlsMenu(grid: TerminalGrid, view: TerminalView?) -> some View {
-        Menu("Terminal controls", systemImage: "ellipsis.circle") {
-            Section("Text Size") {
-                Button("Zoom In", systemImage: "plus.magnifyingglass") {
-                    zoomIn()
-                }
-                .disabled(size >= TerminalFont.largest)
-                .keyboardShortcut("+", modifiers: .command)
-                Button("Zoom Out", systemImage: "minus.magnifyingglass") {
-                    zoomOut()
-                }
-                .disabled(size <= TerminalFont.smallest)
-                .keyboardShortcut("-", modifiers: .command)
-                Button("Reset Zoom", systemImage: "arrow.counterclockwise") {
-                    resetZoom()
-                }
-                .disabled(abs(size - TerminalFont.readable) < 0.01)
-                .keyboardShortcut("0", modifiers: .command)
-            }
-            Section("Scrollback") {
-                Button("Page Up", systemImage: "chevron.up") {
-                    pageUp(grid, in: view)
-                }
-                .disabled(view == nil || grid.scrolledBack >= grid.scrollback)
-                .keyboardShortcut(.pageUp, modifiers: .command)
-                Button("Page Down", systemImage: "chevron.down") {
-                    pageDown(grid, in: view)
-                }
-                .disabled(view == nil || grid.scrolledBack == 0)
-                .keyboardShortcut(.pageDown, modifiers: .command)
-                Button("Jump to Live", systemImage: "arrow.down.to.line") {
-                    jumpToLive(grid, in: view)
-                }
-                .disabled(view == nil || grid.scrolledBack == 0)
-                .keyboardShortcut(.end, modifiers: .command)
-            }
-        }
-    }
-
-    private func terminalShortcuts(grid: TerminalGrid, view: TerminalView?) -> some View {
-        VStack(spacing: 0) {
-            Button("Zoom In") { zoomIn() }
-                .disabled(size >= TerminalFont.largest)
-                .keyboardShortcut("+", modifiers: .command)
-            Button("Zoom In") { zoomIn() }
-                .disabled(size >= TerminalFont.largest)
-                .keyboardShortcut("=", modifiers: .command)
-            Button("Zoom Out") { zoomOut() }
-                .disabled(size <= TerminalFont.smallest)
-                .keyboardShortcut("-", modifiers: .command)
-            Button("Reset Zoom") { resetZoom() }
-                .disabled(abs(size - TerminalFont.readable) < 0.01)
-                .keyboardShortcut("0", modifiers: .command)
-            Button("Page Up") { pageUp(grid, in: view) }
-                .disabled(view == nil || grid.scrolledBack >= grid.scrollback)
-                .keyboardShortcut(.pageUp, modifiers: .command)
-            Button("Page Down") { pageDown(grid, in: view) }
-                .disabled(view == nil || grid.scrolledBack == 0)
-                .keyboardShortcut(.pageDown, modifiers: .command)
-            Button("Jump to Live") { jumpToLive(grid, in: view) }
-                .disabled(view == nil || grid.scrolledBack == 0)
-                .keyboardShortcut(.end, modifiers: .command)
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    private func zoomIn() {
-        size = TerminalFont.zoomedIn(from: size)
-    }
-
-    private func zoomOut() {
-        size = TerminalFont.zoomedOut(from: size)
-    }
-
-    private func resetZoom() {
-        size = TerminalFont.readable
-    }
-
-    private func pageUp(_ grid: TerminalGrid, in view: TerminalView?) {
-        guard let view, grid.scrolledBack < grid.scrollback else { return }
-        said { try view.scroll(back: grid.halfPage) }
-    }
-
-    private func pageDown(_ grid: TerminalGrid, in view: TerminalView?) {
-        guard let view, grid.scrolledBack > 0 else { return }
-        said { try view.scroll(back: -grid.halfPage) }
-    }
-
-    private func jumpToLive(_ grid: TerminalGrid, in view: TerminalView?) {
-        guard let view, grid.scrolledBack > 0 else { return }
-        said { try view.scroll(back: -Int32(clamping: grid.scrolledBack)) }
     }
 
     private func input(into view: TerminalView) -> TerminalInput {

@@ -247,36 +247,22 @@ private struct ViewRow: View {
                 row(status: view.found.words ?? view.command)
             }
         }
-        .rowActionMenu(label: "Actions for \(view.title)", actions: actions)
         .swipeActions {
             if let terminal = view.key {
                 Button("Close", role: .destructive) {
-                    close(terminal)
+                    precondition(!closing)
+                    closing = true
+                    Task {
+                        do {
+                            try await luned.close(terminal)
+                        } catch {
+                            failed = reason(error)
+                        }
+                        closing = false
+                    }
                 }
                 .disabled(closing)
             }
-        }
-    }
-
-    private var actions: [RowAction] {
-        guard let terminal = view.key else { return [] }
-        return [
-            RowAction("Close", systemImage: "xmark", role: .destructive, disabled: closing) {
-                close(terminal)
-            }
-        ]
-    }
-
-    private func close(_ terminal: TerminalKey) {
-        guard !closing else { return }
-        closing = true
-        Task {
-            do {
-                try await luned.close(terminal)
-            } catch {
-                failed = reason(error)
-            }
-            closing = false
         }
     }
 

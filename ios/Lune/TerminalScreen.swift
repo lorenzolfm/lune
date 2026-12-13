@@ -177,46 +177,8 @@ struct TerminalScreen: View {
                 }
             }
             .overlay(alignment: .top) { scrolledBack }
-            .accessibilityActions {
-                if size < TerminalFont.largest {
-                    Button("Zoom In") {
-                        size = TerminalFont.zoomedIn(from: size)
-                    }
-                }
-                if size > TerminalFont.smallest {
-                    Button("Zoom Out") {
-                        size = TerminalFont.zoomedOut(from: size)
-                    }
-                }
-                if abs(size - TerminalFont.readable) >= 0.01 {
-                    Button("Reset Zoom") {
-                        size = TerminalFont.readable
-                    }
-                }
-                if let input {
-                    if grid.scrolledBack < grid.scrollback {
-                        Button("Page Up") {
-                            input.scroll(grid.halfPage)
-                        }
-                    }
-                    if grid.scrolledBack > 0 {
-                        Button("Page Down") {
-                            input.scroll(-grid.halfPage)
-                        }
-                        Button("Jump to Live") {
-                            input.scroll(-Int32(clamping: grid.scrolledBack))
-                        }
-                    }
-                }
-            }
-            .onChange(of: size) { _, updated in
-                let points = Int(updated.rounded())
-                AccessibilityNotification.Announcement("Text size \(points) points").post()
-            }
-            .onChange(of: grid.scrolledBack) { _, updated in
-                let back = "\(updated) of \(grid.scrollback) lines back"
-                let message = updated == 0 ? "Live output" : back
-                AccessibilityNotification.Announcement(message).post()
+            .toolbar {
+                TerminalControls(grid: grid, size: $size, scroll: input?.scroll)
             }
             .background {
                 if let input {
@@ -233,14 +195,13 @@ struct TerminalScreen: View {
             HStack(spacing: 8) {
                 Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
                     .font(.caption)
-                    .lineLimit(1)
                 if let input {
-                    Button("Page Up", systemImage: "chevron.up") {
+                    Button("Page up", systemImage: "chevron.up") {
                         input.scroll(grid.halfPage)
                     }
                     .labelStyle(.iconOnly)
                     .disabled(grid.scrolledBack >= grid.scrollback)
-                    Button("Page Down", systemImage: "chevron.down") {
+                    Button("Page down", systemImage: "chevron.down") {
                         input.scroll(-grid.halfPage)
                     }
                     .labelStyle(.iconOnly)
@@ -248,7 +209,6 @@ struct TerminalScreen: View {
                         input.scroll(-Int32(clamping: grid.scrolledBack))
                     }
                     .font(.caption.bold())
-                    .accessibilityLabel("Jump to live")
                 }
             }
             .buttonStyle(.borderless)
@@ -379,30 +339,6 @@ final class KeyField: UIView, UIKeyInput {
 
     func deleteBackward() {
         deleted()
-    }
-
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if presses.contains(where: { $0.key?.modifierFlags.contains(.command) == true }) {
-            next?.pressesBegan(presses, with: event)
-            return
-        }
-        super.pressesBegan(presses, with: event)
-    }
-
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if presses.contains(where: { $0.key?.modifierFlags.contains(.command) == true }) {
-            next?.pressesEnded(presses, with: event)
-            return
-        }
-        super.pressesEnded(presses, with: event)
-    }
-
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if presses.contains(where: { $0.key?.modifierFlags.contains(.command) == true }) {
-            next?.pressesCancelled(presses, with: event)
-            return
-        }
-        super.pressesCancelled(presses, with: event)
     }
 
     override func resignFirstResponder() -> Bool {
