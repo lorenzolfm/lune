@@ -5,12 +5,7 @@ and on the others you watch, and what the agent in each terminal is doing.
 
 [Website](https://lune.lorenzo.sh)
 
-![lune: multi-agent workspace with three projects, git worktrees, and split panes showing active and waiting agents](docs/media/lune.png)
-
-More views: [Multi-agent workspace](docs/media/workspace-agents.png) ·
-[Dashboard](docs/media/dashboard.png) ·
-[Diff & Findings](docs/media/diff-findings.png) ·
-[iOS companion](docs/media/ios-companion.png)
+![lune: a sidebar of three projects, with the lune project's main worktree open in a shell](docs/media/lune.png)
 
 - A **project** is a folder: the root of a clone that
   [`wt clone`](https://github.com/lorenzolfm/wt) made, which holds each of its
@@ -235,11 +230,7 @@ the speech libraries the shell provides. The iPhone app builds on a Mac with
 `dev ios`.
 
 [`docs/architecture.md`](docs/architecture.md) says which process and crate
-does what. Inside `nix develop`, `dev media` regenerates the desktop VHS scenes
-under `docs/media/tapes/` (`dev media desktop`) and rasterizes the Moonlight
-brand kit in `docs/brand/` plus iOS AppIcons (`dev media brand`); on macOS with
-Xcode 27.2, `dev media ios` captures `docs/media/ios-companion.png` from the
-checkout simulator.
+does what. `vhs docs/media/lune.tape` records the screenshot above again.
 
 ## License
 
