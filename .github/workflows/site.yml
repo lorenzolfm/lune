@@ -1,0 +1,78 @@
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - site/**
+      - .github/workflows/site.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: actions/checkout v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: docker/setup-buildx-action v4.4.1
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: docker/login-action v4.8.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: docker/build-push-action v7.4.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: site
+          platforms: linux/arm64
+          push: true
+          tags: docker.io/lorenzolfm/lune-site:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: actions/checkout v7 (homelab)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homelab
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          path: homelab
+
+      - name: Update image tag in homelab
+        working-directory: homelab
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          manifest=apps/lune-site/app.yaml
+          grep -q "image: docker.io/lorenzolfm/lune-site:" "$manifest" \
+            || { echo "::error::no lune-site image line in $manifest - path or pattern is stale"; exit 1; }
+          sed -i "s|image: docker.io/lorenzolfm/lune-site:.*|image: docker.io/lorenzolfm/lune-site:${SHA}|" "$manifest"
+
+      - name: Commit and push to homelab
+        working-directory: homelab
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git diff --quiet && { echo "image tag already up to date"; exit 0; }
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add apps/lune-site/app.yaml
+          git commit -m "Update lune-site image to ${SHA}"
+          git push

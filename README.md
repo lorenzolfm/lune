@@ -3,7 +3,7 @@
 The terminals of a worktree beside a sidebar of every project, on this machine
 and on the others you watch, and what the agent in each terminal is doing.
 
-[Website](https://lorenzolfm.github.io/lune/)
+[Website](https://lune.lorenzo.sh)
 
 ![lune: a sidebar of three projects, with the lune project's main worktree open in a fish shell](docs/media/lune.png)
 
