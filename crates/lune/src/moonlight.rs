@@ -1,5 +1,9 @@
-use lune_protocol::moonlight::{self, Rgb};
-use ratatui::style::Color;
+use std::env;
+
+use lune_protocol::moonlight::{self, ColorScheme, Contrast, Hue, Rgb, Theme};
+use luned::theme::Chosen;
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier};
 
 pub const fn colour_of(Rgb { red, green, blue }: Rgb) -> Color {
     Color::Rgb(red, green, blue)
@@ -20,7 +24,528 @@ pub const PEACH: Color = colour_of(moonlight::PEACH);
 pub const MUTE: Color = colour_of(moonlight::MUTE);
 pub const ACCENT: Color = colour_of(moonlight::ACCENT);
 
+pub const DELETED: Color = colour_of(DARK_TINTS.deleted);
+pub const DELETED_EMPHASIS: Color = colour_of(DARK_TINTS.deleted_emphasis);
+pub const ADDED: Color = colour_of(DARK_TINTS.added);
+pub const ADDED_EMPHASIS: Color = colour_of(DARK_TINTS.added_emphasis);
+pub const CURSOR: Color = colour_of(DARK_TINTS.cursor);
+pub const SELECTED: Color = colour_of(DARK_TINTS.selected);
+pub const FOUND: Color = colour_of(DARK_TINTS.found);
+pub const HEADER: Color = colour_of(DARK_TINTS.header);
+
+#[must_use]
+pub const fn hue(hue: Hue) -> Color {
+    colour_of(moonlight::DARK.hue(hue))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tints {
+    deleted: Rgb,
+    deleted_emphasis: Rgb,
+    added: Rgb,
+    added_emphasis: Rgb,
+    cursor: Rgb,
+    selected: Rgb,
+    found: Rgb,
+    header: Rgb,
+}
+
+impl Tints {
+    const fn of(scheme: ColorScheme, contrast: Contrast) -> Tints {
+        match (scheme, contrast) {
+            (ColorScheme::Dark, Contrast::Standard) => DARK_TINTS,
+            (ColorScheme::Light, Contrast::Standard) => LIGHT_TINTS,
+            (ColorScheme::Dark, Contrast::High) => HIGH_CONTRAST_DARK_TINTS,
+            (ColorScheme::Light, Contrast::High) => HIGH_CONTRAST_LIGHT_TINTS,
+        }
+    }
+
+    const fn all(self) -> [Rgb; 8] {
+        [
+            self.deleted,
+            self.deleted_emphasis,
+            self.added,
+            self.added_emphasis,
+            self.cursor,
+            self.selected,
+            self.found,
+            self.header,
+        ]
+    }
+}
+
+const fn rgb(red: u8, green: u8, blue: u8) -> Rgb {
+    Rgb::new(red, green, blue)
+}
+
+const DARK_TINTS: Tints = Tints {
+    deleted: rgb(0x36, 0x22, 0x30),
+    deleted_emphasis: rgb(0x5c, 0x2e, 0x42),
+    added: rgb(0x21, 0x33, 0x2e),
+    added_emphasis: rgb(0x31, 0x57, 0x46),
+    cursor: rgb(0x2b, 0x29, 0x40),
+    selected: rgb(0x3d, 0x35, 0x5c),
+    found: rgb(0x59, 0x4b, 0x28),
+    header: rgb(0x23, 0x24, 0x34),
+};
+
+const LIGHT_TINTS: Tints = Tints {
+    deleted: rgb(0xfa, 0xe4, 0xea),
+    deleted_emphasis: rgb(0xf5, 0xd3, 0xdc),
+    added: rgb(0xe2, 0xf3, 0xe5),
+    added_emphasis: rgb(0xc7, 0xe8, 0xce),
+    cursor: rgb(0xec, 0xe9, 0xf7),
+    selected: rgb(0xdc, 0xd5, 0xf1),
+    found: rgb(0xf6, 0xe7, 0xb9),
+    header: rgb(0xf0, 0xef, 0xf7),
+};
+
+const HIGH_CONTRAST_DARK_TINTS: Tints = Tints {
+    deleted: rgb(0x2a, 0x12, 0x20),
+    deleted_emphasis: rgb(0x4a, 0x1b, 0x30),
+    added: rgb(0x0f, 0x24, 0x19),
+    added_emphasis: rgb(0x1d, 0x40, 0x30),
+    cursor: rgb(0x1d, 0x1a, 0x33),
+    selected: rgb(0x2e, 0x26, 0x50),
+    found: rgb(0x3f, 0x33, 0x10),
+    header: rgb(0x15, 0x14, 0x1f),
+};
+
+const HIGH_CONTRAST_LIGHT_TINTS: Tints = Tints {
+    deleted: rgb(0xfd, 0xe8, 0xed),
+    deleted_emphasis: rgb(0xf7, 0xd0, 0xda),
+    added: rgb(0xe6, 0xf6, 0xe9),
+    added_emphasis: rgb(0xcd, 0xee, 0xd4),
+    cursor: rgb(0xef, 0xed, 0xf9),
+    selected: rgb(0xe0, 0xda, 0xf4),
+    found: rgb(0xfa, 0xed, 0xc4),
+    header: rgb(0xf6, 0xf5, 0xfb),
+};
+
+const TOKENS_LEN: usize = 21;
+
+const fn tokens(theme: Theme, tints: Tints) -> [Rgb; TOKENS_LEN] {
+    let colours = theme.all();
+    let tinted = tints.all();
+    let mut tokens = [colours[0]; TOKENS_LEN];
+    let mut at = 0;
+    while at < colours.len() {
+        tokens[at] = colours[at];
+        at += 1;
+    }
+    while at < TOKENS_LEN {
+        tokens[at] = tinted[at - colours.len()];
+        at += 1;
+    }
+    tokens
+}
+
+const TOKENS: [Rgb; TOKENS_LEN] = tokens(moonlight::DARK, DARK_TINTS);
+
+const REVERSED_GROUNDS: [Rgb; 13] = [
+    moonlight::LIFTED,
+    moonlight::TEXT,
+    moonlight::RED,
+    moonlight::GREEN,
+    moonlight::YELLOW,
+    moonlight::BLUE,
+    moonlight::MAUVE,
+    moonlight::CYAN,
+    moonlight::PEACH,
+    moonlight::MUTE,
+    DARK_TINTS.cursor,
+    DARK_TINTS.selected,
+    DARK_TINTS.found,
+];
+
+const fn token_at(colour: Rgb) -> Option<usize> {
+    let mut at = 0;
+    while at < TOKENS_LEN {
+        if TOKENS[at].same(colour) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+const fn apart(colours: &[Rgb]) -> bool {
+    let mut first = 0;
+    while first < colours.len() {
+        let mut second = first + 1;
+        while second < colours.len() {
+            if colours[first].same(colours[second]) {
+                return false;
+            }
+            second += 1;
+        }
+        first += 1;
+    }
+    true
+}
+
+const fn stepped(colour: Rgb) -> Rgb {
+    let blue = if colour.blue == u8::MAX {
+        colour.blue - 1
+    } else {
+        colour.blue + 1
+    };
+    rgb(colour.red, colour.green, blue)
+}
+
+const _: () = {
+    assert!(apart(&TOKENS));
+    let schemes = [ColorScheme::Dark, ColorScheme::Light];
+    let contrasts = [Contrast::Standard, Contrast::High];
+    let mut scheme = 0;
+    while scheme < schemes.len() {
+        let mut contrast = 0;
+        while contrast < contrasts.len() {
+            let theme = Theme::of(schemes[scheme], contrasts[contrast]);
+            let tints = Tints::of(schemes[scheme], contrasts[contrast]);
+            assert!(apart(&tokens(theme, tints)));
+            contrast += 1;
+        }
+        scheme += 1;
+    }
+    let mut at = 0;
+    while at < TOKENS_LEN {
+        assert!(token_at(stepped(TOKENS[at])).is_none());
+        at += 1;
+    }
+    let mut at = 0;
+    while at < REVERSED_GROUNDS.len() {
+        assert!(token_at(REVERSED_GROUNDS[at]).is_some());
+        at += 1;
+    }
+};
+
+#[must_use]
+pub const fn foreign(red: u8, green: u8, blue: u8) -> Color {
+    let colour = rgb(red, green, blue);
+    match token_at(colour) {
+        Some(_) => colour_of(stepped(colour)),
+        None => Color::Rgb(red, green, blue),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Moonlight(ColorScheme, Contrast),
+    Colourless,
+}
+
+impl Look {
+    pub const DARK: Look = Look::Moonlight(ColorScheme::Dark, Contrast::Standard);
+
+    pub fn recolour(self, buffer: &mut Buffer) {
+        match self {
+            Look::DARK => {}
+            Look::Moonlight(scheme, contrast) => {
+                let to = tokens(Theme::of(scheme, contrast), Tints::of(scheme, contrast));
+                let swapped = |colour: Color| match token_of(colour) {
+                    Some(at) => colour_of(to[at]),
+                    None => colour,
+                };
+                for cell in &mut buffer.content {
+                    cell.fg = swapped(cell.fg);
+                    cell.bg = swapped(cell.bg);
+                    cell.underline_color = swapped(cell.underline_color);
+                }
+            }
+            Look::Colourless => {
+                let reset = |colour: Color| match token_of(colour) {
+                    Some(_) => Color::Reset,
+                    None => colour,
+                };
+                for cell in &mut buffer.content {
+                    let reversed =
+                        token_of(cell.bg).is_some_and(|at| REVERSED_GROUNDS.contains(&TOKENS[at]));
+                    if reversed {
+                        cell.modifier.insert(Modifier::REVERSED);
+                    }
+                    cell.fg = reset(cell.fg);
+                    cell.bg = reset(cell.bg);
+                    cell.underline_color = reset(cell.underline_color);
+                }
+            }
+        }
+    }
+}
+
+fn token_of(colour: Color) -> Option<usize> {
+    match colour {
+        Color::Rgb(red, green, blue) => token_at(rgb(red, green, blue)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Appearance {
+    chosen: Chosen,
+    colourless: bool,
+    guessed: Option<ColorScheme>,
+}
+
+impl Appearance {
+    #[must_use]
+    pub fn of_env(chosen: Chosen) -> Appearance {
+        let colourless = env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let guessed = env::var("COLORFGBG")
+            .ok()
+            .and_then(|said| scheme_of_fgbg(&said));
+        Appearance {
+            chosen,
+            colourless,
+            guessed,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn colourless() -> Appearance {
+        Appearance {
+            colourless: true,
+            ..Appearance::default()
+        }
+    }
+
+    #[must_use]
+    pub fn look(self, background: Option<Rgb>) -> Look {
+        if self.colourless {
+            return Look::Colourless;
+        }
+        match self.chosen {
+            Chosen::Fixed(scheme, contrast) => Look::Moonlight(scheme, contrast),
+            Chosen::Auto => {
+                let scheme = background
+                    .map(Rgb::scheme)
+                    .or(self.guessed)
+                    .unwrap_or(ColorScheme::Dark);
+                Look::Moonlight(scheme, Contrast::Standard)
+            }
+        }
+    }
+}
+
+fn scheme_of_fgbg(said: &str) -> Option<ColorScheme> {
+    let background: u8 = said.rsplit(';').next()?.parse().ok()?;
+    match background {
+        0..=6 | 8 => Some(ColorScheme::Dark),
+        7 | 9..=15 => Some(ColorScheme::Light),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 pub fn all() -> [Color; 13] {
     moonlight::ALL.map(colour_of)
+}
+
+#[cfg(test)]
+mod tests {
+    use lune_protocol::moonlight::{HIGH_CONTRAST_DARK, LIGHT};
+    use ratatui::layout::Rect;
+    use ratatui::style::Style;
+
+    use super::*;
+
+    const LOOKS: [Look; 5] = [
+        Look::DARK,
+        Look::Moonlight(ColorScheme::Light, Contrast::Standard),
+        Look::Moonlight(ColorScheme::Dark, Contrast::High),
+        Look::Moonlight(ColorScheme::Light, Contrast::High),
+        Look::Colourless,
+    ];
+
+    fn painted(style: Style) -> Buffer {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        buffer[(0, 0)].set_symbol("a").set_style(style);
+        buffer[(1, 0)]
+            .set_symbol("b")
+            .set_style(Style::new().fg(Color::Rgb(1, 2, 3)).bg(Color::Indexed(4)));
+        buffer
+    }
+
+    #[test]
+    fn dark_moonlight_paints_every_cell_as_drawn() {
+        let style = Style::new().fg(MUTE).bg(LIFTED).underline_color(RED);
+        let mut buffer = painted(style);
+        let drawn = buffer.clone();
+        Look::DARK.recolour(&mut buffer);
+        assert_eq!(buffer, drawn);
+    }
+
+    #[test]
+    fn another_theme_swaps_each_moonlight_colour_for_its_own() {
+        let mut buffer = painted(Style::new().fg(ACCENT).bg(SURFACE).underline_color(RED));
+        Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut buffer);
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.fg, colour_of(LIGHT.mauve));
+        assert_eq!(cell.bg, colour_of(LIGHT.surface));
+        assert_eq!(cell.underline_color, colour_of(LIGHT.red));
+        assert_eq!(buffer[(1, 0)].fg, Color::Rgb(1, 2, 3));
+        assert_eq!(buffer[(1, 0)].bg, Color::Indexed(4));
+
+        let mut buffer = painted(Style::new().fg(TEXT).bg(ADDED));
+        Look::Moonlight(ColorScheme::Dark, Contrast::High).recolour(&mut buffer);
+        assert_eq!(buffer[(0, 0)].fg, colour_of(HIGH_CONTRAST_DARK.text));
+        assert_eq!(buffer[(0, 0)].bg, colour_of(HIGH_CONTRAST_DARK_TINTS.added));
+    }
+
+    #[test]
+    fn every_moonlight_colour_has_a_place_in_every_theme() {
+        let named = [
+            INK,
+            TEXT,
+            SURFACE,
+            LIFTED,
+            RAISED,
+            RED,
+            GREEN,
+            YELLOW,
+            BLUE,
+            MAUVE,
+            CYAN,
+            PEACH,
+            MUTE,
+            DELETED,
+            DELETED_EMPHASIS,
+            ADDED,
+            ADDED_EMPHASIS,
+            CURSOR,
+            SELECTED,
+            FOUND,
+            HEADER,
+        ];
+        assert_eq!(named.len(), TOKENS_LEN);
+        for look in LOOKS {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+            for colour in named {
+                buffer[(0, 0)].set_style(Style::new().fg(colour));
+                look.recolour(&mut buffer);
+                let worn = buffer[(0, 0)].fg;
+                if look == Look::DARK {
+                    assert_eq!(worn, colour);
+                } else {
+                    assert_ne!(worn, colour, "{look:?} recolours {colour:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn colourless_keeps_hierarchy_with_reverse_and_bold() {
+        let mut buffer = painted(Style::new().fg(INK).bg(ACCENT).add_modifier(Modifier::BOLD));
+        Look::Colourless.recolour(&mut buffer);
+        let badge = &buffer[(0, 0)];
+        assert_eq!((badge.fg, badge.bg), (Color::Reset, Color::Reset));
+        assert!(badge.modifier.contains(Modifier::REVERSED | Modifier::BOLD));
+        assert_eq!(buffer[(1, 0)].fg, Color::Rgb(1, 2, 3));
+
+        let mut buffer = painted(Style::new().fg(TEXT).bg(LIFTED));
+        Look::Colourless.recolour(&mut buffer);
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+
+        let mut buffer = painted(Style::new().fg(MUTE).bg(RAISED));
+        Look::Colourless.recolour(&mut buffer);
+        let boxed = &buffer[(0, 0)];
+        assert_eq!((boxed.fg, boxed.bg), (Color::Reset, Color::Reset));
+        assert!(!boxed.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_colour_lune_did_not_pick_is_never_taken_for_a_moonlight_one() {
+        let Color::Rgb(red, green, blue) = MUTE else {
+            panic!("moonlight colours are rgb");
+        };
+        let stepped = foreign(red, green, blue);
+        assert_eq!(stepped, Color::Rgb(red, green, blue + 1));
+        assert_eq!(foreign(1, 2, 3), Color::Rgb(1, 2, 3));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+        buffer[(0, 0)].set_style(Style::new().fg(stepped));
+        Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut buffer);
+        assert_eq!(buffer[(0, 0)].fg, stepped);
+    }
+
+    #[test]
+    fn the_terminal_background_picks_light_or_dark_unless_a_theme_is_set() {
+        let auto = Appearance::default();
+        let white = Some(rgb(0xff, 0xff, 0xff));
+        let black = Some(rgb(0x10, 0x10, 0x10));
+        let light = Look::Moonlight(ColorScheme::Light, Contrast::Standard);
+        assert_eq!(auto.look(None), Look::DARK);
+        assert_eq!(auto.look(white), light);
+        assert_eq!(auto.look(black), Look::DARK);
+
+        let guessed = Appearance {
+            guessed: Some(ColorScheme::Light),
+            ..auto
+        };
+        assert_eq!(guessed.look(None), light);
+        assert_eq!(guessed.look(black), Look::DARK);
+
+        let high = Appearance {
+            chosen: Chosen::Fixed(ColorScheme::Dark, Contrast::High),
+            ..auto
+        };
+        assert_eq!(
+            high.look(white),
+            Look::Moonlight(ColorScheme::Dark, Contrast::High)
+        );
+
+        let colourless = Appearance {
+            colourless: true,
+            ..high
+        };
+        assert_eq!(colourless.look(white), Look::Colourless);
+    }
+
+    #[test]
+    fn colorfgbg_names_the_background_last() {
+        assert_eq!(scheme_of_fgbg("15;0"), Some(ColorScheme::Dark));
+        assert_eq!(scheme_of_fgbg("0;15"), Some(ColorScheme::Light));
+        assert_eq!(scheme_of_fgbg("0;default;7"), Some(ColorScheme::Light));
+        assert_eq!(scheme_of_fgbg("15;8"), Some(ColorScheme::Dark));
+        assert_eq!(scheme_of_fgbg("15;default"), None);
+        assert_eq!(scheme_of_fgbg("0;16"), None);
+        assert_eq!(scheme_of_fgbg(""), None);
+    }
+
+    fn floor(scheme: ColorScheme, contrast: Contrast) -> f64 {
+        match (scheme, contrast) {
+            (ColorScheme::Dark, Contrast::Standard) => 2.7,
+            (ColorScheme::Light, Contrast::Standard) => 4.5,
+            (_, Contrast::High) => 5.0,
+        }
+    }
+
+    #[test]
+    fn text_stays_readable_on_every_tint() {
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let theme = Theme::of(scheme, contrast);
+                let floor = floor(scheme, contrast);
+                for tint in Tints::of(scheme, contrast).all() {
+                    for foreground in [
+                        theme.text,
+                        theme.mute,
+                        theme.red,
+                        theme.green,
+                        theme.yellow,
+                        theme.blue,
+                        theme.mauve,
+                        theme.cyan,
+                        theme.peach,
+                    ] {
+                        let ratio = foreground.contrast(tint);
+                        assert!(
+                            ratio >= floor,
+                            "{foreground:?} on {tint:?} in {scheme:?} {contrast:?} is \
+                             {ratio:.2}:1, below {floor}:1"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

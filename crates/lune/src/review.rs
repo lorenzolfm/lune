@@ -54,13 +54,13 @@ const _: () = assert!(SIDEBAR_WIDTH_COLS < SIDEBAR_PANE_COLS_MIN);
 const _: () = assert!(KITTY_CHUNK_BYTES > 0);
 const _: () = assert!(KITTY_CHUNK_BYTES.is_multiple_of(4));
 
-const DEL_BG: Color = Color::Rgb(0x36, 0x22, 0x30);
-const DEL_EMPH_BG: Color = Color::Rgb(0x5c, 0x2e, 0x42);
-const ADD_BG: Color = Color::Rgb(0x21, 0x33, 0x2e);
-const ADD_EMPH_BG: Color = Color::Rgb(0x31, 0x57, 0x46);
-const CURSOR_BG: Color = Color::Rgb(0x2b, 0x29, 0x40);
-const SELECT_BG: Color = Color::Rgb(0x3d, 0x35, 0x5c);
-const SEARCH_BG: Color = Color::Rgb(0x59, 0x4b, 0x28);
+const DEL_BG: Color = moonlight::DELETED;
+const DEL_EMPH_BG: Color = moonlight::DELETED_EMPHASIS;
+const ADD_BG: Color = moonlight::ADDED;
+const ADD_EMPH_BG: Color = moonlight::ADDED_EMPHASIS;
+const CURSOR_BG: Color = moonlight::CURSOR;
+const SELECT_BG: Color = moonlight::SELECTED;
+const SEARCH_BG: Color = moonlight::FOUND;
 
 const RIBBON_PALETTE: RibbonPalette = RibbonPalette {
     red_fill: Rgb::new(0x4f, 0x29, 0x39),

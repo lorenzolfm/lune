@@ -812,7 +812,7 @@ impl Entry for FlowEntry {
             Modifier::empty()
         };
         let hue = Style::new()
-            .fg(moonlight::colour_of(self.status.hue()))
+            .fg(moonlight::hue(self.status.hue()))
             .add_modifier(weight);
         let name = Style::new().fg(moonlight::TEXT);
         let mut lines = named_lines(&Span::styled(glyph, hue), &self.name, name, width);

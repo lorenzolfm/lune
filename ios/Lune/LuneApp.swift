@@ -33,7 +33,6 @@ struct LuneApp: App {
                 }
             }
             .environment(luned)
-            .preferredColorScheme(.dark)
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
         }

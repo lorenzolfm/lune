@@ -13496,7 +13496,7 @@ pub fn lit(
 }
 
 pub(crate) fn colour_of(project: ProjectId) -> Color {
-    moonlight::colour_of(project_colour::of(project.get()))
+    moonlight::hue(project_colour::of(project.get()))
 }
 
 fn margin(here: bool) -> Span<'static> {
@@ -13833,7 +13833,7 @@ fn flow_line(
         Modifier::empty()
     };
     let style = Style::new()
-        .fg(moonlight::colour_of(flow.status.hue()))
+        .fg(moonlight::hue(flow.status.hue()))
         .add_modifier(weight);
     let room = width.saturating_sub(LABEL + 1);
     let badge = cut(&flow_line_text(flow), room);
@@ -14597,9 +14597,7 @@ mod tests {
                 cell.symbol(),
                 cell.fg
             );
-            let named = project_colour::ALL
-                .map(moonlight::colour_of)
-                .contains(&cell.bg)
+            let named = project_colour::ALL.map(moonlight::hue).contains(&cell.bg)
                 && cell.fg == moonlight::INK;
             let on = backgrounds.contains(&cell.bg) || named;
             assert!(on, "{:?} on {:?}", cell.symbol(), cell.bg);

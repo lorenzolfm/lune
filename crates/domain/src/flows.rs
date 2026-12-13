@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use lune_protocol::github::{Checks, GitHubPullPage, PULL_PAGE_BYTES_MAX, PullPage};
-use lune_protocol::moonlight::{self, Rgb};
+use lune_protocol::moonlight::Hue;
 use lune_protocol::said::Said;
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
@@ -4621,14 +4621,14 @@ pub enum FlowBadgeKind {
 
 impl FlowBadgeKind {
     #[must_use]
-    pub const fn hue(self) -> Rgb {
+    pub const fn hue(self) -> Hue {
         match self {
-            FlowBadgeKind::Queued => moonlight::MUTE,
-            FlowBadgeKind::Running => moonlight::CYAN,
-            FlowBadgeKind::WaitingInteractive => moonlight::ACCENT,
-            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::ReadyToMerge => moonlight::GREEN,
-            FlowBadgeKind::Paused => moonlight::RED,
-            FlowBadgeKind::Merged => moonlight::MAUVE,
+            FlowBadgeKind::Queued => Hue::Mute,
+            FlowBadgeKind::Running => Hue::Cyan,
+            FlowBadgeKind::WaitingInteractive => Hue::Accent,
+            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::ReadyToMerge => Hue::Green,
+            FlowBadgeKind::Paused => Hue::Red,
+            FlowBadgeKind::Merged => Hue::Mauve,
         }
     }
 
@@ -4703,12 +4703,12 @@ impl FlowStatus {
     }
 
     #[must_use]
-    pub const fn hue(self) -> Rgb {
+    pub const fn hue(self) -> Hue {
         match self {
             FlowStatus::Paused {
                 notice_dismissed: true,
                 ..
-            } => moonlight::MUTE,
+            } => Hue::Mute,
             _ => self.kind().hue(),
         }
     }
@@ -14155,7 +14155,7 @@ mod tests {
         );
         assert!(dismissed.status.is_notice_dismissed());
         assert!(!dismissed.status.needs_you());
-        assert_eq!(dismissed.status.hue(), moonlight::MUTE);
+        assert_eq!(dismissed.status.hue(), Hue::Mute);
         assert_eq!(dismissed.detail, before.detail);
         assert_eq!(dismissed.active_view, Some(view(10)));
         assert!(!dismissed.controls.contains(&FlowControl::DismissNotice));
