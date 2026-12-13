@@ -423,7 +423,7 @@ jobs:
       - &attic-push
         name: Push what this job built to the attic cache
         if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 30
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
