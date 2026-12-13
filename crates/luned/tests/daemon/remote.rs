@@ -2602,6 +2602,8 @@ fn a_link_pasted_on_another_machine_s_row_is_found_and_made_there() {
 
 #[test]
 fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() {
+    const LOOKING: &str = "looking for a clone of o/n";
+    const ASKING: &str = "asking GitHub what #7 is";
     let here = Host::new();
     let far = Host::new();
     FakeSsh::new(here.bin()).reaches("far", far.vars());
@@ -2612,8 +2614,6 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
     hosts(&here, "far\n");
     let _here = start(here.vars()).unwrap();
     reached(&here, "far", |_| true);
-    const LOOKING: &str = "looking for a clone of o/n";
-    const ASKING: &str = "asking GitHub what #7 is";
     let unlooked = scratch.join("unlooked");
     fs::write(&unlooked, "").unwrap();
     let main = clone.join("main").display().to_string();
