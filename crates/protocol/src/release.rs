@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::OnceLock;
 
+pub use crate::level::Side;
 use crate::level::{Fit, Levels, Speaks};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -178,16 +179,6 @@ impl Peer {
     }
 
     #[must_use]
-    pub fn speaks(&self) -> Speaks {
-        self.speaks
-    }
-
-    #[must_use]
-    pub fn is_own(&self) -> bool {
-        self.build == Some(own()) && self.speaks == Speaks::Levels(Levels::OWN)
-    }
-
-    #[must_use]
     pub fn named(&self, name: &str, pid: Option<impl fmt::Display>) -> String {
         let pid = pid.map_or_default(|pid| format!("pid {pid}; "));
         format!("{name} {self} ({pid}{})", self.speaks)
@@ -198,12 +189,6 @@ impl fmt::Display for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.spelled)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Behind,
-    Ahead,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,14 +237,7 @@ pub fn of(version: &str, built: Option<u64>, level: Option<u32>, min: Option<u32
     let peer = Peer::said(version, built, level, min);
     match peer.speaks.fit() {
         Fit::Compatible => Of::Compatible(peer),
-        Fit::Behind => Of::Incompatible(Incompatible {
-            peer,
-            side: Side::Behind,
-        }),
-        Fit::Ahead => Of::Incompatible(Incompatible {
-            peer,
-            side: Side::Ahead,
-        }),
+        Fit::Incompatible(side) => Of::Incompatible(Incompatible { peer, side }),
     }
 }
 
@@ -304,12 +282,12 @@ mod tests {
         let Of::Compatible(own) = of(VERSION, built(), level, min) else {
             panic!("this build is compatible with itself");
         };
-        assert!(own.is_own());
+        assert_eq!(own.build(), Some(super::own()));
         let theirs = Some(built().map_or(0, |built| built + 1));
         let Of::Compatible(other) = of("99.0.0", theirs, level, min) else {
             panic!("another build at this level is compatible");
         };
-        assert!(!other.is_own());
+        assert_ne!(other.build(), Some(super::own()));
         assert_eq!(other.to_string(), spelled("99.0.0", theirs));
         let unread = Peer::said("0.3.0-rc.1", built(), level, min);
         assert_eq!(unread.build(), None);

@@ -125,8 +125,6 @@ pub(super) static RELAYED: Semaphore = Semaphore::const_new(RELAYED_MAX);
 
 static KEPT: Mutex<BTreeMap<PathBuf, Matched>> = Mutex::new(BTreeMap::new());
 
-static MATCHED: AtomicI32 = AtomicI32::new(0);
-
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
 #[derive(Clone)]
@@ -851,6 +849,11 @@ fn listened_in() -> Result<PathBuf, Failure> {
     folder::find().map_err(|unfound| Failure::Own(unfound.to_string()))
 }
 
+fn running_pid() -> Option<Pid> {
+    let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    running.as_ref().map(|running| running.pid)
+}
+
 #[must_use]
 pub fn running() -> Option<crate::api::RunningMux> {
     let running = RUNNING
@@ -914,7 +917,7 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
         }))
         .await
         .map_err(io::Error::other)?;
-    if pid.is_some() && Pid::from_raw(MATCHED.load(Ordering::Relaxed)) == pid {
+    if pid.is_some() && running_pid() == pid {
         heard_ran(Some(Ran {
             pid,
             build: running_build(pid),
@@ -939,7 +942,6 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
             match release::of(version, *built, *protocol, *protocol_min) {
                 release::Of::Compatible(peer) => {
                     if let Some(pid) = pid {
-                        MATCHED.store(pid.as_raw_pid(), Ordering::Relaxed);
                         let running = Running { said, pid };
                         *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(running);
                     }
@@ -1989,6 +1991,18 @@ mod tests {
 
     use super::*;
 
+    fn runs_here() {
+        lune_protocol::stamp!();
+        let said = api::InfoResponse {
+            version: release::VERSION.to_owned(),
+            built: release::built(),
+            protocol: Some(lune_protocol::PROTOCOL),
+            protocol_min: Some(lune_protocol::PROTOCOL_MIN),
+        };
+        let pid = rustix::process::getpid();
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { said, pid });
+    }
+
     #[test]
     fn luned_refuses_to_stop_a_lune_mux_whose_socket_leads_back_to_it() {
         lune_protocol::stamp!();
@@ -2013,7 +2027,7 @@ mod tests {
         let socket = folder.path().join(SOCKET);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let matched = || match tasks.block_on(reached_at(&socket)) {
             Ok(Reached::Matched(matched)) => matched,
             Ok(Reached::Unreached | Reached::Incompatible(_)) => panic!("lune-mux is not matched"),
@@ -2038,7 +2052,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join(SOCKET);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let goes = {
             let socket = socket.clone();
             thread::spawn(move || {
@@ -2080,7 +2094,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join(SOCKET);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let Ok(Reached::Matched(matched)) = tasks.block_on(reached_at(&socket)) else {
             panic!("lune-mux is not matched");
         };
@@ -2116,7 +2130,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let socket = folder.path().join(SOCKET);
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        runs_here();
         let Ok(Reached::Matched(matched)) = tasks.block_on(reached_at(&socket)) else {
             panic!("lune-mux is not matched");
         };

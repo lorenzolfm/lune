@@ -37,9 +37,9 @@ impl Levels {
     #[must_use]
     pub fn fit(self, theirs: Levels) -> Fit {
         if theirs.level < self.min {
-            Fit::Behind
+            Fit::Incompatible(Side::Behind)
         } else if self.level < theirs.min {
-            Fit::Ahead
+            Fit::Incompatible(Side::Ahead)
         } else {
             Fit::Compatible
         }
@@ -55,6 +55,11 @@ impl fmt::Display for Levels {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
     Compatible,
+    Incompatible(Side),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
     Behind,
     Ahead,
 }
@@ -96,7 +101,9 @@ impl Speaks {
     #[must_use]
     pub fn fit(self) -> Fit {
         self.levels()
-            .map_or(Fit::Behind, |theirs| Levels::OWN.fit(theirs))
+            .map_or(Fit::Incompatible(Side::Behind), |theirs| {
+                Levels::OWN.fit(theirs)
+            })
     }
 }
 
@@ -131,8 +138,8 @@ mod tests {
         assert_eq!(own.fit(own), Fit::Compatible);
         assert_eq!(own.fit(levels(3, 1)), Fit::Compatible);
         assert_eq!(own.fit(levels(9, 5)), Fit::Compatible);
-        assert_eq!(own.fit(levels(2, 1)), Fit::Behind);
-        assert_eq!(own.fit(levels(9, 6)), Fit::Ahead);
+        assert_eq!(own.fit(levels(2, 1)), Fit::Incompatible(Side::Behind));
+        assert_eq!(own.fit(levels(9, 6)), Fit::Incompatible(Side::Ahead));
         for level in 0..12 {
             for min in 0..=level {
                 let theirs = levels(level, min);
@@ -140,8 +147,8 @@ mod tests {
                 assert_eq!(own.fit(theirs) == Fit::Compatible, mutual, "{theirs:?}");
                 let back = match own.fit(theirs) {
                     Fit::Compatible => Fit::Compatible,
-                    Fit::Behind => Fit::Ahead,
-                    Fit::Ahead => Fit::Behind,
+                    Fit::Incompatible(Side::Behind) => Fit::Incompatible(Side::Ahead),
+                    Fit::Incompatible(Side::Ahead) => Fit::Incompatible(Side::Behind),
                 };
                 assert_eq!(
                     theirs.fit(own),
@@ -154,11 +161,12 @@ mod tests {
 
     #[test]
     fn a_peer_that_says_no_range_is_behind() {
+        let behind = Fit::Incompatible(Side::Behind);
         assert_eq!(Levels::of(2, 3), None);
         assert_eq!(Speaks::said(None, None), Speaks::Unsaid);
-        assert_eq!(Speaks::said(None, None).fit(), Fit::Behind);
-        assert_eq!(Speaks::said(Some(2), Some(3)).fit(), Fit::Behind);
-        assert_eq!(Speaks::said(Some(PROTOCOL), None).fit(), Fit::Behind);
+        assert_eq!(Speaks::said(None, None).fit(), behind);
+        assert_eq!(Speaks::said(Some(2), Some(3)).fit(), behind);
+        assert_eq!(Speaks::said(Some(PROTOCOL), None).fit(), behind);
         assert_eq!(
             Speaks::said(Some(PROTOCOL), Some(PROTOCOL_MIN)),
             Speaks::Levels(Levels::OWN)
