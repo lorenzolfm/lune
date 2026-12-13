@@ -349,6 +349,7 @@
                 "luned"
                 "lune-diff"
                 "lune-domain"
+                "lune-macos-proc"
                 "lune-protocol"
                 "lune-mux"
                 "lune-phone"

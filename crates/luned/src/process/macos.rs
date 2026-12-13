@@ -206,14 +206,8 @@ pub fn parent(pid: u32) -> Option<u32> {
 #[must_use]
 pub fn meta(pid: u32) -> Option<ProcessMeta> {
     let bsd = bsd_info(pid)?;
-    let name_bytes: Vec<u8> = bsd
-        .pbi_comm
-        .iter()
-        .map(|ch| ch.cast_unsigned())
-        .take_while(|b| *b != 0)
-        .collect();
-    let name = String::from_utf8_lossy(&name_bytes).into_owned();
-    let exe = pid_exe(pid);
+    let name = lune_macos_proc::c_char_array_to_string(&bsd.pbi_comm);
+    let exe = lune_macos_proc::pid_exe(pid);
     let argv = procargs(pid).ok().and_then(|raw| {
         let laid = laid_in_procargs(&raw).ok()?;
         (!laid.argv.is_empty()).then(|| {
@@ -320,160 +314,30 @@ fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 }
 
 fn bsd_info_including_zombie(pid: Pid) -> Result<Option<libc::proc_bsdinfo>, ProcessStateError> {
-    let native: libc::c_int = pid.as_raw_pid();
-    let expected = size_of::<libc::proc_bsdinfo>();
-    let size = libc::c_int::try_from(expected).expect("it fits a c_int");
-    #[expect(
-        unsafe_code,
-        reason = "errno is cleared before calling proc_pidinfo, which writes at most `size` bytes \
-                  into a proc_bsdinfo of that size"
-    )]
-    let (read, bsd, error) = unsafe {
-        *libc::__error() = 0;
-        let mut bsd: libc::proc_bsdinfo = std::mem::zeroed();
-        let into = (&raw mut bsd).cast();
-        let read = libc::proc_pidinfo(native, libc::PROC_PIDTBSDINFO, 0, into, size);
-        let error = (read <= 0).then(io::Error::last_os_error);
-        (read, bsd, error)
-    };
-    if let Some(error) = error {
-        if Errno::from_io_error(&error) == Some(Errno::SRCH) {
-            return Ok(None);
+    lune_macos_proc::bsd_info(pid.as_raw_pid()).map_err(|error| match error {
+        lune_macos_proc::BsdInfoError::Io(io) => ProcessStateError::Io(io),
+        lune_macos_proc::BsdInfoError::ShortRead { expected, actual } => {
+            ProcessStateError::ShortRead { expected, actual }
         }
-        if error.raw_os_error() == Some(0) {
-            return Err(ProcessStateError::ShortRead {
-                expected,
-                actual: 0,
-            });
-        }
-        return Err(ProcessStateError::Io(error));
-    }
-    let actual = usize::try_from(read).expect("positive proc_pidinfo byte count fits usize");
-    if actual != expected {
-        return Err(ProcessStateError::ShortRead { expected, actual });
-    }
-    let expected_pid = u32::try_from(pid.as_raw_pid()).expect("Pid is positive");
-    assert_eq!(
-        bsd.pbi_pid, expected_pid,
-        "proc_pidinfo said another process"
-    );
-    Ok(Some(bsd))
+    })
 }
 
-#[must_use]
-pub fn same_root(pid: u32, root_pid: u32) -> bool {
-    if pid == root_pid {
-        return true;
-    }
-    let Some(a) = vnode_root(pid) else {
-        return false;
-    };
-    let Some(b) = vnode_root(root_pid) else {
-        return false;
-    };
-    a == b
-}
-
-fn pid_exe(pid: u32) -> Option<String> {
-    let native = libc::c_int::try_from(pid).ok()?;
-    let max = usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).expect("max path fits usize");
-    let mut buf = vec![0u8; max];
-    let buf_len = u32::try_from(buf.len()).expect("max path fits u32");
-    #[expect(
-        unsafe_code,
-        reason = "proc_pidpath writes at most `buf_len` bytes into `buf`"
-    )]
-    let written = unsafe { libc::proc_pidpath(native, buf.as_mut_ptr().cast(), buf_len) };
-    let written = usize::try_from(written)
-        .ok()
-        .filter(|n| *n > 0 && *n <= buf.len())?;
-    String::from_utf8(buf[..written].to_vec()).ok()
-}
-
-fn vnode_root(pid: u32) -> Option<String> {
-    let native = libc::c_int::try_from(pid).ok()?;
-    let size =
-        libc::c_int::try_from(size_of::<libc::proc_vnodepathinfo>()).expect("it fits a c_int");
-    #[expect(
-        unsafe_code,
-        reason = "proc_pidinfo writes at most `size` bytes into `info`"
-    )]
-    let (read, info) = unsafe {
-        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
-        let ptr = (&raw mut info).cast();
-        let read = libc::proc_pidinfo(native, libc::PROC_PIDVNODEPATHINFO, 0, ptr, size);
-        (read, info)
-    };
-    if read != size {
-        return None;
-    }
-    let bytes: Vec<u8> = info
-        .pvi_rdir
-        .vip_path
-        .as_flattened()
-        .iter()
-        .map(|ch| ch.cast_unsigned())
-        .take_while(|b| *b != 0)
-        .collect();
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
+pub use lune_macos_proc::same_root;
 
 fn unparsed(why: &str) -> Unread {
     Unread::Failed(why.to_owned())
 }
 
-#[expect(
-    unsafe_code,
-    reason = "sysctl writes into the buffer it is handed, and no further than the length it is told"
-)]
 fn procargs(pid: u32) -> Result<Vec<u8>, Unread> {
-    let Ok(native) = libc::c_int::try_from(pid) else {
+    let Ok(native) = libc::pid_t::try_from(pid) else {
         return Err(Unread::Failed(format!("pid {pid} does not fit a c_int")));
     };
-    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, native];
-    let name_count = libc::c_uint::try_from(name.len()).expect("three names fit a c_uint");
-    let mut size: libc::size_t = 0;
-    let sized = unsafe {
-        let into = ptr::null_mut();
-        libc::sysctl(
-            name.as_mut_ptr(),
-            name_count,
-            into,
-            &raw mut size,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if sized == -1 {
-        return Err(unread(pid, &io::Error::last_os_error()));
-    }
-    if size > EXEC_STRINGS_BYTES_MAX {
-        let most = EXEC_STRINGS_BYTES_MAX;
-        let why = format!("KERN_PROCARGS2 of {size} bytes runs past the {most} exec lays out");
-        return Err(Unread::Failed(why));
-    }
-    let mut procargs = vec![0_u8; size];
-    let read = unsafe {
-        let into = procargs.as_mut_ptr().cast();
-        libc::sysctl(
-            name.as_mut_ptr(),
-            name_count,
-            into,
-            &raw mut size,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if read == -1 {
-        return Err(unread(pid, &io::Error::last_os_error()));
-    }
-    assert!(
-        size <= procargs.len(),
-        "sysctl wrote {size} bytes into {}",
-        procargs.len()
-    );
-    procargs.truncate(size);
-    Ok(procargs)
+    lune_macos_proc::procargs(native, EXEC_STRINGS_BYTES_MAX).map_err(|error| match error {
+        lune_macos_proc::ProcargsError::Io(io) => unread(pid, &io),
+        lune_macos_proc::ProcargsError::TooLarge { size, limit } => Unread::Failed(format!(
+            "KERN_PROCARGS2 of {size} bytes runs past the {limit} exec lays out"
+        )),
+    })
 }
 
 const PROC_FLAG_INEXIT: u32 = 0x4;
@@ -554,17 +418,10 @@ pub(super) fn listed<P: Copy>(programs: &[(P, &str)]) -> Mine<P> {
 
 const PROC_FLAG_EXEC: u32 = 0x4000;
 
-#[expect(
-    unsafe_code,
-    reason = "proc_pidinfo writes at most the size it is given into a proc_bsdinfo of that size"
-)]
 fn forked(pid: u32) -> Option<bool> {
-    let pid = libc::c_int::try_from(pid).ok()?;
-    let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).expect("it fits a c_int");
-    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let into = (&raw mut bsd).cast();
-    let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, into, size) };
-    (read == size).then_some(bsd.pbi_flags & PROC_FLAG_EXEC == 0)
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    let bsd = lune_macos_proc::bsd_info(pid).ok()??;
+    Some(bsd.pbi_flags & PROC_FLAG_EXEC == 0)
 }
 
 pub(super) fn named(pid: u32) -> Option<String> {
@@ -976,25 +833,10 @@ pub struct ListeningSocket {
 
 #[must_use]
 pub fn children(pid: AgentPid) -> Vec<AgentPid> {
-    let Ok(native) = libc::c_int::try_from(pid.get()) else {
+    let Ok(native) = libc::pid_t::try_from(pid.get()) else {
         return Vec::new();
     };
-    let mut pids: Vec<libc::pid_t> = vec![0; PROCESS_CHILDREN_MAX];
-    let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).expect("a few KiB");
-    #[expect(
-        unsafe_code,
-        reason = "proc_listchildpids writes at most `bytes` into `pids`"
-    )]
-    let count = unsafe { libc::proc_listchildpids(native, pids.as_mut_ptr().cast(), bytes) };
-    let Ok(count) = usize::try_from(count) else {
-        return Vec::new();
-    };
-    assert!(
-        count <= PROCESS_CHILDREN_MAX,
-        "proc_listchildpids returned {count} > {PROCESS_CHILDREN_MAX}"
-    );
-    pids.truncate(count);
-    let found: Vec<AgentPid> = pids
+    let found: Vec<AgentPid> = lune_macos_proc::child_pids(native, PROCESS_CHILDREN_MAX)
         .into_iter()
         .filter_map(|child| u32::try_from(child).ok().and_then(AgentPid::new))
         .collect();
@@ -1005,13 +847,7 @@ pub fn children(pid: AgentPid) -> Vec<AgentPid> {
 #[must_use]
 pub fn process_comm(pid: AgentPid) -> Option<String> {
     let bsd = bsd_info(pid.get())?;
-    let name_bytes: Vec<u8> = bsd
-        .pbi_comm
-        .iter()
-        .map(|ch| ch.cast_unsigned())
-        .take_while(|byte| *byte != 0)
-        .collect();
-    let name = String::from_utf8_lossy(&name_bytes).into_owned();
+    let name = lune_macos_proc::c_char_array_to_string(&bsd.pbi_comm);
     (!name.is_empty()).then_some(name)
 }
 
