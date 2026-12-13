@@ -133,10 +133,9 @@ impl Daemon for OverTailnet {
     }
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        if request.get_ref().review_only {
-            return Err(unserved("Ask review_only").into());
-        }
-        Daemon::ask(&*self.0, request).await
+        self.0
+            .ask_served(request, crate::asks::AskScope::Tailnet)
+            .await
     }
 
     async fn ask_review(
@@ -918,6 +917,18 @@ mod tests {
                         .map(drop),
                 ),
                 (
+                    "Ask on another machine",
+                    device
+                        .ask(api::AskRequest {
+                            on: Some(api::On {
+                                destination: "far".to_owned(),
+                            }),
+                            ..Default::default()
+                        })
+                        .await
+                        .map(drop),
+                ),
+                (
                     "Show",
                     device
                         .show(tokio_stream::iter(Vec::<ShowRequest>::new()))
@@ -1665,6 +1676,187 @@ mod tests {
                 Some(to_viewer::Event::Closed(_))
             ));
             drop(bridge);
+        });
+    }
+
+    #[test]
+    fn over_tailnet_ask_rejects_untracked_cwd_and_cross_scope_resume() {
+        use std::path::Path;
+
+        use crate::asks::{AskMode, SessionModes};
+        use crate::core::{Command, LocalSnapshot};
+        use crate::daemon::tracked_ask_cwd;
+        use crate::transcripts::SessionId;
+
+        let kept = api::projects::Held::Kept(api::projects::Kept {
+            projects: vec![
+                api::Project {
+                    id: 1,
+                    name: "plain".to_owned(),
+                    dir: "/w/plain".to_owned(),
+                    missing: false,
+                    holds: Some(api::project::Holds::Folder(api::Worktree {
+                        id: 10,
+                        name: "plain".to_owned(),
+                        folder: "/w/plain".to_owned(),
+                        ..Default::default()
+                    })),
+                },
+                api::Project {
+                    id: 2,
+                    name: "lune".to_owned(),
+                    dir: "/w/lune".to_owned(),
+                    missing: false,
+                    holds: Some(api::project::Holds::Clone(api::project::Clone {
+                        worktrees: vec![api::Worktree {
+                            id: 20,
+                            name: "feat".to_owned(),
+                            folder: "/w/lune/feat".to_owned(),
+                            ..Default::default()
+                        }],
+                        listing: None,
+                    })),
+                },
+            ],
+            version: None,
+        });
+        assert!(tracked_ask_cwd(&kept, Path::new("/w/plain")));
+        assert!(tracked_ask_cwd(&kept, Path::new("/w/plain/")));
+        assert!(tracked_ask_cwd(&kept, Path::new("/w/lune")));
+        assert!(tracked_ask_cwd(&kept, Path::new("/w/lune/feat")));
+        assert!(!tracked_ask_cwd(&kept, Path::new("/etc")));
+        assert!(!tracked_ask_cwd(&kept, Path::new("/w/lune-other")));
+        assert!(!tracked_ask_cwd(&kept, Path::new("/w/lune/../etc")));
+        assert!(!tracked_ask_cwd(&kept, Path::new("/w/lune/untracked")));
+        assert!(!tracked_ask_cwd(
+            &api::projects::Held::Unkept("none".to_owned()),
+            Path::new("/w/lune"),
+        ));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let folder = tempfile::tempdir().unwrap();
+            let socket = folder.path().join("tailnet.sock");
+            let (core, questions) = mpsc::sync_channel(8);
+            let (layouts, _laid) = mpsc::sync_channel(1);
+            let (flows, _flows) = mpsc::sync_channel(1);
+            let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let bridges = Arc::default();
+            let forwards = Arc::new(crate::forwards::Forwards::new(
+                Arc::clone(&bridges),
+                core.clone(),
+                Arc::default(),
+            ));
+            let ask_sessions = Arc::new(SessionModes::in_memory());
+            let local_session = SessionId::parse("1111aaaa").unwrap();
+            ask_sessions.record(local_session.clone(), AskMode::General);
+
+            let local_projects = kept.clone();
+            std::thread::spawn(move || {
+                while let Ok(command) = questions.recv() {
+                    if let Command::HostLocal(answer) = command {
+                        let _ =
+                            answer.send(LocalSnapshot::for_test_projects(local_projects.clone()));
+                    }
+                }
+            });
+
+            let host = Host {
+                started: SystemTime::now(),
+                machine: None,
+                folders: crate::transcripts::Folders::default(),
+                core,
+                watchers: Arc::default(),
+                bridges,
+                layouts,
+                flows,
+                review_watch,
+                listings: Arc::default(),
+                git_refresher: crate::git::Refresher::disconnected(),
+                ask_sessions,
+                hardware: Arc::default(),
+                cloning: Arc::default(),
+                ack_posts: Arc::default(),
+                forwards,
+            };
+            let incoming = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(OverTailnet(Arc::new(host))))
+                    .serve_with_incoming(incoming),
+            );
+            let channel = Endpoint::from_static("http://luned")
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = socket.clone();
+                    async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+                }))
+                .await
+                .unwrap();
+            let mut device = DaemonClient::new(channel);
+
+            for bad_cwd in [
+                "/etc",
+                "/w/lune-other",
+                "/w/lune/../etc",
+                "/w/lune/untracked",
+            ] {
+                let err = device
+                    .ask(api::AskRequest {
+                        cwd: Some(bad_cwd.to_owned()),
+                        words: "which agents run".to_owned(),
+                        turn: 10,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), Code::PermissionDenied, "{bad_cwd}: {err:?}");
+                assert!(
+                    err.message().contains("Ask outside tracked projects"),
+                    "{bad_cwd}: {}",
+                    err.message()
+                );
+            }
+
+            let cross_scope = device
+                .ask(api::AskRequest {
+                    cwd: Some("/w/lune".to_owned()),
+                    words: "continue".to_owned(),
+                    resumed: Some(local_session.as_str().to_owned()),
+                    turn: 11,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(cross_scope.code(), Code::FailedPrecondition);
+            assert!(
+                cross_scope
+                    .message()
+                    .contains("cannot be resumed in tailnet mode"),
+                "{}",
+                cross_scope.message()
+            );
+
+            let unrecorded = device
+                .ask(api::AskRequest {
+                    cwd: Some("/w/lune/feat".to_owned()),
+                    words: "continue".to_owned(),
+                    resumed: Some("9999ffff".to_owned()),
+                    turn: 12,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(unrecorded.code(), Code::FailedPrecondition);
+            assert!(
+                unrecorded
+                    .message()
+                    .contains("not a recorded tailnet session"),
+                "{}",
+                unrecorded.message()
+            );
         });
     }
 }

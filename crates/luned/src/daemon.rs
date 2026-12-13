@@ -75,7 +75,7 @@ use crate::api::{
     TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
     UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
-use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
+use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
 use crate::folder::{self, Folder, LOCK, Refusal};
@@ -1251,20 +1251,7 @@ impl Daemon for Host {
     type AskStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        let (on, asked) = Asked::of(request.into_inner()).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged(on).await? {
-            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.counted(steps)));
-        }
-        let mode = asked.mode();
-        if let Some(session) = asked.resumed() {
-            self.ask_sessions
-                .check_resume(session, mode)
-                .map_err(PreconditionFailed::new)?;
-        }
-        let sessions = Arc::clone(&self.ask_sessions);
-        let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
-        Ok(Response::new(self.counted(steps)))
+        self.ask_served(request, AskScope::Local).await
     }
 
     type AskReviewStream = Counted<Result<AskResponse, Status>>;
@@ -3146,6 +3133,37 @@ fn holders(projects: &api::projects::Held) -> Result<Holders, HoldersError> {
     }
 }
 
+fn unserved_over_tailnet(call: &str) -> UnservedCall {
+    let call = Said::new(call.to_owned()).expect("unserved call name is non-empty");
+    UnservedCall::new(call)
+}
+
+fn tracked_ask_cwd(projects: &api::projects::Held, cwd: &std::path::Path) -> bool {
+    let Some(cwd) = cwd.to_str() else {
+        return false;
+    };
+    let Ok(candidate) = Dir::parse_normalized(cwd) else {
+        return false;
+    };
+    let api::projects::Held::Kept(kept) = projects else {
+        return false;
+    };
+    kept.projects.iter().any(|project| {
+        if Dir::parse_normalized(&project.dir).ok().as_ref() == Some(&candidate) {
+            return true;
+        }
+        match &project.holds {
+            Some(api::project::Holds::Folder(worktree)) => {
+                Dir::parse_normalized(&worktree.folder).ok().as_ref() == Some(&candidate)
+            }
+            Some(api::project::Holds::Clone(clone)) => clone.worktrees.iter().any(|worktree| {
+                Dir::parse_normalized(&worktree.folder).ok().as_ref() == Some(&candidate)
+            }),
+            None => false,
+        }
+    })
+}
+
 fn talked<T>(
     sessions: Arc<SessionModes>,
     mode: AskMode,
@@ -3353,6 +3371,43 @@ impl Host {
         S: Stream + Send + 'static,
     {
         Counted::on(Arc::clone(&self.watchers), stream)
+    }
+
+    async fn ask_served(
+        &self,
+        request: Request<AskRequest>,
+        scope: AskScope,
+    ) -> Result<Response<<Host as Daemon>::AskStream>, Status> {
+        if scope == AskScope::Tailnet {
+            if request.get_ref().review_only {
+                return Err(unserved_over_tailnet("Ask review_only").into());
+            }
+            if request.get_ref().on.is_some() {
+                return Err(unserved_over_tailnet("Ask on another machine").into());
+            }
+        }
+        let (on, asked) =
+            Asked::of_scoped(request.into_inner(), scope).map_err(InvalidRequest::new)?;
+        if scope == AskScope::Tailnet {
+            if let Some(cwd) = asked.cwd() {
+                let local = self.host_local().await?.into_local();
+                if !tracked_ask_cwd(&local.projects, cwd) {
+                    return Err(unserved_over_tailnet("Ask outside tracked projects").into());
+                }
+            }
+        } else if let Some(mut daemon) = self.bridged(on).await? {
+            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
+            return Ok(Response::new(self.counted(steps)));
+        }
+        let mode = asked.mode();
+        if let Some(session) = asked.resumed() {
+            self.ask_sessions
+                .check_resume(session, mode)
+                .map_err(PreconditionFailed::new)?;
+        }
+        let sessions = Arc::clone(&self.ask_sessions);
+        let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
+        Ok(Response::new(self.counted(steps)))
     }
 
     async fn frames_served(
