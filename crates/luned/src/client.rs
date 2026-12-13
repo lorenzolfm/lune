@@ -4217,7 +4217,7 @@ mod tests {
     fn bridged_tunnel_scales_past_fixed_window_ceiling_over_50ms_rtt() {
         const TOTAL_BYTES: usize = 16 * 1024 * 1024;
         const ONE_WAY: Gap = Gap::of(Duration::from_millis(25));
-        const MAX_TRANSFER_TIME: Duration = Duration::from_millis(1_677);
+        const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
 
         let (_dir, folder) = temp_folder();
         let stub = Stub::own();

@@ -344,8 +344,10 @@ pub fn apart(gap: Gap) {
 }
 
 pub async fn apart_since(gap: Gap, since: Began) {
-    let deadline = tokio::time::Instant::from_std(since.0 + gap.0);
-    tokio::time::sleep_until(deadline).await;
+    let deadline = since.0 + gap.0;
+    if deadline > Instant::now() {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    }
 }
 
 fn blocks_no_runtime() {
