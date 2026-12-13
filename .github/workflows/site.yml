@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -37,6 +38,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: docker/build-push-action v7.4.0
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: site
@@ -50,29 +52,71 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
+          ref: main
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
 
-      - name: Update image tag in homelab
+      - name: Update and push image pin to homelab
         working-directory: homelab
         env:
           SHA: ${{ github.sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
+          if [[ ! $SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::invalid commit sha: ${SHA}" >&2
+            exit 1
+          fi
+          if [[ ! $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid image digest: ${DIGEST}" >&2
+            exit 1
+          fi
           manifest=apps/lune-site/app.yaml
-          grep -q "image: docker.io/lorenzolfm/lune-site:" "$manifest" \
-            || { echo "::error::no lune-site image line in $manifest - path or pattern is stale"; exit 1; }
-          sed -i "s|image: docker.io/lorenzolfm/lune-site:.*|image: docker.io/lorenzolfm/lune-site:${SHA}|" "$manifest"
-
-      - name: Commit and push to homelab
-        working-directory: homelab
-        env:
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          git diff --quiet && { echo "image tag already up to date"; exit 0; }
+          pattern='^[[:space:]]*image: docker\.io/lorenzolfm/lune-site:[^[:space:]#]+$'
+          target="docker.io/lorenzolfm/lune-site:${SHA}@${DIGEST}"
+          expected="^[[:space:]]*image: docker\\.io/lorenzolfm/lune-site:${SHA}@${DIGEST}$"
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
-          git add apps/lune-site/app.yaml
-          git commit -m "Update lune-site image to ${SHA}"
-          git push
+          attempts_max=3
+          for (( attempt = 1; attempt <= attempts_max; attempt++ )); do
+            if [[ ! -f $manifest ]]; then
+              echo "::error::missing homelab manifest: ${manifest}" >&2
+              exit 1
+            fi
+            status=0
+            matches="$(grep -cE -- "$pattern" "$manifest")" || status=$?
+            case "$status" in
+              0 | 1) ;;
+              *) exit "$status" ;;
+            esac
+            if (( matches != 1 )); then
+              echo "::error::expected 1 lune-site image line in ${manifest}, found ${matches}" >&2
+              exit 1
+            fi
+            sed -E -i "s|^([[:space:]]*image: )docker\\.io/lorenzolfm/lune-site:[^[:space:]#]+$|\\1${target}|" "$manifest"
+            status=0
+            updated="$(grep -cE -- "$expected" "$manifest")" || status=$?
+            case "$status" in
+              0 | 1) ;;
+              *) exit "$status" ;;
+            esac
+            if (( updated != 1 )); then
+              echo "::error::expected 1 updated lune-site image line in ${manifest}, found ${updated}" >&2
+              exit 1
+            fi
+            if git diff --quiet -- "$manifest"; then
+              echo "image pin already up to date"
+              exit 0
+            fi
+            git add -- "$manifest"
+            git commit -m "Update lune-site image to ${SHA}"
+            if git push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            if (( attempt == attempts_max )); then
+              echo "::error::failed to push ${manifest} update after ${attempts_max} attempts" >&2
+              exit 1
+            fi
+            git fetch --depth=1 origin main
+            git reset --hard FETCH_HEAD
+          done
