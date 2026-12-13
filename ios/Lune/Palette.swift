@@ -70,6 +70,13 @@ extension View {
             .scrollContentBackground(.hidden)
             .background(Palette.ink.ignoresSafeArea())
     }
+
+    func touchTarget(
+        minWidth: CGFloat = 44, minHeight: CGFloat = 44, alignment: Alignment = .center
+    ) -> some View {
+        frame(minWidth: minWidth, minHeight: minHeight, alignment: alignment)
+            .contentShape(Rectangle())
+    }
 }
 
 extension Color {
