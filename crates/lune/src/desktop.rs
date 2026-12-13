@@ -1,7 +1,9 @@
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::mpsc::{self as channel, UnboundedReceiver, UnboundedSender};
@@ -808,14 +810,635 @@ mod freedesktop {
     }
 }
 
+const DESKTOP_CONFIG_BYTES_MAX: usize = 1024 * 1024;
+
+const _: () = assert!(DESKTOP_CONFIG_BYTES_MAX > 0);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DesktopConfig {
+    terminal: Option<String>,
+    terminal_args: Vec<String>,
+    #[cfg(any(not(target_os = "macos"), test))]
+    window_manager: Option<String>,
+    #[cfg(any(not(target_os = "macos"), test))]
+    raise_command: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ParsedDesktopConfig {
+    config: DesktopConfig,
+    warnings: Vec<String>,
+}
+
+fn desktop_config_path() -> Option<PathBuf> {
+    let abs = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let dir = abs("XDG_CONFIG_HOME").or_else(|| abs("HOME").map(|home| home.join(".config")))?;
+    Some(dir.join("lune").join("config.toml"))
+}
+
+fn read_desktop_config_file(path: &Path) -> Result<Option<String>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let owner = meta.uid();
+    if owner != uid && owner != 0 {
+        return Err(format!(
+            "{} is owned by another user (uid {owner})",
+            path.display()
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("{} is writable by group or others", path.display()));
+    }
+    let limit = u64::try_from(DESKTOP_CONFIG_BYTES_MAX).expect("config byte limit fits u64");
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() > DESKTOP_CONFIG_BYTES_MAX {
+        return Err(format!(
+            "{} exceeds {DESKTOP_CONFIG_BYTES_MAX} bytes",
+            path.display()
+        ));
+    }
+    assert!(bytes.len() <= DESKTOP_CONFIG_BYTES_MAX);
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
+fn parse_non_empty_string(value: &toml::Value, setting: &str) -> Result<String, String> {
+    let Some(raw) = value.as_str() else {
+        return Err(format!("{setting} must be a string"));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{setting} must not be empty"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_string_list(value: &toml::Value, setting: &str) -> Result<Vec<String>, String> {
+    let Some(items) = value.as_array() else {
+        return Err(format!("{setting} must be an array of strings"));
+    };
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(entry) = item.as_str() else {
+            return Err(format!("{setting} must be an array of strings"));
+        };
+        parsed.push(entry.to_owned());
+    }
+    Ok(parsed)
+}
+
+fn parse_raise_command(value: &toml::Value) -> Result<Vec<String>, String> {
+    if let Some(raw) = value.as_str() {
+        let parts: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+        if parts.is_empty() {
+            return Err("desktop.raise_command must not be empty".to_owned());
+        }
+        return Ok(parts);
+    }
+    if let Some(items) = value.as_array() {
+        if items.is_empty() {
+            return Err("desktop.raise_command must not be empty".to_owned());
+        }
+        let mut parts = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let Some(entry) = item.as_str() else {
+                return Err(
+                    "desktop.raise_command must be a string or an array of strings".to_owned(),
+                );
+            };
+            if index == 0 && entry.trim().is_empty() {
+                return Err("desktop.raise_command program must not be empty".to_owned());
+            }
+            parts.push(entry.to_owned());
+        }
+        return Ok(parts);
+    }
+    Err("desktop.raise_command must be a string or an array of strings".to_owned())
+}
+
+fn parse_desktop_config_toml(text: &str) -> ParsedDesktopConfig {
+    let root = match text.parse::<toml::Table>() {
+        Ok(table) => table,
+        Err(error) => {
+            return ParsedDesktopConfig {
+                config: DesktopConfig::default(),
+                warnings: vec![format!("config.toml did not parse: {error}")],
+            };
+        }
+    };
+    let Some(desktop_val) = root.get("desktop") else {
+        return ParsedDesktopConfig::default();
+    };
+    let Some(desktop) = desktop_val.as_table() else {
+        return ParsedDesktopConfig {
+            config: DesktopConfig::default(),
+            warnings: vec!["[desktop] must be a table".to_owned()],
+        };
+    };
+
+    let mut config = DesktopConfig::default();
+    let mut warnings = Vec::new();
+
+    for (key, value) in desktop {
+        match key.as_str() {
+            "terminal" => match parse_non_empty_string(value, "desktop.terminal") {
+                Ok(terminal) => config.terminal = Some(terminal),
+                Err(warning) => warnings.push(warning),
+            },
+            "terminal_args" => match parse_string_list(value, "desktop.terminal_args") {
+                Ok(args) => config.terminal_args = args,
+                Err(warning) => warnings.push(warning),
+            },
+            "window_manager" => match parse_non_empty_string(value, "desktop.window_manager") {
+                Ok(wm) => {
+                    #[cfg(any(not(target_os = "macos"), test))]
+                    {
+                        config.window_manager = Some(wm);
+                    }
+                    #[cfg(all(target_os = "macos", not(test)))]
+                    {
+                        let _ = wm;
+                    }
+                }
+                Err(warning) => warnings.push(warning),
+            },
+            "raise_command" => match parse_raise_command(value) {
+                Ok(command) => {
+                    #[cfg(any(not(target_os = "macos"), test))]
+                    {
+                        config.raise_command = Some(command);
+                    }
+                    #[cfg(all(target_os = "macos", not(test)))]
+                    {
+                        let _ = command;
+                    }
+                }
+                Err(warning) => warnings.push(warning),
+            },
+            other => {
+                warnings.push(format!("unknown setting desktop.{other}"));
+            }
+        }
+    }
+
+    ParsedDesktopConfig { config, warnings }
+}
+
+fn load_desktop_config_from(path: Option<PathBuf>) -> DesktopConfig {
+    let Some(path) = path else {
+        return DesktopConfig::default();
+    };
+    let text = match read_desktop_config_file(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return DesktopConfig::default(),
+        Err(warning) => {
+            luned::log::say(&format!("ignoring [desktop] config: {warning}"));
+            return DesktopConfig::default();
+        }
+    };
+    let parsed = parse_desktop_config_toml(&text);
+    for warning in &parsed.warnings {
+        luned::log::say(&format!("ignoring malformed [desktop] config: {warning}"));
+    }
+    parsed.config
+}
+
+fn load_desktop_config() -> DesktopConfig {
+    load_desktop_config_from(desktop_config_path())
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub const TERMINAL: &str = "com.mitchellh.ghostty";
+
+#[cfg(any(target_os = "macos", test))]
+fn map_macos_terminal(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "ghostty" | "com.mitchellh.ghostty" => Some("com.mitchellh.ghostty".to_owned()),
+        "iterm" | "iterm2" | "iterm.app" | "com.googlecode.iterm2" => {
+            Some("com.googlecode.iterm2".to_owned())
+        }
+        "wezterm" | "org.wezfurlong.wezterm" | "com.github.wez.wezterm" => {
+            Some("com.github.wez.wezterm".to_owned())
+        }
+        "alacritty" | "org.alacritty" => Some("org.alacritty".to_owned()),
+        "kitty" | "net.kovidgoyal.kitty" => Some("net.kovidgoyal.kitty".to_owned()),
+        "terminal" | "apple_terminal" | "terminal.app" | "com.apple.terminal" => {
+            Some("com.apple.Terminal".to_owned())
+        }
+        other
+            if other.contains('.')
+                && !other.contains('/')
+                && !other.chars().any(char::is_whitespace) =>
+        {
+            Some(trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_bundle_id(
+    configured: Option<&str>,
+    lune_terminal: Option<&str>,
+    term_program: Option<&str>,
+) -> String {
+    for candidate in [configured, lune_terminal, term_program]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(bundle_id) = map_macos_terminal(candidate) {
+            return bundle_id;
+        }
+    }
+    TERMINAL.to_owned()
+}
+
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn macos_terminal_bundle_id() -> String {
+    let config = load_desktop_config();
+    let lune_terminal = std::env::var("LUNE_TERMINAL").ok();
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    resolve_macos_bundle_id(
+        config.terminal.as_deref(),
+        lune_terminal.as_deref(),
+        term_program.as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_open_args(
+    bundle_id: &str,
+    terminal_args: &[String],
+    lune: &Path,
+    shell: &OsStr,
+    folder: Option<&Path>,
+) -> Vec<OsString> {
+    let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
+    match bundle_id {
+        "com.googlecode.iterm2" | "com.apple.Terminal" => {
+            let mut args = Vec::new();
+            if terminal_args.is_empty() {
+                args.push(OsString::from("-b"));
+                args.push(OsString::from(bundle_id));
+                if let Some(folder) = folder {
+                    args.push(folder.as_os_str().to_owned());
+                }
+            } else {
+                args.push(OsString::from("-n"));
+                args.push(OsString::from("-b"));
+                args.push(OsString::from(bundle_id));
+                args.push(OsString::from("--args"));
+                args.extend(terminal_args.iter().map(OsString::from));
+            }
+            args
+        }
+        "org.alacritty" => {
+            let mut args = vec![
+                OsString::from("-n"),
+                OsString::from("-b"),
+                OsString::from(bundle_id),
+                OsString::from("--args"),
+            ];
+            args.extend(terminal_args.iter().map(OsString::from));
+            if let Some(folder) = folder {
+                args.push(OsString::from("--working-directory"));
+                args.push(folder.as_os_str().to_owned());
+            }
+            args.extend([
+                OsString::from("-e"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+            args
+        }
+        "net.kovidgoyal.kitty" => {
+            let mut args = vec![
+                OsString::from("-n"),
+                OsString::from("-b"),
+                OsString::from(bundle_id),
+                OsString::from("--args"),
+            ];
+            args.extend(terminal_args.iter().map(OsString::from));
+            if let Some(folder) = folder {
+                args.push(OsString::from("--directory"));
+                args.push(folder.as_os_str().to_owned());
+            }
+            args.extend([
+                OsString::from("--"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+            args
+        }
+        "com.github.wez.wezterm" => {
+            let mut args = vec![
+                OsString::from("-n"),
+                OsString::from("-b"),
+                OsString::from(bundle_id),
+                OsString::from("--args"),
+            ];
+            args.extend(terminal_args.iter().map(OsString::from));
+            args.push(OsString::from("start"));
+            if let Some(folder) = folder {
+                args.push(OsString::from("--cwd"));
+                args.push(folder.as_os_str().to_owned());
+            }
+            args.extend([
+                OsString::from("--"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+            args
+        }
+        _ => {
+            let mut args = vec![
+                OsString::from("-n"),
+                OsString::from("-b"),
+                OsString::from(bundle_id),
+                OsString::from("--args"),
+            ];
+            args.extend(terminal_args.iter().map(OsString::from));
+            if let Some(folder) = folder {
+                args.push(OsString::from(format!(
+                    "--working-directory={}",
+                    folder.display()
+                )));
+            }
+            args.extend([
+                OsString::from("-e"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+            args
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn macos_open_args(lune: &Path, shell: &OsStr, folder: Option<&Path>) -> Vec<OsString> {
+    let config = load_desktop_config();
+    let lune_terminal = std::env::var("LUNE_TERMINAL").ok();
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let bundle_id = resolve_macos_bundle_id(
+        config.terminal.as_deref(),
+        lune_terminal.as_deref(),
+        term_program.as_deref(),
+    );
+    build_macos_open_args(&bundle_id, &config.terminal_args, lune, shell, folder)
+}
 
 #[cfg(not(target_os = "macos"))]
 pub const HYPRLAND_SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
 
 #[cfg(not(target_os = "macos"))]
 pub const WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
+
+#[cfg(not(target_os = "macos"))]
+pub const SWAY_SOCKET: &str = "SWAYSOCK";
+
+#[cfg(not(target_os = "macos"))]
+pub const X11_DISPLAY: &str = "DISPLAY";
+
+#[cfg(not(target_os = "macos"))]
+const LINUX_TERMINAL_CANDIDATES: &[&str] = &[
+    "ghostty",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "foot",
+    "x-terminal-emulator",
+];
+
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_LINUX_TERMINAL: &str = "ghostty";
+
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn sway_socket() -> Option<OsString> {
+    std::env::var_os(SWAY_SOCKET).filter(|value| !value.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn x11_display() -> Option<OsString> {
+    std::env::var_os(X11_DISPLAY).filter(|value| !value.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.mode() & 0o111 != 0))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_on_path_in(program: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    if program.contains('/') {
+        let candidate = PathBuf::from(program);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    find_on_path_in(program, std::env::var_os("PATH").as_deref())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_linux_terminal_name(
+    configured: Option<&str>,
+    lune_terminal: Option<&str>,
+    env_terminal: Option<&str>,
+    path_env: Option<&OsStr>,
+) -> String {
+    for candidate in [configured, lune_terminal, env_terminal]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    for candidate in LINUX_TERMINAL_CANDIDATES {
+        if find_on_path_in(candidate, path_env).is_some() {
+            return (*candidate).to_owned();
+        }
+    }
+    DEFAULT_LINUX_TERMINAL.to_owned()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinuxTerminalLaunch {
+    pub program: String,
+    pub args: Vec<OsString>,
+    pub cwd: Option<PathBuf>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_linux_terminal_launch(
+    program: String,
+    terminal_args: &[String],
+    lune: &Path,
+    shell: &OsStr,
+    folder: Option<&Path>,
+) -> LinuxTerminalLaunch {
+    let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
+    let basename = Path::new(&program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(&program)
+        .to_ascii_lowercase();
+    let mut args: Vec<OsString> = terminal_args.iter().map(OsString::from).collect();
+    match basename.as_str() {
+        "ghostty" => {
+            if let Some(folder) = folder {
+                args.push(OsString::from(format!(
+                    "--working-directory={}",
+                    folder.display()
+                )));
+            }
+            args.extend([
+                OsString::from("-e"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+        }
+        "kitty" => {
+            if let Some(folder) = folder {
+                args.push(OsString::from("--directory"));
+                args.push(folder.as_os_str().to_owned());
+            }
+            args.extend([
+                OsString::from("--"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+        }
+        "alacritty" => {
+            if let Some(folder) = folder {
+                args.push(OsString::from("--working-directory"));
+                args.push(folder.as_os_str().to_owned());
+            }
+            args.extend([
+                OsString::from("-e"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+        }
+        "wezterm" => {
+            args.push(OsString::from("start"));
+            if let Some(folder) = folder {
+                args.push(OsString::from("--cwd"));
+                args.push(folder.as_os_str().to_owned());
+            }
+            args.extend([
+                OsString::from("--"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+        }
+        "foot" => {
+            if let Some(folder) = folder {
+                args.push(OsString::from(format!(
+                    "--working-directory={}",
+                    folder.display()
+                )));
+            }
+            args.extend([
+                OsString::from("--"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+        }
+        _ => {
+            args.extend([
+                OsString::from("-e"),
+                shell.to_owned(),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from(quoted),
+            ]);
+        }
+    }
+    LinuxTerminalLaunch {
+        program,
+        args,
+        cwd: folder.map(Path::to_path_buf),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn linux_terminal_launch(
+    lune: &Path,
+    shell: &OsStr,
+    folder: Option<&Path>,
+) -> LinuxTerminalLaunch {
+    let config = load_desktop_config();
+    let lune_terminal = std::env::var("LUNE_TERMINAL").ok();
+    let env_terminal = std::env::var("TERMINAL").ok();
+    let path_env = std::env::var_os("PATH");
+    let program = resolve_linux_terminal_name(
+        config.terminal.as_deref(),
+        lune_terminal.as_deref(),
+        env_terminal.as_deref(),
+        path_env.as_deref(),
+    );
+    build_linux_terminal_launch(program, &config.terminal_args, lune, shell, folder)
+}
 
 #[cfg(not(target_os = "macos"))]
 const RUNTIME_ENTRIES_MAX: usize = 1024;
@@ -1123,6 +1746,294 @@ fn hypr_window_target(
         .map(|window| window.address.dispatch_target()))
 }
 
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X11Tool {
+    Wmctrl,
+    Xdotool,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RaiseBackend {
+    Custom(Vec<String>),
+    Hyprland,
+    Sway,
+    I3,
+    X11(X11Tool),
+    None,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct RaiseSignals<'a> {
+    hypr_socket_live: bool,
+    xdg_current_desktop: Option<&'a str>,
+    swaysock: Option<&'a str>,
+    i3sock: Option<&'a str>,
+    display: Option<&'a str>,
+    has_wmctrl: bool,
+    has_xdotool: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn desktop_list_contains(xdg_current_desktop: Option<&str>, target: &str) -> bool {
+    xdg_current_desktop.is_some_and(|list| {
+        list.split(':')
+            .any(|entry| entry.trim().eq_ignore_ascii_case(target))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn select_raise_backend(config: &DesktopConfig, signals: &RaiseSignals<'_>) -> RaiseBackend {
+    if let Some(command) = &config.raise_command {
+        return RaiseBackend::Custom(command.clone());
+    }
+    if let Some(wm) = &config.window_manager {
+        match wm.to_ascii_lowercase().as_str() {
+            "hyprland" => return RaiseBackend::Hyprland,
+            "sway" => return RaiseBackend::Sway,
+            "i3" => return RaiseBackend::I3,
+            "wmctrl" => return RaiseBackend::X11(X11Tool::Wmctrl),
+            "xdotool" => return RaiseBackend::X11(X11Tool::Xdotool),
+            "x11" | "xorg" => {
+                if signals.has_wmctrl {
+                    return RaiseBackend::X11(X11Tool::Wmctrl);
+                }
+                if signals.has_xdotool {
+                    return RaiseBackend::X11(X11Tool::Xdotool);
+                }
+                return RaiseBackend::None;
+            }
+            "none" | "off" => return RaiseBackend::None,
+            other => {
+                luned::log::say(&format!("unknown desktop.window_manager: {other}"));
+            }
+        }
+    }
+    if signals.hypr_socket_live || desktop_list_contains(signals.xdg_current_desktop, "hyprland") {
+        return RaiseBackend::Hyprland;
+    }
+    if signals.swaysock.is_some_and(|value| !value.is_empty())
+        || desktop_list_contains(signals.xdg_current_desktop, "sway")
+    {
+        return RaiseBackend::Sway;
+    }
+    if signals.i3sock.is_some_and(|value| !value.is_empty())
+        || desktop_list_contains(signals.xdg_current_desktop, "i3")
+    {
+        return RaiseBackend::I3;
+    }
+    if signals.display.is_some_and(|value| !value.is_empty()) {
+        if signals.has_wmctrl {
+            return RaiseBackend::X11(X11Tool::Wmctrl);
+        }
+        if signals.has_xdotool {
+            return RaiseBackend::X11(X11Tool::Xdotool);
+        }
+    }
+    RaiseBackend::None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sanitize_window_title(title: &str) -> String {
+    title.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn escape_regex_literal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sway_focus_criteria(title: &str) -> String {
+    let clean = sanitize_window_title(title);
+    let mut escaped = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\\\"),
+            '"' => escaped.push_str(r#"\""#),
+            '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    format!(r#"[title="^{escaped}$"] focus"#)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn xdotool_name_pattern(title: &str) -> String {
+    format!("^{}$", escape_regex_literal(&sanitize_window_title(title)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wmctrl_title_arg(title: &str) -> String {
+    sanitize_window_title(title)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn custom_raise_args(template: &[String], title: &str) -> Option<(String, Vec<String>)> {
+    let (program, rest) = template.split_first()?;
+    let mut replaced = false;
+    let mut args = Vec::with_capacity(rest.len() + 1);
+    for arg in rest {
+        if arg.contains("{title}") {
+            replaced = true;
+            args.push(arg.replace("{title}", title));
+        } else {
+            args.push(arg.clone());
+        }
+    }
+    if !replaced {
+        args.push(title.to_owned());
+    }
+    Some((program.clone(), args))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_hyprland(title: &str, signature: Option<OsString>) {
+    let Some(signature) = signature else {
+        luned::log::say("lune did not raise its window: no live Hyprland socket found");
+        return;
+    };
+    let clients = match std::process::Command::new("hyprctl")
+        .env(HYPRLAND_SIGNATURE, &signature)
+        .args(["clients", "-j"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(clients) => clients,
+        Err(error) => {
+            luned::log::say(&format!("hyprctl clients failed: {error}"));
+            return;
+        }
+    };
+    if !clients.status.success() {
+        luned::log::say(&format!("hyprctl clients exited with {}", clients.status));
+        return;
+    }
+    let at = match hypr_window_target(&clients.stdout, title) {
+        Ok(Some(at)) => at,
+        Ok(None) => return,
+        Err(error) => {
+            luned::log::say(&format!("hyprctl clients json invalid: {error}"));
+            return;
+        }
+    };
+    match std::process::Command::new("hyprctl")
+        .env(HYPRLAND_SIGNATURE, &signature)
+        .args(["dispatch", "focuswindow", &at])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            luned::log::say(&format!("hyprctl focuswindow exited with {status}"));
+        }
+        Err(error) => {
+            luned::log::say(&format!("hyprctl focuswindow failed: {error}"));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_sway_or_i3(program: &str, env_key: &str, socket: Option<OsString>, title: &str) {
+    let criteria = sway_focus_criteria(title);
+    let mut command = std::process::Command::new(program);
+    if let Some(socket) = socket {
+        command.env(env_key, socket);
+    }
+    match command
+        .arg(criteria)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            luned::log::say(&format!("{program} focus exited with {status}"));
+        }
+        Err(error) => {
+            luned::log::say(&format!("{program} focus failed: {error}"));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_x11(tool: X11Tool, display: Option<OsString>, title: &str) {
+    let (program, args) = match tool {
+        X11Tool::Wmctrl => (
+            "wmctrl",
+            vec!["-F".to_owned(), "-a".to_owned(), wmctrl_title_arg(title)],
+        ),
+        X11Tool::Xdotool => (
+            "xdotool",
+            vec![
+                "search".to_owned(),
+                "--name".to_owned(),
+                xdotool_name_pattern(title),
+                "windowactivate".to_owned(),
+            ],
+        ),
+    };
+    let mut command = std::process::Command::new(program);
+    if let Some(display) = display {
+        command.env(X11_DISPLAY, display);
+    }
+    match command
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            luned::log::say(&format!("{program} exited with {status}"));
+        }
+        Err(error) => {
+            luned::log::say(&format!("{program} failed: {error}"));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_custom(template: &[String], title: &str) {
+    let Some((program, args)) = custom_raise_args(template, title) else {
+        return;
+    };
+    match std::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            luned::log::say(&format!("{program} exited with {status}"));
+        }
+        Err(error) => {
+            luned::log::say(&format!("{program} failed: {error}"));
+        }
+    }
+}
+
 pub fn raise(title: Option<&str>) {
     #[cfg(target_os = "macos")]
     {
@@ -1141,47 +2052,43 @@ pub fn raise(title: Option<&str>) {
             }
         };
         slot.run(move || {
-            let Some(signature) = hypr_signature() else {
-                return;
+            let config = load_desktop_config();
+            let signature = hypr_signature();
+            let xdg_current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+            let swaysock = std::env::var("SWAYSOCK").ok();
+            let i3sock = std::env::var("I3SOCK").ok();
+            let display = std::env::var(X11_DISPLAY).ok();
+            let signals = RaiseSignals {
+                hypr_socket_live: signature.is_some(),
+                xdg_current_desktop: xdg_current_desktop.as_deref(),
+                swaysock: swaysock.as_deref(),
+                i3sock: i3sock.as_deref(),
+                display: display.as_deref(),
+                has_wmctrl: find_on_path("wmctrl").is_some(),
+                has_xdotool: find_on_path("xdotool").is_some(),
             };
-            let clients = match std::process::Command::new("hyprctl")
-                .env(HYPRLAND_SIGNATURE, &signature)
-                .args(["clients", "-j"])
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
-                Ok(clients) => clients,
-                Err(error) => {
-                    luned::log::say(&format!("hyprctl clients failed: {error}"));
-                    return;
+            match select_raise_backend(&config, &signals) {
+                RaiseBackend::Custom(template) => raise_custom(&template, &title),
+                RaiseBackend::Hyprland => raise_hyprland(&title, signature),
+                RaiseBackend::Sway => {
+                    raise_sway_or_i3("swaymsg", SWAY_SOCKET, sway_socket(), &title);
                 }
-            };
-            if !clients.status.success() {
-                luned::log::say(&format!("hyprctl clients exited with {}", clients.status));
-                return;
-            }
-            let at = match hypr_window_target(&clients.stdout, &title) {
-                Ok(Some(at)) => at,
-                Ok(None) => return,
-                Err(error) => {
-                    luned::log::say(&format!("hyprctl clients json invalid: {error}"));
-                    return;
+                RaiseBackend::I3 => {
+                    let program = if find_on_path("i3-msg").is_some() {
+                        "i3-msg"
+                    } else {
+                        "swaymsg"
+                    };
+                    raise_sway_or_i3(
+                        program,
+                        "I3SOCK",
+                        std::env::var_os("I3SOCK").filter(|value| !value.is_empty()),
+                        &title,
+                    );
                 }
-            };
-            match std::process::Command::new("hyprctl")
-                .env(HYPRLAND_SIGNATURE, &signature)
-                .args(["dispatch", "focuswindow", &at])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => {
-                    luned::log::say(&format!("hyprctl focuswindow exited with {status}"));
-                }
-                Err(error) => {
-                    luned::log::say(&format!("hyprctl focuswindow failed: {error}"));
+                RaiseBackend::X11(tool) => raise_x11(tool, x11_display(), &title),
+                RaiseBackend::None => {
+                    luned::log::say("no supported compositor tool found to raise lune window");
                 }
             }
         });
@@ -1207,14 +2114,20 @@ mod notifier {
     #[cfg(target_os = "macos")]
     use crate::peers::group;
 
-    use super::TERMINAL;
+    #[cfg(target_os = "macos")]
+    use super::macos_terminal_bundle_id;
 
-    pub fn posting(alert: &Alert, group: &str, clicked: Option<&str>) -> Vec<String> {
+    pub fn posting(
+        alert: &Alert,
+        group: &str,
+        clicked: Option<&str>,
+        bundle_id: &str,
+    ) -> Vec<String> {
         let mut args = vec![
             ("-group", group.to_owned()),
             ("-title", guarded(&alert.title)),
             ("-message", guarded(&alert.body)),
-            ("-activate", TERMINAL.to_owned()),
+            ("-activate", bundle_id.to_owned()),
         ];
         args.extend(
             alert
@@ -1227,14 +2140,14 @@ mod notifier {
             .collect()
     }
 
-    pub fn telling(told: &Told) -> Vec<String> {
+    pub fn telling(told: &Told, bundle_id: &str) -> Vec<String> {
         let mut args = vec![
             ("-title", guarded(&told.title)),
             ("-message", guarded(&told.body)),
         ];
         args.push(match &told.came {
             Came::Filed(link) => ("-open", link.url()),
-            Came::Unfiled => ("-activate", TERMINAL.to_owned()),
+            Came::Unfiled => ("-activate", bundle_id.to_owned()),
         });
         args.extend(
             told.came
@@ -1319,12 +2232,15 @@ mod notifier {
                         (None, _) | (_, Err(_)) => None,
                     };
                     posted.insert(alert.key.clone());
-                    if let Err(why) = run(&posting(&alert, &group, clicked.as_deref())) {
+                    let bundle_id = macos_terminal_bundle_id();
+                    if let Err(why) = run(&posting(&alert, &group, clicked.as_deref(), &bundle_id))
+                    {
                         say(events, &mut said, &why);
                     }
                 }
                 Order::Tell(told) => {
-                    if let Err(why) = run(&telling(&told)) {
+                    let bundle_id = macos_terminal_bundle_id();
+                    if let Err(why) = run(&telling(&told, &bundle_id)) {
                         say(events, &mut said, &why);
                     }
                 }
@@ -1374,7 +2290,7 @@ mod notifier {
             let said = format!("'/nix/x/bin/lune' clicked --socket {socket} 'lune-41'");
             assert_eq!(clicked, said);
             let rm = alert(Kind::Permission, "-rf: rm", Some(Sound::Bell));
-            let args = posting(&rm, "lune-41", Some(&clicked));
+            let args = posting(&rm, "lune-41", Some(&clicked), super::super::TERMINAL);
             let value = |args: &[String], flag: &str| {
                 let at = args.iter().position(|arg| arg == flag)?;
                 Some(args[at + 1].clone())
@@ -1385,7 +2301,7 @@ mod notifier {
             assert_eq!(said("-title"), r"\fix — needs permission");
             assert_eq!(
                 (said("-sound").as_str(), said("-activate").as_str()),
-                ("Ping", TERMINAL)
+                ("Ping", super::super::TERMINAL)
             );
             assert_eq!(said("-execute"), clicked);
             for text in [
@@ -1398,7 +2314,12 @@ mod notifier {
             ] {
                 assert_eq!(guarded(text), format!("\\{text}"));
             }
-            let again = posting(&alert(Kind::Done, "All done.", None), "lune-41", None);
+            let again = posting(
+                &alert(Kind::Done, "All done.", None),
+                "lune-41",
+                None,
+                super::super::TERMINAL,
+            );
             assert_eq!(
                 (value(&again, "-sound"), value(&again, "-execute")),
                 (None, None)
@@ -1415,7 +2336,7 @@ mod notifier {
                 came: Came::Filed(link),
             };
             let pairs = |told: &Told| -> Vec<(String, String)> {
-                let args = telling(told);
+                let args = telling(told, super::super::TERMINAL);
                 args.chunks(2)
                     .map(|pair| (pair[0].clone(), pair[1].clone()))
                     .collect()
@@ -1435,8 +2356,31 @@ mod notifier {
                 came: Came::Unfiled,
                 ..filed
             };
-            let said = [("-activate", TERMINAL), ("-sound", "Ping")];
+            let said = [("-activate", super::super::TERMINAL), ("-sound", "Ping")];
             assert_eq!(pairs(&refused)[2..], owned(&said));
+        }
+
+        #[test]
+        fn notifications_activate_the_resolved_macos_bundle_id() {
+            let rm = alert(Kind::Permission, "allow?", None);
+            let args = posting(&rm, "lune-41", None, "com.googlecode.iterm2");
+            let at = args
+                .iter()
+                .position(|arg| arg == "-activate")
+                .expect("-activate flag");
+            assert_eq!(args[at + 1], "com.googlecode.iterm2");
+
+            let told = Told {
+                title: "No issue filed".to_owned(),
+                body: "failed".to_owned(),
+                came: Came::Unfiled,
+            };
+            let args = telling(&told, "com.github.wez.wezterm");
+            let at = args
+                .iter()
+                .position(|arg| arg == "-activate")
+                .expect("-activate flag");
+            assert_eq!(args[at + 1], "com.github.wez.wezterm");
         }
     }
 }
@@ -1922,5 +2866,483 @@ mod tests {
                 String::from_utf8_lossy(invalid)
             );
         }
+    }
+
+    #[test]
+    fn desktop_config_parses_valid_fields_and_warns_on_malformed_entries() {
+        let empty = parse_desktop_config_toml("");
+        assert_eq!(empty.config, DesktopConfig::default());
+        assert_eq!(empty.warnings, Vec::<String>::new());
+
+        let parsed = parse_desktop_config_toml(
+            "[desktop]\nterminal = \"kitty\"\nterminal_args = [\"--single-instance\", \"--title=lune\"]\nwindow_manager = \"sway\"\nraise_command = [\"wmctrl\", \"-F\", \"-a\", \"{title}\"]\n",
+        );
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        assert_eq!(parsed.config.terminal.as_deref(), Some("kitty"));
+        assert_eq!(
+            parsed.config.terminal_args,
+            vec!["--single-instance".to_owned(), "--title=lune".to_owned()]
+        );
+        assert_eq!(parsed.config.window_manager.as_deref(), Some("sway"));
+        assert_eq!(
+            parsed.config.raise_command,
+            Some(vec![
+                "wmctrl".to_owned(),
+                "-F".to_owned(),
+                "-a".to_owned(),
+                "{title}".to_owned(),
+            ])
+        );
+
+        let string_cmd =
+            parse_desktop_config_toml("[desktop]\nraise_command = \"xdotool search {title}\"\n");
+        assert_eq!(string_cmd.warnings, Vec::<String>::new());
+        assert_eq!(
+            string_cmd.config.raise_command,
+            Some(vec![
+                "xdotool".to_owned(),
+                "search".to_owned(),
+                "{title}".to_owned(),
+            ])
+        );
+
+        let partial = parse_desktop_config_toml(
+            "[desktop]\nterminal = \"wezterm\"\nterminal_args = \"bad\"\nwindow_manager = 42\nraise_command = []\nextra = true\n",
+        );
+        assert_eq!(partial.config.terminal.as_deref(), Some("wezterm"));
+        assert_eq!(partial.config.terminal_args, Vec::<String>::new());
+        assert_eq!(partial.config.window_manager, None);
+        assert_eq!(partial.config.raise_command, None);
+        assert_eq!(partial.warnings.len(), 4);
+
+        let non_table = parse_desktop_config_toml("desktop = \"ghostty\"\n");
+        assert_eq!(non_table.config, DesktopConfig::default());
+        assert_eq!(non_table.warnings, vec!["[desktop] must be a table"]);
+
+        let bad_toml = parse_desktop_config_toml("[desktop\nterminal = \"kitty\"");
+        assert_eq!(bad_toml.config, DesktopConfig::default());
+        assert_eq!(bad_toml.warnings.len(), 1);
+    }
+
+    #[test]
+    fn desktop_config_file_loader_ignores_group_writable_and_missing_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(
+            load_desktop_config_from(Some(missing)),
+            DesktopConfig::default()
+        );
+
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "[desktop]\nterminal = \"alacritty\"\n").expect("write config");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).expect("chmod 664");
+        assert_eq!(
+            load_desktop_config_from(Some(file.clone())),
+            DesktopConfig::default()
+        );
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        let loaded = load_desktop_config_from(Some(file));
+        assert_eq!(loaded.terminal.as_deref(), Some("alacritty"));
+    }
+
+    #[test]
+    fn macos_bundle_id_resolves_priority_and_known_terminals() {
+        assert_eq!(resolve_macos_bundle_id(None, None, None), TERMINAL);
+        assert_eq!(
+            resolve_macos_bundle_id(None, None, Some("iTerm.app")),
+            "com.googlecode.iterm2"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(None, None, Some("WezTerm")),
+            "com.github.wez.wezterm"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(None, None, Some("Alacritty")),
+            "org.alacritty"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(None, None, Some("kitty")),
+            "net.kovidgoyal.kitty"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(None, None, Some("Apple_Terminal")),
+            "com.apple.Terminal"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(Some("kitty"), Some("wezterm"), Some("iTerm.app")),
+            "net.kovidgoyal.kitty"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(None, Some("alacritty"), Some("iTerm.app")),
+            "org.alacritty"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(Some("com.example.CustomTerm"), None, None),
+            "com.example.CustomTerm"
+        );
+        assert_eq!(
+            resolve_macos_bundle_id(Some("unknown"), None, Some("WezTerm")),
+            "com.github.wez.wezterm"
+        );
+    }
+
+    #[test]
+    fn macos_open_args_adapt_to_each_terminal() {
+        let lune = Path::new("/usr/local/bin/lune");
+        let shell = OsStr::new("/bin/zsh");
+        let folder = Path::new("/Users/me/work");
+
+        let ghostty =
+            build_macos_open_args("com.mitchellh.ghostty", &[], lune, shell, Some(folder));
+        assert_eq!(
+            ghostty,
+            vec![
+                OsString::from("-n"),
+                OsString::from("-b"),
+                OsString::from("com.mitchellh.ghostty"),
+                OsString::from("--args"),
+                OsString::from("--working-directory=/Users/me/work"),
+                OsString::from("-e"),
+                OsString::from("/bin/zsh"),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from("exec '/usr/local/bin/lune'"),
+            ]
+        );
+
+        let wezterm = build_macos_open_args(
+            "com.github.wez.wezterm",
+            &["--always-new-process".to_owned()],
+            lune,
+            shell,
+            Some(folder),
+        );
+        assert_eq!(
+            wezterm,
+            vec![
+                OsString::from("-n"),
+                OsString::from("-b"),
+                OsString::from("com.github.wez.wezterm"),
+                OsString::from("--args"),
+                OsString::from("--always-new-process"),
+                OsString::from("start"),
+                OsString::from("--cwd"),
+                OsString::from("/Users/me/work"),
+                OsString::from("--"),
+                OsString::from("/bin/zsh"),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from("exec '/usr/local/bin/lune'"),
+            ]
+        );
+
+        let kitty = build_macos_open_args("net.kovidgoyal.kitty", &[], lune, shell, Some(folder));
+        assert_eq!(
+            kitty[4..7],
+            [
+                OsString::from("--directory"),
+                OsString::from("/Users/me/work"),
+                OsString::from("--"),
+            ]
+        );
+
+        let alacritty = build_macos_open_args("org.alacritty", &[], lune, shell, Some(folder));
+        assert_eq!(
+            alacritty[4..7],
+            [
+                OsString::from("--working-directory"),
+                OsString::from("/Users/me/work"),
+                OsString::from("-e"),
+            ]
+        );
+
+        let iterm = build_macos_open_args("com.googlecode.iterm2", &[], lune, shell, Some(folder));
+        assert_eq!(
+            iterm,
+            vec![
+                OsString::from("-b"),
+                OsString::from("com.googlecode.iterm2"),
+                OsString::from("/Users/me/work"),
+            ]
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_terminal_resolution_follows_config_env_and_path_priority() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = tempfile::tempdir().expect("tempdir");
+        let kitty = bin.path().join("kitty");
+        fs::write(&kitty, "#!/bin/sh\n").expect("write kitty");
+        fs::set_permissions(&kitty, fs::Permissions::from_mode(0o755)).expect("chmod kitty");
+        let path_env = bin.path().as_os_str();
+
+        assert_eq!(
+            resolve_linux_terminal_name(
+                Some("wezterm"),
+                Some("alacritty"),
+                Some("foot"),
+                Some(path_env)
+            ),
+            "wezterm"
+        );
+        assert_eq!(
+            resolve_linux_terminal_name(None, Some("alacritty"), Some("foot"), Some(path_env)),
+            "alacritty"
+        );
+        assert_eq!(
+            resolve_linux_terminal_name(None, None, Some("foot"), Some(path_env)),
+            "foot"
+        );
+        assert_eq!(
+            resolve_linux_terminal_name(None, None, None, Some(path_env)),
+            "kitty"
+        );
+        assert_eq!(
+            resolve_linux_terminal_name(None, None, None, Some(OsStr::new(""))),
+            DEFAULT_LINUX_TERMINAL
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_terminal_launch_builds_flags_for_known_terminals() {
+        let lune = Path::new("/usr/bin/lune");
+        let shell = OsStr::new("/bin/bash");
+        let folder = Path::new("/home/me/repo");
+
+        let ghostty =
+            build_linux_terminal_launch("ghostty".to_owned(), &[], lune, shell, Some(folder));
+        assert_eq!(ghostty.program, "ghostty");
+        assert_eq!(
+            ghostty.args,
+            vec![
+                OsString::from("--working-directory=/home/me/repo"),
+                OsString::from("-e"),
+                OsString::from("/bin/bash"),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from("exec '/usr/bin/lune'"),
+            ]
+        );
+
+        let kitty = build_linux_terminal_launch(
+            "kitty".to_owned(),
+            &["--single-instance".to_owned()],
+            lune,
+            shell,
+            Some(folder),
+        );
+        assert_eq!(
+            kitty.args,
+            vec![
+                OsString::from("--single-instance"),
+                OsString::from("--directory"),
+                OsString::from("/home/me/repo"),
+                OsString::from("--"),
+                OsString::from("/bin/bash"),
+                OsString::from("-l"),
+                OsString::from("-c"),
+                OsString::from("exec '/usr/bin/lune'"),
+            ]
+        );
+
+        let alacritty = build_linux_terminal_launch(
+            "/usr/bin/alacritty".to_owned(),
+            &[],
+            lune,
+            shell,
+            Some(folder),
+        );
+        assert_eq!(
+            alacritty.args[0..3],
+            [
+                OsString::from("--working-directory"),
+                OsString::from("/home/me/repo"),
+                OsString::from("-e"),
+            ]
+        );
+
+        let wezterm =
+            build_linux_terminal_launch("wezterm".to_owned(), &[], lune, shell, Some(folder));
+        assert_eq!(
+            wezterm.args[0..4],
+            [
+                OsString::from("start"),
+                OsString::from("--cwd"),
+                OsString::from("/home/me/repo"),
+                OsString::from("--"),
+            ]
+        );
+
+        let foot = build_linux_terminal_launch("foot".to_owned(), &[], lune, shell, Some(folder));
+        assert_eq!(
+            foot.args[0..2],
+            [
+                OsString::from("--working-directory=/home/me/repo"),
+                OsString::from("--"),
+            ]
+        );
+
+        let generic = build_linux_terminal_launch(
+            "x-terminal-emulator".to_owned(),
+            &[],
+            lune,
+            shell,
+            Some(folder),
+        );
+        assert_eq!(generic.cwd, Some(folder.to_path_buf()));
+        assert_eq!(generic.args[0], OsString::from("-e"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn raise_backend_selection_handles_config_and_compositor_signals() {
+        let empty = DesktopConfig::default();
+
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    hypr_socket_live: true,
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::Hyprland
+        );
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    xdg_current_desktop: Some("Hyprland"),
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::Hyprland
+        );
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    swaysock: Some("/run/user/1000/sway-ipc.sock"),
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::Sway
+        );
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    xdg_current_desktop: Some("wlroots:sway"),
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::Sway
+        );
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    i3sock: Some("/run/user/1000/i3/ipc-socket"),
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::I3
+        );
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    display: Some(":0"),
+                    has_wmctrl: true,
+                    has_xdotool: true,
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::X11(X11Tool::Wmctrl)
+        );
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    display: Some(":0"),
+                    has_xdotool: true,
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::X11(X11Tool::Xdotool)
+        );
+        assert_eq!(
+            select_raise_backend(
+                &empty,
+                &RaiseSignals {
+                    display: Some(":0"),
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::None
+        );
+
+        let sway_override = DesktopConfig {
+            window_manager: Some("sway".to_owned()),
+            ..DesktopConfig::default()
+        };
+        assert_eq!(
+            select_raise_backend(
+                &sway_override,
+                &RaiseSignals {
+                    hypr_socket_live: true,
+                    ..RaiseSignals::default()
+                }
+            ),
+            RaiseBackend::Sway
+        );
+
+        let custom_override = DesktopConfig {
+            raise_command: Some(vec!["focus-win".to_owned(), "{title}".to_owned()]),
+            window_manager: Some("hyprland".to_owned()),
+            ..DesktopConfig::default()
+        };
+        assert_eq!(
+            select_raise_backend(&custom_override, &RaiseSignals::default()),
+            RaiseBackend::Custom(vec!["focus-win".to_owned(), "{title}".to_owned()])
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn window_title_escaping_neutralizes_metacharacters_and_controls() {
+        assert_eq!(
+            sway_focus_criteria(r#"lune — "fix" [1] (wip) a\b"#),
+            r#"[title="^lune — \"fix\" \[1\] \(wip\) a\\\\b$"] focus"#
+        );
+        assert_eq!(
+            sway_focus_criteria("line1\nline2\r\0"),
+            r#"[title="^line1line2$"] focus"#
+        );
+        assert_eq!(
+            xdotool_name_pattern("lune [a+b].*(1)$"),
+            r"^lune \[a\+b\]\.\*\(1\)\$$"
+        );
+        assert_eq!(wmctrl_title_arg("lune\n\tmain\0"), "lunemain");
+        assert_eq!(
+            custom_raise_args(
+                &["my-raise".to_owned(), "--title={title}".to_owned()],
+                "lune — main"
+            ),
+            Some((
+                "my-raise".to_owned(),
+                vec!["--title=lune — main".to_owned()]
+            ))
+        );
+        assert_eq!(
+            custom_raise_args(&["my-raise".to_owned()], "lune — main"),
+            Some(("my-raise".to_owned(), vec!["lune — main".to_owned()]))
+        );
     }
 }

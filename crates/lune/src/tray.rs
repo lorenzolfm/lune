@@ -1096,7 +1096,7 @@ mod mac {
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
     use super::{Due, Entry, ICON_PIXELS, Latest, Pick, Shown, SubEntry};
-    use crate::desktop::TERMINAL;
+    use crate::desktop;
 
     struct Bar {
         tray: TrayIcon,
@@ -1237,21 +1237,20 @@ mod mac {
     }
 
     fn activate() {
-        if let Err(why) = ran(Command::new("open").args(["-b", TERMINAL])) {
+        let bundle_id = desktop::macos_terminal_bundle_id();
+        if let Err(why) = ran(Command::new("open").args(["-b", &bundle_id])) {
             log::say(&format!("the tray brings no terminal forward: {why}"));
         }
     }
 
     fn open(folder: Option<&Path>) -> Result<(), String> {
         let lune = std::env::current_exe().map_err(|error| error.to_string())?;
-        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
-        let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
+        let shell = std::env::var_os("SHELL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/bin/zsh".into());
+        let args = desktop::macos_open_args(&lune, &shell, folder);
         let mut open = Command::new("open");
-        open.args(["-n", "-b", TERMINAL, "--args"]);
-        if let Some(folder) = folder {
-            open.arg(format!("--working-directory={}", folder.display()));
-        }
-        open.arg("-e").arg(shell).args(["-l", "-c", &quoted]);
+        open.args(args);
         ran(&mut open)
     }
 
@@ -1272,6 +1271,7 @@ mod mac {
 
 #[cfg(not(target_os = "macos"))]
 mod linux {
+    use std::ffi::OsString;
     use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Stdio};
@@ -1285,8 +1285,6 @@ mod linux {
     use super::pixmap;
     use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_in};
     use crate::desktop;
-
-    const TERMINAL: &str = "ghostty";
 
     mod signal {
         use std::sync::{Arc, Mutex};
@@ -1585,6 +1583,34 @@ mod linux {
         .into()
     }
 
+    struct SessionEnv {
+        wayland_display: Option<OsString>,
+        hypr_signature: Option<OsString>,
+        sway_socket: Option<OsString>,
+        x11_display: Option<OsString>,
+    }
+
+    fn build_open_command(launch: &desktop::LinuxTerminalLaunch, env: &SessionEnv) -> Command {
+        let mut command = Command::new(&launch.program);
+        if let Some(display) = &env.wayland_display {
+            command.env(desktop::WAYLAND_DISPLAY, display);
+        }
+        if let Some(signature) = &env.hypr_signature {
+            command.env(desktop::HYPRLAND_SIGNATURE, signature);
+        }
+        if let Some(socket) = &env.sway_socket {
+            command.env(desktop::SWAY_SOCKET, socket);
+        }
+        if let Some(display) = &env.x11_display {
+            command.env(desktop::X11_DISPLAY, display);
+        }
+        if let Some(cwd) = &launch.cwd {
+            command.current_dir(cwd);
+        }
+        command.args(&launch.args);
+        command
+    }
+
     fn open(folder: Option<&Path>) -> Result<(), String> {
         let lune = std::env::current_exe().map_err(|error| error.to_string())?;
         assert!(
@@ -1595,28 +1621,25 @@ mod linux {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "/bin/sh".into());
         assert!(!shell.is_empty(), "shell path must be non-empty");
-        let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
-        let mut command = Command::new(TERMINAL);
-        if let Some(display) = desktop::wayland_display() {
-            command.env(desktop::WAYLAND_DISPLAY, display);
-        }
-        if let Some(signature) = desktop::hypr_signature() {
-            command.env(desktop::HYPRLAND_SIGNATURE, signature);
-        }
-        if let Some(folder) = folder {
-            command.arg(format!("--working-directory={}", folder.display()));
-        }
-        command.arg("-e").arg(shell).args(["-l", "-c", &quoted]);
+        let launch = desktop::linux_terminal_launch(&lune, &shell, folder);
+        let env = SessionEnv {
+            wayland_display: desktop::wayland_display(),
+            hypr_signature: desktop::hypr_signature(),
+            sway_socket: desktop::sway_socket(),
+            x11_display: desktop::x11_display(),
+        };
+        let terminal = launch.program.clone();
+        let mut command = build_open_command(&launch, &env);
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("{TERMINAL}: {error}"))?;
+            .map_err(|error| format!("{terminal}: {error}"))?;
         thread::spawn(move || match child.wait() {
             Ok(status) if status.success() => {}
-            Ok(status) => log::say(&format!("the tray's {TERMINAL} exited with {status}")),
-            Err(error) => log::say(&format!("the tray could not wait for {TERMINAL}: {error}")),
+            Ok(status) => log::say(&format!("the tray's {terminal} exited with {status}")),
+            Err(error) => log::say(&format!("the tray could not wait for {terminal}: {error}")),
         });
         Ok(())
     }
@@ -1769,6 +1792,51 @@ mod linux {
             };
             assert_eq!(note.label, "Reaching luned…");
             assert!(!note.enabled);
+        }
+
+        #[test]
+        fn open_command_forwards_session_env_and_cwd() {
+            let launch = desktop::LinuxTerminalLaunch {
+                program: "kitty".to_owned(),
+                args: vec![
+                    OsString::from("--directory"),
+                    OsString::from("/tmp/work"),
+                    OsString::from("--"),
+                    OsString::from("/bin/sh"),
+                    OsString::from("-l"),
+                    OsString::from("-c"),
+                    OsString::from("exec '/usr/bin/lune'"),
+                ],
+                cwd: Some(PathBuf::from("/tmp/work")),
+            };
+            let env = SessionEnv {
+                wayland_display: Some(OsString::from("wayland-1")),
+                hypr_signature: Some(OsString::from("sig123")),
+                sway_socket: Some(OsString::from("/run/user/1000/sway-ipc.sock")),
+                x11_display: Some(OsString::from(":0")),
+            };
+            let command = build_open_command(&launch, &env);
+            assert_eq!(command.get_program(), "kitty");
+            assert_eq!(command.get_current_dir(), Some(Path::new("/tmp/work")));
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args.len(), 7);
+            let envs: Vec<_> = command.get_envs().collect();
+            assert!(envs.contains(&(
+                std::ffi::OsStr::new(desktop::WAYLAND_DISPLAY),
+                Some(std::ffi::OsStr::new("wayland-1"))
+            )));
+            assert!(envs.contains(&(
+                std::ffi::OsStr::new(desktop::HYPRLAND_SIGNATURE),
+                Some(std::ffi::OsStr::new("sig123"))
+            )));
+            assert!(envs.contains(&(
+                std::ffi::OsStr::new(desktop::SWAY_SOCKET),
+                Some(std::ffi::OsStr::new("/run/user/1000/sway-ipc.sock"))
+            )));
+            assert!(envs.contains(&(
+                std::ffi::OsStr::new(desktop::X11_DISPLAY),
+                Some(std::ffi::OsStr::new(":0"))
+            )));
         }
     }
 }
