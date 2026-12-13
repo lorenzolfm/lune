@@ -148,7 +148,8 @@ plain label on a folded project unfolds it and stops on the row, and a Shift
 label jumps straight into Insert or Locked. In the sidebar, a click shows the
 row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
 `a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
-rows, and `?` lists every key.
+rows, `y y` yanks the row's link (its pull request's, else its issue's) over
+OSC52, and `?` lists every key.
 
 A strip of tabs under the sidebar's title splits it into sections: **Work**
 (the tree of machines, projects, worktrees and views), **Flows** (every flow on
@@ -160,8 +161,9 @@ beside a section's name says how many there need you. In Normal in the
 sidebar, `1`, `2`, `3` and `4` pick a section, `Tab` and `Shift Tab` step to
 the next one and the one before, and a click on a tab picks it; so do `Space l
 w`, `Space l f`, `Space l r` and `Space l d`. `Enter` on a flow goes to its
-worktree and on a review opens its findings. Each section keeps its own
-cursor and scroll, and the sidebar opens on the section it showed last.
+worktree and on a review opens its findings, and `y y` yanks the flow's or the
+review's pull request link. Each section keeps its own cursor and scroll, and
+the sidebar opens on the section it showed last.
 
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text

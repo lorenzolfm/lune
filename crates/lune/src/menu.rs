@@ -100,10 +100,16 @@ pub enum SidebarChord {
     Go,
     Fold,
     Close,
+    Yank,
 }
 
 impl SidebarChord {
-    pub const ALL: [SidebarChord; 3] = [SidebarChord::Go, SidebarChord::Fold, SidebarChord::Close];
+    pub const ALL: [SidebarChord; 4] = [
+        SidebarChord::Go,
+        SidebarChord::Fold,
+        SidebarChord::Close,
+        SidebarChord::Yank,
+    ];
 
     #[must_use]
     pub const fn lead(self) -> GraphicChar {
@@ -111,6 +117,7 @@ impl SidebarChord {
             SidebarChord::Go => GraphicChar::from_static('g'),
             SidebarChord::Fold => GraphicChar::from_static('z'),
             SidebarChord::Close => GraphicChar::from_static('d'),
+            SidebarChord::Yank => GraphicChar::from_static('y'),
         }
     }
 
@@ -120,6 +127,7 @@ impl SidebarChord {
             SidebarChord::Go => GraphicChar::from_static('g'),
             SidebarChord::Fold => GraphicChar::from_static('a'),
             SidebarChord::Close => GraphicChar::from_static('d'),
+            SidebarChord::Yank => GraphicChar::from_static('y'),
         }
     }
 
@@ -199,10 +207,14 @@ impl std::fmt::Display for Label {
     }
 }
 
-pub(crate) const MOVES: [(Label, &str); 13] = [
+pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::two('j', 'k'), "Next row, row before"),
     (SidebarChord::Go.label(), "First row"),
     (SidebarChord::Close.label(), "Close the view or worktree"),
+    (
+        SidebarChord::Yank.label(),
+        "Yank the row's PR or issue link",
+    ),
     (Label::char('G'), "Last row"),
     (
         Label::char(flash::KEY),
@@ -308,9 +320,12 @@ const FLOATING: (usize, usize) = (24, 62);
 
 const TACKLE: &str = "Tackle";
 
+pub const NO_LINK: &str = "no pull request or issue on this row";
+
 const GO_LEAD: char = SidebarChord::Go.lead().get();
 const FOLD_LEAD: char = SidebarChord::Fold.lead().get();
 const CLOSE_LEAD: char = SidebarChord::Close.lead().get();
+const YANK_LEAD: char = SidebarChord::Yank.lead().get();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Top {
@@ -337,6 +352,7 @@ impl Top {
             'k' => Some(Top::Move(-1)),
             GO_LEAD => Some(Top::Chord(SidebarChord::Go)),
             CLOSE_LEAD => Some(Top::Chord(SidebarChord::Close)),
+            YANK_LEAD => Some(Top::Chord(SidebarChord::Yank)),
             'G' => Some(Top::Last),
             flash::KEY => Some(Top::Flash),
             'J' => Some(Top::Shift(1)),
@@ -3026,6 +3042,22 @@ impl Context {
             | Focus::Sleeping { worktree, .. }
             | Focus::NonTerminal { worktree, .. } => worktree.issue.as_ref(),
             Focus::Machine | Focus::Project(_) => None,
+        }
+    }
+
+    pub fn link(&self) -> Result<PageLink, String> {
+        let open = self
+            .pull_request()
+            .filter(|pull_request| !matches!(pull_request.state, State::Closed));
+        match (open, self.issue()) {
+            (Some(pull_request), issue) => {
+                github_pull_link(Some(pull_request)).or_else(|why| match issue {
+                    Some(issue) => issue_link(Some(issue)),
+                    None => Err(why),
+                })
+            }
+            (None, Some(issue)) => issue_link(Some(issue)),
+            (None, None) => Err(NO_LINK.to_owned()),
         }
     }
 
@@ -7202,7 +7234,7 @@ mod tests {
         assert_eq!(Top::of('?'), Some(Top::AllKeys));
         assert_eq!(Top::of('q'), Some(Top::Command(Command::Quit)));
         assert_eq!(Top::of('o'), Some(Top::Command(Command::OpenFindings)));
-        assert_eq!(Top::of('y'), None);
+        assert_eq!(Top::of('y'), Some(Top::Chord(SidebarChord::Yank)));
         assert_eq!(Top::of('V'), None);
         assert_eq!(Top::of('i'), Some(Top::Insert));
         assert_eq!(Top::of('a'), Some(Top::Insert));

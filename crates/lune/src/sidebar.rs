@@ -122,6 +122,11 @@ const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(
     Label::char(SidebarChord::Close.follow().get()),
     "This worktree",
 )];
+const YANK: &str = "Yank";
+const YANK_KEYS: [(Label, &str); 1] = [(
+    Label::char(SidebarChord::Yank.follow().get()),
+    "PR or issue link",
+)];
 
 const SELECTED_KEYS: [(Label, &str); 4] = [
     (Label::two('j', 'k'), "Grow"),
@@ -4024,6 +4029,7 @@ enum Lead {
     Go,
     Fold,
     Close(Closable),
+    Yank,
 }
 
 impl Lead {
@@ -4032,6 +4038,7 @@ impl Lead {
             Lead::Go => SidebarChord::Go,
             Lead::Fold => SidebarChord::Fold,
             Lead::Close(_) => SidebarChord::Close,
+            Lead::Yank => SidebarChord::Yank,
         }
     }
 
@@ -4043,6 +4050,7 @@ impl Lead {
                 Closes::View(_) | Closes::NonTerminal(_) => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
             },
+            Lead::Yank => (YANK, &YANK_KEYS),
         }
     }
 }
@@ -8139,6 +8147,8 @@ impl SidebarState {
                     self.pend(Pending::Chord(Lead::Close(lit), wait));
                     return Asked::Nothing;
                 }
+                Lead::Yank if bare.is_repeat() => return Asked::Nothing,
+                Lead::Yank => return self.yank_lit(),
             }
         }
         self.top_key(idle, bare, wall, wait)
@@ -8169,7 +8179,9 @@ impl SidebarState {
                 Some(Top::Last) => self.end(true),
                 Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
                 Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
-                Some(Top::Chord(SidebarChord::Close) | Top::Insert) if key.is_repeat() => {}
+                Some(Top::Chord(SidebarChord::Close | SidebarChord::Yank) | Top::Insert)
+                    if key.is_repeat() => {}
+                Some(Top::Chord(SidebarChord::Yank)) => self.pend(Pending::Chord(Lead::Yank, wait)),
                 Some(Top::Chord(SidebarChord::Close)) => {
                     if let Some((lit, _)) = self.lit_closable() {
                         self.pend(Pending::Chord(Lead::Close(lit), wait));
@@ -8254,7 +8266,13 @@ impl SidebarState {
                     self.pend(Pending::Chord(Lead::Go, wait));
                     Asked::Nothing
                 }
-                Some(Top::Insert) if key.is_repeat() => Asked::Nothing,
+                Some(Top::Insert | Top::Chord(SidebarChord::Yank)) if key.is_repeat() => {
+                    Asked::Nothing
+                }
+                Some(Top::Chord(SidebarChord::Yank)) => {
+                    self.pend(Pending::Chord(Lead::Yank, wait));
+                    Asked::Nothing
+                }
                 Some(Top::Insert) => self.enter_section(),
                 Some(Top::AllKeys) => {
                     self.pend(Pending::AllKeys(AllKeys::default()));
@@ -8341,6 +8359,33 @@ impl SidebarState {
     fn number_clicked(&mut self, link: PageLink) -> Asked {
         self.unpend();
         Asked::Copy(link)
+    }
+
+    fn yank_lit(&mut self) -> Asked {
+        let link = match self.showing {
+            Showing::Work => self.row_context().link(),
+            Showing::Flows => match self.section_context() {
+                Some(context) => context.link(),
+                None => Err(menu::NO_LINK.to_owned()),
+            },
+            Showing::Reviews => match self.reviews.lit() {
+                Some(review) => {
+                    let pr = &review.saved.pr;
+                    Ok(PageLink::GitHub(Link::pull(
+                        pr.repository().clone(),
+                        pr.number(),
+                    )))
+                }
+                None => Err(menu::NO_LINK.to_owned()),
+            },
+        };
+        match link {
+            Ok(link) => Asked::Copy(link),
+            Err(why) => {
+                self.notify(Level::Warn, why);
+                Asked::Nothing
+            }
+        }
     }
 
     fn copied(&mut self, copied: &Copied) {
@@ -19516,6 +19561,115 @@ mod tests {
         }
     }
 
+    #[test]
+    fn y_y_yanks_the_highlighted_row_s_pull_request_link_or_else_its_issue_s() {
+        let mut sidebar = issues_sidebar();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let now = moment(160_000);
+        let page = |url: &str| PageLink::GitHub(Link::parse(url).expect("a link"));
+        let rows = [
+            (1, page("https://github.com/owner/repo/pull/328")),
+            (2, page("https://github.com/owner/repo/issues/5")),
+            (3, page("https://github.com/owner/repo/pull/14")),
+        ];
+        for (view, yanked) in rows {
+            sidebar.light(Spot::Local(tab_view_of("s", 10, view, view)));
+            assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
+            assert_eq!(sidebar.holding(), Holding::Chord, "the first y waits");
+            assert_eq!(sidebar.key(&char('y'), now), Asked::Copy(yanked));
+            assert_eq!(sidebar.holding(), Holding::Nothing);
+        }
+
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
+        assert_eq!(
+            sidebar.key(&held, now),
+            Asked::Nothing,
+            "a held y yanks nothing"
+        );
+        type_in(&mut sidebar, "yk");
+        assert_eq!(
+            sidebar.holding(),
+            Holding::Nothing,
+            "another key ends the chord"
+        );
+        assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
+    }
+
+    #[test]
+    fn y_y_on_a_row_with_no_link_says_why() {
+        let old = "!7: luned says no link of it on github.com";
+        let rows = [
+            (Spot::Local(tab_view_of("s", 10, 2, 2)), old),
+            (Spot::Local(tab_view_of("s", 10, 3, 3)), menu::NO_LINK),
+            (Spot::Local(tab_view_of("s", 10, 4, 4)), menu::NO_LINK),
+            (Spot::Local(Place::Session(listed("s", 10))), menu::NO_LINK),
+            (Spot::Machine(Machine::Local), menu::NO_LINK),
+        ];
+        let now = moment(160_000);
+        for (spot, note) in rows {
+            let mut sidebar = pulls();
+            sidebar.light(spot);
+            type_in(&mut sidebar, "y");
+            assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing, "{note}");
+            assert_eq!(
+                toasted(&sidebar),
+                [(Level::Warn, note.to_owned())],
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn y_y_yanks_the_pull_request_of_a_flow_or_a_review_in_their_sections() {
+        let views = vec![
+            view(1, 0, "/w/a", "fish"),
+            view(2, 1, "/w/b", "fish"),
+            view(3, 2, "/w/c", "fish"),
+        ];
+        let mut host = host(vec![own_session("s", 1, views)], Vec::new());
+        merge_waits_in(host.projects.as_mut(), 1, 1);
+        flow_in(
+            host.projects.as_mut(),
+            1,
+            2,
+            api::FlowBadgeKind::Running,
+            "2/3 review",
+        );
+        let (statuses, pulls) = (&mut host.git_statuses, &mut host.pull_requests);
+        let open = Some((open_pull_state(false), LINK));
+        checked_out(statuses, pulls, "/w/b", "fix", open);
+        checked_out(statuses, pulls, "/w/c", "none", None);
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let now = moment(160_000);
+
+        pressed(&mut sidebar, KeyCode::Char('2'));
+        assert_eq!(sidebar.showing(), Showing::Flows);
+        type_in(&mut sidebar, "y");
+        assert_eq!(sidebar.key(&char('y'), now), Asked::Copy(link()));
+        type_in(&mut sidebar, "jy");
+        assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), Some(menu::NO_LINK));
+
+        pressed(&mut sidebar, KeyCode::Char('3'));
+        assert_eq!(sidebar.showing(), Showing::Reviews);
+        sidebar.dismiss_every_notice();
+        type_in(&mut sidebar, "y");
+        assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), Some(menu::NO_LINK));
+        sidebar.reviews_listed(vec![saved_review(
+            7,
+            lune_domain::reviews::ReviewStage::ReadyToPost,
+        )]);
+        type_in(&mut sidebar, "y");
+        let review =
+            PageLink::GitHub(Link::parse("https://github.com/o/r/pull/7").expect("a link"));
+        assert_eq!(sidebar.key(&char('y'), now), Asked::Copy(review));
+    }
+
     fn pull_said(said: &str) -> Sidebar {
         let views = vec![view(1, 1, "/w/a", "fish")];
         let mut host = host(vec![session("s", 10, views)], Vec::new());
@@ -19620,7 +19774,7 @@ mod tests {
         let now = moment(160_000);
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
-        for key in ['m', 'y', 'n', 'f', 'c', 'b', 'r', 't', 'w', 'p'] {
+        for key in ['m', 'n', 'f', 'c', 'b', 'r', 't', 'w', 'p'] {
             assert_eq!(
                 sidebar.key(&char(key), now),
                 Asked::Nothing,
