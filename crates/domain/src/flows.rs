@@ -2886,9 +2886,8 @@ pub struct TurnTicket {
     pub since_secs: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WaitTurn {
-    #[default]
     Unasked,
     Placed(TurnTicket),
     InLine(TurnTicket),
@@ -2992,7 +2991,6 @@ pub enum LandState {
         settle_skipped: bool,
         #[serde(default)]
         unknown_streak: Option<UnknownStreak>,
-        #[serde(default)]
         turn: WaitTurn,
     },
     WaitingTurn {
@@ -10868,7 +10866,8 @@ mod tests {
                 "Landing": { "WaitingPr": {
                     "expected_head": "not an oid",
                     "pushed_at_secs": 1,
-                    "settle_skipped": false
+                    "settle_skipped": false,
+                    "turn": "Unasked"
                 } }
             });
         });
@@ -10884,7 +10883,8 @@ mod tests {
                             "since_secs": since_secs,
                             "heard_secs": heard_secs,
                             "snapshots": snapshots
-                        }
+                        },
+                        "turn": "Unasked"
                     } }
                 });
             }
@@ -12575,6 +12575,28 @@ mod tests {
             matches!(&loaded, Err(why) if why.to_string().contains("both hold the turn")),
             "{loaded:?}"
         );
+    }
+
+    #[test]
+    fn a_landing_saved_without_its_turn_does_not_load() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let run = registry.get(wt(1)).unwrap().clone();
+        let saved = serde_json::to_value(&run).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded, run);
+
+        let mut unturned = saved.clone();
+        unturned["phase"]["Landing"]["WaitingPr"]
+            .as_object_mut()
+            .unwrap()
+            .remove("turn")
+            .unwrap();
+        assert!(serde_json::from_value::<FlowRun>(unturned).is_err());
+
+        let mut unit = saved;
+        unit["phase"] = serde_json::json!({ "Landing": "Pushing" });
+        assert!(serde_json::from_value::<FlowRun>(unit).is_err());
     }
 
     fn said(text: &str) -> Said {
