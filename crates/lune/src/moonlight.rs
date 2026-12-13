@@ -280,46 +280,51 @@ fn token_of(colour: Color) -> Option<usize> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Appearance {
-    chosen: Chosen,
-    colourless: bool,
-    guessed: Option<ColorScheme>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Moonlight {
+        chosen: Chosen,
+        guessed: Option<ColorScheme>,
+    },
+    Colourless,
+}
+
+impl Default for Appearance {
+    fn default() -> Appearance {
+        Appearance::Moonlight {
+            chosen: Chosen::Auto,
+            guessed: None,
+        }
+    }
 }
 
 impl Appearance {
     #[must_use]
     pub fn of_env(chosen: Chosen) -> Appearance {
-        let colourless = env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        if env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+            return Appearance::Colourless;
+        }
         let guessed = env::var("COLORFGBG")
             .ok()
             .and_then(|said| scheme_of_fgbg(&said));
-        Appearance {
-            chosen,
-            colourless,
-            guessed,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn colourless() -> Appearance {
-        Appearance {
-            colourless: true,
-            ..Appearance::default()
-        }
+        Appearance::Moonlight { chosen, guessed }
     }
 
     #[must_use]
     pub fn look(self, background: Option<Rgb>) -> Look {
-        if self.colourless {
-            return Look::Colourless;
-        }
-        match self.chosen {
-            Chosen::Fixed(scheme, contrast) => Look::Moonlight(scheme, contrast),
-            Chosen::Auto => {
+        match self {
+            Appearance::Colourless => Look::Colourless,
+            Appearance::Moonlight {
+                chosen: Chosen::Fixed(scheme, contrast),
+                ..
+            } => Look::Moonlight(scheme, contrast),
+            Appearance::Moonlight {
+                chosen: Chosen::Auto,
+                guessed,
+            } => {
                 let scheme = background
                     .map(Rgb::scheme)
-                    .or(self.guessed)
+                    .or(guessed)
                     .unwrap_or(ColorScheme::Dark);
                 Look::Moonlight(scheme, Contrast::Standard)
             }
@@ -477,26 +482,23 @@ mod tests {
         assert_eq!(auto.look(white), light);
         assert_eq!(auto.look(black), Look::DARK);
 
-        let guessed = Appearance {
+        let guessed = Appearance::Moonlight {
+            chosen: Chosen::Auto,
             guessed: Some(ColorScheme::Light),
-            ..auto
         };
         assert_eq!(guessed.look(None), light);
         assert_eq!(guessed.look(black), Look::DARK);
 
-        let high = Appearance {
+        let high = Appearance::Moonlight {
             chosen: Chosen::Fixed(ColorScheme::Dark, Contrast::High),
-            ..auto
+            guessed: Some(ColorScheme::Light),
         };
         assert_eq!(
             high.look(white),
             Look::Moonlight(ColorScheme::Dark, Contrast::High)
         );
 
-        let colourless = Appearance {
-            colourless: true,
-            ..high
-        };
+        let colourless = Appearance::Colourless;
         assert_eq!(colourless.look(white), Look::Colourless);
     }
 

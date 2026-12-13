@@ -18101,7 +18101,7 @@ mod tests {
         let mut app = App::new(100, 24);
         let now = Moment::now();
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
-        app.appearance = moonlight::Appearance::colourless();
+        app.appearance = moonlight::Appearance::Colourless;
         let buffer = painted_buffer(&mut app, 100, 24, now);
         assert!(
             buffer
