@@ -42,22 +42,26 @@ mod tests {
         }
     }
 
-    fn relative_luminance(color: Rgb) -> f64 {
-        0.2126 * linearize(color.red)
-            + 0.7152 * linearize(color.green)
-            + 0.0722 * linearize(color.blue)
+    fn relative_luminance(colour: Rgb) -> f64 {
+        0.2126 * linearize(colour.red)
+            + 0.7152 * linearize(colour.green)
+            + 0.0722 * linearize(colour.blue)
     }
 
-    fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
-        let la = relative_luminance(a);
-        let lb = relative_luminance(b);
-        let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
+    fn contrast_ratio(one: Rgb, other: Rgb) -> f64 {
+        let first = relative_luminance(one);
+        let second = relative_luminance(other);
+        let (lighter, darker) = if first >= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
         (lighter + 0.05) / (darker + 0.05)
     }
 
     #[test]
-    fn foreground_tokens_meet_wcag_aa_contrast_on_ink_and_surface() {
-        const WCAG_AA_NORMAL_TEXT: f64 = 4.5;
+    fn every_foreground_colour_keeps_readable_contrast_on_the_moonlight_grounds() {
+        let grounds = [INK, SURFACE, LIFTED, RAISED];
         let foregrounds = [
             ("TEXT", TEXT),
             ("RED", RED),
@@ -69,14 +73,25 @@ mod tests {
             ("PEACH", PEACH),
             ("MUTE", MUTE),
         ];
-        let backgrounds = [("INK", INK), ("SURFACE", SURFACE)];
+        assert_eq!(grounds.len() + foregrounds.len(), ALL.len());
+        for colour in ALL {
+            assert!(
+                grounds.contains(&colour) || foregrounds.iter().any(|(_, fg)| *fg == colour),
+                "{colour:?} in ALL is neither a ground nor a foreground"
+            );
+        }
 
+        let floors = [
+            ("INK", INK, 4.5),
+            ("SURFACE", SURFACE, 4.5),
+            ("LIFTED", LIFTED, 3.0),
+        ];
         for (fg_name, fg) in foregrounds {
-            for (bg_name, bg) in backgrounds {
+            for (bg_name, bg, floor) in floors {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(
-                    ratio >= WCAG_AA_NORMAL_TEXT,
-                    "{fg_name} on {bg_name} contrast ratio {ratio:.2}:1 is below WCAG 2.1 AA ({WCAG_AA_NORMAL_TEXT}:1)"
+                    ratio >= floor,
+                    "{fg_name} on {bg_name} has contrast {ratio:.2}:1, below {floor}:1"
                 );
             }
         }
