@@ -49,13 +49,14 @@ use crate::api::list_github_repositories_response::GithubRepository as ApiGitHub
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
+use crate::api::update_mux_response;
 use crate::api::{
-    self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
-    ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, CloseForwardRequest,
-    CloseForwardResponse, ControlFlowRequest, CreateIssueRequest, DraftIssueRequest,
-    DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest,
-    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
-    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
+    self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
+    ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
+    CloseForwardRequest, CloseForwardResponse, ControlFlowRequest, CreateIssueRequest,
+    DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse,
+    FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse,
+    InfoResponse, InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
     InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
     KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
     KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
@@ -71,8 +72,8 @@ use crate::api::{
     ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
     ShowResponse, StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest,
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
-    UnwatchReviewRequest, UnwatchReviewResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -85,7 +86,7 @@ use crate::issues::{self, Creation, Filing, Unfiled};
 use crate::layouts::{self, Root, Rooted};
 use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
 use crate::mux::own::api::{FromViewer, ToViewer};
-use crate::mux::own::viewer;
+use crate::mux::own::{server, viewer};
 use crate::panics::Hooked;
 use crate::printed::Kept as KeptFile;
 use crate::projects::{Changed, Lock, Outcome, Store};
@@ -97,9 +98,9 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
-    github, keeps, log, machine, owns, pi, ports, printed, program, projects, release, remote,
-    repositories, review_watch, skills, state, tailnet, topics, watch, work,
+    agent, agy, builds, checks, claude, claude_status, client, codex, devices, eza, fetches, flows,
+    git, github, keeps, log, machine, owns, pi, ports, printed, program, projects, release, remote,
+    repositories, review_watch, skills, state, tailnet, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -2631,6 +2632,52 @@ impl Daemon for Host {
         let mut gauge = Arc::clone(&self.hardware).lock_owned().await;
         let used = blocking(move || gauge.read()).await??;
         Ok(Response::new(used.to_api()))
+    }
+
+    async fn builds(
+        &self,
+        request: Request<BuildsRequest>,
+    ) -> Result<Response<BuildsResponse>, Status> {
+        let BuildsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.builds(BuildsRequest { on: None }).await;
+        }
+        let builds = blocking(builds::here).await?;
+        Ok(Response::new(builds))
+    }
+
+    async fn update_mux(
+        &self,
+        request: Request<UpdateMuxRequest>,
+    ) -> Result<Response<UpdateMuxResponse>, Status> {
+        let UpdateMuxRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.update_mux(UpdateMuxRequest { on: None }).await;
+        }
+        let installed = blocking(|| builds::installed(terminate::Program::Mux))
+            .await?
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "no lune-mux on luned's PATH says its build, so none is there to update to",
+                )
+            })?;
+        let updated = server::update(&installed.path, installed.build)
+            .await
+            .map_err(Status::internal)?;
+        let did = match updated {
+            server::Updated::NoneRan => update_mux_response::Did::NoneRan(()),
+            server::Updated::Kept => update_mux_response::Did::Kept(()),
+            server::Updated::Stopped { pid, from } => {
+                update_mux_response::Did::Stopped(update_mux_response::Stopped {
+                    pid: pid.as_raw_pid().cast_unsigned(),
+                    from: from.map(|build| build.to_string()),
+                })
+            }
+        };
+        Ok(Response::new(UpdateMuxResponse {
+            to: installed.build.to_string(),
+            did: Some(did),
+        }))
     }
 
     async fn list_listening_ports(

@@ -1,0 +1,1194 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use luned::api::update_mux_response::Did;
+use luned::api::{BuildsResponse, UpdateMuxResponse, builds_response};
+use luned::builds::Installed;
+use luned::release::{self, Build};
+use luned::{Destination, log};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use lune_domain::projects::WorktreeId;
+
+use crate::brief::BoxRoom;
+use crate::daemon;
+use crate::host::{Event, Events};
+use crate::jobs;
+use crate::machines::Machine;
+use crate::menu::{self, Hint};
+use crate::moonlight;
+use crate::reach::{self, Luned};
+use crate::review_findings::wrap_box_text;
+use crate::sidebar::ACCENT;
+use crate::worktrees;
+
+pub const EVERY: Duration = Duration::from_secs(20);
+
+pub const MACHINES_MAX: usize = 64;
+
+pub const ITEMS_MAX: usize = MACHINES_MAX * 2 + 1;
+
+pub const HOW: &str = "Space u to update";
+
+const _: () = assert!(EVERY.as_secs() >= 1);
+const _: () = assert!(MACHINES_MAX >= 1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Program {
+    Lune,
+    Luned,
+    Mux,
+}
+
+impl Program {
+    pub const ALL: [Program; 3] = [Program::Lune, Program::Luned, Program::Mux];
+
+    const PAIRS: [(Program, Program); 2] = [
+        (Program::Lune, Program::Luned),
+        (Program::Luned, Program::Mux),
+    ];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Program::Lune => "lune",
+            Program::Luned => "luned",
+            Program::Mux => "lune-mux",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Running {
+    pub build: Option<Build>,
+    pub pid: Option<u32>,
+    pub installed: Option<Installed>,
+}
+
+impl Running {
+    fn of_api(said: Option<&builds_response::Program>) -> Running {
+        let Some(said) = said else {
+            return Running::default();
+        };
+        Running {
+            build: said.running.as_deref().and_then(Build::parse),
+            pid: said.pid,
+            installed: said.installed.as_ref().and_then(Installed::of_api),
+        }
+    }
+
+    fn behind(&self) -> Option<&Installed> {
+        let (running, installed) = (self.build?, self.installed.as_ref()?);
+        (running < installed.build).then_some(installed)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Builds {
+    lune: Running,
+    luned: Running,
+    mux: Running,
+}
+
+impl Builds {
+    #[must_use]
+    pub fn of_api(said: &BuildsResponse, lune: Option<Build>) -> Builds {
+        let mut builds = Builds {
+            lune: Running::of_api(said.lune.as_ref()),
+            luned: Running::of_api(said.luned.as_ref()),
+            mux: Running::of_api(said.lune_mux.as_ref()),
+        };
+        builds.lune.build = lune;
+        builds.lune.pid = None;
+        builds
+    }
+
+    #[must_use]
+    pub fn of(&self, program: Program) -> &Running {
+        match program {
+            Program::Lune => &self.lune,
+            Program::Luned => &self.luned,
+            Program::Mux => &self.mux,
+        }
+    }
+
+    #[must_use]
+    pub fn behind(&self) -> Vec<Program> {
+        let behind = Program::ALL.into_iter();
+        behind
+            .filter(|program| self.of(*program).behind().is_some())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn incompatible(&self) -> Option<(Program, Program)> {
+        Program::PAIRS.into_iter().find(|(one, other)| {
+            let (one, other) = (self.of(*one).build, self.of(*other).build);
+            one.zip(other)
+                .is_some_and(|(one, other)| !release::talks(one, other))
+        })
+    }
+
+    #[must_use]
+    pub fn plan(&self, chosen: Program) -> Option<Plan> {
+        self.of(chosen).behind()?;
+        let mut updated = BTreeSet::from([chosen]);
+        for _ in Program::ALL {
+            let then = |program: Program| {
+                let running = self.of(program);
+                if updated.contains(&program) {
+                    running.installed.as_ref().map(|installed| installed.build)
+                } else {
+                    running.build
+                }
+            };
+            let joins = Program::PAIRS.into_iter().find_map(|(one, other)| {
+                if updated.contains(&one) == updated.contains(&other) {
+                    return None;
+                }
+                let talks = then(one)
+                    .zip(then(other))
+                    .is_none_or(|(one, other)| release::talks(one, other));
+                let left = if updated.contains(&one) { other } else { one };
+                let running = self.of(left);
+                let can = running
+                    .installed
+                    .as_ref()
+                    .is_some_and(|installed| Some(installed.build) != running.build);
+                (!talks && can).then_some(left)
+            });
+            match joins {
+                Some(program) => {
+                    updated.insert(program);
+                }
+                None => break,
+            }
+        }
+        Some(Plan {
+            chosen,
+            updated,
+            builds: self.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    chosen: Program,
+    updated: BTreeSet<Program>,
+    builds: Builds,
+}
+
+impl Plan {
+    #[must_use]
+    pub fn has(&self, program: Program) -> bool {
+        self.updated.contains(&program)
+    }
+
+    #[must_use]
+    pub fn asks_first(&self) -> bool {
+        self.has(Program::Mux)
+    }
+
+    #[must_use]
+    pub fn installed(&self, program: Program) -> Option<&Installed> {
+        self.builds.of(program).installed.as_ref()
+    }
+
+    #[must_use]
+    pub fn does(&self) -> Vec<String> {
+        let mut does = Vec::new();
+        for program in &self.updated {
+            let to = self
+                .installed(*program)
+                .map_or_else(String::new, |installed| {
+                    format!(" onto {}", installed.build)
+                });
+            let line = match program {
+                Program::Lune => {
+                    format!("this lune starts again{to}, keeping its layout and focus")
+                }
+                Program::Luned if self.has(Program::Mux) => format!("luned restarts{to}"),
+                Program::Luned => {
+                    format!("luned restarts{to}; terminals live in lune-mux, so they keep running")
+                }
+                Program::Mux => format!(
+                    "lune-mux restarts{to}: every terminal restarts, and agents are resumed"
+                ),
+            };
+            does.push(line);
+        }
+        for program in &self.updated {
+            if *program == self.chosen {
+                continue;
+            }
+            let why = Program::PAIRS.into_iter().find_map(|(one, other)| {
+                let other_side = if one == *program {
+                    other
+                } else if other == *program {
+                    one
+                } else {
+                    return None;
+                };
+                (self.has(other_side)).then_some(other_side)
+            });
+            if let Some(by) = why {
+                let theirs = self.builds.of(*program).build;
+                let new = self.installed(by).map(|installed| installed.build);
+                if let (Some(theirs), Some(new)) = (theirs, new) {
+                    does.push(format!(
+                        "{} {new} works with no {} of build {theirs}, so both update",
+                        by.name(),
+                        program.name()
+                    ));
+                }
+            }
+        }
+        does
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    Builds(Box<Builds>),
+    Refused(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub on: Machine,
+    pub program: Program,
+    pub running: Option<Build>,
+    pub installed: Option<Build>,
+    pub plan: Option<Plan>,
+    pub refused: Option<String>,
+}
+
+impl Item {
+    #[must_use]
+    pub fn title(&self) -> String {
+        let place = self
+            .on
+            .destination()
+            .map_or_else(String::new, |destination| format!("{destination}: "));
+        let name = match (&self.on, self.program) {
+            (Machine::Local, Program::Lune) => "lune (this one)",
+            (_, program) => program.name(),
+        };
+        match (self.running, self.installed) {
+            (Some(running), Some(installed)) => {
+                format!("{place}{name} {running} → {installed}")
+            }
+            (Some(running), None) => format!("{place}{name} {running}"),
+            (None, _) => format!("{place}{name}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub count: usize,
+    pub incompatible: bool,
+}
+
+#[derive(Debug, Default)]
+struct Asked {
+    asking: bool,
+    next: Option<Instant>,
+}
+
+#[derive(Debug)]
+pub struct Updates {
+    own: Option<Build>,
+    heard: HashMap<Machine, Heard>,
+    asked: HashMap<Machine, Asked>,
+    told: HashMap<Machine, Build>,
+    logged: HashMap<Machine, String>,
+}
+
+impl Default for Updates {
+    fn default() -> Updates {
+        Updates::of(release::own_if_stamped())
+    }
+}
+
+impl Updates {
+    #[must_use]
+    pub fn of(own: Option<Build>) -> Updates {
+        Updates {
+            own,
+            heard: HashMap::new(),
+            asked: HashMap::new(),
+            told: HashMap::new(),
+            logged: HashMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn ask<'a>(
+        &mut self,
+        wanted: impl IntoIterator<Item = &'a Machine>,
+        now: Instant,
+    ) -> Vec<Machine> {
+        let wanted: Vec<&Machine> = wanted.into_iter().take(MACHINES_MAX).collect();
+        self.asked
+            .retain(|on, asked| asked.asking || wanted.contains(&on));
+        self.heard
+            .retain(|on, heard| matches!(heard, Heard::Refused(_)) || wanted.contains(&on));
+        let mut asking = Vec::new();
+        for on in wanted {
+            let asked = self.asked.entry(on.clone()).or_default();
+            if !asked.asking && asked.next.is_none_or(|next| next <= now) {
+                asked.asking = true;
+                asking.push(on.clone());
+            }
+        }
+        assert!(self.asked.len() <= MACHINES_MAX * 2);
+        asking
+    }
+
+    pub fn again(&mut self, on: &Machine) {
+        if let Some(asked) = self.asked.get_mut(on)
+            && !asked.asking
+        {
+            asked.next = None;
+        }
+    }
+
+    #[must_use]
+    pub fn due(&self) -> Option<Instant> {
+        let waiting = self.asked.values().filter(|asked| !asked.asking);
+        waiting.filter_map(|asked| asked.next).min()
+    }
+
+    pub fn refused(&mut self, refused: BTreeMap<Destination, String>) {
+        assert!(refused.len() <= MACHINES_MAX);
+        self.heard.retain(|on, heard| match (on, heard) {
+            (Machine::Remote(destination), Heard::Refused(_)) => refused.contains_key(destination),
+            _ => true,
+        });
+        for (destination, why) in refused {
+            let on = Machine::Remote(destination);
+            if let Some(asked) = self.asked.get_mut(&on)
+                && !asked.asking
+            {
+                asked.next = None;
+            }
+            self.heard.insert(on, Heard::Refused(why));
+        }
+    }
+
+    #[must_use]
+    pub fn heard(
+        &mut self,
+        on: &Machine,
+        said: Result<BuildsResponse, String>,
+        now: Instant,
+    ) -> Option<String> {
+        if let Some(asked) = self.asked.get_mut(on) {
+            asked.asking = false;
+            asked.next = Some(now + EVERY);
+        }
+        let said = match said {
+            Ok(said) => {
+                self.logged.remove(on);
+                said
+            }
+            Err(why) => {
+                if self.logged.get(on) != Some(&why) {
+                    let machine = on
+                        .destination()
+                        .map_or_else(|| "this machine".to_owned(), ToString::to_string);
+                    log::say(&format!(
+                        "the builds that run on {machine} are unread: {why}"
+                    ));
+                    self.logged.insert(on.clone(), why);
+                }
+                return None;
+            }
+        };
+        let lune = match on {
+            Machine::Local => self.own,
+            Machine::Remote(_) => None,
+        };
+        let builds = Builds::of_api(&said, lune);
+        let told = self.tells(on, &builds);
+        self.heard
+            .insert(on.clone(), Heard::Builds(Box::new(builds)));
+        told
+    }
+
+    fn tells(&mut self, on: &Machine, builds: &Builds) -> Option<String> {
+        let behind = builds.behind();
+        let newest = behind
+            .iter()
+            .filter_map(|program| builds.of(*program).installed.as_ref())
+            .map(|installed| installed.build)
+            .max()?;
+        if self.told.get(on).is_some_and(|told| *told >= newest) {
+            return None;
+        }
+        self.told.insert(on.clone(), newest);
+        let names: Vec<&str> = behind
+            .iter()
+            .map(|program| match (on, program) {
+                (Machine::Local, Program::Lune) => "this lune",
+                (_, program) => program.name(),
+            })
+            .collect();
+        let runs = if names.len() == 1 { "runs" } else { "run" };
+        let place = on
+            .destination()
+            .map_or_else(String::new, |destination| format!("On {destination}, "));
+        Some(format!(
+            "{place}lune {newest} is installed: {} {runs} an older build. {HOW}.",
+            joined(&names)
+        ))
+    }
+
+    #[must_use]
+    pub fn items(&self) -> Vec<Item> {
+        let mut machines: Vec<&Machine> = self.heard.keys().collect();
+        machines.sort_by_key(|on| on.destination().map(ToString::to_string));
+        let mut items = Vec::new();
+        for on in machines {
+            match &self.heard[on] {
+                Heard::Builds(builds) => {
+                    for program in builds.behind() {
+                        let running = builds.of(program);
+                        items.push(Item {
+                            on: on.clone(),
+                            program,
+                            running: running.build,
+                            installed: running.installed.as_ref().map(|it| it.build),
+                            plan: builds.plan(program),
+                            refused: None,
+                        });
+                    }
+                    if let Some((one, other)) = builds.incompatible()
+                        && builds.behind().is_empty()
+                    {
+                        let why = format!(
+                            "{} {} and {} {} do not work together",
+                            one.name(),
+                            spelled(builds.of(one).build),
+                            other.name(),
+                            spelled(builds.of(other).build)
+                        );
+                        items.push(Item {
+                            on: on.clone(),
+                            program: other,
+                            running: builds.of(other).build,
+                            installed: None,
+                            plan: None,
+                            refused: Some(why),
+                        });
+                    }
+                }
+                Heard::Refused(why) => items.push(Item {
+                    on: on.clone(),
+                    program: Program::Luned,
+                    running: None,
+                    installed: None,
+                    plan: None,
+                    refused: Some(why.clone()),
+                }),
+            }
+        }
+        items.truncate(ITEMS_MAX);
+        items
+    }
+
+    #[must_use]
+    pub fn mark(&self) -> Option<Mark> {
+        let items = self.items();
+        if items.is_empty() {
+            return None;
+        }
+        Some(Mark {
+            count: items.len(),
+            incompatible: items.iter().any(|item| item.refused.is_some()),
+        })
+    }
+}
+
+fn spelled(build: Option<Build>) -> String {
+    build.map_or_else(|| "of no build".to_owned(), |build| build.to_string())
+}
+
+fn joined(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Keyed {
+    Nothing,
+    Close,
+    Update {
+        plan: Box<Plan>,
+        on: Machine,
+        idle: bool,
+    },
+}
+
+#[derive(Debug)]
+pub struct Modal {
+    items: Vec<Item>,
+    cursor: usize,
+    confirming: bool,
+}
+
+impl Modal {
+    #[must_use]
+    pub fn open(items: Vec<Item>) -> Modal {
+        assert!(items.len() <= ITEMS_MAX);
+        Modal {
+            items,
+            cursor: 0,
+            confirming: false,
+        }
+    }
+
+    pub fn heard(&mut self, items: Vec<Item>) {
+        if self.confirming {
+            return;
+        }
+        let chosen = self
+            .items
+            .get(self.cursor)
+            .map(|item| (item.on.clone(), item.program));
+        self.items = items;
+        let found = chosen.and_then(|(on, program)| {
+            self.items
+                .iter()
+                .position(|item| item.on == on && item.program == program)
+        });
+        self.cursor = found.unwrap_or(0);
+    }
+
+    #[must_use]
+    pub fn key(&mut self, key: &KeyEvent) -> Keyed {
+        if key.kind == KeyEventKind::Release {
+            return Keyed::Nothing;
+        }
+        let bare = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+        if !bare {
+            return Keyed::Nothing;
+        }
+        let chosen = self.items.get(self.cursor);
+        if self.confirming {
+            let Some(item) = chosen else {
+                self.confirming = false;
+                return Keyed::Nothing;
+            };
+            let Some(plan) = item.plan.clone() else {
+                self.confirming = false;
+                return Keyed::Nothing;
+            };
+            let plan = Box::new(plan);
+            let on = item.on.clone();
+            return match key.code {
+                KeyCode::Char('y') => Keyed::Update {
+                    plan,
+                    on,
+                    idle: false,
+                },
+                KeyCode::Char('i') => Keyed::Update {
+                    plan,
+                    on,
+                    idle: true,
+                },
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.confirming = false;
+                    Keyed::Nothing
+                }
+                _ => Keyed::Nothing,
+            };
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Keyed::Close,
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.cursor + 1 < self.items.len() {
+                    self.cursor += 1;
+                }
+                Keyed::Nothing
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.cursor = self.cursor.saturating_sub(1);
+                Keyed::Nothing
+            }
+            KeyCode::Enter => {
+                let Some(item) = chosen else {
+                    return Keyed::Close;
+                };
+                let Some(plan) = item.plan.clone() else {
+                    return Keyed::Nothing;
+                };
+                let plan = Box::new(plan);
+                if plan.asks_first() {
+                    self.confirming = true;
+                    return Keyed::Nothing;
+                }
+                Keyed::Update {
+                    plan,
+                    on: item.on.clone(),
+                    idle: false,
+                }
+            }
+            _ => Keyed::Nothing,
+        }
+    }
+
+    #[must_use]
+    pub fn lines(&self, inner: usize) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        if self.items.is_empty() {
+            lines.push(Line::styled(
+                " Every program runs the build that is installed.",
+                Style::new().fg(moonlight::MUTE),
+            ));
+        }
+        let room = inner.saturating_sub(5).max(1);
+        for (at, item) in self.items.iter().enumerate() {
+            let active = at == self.cursor;
+            let bg = if active {
+                moonlight::LIFTED
+            } else {
+                Color::Reset
+            };
+            let marker = if active { " ▸ " } else { "   " };
+            let fg = if item.refused.is_some() {
+                moonlight::RED
+            } else if active {
+                ACCENT
+            } else {
+                moonlight::BLUE
+            };
+            let mut weight = Modifier::empty();
+            if active {
+                weight = Modifier::BOLD;
+            }
+            lines.push(Line::from(vec![
+                Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
+                Span::styled(
+                    item.title(),
+                    Style::new().fg(fg).bg(bg).add_modifier(weight),
+                ),
+            ]));
+            let said = said_of(item);
+            let shown = if active { said.len() } else { 0 };
+            for said in &said[..shown] {
+                for wrapped in wrap_box_text(said, room) {
+                    lines.push(Line::styled(
+                        format!("     {wrapped}"),
+                        Style::new().fg(moonlight::MUTE),
+                    ));
+                }
+            }
+        }
+        lines.push(Line::default());
+        let asks = self.confirming && self.items.get(self.cursor).is_some();
+        let keys: &[(Hint, &str)] = if asks {
+            &[
+                (Hint::Char('y'), "Restart every terminal now"),
+                (Hint::Char('i'), "Once no agent works"),
+                (Hint::Esc, "Keep it"),
+            ]
+        } else {
+            &[(Hint::Enter, "Update"), (Hint::Esc, "Close")]
+        };
+        lines.push(menu::keys_line(inner, keys));
+        lines
+    }
+
+    pub fn draw(&self, buffer: &mut Buffer, area: Rect) {
+        let Some(box_room) = BoxRoom::of(area) else {
+            return;
+        };
+        if box_room.inner() < 10 || box_room.room() < 3 {
+            return;
+        }
+        let lines = self.lines(box_room.inner());
+        let right = match self.items.len() {
+            1 => "1 behind".to_owned(),
+            count => format!("{count} behind"),
+        };
+        let _ = box_room.draw(buffer, "Update", &right, &lines);
+    }
+}
+
+#[must_use]
+pub fn said_of(item: &Item) -> Vec<String> {
+    if let Some(why) = &item.refused {
+        let command = item.on.destination().map_or_else(
+            || "lune update".to_owned(),
+            |destination| format!("ssh {destination} lune update"),
+        );
+        return vec![
+            why.clone(),
+            format!("Install one build on both, then run `{command}`."),
+        ];
+    }
+    let Some(plan) = &item.plan else {
+        return Vec::new();
+    };
+    let mut said = plan.does();
+    if let Some(destination) = item.on.destination() {
+        let mux = if plan.has(Program::Mux) { " --mux" } else { "" };
+        said.push(format!("Runs `ssh {destination} lune update{mux}`."));
+    }
+    said
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restart {
+    pub lune: PathBuf,
+    pub worktree: Option<WorktreeId>,
+    pub dir: PathBuf,
+    pub luned: Option<Installed>,
+    pub mux: bool,
+}
+
+impl Restart {
+    #[must_use]
+    pub fn of(plan: &Plan, worktree: Option<WorktreeId>, dir: PathBuf) -> Option<Restart> {
+        if !plan.has(Program::Lune) {
+            return None;
+        }
+        let lune = plan.installed(Program::Lune)?.path.clone();
+        let luned = if plan.has(Program::Luned) {
+            Some(plan.installed(Program::Luned)?.clone())
+        } else {
+            None
+        };
+        Some(Restart {
+            lune,
+            worktree,
+            dir,
+            luned,
+            mux: plan.has(Program::Mux) && !plan.has(Program::Luned),
+        })
+    }
+
+    pub fn exec(self, folder: &Path) -> io::Error {
+        let dir = self
+            .worktree
+            .and_then(|worktree| worktrees::folder_of(folder, worktree).ok())
+            .filter(|dir| dir.is_dir())
+            .unwrap_or(self.dir);
+        let tasks = luned::tasks::shared();
+        if let Some(installed) = &self.luned {
+            match tasks.block_on(daemon::update_luned(folder, installed)) {
+                Ok(said) => eprintln!("lune: {said}"),
+                Err(why) => eprintln!("lune: {why}"),
+            }
+        }
+        if self.mux {
+            let updated = Luned::at(folder, &Machine::Local, reach::ANSWER)
+                .and_then(|mut luned| luned.update_mux())
+                .and_then(|updated| mux_said(&updated));
+            match updated {
+                Ok(said) => eprintln!("lune: {said}"),
+                Err(why) => eprintln!("lune: {why}"),
+            }
+        }
+        log::say(&format!(
+            "lune starts again from {} in {}",
+            self.lune.display(),
+            dir.display()
+        ));
+        Command::new(&self.lune).current_dir(dir).exec()
+    }
+}
+
+const REMOTE_LIMIT: Duration = Duration::from_secs(60);
+
+pub fn fetch(folder: &Path, on: &Machine, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let (folder, on) = (folder.to_owned(), on.clone());
+    let asked = on.clone();
+    slot.run_due(
+        events,
+        move |said| Event::Builds { on: asked, said },
+        move |due| {
+            due.pay(Luned::at(&folder, &on, reach::ANSWER).and_then(|mut luned| luned.builds()));
+        },
+    );
+    Ok(())
+}
+
+pub fn perform(folder: &Path, on: &Machine, plan: Plan, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let (folder, on) = (folder.to_owned(), on.clone());
+    let asked = on.clone();
+    slot.run_due(
+        events,
+        move |said| Event::Updated { on: asked, said },
+        move |due| due.pay(updated(&folder, &on, &plan)),
+    );
+    Ok(())
+}
+
+fn updated(folder: &Path, on: &Machine, plan: &Plan) -> Result<String, String> {
+    assert!(
+        !(on.destination().is_none() && plan.has(Program::Lune)),
+        "this lune restarts itself as it ends"
+    );
+    if let Some(destination) = on.destination() {
+        let mut ssh = Command::new("ssh");
+        ssh.args(remote_args(plan, destination));
+        let ran = luned::program::run(&mut ssh, REMOTE_LIMIT)
+            .map_err(|error| format!("ssh {destination}: {error}"))?;
+        let said = ran
+            .answer()
+            .map_err(|why| format!("ssh {destination} lune update: {why}"))?;
+        let said = String::from_utf8_lossy(&said);
+        let said = said.trim();
+        return Ok(format!("{destination}: {said}"));
+    }
+    let mut said = Vec::new();
+    if plan.has(Program::Luned) {
+        let installed = plan
+            .installed(Program::Luned)
+            .ok_or_else(|| "no luned is installed".to_owned())?;
+        let tasks = luned::tasks::shared();
+        said.push(tasks.block_on(daemon::update_luned(folder, installed))?);
+        tasks.block_on(daemon::current(folder))?;
+        if let Some(why) = tasks.block_on(daemon::not_installed(folder, installed.build)) {
+            said.push(why);
+        }
+    }
+    if plan.has(Program::Mux) {
+        let updated = Luned::at(folder, &Machine::Local, reach::ANSWER)?.update_mux()?;
+        said.push(mux_said(&updated)?);
+    }
+    Ok(said.join("; "))
+}
+
+pub fn mux_said(updated: &UpdateMuxResponse) -> Result<String, String> {
+    let to = &updated.to;
+    match &updated.did {
+        Some(Did::Stopped(stopped)) => {
+            let from = stopped
+                .from
+                .as_ref()
+                .map_or_else(String::new, |from| format!("{from} → "));
+            Ok(format!(
+                "lune-mux {from}{to}: every terminal restarts, and agents are resumed"
+            ))
+        }
+        Some(Did::Kept(())) => Ok(format!(
+            "lune-mux runs {to}, the build installed, so it keeps running"
+        )),
+        Some(Did::NoneRan(())) => Ok(format!(
+            "no lune-mux runs, so the next one starts from {to}"
+        )),
+        None => Err(format!("luned said not what it did to lune-mux {to}")),
+    }
+}
+
+#[must_use]
+pub fn remote_args(plan: &Plan, destination: &Destination) -> Vec<String> {
+    let mut args = vec![
+        "-T".to_owned(),
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        destination.to_string(),
+        "lune".to_owned(),
+        "update".to_owned(),
+    ];
+    if plan.has(Program::Mux) {
+        args.push("--mux".to_owned());
+    }
+    args
+}
+
+#[must_use]
+pub fn remote_refused(remotes: &[luned::api::Remote]) -> BTreeMap<Destination, String> {
+    use luned::api::remote::Reached;
+    use luned::api::remote::unreached::Stopped;
+
+    let named = crate::machines::named_once(remotes);
+    let mut refused = BTreeMap::new();
+    for (remote, destination) in remotes.iter().zip(named) {
+        let Some(destination) = destination else {
+            continue;
+        };
+        if let Some(Reached::Unreached(unreached)) = &remote.reached
+            && matches!(unreached.stopped, Some(Stopped::Unmatched(())))
+        {
+            refused.insert(destination.clone(), unreached.why.clone());
+        }
+        if refused.len() >= MACHINES_MAX {
+            break;
+        }
+    }
+    refused
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(said: &str) -> Build {
+        Build::parse(said).unwrap()
+    }
+
+    fn program(running: Option<&str>, installed: Option<&str>) -> builds_response::Program {
+        builds_response::Program {
+            running: running.map(str::to_owned),
+            pid: running.map(|_| 42),
+            installed: installed.map(|build| builds_response::Installed {
+                build: build.to_owned(),
+                path: b"/profile/bin/x".to_vec(),
+            }),
+        }
+    }
+
+    fn said(luned: (&str, &str), mux: (Option<&str>, &str), lune: &str) -> BuildsResponse {
+        BuildsResponse {
+            luned: Some(program(Some(luned.0), Some(luned.1))),
+            lune_mux: Some(program(mux.0, Some(mux.1))),
+            lune: Some(program(None, Some(lune))),
+        }
+    }
+
+    fn here(own: &str, response: &BuildsResponse) -> Builds {
+        Builds::of_api(response, Some(build(own)))
+    }
+
+    #[test]
+    fn what_runs_older_than_installed_is_behind_and_nothing_newer_is() {
+        let all_old = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        assert_eq!(
+            here("0.3.0+1", &all_old).behind(),
+            vec![Program::Lune, Program::Luned, Program::Mux]
+        );
+        let same = said(
+            ("0.3.0+2", "0.3.0+2"),
+            (Some("0.3.0+2"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        assert_eq!(here("0.3.0+2", &same).behind(), Vec::new());
+        let newer = said(("0.3.0+3", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
+        assert!(
+            here("0.3.0+3", &newer).behind().is_empty(),
+            "a build newer than installed, or no lune-mux, is not behind"
+        );
+    }
+
+    #[test]
+    fn an_update_takes_along_what_could_not_work_with_it() {
+        let all_old = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let builds = here("0.3.0+1", &all_old);
+        let plan = builds.plan(Program::Lune).unwrap();
+        assert!(
+            Program::ALL.iter().all(|program| plan.has(*program)),
+            "builds that differ do not work together, so all three go: {plan:?}"
+        );
+        assert!(plan.asks_first(), "every terminal restarts, so it asks");
+        let does = plan.does();
+        assert!(
+            does.iter()
+                .any(|line| line.contains("every terminal restarts")),
+            "{does:?}"
+        );
+        assert!(
+            does.contains(
+                &"lune 0.3.0+2 works with no luned of build 0.3.0+1, so both update".to_owned()
+            ),
+            "{does:?}"
+        );
+
+        let only_lune = said(
+            ("0.3.0+2", "0.3.0+2"),
+            (Some("0.3.0+2"), "0.3.0+2"),
+            "0.3.0+3",
+        );
+        let plan = here("0.3.0+2", &only_lune).plan(Program::Lune).unwrap();
+        assert!(plan.has(Program::Lune));
+        assert!(
+            !plan.has(Program::Luned),
+            "luned runs the build installed, so updating it would change nothing"
+        );
+
+        let unknown_mux = said(("0.3.0+1", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
+        let plan = here("0.3.0+1", &unknown_mux).plan(Program::Luned).unwrap();
+        assert!(
+            !plan.has(Program::Mux),
+            "no lune-mux runs, so none restarts"
+        );
+        assert!(plan.has(Program::Lune));
+        assert!(!plan.asks_first());
+
+        assert_eq!(here("0.3.0+2", &only_lune).plan(Program::Mux), None);
+    }
+
+    #[test]
+    fn one_toast_says_each_new_build_found() {
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let now = Instant::now();
+        let asked = updates.ask(&[Machine::Local], now);
+        assert_eq!(asked, vec![Machine::Local]);
+        let first = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let told = updates.heard(&Machine::Local, Ok(first.clone()), now);
+        assert_eq!(
+            told.as_deref(),
+            Some(
+                "lune 0.3.0+2 is installed: this lune, luned and lune-mux run an older build. \
+                 Space u to update."
+            )
+        );
+        assert_eq!(updates.heard(&Machine::Local, Ok(first), now), None);
+        let next = said(
+            ("0.3.0+1", "0.3.0+3"),
+            (Some("0.3.0+1"), "0.3.0+3"),
+            "0.3.0+3",
+        );
+        let told = updates.heard(&Machine::Local, Ok(next), now).unwrap();
+        assert!(told.starts_with("lune 0.3.0+3 is installed"), "{told}");
+        let mark = updates.mark().unwrap();
+        assert_eq!(
+            mark,
+            Mark {
+                count: 3,
+                incompatible: false
+            }
+        );
+    }
+
+    #[test]
+    fn another_machine_says_where_and_one_refused_is_red() {
+        let far = Machine::Remote("me@vps".parse().unwrap());
+        let mut updates = Updates::of(Some(build("0.3.0+2")));
+        let now = Instant::now();
+        let _ = updates.ask([&Machine::Local, &far], now);
+        let behind = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let told = updates.heard(&far, Ok(behind), now).unwrap();
+        assert_eq!(
+            told,
+            "On me@vps, lune 0.3.0+2 is installed: luned and lune-mux run an older build. \
+             Space u to update."
+        );
+        let items = updates.items();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0].title(), "me@vps: luned 0.3.0+1 → 0.3.0+2");
+        let said = said_of(&items[0]);
+        assert!(
+            said.iter()
+                .any(|line| line == "Runs `ssh me@vps lune update --mux`."),
+            "{said:?}"
+        );
+        assert!(!updates.mark().unwrap().incompatible);
+
+        let other: Destination = "box".parse().unwrap();
+        let why = "luned 0.2.0 is another build than this one".to_owned();
+        updates.refused(BTreeMap::from([(other, why)]));
+        let _ = updates.ask([&Machine::Local, &far], now);
+        let mark = updates.mark().unwrap();
+        assert_eq!(
+            mark,
+            Mark {
+                count: 3,
+                incompatible: true
+            }
+        );
+        let said = said_of(&updates.items()[0]);
+        assert_eq!(
+            said[1],
+            "Install one build on both, then run `ssh box lune update`."
+        );
+        updates.refused(BTreeMap::new());
+        assert!(!updates.mark().unwrap().incompatible);
+    }
+
+    #[test]
+    fn the_lune_mux_update_asks_first_and_can_wait_for_idle() {
+        let all_old = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let _ = updates.ask(&[Machine::Local], Instant::now());
+        let _ = updates.heard(&Machine::Local, Ok(all_old), Instant::now());
+        let mut modal = Modal::open(updates.items());
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            modal.key(&press(KeyCode::Enter)),
+            Keyed::Nothing,
+            "it asks first"
+        );
+        let shown: String = modal
+            .lines(80)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("Restart every terminal now"), "{shown}");
+        assert!(shown.contains("Once no agent works"), "{shown}");
+        assert_eq!(
+            shown.matches("keeping its layout and focus").count(),
+            1,
+            "only the chosen item says what it does: {shown}"
+        );
+        let Keyed::Update { plan, idle, .. } = modal.key(&press(KeyCode::Char('i'))) else {
+            panic!("i updates once no agent works");
+        };
+        assert!(idle && plan.has(Program::Mux));
+        assert_eq!(modal.key(&press(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(modal.key(&press(KeyCode::Esc)), Keyed::Close);
+    }
+
+    #[test]
+    fn restarting_lune_names_the_installed_lune_and_luned() {
+        let all_old = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let plan = here("0.3.0+1", &all_old).plan(Program::Lune).unwrap();
+        let restart = Restart::of(&plan, None, PathBuf::from("/work")).unwrap();
+        assert_eq!(
+            restart,
+            Restart {
+                lune: PathBuf::from("/profile/bin/x"),
+                worktree: None,
+                dir: PathBuf::from("/work"),
+                luned: Some(Installed {
+                    build: build("0.3.0+2"),
+                    path: PathBuf::from("/profile/bin/x"),
+                }),
+                mux: false,
+            }
+        );
+    }
+}

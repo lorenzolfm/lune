@@ -19,11 +19,12 @@ use luned::api::projects::Held;
 use luned::api::remote::unreached::{self, Stopped};
 use luned::api::remote::{self, Reached};
 use luned::api::{
-    self, AskRequest, AskReviewRequest, ClientWaiter, CloneRepositoryRequest, CreateIssueRequest,
-    DaemonStanding, DraftIssueRequest, FileIssueRequest, HardwareRequest, IssueRepositoriesRequest,
-    IssueRepository, KeepChecksRequest, KeepImageRequest, ListContentsRequest,
-    ListGithubRepositoriesRequest, ListRepositoriesRequest, ListSkillsRequest, On, PasteRequest,
-    PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest, WatchLocalChangesRequest,
+    self, AskRequest, AskReviewRequest, BuildsRequest, ClientWaiter, CloneRepositoryRequest,
+    CreateIssueRequest, DaemonStanding, DraftIssueRequest, FileIssueRequest, HardwareRequest,
+    IssueRepositoriesRequest, IssueRepository, KeepChecksRequest, KeepImageRequest,
+    ListContentsRequest, ListGithubRepositoriesRequest, ListRepositoriesRequest, ListSkillsRequest,
+    On, PasteRequest, PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest,
+    WatchLocalChangesRequest,
 };
 use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
@@ -2183,6 +2184,52 @@ fn another_machine_s_hardware_in_use_is_read_there() {
         }
         let nowhere = HardwareRequest { on: on("nowhere") };
         let nowhere = daemon.hardware(nowhere).await.unwrap_err();
+        assert_eq!(nowhere.code(), Code::Unavailable, "{nowhere:?}");
+    });
+}
+
+#[test]
+fn the_builds_that_run_and_those_installed_are_named_here_and_on_another_machine() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    for (host, build) in [(&here, "0.0.1+1"), (&far, "0.0.2+2")] {
+        for name in ["luned", "lune-mux"] {
+            let says = format!("echo '{name} {build}'\n");
+            shared_script(&host.bin().join(name), &says);
+        }
+    }
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        let on = |destination: &str| {
+            Some(On {
+                destination: destination.to_owned(),
+            })
+        };
+        for (on, build) in [(None, "0.0.1+1"), (on("far"), "0.0.2+2")] {
+            let said = daemon.builds(BuildsRequest { on }).await.unwrap();
+            let said = said.into_inner();
+            let luned = said.luned.unwrap();
+            assert_eq!(luned.running.as_deref(), Some(release::said()));
+            assert!(luned.pid.is_some());
+            let installed = |program: Option<api::builds_response::Program>| {
+                program.and_then(|it| it.installed).map(|it| it.build)
+            };
+            assert_eq!(installed(Some(luned)).as_deref(), Some(build));
+            assert_eq!(installed(said.lune_mux).as_deref(), Some(build));
+        }
+        let nowhere = BuildsRequest { on: on("nowhere") };
+        let nowhere = daemon.builds(nowhere).await.unwrap_err();
         assert_eq!(nowhere.code(), Code::Unavailable, "{nowhere:?}");
     });
 }

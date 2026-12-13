@@ -213,6 +213,50 @@ fn the_cli_says_that_no_daemon_runs_and_starts_none() {
 }
 
 #[test]
+fn lune_info_says_luned_runs_older_than_installed_and_lune_update_restarts_it_onto_that() {
+    let host = Host::new();
+    let installed = host.bin().join("luned");
+    let says = format!(
+        "if [ \"$1\" = --version ]; then echo 'luned 99.0.0'; exit 0; fi\n\
+         echo \"$@\" >> '{}'\nexec '{LUNED}' \"$@\"\n",
+        host.bin().join("started").display()
+    );
+    shared_script(&installed, &says);
+    let first = watch(&host, Path::new(LUNE.as_str()));
+    let daemon = Detached {
+        host: &host,
+        pid: pid(&first),
+    };
+
+    let output = answered(host.vars().command(&LUNE).arg("info"));
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{out}");
+    let behind = format!(
+        "luned {} runs older than the 99.0.0 installed: `lune update` restarts it, and \
+         terminals keep running",
+        release::said()
+    );
+    assert!(out.lines().any(|line| line == behind), "{out}");
+
+    let output = answered(host.vars().command(&LUNE).arg("update"));
+    let out = String::from_utf8_lossy(&output.stdout);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert_eq!(out.trim(), format!("luned {} → 99.0.0", release::said()));
+    let now = answering(&host).expect("a luned runs after the update");
+    assert_ne!(now, daemon.pid, "the luned that ran was stopped");
+    let _restarted = Detached {
+        host: &host,
+        pid: now,
+    };
+    let started = fs::read_to_string(host.bin().join("started")).unwrap();
+    assert_eq!(
+        started, "--detached\n",
+        "the installed luned took its place"
+    );
+}
+
+#[test]
 fn lune_starts_a_fresh_daemon_in_the_place_of_one_that_aborted() {
     let host = Host::new();
     let mut undumped = host.vars().command("sh");
@@ -1157,6 +1201,20 @@ impl Daemon for StandIn {
         _: Request<api::HardwareRequest>,
     ) -> Result<Response<api::HardwareResponse>, Status> {
         Err(Status::unimplemented("a stand-in reads no hardware"))
+    }
+
+    async fn builds(
+        &self,
+        _: Request<api::BuildsRequest>,
+    ) -> Result<Response<api::BuildsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in says no builds"))
+    }
+
+    async fn update_mux(
+        &self,
+        _: Request<api::UpdateMuxRequest>,
+    ) -> Result<Response<api::UpdateMuxResponse>, Status> {
+        Err(Status::unimplemented("a stand-in says no builds"))
     }
 
     async fn list_listening_ports(

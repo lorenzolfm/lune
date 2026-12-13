@@ -122,6 +122,7 @@ use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
 use crate::toasts;
+use crate::update;
 use crate::viewed::{
     self, Across, CursorStyle, DrawnTiles, Heeded, Placing, Viewed, VisualExit, VisualKeyed,
     VisualSync,
@@ -310,6 +311,14 @@ pub enum Event {
     Hardware {
         on: Machine,
         used: Result<luned::hardware::Use, String>,
+    },
+    Builds {
+        on: Machine,
+        said: Result<luned::api::BuildsResponse, String>,
+    },
+    Updated {
+        on: Machine,
+        said: Result<String, String>,
     },
     ListeningPorts {
         on: Destination,
@@ -1173,6 +1182,7 @@ mod pane {
                         | Over::PastReviews(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
+                        | Over::Update(_)
                         | Over::Dictation(..),
                     ),
                     _,
@@ -1192,6 +1202,7 @@ mod pane {
                         | Over::PastReviews(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
+                        | Over::Update(_)
                         | Over::Dictation(..),
                     ),
                     _,
@@ -1214,6 +1225,7 @@ enum Over {
     PastReviews(PastReviewsPicker),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
+    Update(update::Modal),
     Dictation(Dictation, Where),
 }
 
@@ -1932,6 +1944,13 @@ enum Effect {
     Hardware {
         on: Machine,
     },
+    Builds {
+        on: Machine,
+    },
+    Update {
+        on: Machine,
+        plan: update::Plan,
+    },
     Revive {
         on: Machine,
     },
@@ -2247,6 +2266,9 @@ pub struct App {
     drawn_bar_links: Spots<pull::PageLink>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
     hardware: hardware::Poll,
+    updates: update::Updates,
+    restart: Option<update::Restart>,
+    mux_when_idle: Option<(Machine, update::Plan)>,
     work: dashboard::Work,
     here_name: String,
     pointer: Option<Position>,
@@ -2319,6 +2341,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
         Ok(luned) => luned,
         Err(why) => return did_not_start(why.as_str()),
     };
+    let restarts_with = luned.clone();
     let news = News::within(&luned);
     let cwd = match worktrees::real(&dir) {
         Ok(cwd) => cwd,
@@ -2434,9 +2457,23 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             _ => {}
         }
     }
-    match hidden.and(ran).and_then(|failed| put.map(|()| failed)) {
-        Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(failed)) => {
+    match hidden.and(ran).and_then(|ended| put.map(|()| ended)) {
+        Ok(Ended {
+            failure: None,
+            restart: Some(restart),
+        }) => {
+            let error = restart.exec(&restarts_with);
+            let _ = writeln!(said, "lune: it did not start again: {error}");
+            ExitCode::FAILURE
+        }
+        Ok(Ended {
+            failure: None,
+            restart: None,
+        }) => ExitCode::SUCCESS,
+        Ok(Ended {
+            failure: Some(failed),
+            ..
+        }) => {
             let _ = writeln!(said, "{failed}");
             ExitCode::FAILURE
         }
@@ -2515,7 +2552,7 @@ fn run_in(
     events: Events,
     inbox: &mut Inbox,
     sent: &mut Vec<Job>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Ended> {
     let area = Rect::from((Position::ORIGIN, terminal.size()?));
     let (columns, rows) = (area.width, area.height);
     let launch = Launch {
@@ -2537,13 +2574,21 @@ fn put_away(
     mut runtime: Runner,
     ran: io::Result<()>,
     sent: &mut Vec<Job>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Ended> {
     if let Err(error) = app.clear_graphics(terminal.backend_mut()) {
         log::say(&format!("graphics cleanup failed: {error}"));
     }
     sent.extend(runtime.sent());
     ran?;
-    Ok(app.failure())
+    Ok(Ended {
+        failure: app.failure(),
+        restart: app.restart.take(),
+    })
+}
+
+struct Ended {
+    failure: Option<String>,
+    restart: Option<update::Restart>,
 }
 
 pub struct Launch {
@@ -3291,6 +3336,32 @@ impl Runner {
                         },
                         now,
                     );
+                }
+            }
+            Effect::Builds { on } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(Event::Builds { on, said: Err(why) }, now);
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = update::fetch(luned, &on, &self.events) {
+                    let said = Err(busy.to_string());
+                    app.apply_at(Event::Builds { on, said }, now);
+                }
+            }
+            Effect::Update { on, plan } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(Event::Updated { on, said: Err(why) }, now);
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = update::perform(luned, &on, plan, &self.events) {
+                    let said = Err(busy.to_string());
+                    app.apply_at(Event::Updated { on, said }, now);
                 }
             }
             Effect::Revive { on } => self.perform_revive(app, on),
@@ -4169,6 +4240,9 @@ impl App {
             drawn_bar_links: Spots::default(),
             last_usage: None,
             hardware: hardware::Poll::default(),
+            updates: update::Updates::default(),
+            restart: None,
+            mux_when_idle: None,
             work: dashboard::Work::default(),
             here_name: machines::local_name(),
             pointer: None,
@@ -4574,6 +4648,8 @@ impl App {
             } => self.diff_panel_refused(on, worktree, revision, why, now),
             Effect::WatchDiffPanel(watch) => self.effects.panel_watch = Some(watch),
             Effect::Hardware { on } => self.apply_at(Event::Hardware { on, used: Err(why) }, now),
+            Effect::Builds { on } => self.apply_at(Event::Builds { on, said: Err(why) }, now),
+            Effect::Update { on, .. } => self.apply_at(Event::Updated { on, said: Err(why) }, now),
             Effect::Revive { .. } => self.revive_refused(why),
             Effect::Close { on, act, ticket } => self.apply_at(
                 Event::Unclosed {
@@ -5316,7 +5392,9 @@ impl App {
                 }
                 self.configured_remotes = configured;
                 self.active_forwards = forwards::parse_active_forwards(&host.forwards);
+                self.updates.refused(update::remote_refused(&host.remotes));
                 self.work = dashboard::Work::of(&host, &self.projected, &self.here_name);
+                self.update_once_idle();
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
@@ -5538,6 +5616,30 @@ impl App {
             Event::Hardware { on, used } => {
                 let changed = self.hardware.heard(&on, used, now.steady);
                 changed || self.viewed().is_some_and(Viewed::has_dashboard)
+            }
+            Event::Builds { on, said } => {
+                if let Some(told) = self.updates.heard(&on, said, now.steady) {
+                    self.sidebar.notify(Level::Info, told);
+                }
+                if let Some(Over::Update(modal)) = &mut self.over {
+                    modal.heard(self.updates.items());
+                }
+                true
+            }
+            Event::Updated { on, said } => {
+                match said {
+                    Ok(said) if said.is_empty() => {}
+                    Ok(said) => self.sidebar.notify(Level::Info, said),
+                    Err(why) => {
+                        let place = on
+                            .destination()
+                            .map_or_else(String::new, |destination| format!(" on {destination}"));
+                        self.sidebar
+                            .notify(Level::Error, format!("the update{place} failed: {why}"));
+                    }
+                }
+                self.updates.again(&on);
+                true
             }
             Event::ListeningPorts { on, token, ports } => {
                 if let Some(Over::Forwards(modal)) = &mut self.over {
@@ -6098,6 +6200,7 @@ impl App {
                 | Over::PastReviews(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
+                | Over::Update(_)
                 | Over::Dictation(..),
             ) => Reported::Unfocused,
         }
@@ -6202,6 +6305,7 @@ impl App {
             focus,
             wall,
         );
+        snapshot.update = self.updates.mark();
         if let Machine::Remote(destination) = target.machine() {
             snapshot.forwards = self
                 .active_forwards
@@ -6288,6 +6392,7 @@ impl App {
             .into_iter()
             .chain(self.alerts.due())
             .chain(self.hardware.due())
+            .chain(self.updates.due())
             .chain(shows)
             .chain(home)
             .min()
@@ -6482,7 +6587,91 @@ impl App {
             TickOutcome::None => {}
         }
         self.ask_hardware(now);
+        self.ask_builds(now);
         dirty
+    }
+
+    fn ask_builds(&mut self, now: Instant) {
+        let mut wanted = vec![Machine::Local];
+        let reached = self.work.reached().into_iter();
+        wanted.extend(reached.filter(|on| *on != Machine::Local));
+        for on in self.updates.ask(&wanted, now) {
+            self.queue_effect(Effect::Builds { on });
+        }
+    }
+
+    fn update_once_idle(&mut self) {
+        if let Some((on, _)) = &self.mux_when_idle
+            && self.no_agent_works(on)
+            && let Some((on, plan)) = self.mux_when_idle.take()
+        {
+            self.update_now(on, plan);
+        }
+    }
+
+    fn no_agent_works(&self, on: &Machine) -> bool {
+        let machine = self.work.machines.iter().find(|work| work.on == *on);
+        machine.is_some_and(|work| {
+            work.agents
+                .iter()
+                .all(|agent| agent.state != dashboard::State::Working)
+        })
+    }
+
+    fn open_update(&mut self, wall: SystemTime) {
+        let modal = update::Modal::open(self.updates.items());
+        self.give(self.pane.side(), Some(Over::Update(modal)), wall);
+    }
+
+    fn updated(&mut self, keyed: update::Keyed, wall: SystemTime) {
+        match keyed {
+            update::Keyed::Nothing => {}
+            update::Keyed::Close => self.give(self.pane.side(), None, wall),
+            update::Keyed::Update { plan, on, idle } => {
+                self.give(self.pane.side(), None, wall);
+                if idle && !self.no_agent_works(&on) {
+                    let place = on
+                        .destination()
+                        .map_or_else(String::new, |destination| format!(" on {destination}"));
+                    self.sidebar.notify(
+                        Level::Info,
+                        format!(
+                            "lune-mux{place} updates once no agent works, while this lune is open"
+                        ),
+                    );
+                    self.mux_when_idle = Some((on, *plan));
+                    return;
+                }
+                self.update_now(on, *plan);
+            }
+        }
+    }
+
+    fn update_now(&mut self, on: Machine, plan: update::Plan) {
+        if on == Machine::Local && plan.has(update::Program::Lune) {
+            let worktree = match self.right_target() {
+                RightTarget::Worktree {
+                    on: Machine::Local,
+                    worktree,
+                    ..
+                } => Some(worktree),
+                _ => None,
+            };
+            match update::Restart::of(&plan, worktree, self.dir.clone()) {
+                Some(restart) => {
+                    self.restart = Some(restart);
+                    if !self.quit_asked {
+                        self.quit_asked = true;
+                    }
+                }
+                None => self.sidebar.notify(
+                    Level::Error,
+                    "no installed lune says where it is, so this one does not restart".to_owned(),
+                ),
+            }
+            return;
+        }
+        self.queue_effect(Effect::Update { on, plan });
     }
 
     fn ask_hardware(&mut self, now: Instant) {
@@ -6572,6 +6761,7 @@ impl App {
                     | Over::ReviewPost(_)
                     | Over::PastReviews(_)
                     | Over::Forwards(_)
+                    | Over::Update(_)
                     | Over::Dictation(..),
                 ) => false,
                 None => {
@@ -6759,6 +6949,11 @@ impl App {
                 Some(Over::Forwards(modal)) => {
                     let keyed = modal.key(key);
                     self.forwarded(keyed, now.system);
+                    return true;
+                }
+                Some(Over::Update(modal)) => {
+                    let keyed = modal.key(key);
+                    self.updated(keyed, now.system);
                     return true;
                 }
                 Some(Over::Brief(briefing)) => {
@@ -8204,6 +8399,7 @@ impl App {
                 | Over::PastReviews(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
+                | Over::Update(_)
                 | Over::Dictation(..),
             ) => {
                 return;
@@ -8871,6 +9067,7 @@ impl App {
                 self.give(self.pane.side(), Some(Over::Ask(ask)), wall);
             }
             Asked::Forward => self.open_forwards(wall),
+            Asked::Update => self.open_update(wall),
             Asked::FileIssue { on } => self.open_file_issue(on, wall),
             Asked::AckPull { on, page, dir } => self.open_ack(on, page, dir, wall),
             Asked::PostReviewComments { on, page, dir } => {
@@ -11448,7 +11645,11 @@ impl App {
                 issue.close(&mut self.unfiled);
             }
             Some(
-                Over::Brief(_) | Over::PastReviews(_) | Over::Forwards(_) | Over::Dictation(..),
+                Over::Brief(_)
+                | Over::PastReviews(_)
+                | Over::Forwards(_)
+                | Over::Update(_)
+                | Over::Dictation(..),
             )
             | None => {}
         }
@@ -11960,6 +12161,10 @@ impl App {
             }
             Some(Over::Forwards(modal)) => {
                 cadence.merge(modal.draw(buffer, right, now.system));
+                Drawn::Nothing
+            }
+            Some(Over::Update(modal)) => {
+                modal.draw(buffer, right);
                 Drawn::Nothing
             }
             Some(Over::Dictation(dictation, under)) => {

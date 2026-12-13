@@ -18,7 +18,8 @@ use luned::api::change_projects_response::{Made, Opened};
 use luned::api::projects::Held;
 use luned::api::show_request::{self, Event, Hello, focus, r#move, open, resize};
 use luned::api::show_response::{self, Laid, View, view::Found};
-use luned::api::{Arrangement, FramesRequest, On, frames_request};
+use luned::api::update_mux_response::Did;
+use luned::api::{Arrangement, FramesRequest, On, UpdateMuxRequest, frames_request};
 use luned::api::{
     ReadDiffRequest, ShowRequest, ShowResponse, Terminal, TerminalKey, Worktree, terminal,
 };
@@ -36,7 +37,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status, Streaming};
 
 use crate::agents::file_of_pid;
-use crate::host::{Host, PATIENT, Slot, Waits, folder_in, script, side_by_side, start};
+use crate::host::{
+    Host, LUNE, LUNED, PATIENT, Slot, Waits, answered, folder_in, script, shared_script,
+    side_by_side, start,
+};
 use crate::own::{self, Owned, OwnedMux};
 use crate::projects::{self, asked, command, kept, project, running, worktree};
 use crate::remote::{FakeSsh, hosts, reached, skills_on};
@@ -2352,6 +2356,97 @@ fn a_layout_restores_its_terminals_when_the_mux_dies() {
     for trouble in ["panicked", "not typed", "not restored"] {
         assert!(!log.contains(trouble), "{log}");
     }
+}
+
+#[test]
+fn an_update_of_lune_mux_restores_its_terminals_in_the_one_installed() {
+    let owned = Owned::new();
+    let started = owned.host.bin().join("started");
+    let says = format!(
+        "if [ \"$1\" = --version ]; then echo 'lune-mux 99.0.0'; exit 0; fi\n\
+         echo \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
+        started.display(),
+        own::built_server().display()
+    );
+    shared_script(&owned.host.bin().join("lune-mux"), &says);
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::on(&owned.host, &owned.runtime, worktree, 80, 24);
+    let terminal = heard_in_below(&owned, &mut shown, "sleep 608");
+    let folder = folder_in(owned.host.runtime.path()).unwrap();
+    let laid = restored_after(&mut shown, || {
+        let updated = owned.block_on(async {
+            let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+            daemon.update_mux(UpdateMuxRequest::default()).await
+        });
+        let updated = updated.unwrap().into_inner();
+        assert_eq!(updated.to, "99.0.0");
+        let Some(Did::Stopped(stopped)) = updated.did else {
+            panic!("the lune-mux that ran is stopped: {updated:?}");
+        };
+        assert_eq!(stopped.from.as_deref(), Some(release::said()));
+    });
+    assert_eq!(
+        laid.views.iter().map(|view| view.id).collect::<Vec<_>>(),
+        [terminal]
+    );
+    let started = fs::read_to_string(&started).unwrap();
+    assert_eq!(
+        started.lines().count(),
+        1,
+        "the installed lune-mux took the place of the one that ran: {started}"
+    );
+}
+
+#[test]
+fn an_update_of_lune_mux_keeps_the_one_that_runs_the_build_installed() {
+    let owned = Owned::new();
+    let started = owned.host.bin().join("started");
+    let says = format!(
+        "if [ \"$1\" = --version ]; then echo 'lune-mux {}'; exit 0; fi\n\
+         echo \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
+        release::said(),
+        started.display(),
+        own::built_server().display()
+    );
+    shared_script(&owned.host.bin().join("lune-mux"), &says);
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::on(&owned.host, &owned.runtime, worktree, 80, 24);
+    heard_in_below(&owned, &mut shown, "sleep 609");
+    let folder = folder_in(owned.host.runtime.path()).unwrap();
+    let updated = owned.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        daemon.update_mux(UpdateMuxRequest::default()).await
+    });
+    let updated = updated.unwrap().into_inner();
+    assert_eq!(updated.to, release::said());
+    assert_eq!(updated.did, Some(Did::Kept(())), "{updated:?}");
+}
+
+#[test]
+fn lune_update_refuses_to_restart_terminals_it_was_not_asked_to() {
+    let owned = Owned::new();
+    let says = format!(
+        "if [ \"$1\" = --version ]; then echo 'luned 99.0.0'; exit 0; fi\n\
+         exec '{LUNED}' \"$@\"\n"
+    );
+    shared_script(&owned.host.bin().join("luned"), &says);
+    let worktree = worktree_in_home(&owned);
+    let mut shown = Shown::on(&owned.host, &owned.runtime, worktree, 80, 24);
+    let terminal = heard_in_below(&owned, &mut shown, "sleep 610");
+    let output = answered(owned.host.vars().command(&LUNE).arg("update"));
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{said}");
+    let refused = format!(
+        "lune: lune-mux {} works with no luned 99.0.0, so luned's update restarts every \
+         terminal too: pass --mux to say so",
+        release::said()
+    );
+    assert_eq!(said.trim(), refused);
+    let laid = shown.laid.clone().expect("a layout was heard");
+    assert_eq!(
+        laid.views.iter().map(|view| view.id).collect::<Vec<_>>(),
+        [terminal]
+    );
 }
 
 #[test]

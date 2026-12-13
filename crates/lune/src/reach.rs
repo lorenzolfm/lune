@@ -16,12 +16,13 @@ use luned::ack::{
 };
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
-    AskResponse, ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest,
-    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest, ListFlowsRequest,
-    ListFlowsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
-    ListListeningPortsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsResponse, UnwatchReviewRequest, WatchReviewRequest,
+    AskResponse, BuildsRequest, BuildsResponse, ControlFlowRequest, FlowControl, FlowSummary,
+    HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
+    ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
+    ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
+    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WatchReviewRequest,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -165,6 +166,20 @@ impl Luned {
         let said =
             self.ask(|daemon, patience| async move { daemon.hardware(patience, request).await })?;
         Use::parse_api(&said).map_err(|why| told_by(self.on.destination(), &why))
+    }
+
+    pub fn builds(&mut self) -> Result<BuildsResponse, String> {
+        let request = BuildsRequest {
+            on: self.asked_on(),
+        };
+        self.ask(|daemon, patience| async move { daemon.builds(patience, request).await })
+    }
+
+    pub fn update_mux(&mut self) -> Result<UpdateMuxResponse, String> {
+        let request = UpdateMuxRequest {
+            on: self.asked_on(),
+        };
+        self.ask(|daemon, patience| async move { daemon.update_mux(patience, request).await })
     }
 
     pub fn listening_ports(&mut self) -> Result<Vec<ListeningPort>, String> {

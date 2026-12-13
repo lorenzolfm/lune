@@ -5,6 +5,7 @@ pub mod agy_auth;
 mod answers;
 pub mod api;
 pub mod asks;
+pub mod builds;
 pub mod changes;
 pub mod checks;
 pub mod choices;

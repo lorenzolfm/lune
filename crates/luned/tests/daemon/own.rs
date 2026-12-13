@@ -38,7 +38,7 @@ const LOCK: &str = "mux.lock";
 
 const WAITS: [&str; 2] = ["sleep", "600"];
 
-fn built_server() -> PathBuf {
+pub fn built_server() -> PathBuf {
     let program = Path::new(LUNED).with_file_name("lune-mux");
     let shown = program.display();
     let rebuild = "dev test builds it, and so does cargo build -p lune-mux";

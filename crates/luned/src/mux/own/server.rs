@@ -129,6 +129,76 @@ static MATCHED: AtomicI32 = AtomicI32::new(0);
 
 static STARTED: AtomicI32 = AtomicI32::new(0);
 
+static INSTALLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+static RAN: Mutex<Option<Ran>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ran {
+    pub pid: Option<Pid>,
+    pub build: Option<release::Build>,
+}
+
+#[must_use]
+pub fn ran() -> Option<Ran> {
+    *RAN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn heard_ran(ran: Option<Ran>) {
+    *RAN.lock().unwrap_or_else(PoisonError::into_inner) = ran;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Updated {
+    NoneRan,
+    Kept,
+    Stopped {
+        pid: Pid,
+        from: Option<release::Build>,
+    },
+}
+
+pub async fn update(installed: &Path, build: release::Build) -> Result<Updated, String> {
+    assert!(
+        installed.is_absolute(),
+        "an installed lune-mux has a full path"
+    );
+    INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(installed.to_owned());
+    let (pid, from) = match reached_here().await? {
+        Reached::Unreached => {
+            log::say(&format!(
+                "no lune-mux runs, and the next one starts from {}",
+                installed.display()
+            ));
+            return Ok(Updated::NoneRan);
+        }
+        Reached::Matched(matched) => (matched.pid, Some(release::own())),
+        Reached::Unmatched(unmatched) => (
+            unmatched.pid,
+            unmatched.build.as_ref().and_then(release::Other::build),
+        ),
+    };
+    if from == Some(build) {
+        return Ok(Updated::Kept);
+    }
+    let pid = pid.ok_or_else(|| "the kernel names no pid for the lune-mux that runs".to_owned())?;
+    if pid == rustix::process::getpid() {
+        return Err("lune-mux's socket leads back to luned itself".to_owned());
+    }
+    match rustix::process::kill_process(pid, Signal::TERM) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(error) => return Err(format!("lune-mux (pid {pid}) is not stopped: {error}")),
+    }
+    log::say(&format!(
+        "lune-mux (pid {pid}) is stopped as asked, for one from {} to take its place",
+        installed.display()
+    ));
+    Ok(Updated::Stopped { pid, from })
+}
+
 pub(super) struct Unmatched {
     pid: Option<Pid>,
     build: Option<release::Other>,
@@ -768,6 +838,7 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             ) =>
         {
+            heard_ran(None);
             return Ok(Reached::Unreached);
         }
         Err(error) => return Err(error),
@@ -792,6 +863,10 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
         .await
         .map_err(io::Error::other)?;
     if pid.is_some() && Pid::from_raw(MATCHED.load(Ordering::Relaxed)) == pid {
+        heard_ran(Some(Ran {
+            pid,
+            build: release::own_if_stamped(),
+        }));
         return Ok(Reached::Matched(Matched { channel, gone, pid }));
     }
     let mut client = MuxClient::new(channel.clone());
@@ -808,6 +883,10 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
                     if let Some(pid) = pid {
                         MATCHED.store(pid.as_raw_pid(), Ordering::Relaxed);
                     }
+                    heard_ran(Some(Ran {
+                        pid,
+                        build: release::own_if_stamped(),
+                    }));
                     return Ok(Reached::Matched(Matched { channel, gone, pid }));
                 }
                 release::Of::Other(other) => Some(other),
@@ -816,6 +895,10 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
         Err(status) if status.code() == Code::Unimplemented => None,
         Err(status) => return Err(io::Error::other(Reply::of(&status).to_string())),
     };
+    heard_ran(Some(Ran {
+        pid,
+        build: build.as_ref().and_then(release::Other::build),
+    }));
     Ok(Reached::Unmatched(Unmatched { pid, build }))
 }
 
@@ -1822,6 +1905,13 @@ impl Started {
 }
 
 fn program() -> PathBuf {
+    let installed = INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(installed) = installed.filter(|installed| installed.is_file()) {
+        return installed;
+    }
     let beside = env::current_exe()
         .and_then(fs::canonicalize)
         .ok()

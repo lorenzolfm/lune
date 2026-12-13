@@ -78,6 +78,7 @@ mod terminate;
 mod toasts;
 mod told;
 mod tray;
+mod update;
 mod viewed;
 pub mod visual;
 mod voice;

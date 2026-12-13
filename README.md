@@ -141,7 +141,7 @@ selection over OSC52 and returns to Normal, and `Esc` leaves Visual.
 view, the diff panel or the log window, and `Super k` opens the two-step command
 palette. Both share the same domain-first commands: `Terminal`, `Worktree`,
 `Project`, `Ship`, `Review`, `Ask`, `Issue`, `Agent`, `Brief`, `Machine`,
-`Forward`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j` and `Super o`
+`Forward`, `Update`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j` and `Super o`
 jump directly to worktrees and projects, and `Space c s` switches agents.
 
 ### Tabs, panes, and notices

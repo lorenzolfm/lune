@@ -20,6 +20,10 @@ const TYPED: &str = "printf 'own-%s\\n' 42\r";
 
 const PRINTED: &str = "own-42";
 
+const TYPED_FIRST: &str = "printf 'own-%s\\n' 41\r";
+
+const PRINTED_FIRST: &str = "own-41";
+
 const HERE: &str = "lune runs here";
 
 const UNHOSTED: &str = "no remote on GitHub, so nothing is listed here";
@@ -238,6 +242,10 @@ fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back()
     let mut window = Window::open(&owned.host, &dir, &[]);
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
+    window.send(&format!("{NORMAL}{RIGHT}i{TYPED_FIRST}"));
+    eventually("the first tab has the keys", || {
+        window.shows(PRINTED_FIRST).then_some(())
+    });
     window.send(TAB);
     eventually("a second terminal opens as a tab of the first", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
@@ -257,7 +265,7 @@ fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back()
     });
     window.send(&format!("{NORMAL}{RIGHT}gT"));
     eventually("g T shows the tab before", || {
-        (!window.shows(PRINTED)).then_some(())
+        (window.shows(PRINTED_FIRST) && !window.shows(PRINTED)).then_some(())
     });
     window.send("gt");
     eventually("g t shows the tab after", || {

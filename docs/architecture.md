@@ -177,6 +177,16 @@ asks luned for the share of CPU, memory and disk in use on the machine it shows
 bridge. A luned reads its machine only when asked, so the reading costs nothing
 while no lune shows it.
 
+Builds come the same way. Every 20s, lune asks luned which builds run and which
+are installed (`Builds`) on this machine and on each one it reaches. luned
+names its own build, the build of the lune-mux it last reached, and the build
+each of `lune`, `luned` and `lune-mux` on its `PATH` says with `--version`,
+read again only once the file changes. What runs older than installed shows as
+the status bar's update mark and in `Space u`. Updating lune-mux goes through
+luned (`UpdateMux`): luned starts the next lune-mux from the one installed, and
+the terminals it restores resume their agents. luned itself is restarted by the
+lune that asks, from the installed `luned`.
+
 ### Other machines
 
 `lune ssh <destination>` adds a line to the `hosts` file. luned runs

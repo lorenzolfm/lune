@@ -8,12 +8,14 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_protocol::said::Said;
-use luned::api::InfoResponse;
+use luned::api::{BuildsRequest, BuildsResponse, InfoResponse};
+use luned::builds::Installed;
 use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
 use luned::release::{self, Build, Other};
 use luned::terminate::LUNED;
@@ -154,6 +156,22 @@ pub async fn info(path: &Path) -> Result<InfoResponse, Unreached> {
             }
         }
         Err(error) => Err(Unreached::Failed(causes(&error))),
+    }
+}
+
+pub async fn builds(path: &Path) -> Result<Option<BuildsResponse>, String> {
+    let folder = folder::open(path).map_err(|refusal| refusal.to_string())?;
+    let folder = folder.ok_or_else(|| Unreached::NoneRuns(path.to_owned()).to_string())?;
+    let mut daemon = luned::connect(&folder, luned::ANSWER)
+        .await
+        .map_err(|error| format!("{}: {}", folder.socket().display(), causes(&error)))?;
+    let wait = luned::ANSWER.waits();
+    let asked = tokio::time::timeout(wait, daemon.builds(BuildsRequest::default())).await;
+    let answered = asked.map_err(|_| luned::unanswered(wait))?;
+    match answered {
+        Ok(said) => Ok(Some(said.into_inner())),
+        Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
+        Err(status) => Err(causes(&status)),
     }
 }
 
@@ -617,8 +635,84 @@ fn start(folder: &Folder) -> Result<Started, String> {
     })
 }
 
+static INSTALLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 fn luned() -> PathBuf {
+    let installed = INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(installed) = installed.filter(|installed| installed.is_file()) {
+        return installed;
+    }
     program::luned().unwrap_or_else(|_| PathBuf::from(LUNED))
+}
+
+pub fn start_from(installed: &Path) {
+    assert!(
+        installed.is_absolute(),
+        "an installed luned has a full path"
+    );
+    INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(installed.to_owned());
+}
+
+pub async fn update_luned(path: &Path, installed: &Installed) -> Result<String, String> {
+    start_from(&installed.path);
+    let info = match info(path).await {
+        Ok(info) => info,
+        Err(Unreached::NoneRuns(_)) => {
+            return Ok(format!("{LUNED} {} starts, as none ran", installed.build));
+        }
+        Err(Unreached::Failed(why)) => return Err(why),
+    };
+    let spelled = release::spelled(&info.version, info.built);
+    let running = Build::of(&info.version, info.built);
+    if running.is_some_and(|running| running >= installed.build) {
+        return Ok(format!(
+            "{LUNED} runs {spelled}, no older than the {} installed",
+            installed.build
+        ));
+    }
+    stopped(&installed.path, info.pid).await?;
+    Ok(format!("{LUNED} {spelled} → {}", installed.build))
+}
+
+async fn stopped(installed: &Path, pid: u32) -> Result<(), String> {
+    let pid = PeerPid::new(pid).ok_or_else(|| format!("{LUNED} says no valid pid"))?;
+    log::say(&format!(
+        "{LUNED} (pid {pid}) is stopped as asked, for one from {} to take its place",
+        installed.display()
+    ));
+    let stopped = match stop(pid)? {
+        StopOutcome::Exited => return Ok(()),
+        StopOutcome::Stopping(stopped) => stopped,
+    };
+    match stopped.exit {
+        ExitWait::Watching(exit) => match tokio::time::timeout(START, exit).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(format!("{LUNED} (pid {pid}) exit wait failed: {error}")),
+            Err(_) => Err(format!(
+                "{LUNED} (pid {pid}) did not end in {}s",
+                START.as_secs()
+            )),
+        },
+        ExitWait::Exited | ExitWait::Unavailable => Ok(()),
+    }
+}
+
+pub async fn not_installed(path: &Path, installed: Build) -> Option<String> {
+    let info = info(path).await.ok()?;
+    let running = Build::of(&info.version, info.built);
+    (running != Some(installed)).then(|| {
+        format!(
+            "{LUNED} runs {}, not the {installed} installed: another lune may have started it \
+             again from beside itself, so update or quit that one",
+            release::spelled(&info.version, info.built)
+        )
+    })
 }
 
 fn makes_way(running: Option<Build>, own: Build, starting: impl FnOnce() -> Option<Build>) -> bool {

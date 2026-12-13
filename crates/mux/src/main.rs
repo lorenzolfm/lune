@@ -7,6 +7,12 @@ fn main() -> ExitCode {
     lune_protocol::stamp!();
     panics::abort_on_panic();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag] = args.as_slice()
+        && flag == "--version"
+    {
+        println!("lune-mux {}", lune_protocol::release::said());
+        return ExitCode::SUCCESS;
+    }
     if let [flag, path] = args.as_slice()
         && flag == resume_exec::EXEC_FLAG
     {
