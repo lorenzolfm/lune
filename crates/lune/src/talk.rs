@@ -95,7 +95,7 @@ const SETTINGS: &str = r#"{
         "hooks": [
           {
             "type": "command",
-            "command": "lune talk --asked"
+            "command": "lune talk --asked || true"
           }
         ]
       }
@@ -683,6 +683,8 @@ fn lines(briefed: bool) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn scratch() -> tempfile::TempDir {
@@ -809,8 +811,10 @@ mod tests {
             "every finished answer goes to lune, which reads it where Talk speaks"
         );
         assert_eq!(
-            settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "lune talk --asked",
-            "every turn asks lune whether its answer will be heard"
+            settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "lune talk --asked || true",
+            "every turn asks lune whether its answer will be heard, and a lune too old to know \
+             --asked, whose usage error exits 2, does not block the prompt"
         );
         assert!(read("CLAUDE.md").contains("lune-talk"));
         assert!(SKILL.starts_with("---\nname: lune-talk\n"));
@@ -853,16 +857,20 @@ mod tests {
     fn a_long_night_s_brief_is_heard_in_under_a_minute() {
         let mut brief = String::from("## Done\n77 pull requests merged across 4 repositories.\n");
         for number in 1100..1177 {
-            brief.push_str(&format!(
+            writeln!(
+                brief,
                 "- [#{number}](https://github.com/o/lune/pull/{number}) makes the sidebar \
-                 show one more thing the user asked for, merged as f3ba9a55.\n"
-            ));
+                 show one more thing the user asked for, merged as f3ba9a55."
+            )
+            .unwrap();
         }
         brief.push_str("\n## Needs you\n");
         for project in ["elo", "lune", "site"] {
-            brief.push_str(&format!(
-                "- **{project}** is paused: run `gh auth refresh -s workflow`, then say resume.\n"
-            ));
+            writeln!(
+                brief,
+                "- **{project}** is paused: run `gh auth refresh -s workflow`, then say resume."
+            )
+            .unwrap();
         }
         brief.push_str("\n## Next\n- Start #1176 on agy.\n");
         let said = spoken(&brief);

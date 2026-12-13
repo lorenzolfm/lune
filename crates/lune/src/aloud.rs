@@ -536,12 +536,8 @@ pub fn heard_first(written: &str, bytes_max: usize) -> String {
         return whole;
     }
     let room = bytes_max - REST_ON_SCREEN.len() - ". ".len();
-    let first = within(&whole, room);
-    let first = if first.ends_with(['.', '!', '?']) {
-        first
-    } else {
-        first.rfind(' ').map_or("", |at| first[..at].trim_end())
-    };
+    let first = first_part(&whole, room);
+    assert!(first.len() <= room);
     assert!(whole.starts_with(first), "the first part is read as it is");
     let mut spoken = first.to_owned();
     if !spoken.is_empty() {
@@ -551,6 +547,29 @@ pub fn heard_first(written: &str, bytes_max: usize) -> String {
     spoken.push_str(REST_ON_SCREEN);
     assert!(spoken.len() <= bytes_max);
     spoken
+}
+
+fn first_part(whole: &str, bytes_max: usize) -> &str {
+    assert!(whole.len() > bytes_max, "only what does not fit is parted");
+    assert!(
+        !whole.contains("  "),
+        "{whole:?} parts words with one space"
+    );
+    let mut word_end = 0;
+    let mut sentence_end = None;
+    for (at, _) in whole.match_indices(' ') {
+        if at > bytes_max {
+            break;
+        }
+        word_end = at;
+        if whole[..at].ends_with(['.', '!', '?']) {
+            sentence_end = Some(at);
+        }
+    }
+    match sentence_end {
+        Some(end) => &whole[..end],
+        None => whole[..word_end].trim_end_matches([',', ';', ':', ' ']),
+    }
 }
 
 fn within(spoken: &str, bytes_max: usize) -> &str {
@@ -1483,6 +1502,12 @@ mod tests {
             heard_first(&"x".repeat(80), 30),
             REST_ON_SCREEN,
             "a first word too long to fit leaves only the pointer"
+        );
+        let dotted = "It took 1.5 hours to read lune.log and more after that, then a good while longer than we thought.";
+        assert_eq!(
+            heard_first(dotted, 79),
+            format!("It took 1.5 hours to read lune.log and more after that. {REST_ON_SCREEN}"),
+            "a dot inside a word ends no sentence, and a comma before the cut gives way to a stop"
         );
     }
 
