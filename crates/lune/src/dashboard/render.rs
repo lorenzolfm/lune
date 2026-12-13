@@ -1,6 +1,5 @@
 use std::time::SystemTime;
 
-use lune_domain::flows::FlowStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -12,7 +11,8 @@ use crate::statusbar;
 
 use super::Section;
 use super::model::{
-    AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, PullItem, Reach, State, UsageView,
+    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, PullItem,
+    QuietFlowStatus, Reach, UsageView,
 };
 use super::plots::{
     Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
@@ -21,12 +21,23 @@ use super::plots::{
 
 pub const WIDE_MIN_WIDTH: u16 = 100;
 pub const WIDE_MIN_HEIGHT: u16 = 30;
+const WIDE_LEFT_MIN: usize = 58;
+const WIDE_RIGHT_MIN: usize = 38;
 const CONTEXT_METER_CELLS: usize = 8;
 const QUOTA_METER_WIDE: usize = 16;
 const QUOTA_METER_NARROW: usize = 9;
 const SPEND_BAR_CELLS: usize = 16;
 const MACHINE_METER_CELLS: usize = 10;
 const MACHINE_SPARK_CELLS: usize = 15;
+
+const _: () = assert!((WIDE_MIN_WIDTH as usize) >= WIDE_LEFT_MIN + WIDE_RIGHT_MIN);
+const _: () = assert!(WIDE_MIN_HEIGHT >= 2 + 3 + 6 + 3);
+const _: () = assert!(CONTEXT_METER_CELLS > 0);
+const _: () = assert!(QUOTA_METER_WIDE >= QUOTA_METER_NARROW);
+const _: () = assert!(QUOTA_METER_NARROW > 0);
+const _: () = assert!(SPEND_BAR_CELLS > 0);
+const _: () = assert!(MACHINE_METER_CELLS > 0);
+const _: () = assert!(MACHINE_SPARK_CELLS > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LayoutMode {
@@ -44,42 +55,104 @@ pub(super) const fn layout_mode(area: Rect) -> LayoutMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum RowAction {
-    None,
+pub(super) enum RowKind {
+    Decorative,
+    Passive,
     Jump(Jump),
     Unfold(Section),
+}
+
+impl RowKind {
+    #[must_use]
+    pub(super) const fn is_selectable(&self) -> bool {
+        !matches!(self, RowKind::Decorative)
+    }
+
+    #[must_use]
+    pub(super) fn jump(&self) -> Option<&Jump> {
+        match self {
+            RowKind::Jump(jump) => Some(jump),
+            RowKind::Decorative | RowKind::Passive | RowKind::Unfold(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct RenderedRow {
     pub segs: Vec<Seg>,
-    pub action: RowAction,
-    pub selectable: bool,
+    pub kind: RowKind,
 }
 
 impl RenderedRow {
-    fn empty(segs: Vec<Seg>) -> RenderedRow {
+    fn decorative(segs: Vec<Seg>) -> RenderedRow {
         RenderedRow {
             segs,
-            action: RowAction::None,
-            selectable: false,
+            kind: RowKind::Decorative,
         }
     }
 
-    fn item(segs: Vec<Seg>, action: RowAction) -> RenderedRow {
+    fn passive(segs: Vec<Seg>) -> RenderedRow {
         RenderedRow {
             segs,
-            action,
-            selectable: true,
+            kind: RowKind::Passive,
+        }
+    }
+
+    fn jumpable(segs: Vec<Seg>, jump: Option<Jump>) -> RenderedRow {
+        let kind = jump.map_or(RowKind::Passive, RowKind::Jump);
+        RenderedRow { segs, kind }
+    }
+
+    fn unfold(segs: Vec<Seg>, section: Section) -> RenderedRow {
+        RenderedRow {
+            segs,
+            kind: RowKind::Unfold(section),
         }
     }
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum SectionBody {
+    Rows(Vec<RenderedRow>),
+    Collapsed(String),
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct SectionPlan {
-    pub rows: Vec<RenderedRow>,
-    pub collapsed_summary: Option<String>,
+    pub body: SectionBody,
     pub viewport_rows: usize,
+}
+
+impl SectionPlan {
+    fn rows_plan(rows: Vec<RenderedRow>, viewport_rows: usize) -> SectionPlan {
+        SectionPlan {
+            body: SectionBody::Rows(rows),
+            viewport_rows,
+        }
+    }
+
+    fn collapsed(summary: String, viewport_rows: usize) -> SectionPlan {
+        SectionPlan {
+            body: SectionBody::Collapsed(summary),
+            viewport_rows,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn rows(&self) -> &[RenderedRow] {
+        match &self.body {
+            SectionBody::Rows(rows) => rows,
+            SectionBody::Collapsed(_) => &[],
+        }
+    }
+
+    #[must_use]
+    pub(super) fn collapsed_summary(&self) -> Option<&str> {
+        match &self.body {
+            SectionBody::Rows(_) => None,
+            SectionBody::Collapsed(summary) => Some(summary.as_str()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -108,36 +181,12 @@ pub(super) fn plan_frame(
 #[must_use]
 pub(super) fn plan_unbounded(view: &BoardView<'_>) -> [SectionPlan; 6] {
     [
-        SectionPlan {
-            rows: build_needs_rows(view, 120, None, true),
-            collapsed_summary: None,
-            viewport_rows: 10,
-        },
-        SectionPlan {
-            rows: build_flow_rows(view, 120, None),
-            collapsed_summary: None,
-            viewport_rows: 10,
-        },
-        SectionPlan {
-            rows: build_agent_rows(view, 120, None),
-            collapsed_summary: None,
-            viewport_rows: 10,
-        },
-        SectionPlan {
-            rows: build_pull_rows(view, 120, None, true),
-            collapsed_summary: None,
-            viewport_rows: 10,
-        },
-        SectionPlan {
-            rows: build_usage_full_rows(&view.usage, view.wall, 60),
-            collapsed_summary: None,
-            viewport_rows: 10,
-        },
-        SectionPlan {
-            rows: build_machine_rows(view, 120, None),
-            collapsed_summary: None,
-            viewport_rows: 10,
-        },
+        SectionPlan::rows_plan(build_needs_rows(view, 120, None, true), 10),
+        SectionPlan::rows_plan(build_flow_rows(view, 120, None), 10),
+        SectionPlan::rows_plan(build_agent_rows(view, 120, None), 10),
+        SectionPlan::rows_plan(build_pull_rows(view, 120, None, true), 10),
+        SectionPlan::rows_plan(build_usage_full_rows(&view.usage, view.wall, 60), 10),
+        SectionPlan::rows_plan(build_machine_rows(view, 120, None), 10),
     ]
 }
 
@@ -160,46 +209,40 @@ fn plan_wide(
     let inner_h = |section: Section| usize::from(boxes[section.index()].height.saturating_sub(2));
 
     let sections = [
-        SectionPlan {
-            rows: build_needs_rows(
+        SectionPlan::rows_plan(
+            build_needs_rows(
                 view,
                 inner_w(Section::NeedsYou),
                 cap_of(Section::NeedsYou),
                 true,
             ),
-            collapsed_summary: None,
-            viewport_rows: inner_h(Section::NeedsYou),
-        },
-        SectionPlan {
-            rows: build_flow_rows(view, inner_w(Section::Flows), cap_of(Section::Flows)),
-            collapsed_summary: None,
-            viewport_rows: inner_h(Section::Flows),
-        },
-        SectionPlan {
-            rows: build_agent_rows(view, inner_w(Section::Agents), cap_of(Section::Agents)),
-            collapsed_summary: None,
-            viewport_rows: inner_h(Section::Agents),
-        },
-        SectionPlan {
-            rows: build_pull_rows(
+            inner_h(Section::NeedsYou),
+        ),
+        SectionPlan::rows_plan(
+            build_flow_rows(view, inner_w(Section::Flows), cap_of(Section::Flows)),
+            inner_h(Section::Flows),
+        ),
+        SectionPlan::rows_plan(
+            build_agent_rows(view, inner_w(Section::Agents), cap_of(Section::Agents)),
+            inner_h(Section::Agents),
+        ),
+        SectionPlan::rows_plan(
+            build_pull_rows(
                 view,
                 inner_w(Section::PullRequests),
                 cap_of(Section::PullRequests),
                 true,
             ),
-            collapsed_summary: None,
-            viewport_rows: inner_h(Section::PullRequests),
-        },
-        SectionPlan {
-            rows: build_usage_full_rows(&view.usage, view.wall, inner_w(Section::Usage)),
-            collapsed_summary: None,
-            viewport_rows: inner_h(Section::Usage),
-        },
-        SectionPlan {
-            rows: build_machine_rows(view, inner_w(Section::Machines), cap_of(Section::Machines)),
-            collapsed_summary: None,
-            viewport_rows: inner_h(Section::Machines),
-        },
+            inner_h(Section::PullRequests),
+        ),
+        SectionPlan::rows_plan(
+            build_usage_full_rows(&view.usage, view.wall, inner_w(Section::Usage)),
+            inner_h(Section::Usage),
+        ),
+        SectionPlan::rows_plan(
+            build_machine_rows(view, inner_w(Section::Machines), cap_of(Section::Machines)),
+            inner_h(Section::Machines),
+        ),
     ];
 
     FramePlan {
@@ -211,33 +254,43 @@ fn plan_wide(
 }
 
 fn wide_boxes(view: &BoardView<'_>, area: Rect) -> [Rect; 6] {
+    assert!(area.width >= WIDE_MIN_WIDTH);
+    assert!(area.height >= WIDE_MIN_HEIGHT);
+
     let body_y = area.y + 1;
-    let body_h = usize::from(area.height.saturating_sub(2));
+    let body_h = usize::from(area.height - 2);
     let width = usize::from(area.width);
 
-    let needs_want = view.needs.len().max(1) + 2;
-    let machines_want = view.machines.len().max(1) + 2;
-    let flows_want = view.flows.len().max(1) + 2;
-    let pulls_want = view.pulls.len().max(1) + 2;
+    let needs_want = view.needs.len().max(1).saturating_add(2);
+    let machines_want = view.machines.len().max(1).saturating_add(2);
+    let flows_want = view.flows.len().max(1).saturating_add(2);
+    let pulls_want = view.pulls.len().max(1).saturating_add(2);
 
     let machines_h = machines_want.min((body_h / 3).max(3)).max(3);
     let needs_max = body_h.saturating_sub(machines_h + 6).max(3);
     let needs_h = needs_want.min(needs_max).max(3);
     let middle_h = body_h.saturating_sub(needs_h + machines_h);
 
-    let left_w = (width * 7 / 12).max(58).min(width.saturating_sub(38));
-    let right_w = width.saturating_sub(left_w);
+    let left_w = (width * 7 / 12)
+        .max(WIDE_LEFT_MIN)
+        .min(width.saturating_sub(WIDE_RIGHT_MIN));
+    let right_w = width - left_w;
 
     let flows_h = flows_want.min(middle_h.saturating_sub(3).max(3)).max(3);
-    let agents_h = middle_h.saturating_sub(flows_h);
+    let agents_h = middle_h - flows_h;
     let pulls_h = pulls_want.min(middle_h.saturating_sub(3).max(3)).max(3);
-    let usage_h = middle_h.saturating_sub(pulls_h);
+    let usage_h = middle_h - pulls_h;
+
+    assert_eq!(needs_h + middle_h + machines_h, body_h);
+    assert!(flows_h >= 3 && agents_h >= 3);
+    assert!(pulls_h >= 3 && usage_h >= 3);
+    assert!(left_w >= WIDE_LEFT_MIN && right_w >= WIDE_RIGHT_MIN);
 
     let to_u16 = |value: usize| u16::try_from(value).expect("layout dimension fits in u16");
     let middle_y = body_y + to_u16(needs_h);
     let machines_y = middle_y + to_u16(middle_h);
 
-    [
+    let boxes = [
         Rect::new(area.x, body_y, area.width, to_u16(needs_h)),
         Rect::new(area.x, middle_y, to_u16(left_w), to_u16(flows_h)),
         Rect::new(
@@ -259,7 +312,13 @@ fn wide_boxes(view: &BoardView<'_>, area: Rect) -> [Rect; 6] {
             to_u16(usage_h),
         ),
         Rect::new(area.x, machines_y, area.width, to_u16(machines_h)),
-    ]
+    ];
+    for rect in boxes {
+        assert!(rect.width >= 3 && rect.height >= 3);
+        assert!(rect.right() <= area.right());
+        assert!(rect.bottom() <= area.bottom());
+    }
+    boxes
 }
 
 fn plan_narrow(
@@ -273,40 +332,7 @@ fn plan_narrow(
     let compact_usage = build_usage_compact_rows(&view.usage, view.wall, width);
     let caps = narrow_caps(view, body_height, compact_usage.len());
 
-    let mut sections = [
-        SectionPlan {
-            rows: Vec::new(),
-            collapsed_summary: None,
-            viewport_rows: body_height,
-        },
-        SectionPlan {
-            rows: Vec::new(),
-            collapsed_summary: None,
-            viewport_rows: body_height,
-        },
-        SectionPlan {
-            rows: Vec::new(),
-            collapsed_summary: None,
-            viewport_rows: body_height,
-        },
-        SectionPlan {
-            rows: Vec::new(),
-            collapsed_summary: None,
-            viewport_rows: body_height,
-        },
-        SectionPlan {
-            rows: Vec::new(),
-            collapsed_summary: None,
-            viewport_rows: body_height,
-        },
-        SectionPlan {
-            rows: Vec::new(),
-            collapsed_summary: None,
-            viewport_rows: body_height,
-        },
-    ];
-
-    for section in Section::ALL {
+    let sections = Section::ALL.map(|section| {
         let idx = section.index();
         let cap = caps[idx];
         let force_full = unfolded[idx]
@@ -314,7 +340,7 @@ fn plan_narrow(
                 && (matches!(section, Section::Usage | Section::Machines) || cap == 0));
 
         if force_full {
-            sections[idx].rows = match section {
+            let rows = match section {
                 Section::NeedsYou => build_needs_rows(view, width, None, false),
                 Section::Flows => build_flow_rows(view, width, None),
                 Section::Agents => build_agent_rows(view, width, None),
@@ -322,10 +348,11 @@ fn plan_narrow(
                 Section::Usage => build_usage_full_rows(&view.usage, view.wall, width),
                 Section::Machines => build_machine_rows(view, width, None),
             };
+            SectionPlan::rows_plan(rows, body_height)
         } else if cap == 0 {
-            sections[idx].collapsed_summary = Some(collapsed_summary(view, section));
+            SectionPlan::collapsed(collapsed_summary(view, section), body_height)
         } else {
-            sections[idx].rows = match section {
+            let rows = match section {
                 Section::NeedsYou => build_needs_rows(view, width, Some(cap), false),
                 Section::Flows => build_flow_rows(view, width, Some(cap)),
                 Section::Agents => build_agent_rows(view, width, Some(cap)),
@@ -337,8 +364,9 @@ fn plan_narrow(
                 }
                 Section::Machines => build_machine_rows(view, width, Some(cap)),
             };
+            SectionPlan::rows_plan(rows, body_height)
         }
-    }
+    });
 
     FramePlan {
         mode: LayoutMode::Narrow,
@@ -369,13 +397,14 @@ fn narrow_caps(view: &BoardView<'_>, body_height: usize, usage_compact_len: usiz
         caps[Section::PullRequests.index()] = pulls_raw;
         caps[Section::Usage.index()] = usage_want;
         caps[Section::Machines.index()] = machines_raw;
+        assert!(caps.iter().sum::<usize>() <= body_height.saturating_sub(Section::ALL.len()));
         return caps;
     }
 
     let working = view
         .agents
         .iter()
-        .filter(|item| item.agent.state == State::Working)
+        .filter(|item| item.state == ActiveAgentState::Working)
         .count();
     let quiet = view.agents.len().saturating_sub(working);
     let agents_want = if working > 0 && quiet > 0 {
@@ -399,21 +428,19 @@ fn narrow_caps(view: &BoardView<'_>, body_height: usize, usage_compact_len: usiz
     caps[Section::Flows.index()] = take(flows_raw, view.flows.len() > 1, &mut budget);
     caps[Section::Agents.index()] = take(agents_want, view.agents.len() > 1, &mut budget);
 
-    let pulls_cap = if view.pulls.len() > 2
-        && usage_want > 0
-        && budget >= usage_want + 2
-        && pulls_raw + usage_want > budget
-    {
-        let got = (budget - usage_want).min(pulls_raw);
-        budget -= got;
-        got
-    } else {
-        take(pulls_raw, view.pulls.len() > 1, &mut budget)
-    };
+    let pulls_cap =
+        if view.pulls.len() > 2 && budget >= usage_want + 2 && pulls_raw + usage_want > budget {
+            let got = (budget - usage_want).min(pulls_raw);
+            budget -= got;
+            got
+        } else {
+            take(pulls_raw, view.pulls.len() > 1, &mut budget)
+        };
     caps[Section::PullRequests.index()] = pulls_cap;
     caps[Section::Usage.index()] = take(usage_want, false, &mut budget);
     caps[Section::Machines.index()] = take(machines_raw, view.machines.len() > 1, &mut budget);
 
+    assert!(caps.iter().sum::<usize>() <= body_height.saturating_sub(Section::ALL.len()));
     caps
 }
 
@@ -523,10 +550,8 @@ pub(super) fn draw_frame(
     if area.height == 1 {
         return;
     }
-    if area.height >= 2 {
-        draw_footer(buffer, area);
-    }
-    if area.height <= 2 {
+    draw_footer(buffer, area);
+    if area.height == 2 {
         return;
     }
 
@@ -671,7 +696,7 @@ fn draw_wide(
 
         let inner_w = rect.width.saturating_sub(2);
         let inner_h = usize::from(rect.height.saturating_sub(2));
-        let section_rows = &plan.sections[idx].rows;
+        let section_rows = plan.sections[idx].rows();
         if section_rows.is_empty() {
             continue;
         }
@@ -686,19 +711,23 @@ fn draw_wide(
             *scroll = selected + 1 - inner_h;
         }
         *scroll = (*scroll).min(section_rows.len().saturating_sub(inner_h));
+        assert!(*scroll <= selected);
+        assert!(selected < *scroll + inner_h);
 
         for (offset, row) in section_rows.iter().enumerate().skip(*scroll).take(inner_h) {
             let y = rect.y
                 + 1
                 + u16::try_from(offset - *scroll).expect("visible row offset fits in u16");
-            let active = section == focused && offset == selected && row.selectable;
+            let active = section == focused && offset == selected && row.kind.is_selectable();
             draw_content_row(buffer, rect.x + 1, y, inner_w, row, active, pane_focused);
         }
     }
 }
 
 fn draw_box_border(buffer: &mut Buffer, rect: Rect, title: &str, count: &str, border: Style) {
-    let inner = usize::from(rect.width.saturating_sub(2));
+    assert!(rect.width >= 3);
+    assert!(rect.height >= 3);
+    let inner = usize::from(rect.width - 2);
     let mut top_spans = vec![
         Span::styled("┌", border),
         Span::styled(" ", border),
@@ -717,8 +746,15 @@ fn draw_box_border(buffer: &mut Buffer, rect: Rect, title: &str, count: &str, bo
     if dashes > 0 {
         top_spans.push(Span::styled("─".repeat(dashes), border));
     }
-    top_spans.push(Span::styled("┐", border));
-    buffer.set_line(rect.x, rect.y, &Line::from(top_spans), rect.width);
+    buffer.set_line(
+        rect.x,
+        rect.y,
+        &Line::from(top_spans),
+        rect.width.saturating_sub(1),
+    );
+    buffer[(rect.x + rect.width - 1, rect.y)]
+        .set_symbol("┐")
+        .set_style(border);
 
     let bottom_y = rect.y + rect.height - 1;
     for y in (rect.y + 1)..bottom_y {
@@ -759,6 +795,7 @@ fn draw_narrow(
 ) {
     let body_y = area.y + 1;
     let body_h = plan.body_height;
+    assert!(body_h > 0, "draw_narrow requires a non-empty body");
     let mut lines: Vec<NarrowLine<'_>> = Vec::new();
     let mut focused_heading = 0usize;
     let mut focused_cursor = 0usize;
@@ -772,10 +809,10 @@ fn draw_narrow(
         }
         lines.push(NarrowLine::Heading {
             section,
-            summary: plan.sections[idx].collapsed_summary.as_deref(),
+            summary: plan.sections[idx].collapsed_summary(),
         });
 
-        let section_rows = &plan.sections[idx].rows;
+        let section_rows = plan.sections[idx].rows();
         if section_rows.is_empty() {
             continue;
         }
@@ -784,7 +821,7 @@ fn draw_narrow(
         let selected = rows[idx];
 
         for (offset, row) in section_rows.iter().enumerate() {
-            let active = section == focused && offset == selected && row.selectable;
+            let active = section == focused && offset == selected && row.kind.is_selectable();
             if section == focused && offset == selected {
                 focused_cursor = lines.len();
             }
@@ -793,7 +830,7 @@ fn draw_narrow(
     }
 
     if focused_cursor < *narrow_scroll {
-        *narrow_scroll = focused_heading.min(focused_cursor);
+        *narrow_scroll = focused_cursor;
     } else if focused_cursor >= *narrow_scroll + body_h {
         *narrow_scroll = focused_cursor + 1 - body_h;
     }
@@ -801,6 +838,8 @@ fn draw_narrow(
         *narrow_scroll = focused_heading;
     }
     *narrow_scroll = (*narrow_scroll).min(lines.len().saturating_sub(body_h));
+    assert!(*narrow_scroll <= focused_cursor);
+    assert!(focused_cursor < *narrow_scroll + body_h);
 
     for (offset, line) in lines.iter().skip(*narrow_scroll).take(body_h).enumerate() {
         let y = body_y + u16::try_from(offset).expect("narrow row offset fits in u16");
@@ -915,12 +954,11 @@ fn flows_heading_count(flows: &[FlowItem<'_>]) -> String {
     let mut paused = 0usize;
     let mut done = 0usize;
     for item in flows {
-        match item.flow.status {
-            FlowStatus::Running | FlowStatus::StoppingForTakeOver => running += 1,
-            FlowStatus::Queued => queued += 1,
-            FlowStatus::Paused { .. } => paused += 1,
-            FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => done += 1,
-            FlowStatus::WaitingInteractive | FlowStatus::ConfirmMerge => {}
+        match item.status {
+            QuietFlowStatus::Running => running += 1,
+            QuietFlowStatus::Queued => queued += 1,
+            QuietFlowStatus::Paused => paused += 1,
+            QuietFlowStatus::Done => done += 1,
         }
     }
     let mut parts = Vec::new();
@@ -949,12 +987,12 @@ fn agents_heading_count(agents: &[AgentItem<'_>]) -> String {
     let mut stopped = 0usize;
     let mut other = 0usize;
     for item in agents {
-        match item.agent.state {
-            State::Working => working += 1,
-            State::Idle => idle += 1,
-            State::Done => done += 1,
-            State::Stopped => stopped += 1,
-            State::Other | State::Blocked | State::Error => other += 1,
+        match item.state {
+            ActiveAgentState::Working => working += 1,
+            ActiveAgentState::Idle => idle += 1,
+            ActiveAgentState::Done => done += 1,
+            ActiveAgentState::Stopped => stopped += 1,
+            ActiveAgentState::Other => other += 1,
         }
     }
     let mut parts = Vec::new();
@@ -994,7 +1032,7 @@ fn build_needs_rows(
     wide: bool,
 ) -> Vec<RenderedRow> {
     if view.needs.is_empty() {
-        return vec![RenderedRow::empty(vec![
+        return vec![RenderedRow::decorative(vec![
             Seg::new("✓", Style::new().fg(moonlight::GREEN)),
             Seg::new(" Nothing needs you", mute()),
         ])];
@@ -1005,7 +1043,7 @@ fn build_needs_rows(
     let inner = width.saturating_sub(2);
     let kind_w = slice
         .iter()
-        .map(|item| item.kind.width())
+        .map(|item| item.kind.label().width())
         .max()
         .unwrap_or(0);
     let name_w = slice
@@ -1050,10 +1088,11 @@ fn build_needs_rows(
         .unwrap_or(0);
 
     let full_need = |show_machine: bool, show_kind: bool, why_w: usize| {
-        let mut total = 2 + name_w;
-        if show_kind {
-            total += kind_w + 2;
-        }
+        let mut total = if show_kind {
+            1 + 2 + kind_w + 2 + name_w
+        } else {
+            1 + 1 + name_w
+        };
         if place_w > 0 {
             total += 2 + place_w;
         }
@@ -1067,16 +1106,19 @@ fn build_needs_rows(
         total
     };
 
-    let (show_machine, show_kind, use_wide_why) =
-        if wide && full_need(view.many_machines, true, why_w_wide) <= inner {
+    let (show_machine, show_kind, use_wide_why) = if wide {
+        if full_need(view.many_machines, true, why_w_wide) <= inner {
             (view.many_machines, true, true)
-        } else if wide && full_need(false, true, why_w_wide) <= inner {
+        } else if full_need(false, true, why_w_wide) <= inner {
             (false, true, true)
-        } else if full_need(false, true, why_w_narrow) <= inner && wide {
+        } else if full_need(false, true, why_w_narrow) <= inner {
             (false, true, false)
         } else {
             (false, false, false)
-        };
+        }
+    } else {
+        (false, false, false)
+    };
 
     let why_col_w = if use_wide_why {
         why_w_wide
@@ -1117,26 +1159,32 @@ fn format_needs_row(
     show_kind: bool,
     use_wide_why: bool,
 ) -> RenderedRow {
-    let (glyph, glyph_colour) = if item.failed {
+    let (glyph, glyph_colour) = if item.kind.is_failed() {
         ("✗", moonlight::RED)
     } else {
         ("!", moonlight::YELLOW)
     };
     let mut segs = vec![Seg::new(glyph, Style::new().fg(glyph_colour))];
     if show_kind {
-        segs.push(Seg::new(format!("  {:<kind_w$}", item.kind), mute()));
         segs.push(Seg::new(
-            format!("  {:<name_w$}", item.name),
+            format!("  {}", pad_right(item.kind.label(), kind_w)),
+            mute(),
+        ));
+        segs.push(Seg::new(
+            format!("  {}", pad_right(item.name, name_w)),
             text().add_modifier(Modifier::BOLD),
         ));
     } else {
         segs.push(Seg::new(
-            format!(" {:<name_w$}", item.name),
+            format!(" {}", pad_right(item.name, name_w)),
             text().add_modifier(Modifier::BOLD),
         ));
     }
     if place_w > 0 {
-        segs.push(Seg::new(format!("  {:<place_w$}", item.place), text()));
+        segs.push(Seg::new(
+            format!("  {}", pad_right(&item.place, place_w)),
+            text(),
+        ));
     }
     let why = if use_wide_why {
         &item.why_wide
@@ -1144,27 +1192,32 @@ fn format_needs_row(
         &item.why_narrow
     };
     if waited_w > 0 || show_machine {
-        segs.push(Seg::new(format!("  {why:<why_w$}"), mute()));
+        segs.push(Seg::new(format!("  {}", pad_right(why, why_w)), mute()));
     } else {
         segs.push(Seg::new(format!("  {why}"), mute()));
     }
     if waited_w > 0 {
         if show_machine {
-            segs.push(Seg::new(format!("  {waited:<waited_w$}"), mute()));
+            segs.push(Seg::new(
+                format!("  {}", pad_right(waited, waited_w)),
+                mute(),
+            ));
         } else {
-            segs.push(Seg::new(format!("  {waited:>waited_w$}"), mute()));
+            segs.push(Seg::new(
+                format!("  {}", pad_left(waited, waited_w)),
+                mute(),
+            ));
         }
     }
     if show_machine {
         segs.push(Seg::new(format!("  {}", item.machine), mute()));
     }
-    let action = item.jump.clone().map_or(RowAction::None, RowAction::Jump);
-    RenderedRow::item(segs, action)
+    RenderedRow::jumpable(segs, item.jump.clone())
 }
 
 fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
     if view.flows.is_empty() {
-        return vec![RenderedRow::empty(vec![Seg::new("no flows", mute())])];
+        return vec![RenderedRow::decorative(vec![Seg::new("no flows", mute())])];
     }
     let (shown, hidden) = split_cap(view.flows.len(), cap);
     let slice = &view.flows[..shown];
@@ -1182,7 +1235,9 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         .unwrap_or(0);
     let tracker_w = slice
         .iter()
-        .map(|item| usize::try_from(item.flow.step.total()).unwrap_or(0))
+        .map(|item| {
+            usize::try_from(item.flow.step.total()).expect("flow stage count fits in usize")
+        })
         .max()
         .unwrap_or(0);
     let step_stage: Vec<String> = slice
@@ -1224,29 +1279,33 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
     for ((item, stage), age) in slice.iter().zip(step_stage).zip(ages) {
         let mut segs = vec![
             Seg::new(
-                format!("{:<name_w$}", item.flow.name),
+                pad_right(&item.flow.name, name_w),
                 text().add_modifier(Modifier::BOLD),
             ),
-            Seg::new(format!("  {:<place_w$}", item.flow.place.named()), text()),
+            Seg::new(
+                format!("  {}", pad_right(&item.flow.place.named(), place_w)),
+                text(),
+            ),
             Seg::new("  ", mute()),
         ];
         segs.extend(step_tracker(item.flow.step, item.flow.status));
-        let tracker_pad =
-            tracker_w.saturating_sub(usize::try_from(item.flow.step.total()).unwrap_or(0));
+        let tracker_pad = tracker_w.saturating_sub(
+            usize::try_from(item.flow.step.total()).expect("flow stage count fits in usize"),
+        );
         if tracker_pad > 0 {
             segs.push(Seg::new(" ".repeat(tracker_pad), mute()));
         }
-        segs.push(Seg::new(format!("  {stage:<stage_w$}"), text()));
+        segs.push(Seg::new(
+            format!("  {}", pad_right(&stage, stage_w)),
+            text(),
+        ));
         if age_w > 0 {
-            segs.push(Seg::new(format!("  {age:>age_w$}"), mute()));
+            segs.push(Seg::new(format!("  {}", pad_left(&age, age_w)), mute()));
         }
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
-        out.push(RenderedRow::item(
-            segs,
-            RowAction::Jump(item.flow.jump.clone()),
-        ));
+        out.push(RenderedRow::jumpable(segs, Some(item.flow.jump.clone())));
     }
     if hidden > 0 {
         out.push(fold_row(Section::Flows, format!("+ {hidden} more")));
@@ -1256,7 +1315,7 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
 
 fn build_agent_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
     if view.agents.is_empty() {
-        return vec![RenderedRow::empty(vec![Seg::new("no agents", mute())])];
+        return vec![RenderedRow::decorative(vec![Seg::new("no agents", mute())])];
     }
     let (shown, fold_label) = split_agents_cap(&view.agents, cap);
     let slice = &view.agents[..shown];
@@ -1279,7 +1338,7 @@ fn build_agent_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> V
         .unwrap_or(0);
     let state_w = slice
         .iter()
-        .map(|item| item.agent.state.word().width())
+        .map(|item| item.state.word().width())
         .max()
         .unwrap_or(0);
     let ages: Vec<String> = slice
@@ -1329,11 +1388,11 @@ fn build_agent_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> V
 
     let mut out = Vec::with_capacity(shown + usize::from(fold_label.is_some()));
     for (item, age) in slice.iter().zip(ages) {
-        let (dot, dot_colour) = agent_dot(item.agent.state);
+        let (dot, dot_colour) = agent_dot(item.state);
         let mut segs = vec![
             Seg::new(dot, Style::new().fg(dot_colour)),
             Seg::new(
-                format!(" {:<name_w$}", item.agent.name),
+                format!(" {}", pad_right(&item.agent.name, name_w)),
                 text().add_modifier(Modifier::BOLD),
             ),
         ];
@@ -1343,23 +1402,26 @@ fn build_agent_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> V
                 .spot
                 .as_ref()
                 .map_or_else(String::new, |spot| spot.place.named());
-            segs.push(Seg::new(format!("  {place:<place_w$}"), text()));
+            segs.push(Seg::new(
+                format!("  {}", pad_right(&place, place_w)),
+                text(),
+            ));
         }
         segs.push(Seg::new(
-            format!("  {:<state_w$}", item.agent.state.word()),
+            format!("  {}", pad_right(item.state.word(), state_w)),
             mute(),
         ));
         if age_w > 0 {
-            segs.push(Seg::new(format!("  {age:>age_w$}"), mute()));
+            segs.push(Seg::new(format!("  {}", pad_left(&age, age_w)), mute()));
         }
         if let Some(ctx) = item.agent.context {
             let pct = statusbar::format_percent(ctx, false);
             if show_meter {
                 segs.push(Seg::new("  ", mute()));
                 segs.extend(meter(ctx, CONTEXT_METER_CELLS));
-                segs.push(Seg::new(format!(" {pct:>4}"), text()));
+                segs.push(Seg::new(format!(" {}", pad_left(&pct, 4)), text()));
             } else {
-                segs.push(Seg::new(format!("  {pct:>4}"), text()));
+                segs.push(Seg::new(format!("  {}", pad_left(&pct, 4)), text()));
             }
         } else if show_machine && has_context {
             let pad = if show_meter {
@@ -1372,12 +1434,8 @@ fn build_agent_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> V
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
-        let action = item
-            .agent
-            .spot
-            .as_ref()
-            .map_or(RowAction::None, |spot| RowAction::Jump(spot.jump.clone()));
-        out.push(RenderedRow::item(segs, action));
+        let jump = item.agent.spot.as_ref().map(|spot| spot.jump.clone());
+        out.push(RenderedRow::jumpable(segs, jump));
     }
     if let Some(label) = fold_label {
         out.push(fold_row(Section::Agents, label));
@@ -1392,37 +1450,47 @@ fn split_agents_cap(agents: &[AgentItem<'_>], cap: Option<usize>) -> (usize, Opt
     if agents.len() <= limit {
         return (agents.len(), None);
     }
+    let tail_word = |tail: &[AgentItem<'_>]| {
+        if tail.iter().all(|item| item.state == ActiveAgentState::Idle) {
+            "idle"
+        } else {
+            "more"
+        }
+    };
     if limit <= 1 {
-        return (0, Some(format!("+ {} more", agents.len())));
+        let word = tail_word(agents);
+        return (0, Some(format!("+ {} {word}", agents.len())));
     }
     let working = agents
         .iter()
-        .filter(|item| item.agent.state == State::Working)
+        .filter(|item| item.state == ActiveAgentState::Working)
         .count();
-    let quiet = agents.len().saturating_sub(working);
-    if working > 0 && quiet > 0 && working < limit {
-        let all_idle = agents[working..]
+    assert!(
+        agents[..working]
             .iter()
-            .all(|item| item.agent.state == State::Idle);
-        let word = if all_idle { "idle" } else { "more" };
-        return (working, Some(format!("+ {quiet} {word}")));
-    }
-    let shown = limit - 1;
+            .all(|item| item.state == ActiveAgentState::Working),
+        "working agents sort ahead of quiet agents"
+    );
+    let quiet = agents.len() - working;
+    let shown = if working > 0 && quiet > 0 && working < limit {
+        working
+    } else {
+        limit - 1
+    };
     let hidden = agents.len() - shown;
-    let all_idle = agents[shown..]
-        .iter()
-        .all(|item| item.agent.state == State::Idle);
-    let word = if all_idle { "idle" } else { "more" };
+    assert!(shown < limit);
+    assert_eq!(shown + hidden, agents.len());
+    let word = tail_word(&agents[shown..]);
     (shown, Some(format!("+ {hidden} {word}")))
 }
 
-const fn agent_dot(state: State) -> (&'static str, Color) {
+const fn agent_dot(state: ActiveAgentState) -> (&'static str, Color) {
     match state {
-        State::Working => ("●", moonlight::BLUE),
-        State::Done => ("●", moonlight::GREEN),
-        State::Idle | State::Stopped | State::Other => ("○", moonlight::MUTE),
-        State::Blocked => ("!", moonlight::YELLOW),
-        State::Error => ("✗", moonlight::RED),
+        ActiveAgentState::Working => ("●", moonlight::BLUE),
+        ActiveAgentState::Done => ("●", moonlight::GREEN),
+        ActiveAgentState::Idle | ActiveAgentState::Stopped | ActiveAgentState::Other => {
+            ("○", moonlight::MUTE)
+        }
     }
 }
 
@@ -1433,7 +1501,7 @@ fn build_pull_rows(
     wide: bool,
 ) -> Vec<RenderedRow> {
     if view.pulls.is_empty() {
-        return vec![RenderedRow::empty(vec![Seg::new(
+        return vec![RenderedRow::decorative(vec![Seg::new(
             "no open pull requests",
             mute(),
         )])];
@@ -1480,7 +1548,7 @@ fn build_pull_rows(
         let mut segs = vec![
             Seg::new(glyph, Style::new().fg(glyph_colour)),
             Seg::new(
-                format!(" {:<num_w$}", item.pull.number),
+                format!(" {}", pad_right(&item.pull.number, num_w)),
                 text().add_modifier(Modifier::BOLD),
             ),
         ];
@@ -1490,7 +1558,10 @@ fn build_pull_rows(
                 .spot
                 .as_ref()
                 .map_or_else(String::new, |spot| spot.place.named());
-            segs.push(Seg::new(format!("  {place:<place_w$}"), text()));
+            segs.push(Seg::new(
+                format!("  {}", pad_right(&place, place_w)),
+                text(),
+            ));
         }
         let summary_style = if item.pull.draft || item.pull.checks.total() == 0 {
             mute()
@@ -1498,17 +1569,16 @@ fn build_pull_rows(
             text()
         };
         if show_machine {
-            segs.push(Seg::new(format!("  {summary:<summary_w$}"), summary_style));
+            segs.push(Seg::new(
+                format!("  {}", pad_right(&summary, summary_w)),
+                summary_style,
+            ));
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         } else {
             segs.push(Seg::new(format!("  {summary}"), summary_style));
         }
-        let action = item
-            .pull
-            .spot
-            .as_ref()
-            .map_or(RowAction::None, |spot| RowAction::Jump(spot.jump.clone()));
-        out.push(RenderedRow::item(segs, action));
+        let jump = item.pull.spot.as_ref().map(|spot| spot.jump.clone());
+        out.push(RenderedRow::jumpable(segs, jump));
     }
     if hidden > 0 {
         out.push(fold_row(Section::PullRequests, format!("+ {hidden} more")));
@@ -1555,7 +1625,7 @@ fn pull_summary(item: &PullItem<'_>, wide: bool) -> String {
 
 fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> Vec<RenderedRow> {
     if !usage.has_agents && usage.quotas.is_empty() {
-        return vec![RenderedRow::empty(vec![Seg::new(
+        return vec![RenderedRow::decorative(vec![Seg::new(
             "no usage or spend",
             mute(),
         )])];
@@ -1576,6 +1646,14 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
         .max()
         .unwrap_or(6)
         .max(6);
+    let label_w = usage
+        .quotas
+        .iter()
+        .flat_map(|quota| &quota.windows)
+        .map(|window| window.label.as_str().width())
+        .max()
+        .unwrap_or(3)
+        .max(3);
 
     for quota in &usage.quotas {
         for (idx, window) in quota.windows.iter().enumerate() {
@@ -1592,23 +1670,26 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
                 .map(|(text, _)| text);
             let mut segs = vec![
                 Seg::new(
-                    format!("{harness_label:<harness_w$}"),
+                    pad_right(harness_label, harness_w),
                     text().add_modifier(Modifier::BOLD),
                 ),
-                Seg::new(format!("  {:<3} ", window.label.as_str()), mute()),
+                Seg::new(
+                    format!("  {} ", pad_right(window.label.as_str(), label_w)),
+                    mute(),
+                ),
             ];
             segs.extend(quota_meter(window.used_permille, pace, meter_cells));
-            segs.push(Seg::new(format!(" {pct:>4}"), text()));
+            segs.push(Seg::new(format!(" {}", pad_left(&pct, 4)), text()));
             if let Some(countdown) = countdown {
                 segs.push(Seg::new(format!("  {countdown}"), mute()));
             }
-            rows.push(RenderedRow::item(segs, RowAction::None));
+            rows.push(RenderedRow::passive(segs));
         }
     }
 
     if usage.has_agents {
         if !rows.is_empty() {
-            rows.push(RenderedRow::item(Vec::new(), RowAction::None));
+            rows.push(RenderedRow::decorative(Vec::new()));
         }
         let spend_title = "Spend, running sessions";
         let total_str = if usage.total_spend.reported > 0 {
@@ -1620,37 +1701,42 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
         let gap = target_w
             .saturating_sub(spend_title.width() + total_str.width())
             .max(2);
-        rows.push(RenderedRow::item(
-            vec![
-                Seg::new(spend_title, text().add_modifier(Modifier::BOLD)),
-                Seg::new(" ".repeat(gap), mute()),
-                Seg::new(
-                    total_str,
-                    if usage.total_spend.reported > 0 {
-                        text().add_modifier(Modifier::BOLD)
-                    } else {
-                        mute()
-                    },
-                ),
-            ],
-            RowAction::None,
-        ));
+        rows.push(RenderedRow::passive(vec![
+            Seg::new(spend_title, text().add_modifier(Modifier::BOLD)),
+            Seg::new(" ".repeat(gap), mute()),
+            Seg::new(
+                total_str,
+                if usage.total_spend.reported > 0 {
+                    text().add_modifier(Modifier::BOLD)
+                } else {
+                    mute()
+                },
+            ),
+        ]));
 
-        let max_cost = usage.project_spend.first().map_or(0, |item| item.micro_usd);
+        let max_cost = usage
+            .project_spend
+            .iter()
+            .map(|item| item.micro_usd)
+            .max()
+            .unwrap_or(0);
         let proj_w = usage
             .project_spend
             .iter()
-            .map(|item| item.project.width())
+            .map(|item| item.label.as_str().width())
             .max()
             .unwrap_or(0)
             .max(7);
         let bar_cells = SPEND_BAR_CELLS.min(inner.saturating_sub(proj_w + 14).max(6));
         for item in &usage.project_spend {
             let cost = statusbar::format_cost(item.micro_usd);
-            let mut segs = vec![Seg::new(format!("{:<proj_w$}  ", item.project), text())];
+            let mut segs = vec![Seg::new(
+                format!("{}  ", pad_right(item.label.as_str(), proj_w)),
+                text(),
+            )];
             segs.extend(spend_bar(item.micro_usd, max_cost, bar_cells));
-            segs.push(Seg::new(format!("  {cost:>7}"), text()));
-            rows.push(RenderedRow::item(segs, RowAction::None));
+            segs.push(Seg::new(format!("  {}", pad_left(&cost, 7)), text()));
+            rows.push(RenderedRow::passive(segs));
         }
 
         if usage.total_spend.unreported > 0 {
@@ -1662,15 +1748,12 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
                     usage.total_spend.unreported
                 )
             };
-            rows.push(RenderedRow::item(
-                vec![Seg::new(word, mute())],
-                RowAction::None,
-            ));
+            rows.push(RenderedRow::passive(vec![Seg::new(word, mute())]));
         }
     }
 
     if rows.is_empty() {
-        vec![RenderedRow::empty(vec![Seg::new(
+        vec![RenderedRow::decorative(vec![Seg::new(
             "no usage or spend",
             mute(),
         )])]
@@ -1681,7 +1764,7 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
 
 fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -> Vec<RenderedRow> {
     if !usage.has_agents && usage.quotas.is_empty() {
-        return vec![RenderedRow::empty(vec![Seg::new(
+        return vec![RenderedRow::decorative(vec![Seg::new(
             "no usage or spend",
             mute(),
         )])];
@@ -1698,7 +1781,7 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
 
     for quota in &usage.quotas {
         let mut segs = vec![Seg::new(
-            format!("{:<harness_w$}", quota.harness.program()),
+            pad_right(quota.harness.program(), harness_w),
             text().add_modifier(Modifier::BOLD),
         )];
         let mut line_w = harness_w;
@@ -1709,23 +1792,27 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
                 .resets_at
                 .and_then(|resets_at| statusbar::format_countdown(resets_at, wall))
                 .map(|(text, _)| text);
-            let sep = if idx == 0 { " " } else { "   " };
-            let mut piece = vec![Seg::new(format!("{sep}{} ", window.label.as_str()), mute())];
-            piece.extend(quota_meter(window.used_permille, pace, QUOTA_METER_NARROW));
-            piece.push(Seg::new(format!(" {pct}"), text()));
+            let mut body = vec![Seg::new(format!("{} ", window.label.as_str()), mute())];
+            body.extend(quota_meter(window.used_permille, pace, QUOTA_METER_NARROW));
+            body.push(Seg::new(format!(" {pct}"), text()));
             if let Some(countdown) = countdown {
-                piece.push(Seg::new(format!(" {countdown}"), mute()));
+                body.push(Seg::new(format!(" {countdown}"), mute()));
             }
-            let piece_w: usize = piece.iter().map(|seg| seg.text.width()).sum();
-            if idx > 0 && line_w + piece_w > inner {
-                rows.push(RenderedRow::item(segs, RowAction::None));
+            let body_w: usize = body.iter().map(|seg| seg.text.width()).sum();
+            let inline_sep = if idx == 0 { " " } else { "   " };
+            let sep = if idx > 0 && line_w + inline_sep.len() + body_w > inner {
+                rows.push(RenderedRow::passive(segs));
                 segs = vec![Seg::new(" ".repeat(harness_w), mute())];
                 line_w = harness_w;
-            }
-            segs.extend(piece);
-            line_w += piece_w;
+                " "
+            } else {
+                inline_sep
+            };
+            segs.push(Seg::new(sep, mute()));
+            segs.extend(body);
+            line_w += sep.len() + body_w;
         }
-        rows.push(RenderedRow::item(segs, RowAction::None));
+        rows.push(RenderedRow::passive(segs));
     }
 
     if usage.total_spend.reported > 0 {
@@ -1747,13 +1834,10 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
             }
         });
         if !fitted_last {
-            rows.push(RenderedRow::item(
-                vec![
-                    Seg::new("spend now ", mute()),
-                    Seg::new(statusbar::format_cost(usage.total_spend.micro_usd), text()),
-                ],
-                RowAction::None,
-            ));
+            rows.push(RenderedRow::passive(vec![
+                Seg::new("spend now ", mute()),
+                Seg::new(statusbar::format_cost(usage.total_spend.micro_usd), text()),
+            ]));
         }
     } else if rows.is_empty() && usage.total_spend.unreported > 0 {
         let word = if usage.total_spend.unreported == 1 {
@@ -1764,14 +1848,11 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
                 usage.total_spend.unreported
             )
         };
-        rows.push(RenderedRow::item(
-            vec![Seg::new(word, mute())],
-            RowAction::None,
-        ));
+        rows.push(RenderedRow::passive(vec![Seg::new(word, mute())]));
     }
 
     if rows.is_empty() {
-        vec![RenderedRow::empty(vec![Seg::new(
+        vec![RenderedRow::decorative(vec![Seg::new(
             "no usage or spend",
             mute(),
         )])]
@@ -1782,7 +1863,10 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
 
 fn build_machine_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
     if view.machines.is_empty() {
-        return vec![RenderedRow::empty(vec![Seg::new("no machines", mute())])];
+        return vec![RenderedRow::decorative(vec![Seg::new(
+            "no machines",
+            mute(),
+        )])];
     }
     let (shown, hidden) = split_cap(view.machines.len(), cap);
     let slice = &view.machines[..shown];
@@ -1838,7 +1922,7 @@ fn format_machine_row(
     let mut segs = vec![
         Seg::new(glyph, Style::new().fg(glyph_colour)),
         Seg::new(
-            format!(" {:<name_w$}", item.machine.name),
+            format!(" {}", pad_right(&item.machine.name, name_w)),
             text().add_modifier(Modifier::BOLD),
         ),
     ];
@@ -1850,9 +1934,9 @@ fn format_machine_row(
                 segs.push(Seg::new("   cpu ", mute()));
                 if show_meters {
                     segs.extend(meter(used.cpu, MACHINE_METER_CELLS));
-                    segs.push(Seg::new(format!(" {cpu_pct:>4}"), text()));
+                    segs.push(Seg::new(format!(" {}", pad_left(&cpu_pct, 4)), text()));
                 } else {
-                    segs.push(Seg::new(format!("{cpu_pct:>4}"), text()));
+                    segs.push(Seg::new(pad_left(&cpu_pct, 4), text()));
                 }
                 if show_spark && item.gauges.samples.len() >= 2 {
                     let cpu_samples: Vec<_> = item
@@ -1863,21 +1947,21 @@ fn format_machine_row(
                         .collect();
                     let line = spark_3m(&cpu_samples, MACHINE_SPARK_CELLS);
                     segs.push(Seg::new(
-                        format!("  {line:>MACHINE_SPARK_CELLS$} 3m"),
+                        format!("  {} 3m", pad_left(&line, MACHINE_SPARK_CELLS)),
                         mute(),
                     ));
                 }
                 segs.push(Seg::new("   mem ", mute()));
                 if show_meters {
                     segs.extend(meter(used.memory, MACHINE_METER_CELLS));
-                    segs.push(Seg::new(format!(" {mem_pct:>4}"), text()));
+                    segs.push(Seg::new(format!(" {}", pad_left(&mem_pct, 4)), text()));
                 } else {
-                    segs.push(Seg::new(format!("{mem_pct:>4}"), text()));
+                    segs.push(Seg::new(pad_left(&mem_pct, 4), text()));
                 }
                 if let Some(disk) = used.disk {
                     let disk_pct = statusbar::format_percent(disk, false);
                     segs.push(Seg::new("   disk ", mute()));
-                    segs.push(Seg::new(format!("{disk_pct:>4}"), text()));
+                    segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
                 }
             } else {
                 segs.push(Seg::new("   hardware not read yet", mute()));
@@ -1895,8 +1979,7 @@ fn format_machine_row(
             segs.push(Seg::new(format!("   unreached: {why}"), mute()));
         }
     }
-    let action = item.jump.clone().map_or(RowAction::None, RowAction::Jump);
-    RenderedRow::item(segs, action)
+    RenderedRow::jumpable(segs, item.jump.clone())
 }
 
 fn split_cap(len: usize, cap: Option<usize>) -> (usize, usize) {
@@ -1910,11 +1993,31 @@ fn split_cap(len: usize, cap: Option<usize>) -> (usize, usize) {
         return (0, len);
     }
     let shown = limit - 1;
-    (shown, len - shown)
+    let hidden = len - shown;
+    assert_eq!(shown + hidden, len);
+    (shown, hidden)
 }
 
 fn fold_row(section: Section, label: String) -> RenderedRow {
-    RenderedRow::item(vec![Seg::new(label, mute())], RowAction::Unfold(section))
+    RenderedRow::unfold(vec![Seg::new(label, mute())], section)
+}
+
+fn pad_right(value: &str, width: usize) -> String {
+    let pad = width.saturating_sub(value.width());
+    if pad == 0 {
+        value.to_owned()
+    } else {
+        format!("{value}{}", " ".repeat(pad))
+    }
+}
+
+fn pad_left(value: &str, width: usize) -> String {
+    let pad = width.saturating_sub(value.width());
+    if pad == 0 {
+        value.to_owned()
+    } else {
+        format!("{}{value}", " ".repeat(pad))
+    }
 }
 
 const fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {

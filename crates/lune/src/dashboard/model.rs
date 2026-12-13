@@ -17,7 +17,11 @@ use crate::hardware;
 use crate::machines::{self, Machine};
 use crate::projected::Projected;
 
+use super::plots::sanitize_inline;
+
 pub const PROJECT_SPEND_TOP: usize = 4;
+
+const _: () = assert!(PROJECT_SPEND_TOP >= 1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Jump {
@@ -56,24 +60,6 @@ impl State {
             AgentStatus::Other(_) | AgentStatus::Unreported => State::Other,
             AgentStatus::Shell => return None,
         })
-    }
-
-    #[must_use]
-    pub const fn word(self) -> &'static str {
-        match self {
-            State::Blocked => "blocked",
-            State::Error => "error",
-            State::Working => "working",
-            State::Idle => "idle",
-            State::Done => "done",
-            State::Stopped => "stopped",
-            State::Other => "unknown",
-        }
-    }
-
-    #[must_use]
-    pub const fn waits(self) -> bool {
-        matches!(self, State::Blocked | State::Error)
     }
 }
 
@@ -127,13 +113,6 @@ pub struct FlowLine {
     pub detail: Option<String>,
     pub since: Option<SystemTime>,
     pub jump: Jump,
-}
-
-impl FlowLine {
-    #[must_use]
-    pub fn waits(&self) -> bool {
-        self.status.needs_you()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,6 +227,9 @@ impl Work {
         )];
         let named = machines::named_once(&host.remotes);
         for (remote, destination) in host.remotes.iter().zip(named) {
+            if machines.len() >= hardware::MACHINES_MAX {
+                break;
+            }
             let Some(destination) = destination else {
                 continue;
             };
@@ -269,7 +251,8 @@ impl Work {
                     machine_work(&on, name, Reach::Reached, &held, projected)
                 }
                 Some(api::remote::Reached::Unreached(unreached)) => {
-                    let why = unreached.why.trim();
+                    let clean = sanitize_inline(&unreached.why);
+                    let why = clean.trim();
                     let why = if why.is_empty() { "unreached" } else { why };
                     machine_work(
                         &on,
@@ -284,13 +267,14 @@ impl Work {
                 }
             };
             machines.push(work);
-            if machines.len() >= hardware::MACHINES_MAX {
-                break;
-            }
         }
         assert!(
             !machines.is_empty(),
             "the dashboard always shows this machine"
+        );
+        assert!(
+            machines.len() <= hardware::MACHINES_MAX,
+            "machines stay within hardware polling bound"
         );
         Work { machines }
     }
@@ -394,11 +378,18 @@ fn agent_line(on: &Machine, agent: &api::Agent, projects: &[rows::Project]) -> O
     let state = State::of(&status)?;
     let reason = match &status {
         AgentStatus::Blocked { reason, .. } => Some(blocked_phrase(reason)),
-        AgentStatus::Error { message } => Some(
-            message
-                .as_ref()
-                .map_or_else(|| "errored".to_owned(), |m| m.as_str().to_owned()),
-        ),
+        AgentStatus::Error { message } => Some(message.as_ref().map_or_else(
+            || "errored".to_owned(),
+            |m| {
+                let clean = sanitize_inline(m.as_str());
+                let trimmed = clean.trim();
+                if trimmed.is_empty() {
+                    "errored".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            },
+        )),
         AgentStatus::Working
         | AgentStatus::Idle
         | AgentStatus::Stopped
@@ -458,10 +449,14 @@ fn agent_name(agent: &api::Agent, harness: Option<Harness>) -> String {
     let auto = named.and_then(|name| name.auto());
     let topic = agent.live_topic();
     let program = harness.map_or("agent", Harness::program);
-    given
-        .or(topic)
-        .or(auto)
-        .map_or_else(|| program.to_owned(), str::to_owned)
+    let raw = given.or(topic).or(auto).unwrap_or(program);
+    let clean = sanitize_inline(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        program.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn blocked_phrase(reason: &BlockedReason) -> String {
@@ -470,7 +465,7 @@ fn blocked_phrase(reason: &BlockedReason) -> String {
         BlockedReason::Question => "asks a question".to_owned(),
         BlockedReason::Auth => "needs sign-in".to_owned(),
         BlockedReason::Dialog => "dialog open".to_owned(),
-        BlockedReason::Other(word) => word.as_str().to_owned(),
+        BlockedReason::Other(word) => sanitize_inline(word.as_str()),
         BlockedReason::Unspecified => "waits for input".to_owned(),
     }
 }
@@ -493,13 +488,13 @@ fn flow_line(
         },
     };
     FlowLine {
-        name: flow.flow_name.to_string(),
+        name: sanitize_inline(flow.flow_name.as_ref()),
         place: place(project, worktree),
         step: flow.step,
-        stage: flow.stage_label.to_string(),
-        badge: flow.badge.clone(),
+        stage: sanitize_inline(flow.stage_label.as_ref()),
+        badge: sanitize_inline(&flow.badge),
         status: flow.status,
-        detail: flow.detail.clone(),
+        detail: flow.detail.as_deref().map(sanitize_inline),
         since: flow.since,
         jump,
     }
@@ -544,7 +539,7 @@ fn pull_number(url: &str) -> String {
     if !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit()) {
         format!("#{tail}")
     } else {
-        url.to_owned()
+        sanitize_inline(url)
     }
 }
 
@@ -612,8 +607,24 @@ pub(super) struct Spend {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SpendLabel {
+    Project(String),
+    Other,
+}
+
+impl SpendLabel {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            SpendLabel::Project(name) => name.as_str(),
+            SpendLabel::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ProjectSpend {
-    pub project: String,
+    pub label: SpendLabel,
     pub micro_usd: u64,
 }
 
@@ -631,10 +642,45 @@ pub(super) struct UsageView {
     pub has_agents: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NeedsKind {
+    AgentError,
+    Pull,
+    Flow,
+    AgentBlocked,
+    Review,
+}
+
+impl NeedsKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            NeedsKind::AgentError | NeedsKind::AgentBlocked => "agent",
+            NeedsKind::Pull => "PR",
+            NeedsKind::Flow => "flow",
+            NeedsKind::Review => "review",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_failed(self) -> bool {
+        matches!(self, NeedsKind::AgentError | NeedsKind::Pull)
+    }
+
+    #[must_use]
+    const fn sort_rank(self) -> u8 {
+        match self {
+            NeedsKind::AgentError | NeedsKind::Pull => 0,
+            NeedsKind::Flow => 1,
+            NeedsKind::AgentBlocked => 2,
+            NeedsKind::Review => 3,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NeedsItem<'a> {
-    pub failed: bool,
-    pub kind: &'static str,
+    pub kind: NeedsKind,
     pub name: &'a str,
     pub place: String,
     pub why_wide: String,
@@ -642,18 +688,49 @@ pub(super) struct NeedsItem<'a> {
     pub since: Option<SystemTime>,
     pub machine: &'a str,
     pub jump: Option<Jump>,
-    sort_rank: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum QuietFlowStatus {
+    Running,
+    Queued,
+    Paused,
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FlowItem<'a> {
     pub flow: &'a FlowLine,
+    pub status: QuietFlowStatus,
     pub machine: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ActiveAgentState {
+    Working,
+    Idle,
+    Done,
+    Stopped,
+    Other,
+}
+
+impl ActiveAgentState {
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            ActiveAgentState::Working => "working",
+            ActiveAgentState::Idle => "idle",
+            ActiveAgentState::Done => "done",
+            ActiveAgentState::Stopped => "stopped",
+            ActiveAgentState::Other => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AgentItem<'a> {
     pub agent: &'a AgentLine,
+    pub state: ActiveAgentState,
     pub machine: &'a str,
 }
 
@@ -705,7 +782,11 @@ impl<'a> BoardView<'a> {
         let mut pulls = Vec::new();
         let mut machines = Vec::with_capacity(board.machines.len());
         let mut all_agents: Vec<&'a AgentLine> = Vec::new();
+        let mut total_flows = 0usize;
         let mut open_pulls = 0usize;
+        let mut needs_agents = 0usize;
+        let mut needs_flows = 0usize;
+        let mut needs_pulls = 0usize;
         let mut machines_down = 0usize;
         let mut machines_reaching = 0usize;
 
@@ -725,67 +806,169 @@ impl<'a> BoardView<'a> {
 
             for agent in &machine.agents {
                 all_agents.push(agent);
-                if agent.state.waits() {
-                    let why = agent.reason.clone().unwrap_or_else(|| {
-                        if agent.state == State::Error {
-                            "errored".to_owned()
-                        } else {
-                            "waits for input".to_owned()
-                        }
-                    });
-                    needs.push(NeedsItem {
-                        failed: agent.state == State::Error,
-                        kind: "agent",
-                        name: agent.name.as_str(),
-                        place: agent
-                            .spot
-                            .as_ref()
-                            .map_or_else(String::new, |spot| spot.place.named()),
-                        why_narrow: why.clone(),
-                        why_wide: why,
-                        since: agent.since,
-                        machine: machine_name,
-                        jump: agent.spot.as_ref().map(|spot| spot.jump.clone()),
-                        sort_rank: if agent.state == State::Error { 0 } else { 2 },
-                    });
-                } else {
-                    agents.push(AgentItem {
+                match agent.state {
+                    State::Blocked => {
+                        needs_agents += 1;
+                        let why = agent
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "waits for input".to_owned());
+                        needs.push(NeedsItem {
+                            kind: NeedsKind::AgentBlocked,
+                            name: agent.name.as_str(),
+                            place: agent
+                                .spot
+                                .as_ref()
+                                .map_or_else(String::new, |spot| spot.place.named()),
+                            why_narrow: why.clone(),
+                            why_wide: why,
+                            since: agent.since,
+                            machine: machine_name,
+                            jump: agent.spot.as_ref().map(|spot| spot.jump.clone()),
+                        });
+                    }
+                    State::Error => {
+                        needs_agents += 1;
+                        let why = agent.reason.clone().unwrap_or_else(|| "errored".to_owned());
+                        needs.push(NeedsItem {
+                            kind: NeedsKind::AgentError,
+                            name: agent.name.as_str(),
+                            place: agent
+                                .spot
+                                .as_ref()
+                                .map_or_else(String::new, |spot| spot.place.named()),
+                            why_narrow: why.clone(),
+                            why_wide: why,
+                            since: agent.since,
+                            machine: machine_name,
+                            jump: agent.spot.as_ref().map(|spot| spot.jump.clone()),
+                        });
+                    }
+                    State::Working => agents.push(AgentItem {
                         agent,
+                        state: ActiveAgentState::Working,
                         machine: machine_name,
-                    });
+                    }),
+                    State::Idle => agents.push(AgentItem {
+                        agent,
+                        state: ActiveAgentState::Idle,
+                        machine: machine_name,
+                    }),
+                    State::Done => agents.push(AgentItem {
+                        agent,
+                        state: ActiveAgentState::Done,
+                        machine: machine_name,
+                    }),
+                    State::Stopped => agents.push(AgentItem {
+                        agent,
+                        state: ActiveAgentState::Stopped,
+                        machine: machine_name,
+                    }),
+                    State::Other => agents.push(AgentItem {
+                        agent,
+                        state: ActiveAgentState::Other,
+                        machine: machine_name,
+                    }),
                 }
             }
 
             for flow in &machine.flows {
-                if flow.waits() {
-                    let (why_wide, why_narrow) = flow_wait_why(flow);
-                    needs.push(NeedsItem {
-                        failed: false,
-                        kind: "flow",
-                        name: flow.name.as_str(),
-                        place: flow.place.named(),
-                        why_wide,
-                        why_narrow,
-                        since: flow.since,
-                        machine: machine_name,
-                        jump: Some(flow.jump.clone()),
-                        sort_rank: 1,
-                    });
-                } else {
-                    flows.push(FlowItem {
+                total_flows += 1;
+                match flow.status {
+                    FlowStatus::Paused {
+                        reason,
+                        taken_over,
+                        notice_dismissed: false,
+                    } => {
+                        needs_flows += 1;
+                        let detail = flow_detail(flow);
+                        let short = if taken_over {
+                            "taken over"
+                        } else {
+                            reason.label()
+                        };
+                        let wide_reason = detail.unwrap_or(short);
+                        needs.push(NeedsItem {
+                            kind: NeedsKind::Flow,
+                            name: flow.name.as_str(),
+                            place: flow.place.named(),
+                            why_wide: format!(
+                                "paused at {} {}: {wide_reason}",
+                                flow.step, flow.stage
+                            ),
+                            why_narrow: format!("paused {} {}: {short}", flow.step, flow.stage),
+                            since: flow.since,
+                            machine: machine_name,
+                            jump: Some(flow.jump.clone()),
+                        });
+                    }
+                    FlowStatus::WaitingInteractive => {
+                        needs_flows += 1;
+                        let wide = match flow_detail(flow) {
+                            Some(text) => {
+                                format!("waiting at {} {}: {text}", flow.step, flow.stage)
+                            }
+                            None => format!("waiting at {} {}", flow.step, flow.stage),
+                        };
+                        needs.push(NeedsItem {
+                            kind: NeedsKind::Flow,
+                            name: flow.name.as_str(),
+                            place: flow.place.named(),
+                            why_wide: wide,
+                            why_narrow: format!("waiting {} {}", flow.step, flow.stage),
+                            since: flow.since,
+                            machine: machine_name,
+                            jump: Some(flow.jump.clone()),
+                        });
+                    }
+                    FlowStatus::ConfirmMerge => {
+                        needs_flows += 1;
+                        needs.push(NeedsItem {
+                            kind: NeedsKind::Flow,
+                            name: flow.name.as_str(),
+                            place: flow.place.named(),
+                            why_wide: format!("confirm merge at {} {}", flow.step, flow.stage),
+                            why_narrow: format!("confirm merge {} {}", flow.step, flow.stage),
+                            since: flow.since,
+                            machine: machine_name,
+                            jump: Some(flow.jump.clone()),
+                        });
+                    }
+                    FlowStatus::Running | FlowStatus::StoppingForTakeOver => flows.push(FlowItem {
                         flow,
+                        status: QuietFlowStatus::Running,
                         machine: machine_name,
-                    });
+                    }),
+                    FlowStatus::Queued => flows.push(FlowItem {
+                        flow,
+                        status: QuietFlowStatus::Queued,
+                        machine: machine_name,
+                    }),
+                    FlowStatus::Paused {
+                        notice_dismissed: true,
+                        ..
+                    } => flows.push(FlowItem {
+                        flow,
+                        status: QuietFlowStatus::Paused,
+                        machine: machine_name,
+                    }),
+                    FlowStatus::ReadyToMerge | FlowStatus::Reviewed | FlowStatus::Merged => {
+                        flows.push(FlowItem {
+                            flow,
+                            status: QuietFlowStatus::Done,
+                            machine: machine_name,
+                        });
+                    }
                 }
             }
 
             for pull in &machine.pulls {
                 open_pulls += 1;
                 if pull.needs_you() {
+                    needs_pulls += 1;
                     let why = pull_wait_why(pull);
                     needs.push(NeedsItem {
-                        failed: true,
-                        kind: "PR",
+                        kind: NeedsKind::Pull,
                         name: pull.number.as_str(),
                         place: pull
                             .spot
@@ -796,7 +979,6 @@ impl<'a> BoardView<'a> {
                         since: None,
                         machine: machine_name,
                         jump: pull.spot.as_ref().map(|spot| spot.jump.clone()),
-                        sort_rank: 0,
                     });
                 } else {
                     pulls.push(PullItem {
@@ -809,8 +991,7 @@ impl<'a> BoardView<'a> {
             for review in &machine.reviews {
                 let why = "findings to act on".to_owned();
                 needs.push(NeedsItem {
-                    failed: false,
-                    kind: "review",
+                    kind: NeedsKind::Review,
                     name: review.number.as_str(),
                     place: review
                         .spot
@@ -821,39 +1002,62 @@ impl<'a> BoardView<'a> {
                     since: None,
                     machine: machine_name,
                     jump: review.spot.as_ref().map(|spot| spot.jump.clone()),
-                    sort_rank: 3,
                 });
             }
         }
+
+        assert_eq!(
+            needs_agents + agents.len(),
+            all_agents.len(),
+            "every agent appears in Needs you xor Agents"
+        );
+        assert_eq!(
+            needs_flows + flows.len(),
+            total_flows,
+            "every flow appears in Needs you xor Flows"
+        );
+        assert_eq!(
+            needs_pulls + pulls.len(),
+            open_pulls,
+            "every open PR appears in Needs you xor Pull requests"
+        );
 
         needs.sort_by(|left, right| {
             left.since
                 .is_none()
                 .cmp(&right.since.is_none())
                 .then_with(|| left.since.cmp(&right.since))
-                .then_with(|| left.sort_rank.cmp(&right.sort_rank))
+                .then_with(|| left.kind.sort_rank().cmp(&right.kind.sort_rank()))
                 .then_with(|| left.name.cmp(right.name))
+                .then_with(|| left.place.cmp(&right.place))
+                .then_with(|| left.machine.cmp(right.machine))
         });
 
         flows.sort_by(|left, right| {
-            flow_sort_rank(left.flow.status)
-                .cmp(&flow_sort_rank(right.flow.status))
+            left.status
+                .cmp(&right.status)
+                .then_with(|| left.flow.since.is_none().cmp(&right.flow.since.is_none()))
                 .then_with(|| left.flow.since.cmp(&right.flow.since))
                 .then_with(|| left.flow.name.cmp(&right.flow.name))
+                .then_with(|| left.flow.place.project.cmp(&right.flow.place.project))
+                .then_with(|| left.flow.place.worktree.cmp(&right.flow.place.worktree))
+                .then_with(|| left.machine.cmp(right.machine))
         });
 
         agents.sort_by(|left, right| {
-            left.agent
-                .state
-                .cmp(&right.agent.state)
+            left.state
+                .cmp(&right.state)
+                .then_with(|| left.agent.since.is_none().cmp(&right.agent.since.is_none()))
                 .then_with(|| left.agent.since.cmp(&right.agent.since))
                 .then_with(|| left.agent.name.cmp(&right.agent.name))
+                .then_with(|| left.machine.cmp(right.machine))
         });
 
         pulls.sort_by(|left, right| {
             pull_sort_rank(left.pull)
                 .cmp(&pull_sort_rank(right.pull))
                 .then_with(|| left.pull.number.cmp(&right.pull.number))
+                .then_with(|| left.machine.cmp(right.machine))
         });
 
         let usage = build_usage(&all_agents, board.wall);
@@ -871,16 +1075,11 @@ impl<'a> BoardView<'a> {
 
         let working_agents = agents
             .iter()
-            .filter(|item| item.agent.state == State::Working)
+            .filter(|item| item.state == ActiveAgentState::Working)
             .count();
         let running_flows = flows
             .iter()
-            .filter(|item| {
-                matches!(
-                    item.flow.status,
-                    FlowStatus::Running | FlowStatus::StoppingForTakeOver
-                )
-            })
+            .filter(|item| item.status == QuietFlowStatus::Running)
             .count();
 
         let summary = SummaryCounts {
@@ -908,47 +1107,18 @@ impl<'a> BoardView<'a> {
     }
 }
 
-fn flow_wait_why(flow: &FlowLine) -> (String, String) {
-    let detail = flow
-        .detail
+fn flow_detail(flow: &FlowLine) -> Option<&str> {
+    flow.detail
         .as_deref()
         .map(str::trim)
-        .filter(|text| !text.is_empty());
-    match flow.status {
-        FlowStatus::Paused {
-            reason, taken_over, ..
-        } => {
-            let short = if taken_over {
-                "taken over"
-            } else {
-                reason.label()
-            };
-            let wide_reason = detail.unwrap_or(short);
-            (
-                format!("paused at {} {}: {wide_reason}", flow.step, flow.stage),
-                format!("paused {} {}: {short}", flow.step, flow.stage),
-            )
-        }
-        FlowStatus::WaitingInteractive => {
-            let wide = match detail {
-                Some(text) => format!("waiting at {} {}: {text}", flow.step, flow.stage),
-                None => format!("waiting at {} {}", flow.step, flow.stage),
-            };
-            let narrow = format!("waiting {} {}", flow.step, flow.stage);
-            (wide, narrow)
-        }
-        FlowStatus::ConfirmMerge => (
-            format!("confirm merge at {} {}", flow.step, flow.stage),
-            format!("confirm merge {} {}", flow.step, flow.stage),
-        ),
-        _ => (
-            format!("{} at {} {}", flow.badge, flow.step, flow.stage),
-            format!("{} {} {}", flow.badge, flow.step, flow.stage),
-        ),
-    }
+        .filter(|text| !text.is_empty())
 }
 
 fn pull_wait_why(pull: &PullLine) -> String {
+    assert!(
+        pull.needs_you(),
+        "pull_wait_why is called only for PRs needing attention"
+    );
     let total = pull.checks.total();
     if pull.checks.failed > 0 && pull.conflicting {
         format!(
@@ -959,16 +1129,6 @@ fn pull_wait_why(pull: &PullLine) -> String {
         format!("{} of {total} checks failed", pull.checks.failed)
     } else {
         "conflicts with base".to_owned()
-    }
-}
-
-const fn flow_sort_rank(status: FlowStatus) -> u8 {
-    match status {
-        FlowStatus::Running | FlowStatus::StoppingForTakeOver => 0,
-        FlowStatus::Queued => 1,
-        FlowStatus::Paused { .. } => 2,
-        FlowStatus::ReadyToMerge | FlowStatus::Reviewed | FlowStatus::Merged => 3,
-        FlowStatus::WaitingInteractive | FlowStatus::ConfirmMerge => 4,
     }
 }
 
@@ -1011,17 +1171,18 @@ fn build_usage(agents: &[&AgentLine], wall: SystemTime) -> UsageView {
 
     let mut total_spend = Spend::default();
     let mut by_project: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut unspotted_micro_usd = 0u64;
     for agent in agents {
         match agent.cost {
             Cost::Reported(micro_usd) => {
                 total_spend.micro_usd = total_spend.micro_usd.saturating_add(micro_usd);
                 total_spend.reported += 1;
-                let project = agent
-                    .spot
-                    .as_ref()
-                    .map_or("other", |spot| spot.place.project.as_str());
-                let entry = by_project.entry(project).or_insert(0);
-                *entry = entry.saturating_add(micro_usd);
+                if let Some(spot) = &agent.spot {
+                    let entry = by_project.entry(spot.place.project.as_str()).or_insert(0);
+                    *entry = entry.saturating_add(micro_usd);
+                } else {
+                    unspotted_micro_usd = unspotted_micro_usd.saturating_add(micro_usd);
+                }
             }
             Cost::Unreported => {
                 total_spend.unreported += 1;
@@ -1033,7 +1194,7 @@ fn build_usage(agents: &[&AgentLine], wall: SystemTime) -> UsageView {
         .into_iter()
         .filter(|(_, micro_usd)| *micro_usd > 0)
         .map(|(project, micro_usd)| ProjectSpend {
-            project: project.to_owned(),
+            label: SpendLabel::Project(project.to_owned()),
             micro_usd,
         })
         .collect();
@@ -1041,24 +1202,22 @@ fn build_usage(agents: &[&AgentLine], wall: SystemTime) -> UsageView {
         right
             .micro_usd
             .cmp(&left.micro_usd)
-            .then_with(|| left.project.cmp(&right.project))
+            .then_with(|| left.label.as_str().cmp(right.label.as_str()))
     });
+    let mut other_micro_usd = unspotted_micro_usd;
     if ranked.len() > PROJECT_SPEND_TOP {
         let tail: Vec<ProjectSpend> = ranked.split_off(PROJECT_SPEND_TOP);
-        let other: u64 = tail
-            .iter()
-            .fold(0u64, |acc, item| acc.saturating_add(item.micro_usd));
-        if other > 0 {
-            if let Some(existing) = ranked.iter_mut().find(|item| item.project == "other") {
-                existing.micro_usd = existing.micro_usd.saturating_add(other);
-            } else {
-                ranked.push(ProjectSpend {
-                    project: "other".to_owned(),
-                    micro_usd: other,
-                });
-            }
+        for item in tail {
+            other_micro_usd = other_micro_usd.saturating_add(item.micro_usd);
         }
     }
+    if other_micro_usd > 0 {
+        ranked.push(ProjectSpend {
+            label: SpendLabel::Other,
+            micro_usd: other_micro_usd,
+        });
+    }
+    assert!(ranked.len() <= PROJECT_SPEND_TOP + 1);
 
     UsageView {
         quotas,

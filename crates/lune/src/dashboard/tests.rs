@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -935,10 +936,13 @@ fn drawn_buffer_uses_only_scope_9_colors_and_never_colors_numbers_with_status() 
 #[test]
 fn usage_pace_marker_and_ahead_of_pace_warning_rules() {
     let now = wall();
+    assert_eq!(parse_window_duration("30m"), Some(Duration::from_mins(30)));
     assert_eq!(parse_window_duration("5h"), Some(Duration::from_hours(5)));
     assert_eq!(parse_window_duration("7d"), Some(Duration::from_hours(168)));
     assert_eq!(parse_window_duration("monthly"), None);
     assert_eq!(parse_window_duration("0h"), None);
+    assert_eq!(parse_window_duration("0m"), None);
+    assert_eq!(Pace::new(1001, NonZeroU64::new(1000).unwrap()), None);
 
     let left_1h52m = Some(now + Duration::from_mins(112));
     let pace = pace_of("5h", left_1h52m, now).expect("5h pace parses");
@@ -969,26 +973,9 @@ fn usage_pace_marker_and_ahead_of_pace_warning_rules() {
     );
 
     assert_eq!(quota_colour(permille(780), Some(pace)), moonlight::YELLOW);
-    assert_eq!(
-        quota_colour(
-            permille(500),
-            Some(Pace {
-                elapsed_secs: 100,
-                window_secs: 1000
-            })
-        ),
-        moonlight::YELLOW
-    );
-    assert_eq!(
-        quota_colour(
-            permille(490),
-            Some(Pace {
-                elapsed_secs: 100,
-                window_secs: 1000
-            })
-        ),
-        moonlight::MUTE
-    );
+    let tenth = Pace::new(100, NonZeroU64::new(1000).unwrap()).unwrap();
+    assert_eq!(quota_colour(permille(500), Some(tenth)), moonlight::YELLOW);
+    assert_eq!(quota_colour(permille(490), Some(tenth)), moonlight::MUTE);
     assert_eq!(quota_colour(permille(600), Some(pace)), moonlight::MUTE);
     assert_eq!(quota_colour(permille(800), None), moonlight::YELLOW);
     assert_eq!(quota_colour(permille(950), None), moonlight::RED);
@@ -1115,5 +1102,241 @@ fn board_jumps_lists_each_item_once_and_includes_reviews_in_needs_you() {
     assert!(
         text.contains("review") && text.contains("#1220") && text.contains("findings to act on"),
         "{text}"
+    );
+}
+
+#[test]
+fn narrow_scroll_keeps_cursor_visible_when_entering_tall_section_from_below() {
+    let agents: Vec<AgentLine> = (0..30)
+        .map(|idx| {
+            let id = u64::try_from(idx + 10).unwrap();
+            simple_agent(
+                &format!("worker-{idx:02}"),
+                State::Working,
+                id,
+                Cost::Unreported,
+            )
+        })
+        .collect();
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(agents, Vec::new(), Vec::new()));
+    let _ = screen(&mut pane, 80, 24);
+
+    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    assert_eq!(pane.focused_section(), Section::Agents);
+    for _ in 0..32 {
+        let before = pane.focused_section();
+        let _ = pane.key(&press(KeyCode::Enter));
+        let _ = screen(&mut pane, 80, 24);
+        if before != Section::Agents {
+            break;
+        }
+        let _ = pane.key(&press(KeyCode::Char('j')));
+        if pane.focused_section() == Section::PullRequests {
+            break;
+        }
+    }
+    assert_eq!(pane.focused_section(), Section::PullRequests);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('G'))),
+        DashboardAction::Redraw
+    );
+    let _ = screen(&mut pane, 80, 24);
+    assert_eq!(pane.key(&press(KeyCode::BackTab)), DashboardAction::Redraw);
+    assert_eq!(pane.key(&press(KeyCode::BackTab)), DashboardAction::Redraw);
+    assert_eq!(pane.focused_section(), Section::PullRequests);
+    let _ = screen(&mut pane, 80, 24);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('k'))),
+        DashboardAction::Redraw
+    );
+    assert_eq!(pane.focused_section(), Section::Agents);
+
+    let lines = screen(&mut pane, 80, 24);
+    let text = lines.join("\n");
+    assert!(
+        lines.iter().any(|line| line.contains("▸ ● worker-29")),
+        "cursor on last row of tall Agents section must remain inside 80x24 viewport:\n{text}"
+    );
+}
+
+#[test]
+fn spend_other_bucket_scales_against_true_max_and_does_not_collide_with_project_named_other() {
+    let mut agents = Vec::new();
+    for (idx, project) in [
+        "alpha", "beta", "gamma", "other", "delta", "epsilon", "zeta", "eta", "theta", "iota",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = u64::try_from(idx + 1).unwrap();
+        agents.push(AgentLine {
+            name: format!("agent-{project}"),
+            spot: Some(Spot {
+                place: place(project, "main"),
+                jump: view_jump(Machine::Local, id, id + 100),
+            }),
+            harness: Some(Harness::ClaudeCode),
+            state: State::Working,
+            reason: None,
+            since: Some(wall() - Duration::from_secs(60)),
+            context: None,
+            cost: Cost::Reported(1_000_000),
+            usage: None,
+        });
+    }
+    agents.push(AgentLine {
+        name: "unspotted".to_owned(),
+        spot: None,
+        harness: Some(Harness::ClaudeCode),
+        state: State::Working,
+        reason: None,
+        since: Some(wall() - Duration::from_secs(60)),
+        context: None,
+        cost: Cost::Reported(2_000_000),
+        usage: None,
+    });
+
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(agents, Vec::new(), Vec::new()));
+    let lines = screen(&mut pane, 120, 40);
+    let text = lines.join("\n");
+    assert!(
+        text.contains("$12.00"),
+        "total spend sums all 11 agents:\n{text}"
+    );
+    assert!(
+        text.contains("$8.00"),
+        "other bucket folds 6 tail + $2 unspotted:\n{text}"
+    );
+    let alpha_line = lines
+        .iter()
+        .find(|line| line.contains("alpha") && line.contains("$1.00"))
+        .unwrap_or_else(|| panic!("alpha spend row missing:\n{text}"));
+    let other_line = lines
+        .iter()
+        .find(|line| line.contains("other") && line.contains("$8.00"))
+        .unwrap_or_else(|| panic!("other spend row missing:\n{text}"));
+    let alpha_blocks = alpha_line.chars().filter(|&c| c == '█').count();
+    let other_blocks = other_line.chars().filter(|&c| c == '█').count();
+    assert!(
+        alpha_blocks < other_blocks,
+        "alpha ($1) must have fewer filled blocks ({alpha_blocks}) than other ($8) ({other_blocks}):\n{alpha_line}\n{other_line}"
+    );
+}
+
+#[test]
+fn control_characters_in_untrusted_text_are_sanitized_before_rendering() {
+    let mut fixture = mock_fixture();
+    fixture.machines[0].0.agents[0].name = "bad\x1b[31mname\r\nline2".to_owned();
+    fixture.machines[0].0.agents[0].reason = Some("ask\x1b]0;pwn\x07\nperm".to_owned());
+    fixture.machines[2].0.reach = Reach::Unreached("ssh failed\r\n\x1b[2Jno route".to_owned());
+
+    let mut pane = DashboardPane::default();
+    pane.show(fixture);
+    for (w, h) in [(120u16, 40u16), (80u16, 24u16)] {
+        let buf = screen_buffer(&mut pane, w, h, true);
+        for y in 0..h {
+            for x in 0..w {
+                let sym = buf[(x, y)].symbol();
+                assert!(
+                    !sym.chars().any(char::is_control),
+                    "control char leaked into cell ({x},{y}) at {w}x{h}: {sym:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_unicode_agent_names_keep_columns_aligned_and_box_corners_intact() {
+    let agents = vec![
+        simple_agent("🚀 fix-auth", State::Working, 10, Cost::Unreported),
+        simple_agent("ascii-agent", State::Working, 11, Cost::Unreported),
+        simple_agent("idle-one", State::Idle, 12, Cost::Unreported),
+        simple_agent("done-one", State::Done, 13, Cost::Unreported),
+        simple_agent("stop-one", State::Stopped, 14, Cost::Unreported),
+        simple_agent("what-one", State::Other, 15, Cost::Unreported),
+    ];
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(agents, Vec::new(), Vec::new()));
+    let buf = screen_buffer(&mut pane, 100, 30, true);
+    let lines = screen(&mut pane, 100, 30);
+    let text = lines.join("\n");
+
+    let col_of = |name: &str| {
+        let y = lines
+            .iter()
+            .position(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("missing {name:?}:\n{text}"));
+        (0..100u16)
+            .find(|&x| {
+                (0..4u16)
+                    .map(|dx| buf[(x + dx, u16::try_from(y).unwrap())].symbol())
+                    .collect::<String>()
+                    == "lune"
+            })
+            .unwrap_or_else(|| panic!("missing place on {name:?} row:\n{}", lines[y]))
+    };
+    assert_eq!(
+        col_of("fix-auth"),
+        col_of("ascii-agent"),
+        "wide unicode name must align with ASCII name:\n{text}"
+    );
+
+    for (y, line) in lines.iter().enumerate() {
+        if line.contains('┌') {
+            assert!(
+                line.contains('┐'),
+                "top border on row {y} lost its right corner ┐:\n{line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn usage_blank_spacer_never_draws_cursor_marker_and_compact_wrap_aligns_windows() {
+    let mut pane = DashboardPane::default();
+    pane.show(mock_fixture());
+    let _ = screen(&mut pane, 120, 40);
+    for _ in 0..4 {
+        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    }
+    assert_eq!(pane.focused_section(), Section::Usage);
+    for _ in 0..12 {
+        let lines = screen(&mut pane, 120, 40);
+        for line in &lines {
+            if let Some((_, after)) = line.split_once("▸ ") {
+                let inside = after.split('│').next().unwrap_or(after);
+                assert!(
+                    !inside.trim().is_empty(),
+                    "cursor marker drawn on blank Usage spacer row:\n{line}"
+                );
+            }
+        }
+        if pane.key(&press(KeyCode::Char('j'))) == DashboardAction::None
+            || pane.focused_section() != Section::Usage
+        {
+            break;
+        }
+    }
+
+    let mut narrow = DashboardPane::default();
+    narrow.show(mock_fixture());
+    let lines = screen(&mut narrow, 45, 32);
+    let text = lines.join("\n");
+    let first = lines
+        .iter()
+        .find(|line| line.contains("claude") && line.contains("5h"))
+        .unwrap_or_else(|| panic!("missing first claude compact row:\n{text}"));
+    let wrapped = lines
+        .iter()
+        .find(|line| !line.contains("claude") && line.contains("7d"))
+        .unwrap_or_else(|| panic!("missing wrapped claude 7d row:\n{text}"));
+    assert_eq!(
+        first.find("5h"),
+        wrapped.find("7d"),
+        "wrapped quota window aligns under first window:\n{first}\n{wrapped}"
     );
 }

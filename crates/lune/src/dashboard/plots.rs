@@ -1,8 +1,10 @@
+use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::flows::{FlowStatus, StepAt};
 use lune_protocol::telemetry::UsedPermille;
 use ratatui::style::{Color, Style};
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::moonlight;
 
@@ -17,6 +19,20 @@ const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3_600;
 const SECONDS_PER_DAY: u64 = 86_400;
 
+const _: () = assert!(PACE_WARN_FLOOR_PERMILLE < METER_WARN_PERMILLE);
+const _: () = assert!(METER_WARN_PERMILLE < METER_CRIT_PERMILLE);
+const _: () = assert!(METER_CRIT_PERMILLE <= 1000);
+
+#[must_use]
+pub fn sanitize_inline(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return text.to_owned();
+    }
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seg {
     pub text: String,
@@ -26,10 +42,13 @@ pub struct Seg {
 impl Seg {
     #[must_use]
     pub fn new(text: impl Into<String>, style: Style) -> Seg {
-        Seg {
-            text: text.into(),
-            style,
-        }
+        let raw = text.into();
+        let clean = if raw.chars().any(char::is_control) {
+            sanitize_inline(&raw)
+        } else {
+            raw
+        };
+        Seg { text: clean, style }
     }
 }
 
@@ -50,41 +69,55 @@ pub fn lifted() -> Style {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pace {
-    pub elapsed_secs: u64,
-    pub window_secs: u64,
+    elapsed_secs: u64,
+    window_secs: NonZeroU64,
 }
 
 impl Pace {
+    #[must_use]
+    pub fn new(elapsed_secs: u64, window_secs: NonZeroU64) -> Option<Pace> {
+        if elapsed_secs > window_secs.get() {
+            return None;
+        }
+        Some(Pace {
+            elapsed_secs,
+            window_secs,
+        })
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn elapsed_permille(self) -> u16 {
-        assert!(self.window_secs > 0, "a window spans positive seconds");
-        let scaled = u128::from(self.elapsed_secs) * 1000 / u128::from(self.window_secs);
-        let clamped = scaled.min(1000);
-        u16::try_from(clamped).expect("clamped permille fits in u16")
+        let scaled = u128::from(self.elapsed_secs) * 1000 / u128::from(self.window_secs.get());
+        debug_assert!(scaled <= 1000);
+        u16::try_from(scaled).expect("bounded permille fits in u16")
     }
 
     #[must_use]
     pub fn column(self, cells: usize) -> usize {
         assert!(cells > 0, "a quota meter has at least one cell");
-        assert!(self.window_secs > 0, "a window spans positive seconds");
-        let scaled = u128::from(self.elapsed_secs) * (cells as u128) / u128::from(self.window_secs);
-        usize::try_from(scaled)
-            .unwrap_or(cells)
-            .min(cells.saturating_sub(1))
+        let scaled =
+            u128::from(self.elapsed_secs) * (cells as u128) / u128::from(self.window_secs.get());
+        let col = usize::try_from(scaled)
+            .expect("bounded pace column fits in usize")
+            .min(cells - 1);
+        assert!(col < cells);
+        col
     }
 
     #[must_use]
     pub fn is_ahead(self, used: UsedPermille) -> bool {
-        assert!(self.window_secs > 0, "a window spans positive seconds");
-        u128::from(used.get()) * u128::from(self.window_secs) > u128::from(self.elapsed_secs) * 1000
+        u128::from(used.get()) * u128::from(self.window_secs.get())
+            > u128::from(self.elapsed_secs) * 1000
     }
 }
 
 #[must_use]
 pub fn parse_window_duration(label: &str) -> Option<Duration> {
     let trimmed = label.trim();
-    let (digits, unit_secs) = if let Some(rest) = trimmed.strip_suffix('h') {
+    let (digits, unit_secs) = if let Some(rest) = trimmed.strip_suffix('m') {
+        (rest, SECONDS_PER_MINUTE)
+    } else if let Some(rest) = trimmed.strip_suffix('h') {
         (rest, SECONDS_PER_HOUR)
     } else {
         let rest = trimmed.strip_suffix('d')?;
@@ -109,13 +142,10 @@ pub fn pace_of(label: &str, resets_at: Option<SystemTime>, wall: SystemTime) -> 
     if remaining.is_zero() || remaining > window {
         return None;
     }
-    let window_secs = window.as_secs();
+    let window_secs = NonZeroU64::new(window.as_secs())?;
     let remaining_secs = remaining.as_secs();
-    let elapsed_secs = window_secs.saturating_sub(remaining_secs);
-    Some(Pace {
-        elapsed_secs,
-        window_secs,
-    })
+    let elapsed_secs = window_secs.get().saturating_sub(remaining_secs);
+    Pace::new(elapsed_secs, window_secs)
 }
 
 #[must_use]
@@ -159,6 +189,10 @@ pub fn meter(used: UsedPermille, cells: usize) -> Vec<Seg> {
         segs.push(Seg::new("░".repeat(empty), lifted()));
     }
     segs.push(Seg::new("▏", lifted()));
+    debug_assert_eq!(
+        segs.iter().map(|seg| seg.text.width()).sum::<usize>(),
+        cells + 2
+    );
     segs
 }
 
@@ -193,17 +227,29 @@ pub fn quota_meter(used: UsedPermille, pace: Option<Pace>, cells: usize) -> Vec<
         segs.push(Seg::new(run, prev));
     }
     segs.push(Seg::new("▏", lifted()));
+    debug_assert_eq!(
+        segs.iter().map(|seg| seg.text.width()).sum::<usize>(),
+        cells + 2
+    );
     segs
 }
 
 #[must_use]
 pub fn spend_bar(cost: u64, max: u64, cells: usize) -> Vec<Seg> {
     assert!(cells > 0, "a spend bar has at least one cell");
+    assert!(
+        max == 0 || cost <= max,
+        "a spend bar item cannot exceed the series maximum"
+    );
     let filled = if max == 0 || cost == 0 {
         0
+    } else if cost == max {
+        cells
     } else {
         let scaled = (u128::from(cost) * (cells as u128) + u128::from(max) / 2) / u128::from(max);
-        usize::try_from(scaled).unwrap_or(cells).clamp(1, cells)
+        usize::try_from(scaled)
+            .expect("bounded spend bar fill fits in usize")
+            .clamp(1, cells)
     };
     let empty = cells - filled;
     let mut segs = Vec::with_capacity(4);
@@ -215,6 +261,10 @@ pub fn spend_bar(cost: u64, max: u64, cells: usize) -> Vec<Seg> {
         segs.push(Seg::new(" ".repeat(empty), lifted()));
     }
     segs.push(Seg::new("▏", lifted()));
+    debug_assert_eq!(
+        segs.iter().map(|seg| seg.text.width()).sum::<usize>(),
+        cells + 2
+    );
     segs
 }
 
@@ -279,21 +329,28 @@ pub fn spark(samples: &[UsedPermille], cells: usize) -> String {
 
 #[must_use]
 pub fn spark_3m(samples: &[UsedPermille], cells: usize) -> String {
+    assert!(cells > 0, "a 3m sparkline has at least one cell");
     let columns = cells * 2;
     if samples.len() <= columns {
         return spark(samples, cells);
     }
     let mut bucketed = Vec::with_capacity(columns);
     for idx in 0..columns {
-        let start = idx * samples.len() / columns;
-        let end = ((idx + 1) * samples.len() / columns).max(start + 1);
-        let peak = samples[start..end.min(samples.len())]
+        let start = usize::try_from((idx as u128) * (samples.len() as u128) / (columns as u128))
+            .expect("bucket start fits in usize");
+        let end =
+            usize::try_from(((idx + 1) as u128) * (samples.len() as u128) / (columns as u128))
+                .expect("bucket end fits in usize")
+                .max(start + 1)
+                .min(samples.len());
+        let peak = samples[start..end]
             .iter()
             .copied()
             .max()
-            .unwrap_or(samples[start]);
+            .expect("each downsample bucket is non-empty");
         bucketed.push(peak);
     }
+    assert_eq!(bucketed.len(), columns);
     spark(&bucketed, cells)
 }
 
