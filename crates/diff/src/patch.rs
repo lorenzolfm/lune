@@ -1235,7 +1235,6 @@ deleted file mode 100644
         assert!(changed0.is_emphasis_cached());
         assert_eq!(changed0.added_emphasis(0), expected_add_emph[0].as_slice());
 
-        // Untracked file is ChangedBlock::Added: emphasis stays empty and uncached.
         let file1 = &patch.files[1];
         assert_eq!(file1.language(), Language::Rust);
         let Block::Changed(added_block) = &file1.hunks()[0].blocks[0] else {
@@ -1250,7 +1249,6 @@ deleted file mode 100644
         );
         assert!(added_block.added()[0].is_syntax_cached());
 
-        // Structural equality ignores whether lazy OnceLock caches have been populated.
         assert_eq!(patch, unpopulated);
         assert_eq!(unpopulated, patch);
     }
