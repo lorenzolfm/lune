@@ -3,8 +3,7 @@ language: rust
 files:
   - crates/**
 ignores:
-  - crates/luned/src/process/macos.rs
-  - crates/mux/src/process/macos.rs
+  - crates/macos-proc/src/lib.rs
 message: >-
   Read a process's KERN_PROCARGS2 through luned::process::mine or
   process::environ, or lune-mux's process::argv: they bound it by
