@@ -151,7 +151,8 @@ lune update [--mux]
   than this lune, which lune-mux runs, and which of them runs older than the
   build installed on PATH.
 - `update` restarts luned onto the build installed on PATH where it runs an
-  older one; terminals live in lune-mux, so they keep running. `--mux` restarts
+  older one; terminals live in lune-mux, so they keep running, and where the
+  lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
   lune-mux too, which restarts every terminal and resumes their agents: ask the
   user before you pass it. `lune watch [--after <pid>:<seq>] [--changes]` is for
   programs, not for you.

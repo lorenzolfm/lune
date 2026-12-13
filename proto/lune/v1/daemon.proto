@@ -1906,8 +1906,17 @@ message UpdateMuxRequest {
 }
 
 message UpdateMuxResponse {
-  optional string from = 1;
-  string to = 2;
+  string to = 1;
+  oneof did {
+    google.protobuf.Empty none_ran = 2;
+    google.protobuf.Empty kept = 3;
+    Stopped stopped = 4;
+  }
+
+  message Stopped {
+    uint32 pid = 1;
+    optional string from = 2;
+  }
 }
 
 message ListListeningPortsRequest {

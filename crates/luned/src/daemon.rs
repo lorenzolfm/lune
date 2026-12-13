@@ -49,6 +49,7 @@ use crate::api::list_github_repositories_response::GithubRepository as ApiGitHub
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
+use crate::api::update_mux_response;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
     ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
@@ -85,7 +86,7 @@ use crate::issues::{self, Creation, Filing, Unfiled};
 use crate::layouts::{self, Root, Rooted};
 use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
 use crate::mux::own::api::{FromViewer, ToViewer};
-use crate::mux::own::viewer;
+use crate::mux::own::{server, viewer};
 use crate::panics::Hooked;
 use crate::printed::Kept as KeptFile;
 use crate::projects::{Changed, Lock, Outcome, Store};
@@ -2653,21 +2654,30 @@ impl Daemon for Host {
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon.update_mux(UpdateMuxRequest { on: None }).await;
         }
-        let updated = blocking(|| {
-            let installed = builds::installed(terminate::Program::Mux).ok_or_else(|| {
+        let installed = blocking(|| builds::installed(terminate::Program::Mux))
+            .await?
+            .ok_or_else(|| {
                 Status::failed_precondition(
                     "no lune-mux on luned's PATH says its build, so none is there to update to",
                 )
             })?;
-            let from = crate::mux::own::server::ran().and_then(|ran| ran.build);
-            crate::mux::own::server::update(&installed.path).map_err(Status::internal)?;
-            Ok::<_, Status>(UpdateMuxResponse {
-                from: from.map(|build| build.to_string()),
-                to: installed.build.to_string(),
-            })
-        })
-        .await??;
-        Ok(Response::new(updated))
+        let updated = server::update(&installed.path, installed.build)
+            .await
+            .map_err(Status::internal)?;
+        let did = match updated {
+            server::Updated::NoneRan => update_mux_response::Did::NoneRan(()),
+            server::Updated::Kept => update_mux_response::Did::Kept(()),
+            server::Updated::Stopped { pid, from } => {
+                update_mux_response::Did::Stopped(update_mux_response::Stopped {
+                    pid: pid.as_raw_pid().cast_unsigned(),
+                    from: from.map(|build| build.to_string()),
+                })
+            }
+        };
+        Ok(Response::new(UpdateMuxResponse {
+            to: installed.build.to_string(),
+            did: Some(did),
+        }))
     }
 
     async fn list_listening_ports(

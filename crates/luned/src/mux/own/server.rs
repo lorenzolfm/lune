@@ -148,7 +148,17 @@ fn heard_ran(ran: Option<Ran>) {
     *RAN.lock().unwrap_or_else(PoisonError::into_inner) = ran;
 }
 
-pub fn update(installed: &Path) -> Result<Option<Pid>, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Updated {
+    NoneRan,
+    Kept,
+    Stopped {
+        pid: Pid,
+        from: Option<release::Build>,
+    },
+}
+
+pub async fn update(installed: &Path, build: release::Build) -> Result<Updated, String> {
     assert!(
         installed.is_absolute(),
         "an installed lune-mux has a full path"
@@ -157,16 +167,24 @@ pub fn update(installed: &Path) -> Result<Option<Pid>, String> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .replace(installed.to_owned());
-    let Some(ran) = ran() else {
-        log::say(&format!(
-            "no lune-mux runs, and the next one starts from {}",
-            installed.display()
-        ));
-        return Ok(None);
+    let (pid, from) = match reached_here().await? {
+        Reached::Unreached => {
+            log::say(&format!(
+                "no lune-mux runs, and the next one starts from {}",
+                installed.display()
+            ));
+            return Ok(Updated::NoneRan);
+        }
+        Reached::Matched(matched) => (matched.pid, Some(release::own())),
+        Reached::Unmatched(unmatched) => (
+            unmatched.pid,
+            unmatched.build.as_ref().and_then(release::Other::build),
+        ),
     };
-    let pid = ran
-        .pid
-        .ok_or_else(|| "the kernel names no pid for the lune-mux that runs".to_owned())?;
+    if from == Some(build) {
+        return Ok(Updated::Kept);
+    }
+    let pid = pid.ok_or_else(|| "the kernel names no pid for the lune-mux that runs".to_owned())?;
     if pid == rustix::process::getpid() {
         return Err("lune-mux's socket leads back to luned itself".to_owned());
     }
@@ -178,7 +196,7 @@ pub fn update(installed: &Path) -> Result<Option<Pid>, String> {
         "lune-mux (pid {pid}) is stopped as asked, for one from {} to take its place",
         installed.display()
     ));
-    Ok(Some(pid))
+    Ok(Updated::Stopped { pid, from })
 }
 
 pub(super) struct Unmatched {

@@ -6,8 +6,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use luned::api::BuildsResponse;
-use luned::api::builds_response;
+use luned::api::update_mux_response::Did;
+use luned::api::{BuildsResponse, UpdateMuxResponse, builds_response};
 use luned::builds::Installed;
 use luned::release::{self, Build};
 use luned::{Destination, log};
@@ -201,11 +201,6 @@ impl Plan {
     #[must_use]
     pub fn installed(&self, program: Program) -> Option<&Installed> {
         self.builds.of(program).installed.as_ref()
-    }
-
-    #[must_use]
-    pub fn pid(&self, program: Program) -> Option<u32> {
-        self.builds.of(program).pid
     }
 
     #[must_use]
@@ -762,7 +757,7 @@ pub struct Restart {
     pub lune: PathBuf,
     pub worktree: Option<WorktreeId>,
     pub dir: PathBuf,
-    pub luned: Option<(PathBuf, u32)>,
+    pub luned: Option<Installed>,
     pub mux: bool,
 }
 
@@ -774,8 +769,7 @@ impl Restart {
         }
         let lune = plan.installed(Program::Lune)?.path.clone();
         let luned = if plan.has(Program::Luned) {
-            let installed = plan.installed(Program::Luned)?.path.clone();
-            Some((installed, plan.pid(Program::Luned)?))
+            Some(plan.installed(Program::Luned)?.clone())
         } else {
             None
         };
@@ -795,18 +789,19 @@ impl Restart {
             .filter(|dir| dir.is_dir())
             .unwrap_or(self.dir);
         let tasks = luned::tasks::shared();
-        if let Some((installed, pid)) = &self.luned {
-            eprintln!("lune: luned restarts onto {}", installed.display());
-            if let Err(why) = tasks.block_on(daemon::update_luned(installed, *pid)) {
-                eprintln!("lune: {why}");
+        if let Some(installed) = &self.luned {
+            match tasks.block_on(daemon::update_luned(folder, installed)) {
+                Ok(said) => eprintln!("lune: {said}"),
+                Err(why) => eprintln!("lune: {why}"),
             }
         }
         if self.mux {
-            eprintln!("lune: lune-mux restarts, and every terminal with it");
             let updated = Luned::at(folder, &Machine::Local, reach::ANSWER)
-                .and_then(|mut luned| luned.update_mux());
-            if let Err(why) = updated {
-                eprintln!("lune: {why}");
+                .and_then(|mut luned| luned.update_mux())
+                .and_then(|updated| mux_said(&updated));
+            match updated {
+                Ok(said) => eprintln!("lune: {said}"),
+                Err(why) => eprintln!("lune: {why}"),
             }
         }
         log::say(&format!(
@@ -868,25 +863,40 @@ fn updated(folder: &Path, on: &Machine, plan: &Plan) -> Result<String, String> {
         let installed = plan
             .installed(Program::Luned)
             .ok_or_else(|| "no luned is installed".to_owned())?;
-        let pid = plan
-            .pid(Program::Luned)
-            .ok_or_else(|| "luned says no pid".to_owned())?;
         let tasks = luned::tasks::shared();
-        tasks.block_on(daemon::update_luned(&installed.path, pid))?;
+        said.push(tasks.block_on(daemon::update_luned(folder, installed))?);
         tasks.block_on(daemon::current(folder))?;
-        match tasks.block_on(daemon::not_installed(folder, installed.build)) {
-            Some(why) => said.push(why),
-            None => said.push(format!("luned runs {}", installed.build)),
+        if let Some(why) = tasks.block_on(daemon::not_installed(folder, installed.build)) {
+            said.push(why);
         }
     }
     if plan.has(Program::Mux) {
         let updated = Luned::at(folder, &Machine::Local, reach::ANSWER)?.update_mux()?;
-        said.push(format!(
-            "lune-mux restarts onto {}, and every terminal with it",
-            updated.to
-        ));
+        said.push(mux_said(&updated)?);
     }
     Ok(said.join("; "))
+}
+
+pub fn mux_said(updated: &UpdateMuxResponse) -> Result<String, String> {
+    let to = &updated.to;
+    match &updated.did {
+        Some(Did::Stopped(stopped)) => {
+            let from = stopped
+                .from
+                .as_ref()
+                .map_or_else(String::new, |from| format!("{from} → "));
+            Ok(format!(
+                "lune-mux {from}{to}: every terminal restarts, and agents are resumed"
+            ))
+        }
+        Some(Did::Kept(())) => Ok(format!(
+            "lune-mux runs {to}, the build installed, so it keeps running"
+        )),
+        Some(Did::NoneRan(())) => Ok(format!(
+            "no lune-mux runs, so the next one starts from {to}"
+        )),
+        None => Err(format!("luned said not what it did to lune-mux {to}")),
+    }
 }
 
 #[must_use]
@@ -1159,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn restarting_lune_names_the_installed_one_and_the_luned_to_stop() {
+    fn restarting_lune_names_the_installed_lune_and_luned() {
         let all_old = said(
             ("0.3.0+1", "0.3.0+2"),
             (Some("0.3.0+1"), "0.3.0+2"),
@@ -1173,7 +1183,10 @@ mod tests {
                 lune: PathBuf::from("/profile/bin/x"),
                 worktree: None,
                 dir: PathBuf::from("/work"),
-                luned: Some((PathBuf::from("/profile/bin/x"), 42)),
+                luned: Some(Installed {
+                    build: build("0.3.0+2"),
+                    path: PathBuf::from("/profile/bin/x"),
+                }),
                 mux: false,
             }
         );

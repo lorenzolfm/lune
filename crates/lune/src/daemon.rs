@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use lune_protocol::said::Said;
 use luned::api::{BuildsRequest, BuildsResponse, InfoResponse};
+use luned::builds::Installed;
 use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
 use luned::release::{self, Build, Other};
 use luned::terminate::LUNED;
@@ -658,8 +659,28 @@ pub fn start_from(installed: &Path) {
         .replace(installed.to_owned());
 }
 
-pub async fn update_luned(installed: &Path, pid: u32) -> Result<(), String> {
-    start_from(installed);
+pub async fn update_luned(path: &Path, installed: &Installed) -> Result<String, String> {
+    start_from(&installed.path);
+    let info = match info(path).await {
+        Ok(info) => info,
+        Err(Unreached::NoneRuns(_)) => {
+            return Ok(format!("{LUNED} {} starts, as none ran", installed.build));
+        }
+        Err(Unreached::Failed(why)) => return Err(why),
+    };
+    let spelled = release::spelled(&info.version, info.built);
+    let running = Build::of(&info.version, info.built);
+    if running.is_some_and(|running| running >= installed.build) {
+        return Ok(format!(
+            "{LUNED} runs {spelled}, no older than the {} installed",
+            installed.build
+        ));
+    }
+    stopped(&installed.path, info.pid).await?;
+    Ok(format!("{LUNED} {spelled} → {}", installed.build))
+}
+
+async fn stopped(installed: &Path, pid: u32) -> Result<(), String> {
     let pid = PeerPid::new(pid).ok_or_else(|| format!("{LUNED} says no valid pid"))?;
     log::say(&format!(
         "{LUNED} (pid {pid}) is stopped as asked, for one from {} to take its place",

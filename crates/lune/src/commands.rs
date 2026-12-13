@@ -51,8 +51,9 @@ pub enum Command {
     Agents,
     #[command(
         about = "Restart luned onto the build installed on PATH, where it runs an older one. \
-                 Terminals live in lune-mux, so they keep running. luned is started where none \
-                 runs"
+                 Terminals live in lune-mux, so they keep running; where the lune-mux that runs \
+                 cannot work with the installed luned, it refuses without --mux. luned is \
+                 started where none runs"
     )]
     Update {
         #[arg(
@@ -760,27 +761,10 @@ async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
         luned::builds::installed(luned::terminate::Program::Luned).ok_or_else(|| {
             "no luned on PATH says its build, so there is none to update to".to_owned()
         })?;
-    daemon::start_from(&installed.path);
-    let mut said = Vec::new();
-    match daemon::info(folder).await {
-        Ok(info) => {
-            let spelled = release::spelled(&info.version, info.built);
-            let running = release::Build::of(&info.version, info.built);
-            if running.is_none_or(|running| running < installed.build) {
-                daemon::update_luned(&installed.path, info.pid).await?;
-                said.push(format!("luned {spelled} → {}", installed.build));
-            } else {
-                said.push(format!(
-                    "luned runs {spelled}, no older than the {} installed",
-                    installed.build
-                ));
-            }
-        }
-        Err(Unreached::NoneRuns(_)) => {
-            said.push(format!("luned {} starts, as none ran", installed.build));
-        }
-        Err(Unreached::Failed(why)) => return Err(why),
+    if !mux {
+        terminals_kept(folder, installed.build).await?;
     }
+    let mut said = vec![daemon::update_luned(folder, &installed).await?];
     let current = daemon::current(folder).await?;
     if let Some(why) = daemon::not_installed(folder, installed.build).await {
         eprintln!("lune: {why}");
@@ -792,15 +776,37 @@ async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
             .update_mux(luned::ANSWER, request)
             .await
             .map_err(|error| causes(&error))?;
-        let from = updated
-            .from
-            .map_or_else(String::new, |from| format!("{from} → "));
-        said.push(format!(
-            "lune-mux {from}{}: every terminal restarts, and agents are resumed",
-            updated.to
-        ));
+        said.push(crate::update::mux_said(&updated)?);
     }
     Ok(said)
+}
+
+async fn terminals_kept(folder: &Path, installed: release::Build) -> Result<(), String> {
+    let info = match daemon::info(folder).await {
+        Ok(info) => info,
+        Err(Unreached::NoneRuns(_)) => return Ok(()),
+        Err(Unreached::Failed(why)) => return Err(why),
+    };
+    let running = release::Build::of(&info.version, info.built);
+    if running.is_some_and(|running| running >= installed) {
+        return Ok(());
+    }
+    let spelled = release::spelled(&info.version, info.built);
+    let Some(said) = daemon::builds(folder).await? else {
+        return Err(format!(
+            "luned {spelled} says not which lune-mux runs, so its update may restart every \
+             terminal: pass --mux to restart lune-mux with it"
+        ));
+    };
+    let builds = crate::update::Builds::of_api(&said, None);
+    let mux = builds.of(crate::update::Program::Mux).build;
+    match mux {
+        Some(mux) if !release::talks(mux, installed) => Err(format!(
+            "lune-mux {mux} works with no luned {installed}, so luned's update restarts every \
+             terminal too: pass --mux to say so"
+        )),
+        Some(_) | None => Ok(()),
+    }
 }
 
 async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
@@ -844,6 +850,13 @@ fn behind(said: &luned::api::BuildsResponse) -> Vec<String> {
         };
         let does = match program {
             Program::Mux => "`lune update --mux` restarts it, and every terminal with it",
+            Program::Luned
+                if builds
+                    .plan(program)
+                    .is_some_and(|plan| plan.has(Program::Mux)) =>
+            {
+                "`lune update --mux` restarts it and lune-mux, and every terminal with it"
+            }
             Program::Luned => "`lune update` restarts it, and terminals keep running",
             Program::Lune => "it starts again from Space u",
         };
