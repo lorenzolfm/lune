@@ -32,7 +32,8 @@ struct LuneApp: App {
                         Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
                             NavigationStack {
                                 AskView(
-                                    place: AskPlace(machine: nil, target: .talk, title: "Ask"), opening: nil
+                                    place: AskPlace(machine: nil, target: .talk, title: "Ask"),
+                                    opening: nil
                                 )
                                 .id(luned.hosts.first)
                             }
@@ -41,7 +42,6 @@ struct LuneApp: App {
                 }
             }
             .environment(luned)
-            .preferredColorScheme(.dark)
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
         }
