@@ -1,6 +1,10 @@
 name: site
 
 on:
+  pull_request:
+    paths:
+      - site/**
+      - .github/workflows/site.yml
   push:
     branches: [main]
     paths:
@@ -11,11 +15,40 @@ on:
 permissions: {}
 
 concurrency:
-  group: site
-  cancel-in-progress: false
+  group: site-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: actions/checkout v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Validate site script, DOM contract, and Dockerfile assets
+        run: |
+          node --check site/app.js
+          node site/validate.js
+
+      - name: docker/setup-buildx-action v4.4.1
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      - name: docker/build-push-action v7.4.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: site
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   deploy:
+    needs: validate
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
