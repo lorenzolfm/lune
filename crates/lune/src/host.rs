@@ -24534,7 +24534,6 @@ diff --git a/src/lib.rs b/src/lib.rs
         let _ = app.sync_review_findings(true);
         let _ = app.take_effects();
 
-        // Navigate down from f1 (fix) to f2 (follow-up) and press f.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
             now,
@@ -24564,7 +24563,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             modal_screen.contains("https://github.com/lorenzolfm/lune/pull/42"),
             "{modal_screen}"
         );
-        // Opening the modal only requests remotes metadata; nothing is created yet.
         assert!(
             !app.take_effects()
                 .iter()
@@ -24572,12 +24570,10 @@ diff --git a/src/lib.rs b/src/lib.rs
             "opening confirmation modal must not create any issue"
         );
 
-        // Cancel via Esc creates nothing.
         app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
         assert!(app.over.is_none());
         assert!(app.take_effects().is_empty());
 
-        // Open again and confirm with Enter.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
             now,
@@ -24611,7 +24607,6 @@ diff --git a/src/lib.rs b/src/lib.rs
         let followup_target = prepared.followup().cloned().expect("followup target");
         assert_eq!(followup_target.finding_id.as_str(), "f2");
 
-        // While f2 is in-flight, pressing f on f2 again is blocked.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
             now,
@@ -24622,7 +24617,6 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         assert!(app.take_effects().is_empty());
 
-        // Simulate successful gh issue create completion.
         let issue_url = "https://github.com/lorenzolfm/lune/issues/360";
         let filed = luned::issues::Filed::page(issue_url, prepared.draft().title()).unwrap();
         app.handle_at(
@@ -24637,7 +24631,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             now,
         );
 
-        // Verify review.json and findings.md recorded the filed issue URL.
         let saved_report = lune_domain::reviews::ReviewReport::parse(
             &std::fs::read_to_string(review_dir.join("review.json")).unwrap(),
         )
@@ -24655,12 +24648,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(saved_md.contains("[filed: #360]"), "{saved_md}");
         assert!(saved_md.contains(issue_url), "{saved_md}");
 
-        // Verify Findings view now renders the filed URL.
         let after_screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
         assert!(after_screen.contains("[filed: #360]"), "{after_screen}");
         assert!(after_screen.contains(issue_url), "{after_screen}");
 
-        // Pressing f on f2 a second time is blocked without opening modal or emitting FileIssue.
         let _ = app.take_effects();
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
@@ -24676,7 +24667,6 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .any(|effect| matches!(effect, Effect::FileIssue(_)))
         );
 
-        // Moving to f3 (second follow-up) still opens confirmation cleanly.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
             now,
@@ -24691,8 +24681,6 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         let _ = app.take_effects();
 
-        // Confirm f3 and simulate a failed gh issue create; the error notice must not falsely
-        // claim "i has your words again" and must clear in-flight tracking so f3 can retry.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
             now,
@@ -24729,8 +24717,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             "follow-up refusal should tell user to retry with f: {failed_screen}"
         );
 
-        // Reopen modal for f3, then mutate review.json on disk so f3 is now fixed before Enter.
-        // Confirming must re-check disk state and abort without emitting Effect::FileIssue.
         app.handle_at(
             Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('f')))),
             now,
