@@ -21,7 +21,8 @@ use luned::prunes;
 use luned::rebases::{self, Came, Rebased, Unrebased};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -5609,25 +5610,31 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
     else {
         return;
     };
-    let dim = Style::new().add_modifier(Modifier::DIM);
-    let plain = Style::reset().fg(moonlight::TEXT);
+    let edge = Style::new().fg(BOX_EDGE);
+    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::RAISED);
     for row in area.rows() {
         buffer.set_string(row.x, row.y, " ".repeat(usize::from(row.width)), plain);
     }
-    let mut top = vec![Span::styled("┌", dim)];
+    let set = border::ROUNDED;
+    let mut top = vec![Span::styled(set.top_left, edge)];
     top.extend(rule.spans.iter().cloned());
-    top.push(Span::styled("┐", dim));
+    top.push(Span::styled(set.top_right, edge));
     buffer.set_line(area.x, area.y, &Line::from(top), area.width);
     for (&line, y) in lines.iter().zip(area.y + 1..last) {
-        buffer.set_string(area.x, y, "│", dim);
+        buffer.set_string(area.x, y, set.vertical_left, edge);
         buffer.set_line(area.x + 1, y, line, inner);
-        buffer.set_string(area.right() - 1, y, "│", dim);
+        buffer.set_string(area.right() - 1, y, set.vertical_right, edge);
     }
     buffer.set_string(
         area.x,
         last,
-        format!("└{}┘", "─".repeat(usize::from(inner))),
-        dim,
+        format!(
+            "{}{}{}",
+            set.bottom_left,
+            set.horizontal_bottom.repeat(usize::from(inner)),
+            set.bottom_right
+        ),
+        edge,
     );
 }
 
@@ -6218,8 +6225,10 @@ pub fn rule_fits(title: &str, right: &str, width: usize) -> bool {
     !right.is_empty() && head + title.width() + tail <= width
 }
 
+pub const BOX_EDGE: Color = moonlight::MUTE;
+
 pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
-    let dim = Style::new().fg(moonlight::LIFTED);
+    let dim = Style::new().fg(BOX_EDGE);
     let head = 2 + 1 + 1;
     let tail = right.width() + 3;
     let fits = rule_fits(title, right, width);
@@ -9143,7 +9152,7 @@ mod tests {
             floated(drawing(&menu), 50, 21),
             [
                 "z".repeat(50),
-                format!("{}┌─ lune ───── lune/main ─┐", "z".repeat(24)),
+                format!("{}╭─ lune ───── lune/main ─╮", "z".repeat(24)),
                 boxed(" t  Terminal ▸"),
                 boxed(" w  Worktree ▸"),
                 boxed(" p  Project ▸"),
@@ -9162,7 +9171,7 @@ mod tests {
                 boxed(" n  Log ▸"),
                 boxed(" q  Quit"),
                 boxed(" <ESC> - Close"),
-                format!("{}└{}┘", "z".repeat(24), "─".repeat(24)),
+                format!("{}╰{}╯", "z".repeat(24), "─".repeat(24)),
             ]
         );
 
@@ -9172,7 +9181,7 @@ mod tests {
         assert_eq!(
             floated(drawing(&menu), 50, 12)[1..],
             [
-                format!("{right}┌{rule}┐"),
+                format!("{right}╭{rule}╮"),
                 format!("{right}│{:<41}│", " n  New"),
                 format!("{right}│{:<41}│", " s  Switch"),
                 format!("{right}│{:<41}│", " /  Search skills…"),
@@ -9185,7 +9194,7 @@ mod tests {
                 format!("{right}│{:<41}│", " e  Explain last command"),
                 format!("{right}│{:<41}│", " \u{ec82} claude  <TAB> another agent"),
                 format!("{right}│{:<41}│", " <BS> - Back, <ESC> - Close"),
-                format!("{right}└{}┘", "─".repeat(41)),
+                format!("{right}╰{}╯", "─".repeat(41)),
             ]
         );
         let narrow = floated(drawing(&menu), 30, 12);

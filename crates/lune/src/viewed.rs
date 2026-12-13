@@ -2167,7 +2167,7 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
                 }
             }
         }
-        let dim = Style::new().fg(moonlight::LIFTED);
+        let dim = Style::new().fg(menu::BOX_EDGE);
         let stretch = inner_width.saturating_sub(PHONE_TITLE.width() + PHONE_TITLE_CHROME);
         let rule = Line::from(vec![
             Span::styled("─ ", dim),

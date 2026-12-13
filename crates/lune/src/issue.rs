@@ -1417,7 +1417,7 @@ mod tests {
         issue.listed(Ok(listed(only, Some("lorenzolfm"))));
         let buffer = draw_buffer(&mut issue, 54, 10);
         let lines = lines_of(&buffer);
-        let top = lines.iter().position(|line| line.starts_with('┌')).unwrap();
+        let top = lines.iter().position(|line| line.starts_with('╭')).unwrap();
         let target_row = u16::try_from(top + 1).unwrap();
         assert_eq!(
             lines[top + 1],
@@ -1443,7 +1443,7 @@ mod tests {
         assert_eq!(issue.key(&key(KeyCode::Enter)), Keyed::Nothing);
         let buffer = draw_buffer(&mut issue, 60, 11);
         let lines = lines_of(&buffer);
-        let top = lines.iter().position(|line| line.starts_with('┌')).unwrap();
+        let top = lines.iter().position(|line| line.starts_with('╭')).unwrap();
         let target_row = u16::try_from(top + 1).unwrap();
         let warn_row = u16::try_from(top + 2).unwrap();
         assert_eq!(row_fg(&buffer, target_row, "cashubtc/lune"), ACCENT);
@@ -1514,7 +1514,7 @@ mod tests {
         let review_lines = lines_of(&review_buf);
         let top = review_lines
             .iter()
-            .position(|line| line.starts_with('┌'))
+            .position(|line| line.starts_with('╭'))
             .unwrap();
         assert_eq!(
             row_fg(
@@ -1625,7 +1625,7 @@ mod tests {
         assert!(issue.drafted(attempt, Ok(draft)));
 
         let first = shown(&mut issue, 54, 10);
-        let top = first.iter().position(|line| line.starts_with('┌')).unwrap();
+        let top = first.iter().position(|line| line.starts_with('╭')).unwrap();
         assert!(first[top + 1].contains("org/lune"), "{first:?}");
         assert!(
             first[top + 2].contains("Warning: owned by org, not me."),
@@ -1638,7 +1638,7 @@ mod tests {
         let bottom = shown(&mut issue, 54, 10);
         let top = bottom
             .iter()
-            .position(|line| line.starts_with('┌'))
+            .position(|line| line.starts_with('╭'))
             .unwrap();
         assert!(bottom[top + 1].contains("org/lune"), "{bottom:?}");
         assert!(
@@ -1657,13 +1657,13 @@ mod tests {
         assert_eq!(
             shown(&mut issue, 50, 7),
             [
-                "┌─ File issue ──────────────────────────── lune ─┐",
+                "╭─ File issue ──────────────────────────── lune ─╮",
                 "│ Which repository on GitHub is it for?          │",
                 "│ 1 cashubtc/lune  upstream                      │",
                 "│ 2 me/lune  origin                              │",
                 "│                                                │",
                 "│ <↓↑> - Move, <ENTER> - Pick, <ESC> - Close     │",
-                "└────────────────────────────────────────────────┘",
+                "╰────────────────────────────────────────────────╯",
             ]
         );
         typed(&mut issue, "kjjk");
@@ -1676,7 +1676,7 @@ mod tests {
         typed(&mut issue, "red");
         let lines = shown(&mut issue, 64, 10);
         assert!(
-            lines.iter().any(|line| line.contains("─ me/lune ─┐")),
+            lines.iter().any(|line| line.contains("─ me/lune ─╮")),
             "{lines:?}"
         );
         let keys = "│ <ENTER> Draft  <Alt r> Dictate  <TAB> Remote  <ESC> Close│";

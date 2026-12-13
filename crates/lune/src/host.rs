@@ -15763,7 +15763,12 @@ mod tests {
         };
         let initial_bar = bottom_row(&written);
         assert!(
-            initial_bar.contains("☾ INSERT ⠋1 › lune › main"),
+            initial_bar.contains(&format!(
+                "{} ⠋1 › {} lune › {} main",
+                statusbar::mode_shown("INSERT"),
+                crate::icons::PROJECT,
+                crate::icons::WORKTREE
+            )),
             "{initial_bar}"
         );
         assert!(initial_bar.contains("5h 35%"), "{initial_bar}");
@@ -19884,7 +19889,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")),
             "sidebar shows NORMAL"
         );
 
@@ -19904,7 +19909,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
         assert_eq!(app.mode(), statusbar::Mode::Insert);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ INSERT"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("INSERT")),
             "terminal Insert shows INSERT"
         );
         let _ = app.shown().take_unsent_keys();
@@ -19946,7 +19951,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")),
             "Esc shows NORMAL"
         );
 
@@ -19964,7 +19969,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.mode(), statusbar::Mode::Locked);
         assert_eq!(app.shown().take_unsent_keys(), []);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ LOCKED (Alt l)"),
+            painted_bar_row(&mut app, 120, 24, now)
+                .contains(&format!("{} (Alt l)", statusbar::mode_shown("LOCKED"))),
             "Alt l shows LOCKED (Alt l)"
         );
     }
@@ -20101,7 +20107,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             "Esc Esc returns to the view it left"
         );
         assert!(
-            painted_bar_row(&mut app, 120, 24, soon).contains("☾ INSERT"),
+            painted_bar_row(&mut app, 120, 24, soon).contains(&statusbar::mode_shown("INSERT")),
             "Esc Esc shows INSERT again"
         );
 
@@ -21280,7 +21286,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, now);
         assert_eq!(app.mode(), statusbar::Mode::Normal);
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
-        assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
+        assert!(painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")));
         press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
 
@@ -21300,7 +21306,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(app.mode(), statusbar::Mode::Visual);
         assert!(
-            painted_bar_row(&mut app, 120, 24, now).contains("☾ VISUAL"),
+            painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("VISUAL")),
             "status bar shows VISUAL while selecting"
         );
 
@@ -21337,7 +21343,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             statusbar::Mode::Normal,
             "y returns from Visual to Normal"
         );
-        assert!(painted_bar_row(&mut app, 120, 24, now).contains("☾ NORMAL"));
+        assert!(painted_bar_row(&mut app, 120, 24, now).contains(&statusbar::mode_shown("NORMAL")));
 
         let visual_copied = take_copied_excerpt(&mut app).expect("y copied selection");
         assert_eq!(visual_copied, "beta  gamma\ndelta 日ep");

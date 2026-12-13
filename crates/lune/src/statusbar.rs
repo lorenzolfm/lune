@@ -32,6 +32,8 @@ use crate::update;
 pub const ROWS: u16 = 1;
 
 const MOON: &str = "☾";
+const PILL_LEFT: &str = "\u{e0b6}";
+const PILL_RIGHT: &str = "\u{e0b4}";
 const NEW_DOT: &str = "•";
 const SEP: &str = " › ";
 const DOT_SEP: &str = " · ";
@@ -219,14 +221,27 @@ impl Mode {
     }
 
     #[must_use]
-    const fn style(self) -> Style {
-        let fg = match self {
-            Mode::Normal => ACCENT,
+    const fn colour(self) -> Color {
+        match self {
+            Mode::Normal => moonlight::BLUE,
             Mode::Insert => moonlight::GREEN,
             Mode::Locked => moonlight::PEACH,
             Mode::Visual => moonlight::MAUVE,
-        };
-        Style::new().fg(fg).add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn pill(self) -> [Span<'static>; 3] {
+        let colour = self.colour();
+        let cap = Style::new().fg(colour);
+        let inside = Style::new()
+            .fg(moonlight::INK)
+            .bg(colour)
+            .add_modifier(Modifier::BOLD);
+        [
+            Span::styled(PILL_LEFT, cap),
+            Span::styled(self.label(), inside),
+            Span::styled(PILL_RIGHT, cap),
+        ]
     }
 }
 
@@ -540,6 +555,11 @@ impl Built {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn mode_shown(label: &str) -> String {
+    format!("{MOON} {PILL_LEFT}{label}{PILL_RIGHT}")
+}
+
 pub fn draw(
     buffer: &mut Buffer,
     area: Rect,
@@ -759,11 +779,8 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
 
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
     let mode = snapshot.focus.mode();
-    let mut spans = vec![
-        Span::styled(MOON, luneta_style(snapshot)),
-        Span::raw(" "),
-        Span::styled(mode.label(), mode.style()),
-    ];
+    let mut spans = vec![Span::styled(MOON, luneta_style(snapshot)), Span::raw(" ")];
+    spans.extend(mode.pill());
     if mode == Mode::Locked && policy.tier().show_lock_hint() {
         let key = menu::Label::Key(actions::LOCK.0, actions::LOCK.1);
         spans.push(Span::styled(
@@ -853,7 +870,10 @@ fn build_project(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'sta
         return None;
     }
     let project = snapshot.project.as_ref()?;
-    let mut spans = Vec::new();
+    let mut spans = vec![
+        Span::styled(icons::PROJECT, Style::new().fg(project.colour)),
+        Span::raw(" "),
+    ];
     if let Some(machine) = &snapshot.machine {
         let host = whole(machine);
         spans.push(Span::styled(
@@ -863,7 +883,9 @@ fn build_project(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'sta
     }
     spans.push(Span::styled(
         whole(&project.name),
-        Style::new().fg(project.colour).add_modifier(Modifier::BOLD),
+        Style::new()
+            .fg(moonlight::TEXT)
+            .add_modifier(Modifier::BOLD),
     ));
     Some(spans)
 }
@@ -873,10 +895,11 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         return None;
     }
     let worktree = snapshot.worktree.as_ref()?;
-    let mut spans = vec![Span::styled(
-        whole(&worktree.name),
-        Style::new().fg(moonlight::TEXT),
-    )];
+    let mut spans = vec![
+        Span::styled(icons::WORKTREE, Style::new().fg(moonlight::MUTE)),
+        Span::raw(" "),
+        Span::styled(whole(&worktree.name), Style::new().fg(moonlight::TEXT)),
+    ];
     if policy.tier().show_branch()
         && let Some(branch) = &worktree.branch
     {
@@ -908,8 +931,12 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         spans.push(Span::raw(" "));
         let start = spans_width(&spans);
         spans.push(Span::styled(
-            pr.number.to_string(),
+            icons::PULL_REQUEST,
             Style::new().fg(pr.colour),
+        ));
+        spans.push(Span::styled(
+            pr.number.get().to_string(),
+            Style::new().fg(moonlight::MUTE),
         ));
         let end = spans_width(&spans);
         let width =
@@ -973,13 +1000,13 @@ fn push_changed(spans: &mut Vec<Span<'static>>, changed: Changed) {
 }
 
 fn verdict_span(verdict: Verdict, stale: bool) -> Span<'static> {
-    let (glyph, colour) = match verdict {
-        Verdict::Failing => ("✗", moonlight::RED),
-        Verdict::Pending => ("●", moonlight::YELLOW),
-        Verdict::Passing => ("✓", moonlight::GREEN),
+    let colour = match verdict {
+        Verdict::Failing => moonlight::RED,
+        Verdict::Pending => sidebar::WORKING,
+        Verdict::Passing => moonlight::GREEN,
     };
     let colour = if stale { moonlight::MUTE } else { colour };
-    Span::styled(glyph, Style::new().fg(colour))
+    Span::styled(sidebar::STATUS_DOT, Style::new().fg(colour))
 }
 
 fn conflict_span(stale: bool) -> Span<'static> {
@@ -1030,7 +1057,9 @@ fn build_view(
     let view = snapshot.view.as_ref()?;
     let mark = view.marked.map(|marked| marked.mark);
     let label_style = match mark {
-        Some(LiveMark::Waiting) => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Some(LiveMark::Waiting) => Style::new()
+            .fg(sidebar::WAITING)
+            .add_modifier(Modifier::BOLD),
         Some(
             LiveMark::Idle
             | LiveMark::Sleeping
@@ -1125,10 +1154,14 @@ fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
     let with_disk;
     let without_disk;
     let gauges: &[(&str, UsedPermille)] = if let Some(disk) = disk {
-        with_disk = [("cpu", cpu), ("mem", memory), ("disk", disk)];
+        with_disk = [
+            (icons::CPU, cpu),
+            (icons::MEMORY, memory),
+            (icons::DISK, disk),
+        ];
         &with_disk
     } else {
-        without_disk = [("cpu", cpu), ("mem", memory)];
+        without_disk = [(icons::CPU, cpu), (icons::MEMORY, memory)];
         &without_disk
     };
     let span_count = gauges.len() * SPANS_PER_GAUGE + (gauges.len() - 1);
@@ -1510,10 +1543,18 @@ mod tests {
 
         let (spots, cadence) = draw(&mut buffer, area, &snapshot, SpinnerFrame::F2, wall);
         let rendered = row_text(&buffer, area);
-        assert!(rendered.contains("☾ INSERT › "), "{rendered}");
+        assert!(
+            rendered.contains(&format!("☾ {PILL_LEFT}INSERT{PILL_RIGHT} › ")),
+            "{rendered}"
+        );
         assert!(rendered.contains("Opus 4.7 · high"), "{rendered}");
         assert!(
-            rendered.contains(" › lune › statusbar !⇡ +12 -3 !334✓ #1018 › "),
+            rendered.contains(&format!(
+                " › {} lune › {} statusbar !⇡ +12 -3 {}334● #1018 › ",
+                icons::PROJECT,
+                icons::WORKTREE,
+                icons::PULL_REQUEST
+            )),
             "{rendered}"
         );
         assert!(rendered.contains("⠹ "), "{rendered}");
@@ -1524,7 +1565,9 @@ mod tests {
             "{rendered}"
         );
 
-        let pr_start = rendered.find("!334").expect("PR label is rendered");
+        let pr_start = rendered
+            .find(&format!("{}334", icons::PULL_REQUEST))
+            .expect("PR label is rendered");
         let pr_col = u16::try_from(rendered[..pr_start].width()).unwrap();
         assert_eq!(
             spots.at(ratatui::layout::Position::new(pr_col, 0)),
@@ -1634,9 +1677,17 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
-        assert!(row.contains(" › vps:lune › "), "{row}");
         assert!(
-            row.contains("─ cpu 12% · mem 87% · disk 55% › 1.9%/1M › 5h 35% 2h10m"),
+            row.contains(&format!(" › {} vps:lune › ", icons::PROJECT)),
+            "{row}"
+        );
+        assert!(
+            row.contains(&format!(
+                "─ {} 12% · {} 87% · {} 55% › 1.9%/1M › 5h 35% 2h10m",
+                icons::CPU,
+                icons::MEMORY,
+                icons::DISK
+            )),
             "{row}"
         );
         let style_at = |text: &str| {
@@ -1647,25 +1698,29 @@ mod tests {
         assert_eq!(style_at("12%").fg, Some(moonlight::GREEN));
         assert_eq!(style_at("87%").fg, Some(moonlight::RED));
         assert_eq!(style_at("55%").fg, Some(moonlight::YELLOW));
-        assert_eq!(style_at("cpu").fg, Some(moonlight::MUTE));
-        assert_eq!(style_at("disk").fg, Some(moonlight::MUTE));
+        assert_eq!(style_at(icons::CPU).fg, Some(moonlight::MUTE));
+        assert_eq!(style_at(icons::DISK).fg, Some(moonlight::MUTE));
 
         snapshot.hardware = Some(in_use(123, 870, None));
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
         assert!(
-            row.contains("─ cpu 12% · mem 87% › 1.9%/1M › 5h 35% 2h10m"),
+            row.contains(&format!(
+                "─ {} 12% · {} 87% › 1.9%/1M › 5h 35% 2h10m",
+                icons::CPU,
+                icons::MEMORY
+            )),
             "{row}"
         );
-        assert!(!row.contains("disk"), "{row}");
+        assert!(!row.contains(icons::DISK), "{row}");
 
         snapshot.hardware = None;
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
-        assert!(!row.contains("cpu"), "{row}");
-        assert!(!row.contains("disk"), "{row}");
+        assert!(!row.contains(icons::CPU), "{row}");
+        assert!(!row.contains(icons::DISK), "{row}");
         assert!(row.contains("─ 1.9%/1M"), "{row}");
     }
 
@@ -1684,9 +1739,14 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
             let row = row_text(&buffer, area);
-            let shown = row.contains("cpu 50% · mem 25% · disk 75%");
-            assert_eq!(shown, row.contains("cpu"), "width={width}: {row}");
-            assert_eq!(shown, row.contains("disk"), "width={width}: {row}");
+            let shown = row.contains(&format!(
+                "{} 50% · {} 25% · {} 75%",
+                icons::CPU,
+                icons::MEMORY,
+                icons::DISK
+            ));
+            assert_eq!(shown, row.contains(icons::CPU), "width={width}: {row}");
+            assert_eq!(shown, row.contains(icons::DISK), "width={width}: {row}");
             if !shown {
                 branch_alone += usize::from(row.contains("(a-branch)"));
                 continue;
@@ -1807,7 +1867,11 @@ mod tests {
         let (_, cadence) = draw(&mut buffer, area, &snapshot, SpinnerFrame::F5, wall);
         let rendered = row_text(&buffer, area);
         assert!(
-            rendered.contains("☾ INSERT ●2 •1 ⠋3 › vps:lune › main (feat)"),
+            rendered.contains(&format!(
+                "☾ {PILL_LEFT}INSERT{PILL_RIGHT} ●2 •1 ⠋3 › {} vps:lune › {} main (feat)",
+                icons::PROJECT,
+                icons::WORKTREE
+            )),
             "{rendered}"
         );
         assert!(rendered.contains("5h 62% 1h30m"), "{rendered}");
@@ -1984,7 +2048,10 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered = row_text(&buffer, area);
-        assert!(rendered.contains("!334✓ #42+2"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("{}334● #42+2", icons::PULL_REQUEST)),
+            "{rendered}"
+        );
 
         let issue_at = rendered.find("#42").unwrap();
         let issue_col = u16::try_from(rendered[..issue_at].width()).unwrap();
@@ -2044,7 +2111,10 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered = row_text(&buffer, area);
-        assert!(rendered.contains("!334✓ ENG-123+1"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("{}334● ENG-123+1", icons::PULL_REQUEST)),
+            "{rendered}"
+        );
         let linear_at = rendered.find("ENG-123").unwrap();
         let linear_col = u16::try_from(rendered[..linear_at].width()).unwrap();
         assert_eq!(
@@ -2082,7 +2152,7 @@ mod tests {
             (
                 LiveMark::Idle,
                 Duration::from_hours(2),
-                "✓",
+                "●",
                 "2h",
                 Duration::from_hours(1),
             ),
@@ -2175,7 +2245,12 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &with_age, SpinnerFrame::F2, wall);
         let row = row_text(&buffer, area);
-        assert!(row.contains("☾ NORMAL › ⠹ 3m › ⏸ 1/2 review"), "{row}");
+        assert!(
+            row.contains(&format!(
+                "☾ {PILL_LEFT}NORMAL{PILL_RIGHT} › ⠹ 3m › ⏸ 1/2 review"
+            )),
+            "{row}"
+        );
 
         let without_age = Snapshot {
             view: Some(ViewInfo {
@@ -2193,7 +2268,12 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &without_age, SpinnerFrame::F2, wall);
         let row = row_text(&buffer, area);
-        assert!(row.contains("☾ NORMAL › ⠹ › ⏸ 1/2 review"), "{row}");
+        assert!(
+            row.contains(&format!(
+                "☾ {PILL_LEFT}NORMAL{PILL_RIGHT} › ⠹ › ⏸ 1/2 review"
+            )),
+            "{row}"
+        );
     }
 
     #[test]
@@ -2201,7 +2281,7 @@ mod tests {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let area = Rect::new(0, 0, 40, 1);
         for (mode, label, colour) in [
-            (Mode::Normal, "NORMAL", ACCENT),
+            (Mode::Normal, "NORMAL", moonlight::BLUE),
             (Mode::Insert, "INSERT", moonlight::GREEN),
             (Mode::Locked, "LOCKED", moonlight::PEACH),
             (Mode::Visual, "VISUAL", moonlight::MAUVE),
@@ -2217,12 +2297,14 @@ mod tests {
             draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
             let rendered = row_text(&buffer, area);
             assert!(
-                rendered.contains(&format!("☾ {label}")),
+                rendered.contains(&format!("☾ {PILL_LEFT}{label}{PILL_RIGHT}")),
                 "{mode:?}: {rendered}"
             );
             let start = rendered.find(label).expect("mode label rendered");
             let col = u16::try_from(rendered[..start].width()).unwrap();
-            assert_eq!(buffer[(col, 0)].style().fg, Some(colour), "{mode:?}");
+            let pill = buffer[(col, 0)].style();
+            assert_eq!(pill.bg, Some(colour), "{mode:?}");
+            assert_eq!(pill.fg, Some(moonlight::INK), "{mode:?}");
         }
     }
 
@@ -2235,7 +2317,8 @@ mod tests {
             collapsed: false,
         };
         let hint = format!("({})", menu::Label::Key(actions::LOCK.0, actions::LOCK.1));
-        let full_locked = format!("☾ LOCKED {hint}");
+        let bare_locked = mode_shown("LOCKED");
+        let full_locked = format!("{bare_locked} {hint}");
 
         let wide = Rect::new(0, 0, 160, 1);
         let mut buffer = Buffer::empty(wide);
@@ -2246,7 +2329,6 @@ mod tests {
         let hint_col = u16::try_from(rendered[..hint_start].width()).unwrap();
         assert_eq!(buffer[(hint_col, 0)].style().fg, Some(moonlight::MUTE));
 
-        let bare_locked = "☾ LOCKED";
         for width in 0..=160u16 {
             let area = Rect::new(0, 0, width, 1);
             let mut buf = Buffer::empty(area);
@@ -2256,7 +2338,7 @@ mod tests {
             if inner >= full_locked.width() {
                 assert!(row.contains(&full_locked), "width={width}: {row}");
             } else if inner >= bare_locked.width() {
-                assert!(row.contains(bare_locked), "width={width}: {row}");
+                assert!(row.contains(&bare_locked), "width={width}: {row}");
                 assert!(!row.contains(&hint), "width={width}: {row}");
             } else if inner >= MOON.width() {
                 assert!(row.contains(MOON), "width={width}: {row}");
