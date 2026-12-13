@@ -1139,7 +1139,9 @@ impl Actor {
 
     fn saw(&mut self, worktree: WorktreeId, folder: Rooted) -> Seen {
         let seen = self.worktrees.saw(worktree, folder);
-        self.registry.place(self.worktrees.projects());
+        if let Some(projects) = self.worktrees.projects() {
+            self.registry.place(projects);
+        }
         if seen == Seen::Gone {
             assert!(
                 self.registry.get(worktree).is_none(),
@@ -1975,7 +1977,11 @@ impl Actor {
                 if self.worktrees.known_at(dirs, revision) == Snapshot::Older {
                     return;
                 }
-                self.registry.place(self.worktrees.projects());
+                let projects = self
+                    .worktrees
+                    .projects()
+                    .expect("a snapshot was just taken");
+                self.registry.place(projects);
                 self.say_held_alerts();
                 let before = self.registry.len();
                 let mut removed_files: Vec<WorktreeId> = self

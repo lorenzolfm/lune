@@ -8820,6 +8820,7 @@ impl FlowSlots {
 enum Full {
     Machine { running: usize, max: usize },
     Project { running: usize, max: usize },
+    Unplaced,
 }
 
 impl fmt::Display for Full {
@@ -8827,6 +8828,9 @@ impl fmt::Display for Full {
         let (place, running, max) = match *self {
             Full::Machine { running, max } => ("this machine", running, max),
             Full::Project { running, max } => ("this project", running, max),
+            Full::Unplaced => {
+                return f.write_str("luned has not yet learned which project each worktree is in");
+            }
         };
         let flows = if running == 1 { "flow" } else { "flows" };
         write!(f, "{place} runs {running} {flows}, at its limit of {max}")
@@ -8873,7 +8877,7 @@ pub struct FlowRegistry {
     #[serde(skip)]
     slots: FlowSlots,
     #[serde(skip)]
-    projects: BTreeMap<WorktreeId, ProjectId>,
+    projects: Option<BTreeMap<WorktreeId, ProjectId>>,
 }
 
 #[derive(Deserialize)]
@@ -8954,7 +8958,7 @@ impl TryFrom<FlowRegistryOnDisk> for FlowRegistry {
         let registry = FlowRegistry {
             flows,
             slots: FlowSlots::UNLIMITED,
-            projects: BTreeMap::new(),
+            projects: None,
         };
         registry.validate()?;
         Ok(registry)
@@ -9128,17 +9132,30 @@ impl FlowRegistry {
         summary
     }
 
+    fn project_of(&self, worktree: WorktreeId) -> Option<ProjectId> {
+        self.projects.as_ref()?.get(&worktree).copied()
+    }
+
     fn running(&self) -> Running {
         let mut running = Running::default();
         for (&worktree, run) in &self.flows {
             if run.holds_slot() {
-                running.take(self.projects.get(&worktree).copied());
+                running.take(self.project_of(worktree));
             }
         }
         running
     }
 
-    fn queue(&self) -> Vec<WorktreeId> {
+    fn full_for(&self, running: &Running, worktree: WorktreeId) -> Option<Full> {
+        let projects_capped = self.slots.project() < FLOWS_MAX;
+        if projects_capped && self.projects.is_none() {
+            return Some(Full::Unplaced);
+        }
+        running.full_for(self.slots, self.project_of(worktree))
+    }
+
+    #[must_use]
+    pub fn queued(&self) -> Vec<WorktreeId> {
         let mut queued: Vec<(u64, WorktreeId)> = self
             .flows
             .iter()
@@ -9165,14 +9182,11 @@ impl FlowRegistry {
             return None;
         }
         let place = 1 + self
-            .queue()
+            .queued()
             .iter()
             .position(|&queued| queued == worktree)
             .expect("a queued flow is in the queue");
-        let waits = match self
-            .running()
-            .full_for(self.slots, self.projects.get(&worktree).copied())
-        {
+        let waits = match self.full_for(&self.running(), worktree) {
             Some(full) => format!("{full}"),
             None => "it starts next".to_owned(),
         };
@@ -9184,24 +9198,19 @@ impl FlowRegistry {
     }
 
     pub fn place(&mut self, projects: BTreeMap<WorktreeId, ProjectId>) {
-        self.projects = projects;
-    }
-
-    #[must_use]
-    pub fn queued(&self) -> Vec<WorktreeId> {
-        self.queue()
+        self.projects = Some(projects);
     }
 
     pub fn admit(&mut self) -> Vec<FlowEffect> {
         let mut running = self.running();
         let mut effects = Vec::new();
-        for worktree in self.queue() {
-            let project = self.projects.get(&worktree).copied();
-            match running.full_for(self.slots, project) {
-                Some(Full::Machine { .. }) => break,
+        for worktree in self.queued() {
+            match self.full_for(&running, worktree) {
+                Some(Full::Machine { .. } | Full::Unplaced) => break,
                 Some(Full::Project { .. }) => continue,
                 None => {}
             }
+            let project = self.project_of(worktree);
             let run = self
                 .flows
                 .get_mut(&worktree)
@@ -9214,13 +9223,26 @@ impl FlowRegistry {
     }
 
     fn room_for(&self, worktree: WorktreeId) -> Result<(), String> {
-        let running = self.running();
-        match running.full_for(self.slots, self.projects.get(&worktree).copied()) {
+        match self.full_for(&self.running(), worktree) {
+            Some(Full::Unplaced) => Err(format!("{}; try again in a moment", Full::Unplaced)),
             Some(full) => Err(format!(
                 "{full}, so this flow runs no step until one ends or the limit rises"
             )),
             None => Ok(()),
         }
+    }
+
+    fn resume_waits_for_room(&self, worktree: WorktreeId, snapshot: &PrSnapshot) -> bool {
+        let Some(run) = self.flows.get(&worktree) else {
+            return false;
+        };
+        if !run.waits_on_github() || run.holds_slot() {
+            return false;
+        }
+        if snapshot.state == PrState::Merged {
+            return false;
+        }
+        self.room_for(worktree).is_err()
     }
 
     #[must_use]
@@ -9358,6 +9380,9 @@ impl FlowRegistry {
     ) -> Vec<FlowEffect> {
         let turn_access = match &event {
             FlowEvent::PrSnapshot { snapshot, now_secs } => {
+                if self.resume_waits_for_room(worktree, snapshot) {
+                    return Vec::new();
+                }
                 self.turn_free_for(worktree, &snapshot.url, *now_secs)
             }
             _ => TurnAccess::Free,
@@ -11560,6 +11585,7 @@ mod tests {
     fn flows_past_the_machine_limit_queue_and_start_oldest_first_as_slots_free() {
         let mut registry = FlowRegistry::default();
         registry.set_slots(FlowSlots::of(2, 2).unwrap());
+        registry.place(BTreeMap::new());
 
         assert_eq!(
             started(&mut registry, 1, true),
@@ -11582,6 +11608,7 @@ mod tests {
         let mut registry: FlowRegistry =
             serde_json::from_value(serde_json::to_value(&registry).unwrap()).unwrap();
         registry.set_slots(FlowSlots::of(2, 2).unwrap());
+        registry.place(BTreeMap::new());
         assert_eq!(registry.admit(), [], "the queue outlives luned");
         assert_eq!(registry.queued(), [wt(3), wt(4)]);
 
@@ -11679,6 +11706,53 @@ mod tests {
         registry.control(wt(1), FlowControl::Abort, 10).unwrap();
         assert!(opens_its_step(&registry.admit(), 2));
         assert_eq!(registry.queued(), []);
+    }
+
+    #[test]
+    fn a_project_limit_waits_until_luned_knows_each_worktree_s_project() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(FLOWS_MAX, 1).unwrap());
+
+        assert_eq!(started(&mut registry, 1, false), []);
+        assert_eq!(
+            queued_as(&registry, 1),
+            "#1 in the queue: luned has not yet learned which project each worktree is in"
+        );
+
+        registry.place(BTreeMap::from([(wt(1), ProjectId::of(1).unwrap())]));
+        assert!(opens_its_step(&registry.admit(), 1));
+    }
+
+    #[test]
+    fn a_dismissed_github_wait_resumes_itself_only_once_a_slot_is_free() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(1, FLOWS_MAX).unwrap());
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let review = MergeStateStatus::Blocked(Blocker::ReviewRequired);
+        polled(&mut registry, 1, green('a', review), 1100);
+        assert!(registry.get(wt(1)).unwrap().waits_on_github());
+        registry
+            .control(wt(1), FlowControl::DismissNotice, 1110)
+            .unwrap();
+        assert!(opens_its_step(&started(&mut registry, 2, false), 2));
+
+        assert_eq!(
+            polled(&mut registry, 1, green('a', MergeStateStatus::Clean), 1160),
+            [],
+            "a cleared wait does not run past the limit"
+        );
+        assert!(registry.get(wt(1)).unwrap().waits_on_github());
+
+        registry.control(wt(2), FlowControl::Abort, 1170).unwrap();
+        let resumed = polled(&mut registry, 1, green('a', MergeStateStatus::Clean), 1220);
+        assert!(
+            matches!(
+                resumed.as_slice(),
+                [FlowEffect::Alert { .. }, FlowEffect::PushIfAhead { .. }]
+            ),
+            "{resumed:?}"
+        );
+        assert!(registry.get(wt(1)).unwrap().holds_slot());
     }
 
     #[test]

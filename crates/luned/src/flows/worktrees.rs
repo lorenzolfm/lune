@@ -39,18 +39,18 @@ impl Worktrees {
         }
     }
 
-    pub(super) fn projects(&self) -> BTreeMap<WorktreeId, ProjectId> {
-        let known = self.known.iter().flat_map(|known| {
-            known
-                .homes
-                .iter()
-                .map(|(&worktree, home)| (worktree, home.project))
-        });
+    pub(super) fn projects(&self) -> Option<BTreeMap<WorktreeId, ProjectId>> {
+        let known = self
+            .known
+            .as_ref()?
+            .homes
+            .iter()
+            .map(|(&worktree, home)| (worktree, home.project));
         let seen = self
             .seen
             .iter()
             .map(|(&worktree, seen)| (worktree, seen.project));
-        known.chain(seen).collect()
+        Some(known.chain(seen).collect())
     }
 
     pub(super) fn is_known(&self) -> bool {
