@@ -41,6 +41,11 @@ and on the others you watch, and what the agent in each terminal is doing.
   agents, flows and pull requests across every watched machine, with hardware
   gauges, sparklines, usage windows and session spend; `Enter` jumps to the
   selected view, worktree or machine.
+- **Status bar**: the bottom line tells you about the view you are on (its
+  project, worktree, branch, pull request and agent), the machine's hardware,
+  and how much of each AI subscription you have used: the focused agent's
+  limits first, then every other harness in use under its icon, each window
+  with the time until it resets.
 - **Pull request reviews and follow-ups**: `lune review` (or `Review` › `From
   link…`, `Space r l`) runs multi-skill audits and triages them into a
   `Findings` view (`Review` › `Findings`, `Space r f`, or `o` in the sidebar) to
