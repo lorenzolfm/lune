@@ -1,5 +1,5 @@
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -66,6 +66,7 @@ pub struct Inspecting {
     number: AckId,
     on: Machine,
     inspection: Inspection,
+    state_dir: Option<PathBuf>,
 }
 
 impl Inspecting {
@@ -74,11 +75,22 @@ impl Inspecting {
         self.number
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn load_prefill_for_test(&self) -> Option<AckPrefill> {
+        let dir = self.state_dir.as_deref()?;
+        if self.on != Machine::Local {
+            return None;
+        }
+        load_prefill(dir, self.inspection.page())
+    }
+
     #[must_use]
     pub fn into_failed(self, why: String) -> Event {
         Event::AckInspected {
             number: self.number,
             inspected: Err(why),
+            prefill: None,
         }
     }
 }
@@ -129,6 +141,23 @@ impl Submitting {
     }
 }
 
+#[must_use]
+pub fn load_prefill(state_dir: &Path, page: &PullPage) -> Option<AckPrefill> {
+    let gh_page = lune_protocol::github::GitHubPullPage::of(page.clone()).ok()?;
+    let (saved, report, _) =
+        luned::flows::review_store::latest_loaded_review_for_pull(state_dir, &gh_page).ok()??;
+    let draft_ack = report.draft_ack().filter(|ack| !ack.is_posted())?;
+    let kind = match draft_ack.kind() {
+        lune_domain::reviews::DraftAckKind::Ack => AckKind::Ack,
+        lune_domain::reviews::DraftAckKind::UtAck => AckKind::UtAck,
+    };
+    Some(AckPrefill {
+        head: saved.head_sha,
+        kind,
+        note: draft_ack.note_str().map(str::to_owned),
+    })
+}
+
 pub fn inspect(
     inspecting: Inspecting,
     luned: &Path,
@@ -142,12 +171,24 @@ pub fn inspect(
         number,
         on,
         inspection,
+        state_dir,
     } = inspecting;
     let luned = luned.to_owned();
     Ok(Asking::on_slot_due(
         slot,
         events,
-        move |inspected: Result<CheckedWorktree, String>| Event::AckInspected { number, inspected },
+        move |result: Result<(CheckedWorktree, Option<AckPrefill>), String>| match result {
+            Ok((checked, prefill)) => Event::AckInspected {
+                number,
+                inspected: Ok(checked),
+                prefill,
+            },
+            Err(why) => Event::AckInspected {
+                number,
+                inspected: Err(why),
+                prefill: None,
+            },
+        },
         move |wanted, due| {
             let inspected = match Luned::at(&luned, &on, reach::ANSWER) {
                 Ok(mut luned) => {
@@ -155,7 +196,19 @@ pub fn inspect(
                         due.forgone();
                         return;
                     };
-                    inspected.and_then(InspectedAck::into_checked)
+                    inspected
+                        .and_then(InspectedAck::into_checked)
+                        .map(|checked| {
+                            let prefill = match (&checked, state_dir.as_deref()) {
+                                (CheckedWorktree::Matched(_), Some(dir))
+                                    if on == Machine::Local =>
+                                {
+                                    load_prefill(dir, inspection.page())
+                                }
+                                _ => None,
+                            };
+                            (checked, prefill)
+                        })
                 }
                 Err(why) => Err(why),
             };
@@ -314,6 +367,31 @@ impl Ack {
     }
 
     #[must_use]
+    pub fn new_with_state_dir(
+        number: AckId,
+        on: Machine,
+        page: PullPage,
+        dir: Dir,
+        state_dir: Option<PathBuf>,
+    ) -> (Ack, Inspecting) {
+        let inspecting = Inspecting {
+            number,
+            on: on.clone(),
+            inspection: Inspection::new(page.clone(), Some(dir)),
+            state_dir,
+        };
+        let ack = Ack {
+            number,
+            on,
+            page,
+            prefill: None,
+            stage: Stage::Checking,
+        };
+        (ack, inspecting)
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub fn new_with_draft(
         number: AckId,
         on: Machine,
@@ -325,6 +403,7 @@ impl Ack {
             number,
             on: on.clone(),
             inspection: Inspection::new(page.clone(), Some(dir)),
+            state_dir: None,
         };
         let ack = Ack {
             number,
@@ -346,10 +425,17 @@ impl Ack {
         matches!(self.stage, Stage::Checking)
     }
 
-    pub fn inspected(&mut self, inspected: Result<CheckedWorktree, String>) -> bool {
+    pub fn inspected(
+        &mut self,
+        inspected: Result<CheckedWorktree, String>,
+        prefill: Option<AckPrefill>,
+    ) -> bool {
         let Stage::Checking = self.stage else {
             return false;
         };
+        if prefill.is_some() {
+            self.prefill = prefill;
+        }
         self.stage = match inspected {
             Ok(CheckedWorktree::Moved(moved)) => Stage::HeadMoved(moved),
             Ok(CheckedWorktree::Matched(head)) => Stage::Compose {
@@ -749,7 +835,7 @@ mod tests {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         assert!(ack.checking());
         let sha = GitOid::parse(SHA_A).unwrap();
-        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha.clone()))));
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha.clone())), None));
         assert!(!ack.checking());
 
         let screen = render(&ack);
@@ -779,7 +865,7 @@ mod tests {
         let local = GitOid::parse(SHA_A).unwrap();
         let remote = GitOid::parse(SHA_B).unwrap();
         let moved = MovedHead::compare(remote.clone(), local).unwrap_err();
-        assert!(ack.inspected(Ok(CheckedWorktree::Moved(moved))));
+        assert!(ack.inspected(Ok(CheckedWorktree::Moved(moved)), None));
 
         let screen = render(&ack);
         assert!(
@@ -803,7 +889,7 @@ mod tests {
     fn posted_review_shows_link_and_yanks_on_y() {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let sha = GitOid::parse(SHA_A).unwrap();
-        ack.inspected(Ok(CheckedWorktree::Matched(sha)));
+        ack.inspected(Ok(CheckedWorktree::Matched(sha)), None);
         let _ = ack.start_post().unwrap();
         let review_url = "https://github.com/owner/repo/pull/42#pullrequestreview-999";
         ack.posted(Ok(ReviewLink::parse_for_pull(review_url, &page()).unwrap()));
@@ -823,7 +909,7 @@ mod tests {
     fn key_rejects_control_chars_and_paste_bounds_note_in_one_pass() {
         let (mut ack, _) = Ack::new(AckId::of(1), Machine::Local, page(), dir());
         let sha = GitOid::parse(SHA_A).unwrap();
-        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha))));
+        assert!(ack.inspected(Ok(CheckedWorktree::Matched(sha)), None));
 
         assert_eq!(ack.key(&key(KeyCode::Char('\x1b'))), Keyed::Nothing);
         assert_eq!(ack.key(&key(KeyCode::Char('o'))), Keyed::Nothing);
@@ -876,7 +962,7 @@ mod tests {
         let local = GitOid::parse(SHA_A).unwrap();
         let remote = GitOid::parse(SHA_B).unwrap();
         let moved = MovedHead::compare(remote, local).unwrap_err();
-        assert!(ack.inspected(Ok(CheckedWorktree::Moved(moved))));
+        assert!(ack.inspected(Ok(CheckedWorktree::Moved(moved)), None));
 
         let area = Rect::new(0, 0, 90, 10);
         let mut buffer = Buffer::empty(area);
