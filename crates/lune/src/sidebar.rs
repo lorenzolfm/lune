@@ -98,6 +98,7 @@ use crate::sections::{self, FlowEntry, ReviewEntry, Section, Sheet, Showing};
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
+use crate::subscriptions::{self, Subscription};
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
 use crate::toasts;
 use crate::told;
@@ -4842,22 +4843,18 @@ impl Sidebar {
     pub fn status_bar(
         &self,
         target: &RightTarget,
-        last_usage: Option<&(agents::Harness, AgentUsage)>,
+        heard: &subscriptions::Heard,
         hardware: Option<Use>,
         focus: statusbar::BarFocus,
         wall: SystemTime,
     ) -> statusbar::Snapshot {
         self.state()
-            .status_bar(target, last_usage, hardware, focus, wall)
+            .status_bar(target, heard, hardware, focus, wall)
     }
 
     #[must_use]
-    pub fn focused_subscription_usage(
-        &self,
-        target: &RightTarget,
-        wall: SystemTime,
-    ) -> Option<(agents::Harness, AgentUsage)> {
-        self.state().focused_subscription_usage(target, wall)
+    pub fn live_subscriptions(&self, on: &Machine, wall: SystemTime) -> Vec<Subscription> {
+        self.state().live_subscriptions(on, wall)
     }
 
     pub fn on_header(&self) -> Option<Machine> {
@@ -6072,33 +6069,6 @@ impl SidebarState {
         })
     }
 
-    fn focused_subscription_usage(
-        &self,
-        target: &RightTarget,
-        wall: SystemTime,
-    ) -> Option<(agents::Harness, AgentUsage)> {
-        let RightTarget::Worktree {
-            on,
-            worktree,
-            focused: Some(FocusedView::Terminal { id, key }),
-        } = target
-        else {
-            return None;
-        };
-        let seen = self.seen(on)?;
-        let seated = seen.seated();
-        let terminal = self.find_worktree(on, *worktree).and_then(|(_, wt)| {
-            wt.found()
-                .find(|term| Some(term.key) == *key || term.id == *id)
-        })?;
-        let agent = seated.get(&terminal.key)?;
-        let harness = agents::of(agent)?;
-        let telemetry = agent.parsed_telemetry()?;
-        let usage = telemetry.usage()?.clone();
-        let runs = usage.running(wall).next().is_some();
-        runs.then_some((harness, usage))
-    }
-
     fn find_worktree(
         &self,
         on: &Machine,
@@ -6119,7 +6089,7 @@ impl SidebarState {
     fn status_bar(
         &self,
         target: &RightTarget,
-        last_usage: Option<&(agents::Harness, AgentUsage)>,
+        heard: &subscriptions::Heard,
         hardware: Option<Use>,
         focus: statusbar::BarFocus,
         wall: SystemTime,
@@ -6197,12 +6167,10 @@ impl SidebarState {
             .and_then(|info| info.telemetry.as_ref())
             .and_then(AgentTelemetry::usage)
             .is_some();
-        let harness = view.as_ref().and_then(|info| info.harness);
-        let fallback_usage = if has_own_usage {
-            None
-        } else {
-            self.fallback_subscription_usage(usage_machine, harness, last_usage, wall)
-        };
+        let harness_focused = view.as_ref().and_then(|info| info.harness);
+        let own = harness_focused.filter(|_| has_own_usage);
+        let subscriptions =
+            self.subscriptions_shown(usage_machine, harness_focused, own, heard, wall);
         statusbar::Snapshot {
             focus,
             away,
@@ -6215,62 +6183,74 @@ impl SidebarState {
             worktree,
             view,
             taken_over_flow,
-            fallback_usage,
+            subscriptions,
         }
     }
 
-    fn fallback_subscription_usage(
+    fn subscriptions_shown(
         &self,
         on: &Machine,
         harness_focused: Option<agents::Harness>,
-        last_usage: Option<&(agents::Harness, AgentUsage)>,
+        own: Option<agents::Harness>,
+        heard: &subscriptions::Heard,
         wall: SystemTime,
-    ) -> Option<(agents::Harness, AgentUsage)> {
-        let preferred = harness_focused.or_else(|| last_usage.map(|(harness, _)| *harness));
-        let from_seen = |seen: Seen<'_>| {
-            let mut candidates: Vec<(agents::Harness, u32, AgentUsage)> = seen
+    ) -> Vec<Subscription> {
+        let live = self.live_subscriptions(on, wall);
+        let mut shown: Vec<Subscription> = agents::Harness::ALL
+            .into_iter()
+            .filter(|harness| Some(*harness) != own)
+            .filter_map(|harness| {
+                live.iter()
+                    .find(|subscription| subscription.harness() == harness)
+                    .cloned()
+                    .or_else(|| heard.running(harness, wall))
+            })
+            .collect();
+        shown.sort_by_key(|subscription| Some(subscription.harness()) != harness_focused);
+        assert!(shown.len() <= agents::Harness::ALL.len());
+        shown
+    }
+
+    fn live_subscriptions(&self, on: &Machine, wall: SystemTime) -> Vec<Subscription> {
+        let of_seen = |seen: Seen<'_>| -> Vec<Subscription> {
+            let told: Vec<(agents::Harness, AgentUsage)> = seen
                 .agents
                 .iter()
                 .filter_map(|agent| {
                     let harness = agents::of(agent)?;
-                    if harness_focused.is_some_and(|focused| focused != harness) {
-                        return None;
-                    }
                     let telemetry = agent.parsed_telemetry()?;
-                    let usage = telemetry.usage()?.clone();
-                    let runs = usage.running(wall).next().is_some();
-                    runs.then_some((harness, agent.pid, usage))
+                    Some((harness, telemetry.usage()?.clone()))
                 })
                 .collect();
-            if candidates.is_empty() {
-                return None;
-            }
-            candidates.sort_by_key(|(harness, pid, _)| {
-                let matches_preferred = preferred == Some(*harness);
-                let rank = match harness {
-                    agents::Harness::ClaudeCode => 0u8,
-                    agents::Harness::Antigravity => 1u8,
-                    agents::Harness::Pi => 2u8,
-                    agents::Harness::Codex => 3u8,
-                };
-                (!matches_preferred, rank, std::cmp::Reverse(*pid))
-            });
-            let (harness, _, usage) = candidates.into_iter().next()?;
-            Some((harness, usage))
+            agents::Harness::ALL
+                .into_iter()
+                .filter_map(|harness| {
+                    let usages = told
+                        .iter()
+                        .filter(|(of, _)| *of == harness)
+                        .map(|(_, usage)| usage);
+                    Subscription::of_agents(harness, usages, wall)
+                })
+                .collect()
         };
-        if harness_focused.is_some() {
-            return self.seen(on).and_then(from_seen);
+        let on_machine = self.seen(on).map(of_seen).unwrap_or_default();
+        if *on == Machine::Local {
+            return on_machine;
         }
-        self.seen(on)
-            .and_then(from_seen)
-            .or_else(|| {
-                if *on == Machine::Local {
-                    None
-                } else {
-                    self.seen(&Machine::Local).and_then(from_seen)
-                }
+        let on_local = self.seen(&Machine::Local).map(of_seen).unwrap_or_default();
+        let live: Vec<Subscription> = agents::Harness::ALL
+            .into_iter()
+            .filter_map(|harness| {
+                let of_harness = |subscription: &&Subscription| subscription.harness() == harness;
+                on_machine
+                    .iter()
+                    .find(of_harness)
+                    .or_else(|| on_local.iter().find(of_harness))
+                    .cloned()
             })
-            .or_else(|| last_usage.and_then(|cached| fresh_cached_usage(cached, wall)))
+            .collect();
+        assert!(live.len() <= agents::Harness::ALL.len());
+        live
     }
 
     fn lit_machine(&self) -> Option<Machine> {
@@ -12256,14 +12236,6 @@ fn remote_machine_name(machine: &Machine) -> Option<String> {
         Machine::Local => None,
         Machine::Remote(destination) => Some(destination.to_string()),
     }
-}
-
-fn fresh_cached_usage(
-    (harness, usage): &(agents::Harness, AgentUsage),
-    wall: SystemTime,
-) -> Option<(agents::Harness, AgentUsage)> {
-    let windows: Vec<_> = usage.running(wall).cloned().collect();
-    AgentUsage::new(windows, None).map(|usage| (*harness, usage))
 }
 
 fn build_worktree_status(
@@ -21466,7 +21438,7 @@ mod tests {
                 worktree: target_wt.unwrap(),
                 focused: None,
             },
-            None,
+            &subscriptions::Heard::default(),
             None,
             statusbar::BarFocus::default(),
             test_wall(),
@@ -21540,8 +21512,13 @@ mod tests {
                 key: None,
             }),
         };
-        let snapshot =
-            sidebar.status_bar(&target, None, None, statusbar::BarFocus::default(), wall);
+        let snapshot = sidebar.status_bar(
+            &target,
+            &subscriptions::Heard::default(),
+            None,
+            statusbar::BarFocus::default(),
+            wall,
+        );
 
         let wt = snapshot.worktree.as_ref().unwrap();
         assert_eq!(wt.branch.as_deref(), Some("feat/statusbar"));
@@ -21611,8 +21588,13 @@ mod tests {
                 key: None,
             }),
         };
-        let snapshot =
-            sidebar.status_bar(&target, None, None, statusbar::BarFocus::default(), wall);
+        let snapshot = sidebar.status_bar(
+            &target,
+            &subscriptions::Heard::default(),
+            None,
+            statusbar::BarFocus::default(),
+            wall,
+        );
 
         let view = snapshot.view.as_ref().unwrap();
         let expected_since = SystemTime::UNIX_EPOCH
@@ -21668,8 +21650,13 @@ mod tests {
                 key: None,
             }),
         };
-        let snapshot =
-            sidebar.status_bar(&target, None, None, statusbar::BarFocus::default(), wall);
+        let snapshot = sidebar.status_bar(
+            &target,
+            &subscriptions::Heard::default(),
+            None,
+            statusbar::BarFocus::default(),
+            wall,
+        );
         assert_eq!(
             snapshot.view.as_ref().unwrap().marked,
             Some(statusbar::ViewMarked {
@@ -27351,48 +27338,6 @@ mod tests {
             ctx.worktree_row()
                 .is_some_and(|row| row.place.worktree == older)
         );
-    }
-
-    #[test]
-    fn fresh_cached_usage_drops_expired_windows_and_session_cost() {
-        use lune_protocol::telemetry::{TelemetryText, UsageWindow, UsedPermille};
-
-        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
-        let window = |label: &str, resets_at: Option<SystemTime>| UsageWindow {
-            label: TelemetryText::parse(label).unwrap(),
-            used_permille: UsedPermille::try_new(500).unwrap(),
-            resets_at,
-        };
-        let mixed = AgentUsage::new(
-            vec![
-                window("5h", Some(wall)),
-                window("7d", Some(wall + Duration::from_mins(1))),
-            ],
-            Some(420_000),
-        )
-        .unwrap();
-        let (harness, kept) =
-            fresh_cached_usage(&(agents::Harness::ClaudeCode, mixed), wall).unwrap();
-        assert_eq!(harness, agents::Harness::ClaudeCode);
-        assert_eq!(kept.windows().len(), 1);
-        assert_eq!(kept.windows()[0].label.as_str(), "7d");
-        assert_eq!(kept.session_cost_micro_usd(), None);
-
-        let all_expired = AgentUsage::new(
-            vec![window("5h", Some(wall - Duration::from_secs(1)))],
-            Some(420_000),
-        )
-        .unwrap();
-        assert_eq!(
-            fresh_cached_usage(&(agents::Harness::ClaudeCode, all_expired), wall),
-            None
-        );
-
-        let undated = AgentUsage::new(vec![window("5h", None)], Some(100_000)).unwrap();
-        let (_, undated_kept) =
-            fresh_cached_usage(&(agents::Harness::Antigravity, undated), wall).unwrap();
-        assert_eq!(undated_kept.windows().len(), 1);
-        assert_eq!(undated_kept.session_cost_micro_usd(), None);
     }
 
     #[test]

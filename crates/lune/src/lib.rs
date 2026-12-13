@@ -75,6 +75,7 @@ mod start;
 mod state;
 mod statusbar;
 pub mod step;
+mod subscriptions;
 mod sweep;
 mod talk;
 mod terminate;

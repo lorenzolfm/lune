@@ -8,7 +8,7 @@ use lune_protocol::git::Changed;
 use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
 use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::telemetry::{
-    AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
+    AgentTelemetry, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
 use luned::hardware::Use;
 use ratatui::buffer::Buffer;
@@ -27,6 +27,7 @@ use crate::moonlight;
 use crate::pull::{Link, PageLink};
 use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
+use crate::subscriptions::Subscription;
 use crate::update;
 
 pub const ROWS: u16 = 1;
@@ -299,7 +300,7 @@ pub struct Snapshot {
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
     pub taken_over_flow: Option<FlowInfo>,
-    pub fallback_usage: Option<(agents::Harness, AgentUsage)>,
+    pub subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -404,6 +405,10 @@ impl FitTier {
 
     const fn show_resets(self) -> bool {
         matches!(self, Self::Full)
+    }
+
+    const fn show_more_subscriptions(self) -> bool {
+        (self as u8) <= (Self::NoResets as u8)
     }
 
     const fn show_hardware(self) -> bool {
@@ -737,7 +742,7 @@ fn build(
     if let Some(context) = build_context(snapshot, policy) {
         push_segment(&mut right, context);
     }
-    if let Some(usage) = build_usage(snapshot, policy, wall, &mut cadence) {
+    for usage in build_usage(snapshot, policy, wall, &mut cadence) {
         push_segment(&mut right, usage);
     }
 
@@ -1187,81 +1192,94 @@ fn build_usage(
     policy: FitPolicy,
     wall: SystemTime,
     cadence: &mut Cadence,
-) -> Option<Vec<Span<'static>>> {
-    if !policy.tier().show_usage() {
-        return None;
+) -> Vec<Vec<Span<'static>>> {
+    let tier = policy.tier();
+    if !tier.show_usage() {
+        return Vec::new();
     }
+    let mut segments = Vec::with_capacity(1 + snapshot.subscriptions.len());
     if let Some(usage) = snapshot
         .view
         .as_ref()
         .and_then(|view| view.telemetry.as_ref())
         .and_then(AgentTelemetry::usage)
     {
-        return render_usage(usage, None, policy.tier().show_resets(), wall, cadence);
+        let own = if usage.has_windows() {
+            render_windows(None, usage.running(wall), tier.show_resets(), wall, cadence)
+        } else {
+            usage.session_cost_micro_usd().map(|micro_usd| {
+                vec![Span::styled(
+                    format_cost(micro_usd),
+                    Style::new().fg(moonlight::PEACH),
+                )]
+            })
+        };
+        segments.extend(own);
     }
-    let (harness, usage) = snapshot.fallback_usage.as_ref()?;
-    render_usage(
-        usage,
-        Some(*harness),
-        policy.tier().show_resets(),
-        wall,
-        cadence,
-    )
+    for subscription in &snapshot.subscriptions {
+        if !segments.is_empty() && !tier.show_more_subscriptions() {
+            break;
+        }
+        segments.extend(render_windows(
+            Some(subscription.harness()),
+            subscription.windows().iter(),
+            tier.show_resets(),
+            wall,
+            cadence,
+        ));
+    }
+    assert!(segments.len() <= 1 + snapshot.subscriptions.len());
+    segments
 }
 
-fn render_usage(
-    usage: &AgentUsage,
-    fallback_harness: Option<agents::Harness>,
+fn render_windows<'a>(
+    harness: Option<agents::Harness>,
+    windows: impl Iterator<Item = &'a UsageWindow>,
     show_resets: bool,
     wall: SystemTime,
     cadence: &mut Cadence,
 ) -> Option<Vec<Span<'static>>> {
-    if usage.has_windows() {
-        let running: Vec<&UsageWindow> = usage.running(wall).collect();
-        if running.is_empty() {
-            return None;
-        }
-        let mut spans = Vec::new();
-        if let Some(harness) = fallback_harness {
-            spans.push(Span::styled(
-                icons::harness(harness),
-                Style::new().fg(moonlight::MUTE),
-            ));
-            spans.push(Span::raw(" "));
-        }
-        for (index, window) in running.into_iter().enumerate() {
-            if index > 0 {
-                spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
-            }
-            spans.push(Span::styled(
-                window.label.as_str().to_owned(),
-                Style::new().fg(moonlight::MUTE),
-            ));
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(
-                format_percent(window.used_permille, false),
-                pressure_style(window.used_permille),
-            ));
-            let Some(resets_at) = window.resets_at else {
-                continue;
-            };
-            assert!(resets_at > wall);
-            match format_countdown(resets_at, wall).filter(|_| show_resets) {
-                Some((countdown, next_tick)) => {
-                    cadence.clock_at(next_tick, wall);
-                    spans.push(Span::raw(" "));
-                    spans.push(Span::styled(countdown, Style::new().fg(moonlight::MUTE)));
-                }
-                None => cadence.clock_at(resets_at, wall),
-            }
-        }
-        return Some(spans);
+    let running: Vec<&UsageWindow> = windows
+        .filter(|window| window.resets_at.is_none_or(|at| at > wall))
+        .collect();
+    if running.is_empty() {
+        return None;
     }
-    let micro_usd = usage.session_cost_micro_usd()?;
-    Some(vec![Span::styled(
-        format_cost(micro_usd),
-        Style::new().fg(moonlight::PEACH),
-    )])
+    let mut spans = Vec::new();
+    if let Some(harness) = harness {
+        spans.push(Span::styled(
+            icons::harness(harness),
+            Style::new().fg(moonlight::MUTE),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    for (index, window) in running.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
+        }
+        spans.push(Span::styled(
+            window.label.as_str().to_owned(),
+            Style::new().fg(moonlight::MUTE),
+        ));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format_percent(window.used_permille, false),
+            pressure_style(window.used_permille),
+        ));
+        let Some(resets_at) = window.resets_at else {
+            continue;
+        };
+        assert!(resets_at > wall);
+        match format_countdown(resets_at, wall).filter(|_| show_resets) {
+            Some((countdown, next_tick)) => {
+                cadence.clock_at(next_tick, wall);
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(countdown, Style::new().fg(moonlight::MUTE)));
+            }
+            None => cadence.clock_at(resets_at, wall),
+        }
+    }
+    Some(spans)
 }
 
 #[must_use]
@@ -1430,6 +1448,8 @@ fn cut(text: &str, room: usize) -> String {
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use lune_protocol::telemetry::AgentUsage;
+
     use super::*;
     use crate::clock::Moment;
 
@@ -1520,7 +1540,7 @@ mod tests {
                 telemetry: Some(telemetry),
             }),
             taken_over_flow: None,
-            fallback_usage: None,
+            subscriptions: Vec::new(),
         }
     }
 
@@ -1803,7 +1823,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_sidebar_shows_static_tallies_and_shell_shows_fallback_usage() {
+    fn collapsed_sidebar_shows_static_tallies_and_shell_shows_a_subscription_s_usage() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let fallback = AgentUsage::new(
             vec![UsageWindow {
@@ -1850,7 +1870,11 @@ mod tests {
                 telemetry: None,
             }),
             taken_over_flow: None,
-            fallback_usage: Some((agents::Harness::ClaudeCode, fallback)),
+            subscriptions: Vec::from_iter(Subscription::of_agents(
+                agents::Harness::ClaudeCode,
+                [&fallback],
+                wall,
+            )),
         };
         let area = Rect::new(0, 0, 120, 1);
         let mut buffer = Buffer::empty(area);
@@ -1870,6 +1894,104 @@ mod tests {
             "{rendered}"
         );
         assert!(!cadence.spinning());
+    }
+
+    #[test]
+    fn every_subscription_in_use_shows_after_the_agent_s_own_and_sheds_first() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = full_snapshot(wall);
+        let codex = AgentUsage::new(
+            vec![
+                UsageWindow {
+                    label: text("5h"),
+                    used_permille: UsedPermille::try_new(120).unwrap(),
+                    resets_at: Some(wall + Duration::from_mins(200)),
+                },
+                UsageWindow {
+                    label: text("7d"),
+                    used_permille: UsedPermille::try_new(40).unwrap(),
+                    resets_at: Some(wall + Duration::from_hours(120)),
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let agy = AgentUsage::new(
+            vec![UsageWindow {
+                label: text("5h"),
+                used_permille: UsedPermille::try_new(900).unwrap(),
+                resets_at: None,
+            }],
+            None,
+        )
+        .unwrap();
+        snapshot.subscriptions = [
+            (agents::Harness::Antigravity, &agy),
+            (agents::Harness::Codex, &codex),
+        ]
+        .into_iter()
+        .filter_map(|(harness, usage)| Subscription::of_agents(harness, [usage], wall))
+        .collect();
+        let drawn = |snapshot: &Snapshot, width: u16| {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            let (_, cadence) = draw(&mut buffer, area, snapshot, SpinnerFrame::REST, wall);
+            (row_text(&buffer, area), cadence)
+        };
+        let agy_icon = icons::harness(agents::Harness::Antigravity);
+        let codex_icon = icons::harness(agents::Harness::Codex);
+
+        let (row, cadence) = drawn(&snapshot, 220);
+        assert!(
+            row.contains(&format!(
+                "5h 35% 2h10m · 7d 82% 2d4h › {agy_icon} 5h 90% › {codex_icon} 5h 12% 3h20m · 7d 4% 5d"
+            )),
+            "{row}"
+        );
+        let now = Moment {
+            steady: std::time::Instant::now(),
+            system: wall,
+        };
+        assert_eq!(cadence.wait(now, now), Some(Duration::from_mins(1)));
+
+        let full = |snapshot: &Snapshot| {
+            let full = build(
+                snapshot,
+                FitPolicy::Tier(FitTier::Full),
+                SpinnerFrame::REST,
+                wall,
+            );
+            u16::try_from(full.needed_width()).unwrap()
+        };
+        let (row, _) = drawn(&snapshot, full(&snapshot) + 1);
+        assert!(
+            row.contains(&format!(
+                "7d 82% › {agy_icon} 5h 90% › {codex_icon} 5h 12% · 7d 4%"
+            )),
+            "the countdowns go first: {row}"
+        );
+
+        let right_at = |snapshot: &Snapshot, tier| -> String {
+            let built = build(snapshot, FitPolicy::Tier(tier), SpinnerFrame::REST, wall);
+            built
+                .right
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+        let right = right_at(&snapshot, FitTier::NoHardware);
+        assert!(right.ends_with("1.9%/1M › 5h 35% · 7d 82%"), "{right}");
+
+        snapshot.view.as_mut().unwrap().telemetry = None;
+        let right = right_at(&snapshot, FitTier::NoHardware);
+        assert_eq!(
+            right,
+            format!("{agy_icon} 5h 90%"),
+            "a bar with room for one shows only the first"
+        );
+        let right = right_at(&snapshot, FitTier::NoModel);
+        assert_eq!(right, format!("{agy_icon} 5h 90%"));
+        assert_eq!(right_at(&snapshot, FitTier::ContextOnly), "");
     }
 
     #[test]

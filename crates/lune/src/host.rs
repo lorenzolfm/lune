@@ -35,7 +35,6 @@ use lune_domain::rows;
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{GitHubPullPage, IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
-use lune_protocol::telemetry::AgentUsage;
 use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
 use luned::asks::Marked;
@@ -123,6 +122,7 @@ use crate::speech::{self, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
+use crate::subscriptions;
 use crate::talk;
 use crate::toasts;
 use crate::update;
@@ -2696,7 +2696,7 @@ pub struct App {
     drawn: Drawn,
     drawn_aloud: Spots<aloud::Button>,
     drawn_bar_links: Spots<pull::PageLink>,
-    last_usage: Option<(agents::Harness, AgentUsage)>,
+    heard_subscriptions: subscriptions::Heard,
     hardware: hardware::Poll,
     updates: update::Updates,
     restart: Option<update::Restart>,
@@ -4824,7 +4824,7 @@ impl App {
             drawn: Drawn::Nothing,
             drawn_aloud: Spots::default(),
             drawn_bar_links: Spots::default(),
-            last_usage: None,
+            heard_subscriptions: subscriptions::Heard::default(),
             hardware: hardware::Poll::default(),
             updates: update::Updates::default(),
             restart: None,
@@ -6822,9 +6822,8 @@ impl App {
 
     fn record_usage(&mut self, wall: SystemTime) {
         let target = self.right_target();
-        if let Some(usage) = self.sidebar.focused_subscription_usage(&target, wall) {
-            self.last_usage = Some(usage);
-        }
+        let live = self.sidebar.live_subscriptions(target.machine(), wall);
+        self.heard_subscriptions.hear(live);
     }
 
     fn mode(&self) -> statusbar::Mode {
@@ -6999,7 +6998,7 @@ impl App {
         };
         let mut snapshot = self.sidebar.status_bar(
             &target,
-            self.last_usage.as_ref(),
+            &self.heard_subscriptions,
             self.hardware.used(target.machine()),
             focus,
             wall,
@@ -16973,8 +16972,23 @@ mod tests {
         );
     }
 
+    fn subscriptions_shown(snapshot: &statusbar::Snapshot) -> Vec<(agents::Harness, Vec<String>)> {
+        snapshot
+            .subscriptions
+            .iter()
+            .map(|subscription| {
+                let labels = subscription
+                    .windows()
+                    .iter()
+                    .map(|window| window.label.as_str().to_owned())
+                    .collect();
+                (subscription.harness(), labels)
+            })
+            .collect()
+    }
+
     #[test]
-    fn status_bar_shows_an_agent_only_the_limits_of_its_own_harness() {
+    fn status_bar_shows_an_agent_its_own_harness_first_and_never_another_s_as_its_own() {
         use luned::api::{self, Harness};
 
         let (mut app, _inbox, _state) = test_app(160, 12);
@@ -16995,7 +17009,7 @@ mod tests {
             }),
             ..api::AgentTelemetry::default()
         };
-        let make_host = |sibling: bool| {
+        let make_host = |sibling: bool, own: bool| {
             let mut host = busy_host(3, "Work on status bar");
             let made_at = Some(prost_types::Timestamp::default());
             let mut focused = host.agents[0].clone();
@@ -17003,7 +17017,11 @@ mod tests {
             focused.terminal = Some(api::TerminalKey { id: 1, made_at });
             focused.telemetry = Some(api::AgentTelemetry {
                 model: Some("Fable 5.2".to_owned()),
-                ..api::AgentTelemetry::default()
+                ..if own {
+                    windowed("7d", 640)
+                } else {
+                    api::AgentTelemetry::default()
+                }
             });
             let mut other = host.agents[0].clone();
             other.pid = 2;
@@ -17027,58 +17045,65 @@ mod tests {
             id: ViewId::of(1).unwrap(),
             key: None,
         });
-        let labels = |snapshot: &statusbar::Snapshot| {
-            let (harness, usage) = snapshot.fallback_usage.as_ref()?;
-            let labels: Vec<String> = usage
-                .windows()
-                .iter()
-                .map(|window| window.label.as_str().to_owned())
-                .collect();
-            Some((*harness, labels))
-        };
-
-        app.handle_at(Event::Daemon(Ok(make_host(true))), at(Duration::ZERO));
-        let wall = at(Duration::ZERO).system;
-        let bar =
+        let heard = subscriptions::Heard::default();
+        let bar_on = |app: &App, target: &RightTarget, wall| {
             app.sidebar
-                .status_bar(&on_agent, None, None, statusbar::BarFocus::default(), wall);
+                .status_bar(target, &heard, None, statusbar::BarFocus::default(), wall)
+        };
+        let claude = || (agents::Harness::ClaudeCode, vec!["7d".to_owned()]);
+        let agy = || (agents::Harness::Antigravity, vec!["5h".to_owned()]);
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(true, false))),
+            at(Duration::ZERO),
+        );
+        let wall = at(Duration::ZERO).system;
+        let bar = bar_on(&app, &on_agent, wall);
         let view = bar.view.as_ref().unwrap();
         assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
         let model = view.telemetry.as_ref().unwrap().model().unwrap();
         assert_eq!(model.as_str(), "Fable 5.2");
         assert_eq!(
-            labels(&bar),
-            Some((agents::Harness::ClaudeCode, vec!["7d".to_owned()]))
+            subscriptions_shown(&bar),
+            [claude(), agy()],
+            "the agent's account comes first, the others after it"
         );
 
         let later = Duration::from_secs(1);
-        app.handle_at(Event::Daemon(Ok(make_host(false))), at(later));
+        app.handle_at(Event::Daemon(Ok(make_host(false, false))), at(later));
         let wall = at(later).system;
-        let bar =
-            app.sidebar
-                .status_bar(&on_agent, None, None, statusbar::BarFocus::default(), wall);
+        let bar = bar_on(&app, &on_agent, wall);
         assert!(bar.view.is_some());
         assert_eq!(
-            labels(&bar),
-            None,
-            "another harness's limits are not this agent's"
+            subscriptions_shown(&bar),
+            [agy()],
+            "another harness's limits show under its own name, not this agent's"
         );
         let on_welcome = on_view(viewed::FocusedView::Welcome);
-        let bar = app.sidebar.status_bar(
-            &on_welcome,
-            None,
-            None,
-            statusbar::BarFocus::default(),
-            wall,
+        assert_eq!(
+            subscriptions_shown(&bar_on(&app, &on_welcome, wall)),
+            [agy()]
+        );
+
+        let latest = Duration::from_secs(2);
+        app.handle_at(Event::Daemon(Ok(make_host(true, true))), at(latest));
+        let wall = at(latest).system;
+        let bar = bar_on(&app, &on_agent, wall);
+        let own = bar.view.as_ref().unwrap().telemetry.as_ref().unwrap();
+        assert_eq!(own.usage().unwrap().windows()[0].label.as_str(), "7d");
+        assert_eq!(
+            subscriptions_shown(&bar),
+            [agy()],
+            "the agent's own limits are not shown twice"
         );
         assert_eq!(
-            labels(&bar),
-            Some((agents::Harness::Antigravity, vec!["5h".to_owned()]))
+            subscriptions_shown(&bar_on(&app, &on_welcome, wall)),
+            [claude(), agy()]
         );
     }
 
     #[test]
-    fn status_bar_falls_back_past_a_harness_whose_windows_have_all_reset() {
+    fn status_bar_shows_a_subscription_past_a_harness_whose_windows_have_all_reset() {
         use luned::api::{self, Harness};
 
         let (mut app, _inbox, _state) = test_app(160, 12);
@@ -17116,33 +17141,128 @@ mod tests {
         };
         let bar = app.sidebar.status_bar(
             &on_welcome,
-            None,
+            &subscriptions::Heard::default(),
             None,
             statusbar::BarFocus::default(),
             wall,
         );
-        let (harness, usage) = bar.fallback_usage.as_ref().unwrap();
-        assert_eq!(*harness, agents::Harness::Antigravity);
-        assert_eq!(usage.windows()[0].label.as_str(), "5h");
+        assert_eq!(
+            subscriptions_shown(&bar),
+            [(agents::Harness::Antigravity, vec!["5h".to_owned()])]
+        );
 
-        let on_reset = RightTarget::Worktree {
-            on: Machine::Local,
-            worktree: WorktreeId::of(100).unwrap(),
-            focused: Some(viewed::FocusedView::Terminal {
-                id: ViewId::of(3).unwrap(),
-                key: None,
-            }),
+        let harnesses = |wall| -> Vec<agents::Harness> {
+            app.sidebar
+                .live_subscriptions(&Machine::Local, wall)
+                .iter()
+                .map(subscriptions::Subscription::harness)
+                .collect()
         };
         let before = wall - Duration::from_secs(1);
-        assert!(
-            app.sidebar
-                .focused_subscription_usage(&on_reset, before)
-                .is_some()
+        assert_eq!(
+            harnesses(before),
+            [agents::Harness::ClaudeCode, agents::Harness::Antigravity]
         );
         assert_eq!(
-            app.sidebar.focused_subscription_usage(&on_reset, wall),
-            None,
-            "a usage whose windows have all reset is not the last one seen"
+            harnesses(wall),
+            [agents::Harness::Antigravity],
+            "a usage whose windows have all reset is not heard"
+        );
+    }
+
+    #[test]
+    fn status_bar_on_another_machine_shows_this_one_s_harnesses_it_does_not_run() {
+        use luned::api::{self, Harness};
+
+        let (mut app, _inbox, _state) = test_app(160, 12);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007),
+        };
+        let wall = now.system;
+        let windowed = |label: &str, used_permille| api::AgentTelemetry {
+            usage: Some(api::AgentUsage {
+                windows: vec![api::UsageWindow {
+                    label: label.to_owned(),
+                    used_permille,
+                    resets_at: Some((wall + Duration::from_mins(90)).into()),
+                }],
+                session_cost_micro_usd: None,
+            }),
+            ..api::AgentTelemetry::default()
+        };
+        let mut host = busy_host(1, "Work on status bar");
+        let mut far_agent = host.agents[0].clone();
+        far_agent.harness = Some(Harness::Codex.into());
+        far_agent.telemetry = Some(windowed("5h", 120));
+        let far = api::remote::Host {
+            agents: vec![far_agent],
+            ..api::remote::Host::default()
+        };
+        host.agents[0].telemetry = Some(windowed("7d", 640));
+        host.remotes.push(api::Remote {
+            destination: "box.example".to_owned(),
+            reached: Some(api::remote::Reached::Host(far)),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        let remote = Machine::Remote("box.example".parse().unwrap());
+        let shown: Vec<(agents::Harness, u16)> = app
+            .sidebar
+            .live_subscriptions(&remote, wall)
+            .iter()
+            .map(|subscription| {
+                let window = &subscription.windows()[0];
+                (subscription.harness(), window.used_permille.get())
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (agents::Harness::ClaudeCode, 640),
+                (agents::Harness::Codex, 120)
+            ],
+            "this machine's Claude is live, not frozen at what was last heard"
+        );
+    }
+
+    #[test]
+    fn status_bar_keeps_a_subscription_heard_once_its_agents_have_gone() {
+        use luned::api;
+
+        let (mut app, _inbox, _state) = test_app(160, 12);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let at = |offset| Moment {
+            steady: start + offset,
+            system: system + offset,
+        };
+        let resets_at = system + Duration::from_mins(90);
+        let mut host = busy_host(1, "Work on status bar");
+        host.agents[0].harness = Some(api::Harness::Codex.into());
+        host.agents[0].telemetry = Some(api::AgentTelemetry {
+            usage: Some(api::AgentUsage {
+                windows: vec![api::UsageWindow {
+                    label: "5h".to_owned(),
+                    used_permille: 120,
+                    resets_at: Some(resets_at.into()),
+                }],
+                session_cost_micro_usd: Some(9_000),
+            }),
+            ..api::AgentTelemetry::default()
+        });
+        app.handle_at(Event::Daemon(Ok(host)), at(Duration::ZERO));
+        let mut gone = busy_host(1, "Work on status bar");
+        gone.agents.clear();
+        app.handle_at(Event::Daemon(Ok(gone)), at(Duration::from_secs(1)));
+
+        let codex = (agents::Harness::Codex, vec!["5h".to_owned()]);
+        let shown = |offset| subscriptions_shown(&app.status_bar_snapshot(at(offset).system));
+        assert_eq!(shown(Duration::from_secs(1)), [codex]);
+        assert_eq!(
+            shown(Duration::from_mins(90)),
+            [],
+            "what was heard goes once its windows reset"
         );
     }
 
@@ -19106,7 +19226,7 @@ mod tests {
         );
         let status = app.sidebar.status_bar(
             &RightTarget::None,
-            None,
+            &subscriptions::Heard::default(),
             None,
             statusbar::BarFocus::View {
                 mode: statusbar::Mode::Normal,
