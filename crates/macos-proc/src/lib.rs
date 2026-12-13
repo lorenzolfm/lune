@@ -33,6 +33,7 @@ impl std::error::Error for BsdInfoError {
 }
 
 pub fn bsd_info(pid: libc::pid_t) -> Result<Option<libc::proc_bsdinfo>, BsdInfoError> {
+    assert!(pid >= 0, "bsd_info asked for pid {pid}");
     let expected = size_of::<libc::proc_bsdinfo>();
     let size = libc::c_int::try_from(expected).expect("proc_bsdinfo fits a c_int");
     #[expect(
@@ -73,12 +74,11 @@ pub fn bsd_info(pid: libc::pid_t) -> Result<Option<libc::proc_bsdinfo>, BsdInfoE
 }
 
 #[must_use]
-pub fn child_pids(pid: libc::pid_t, max: usize) -> Vec<libc::pid_t> {
-    if max == 0 {
-        return Vec::new();
-    }
-    let mut pids: Vec<libc::pid_t> = vec![0; max];
-    let bytes = max
+pub fn child_pids(pid: libc::pid_t, count_max: usize) -> Vec<libc::pid_t> {
+    assert!(pid >= 0, "child_pids asked for pid {pid}");
+    assert!(count_max > 0, "child_pids has no room for a child");
+    let mut pids: Vec<libc::pid_t> = vec![0; count_max];
+    let bytes = count_max
         .checked_mul(size_of::<libc::pid_t>())
         .and_then(|n| libc::c_int::try_from(n).ok())
         .expect("child_pids buffer fits a c_int");
@@ -91,7 +91,10 @@ pub fn child_pids(pid: libc::pid_t, max: usize) -> Vec<libc::pid_t> {
     let Ok(count) = usize::try_from(count) else {
         return Vec::new();
     };
-    assert!(count <= max, "proc_listchildpids returned {count} > {max}");
+    assert!(
+        count <= count_max,
+        "proc_listchildpids returned {count} > {count_max}"
+    );
     pids.truncate(count);
     pids
 }
@@ -122,7 +125,9 @@ impl std::error::Error for ProcargsError {
     }
 }
 
-pub fn procargs(pid: libc::pid_t, max_bytes: usize) -> Result<Vec<u8>, ProcargsError> {
+pub fn procargs(pid: libc::pid_t, bytes_max: usize) -> Result<Vec<u8>, ProcargsError> {
+    assert!(pid >= 0, "procargs asked for pid {pid}");
+    assert!(bytes_max > 0, "procargs has no room for arguments");
     let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let name_count = libc::c_uint::try_from(name.len()).expect("three names fit a c_uint");
     let mut size: libc::size_t = 0;
@@ -144,10 +149,10 @@ pub fn procargs(pid: libc::pid_t, max_bytes: usize) -> Result<Vec<u8>, ProcargsE
     if sized != 0 {
         return Err(ProcargsError::Io(io::Error::last_os_error()));
     }
-    if size > max_bytes {
+    if size > bytes_max {
         return Err(ProcargsError::TooLarge {
             size,
-            limit: max_bytes,
+            limit: bytes_max,
         });
     }
     if size == 0 {
@@ -199,8 +204,14 @@ pub fn pid_exe(pid: u32) -> Option<String> {
     String::from_utf8(buf[..written].to_vec()).ok()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VnodePaths {
+    pub cwd: String,
+    pub root: String,
+}
+
 #[must_use]
-pub fn vnode_paths(pid: u32) -> Option<(String, String)> {
+pub fn vnode_paths(pid: u32) -> Option<VnodePaths> {
     let native = libc::c_int::try_from(pid).ok()?;
     let size = libc::c_int::try_from(size_of::<libc::proc_vnodepathinfo>())
         .expect("vnodepathinfo is small");
@@ -219,7 +230,7 @@ pub fn vnode_paths(pid: u32) -> Option<(String, String)> {
     }
     let cwd = c_char_array_to_string(info.pvi_cdir.vip_path.as_flattened());
     let root = c_char_array_to_string(info.pvi_rdir.vip_path.as_flattened());
-    Some((cwd, root))
+    Some(VnodePaths { cwd, root })
 }
 
 #[must_use]
@@ -227,13 +238,13 @@ pub fn same_root(pid: u32, root_pid: u32) -> bool {
     if pid == root_pid {
         return true;
     }
-    let Some((_, a_root)) = vnode_paths(pid) else {
+    let Some(source) = vnode_paths(pid) else {
         return false;
     };
-    let Some((_, b_root)) = vnode_paths(root_pid) else {
+    let Some(target) = vnode_paths(root_pid) else {
         return false;
     };
-    a_root == b_root
+    source.root == target.root
 }
 
 #[must_use]
@@ -276,7 +287,23 @@ mod tests {
         assert!(pid_exe(pid).is_some());
         assert!(vnode_paths(pid).is_some());
         assert!(same_root(pid, pid));
-        assert_eq!(child_pids(signed, 0), Vec::<libc::pid_t>::new());
         assert!(procargs(signed, 256 * 1024).is_ok());
+    }
+
+    #[test]
+    fn child_pids_lists_a_spawned_child() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep spawns");
+        let parent = libc::pid_t::try_from(std::process::id()).expect("pid fits pid_t");
+        let spawned = libc::pid_t::try_from(child.id()).expect("child pid fits pid_t");
+        let listed = child_pids(parent, 4096);
+        child.kill().expect("sleep is killed");
+        child.wait().expect("sleep is reaped");
+        assert!(
+            listed.contains(&spawned),
+            "child_pids({parent}) = {listed:?} leaves out {spawned}"
+        );
     }
 }

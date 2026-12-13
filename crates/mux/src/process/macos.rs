@@ -59,7 +59,7 @@ pub fn owner_info(pid: u32) -> Option<OwnerInfo> {
     let terminal_device = (info.e_tdev != NO_DEVICE).then(|| u64::from(info.e_tdev));
     let exe = lune_macos_proc::pid_exe(pid);
     let cwd = lune_macos_proc::vnode_paths(pid)
-        .map(|(cwd, _)| cwd)
+        .map(|paths| paths.cwd)
         .filter(|cwd| !cwd.is_empty());
     Some(OwnerInfo {
         pid: info.pbi_pid,
