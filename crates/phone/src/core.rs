@@ -340,25 +340,70 @@ pub fn tailnet_name(named: &str) -> Result<String, Unanswered> {
 
 fn tailnet_uri(named: &str) -> Result<(String, Uri), Unanswered> {
     let host = named.trim();
-    let unnamed = || Unanswered::refused(format!("{host:?} names no machine"));
-    let odd = |char: char| char.is_whitespace() || "/@?#".contains(char);
-    if host.is_empty() || host.contains(odd) {
-        return Err(unnamed());
+    if host.is_empty() {
+        return Err(Unanswered::refused("Enter a machine name or IP address."));
     }
+    if host.contains("://") {
+        return Err(Unanswered::refused(
+            "Enter only the machine name or IP address, without a URL scheme like http://.",
+        ));
+    }
+    if host.contains(char::is_whitespace) {
+        return Err(Unanswered::refused("Machine names cannot contain spaces."));
+    }
+    if host.contains('@') {
+        return Err(Unanswered::refused(
+            "Enter only the machine name or IP address, without a username.",
+        ));
+    }
+    if host.contains(['/', '?', '#']) {
+        return Err(Unanswered::refused(
+            "Enter only the machine name or IP address, without a path or query.",
+        ));
+    }
+    let port_hint = || {
+        Unanswered::refused(format!(
+            "Enter only the machine name or IP address without a port — Lune adds port {} automatically.",
+            lune_protocol::TAILNET_PORT
+        ))
+    };
+    let bracket_hint = || {
+        Unanswered::refused(
+            "Use brackets only around a valid IPv6 address, such as [fd7a:115c:a1e0::1].",
+        )
+    };
     let address = |text: &str| text.parse::<Ipv6Addr>().is_ok();
     let authority = match host.strip_prefix('[') {
         Some(rest) => match rest.strip_suffix(']') {
             Some(inner) if address(inner) => host.to_owned(),
-            Some(_) | None => return Err(unnamed()),
+            None if rest.contains("]:") => return Err(port_hint()),
+            Some(_) | None => return Err(bracket_hint()),
         },
+        None if host.contains(']') => return Err(bracket_hint()),
         None if !host.contains(':') => host.to_owned(),
         None if address(host) => format!("[{host}]"),
-        None => return Err(unnamed()),
+        None => {
+            let looks_like_port = match host.rsplit_once(':') {
+                Some((head, tail)) => {
+                    !head.contains(':')
+                        && (tail.is_empty() || tail.chars().all(|c| c.is_ascii_digit()))
+                }
+                None => false,
+            };
+            if looks_like_port {
+                return Err(port_hint());
+            }
+            return Err(Unanswered::refused(
+                "Enter a valid machine name or IPv6 address.",
+            ));
+        }
     };
     let uri = format!("http://{authority}:{}", lune_protocol::TAILNET_PORT);
-    let uri = uri
-        .parse::<Uri>()
-        .map_err(|error| Unanswered::refused(format!("{host:?}: {error}")))?;
+    let uri = uri.parse::<Uri>().map_err(|error| {
+        Unanswered::refused(format!(
+            "Enter a valid machine name or IP address without invalid characters ({error})."
+        ))
+    })?;
     Ok((host.to_owned(), uri))
 }
 
@@ -1476,9 +1521,12 @@ mod tests {
         );
         let odd = [
             "",
+            "http://desktop",
+            "https://desktop:7473",
             "me@desktop",
             "desktop/x",
             "two words",
+            "desktop:50051",
             "desktop:7473",
             "[desktop]",
             "[fd7a::1",
@@ -1495,6 +1543,48 @@ mod tests {
                 "a name the core cannot reach is no name: {odd:?}"
             );
         }
+        assert!(
+            tailnet_name("http://desktop")
+                .unwrap_err()
+                .why()
+                .contains("URL scheme")
+        );
+        assert!(
+            tailnet_name("desktop:50051")
+                .unwrap_err()
+                .why()
+                .contains("without a port")
+        );
+        assert!(
+            tailnet_name("[fd7a::1]:7473")
+                .unwrap_err()
+                .why()
+                .contains("without a port")
+        );
+        assert!(
+            tailnet_name("two words")
+                .unwrap_err()
+                .why()
+                .contains("spaces")
+        );
+        assert!(
+            tailnet_name("me@desktop")
+                .unwrap_err()
+                .why()
+                .contains("username")
+        );
+        assert!(
+            tailnet_name("desktop/x")
+                .unwrap_err()
+                .why()
+                .contains("path or query")
+        );
+        assert!(
+            tailnet_name("[desktop]")
+                .unwrap_err()
+                .why()
+                .contains("IPv6")
+        );
         assert_eq!(
             tailnet_name(" desktop\n"),
             Ok("desktop".to_owned()),

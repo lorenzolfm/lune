@@ -43,7 +43,7 @@ struct MachineView: View {
                 Text("Add a machine")
             } footer: {
                 Text(
-                    "The tailnet name of a machine whose luned the phone watches. Each machine lets the phone in through its own devices file."
+                    "Enter a Tailscale hostname or IP address, such as desktop, desktop.tailnet.ts.net, 100.101.2.3, or fd7a:115c:a1e0::1. Leave out http:// and port numbers — Lune adds the port automatically. Each machine lets the phone in through its own devices file."
                 )
             }
         }
@@ -69,6 +69,7 @@ struct MachineView: View {
 
 struct ReachWords: View {
     let reached: Reached
+    @State private var showingDetails = false
 
     var body: some View {
         switch reached {
@@ -77,12 +78,24 @@ struct ReachWords: View {
         case .reaching:
             Text("Reaching…").foregroundStyle(Palette.mute)
         case .unreached(let why, let since):
-            VStack(alignment: .leading, spacing: 2) {
+            let explained = explain(why: why)
+            VStack(alignment: .leading, spacing: 4) {
                 if let since {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                Text(why).foregroundStyle(Palette.red)
+                Text(explained.summary).foregroundStyle(Palette.red)
+                if let detail = explained.detail {
+                    DisclosureGroup("Technical details", isExpanded: $showingDetails) {
+                        Text(detail)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(Palette.mute)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                }
             }
         }
     }

@@ -15,24 +15,33 @@ struct LuneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                Tab("Inbox", systemImage: "tray") {
-                    InboxView()
-                }
-                .badge(luned.model?.inbox.filter(\.waits).count ?? 0)
-                Tab("Tree", systemImage: "list.bullet.indent") {
-                    TreeView()
-                }
-                Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
+            Group {
+                if luned.hosts.isEmpty {
                     NavigationStack {
-                        AskView(
-                            place: AskPlace(machine: nil, target: .talk, title: "Ask"), opening: nil
-                        )
-                        .id(luned.hosts.first)
+                        MachineView()
+                    }
+                } else {
+                    TabView {
+                        Tab("Inbox", systemImage: "tray") {
+                            InboxView()
+                        }
+                        .badge(luned.model?.inbox.filter(\.waits).count ?? 0)
+                        Tab("Tree", systemImage: "list.bullet.indent") {
+                            TreeView()
+                        }
+                        Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
+                            NavigationStack {
+                                AskView(
+                                    place: AskPlace(machine: nil, target: .talk, title: "Ask"), opening: nil
+                                )
+                                .id(luned.hosts.first)
+                            }
+                        }
                     }
                 }
             }
             .environment(luned)
+            .preferredColorScheme(.dark)
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
         }

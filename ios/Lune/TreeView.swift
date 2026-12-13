@@ -4,6 +4,7 @@ import SwiftUI
 struct TreeView: View {
     @Environment(Luned.self) private var luned
     @State private var failed: String?
+    @State private var naming = false
 
     var body: some View {
         NavigationStack {
@@ -15,9 +16,14 @@ struct TreeView: View {
                         }
                     }
                 } else {
-                    ContentUnavailableView(
-                        "No tree yet", systemImage: "folder",
-                        description: Text("The phone watches no machine yet"))
+                    ContentUnavailableView {
+                        Label("No tree yet", systemImage: "folder")
+                    } description: {
+                        Text("The phone watches no machine yet")
+                    } actions: {
+                        Button("Add machine") { naming = true }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
             }
             .moonlit()
@@ -29,6 +35,16 @@ struct TreeView: View {
                 Button("OK") {}
             } message: { why in
                 Text(why)
+            }
+            .sheet(isPresented: $naming) {
+                NavigationStack {
+                    MachineView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { naming = false }
+                            }
+                        }
+                }
             }
         }
     }

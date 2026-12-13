@@ -56,6 +56,86 @@ fn says(why: &str, told: &str) -> bool {
     told.is_empty() || format!(": {why}: ").contains(&format!(": {told}: "))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Explained {
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn explain(why: &str) -> Explained {
+    match why.split_once('\n') {
+        Some((summary, detail)) if !summary.is_empty() && !detail.is_empty() => Explained {
+            summary: summary.to_owned(),
+            detail: Some(detail.to_owned()),
+        },
+        _ => Explained {
+            summary: why.to_owned(),
+            detail: None,
+        },
+    }
+}
+
+fn plain_summary(code: Code, raw: &str) -> Option<&'static str> {
+    if code == Code::Unauthenticated {
+        return Some("This device is not authorized by luned. Check the machine's devices file.");
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("connection refused") {
+        return Some(
+            "Could not reach luned on this machine. Make sure luned is running and listening on Tailscale.",
+        );
+    }
+    if lower.contains("failed to lookup address information")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("dns error")
+    {
+        return Some(
+            "Machine name could not be found. Check the spelling and make sure Tailscale is connected on your iPhone.",
+        );
+    }
+    if lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is down")
+        || lower.contains("network is down")
+    {
+        return Some(
+            "Cannot reach this machine over the network. Check that Tailscale is connected on both devices.",
+        );
+    }
+    if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("h2 protocol error")
+        || lower.contains("connection closed before message completed")
+    {
+        return Some(
+            "Connection to luned was closed. Make sure this device is allowed in the machine's devices file and luned is running.",
+        );
+    }
+    let is_transport = lower.contains("transport error")
+        || lower.contains("tcp connect error")
+        || lower.contains("error trying to connect");
+    if lower.contains("deadline has elapsed")
+        || lower.contains("operation timed out")
+        || code == Code::DeadlineExceeded
+        || (lower.contains("timed out") && is_transport)
+    {
+        return Some(
+            "Connection timed out. Check that the machine is awake and both devices are on Tailscale.",
+        );
+    }
+    if is_transport {
+        return Some(
+            "Could not connect to luned. Check that the machine is online and Tailscale is connected.",
+        );
+    }
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
 pub enum Unanswered {
     Refused { why: String },
@@ -66,7 +146,7 @@ impl Unanswered {
     #[must_use]
     pub fn of(status: &Status, refusals: Refusals) -> Unanswered {
         let said = status.message();
-        let mut why = if said.is_empty() {
+        let mut raw = if said.is_empty() {
             format!("luned said {}", status.code())
         } else {
             said.to_owned()
@@ -75,11 +155,15 @@ impl Unanswered {
             std::iter::successors(std::error::Error::source(status), |&error| error.source());
         for error in causes.take(CAUSES_TOLD_MAX) {
             let told = error.to_string();
-            if !says(&why, &told) {
-                why = format!("{why}: {told}");
+            if !says(&raw, &told) {
+                raw = format!("{raw}: {told}");
             }
         }
-        assert_ne!(why, "");
+        assert_ne!(raw, "");
+        let why = match plain_summary(status.code(), &raw) {
+            Some(summary) => format!("{summary}\n{raw}"),
+            None => raw,
+        };
         if refusals.scope().is_refusal_i32(status.code() as i32) {
             Unanswered::Refused { why }
         } else {
@@ -168,29 +252,38 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_to_reach_luned_says_each_cause_once() {
+    fn a_failure_to_reach_luned_maps_to_plain_guidance_and_preserves_each_cause_once() {
         let refused = Said("Connection refused (os error 61)", None);
         let connect = Said("tcp connect error", Some(Box::new(refused)));
         let transport = Said("transport error", Some(Box::new(connect)));
         let status = Status::from_error(Box::new(transport));
         assert_eq!(status.message(), "transport error");
         let unreached = Unanswered::of(&status, Refusals::Others);
-        let why = "transport error: tcp connect error: Connection refused (os error 61)";
+        assert!(matches!(unreached, Unanswered::InDoubt { .. }));
+        let explained = explain(unreached.why());
         assert_eq!(
-            unreached,
-            Unanswered::InDoubt {
-                why: why.to_owned()
-            }
+            explained.summary,
+            "Could not reach luned on this machine. Make sure luned is running and listening on Tailscale."
         );
+        assert_eq!(
+            explained.detail.as_deref(),
+            Some("transport error: tcp connect error: Connection refused (os error 61)")
+        );
+
         let late = Said("deadline has elapsed", None);
         let connect = Said("tcp connect error", Some(Box::new(late)));
         let transport = Said("transport error", Some(Box::new(connect)));
         let mut status = Status::unavailable("tcp connect error");
         status.set_source(std::sync::Arc::new(transport));
         let late = Unanswered::of(&status, Refusals::Others);
+        let explained = explain(late.why());
         assert_eq!(
-            late.why(),
-            "tcp connect error: transport error: deadline has elapsed"
+            explained.summary,
+            "Connection timed out. Check that the machine is awake and both devices are on Tailscale."
+        );
+        assert_eq!(
+            explained.detail.as_deref(),
+            Some("tcp connect error: transport error: deadline has elapsed")
         );
     }
 
@@ -204,8 +297,61 @@ mod tests {
         );
         let status = Status::from_error(Box::new(trying));
         let unreached = Unanswered::of(&status, Refusals::Others);
-        let why = "error trying to connect: tcp connect error: Connection refused (os error 61)";
-        assert_eq!(unreached.why(), why);
+        let explained = explain(unreached.why());
+        assert_eq!(
+            explained.summary,
+            "Could not reach luned on this machine. Make sure luned is running and listening on Tailscale."
+        );
+        assert_eq!(
+            explained.detail.as_deref(),
+            Some("error trying to connect: tcp connect error: Connection refused (os error 61)")
+        );
+    }
+
+    #[test]
+    fn dns_network_reset_and_auth_failures_map_to_plain_guidance_with_details() {
+        let dns = Said(
+            "failed to lookup address information: nodename nor servname provided",
+            None,
+        );
+        let transport = Said("transport error", Some(Box::new(dns)));
+        let unreached = Unanswered::of(&Status::from_error(Box::new(transport)), Refusals::Others);
+        let explained = explain(unreached.why());
+        assert!(
+            explained
+                .summary
+                .contains("Machine name could not be found")
+        );
+        assert_eq!(
+            explained.detail.as_deref(),
+            Some(
+                "transport error: failed to lookup address information: nodename nor servname provided"
+            )
+        );
+
+        let reset = Said("Connection reset by peer (os error 54)", None);
+        let transport = Said("transport error", Some(Box::new(reset)));
+        let unreached = Unanswered::of(&Status::from_error(Box::new(transport)), Refusals::Others);
+        let explained = explain(unreached.why());
+        assert!(explained.summary.contains("devices file"));
+        assert_eq!(
+            explained.detail.as_deref(),
+            Some("transport error: Connection reset by peer (os error 54)")
+        );
+
+        let unauth = Unanswered::of(&Status::unauthenticated("not allowed"), Refusals::Others);
+        let explained = explain(unauth.why());
+        assert!(explained.summary.contains("not authorized"));
+        assert_eq!(explained.detail.as_deref(), Some("not allowed"));
+
+        let plain = explain("the bridge went");
+        assert_eq!(
+            plain,
+            Explained {
+                summary: "the bridge went".to_owned(),
+                detail: None,
+            }
+        );
     }
 
     #[derive(Debug)]

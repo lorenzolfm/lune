@@ -369,7 +369,7 @@ private func visit(kept: Any) -> Visit? {
 func reason(_ error: Error) -> String {
     switch error {
     case Unanswered.Refused(let why), Unanswered.InDoubt(let why):
-        why
+        explain(why: why).summary
     default:
         error.localizedDescription
     }

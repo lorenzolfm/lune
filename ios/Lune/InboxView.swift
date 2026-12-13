@@ -11,8 +11,6 @@ struct InboxView: View {
             Group {
                 if let model = luned.model {
                     InboxList(model: model, only: shown(in: model))
-                } else {
-                    MachineView()
                 }
             }
             .moonlit()

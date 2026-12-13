@@ -790,7 +790,7 @@ mod tests {
             refused("nixos.tail174781.ts.net"),
             "nixos.tail174781.ts.net is the machine the phone watches as nixos"
         );
-        assert_eq!(refused("a b"), "\"a b\" names no machine");
+        assert_eq!(refused("a b"), "Machine names cannot contain spaces.");
 
         let full: Vec<String> = (0..MACHINES_MAX).map(|n| format!("host-{n}")).collect();
         assert_eq!(

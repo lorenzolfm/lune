@@ -30,7 +30,7 @@ pub use crate::terminal::{
     Cursor, CursorShape, Framed, Grid, HoldEnd, HoldResize, HoldStart, KeyName, Rgb, Row, Run,
     SAID_HELD, SIDE_MAX, SIZE_SAID_HELD, SizeHold, TerminalSize, TerminalView, terminal_side_max,
 };
-pub use crate::unanswered::{Refusals, Unanswered};
+pub use crate::unanswered::{Explained, Refusals, Unanswered, explain};
 pub use crate::verbs::{
     Answer, Asks, Came, Filed, Goes, Issue, IssueNumber, IssueRepository, Issues, Kept, Landed,
     Listed, Marked, Mergeability, Order, Outcome, Plan, Pruned, Pull, PullNumber, Pushed, Rebase,
