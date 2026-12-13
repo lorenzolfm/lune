@@ -26,7 +26,7 @@
     </div>
   </header>
 
-  <main id="main-content" class="container">
+  <main id="main-content" class="container" tabindex="-1">
     <section class="hero" id="install" aria-labelledby="hero-heading">
       <h1 id="hero-heading">Worktree terminals and AI agents, always running.</h1>
       <p class="hero-lead">
@@ -77,14 +77,13 @@
       <div class="modes-card">
         <div class="mode-tabs" role="tablist" aria-label="lune input modes">
           <button
-            class="mode-tab is-active"
+            class="mode-tab"
             id="tab-normal"
             role="tab"
             type="button"
             aria-selected="true"
-            aria-controls="mode-panel"
+            aria-controls="panel-normal"
             tabindex="0"
-            data-mode="Normal"
           >Normal</button>
           <button
             class="mode-tab"
@@ -92,9 +91,8 @@
             role="tab"
             type="button"
             aria-selected="false"
-            aria-controls="mode-panel"
+            aria-controls="panel-insert"
             tabindex="-1"
-            data-mode="Insert"
           >Insert</button>
           <button
             class="mode-tab"
@@ -102,9 +100,8 @@
             role="tab"
             type="button"
             aria-selected="false"
-            aria-controls="mode-panel"
+            aria-controls="panel-locked"
             tabindex="-1"
-            data-mode="Locked"
           >Locked</button>
           <button
             class="mode-tab"
@@ -112,21 +109,56 @@
             role="tab"
             type="button"
             aria-selected="false"
-            aria-controls="mode-panel"
+            aria-controls="panel-visual"
             tabindex="-1"
-            data-mode="Visual"
           >Visual</button>
         </div>
 
-        <div id="mode-panel" class="mode-panel" role="tabpanel" aria-labelledby="tab-normal">
-          <p id="mode-description" class="mode-description">
+        <div id="panel-normal" class="mode-panel" role="tabpanel" aria-labelledby="tab-normal">
+          <p class="mode-description">
             lune has the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
           </p>
-          <div id="mode-keys" class="mode-keys" aria-label="Keybindings for selected mode">
+          <div class="mode-keys" aria-label="Keybindings for Normal mode">
             <kbd>Esc</kbd>
             <kbd>Space</kbd>
             <kbd>Super k</kbd>
             <kbd>s</kbd>
+          </div>
+        </div>
+
+        <div id="panel-insert" class="mode-panel" role="tabpanel" aria-labelledby="tab-insert" hidden>
+          <p class="mode-description">
+            The focused terminal has the keys. lune takes only Esc, Ctrl g, image paste (Ctrl v), dictation (Alt r), read aloud (Alt u), and Super chords.
+          </p>
+          <div class="mode-keys" aria-label="Keybindings for Insert mode">
+            <kbd>Esc Esc</kbd>
+            <kbd>Ctrl v</kbd>
+            <kbd>Alt r</kbd>
+            <kbd>Alt u</kbd>
+          </div>
+        </div>
+
+        <div id="panel-locked" class="mode-panel" role="tabpanel" aria-labelledby="tab-locked" hidden>
+          <p class="mode-description">
+            Per-view passthrough so the running program receives every Esc and shortcut, except Ctrl g and Super chords.
+          </p>
+          <div class="mode-keys" aria-label="Keybindings for Locked mode">
+            <kbd>Ctrl g</kbd>
+            <kbd>Super k</kbd>
+            <kbd>Super j</kbd>
+            <kbd>Super o</kbd>
+          </div>
+        </div>
+
+        <div id="panel-visual" class="mode-panel" role="tabpanel" aria-labelledby="tab-visual" hidden>
+          <p class="mode-description">
+            Move a cursor through terminal scrollback, select by character or line, and yank the selection over OSC52.
+          </p>
+          <div class="mode-keys" aria-label="Keybindings for Visual mode">
+            <kbd>v</kbd>
+            <kbd>V</kbd>
+            <kbd>y</kbd>
+            <kbd>Esc</kbd>
           </div>
         </div>
       </div>
