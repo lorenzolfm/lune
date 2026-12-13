@@ -297,6 +297,7 @@ enum FitTier {
     NoWorktree,
     NoModel,
     ContextOnly,
+    NoContext,
     Minimal,
 }
 
@@ -305,18 +306,19 @@ impl FitTier {
 
     const TIGHTEST_WHOLE: Self = Self::WHOLE[Self::WHOLE.len() - 1];
 
-    const DEGRADED: [Self; 7] = [
+    const DEGRADED: [Self; 8] = [
         Self::NoView,
         Self::NoGitDetails,
         Self::NoProject,
         Self::NoWorktree,
         Self::NoModel,
         Self::ContextOnly,
+        Self::NoContext,
         Self::Minimal,
     ];
 
     const fn show_lock_hint(self) -> bool {
-        (self as u8) <= (Self::ContextOnly as u8)
+        (self as u8) <= (Self::NoContext as u8)
     }
 
     const fn show_tallies(self) -> bool {
@@ -412,9 +414,13 @@ impl FitPolicy {
 }
 
 const _: () = {
+    assert!((FitTier::Minimal as usize) + 1 == FitTier::WHOLE.len() + FitTier::DEGRADED.len());
+    let mut expected = 0u8;
     let mut index = 0;
     while index < FitTier::WHOLE.len() {
         let tier = FitTier::WHOLE[index];
+        assert!(tier as u8 == expected);
+        expected += 1;
         assert!(tier.show_lock_hint());
         assert!(tier.show_view());
         assert!(tier.show_pr());
@@ -426,6 +432,11 @@ const _: () = {
     let mut index = 0;
     while index < FitTier::DEGRADED.len() {
         let tier = FitTier::DEGRADED[index];
+        assert!(tier as u8 == expected);
+        expected += 1;
+        if tier.show_context() {
+            assert!(tier.show_lock_hint());
+        }
         if tier.show_flow_skill() {
             assert!(tier.show_flow());
         }
@@ -440,6 +451,8 @@ const _: () = {
         }
         index += 1;
     }
+    assert!(FitTier::NoContext.show_lock_hint());
+    assert!(!FitTier::NoContext.show_context());
     assert!(!FitTier::Minimal.show_lock_hint());
     assert!(!FitTier::Minimal.show_issue());
     assert!(!FitTier::Minimal.show_view());
@@ -2207,23 +2220,34 @@ mod tests {
         let hint_col = u16::try_from(rendered[..hint_start].width()).unwrap();
         assert_eq!(buffer[(hint_col, 0)].style().fg, Some(moonlight::MUTE));
 
-        let minimal = Rect::new(0, 0, 12, 1);
-        let mut minimal_buffer = Buffer::empty(minimal);
-        draw(
-            &mut minimal_buffer,
-            minimal,
-            &snapshot,
-            SpinnerFrame::REST,
-            wall,
-        );
-        let minimal_row = row_text(&minimal_buffer, minimal);
-        assert!(minimal_row.contains("☾ LOCKED"), "{minimal_row}");
-        assert!(!minimal_row.contains(&hint), "{minimal_row}");
-
+        let bare_locked = "☾ LOCKED";
         for width in 0..=160u16 {
             let area = Rect::new(0, 0, width, 1);
             let mut buf = Buffer::empty(area);
             draw(&mut buf, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buf, area);
+            let inner = usize::from(width) - 2 * usize::from(width >= 4);
+            if inner >= full_locked.width() {
+                assert!(row.contains(&full_locked), "width={width}: {row}");
+            } else if inner >= bare_locked.width() {
+                assert!(row.contains(bare_locked), "width={width}: {row}");
+                assert!(!row.contains(&hint), "width={width}: {row}");
+            } else if inner >= MOON.width() {
+                assert!(row.contains(MOON), "width={width}: {row}");
+                assert!(!row.contains("LOCKED"), "width={width}: {row}");
+            }
+        }
+
+        for mode in [Mode::Normal, Mode::Insert, Mode::Visual] {
+            let mut other = snapshot.clone();
+            other.focus = BarFocus::View {
+                mode,
+                collapsed: false,
+            };
+            let mut buf = Buffer::empty(wide);
+            draw(&mut buf, wide, &other, SpinnerFrame::REST, wall);
+            let row = row_text(&buf, wide);
+            assert!(!row.contains(&hint), "{mode:?}: {row}");
         }
     }
 
