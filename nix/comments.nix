@@ -152,6 +152,7 @@ pkgs.writeShellApplication {
     done <"$inspect"
     for path in "''${found[@]}"; do
       case $path in
+        install.sh) ;;
         *.sh | *.bash)
           echo "lune-comments: $path is a shell script file; it lives inline in a nix file, as writeShellApplication's text, so nix is the only way to run it" >&2
           status=1
