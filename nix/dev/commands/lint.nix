@@ -71,8 +71,12 @@ in
 
     breaking() {
       local base was now status=0
+      if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+        echo "dev lint: origin/main ref is missing; fetch origin/main to run buf breaking" >&2
+        return 1
+      fi
       base="$(git merge-base HEAD origin/main)" || {
-        echo "dev lint: HEAD has no merge base with origin/main" >&2
+        echo "dev lint: HEAD has no merge base with origin/main (shallow clone? fetch history for origin/main)" >&2
         return 1
       }
       (
