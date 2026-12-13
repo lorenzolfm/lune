@@ -10,7 +10,7 @@ const COLUMNS: u16 = 120;
 
 const ROWS: u16 = 40;
 
-const UNSHOWN: &str = "No worktree to show yet.";
+const NO_PROJECTS: &str = "No projects yet.";
 
 const LOST: &str = "luned: none runs";
 
@@ -53,7 +53,7 @@ fn an_app_opened_with_no_luned_toasts_why_over_the_views_and_not_in_the_sidebar(
     let shown = screen(state.path(), Err("none runs"));
     let edge = column_of(&shown, SIDEBAR_EDGE);
     assert!(column_of(&shown, LOST) > edge);
-    assert!(column_of(&shown, UNSHOWN) > edge);
+    assert!(column_of(&shown, NO_PROJECTS) > edge);
 }
 
 #[test]
