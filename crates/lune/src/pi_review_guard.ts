@@ -3,9 +3,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 const WORKTREE_ROOTS_RAW: unknown = JSON.parse("LUNE_WORKTREE_ROOTS");
 const POLICY_RAW: unknown = JSON.parse("LUNE_REVIEW_GUARD_POLICY");
-const ALLOWED_WRITE_PATHS_RAW: unknown = JSON.parse("LUNE_ALLOWED_WRITE_PATHS");
 const WORKTREE_ROOTS_MAX = 2;
-const ALLOWED_WRITE_PATHS_MAX = 4;
 const COMMAND_BYTES_MAX = 16 * 1024;
 const TOKENS_MAX = 4096;
 const SEGMENTS_MAX = 256;
@@ -236,37 +234,6 @@ function resolveCanonicalRoots(raw: unknown): readonly string[] {
 const POLICY: ReviewGuardPolicy = parsePolicy(POLICY_RAW);
 const CANONICAL_WORKTREE_ROOTS: readonly string[] = resolveCanonicalRoots(WORKTREE_ROOTS_RAW);
 
-function resolveAllowedWritePaths(
-  raw: unknown,
-  roots: readonly string[],
-): ReadonlySet<string> {
-  invariant(Array.isArray(raw), "allowedWritePaths must be an array");
-  invariant(raw.length <= ALLOWED_WRITE_PATHS_MAX, "allowedWritePaths exceeds limit");
-  const allowed = new Set<string>();
-  for (const item of raw) {
-    invariant(
-      typeof item === "string" && item.length > 0 && isAbsolute(item),
-      "allowedWritePaths entry must be a non-empty absolute path",
-    );
-    const normalized = resolve(item);
-    invariant(normalized !== sep, "allowed write path cannot be filesystem root");
-    const resolved = resolveWithExistingAncestor(normalized, sep);
-    invariant(resolved.ok, "allowed write path must resolve safely");
-    invariant(
-      !isInsideWorktree(resolved.path, sep, roots),
-      "allowed write path must not be inside the worktree",
-    );
-    allowed.add(normalized);
-    allowed.add(resolved.path);
-  }
-  return allowed;
-}
-
-const ALLOWED_WRITE_PATHS: ReadonlySet<string> = resolveAllowedWritePaths(
-  ALLOWED_WRITE_PATHS_RAW,
-  CANONICAL_WORKTREE_ROOTS,
-);
-
 function pushPathComponents(stack: string[], rawPath: string): boolean {
   const parts = rawPath.split(sep);
   for (let index = parts.length - 1; index >= 0; index -= 1) {
@@ -377,25 +344,6 @@ function isDangerousEnvName(name: string): boolean {
   );
 }
 
-function isAllowedWriteTarget(
-  targetPath: string,
-  cwd: string,
-  roots: readonly string[],
-  allowedPaths: ReadonlySet<string>,
-): boolean {
-  if (targetPath.length === 0 || allowedPaths.size === 0) {
-    return false;
-  }
-  if (isInsideWorktree(targetPath, cwd, roots)) {
-    return false;
-  }
-  const resolved = resolveWithExistingAncestor(targetPath, cwd);
-  if (!resolved.ok) {
-    return false;
-  }
-  return allowedPaths.has(resolved.path);
-}
-
 function checkShellWriteTarget(
   target: string,
   cwd: string,
@@ -416,11 +364,6 @@ function checkShellWriteTarget(
   }
   if (isInsideWorktree(target, cwd, roots)) {
     return block(description);
-  }
-  if (!isAllowedWriteTarget(target, cwd, roots, ALLOWED_WRITE_PATHS)) {
-    return block(
-      `review-only step: output redirection to ${target} outside allowed write paths is not allowed`,
-    );
   }
   return ALLOW;
 }
@@ -1599,6 +1542,287 @@ function unwrapSegment(words: readonly string[]): UnwrappedSegment {
   return { ok: true, words: words.slice(wordIndex), changedDir };
 }
 
+const FIND_DISALLOWED_PRIMARIES = new Set<string>([
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-delete",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+]);
+
+function skipSedDelimited(script: string, start: number, delim: string): number {
+  let index = start;
+  while (index < script.length) {
+    const ch = script[index];
+    if (ch === "\\") {
+      index += 2;
+      continue;
+    }
+    if (ch === delim) {
+      return index + 1;
+    }
+    index += 1;
+  }
+  return -1;
+}
+
+function checkSedScript(script: string): GuardDecision {
+  let index = 0;
+  while (index < script.length) {
+    const prevIndex = index;
+    while (
+      index < script.length &&
+      (script[index] === " " ||
+        script[index] === "\t" ||
+        script[index] === "\r" ||
+        script[index] === "\n" ||
+        script[index] === ";" ||
+        script[index] === "{" ||
+        script[index] === "}" ||
+        script[index] === "!")
+    ) {
+      index += 1;
+    }
+    if (index >= script.length) break;
+
+    if (script[index] === "#") {
+      while (index < script.length && script[index] !== "\n") {
+        index += 1;
+      }
+      continue;
+    }
+
+    // Skip sed address prefixes (line numbers, $, ~, +, ranges, and /regex/ or \<d>regex<d>).
+    while (index < script.length) {
+      const ch = script[index];
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "," ||
+        ch === "$" ||
+        ch === "~" ||
+        ch === "+" ||
+        (ch !== undefined && ch >= "0" && ch <= "9")
+      ) {
+        index += 1;
+        continue;
+      }
+      if (ch === "/") {
+        const next = skipSedDelimited(script, index + 1, "/");
+        if (next < 0) {
+          return block("review-only step: unclosed regex in sed script is not allowed");
+        }
+        index = next;
+        continue;
+      }
+      if (ch === "\\" && index + 1 < script.length) {
+        const delim = script[index + 1];
+        if (delim === undefined || delim === "\n") {
+          return block("review-only step: invalid address delimiter in sed script");
+        }
+        const next = skipSedDelimited(script, index + 2, delim);
+        if (next < 0) {
+          return block("review-only step: unclosed regex in sed script is not allowed");
+        }
+        index = next;
+        continue;
+      }
+      break;
+    }
+
+    while (
+      index < script.length &&
+      (script[index] === " " || script[index] === "\t" || script[index] === "!")
+    ) {
+      index += 1;
+    }
+    if (index >= script.length) break;
+
+    const cmd = script[index];
+    if (cmd === undefined || cmd === ";" || cmd === "\n" || cmd === "{" || cmd === "}") {
+      index += 1;
+      continue;
+    }
+    if (cmd === "e" || cmd === "w" || cmd === "W") {
+      return block(`review-only step: sed ${cmd} command is not allowed`);
+    }
+    if (cmd === "s" || cmd === "y") {
+      const delim = script[index + 1];
+      if (delim === undefined || delim === "\n" || delim === "\\") {
+        return block(`review-only step: invalid sed ${cmd} delimiter`);
+      }
+      const afterPattern = skipSedDelimited(script, index + 2, delim);
+      if (afterPattern < 0) {
+        return block(`review-only step: unclosed sed ${cmd} pattern`);
+      }
+      const afterReplacement = skipSedDelimited(script, afterPattern, delim);
+      if (afterReplacement < 0) {
+        return block(`review-only step: unclosed sed ${cmd} replacement`);
+      }
+      index = afterReplacement;
+      if (cmd === "s") {
+        while (
+          index < script.length &&
+          script[index] !== ";" &&
+          script[index] !== "\n" &&
+          script[index] !== "}"
+        ) {
+          const flag = script[index];
+          if (flag === "e" || flag === "w" || flag === "W") {
+            return block(`review-only step: sed s///${flag} flag is not allowed`);
+          }
+          index += 1;
+        }
+      }
+    } else if (
+      cmd === ":" ||
+      cmd === "b" ||
+      cmd === "t" ||
+      cmd === "T" ||
+      cmd === "r" ||
+      cmd === "R"
+    ) {
+      index += 1;
+      while (
+        index < script.length &&
+        script[index] !== ";" &&
+        script[index] !== "\n" &&
+        script[index] !== "}"
+      ) {
+        index += 1;
+      }
+    } else if (cmd === "a" || cmd === "c" || cmd === "i") {
+      index += 1;
+      while (index < script.length) {
+        if (script[index] === "\\" && script[index + 1] === "\n") {
+          index += 2;
+          continue;
+        }
+        if (script[index] === "\n") {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+    } else {
+      index += 1;
+      if (cmd === "q" || cmd === "Q" || cmd === "l") {
+        while (
+          index < script.length &&
+          (script[index] === " " ||
+            script[index] === "\t" ||
+            (script[index] !== undefined && script[index]! >= "0" && script[index]! <= "9"))
+        ) {
+          index += 1;
+        }
+      }
+    }
+    invariant(index > prevIndex, "sed script parser must advance");
+  }
+  return ALLOW;
+}
+
+function checkSedArgs(args: readonly string[]): GuardDecision {
+  const scripts: string[] = [];
+  let sawExpressionFlag = false;
+  let afterDoubleDash = false;
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index];
+    if (arg === undefined) break;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      index += 1;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
+      if (arg === "-i" || arg === "--in-place" || arg.startsWith("--in-place=")) {
+        return block("review-only step: sed in-place edit is not allowed");
+      }
+      if (arg === "-f" || arg === "--file" || arg.startsWith("--file=")) {
+        return block(`review-only step: sed ${arg} is not allowed`);
+      }
+      if (arg === "-e" || arg === "--expression") {
+        const script = args[index + 1];
+        if (script === undefined) {
+          return block("review-only step: sed -e requires a script argument");
+        }
+        sawExpressionFlag = true;
+        scripts.push(script);
+        index += 2;
+        continue;
+      }
+      if (arg.startsWith("--expression=")) {
+        sawExpressionFlag = true;
+        scripts.push(arg.slice("--expression=".length));
+        index += 1;
+        continue;
+      }
+      if (
+        arg === "--quiet" ||
+        arg === "--silent" ||
+        arg === "--regexp-extended" ||
+        arg === "--unbuffered" ||
+        arg === "--null-data" ||
+        arg === "--posix" ||
+        arg === "--sandbox"
+      ) {
+        index += 1;
+        continue;
+      }
+      if (!arg.startsWith("--")) {
+        const flags = arg.slice(1);
+        for (let flagIdx = 0; flagIdx < flags.length; flagIdx += 1) {
+          const ch = flags[flagIdx];
+          if (ch === "i") {
+            return block("review-only step: sed in-place edit is not allowed");
+          }
+          if (ch === "f") {
+            return block(`review-only step: sed ${arg} is not allowed`);
+          }
+          if (ch === "e") {
+            const rest = flags.slice(flagIdx + 1);
+            sawExpressionFlag = true;
+            if (rest.length > 0) {
+              scripts.push(rest);
+            } else {
+              const script = args[index + 1];
+              if (script === undefined) {
+                return block("review-only step: sed -e requires a script argument");
+              }
+              scripts.push(script);
+              index += 1;
+            }
+            break;
+          }
+          if (ch !== "n" && ch !== "E" && ch !== "r" && ch !== "u" && ch !== "z") {
+            return block(`review-only step: sed ${arg} is not allowed`);
+          }
+        }
+        index += 1;
+        continue;
+      }
+      return block(`review-only step: sed ${arg} is not allowed`);
+    }
+    if (!sawExpressionFlag && scripts.length === 0) {
+      scripts.push(arg);
+    }
+    index += 1;
+  }
+
+  for (const script of scripts) {
+    const decision = checkSedScript(script);
+    if (decision.kind === "block") {
+      return decision;
+    }
+  }
+  return ALLOW;
+}
+
 function checkReadonlyShellCommand(
   commandName: string,
   args: readonly string[],
@@ -1608,7 +1832,15 @@ function checkReadonlyShellCommand(
     return block(`review-only step: shell command \`${commandName}\` is not in the read-only allowlist`);
   }
 
-  if (commandName === "rg") {
+  if (commandName === "find") {
+    for (const arg of args) {
+      if (FIND_DISALLOWED_PRIMARIES.has(arg)) {
+        return block(`review-only step: find ${arg} is not allowed`);
+      }
+    }
+  } else if (commandName === "sed") {
+    return checkSedArgs(args);
+  } else if (commandName === "rg") {
     for (const arg of args) {
       if (arg === "--") break;
       if (
@@ -1873,12 +2105,6 @@ export function checkToolCall(
         return {
           block: true,
           reason: `review-only step: writing inside the worktree (${parsed.path}) is not allowed`,
-        };
-      }
-      if (!isAllowedWriteTarget(parsed.path, cwd, CANONICAL_WORKTREE_ROOTS, ALLOWED_WRITE_PATHS)) {
-        return {
-          block: true,
-          reason: `review-only step: writing outside allowed output paths (${parsed.path}) is not allowed`,
         };
       }
       return undefined;

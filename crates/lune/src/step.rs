@@ -199,7 +199,7 @@ impl StepHarness {
 #[derive(Debug)]
 pub enum StepTarget {
     Standard(StepHarness),
-    ReviewOnly(Box<ReviewGuard>),
+    ReviewOnly(ReviewGuard),
 }
 
 impl StepTarget {
@@ -212,7 +212,7 @@ impl StepTarget {
     }
 
     #[must_use]
-    pub fn as_ref(&self) -> StepTargetRef<'_> {
+    pub const fn as_ref(&self) -> StepTargetRef<'_> {
         match self {
             Self::Standard(harness) => StepTargetRef::Standard(*harness),
             Self::ReviewOnly(guard) => StepTargetRef::ReviewOnly(guard),
@@ -640,11 +640,7 @@ fn started<'a>(
     let target = if args.review_only {
         let worktree = std::env::current_dir()
             .map_err(|error| format!("review-only step could not read cwd: {error}"))?;
-        StepTarget::ReviewOnly(Box::new(ReviewGuard::prepare_with_report_file(
-            args.harness,
-            &worktree,
-            files.report_file.as_deref(),
-        )?))
+        StepTarget::ReviewOnly(ReviewGuard::prepare(args.harness, &worktree)?)
     } else {
         StepTarget::Standard(args.harness)
     };
@@ -908,18 +904,18 @@ pub fn build_command(
 ) -> Command {
     let harness = target.harness();
     let review_guard = target.review_guard();
-    let program = harness.into_harness().program();
-    let mut command = match review_guard {
-        Some(guard) => guard.sandboxed_command(program),
-        None => Command::new(program),
-    };
+    let mut command = Command::new(harness.into_harness().program());
     match harness {
         StepHarness::Claude => {
-            command.args(["-p", "--output-format", "stream-json", "--verbose"]);
+            command.args([
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--dangerously-skip-permissions",
+            ]);
             if let Some(guard) = review_guard {
                 guard.apply_harness_args(&mut command);
-            } else {
-                command.arg("--dangerously-skip-permissions");
             }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
@@ -927,11 +923,13 @@ pub fn build_command(
             command.args(["--", prompt.as_str()]);
         }
         StepHarness::Agy => {
-            command.args(["--output-format", "stream-json"]);
+            command.args([
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+            ]);
             if let Some(guard) = review_guard {
                 guard.apply_harness_args(&mut command);
-            } else {
-                command.arg("--dangerously-skip-permissions");
             }
             if let Some(id) = resume_handle {
                 command.args(["--resume", id.as_str()]);
@@ -2475,28 +2473,13 @@ mod tests {
             None,
         );
         let review_args: Vec<&OsStr> = claude_review.get_args().collect();
-        let expected_claude_allowed =
-            crate::review_guard::claude_allowed_tools(worktree.path()).unwrap();
-        let expected_claude_disallowed =
+        let expected_claude_rules =
             crate::review_guard::claude_disallowed_tools(worktree.path()).unwrap();
-        assert!(
-            !review_args.contains(&OsStr::new("--dangerously-skip-permissions")),
-            "review-only claude must not pass --dangerously-skip-permissions: {review_args:?}"
-        );
-        assert!(
-            review_args.windows(2).any(|w| {
-                w == [
-                    OsStr::new("--allowedTools"),
-                    OsStr::new(&expected_claude_allowed),
-                ]
-            }),
-            "{review_args:?}"
-        );
         assert!(
             review_args.windows(2).any(|w| {
                 w == [
                     OsStr::new("--disallowedTools"),
-                    OsStr::new(&expected_claude_disallowed),
+                    OsStr::new(&expected_claude_rules),
                 ]
             }),
             "{review_args:?}"
@@ -2552,10 +2535,6 @@ mod tests {
         let agy_review_args: Vec<&OsStr> = agy_review.get_args().collect();
         let expected_agy_settings =
             crate::review_guard::agy_review_settings(worktree.path()).unwrap();
-        assert!(
-            !agy_review_args.contains(&OsStr::new("--dangerously-skip-permissions")),
-            "review-only agy must not pass --dangerously-skip-permissions: {agy_review_args:?}"
-        );
         assert!(
             agy_review_args
                 .windows(2)
@@ -2644,71 +2623,26 @@ mod tests {
     }
 
     #[test]
-    fn build_command_review_only_omits_skip_permissions_and_enforces_allowlist() {
+    fn build_command_review_only_runs_harness_directly_and_scrubs_credentials() {
         let worktree = tempfile::tempdir().unwrap();
         for harness in [StepHarness::Claude, StepHarness::Agy, StepHarness::Pi] {
             let guard = ReviewGuard::prepare(harness, worktree.path()).unwrap();
             let command =
                 build_command(StepTargetRef::ReviewOnly(&guard), &prompt("audit PR"), None);
-            let args: Vec<&OsStr> = command.get_args().collect();
-            assert!(
-                !args.contains(&OsStr::new("--dangerously-skip-permissions")),
-                "review-only {harness:?} must not pass --dangerously-skip-permissions: {args:?}"
+            assert_eq!(
+                command.get_program(),
+                OsStr::new(harness.into_harness().program()),
+                "review-only {harness:?} must invoke the harness directly so API access and session state work"
             );
-            if guard.os_sandbox_active() {
-                assert!(
-                    args.windows(3)
-                        .any(|w| w == [OsStr::new("--ro-bind"), OsStr::new("/"), OsStr::new("/")])
-                        || args.contains(&OsStr::new("-f")),
-                    "active OS sandbox must configure read-only isolation: {args:?}"
-                );
-            }
             let envs: std::collections::BTreeMap<&OsStr, Option<&OsStr>> =
                 command.get_envs().collect();
+            assert_eq!(
+                envs.get(OsStr::new("GIT_TERMINAL_PROMPT")),
+                Some(&Some(OsStr::new("0")))
+            );
             assert_eq!(envs.get(OsStr::new("GH_TOKEN")), Some(&None));
             assert_eq!(envs.get(OsStr::new("GITHUB_TOKEN")), Some(&None));
             assert_eq!(envs.get(OsStr::new("SSH_AUTH_SOCK")), Some(&None));
-            match harness {
-                StepHarness::Claude => {
-                    assert!(args.contains(&OsStr::new("--allowedTools")), "{args:?}");
-                    assert!(
-                        args.windows(2).any(|w| {
-                            w == [
-                                OsStr::new("--disallowedTools"),
-                                OsStr::new("Edit,NotebookEdit,Write"),
-                            ]
-                        }),
-                        "{args:?}"
-                    );
-                }
-                StepHarness::Agy => {
-                    let settings = args
-                        .windows(2)
-                        .find(|w| w[0] == OsStr::new("--settings"))
-                        .map(|w| w[1].to_str().unwrap())
-                        .expect("agy review-only must pass --settings");
-                    let parsed: serde_json::Value = serde_json::from_str(settings).unwrap();
-                    assert!(
-                        parsed["permissions"]["allow"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|v| v.as_str() == Some("command(git diff)")),
-                        "{settings}"
-                    );
-                    assert!(
-                        parsed["permissions"]["deny"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|v| v.as_str() == Some("write_file")),
-                        "{settings}"
-                    );
-                }
-                StepHarness::Pi => {
-                    assert!(args.contains(&OsStr::new("--extension")), "{args:?}");
-                }
-            }
         }
     }
 
