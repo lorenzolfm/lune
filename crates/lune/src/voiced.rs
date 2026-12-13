@@ -1,13 +1,13 @@
 use std::fmt;
 
 #[cfg(feature = "voice")]
-pub use lune_voice::{Ears, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles};
+pub use lune_voice::{Ears, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles};
 
 #[cfg(not(feature = "voice"))]
 mod voiceless;
 #[cfg(not(feature = "voice"))]
 pub use voiceless::{
-    Ears, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced, ears, mouth, speakers_there,
+    Ears, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced, ears, mouth, speakers_there,
 };
 
 use crate::speech::Spoken;

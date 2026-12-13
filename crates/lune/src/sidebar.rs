@@ -2840,6 +2840,7 @@ pub enum Asked {
     },
     Talk(crate::talk::Asked),
     TalkSpeaks,
+    TalkHandsFree,
     Arrange {
         asking: Held,
         on: Machine,
@@ -5029,6 +5030,12 @@ impl Sidebar {
         self.edit(|state| state.float_menu(context));
     }
 
+    pub fn open_all_keys(&mut self) {
+        self.edit(|state| {
+            state.pend(Pending::AllKeys(AllKeys::default()));
+        });
+    }
+
     pub fn open_flash(&mut self, tiles: &flash::RightTiles) -> bool {
         self.edit(|state| state.open_flash(tiles))
     }
@@ -5188,6 +5195,10 @@ impl Sidebar {
 
     pub fn talk(&self) -> Result<&Dir, &str> {
         self.state().talk.as_ref().map_err(String::as_str)
+    }
+
+    pub fn talk_agent(&self) -> Option<(TerminalKey, AgentStatus)> {
+        self.state().talk_agent()
     }
 
     #[cfg(test)]
@@ -6069,6 +6080,18 @@ impl SidebarState {
         })
     }
 
+    fn talk_agent(&self) -> Option<(TerminalKey, AgentStatus)> {
+        let at = self.talk.as_ref().ok()?;
+        let seen = self.seen(&Machine::Local)?;
+        let seated = seen.seated();
+        let talks = seen.projects.iter().filter(|known| known.dir == *at);
+        talks.flat_map(Known::terminals).find_map(|view| {
+            let agent = seated.get(&view.key)?;
+            let claude = agents::of(agent) == Some(agents::Harness::ClaudeCode);
+            claude.then(|| (view.key, AgentStatus::of_api(agent)))
+        })
+    }
+
     fn find_worktree(
         &self,
         on: &Machine,
@@ -6179,6 +6202,7 @@ impl SidebarState {
             hardware,
             forwards: Vec::new(),
             update: None,
+            talk: None,
             project,
             worktree,
             view,
@@ -9788,6 +9812,7 @@ impl SidebarState {
             }
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
+            Done::TalkHandsFree => Asked::TalkHandsFree,
             Done::Arrange {
                 on,
                 worktree,
@@ -13496,7 +13521,7 @@ pub fn lit(
 }
 
 pub(crate) fn colour_of(project: ProjectId) -> Color {
-    moonlight::colour_of(project_colour::of(project.get()))
+    moonlight::hue(project_colour::of(project.get()))
 }
 
 fn margin(here: bool) -> Span<'static> {
@@ -13833,7 +13858,7 @@ fn flow_line(
         Modifier::empty()
     };
     let style = Style::new()
-        .fg(moonlight::colour_of(flow.status.hue()))
+        .fg(moonlight::hue(flow.status.hue()))
         .add_modifier(weight);
     let room = width.saturating_sub(LABEL + 1);
     let badge = cut(&flow_line_text(flow), room);
@@ -14597,9 +14622,7 @@ mod tests {
                 cell.symbol(),
                 cell.fg
             );
-            let named = project_colour::ALL
-                .map(moonlight::colour_of)
-                .contains(&cell.bg)
+            let named = project_colour::ALL.map(moonlight::hue).contains(&cell.bg)
                 && cell.fg == moonlight::INK;
             let on = backgrounds.contains(&cell.bg) || named;
             assert!(on, "{:?} on {:?}", cell.symbol(), cell.bg);
@@ -20347,6 +20370,7 @@ mod tests {
                 " Sidebar",
                 " Visual",
                 " Review",
+                " Dashboard",
                 " Commands",
                 " Pasted link",
                 " Anywhere"

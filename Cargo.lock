@@ -1680,6 +1680,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lune-macos-proc"
+version = "0.3.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "lune-mux"
 version = "0.3.0"
 dependencies = [
@@ -1687,6 +1694,7 @@ dependencies = [
  "libc",
  "libghostty-vt",
  "libghostty-vt-sys",
+ "lune-macos-proc",
  "lune-protocol",
  "lune-waits",
  "percent-encoding",
@@ -1764,6 +1772,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "lune-domain",
+ "lune-macos-proc",
  "lune-mux",
  "lune-phone",
  "lune-protocol",

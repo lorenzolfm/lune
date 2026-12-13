@@ -11,6 +11,12 @@ pub struct Voiced(Never);
 
 pub enum Hearing {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    Asked,
+    Paused,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechFile(());
 
@@ -36,7 +42,12 @@ pub fn ears(voiced: Voiced, _: SpeechFile) -> Ears {
 }
 
 impl Ears {
-    pub fn hear(&mut self, _: &Receiver<()>, _: &dyn Fn(Hearing)) -> Result<String, String> {
+    pub fn hear(
+        &mut self,
+        _: &Receiver<()>,
+        _: Ends,
+        _: &dyn Fn(Hearing),
+    ) -> Result<String, String> {
         match self.voiced.0 {}
     }
 }

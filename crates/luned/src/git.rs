@@ -7203,35 +7203,48 @@ mod tests {
         let src = root.join("src");
         fs::create_dir(src.as_path()).unwrap();
         let (wake, woken) = mpsc::sync_channel(1);
-        let mut watches = Watches::new(wake.clone());
-        let id = watches
-            .add_tree(BTreeMap::from([
-                (root.clone(), RecursiveMode::NonRecursive),
-                (src.clone(), RecursiveMode::NonRecursive),
-            ]))
-            .unwrap();
+        let id = super::TreeId(0);
+        let key = super::WatchKey::Tree(id);
+        let mut routing = super::Routing::default();
+        routing.trees.insert(
+            id,
+            super::TreeTarget {
+                heard: false,
+                dirs: Dirs::None,
+                refs: None,
+            },
+        );
+        routing.add_path(key, &root, RecursiveMode::NonRecursive);
+        routing.add_path(key, &src, RecursiveMode::NonRecursive);
+        let routing = std::sync::Mutex::new(routing);
 
         let self_deleted =
             Event::new(EventKind::Remove(RemoveKind::Any)).add_path(src.as_path().to_path_buf());
-        handle_event(Ok(self_deleted), &watches.routing, &wake);
+        handle_event(Ok(self_deleted), &routing, &wake);
         assert!(woken.try_recv().is_ok());
-        assert!(watches.take_heard().contains_tree(&id));
-        let Dirs::Under(recorded) = watches.take_dirs(&id) else {
-            panic!("exact Remove(Any) on a watched directory must be recorded");
-        };
-        let expected = BTreeSet::from([NonEmptyPathBuf::new(src.as_path().to_path_buf()).unwrap()]);
-        assert_eq!(recorded.paths(), &expected);
+        {
+            let mut routing = locked(&routing);
+            let target = routing.trees.get_mut(&id).unwrap();
+            assert!(std::mem::take(&mut target.heard));
+            let Dirs::Under(recorded) = target.dirs.take() else {
+                panic!("exact Remove(Any) on a watched directory must be recorded");
+            };
+            let expected =
+                BTreeSet::from([NonEmptyPathBuf::new(src.as_path().to_path_buf()).unwrap()]);
+            assert_eq!(recorded.paths(), &expected);
+        }
 
         let mut oversized = Event::new(EventKind::Remove(RemoveKind::Any));
         for index in 0..=EVENT_PATHS_MAX {
             oversized =
                 oversized.add_path(root.join(format!("path-{index}")).as_path().to_path_buf());
         }
-        handle_event(Ok(oversized), &watches.routing, &wake);
+        handle_event(Ok(oversized), &routing, &wake);
         assert!(woken.try_recv().is_ok());
-        assert!(matches!(watches.take_dirs(&id), Dirs::All));
-
-        watches.remove_tree(id).unwrap();
+        assert!(matches!(
+            locked(&routing).trees.get_mut(&id).unwrap().dirs.take(),
+            Dirs::All
+        ));
     }
 
     #[test]

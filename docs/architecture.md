@@ -115,9 +115,17 @@ reads about the `lune` commands.
 `skills/lune-talk/SKILL.md` is built into lune, which writes it, with the lune
 skill, into the Talk folder under its state directory (`talk.rs`), for the
 Claude Code session of the Talk view to load. The folder's settings give that
-session a Stop hook, `lune talk --answered`, which hands each finished answer
-to luned as a saying (as `lune say` does) while the folder holds `speaks`; the
-lune that holds the voice reads it.
+session a Stop hook, `lune talk --answered`, which hands the first part of
+each finished answer (about 55 seconds aloud, then "the rest is on screen") to
+luned as a saying (as `lune say` does) while the folder holds `speaks`; the
+lune that holds the voice reads it. A UserPromptSubmit hook, `lune talk
+--asked`, adds a line to every turn while the folder holds `speaks`, telling
+the agent its answer will be heard, so it answers as the skill's "When heard"
+says. While the folder holds `hands-free`, the lune that holds the voice also
+runs the listen loop (`hands_free.rs`): it listens until the words pause, types
+what it heard into Talk's terminal through luned's Answer, keeps the mic closed
+while Talk's agent works, listens only for "stop" while it reads, and listens
+again once the reading ends.
 
 ## Inside luned
 

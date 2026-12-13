@@ -4554,12 +4554,12 @@ mod tests {
         };
         assert_eq!(layout.laid_out(laid(vec![dash], 21, false)), LaidOut::Shown);
 
-        let agents: Vec<dashboard::AgentLine> = (1..=14)
+        let agents: Vec<dashboard::AgentLine> = (1..=18)
             .map(|i| dashboard::AgentLine {
                 name: format!("agent-{i:02}"),
                 spot: None,
                 harness: Some(lune_domain::agent::Harness::ClaudeCode),
-                state: dashboard::State::Working,
+                state: dashboard::State::Blocked,
                 reason: None,
                 since: None,
                 context: None,

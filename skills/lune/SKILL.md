@@ -60,6 +60,7 @@ lune talk [--briefed]
 lune talk --open
 lune talk --new
 lune talk --answered
+lune talk --asked
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -166,15 +167,19 @@ lune update [--mux]
   `--json` prints one object a line. It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
-  Code session, whether it speaks its answers, and its folder; `--briefed`
+  Code session, whether it speaks its answers, whether it is hands-free (**Talk**
+  => "Hands-free", `k h`: lune listens, sends what was said when the user stops,
+  and listens again once the answer is read), and its folder; `--briefed`
   keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>
   "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
   last, and closes the last one's view. `--answered` is Talk's Stop hook: it
   reads the answer in the hook's JSON on stdin aloud, without links and long
-  ids, where **Talk** => "Speak answers" (`k s`) is on, and does nothing where
-  it is off. Don't run it yourself.
+  ids and only up to about 55 seconds, then "the rest is on screen", where
+  **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
+  `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
+  Talk's agent to answer for listening. Don't run either yourself.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
@@ -278,10 +283,12 @@ and `Space l d`. When they ask you for one, tell them which:
   every terminal, asks first and can wait until no agent works. The status bar
   shows `⇡ update <count>` while anything is behind, red when two builds
   cannot work together, and a toast says each new build found.
-- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view showing what
-  needs you, agents, flows and pull requests across every watched machine,
-  hardware gauges and sparklines, usage windows and session spend, with `Enter`
-  jumping to any view, worktree or machine.
+- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view with six
+  urgency-ranked sections (Needs you, Flows, Agents, Pull requests, Usage with
+  quota pace markers and project spend bars, and Machines) showing each item in
+  one place; `Tab` and `Shift Tab` switch sections, `PgUp` and `PgDn` scroll
+  the focused section, and `Enter` opens a view, worktree or machine or unfolds
+  a `+ N` row.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
   a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
   pull request's link goes straight to its worktree when the sidebar has one row

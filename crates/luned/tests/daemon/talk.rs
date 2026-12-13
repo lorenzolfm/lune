@@ -236,12 +236,15 @@ fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
     );
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: no"), "{said}");
+    assert!(said.contains("hands-free: no"), "{said}");
 
     let talk_folder = folder(host.home.path());
     fs::create_dir_all(&talk_folder).unwrap();
     fs::write(talk_folder.join("speaks"), "").unwrap();
+    fs::write(talk_folder.join("hands-free"), "").unwrap();
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: yes"), "{said}");
+    assert!(said.contains("hands-free: yes"), "{said}");
     stop_hook(&host, &stop);
     assert_eq!(
         sayings(&host),
@@ -256,4 +259,39 @@ fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
         1,
         "an answer of links alone says nothing"
     );
+
+    let long = "Another pull request merged today. ".repeat(60);
+    let long = serde_json::json!({ "last_assistant_message": long }).to_string();
+    stop_hook(&host, &long);
+    let said = sayings(&host);
+    let [_, first] = said.as_slice() else {
+        panic!("the long answer is read: {said:?}");
+    };
+    assert!(
+        first.starts_with("Another pull request merged today.")
+            && first.ends_with("The rest is on screen.")
+            && first.len() < 1024,
+        "a long answer is read in its first part: {first}"
+    );
+}
+
+#[test]
+fn talk_s_agent_is_told_its_answer_is_heard_only_where_talk_speaks() {
+    let host = Host::new();
+    let quiet = talk(&host, "--asked");
+    assert_eq!(
+        String::from_utf8_lossy(&quiet.stdout),
+        "",
+        "a quiet Talk's turns carry no hint"
+    );
+
+    let talk_folder = folder(host.home.path());
+    fs::create_dir_all(&talk_folder).unwrap();
+    fs::write(talk_folder.join("speaks"), "").unwrap();
+    let told = talk(&host, "--asked");
+    let told: serde_json::Value = serde_json::from_slice(&told.stdout).unwrap();
+    let output = &told["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "UserPromptSubmit");
+    let context = output["additionalContext"].as_str().unwrap();
+    assert!(context.contains("When heard"), "{context}");
 }

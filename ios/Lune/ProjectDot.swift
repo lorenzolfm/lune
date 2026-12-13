@@ -2,12 +2,12 @@ import LunePhone
 import SwiftUI
 
 struct ProjectDot: View {
-    let colour: Rgb
+    let colour: MoonlightHue
 
     var body: some View {
         Image(systemName: "circle.fill")
             .imageScale(.small)
-            .foregroundStyle(Color(colour))
+            .foregroundStyle(Palette.hue(colour))
             .accessibilityHidden(true)
     }
 }

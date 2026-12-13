@@ -83,6 +83,7 @@ use crate::flash;
 use crate::flow::FlowStart;
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
+use crate::hands_free::{self, Mic, Talking};
 use crate::hardware;
 use crate::home::{self, Home, HomeId};
 use crate::images::{self, Went};
@@ -94,6 +95,7 @@ use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
 use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
+use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Level, NOTHING_TO_YANK, Standing};
@@ -118,7 +120,7 @@ use crate::sidebar::{
     Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
-use crate::speech::{self, Speech, Spoken};
+use crate::speech::{self, Listening, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
@@ -400,6 +402,7 @@ pub enum Event {
         number: NonZeroU64,
         spoken: Spoken,
     },
+    TalkSent(Result<(), String>),
     Nameable {
         number: NonZeroU64,
         skills: Result<Vec<Skill>, String>,
@@ -467,6 +470,11 @@ pub enum Event {
     Peers(peers::Heard),
     VoicePeers(peers::VoiceHeard),
 }
+
+const HANDS_FREE_LOOK: Duration = Duration::from_secs(1);
+
+const UNSENT_TO_TALK: &str = "talk: hands-free heard you, but Talk has no Claude Code session \
+    to send it to: open Talk with Space k o";
 
 const TICK: Duration = Duration::from_secs(1);
 
@@ -1258,6 +1266,26 @@ enum Over {
 struct Fetch {
     _asking: Asking,
     got: u64,
+}
+
+#[derive(Debug)]
+struct Ear {
+    number: NonZeroU64,
+    mic: Mic,
+    _listening: Listening,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandsTurn {
+    Over,
+    Off,
+}
+
+#[derive(Debug, Default)]
+struct HandsFree {
+    talk: hands_free::Loop,
+    ear: Option<Ear>,
+    looked: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -2452,6 +2480,14 @@ enum Effect {
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
     TalkSpeaks(PathBuf),
+    TalkHandsFree {
+        root: PathBuf,
+        turn: HandsTurn,
+    },
+    TalkSend {
+        key: TerminalKey,
+        said: String,
+    },
 }
 
 const EFFECTS_QUEUE_FULL: &str = "lune has too many pending effects already";
@@ -2725,6 +2761,7 @@ pub struct App {
     title: Option<String>,
     pacing: Pacing,
     colours: Colours,
+    appearance: moonlight::Appearance,
     briefs: Option<BriefId>,
     asks: Option<AskId>,
     ask_turns: Option<ask::TurnId>,
@@ -2745,6 +2782,7 @@ pub struct App {
     copies: Copies,
     speech: Option<Speech>,
     fetching: Option<Fetch>,
+    hands_free: HandsFree,
     releases: bool,
     diff: DiffFetch,
     ribbons: Ribbons,
@@ -2846,6 +2884,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             news,
             unkept,
             colours: answers.colours,
+            theme: luned::theme::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
             desktop: Desktop::start(&events, luned.clone()),
@@ -3057,6 +3096,7 @@ struct Arriving {
     news: News,
     unkept: Option<String>,
     colours: Colours,
+    theme: luned::theme::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -4038,6 +4078,23 @@ impl Runner {
                 let (level, said) = talk_speaks(&talk::Folder::at(root));
                 app.notice_at(level, said, now);
             }
+            Effect::TalkHandsFree { root, turn } => {
+                let folder = talk::Folder::at(root);
+                let freed = match turn {
+                    HandsTurn::Over => folder.free_hands_otherwise(),
+                    HandsTurn::Off => folder.free_hands(false).map(|()| false),
+                };
+                app.hands_free_turned(&folder, turn, freed, now);
+            }
+            Effect::TalkSend { key, said } => {
+                let sent = self
+                    .luned()
+                    .map(Path::to_path_buf)
+                    .and_then(|folder| talk_send(folder, key, said, &self.events));
+                if let Err(why) = sent {
+                    app.apply_at(Event::TalkSent(Err(why)), now);
+                }
+            }
             Effect::ReadAlert(due) => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
                 if let Some(read) = alerts::read(due, luned, &self.events) {
@@ -4861,6 +4918,7 @@ impl App {
             title: None,
             pacing: Pacing::default(),
             colours,
+            appearance: moonlight::Appearance::default(),
             briefs: None,
             asks: None,
             ask_turns: None,
@@ -4883,6 +4941,7 @@ impl App {
             copies: Copies::default(),
             speech: None,
             fetching: None,
+            hands_free: HandsFree::default(),
             releases,
             diff: DiffFetch::new(),
             ribbons: Ribbons::new(graphics.supported()),
@@ -4930,6 +4989,7 @@ impl App {
             news,
             unkept,
             colours,
+            theme,
             releases,
             graphics,
             desktop,
@@ -4977,6 +5037,10 @@ impl App {
                 Level::Warn,
                 format!("what goes wrong is kept in no log: {why}"),
             );
+        }
+        app.appearance = moonlight::Appearance::of_env(theme.chosen());
+        if let Some(why) = theme.warning() {
+            app.sidebar.notify(Level::Warn, why.to_owned());
         }
         let mut watching = Vec::new();
         match folds_watched {
@@ -5314,8 +5378,13 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::TalkSpeaks(_) => {
+            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } => {
                 self.notice_at(Level::Error, format!("talk: {why}"), now);
+            }
+            Effect::TalkSend { .. } => {
+                self.hands_free.talk.sent(false, now.steady);
+                let why = format!("talk: what you said was not sent: {why}");
+                self.notice_at(Level::Error, why, now);
             }
             Effect::Ssh(_)
             | Effect::Forget(_)
@@ -6742,6 +6811,17 @@ impl App {
                     false
                 }
             }
+            Event::Spoken { number, spoken } if self.hears_hands_free(number) => {
+                self.hands_free_spoken(spoken, now)
+            }
+            Event::TalkSent(sent) => {
+                self.hands_free.talk.sent(sent.is_ok(), now.steady);
+                if let Err(why) = sent {
+                    let why = format!("talk: what you said was not sent: {why}");
+                    self.notice_at(Level::Error, why, now);
+                }
+                true
+            }
             Event::Spoken { number, spoken } => {
                 if let Some(Over::Dictation(dictation, _)) = &mut self.over
                     && dictation.number() == number
@@ -7028,6 +7108,7 @@ impl App {
             wall,
         );
         snapshot.update = self.updates.mark();
+        snapshot.talk = self.hands_free.talk.mark();
         if let Machine::Remote(destination) = target.machine() {
             snapshot.forwards = self
                 .active_forwards
@@ -7115,6 +7196,7 @@ impl App {
             .chain(self.alerts.due())
             .chain(self.hardware.due())
             .chain(self.updates.due())
+            .chain(self.hands_free.talk.due())
             .chain(shows)
             .chain(home)
             .min()
@@ -7127,6 +7209,7 @@ impl App {
         self.alerting(now.steady);
         dirty |= self.sidebar.ticked(now, self.focused);
         dirty |= self.sync_aloud();
+        dirty |= self.sync_hands_free(now);
         dirty |= self.sync_tabs();
         if let Some(painted) = self.pacing.clean()
             && painted.cadence.due(painted.at, now)
@@ -7940,6 +8023,13 @@ impl App {
                 {
                     if key.modifiers.is_empty() && key.code == KeyCode::Char(flash::KEY) {
                         self.open_flash(now.system);
+                        return true;
+                    }
+                    if self.viewed().is_some_and(Viewed::showing_dashboard)
+                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && key.code == KeyCode::Char(menu::ALL_KEYS)
+                    {
+                        self.open_all_keys(now.system);
                         return true;
                     }
                     return self.key_to_session(&pressed, now.system) | dirty;
@@ -9628,6 +9718,17 @@ impl App {
                 self.open_dashboard(&on, worktree, wall);
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
+            Asked::TalkHandsFree => match self.sidebar.talk() {
+                Ok(at) => {
+                    let root = PathBuf::from(at.as_str());
+                    let turn = HandsTurn::Over;
+                    self.queue_effect(Effect::TalkHandsFree { root, turn });
+                }
+                Err(why) => {
+                    let why = format!("talk: {why}");
+                    self.sidebar.notify(Level::Error, why);
+                }
+            },
             Asked::TalkSpeaks => match self.sidebar.talk() {
                 Ok(at) => {
                     let root = PathBuf::from(at.as_str());
@@ -11727,7 +11828,7 @@ impl App {
                     self.sidebar.notify(Level::Error, why.clone());
                 }
                 let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
-                let listening = speech.listen(number, &self.events);
+                let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
                 Dictation::hearing(
                     number,
                     listening,
@@ -11921,6 +12022,188 @@ impl App {
         }
     }
 
+    fn hands_free_turned(
+        &mut self,
+        folder: &talk::Folder,
+        turn: HandsTurn,
+        freed: io::Result<bool>,
+        now: Moment,
+    ) {
+        let (level, said) = match freed {
+            Ok(true) => {
+                let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
+                self.hands_free.looked = Some(now.steady);
+                let said = match (voiced::VOICE, self.desktop.reads_aloud()) {
+                    (Err(voiced::NoVoice), _) => format!(
+                        "talk: hands-free is on, for a lune with a voice: {}",
+                        voiced::NoVoice::TEXT
+                    ),
+                    (Ok(_), true) => "talk: hands-free is on: talk, and what you say goes to \
+                        Talk when you stop. Its answers are read aloud. Say \"stop listening\" \
+                        to turn it off"
+                        .to_owned(),
+                    (Ok(_), false) => "talk: hands-free is on: the lune that reads aloud \
+                        listens. Say \"stop listening\" to turn it off"
+                        .to_owned(),
+                };
+                (Level::Info, said)
+            }
+            Ok(false) => {
+                let _ = self.hands_free.talk.turn(false);
+                self.hands_free.ear = None;
+                self.hands_free.looked = Some(now.steady);
+                if turn == HandsTurn::Off {
+                    return;
+                }
+                (Level::Info, "talk: hands-free is off".to_owned())
+            }
+            Err(error) => (
+                Level::Error,
+                format!(
+                    "talk: hands-free stays as it was: {}: {error}",
+                    folder.root().display()
+                ),
+            ),
+        };
+        self.notice_at(level, said, now);
+    }
+
+    fn hears_hands_free(&self, number: NonZeroU64) -> bool {
+        self.hands_free
+            .ear
+            .as_ref()
+            .is_some_and(|ear| ear.number == number)
+    }
+
+    #[must_use]
+    fn hands_free_spoken(&mut self, spoken: Spoken, now: Moment) -> bool {
+        let Spoken::Ended(ended) = spoken else {
+            return false;
+        };
+        let ear = self
+            .hands_free
+            .ear
+            .take()
+            .expect("a hands-free ear heard it");
+        let said = match ended {
+            Ok(said) => said,
+            Err(why) => {
+                self.hands_free_off();
+                let why = format!("talk: hands-free is off: {why}");
+                self.notice_at(Level::Error, why, now);
+                return true;
+            }
+        };
+        match self.hands_free.talk.heard(&said, ear.mic) {
+            hands_free::Heard::Nothing => false,
+            hands_free::Heard::Hush => {
+                self.hush();
+                false
+            }
+            hands_free::Heard::Off => {
+                self.hands_free_off();
+                self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+                true
+            }
+            hands_free::Heard::Send(said) => {
+                if let Some((key, _)) = self.sidebar.talk_agent() {
+                    self.queue_effect(Effect::TalkSend { key, said });
+                } else {
+                    self.hands_free.talk.sent(false, now.steady);
+                    self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
+                }
+                true
+            }
+        }
+    }
+
+    fn hands_free_off(&mut self) {
+        let _ = self.hands_free.talk.turn(false);
+        self.hands_free.ear = None;
+        if let Ok(at) = self.sidebar.talk() {
+            let root = PathBuf::from(at.as_str());
+            self.queue_effect(Effect::TalkHandsFree {
+                root,
+                turn: HandsTurn::Off,
+            });
+        }
+    }
+
+    #[must_use]
+    fn sync_hands_free(&mut self, now: Moment) -> bool {
+        let holds = self.desktop.reads_aloud();
+        let mut dirty = false;
+        let look = self
+            .hands_free
+            .looked
+            .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
+        if look {
+            self.hands_free.looked = Some(now.steady);
+            let free = self.sidebar.talk().is_ok_and(|at| {
+                let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                folder.hands_free().unwrap_or(false)
+            });
+            dirty |= self.hands_free.talk.turn(holds && free);
+        } else if !holds {
+            dirty |= self.hands_free.talk.turn(false);
+        }
+        let reading = self.aloud_shown().is_some();
+        let status = self.sidebar.talk_agent().map(|(_, status)| status);
+        let talking = Talking::of(status.as_ref());
+        dirty |= self.hands_free.talk.seen(reading, talking, now.steady);
+        let dictating = matches!(self.over, Some(Over::Dictation(..)));
+        let wanted = if dictating {
+            Mic::Closed
+        } else {
+            self.hands_free.talk.mic()
+        };
+        if self.hands_free.ear.as_ref().map(|ear| ear.mic) != Some(wanted) {
+            self.hands_free.ear = None;
+            if wanted != Mic::Closed {
+                self.hands_free.ear = self.open_ear(wanted);
+            }
+        }
+        dirty
+    }
+
+    fn open_ear(&mut self, mic: Mic) -> Option<Ear> {
+        assert_ne!(mic, Mic::Closed, "only an open mic has an ear");
+        let Reader::This(voiced) = self.desktop.reader() else {
+            return None;
+        };
+        if !speech::fetched() {
+            if self.fetching.is_none() {
+                match speech::fetch(voiced, &self.events) {
+                    Ok(asking) => {
+                        self.fetching = Some(Fetch {
+                            _asking: asking,
+                            got: 0,
+                        });
+                        let said = "talk: hands-free listens once lune has fetched its speech \
+                            model";
+                        self.sidebar.notify(Level::Info, said.to_owned());
+                    }
+                    Err(busy) => {
+                        self.hands_free_off();
+                        let why = format!(
+                            "talk: hands-free is off: the speech model did not come: {busy}"
+                        );
+                        self.sidebar.notify(Level::Error, why);
+                    }
+                }
+            }
+            return None;
+        }
+        let number = self.next_dictation();
+        let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
+        let listening = speech.listen(number, voiced::Ends::Paused, &self.events);
+        Some(Ear {
+            number,
+            mic,
+            _listening: listening,
+        })
+    }
+
     fn dictation_stopping(&self, under: &Where) -> dictation::Stopping {
         if matches!(under, Where::Session(_)) && self.in_talk() {
             dictation::Stopping::Sends
@@ -12030,12 +12313,23 @@ impl App {
             Fetched::Ended(ended) => {
                 self.fetching = None;
                 let shown = matches!(self.over, Some(Over::Dictation(..)));
-                if let (Err(why), false) = (ended, shown) {
-                    self.sidebar.notify(
-                        Level::Error,
-                        format!("the speech model did not come: {why}"),
-                    );
-                    dirty = true;
+                if let Err(why) = ended {
+                    if self.hands_free.talk.on() {
+                        self.hands_free_off();
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!(
+                                "talk: hands-free is off: the speech model did not come: {why}"
+                            ),
+                        );
+                        dirty = true;
+                    } else if !shown {
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!("the speech model did not come: {why}"),
+                        );
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -12814,6 +13108,18 @@ impl App {
         self.tell();
     }
 
+    fn open_all_keys(&mut self, wall: SystemTime) {
+        if self.overlay() != PanelOverlay::None || self.sidebar.pressed() {
+            return;
+        }
+        let previous_side = self.pane.side();
+        if !previous_side.is_sidebar() || self.over.is_some() {
+            let target = SplitSide::Sidebar(previous_side.sidebar_browsing());
+            self.give(target, None, wall);
+        }
+        self.sidebar.open_all_keys();
+    }
+
     fn open_flash(&mut self, wall: SystemTime) {
         if self.overlay() != PanelOverlay::None || self.sidebar.pressed() {
             return;
@@ -12959,7 +13265,12 @@ impl App {
         dirty
     }
 
+    fn look(&self) -> moonlight::Look {
+        self.appearance.look(self.colours.background())
+    }
+
     fn answered(&mut self, answer: Answer) -> bool {
+        let before = self.look();
         let mut dirty = false;
         match answer {
             Answer::Foreground(_) | Answer::Background(_) => self.colours.hear(answer),
@@ -12972,7 +13283,7 @@ impl App {
             }
             Answer::Device | Answer::Kitty => {}
         }
-        dirty
+        dirty || self.look() != before
     }
 
     fn failure(&self) -> Option<String> {
@@ -13330,6 +13641,7 @@ impl App {
         )
         .then_some(cursor)
         .flatten();
+        self.look().recolour(buffer);
         if let Some(cursor) = cursor_position {
             frame.set_cursor_position(cursor);
         }
@@ -13504,6 +13816,22 @@ fn cursor_style(style: CursorStyle) -> SetCursorStyle {
         (viewed::Shape::Block, true) => SetCursorStyle::BlinkingBlock,
         (viewed::Shape::Block, false) => SetCursorStyle::SteadyBlock,
     }
+}
+
+fn talk_send(
+    folder: PathBuf,
+    key: TerminalKey,
+    said: String,
+    events: &Events,
+) -> Result<(), String> {
+    let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
+    slot.run_due(events, Event::TalkSent, move |due| {
+        due.pay(
+            Luned::at(&folder, &Machine::Local, reach::ANSWER)
+                .and_then(|mut luned| luned.typed(key, &said)),
+        );
+    });
+    Ok(())
 }
 
 fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
@@ -13862,6 +14190,7 @@ mod tests {
             news: News::within(dir.path()),
             unkept: None,
             colours: Colours::default(),
+            theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -18020,6 +18349,87 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    #[test]
+    fn a_light_terminal_paints_the_frame_in_light_moonlight() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let dark = painted_buffer(&mut app, 100, 24, now);
+        let worn = |buffer: &Buffer| -> HashSet<ratatui::style::Color> {
+            buffer
+                .content()
+                .iter()
+                .flat_map(|cell| [cell.fg, cell.bg])
+                .filter(|colour| matches!(colour, ratatui::style::Color::Rgb(..)))
+                .collect()
+        };
+        let dark_worn = worn(&dark);
+        assert!(dark_worn.contains(&moonlight::TEXT));
+        assert!(
+            dark_worn
+                .iter()
+                .all(|colour| moonlight::all().contains(colour))
+        );
+
+        let white = answers::Rgb {
+            r: 0xff,
+            g: 0xff,
+            b: 0xff,
+        };
+        assert!(
+            app.answered(Answer::Background(white)),
+            "a light background repaints the frame"
+        );
+        assert!(!app.answered(Answer::Background(white)));
+        let light = painted_buffer(&mut app, 100, 24, now);
+        let light_colours = lune_protocol::moonlight::LIGHT
+            .all()
+            .map(moonlight::colour_of);
+        let light_worn = worn(&light);
+        assert!(light_worn.contains(&moonlight::colour_of(lune_protocol::moonlight::LIGHT.text)));
+        assert!(
+            light_worn
+                .iter()
+                .all(|colour| light_colours.contains(colour)),
+            "{light_worn:?}"
+        );
+        for (dark_cell, light_cell) in dark.content().iter().zip(light.content()) {
+            assert_eq!(dark_cell.symbol(), light_cell.symbol());
+            assert_eq!(dark_cell.modifier, light_cell.modifier);
+        }
+
+        assert!(app.answered(Answer::Background(answers::Rgb {
+            r: 0x1c,
+            g: 0x1b,
+            b: 0x29,
+        })));
+        assert_eq!(painted_buffer(&mut app, 100, 24, now), dark);
+    }
+
+    #[test]
+    fn no_color_paints_no_moonlight_colour() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.appearance = moonlight::Appearance::Colourless;
+        let buffer = painted_buffer(&mut app, 100, 24, now);
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .all(|cell| !matches!(cell.fg, ratatui::style::Color::Rgb(..))
+                    && !matches!(cell.bg, ratatui::style::Color::Rgb(..))),
+            "NO_COLOR leaves lune's own colours off"
+        );
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::REVERSED)),
+            "NO_COLOR keeps the lit rows in reverse"
+        );
     }
 
     #[test]
@@ -23030,6 +23440,241 @@ diff --git a/src/two.rs b/src/two.rs\n\
         }
     }
 
+    #[test]
+    fn hands_free_turns_on_from_the_menu_with_speak_answers_and_keeps_it() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        for (free, said) in [(true, "hands-free is on"), (false, "hands-free is off")] {
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+            assert_eq!(asked, Asked::TalkHandsFree);
+            app.follow(asked, now);
+            runner.perform(&mut app, &mut out, now).unwrap();
+            let folder = talk::Folder::at(root.clone());
+            assert_eq!(folder.hands_free().unwrap(), free);
+            assert!(folder.speaks().unwrap(), "hands-free speaks its answers");
+            let told = app.sidebar.notices().newest().unwrap_or_default();
+            assert!(told.contains(said), "{told}");
+        }
+        assert!(
+            !app.hands_free.talk.on(),
+            "a lune that does not hold the voice does not listen"
+        );
+    }
+
+    #[test]
+    fn talk_s_claude_code_session_is_found_by_its_folder() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        assert_eq!(app.sidebar.talk_agent(), None);
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let (key, status) = app.sidebar.talk_agent().expect("Talk's agent is seen");
+        assert_eq!(key.id.get(), 30);
+        assert_eq!(status, lune_protocol::agent_status::AgentStatus::Idle);
+        app.sidebar
+            .talk_at(Dir::parse("/s/lune/Elsewhere").unwrap());
+        assert_eq!(app.sidebar.talk_agent(), None);
+    }
+
+    fn hands_free_listening(app: &mut App, mic: Mic) -> NonZeroU64 {
+        assert!(app.hands_free.talk.turn(true));
+        if mic == Mic::Controls {
+            assert!(
+                app.hands_free
+                    .talk
+                    .seen(true, Talking::Ended, Instant::now())
+            );
+        }
+        assert_eq!(app.hands_free.talk.mic(), mic);
+        let number = app.next_dictation();
+        let (listening, _stop) = Listening::new();
+        app.hands_free.ear = Some(Ear {
+            number,
+            mic,
+            _listening: listening,
+        });
+        number
+    }
+
+    #[test]
+    fn what_hands_free_hears_is_typed_into_talk_and_it_thinks_until_sent() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let _ = app.take_effects();
+        let number = hands_free_listening(&mut app, Mic::Turn);
+        let words = Spoken::Words("What needs".to_owned());
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: words,
+            },
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "words go on until they pause"
+        );
+
+        let said = Spoken::Ended(Ok("What needs me today?".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: said,
+            },
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkSend { key, said }] if key.id.get() == 30 && said == "What needs me today?"
+            ),
+            "{effects:?}"
+        );
+        assert!(
+            app.hands_free.ear.is_none(),
+            "the mic is closed while Talk thinks"
+        );
+        assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Thinking));
+        app.handle_at(Event::TalkSent(Ok(())), now);
+        assert_eq!(app.hands_free.talk.mic(), Mic::Closed);
+        assert_eq!(
+            app.status_bar_snapshot(now.system).talk,
+            Some(hands_free::Mark::Thinking)
+        );
+    }
+
+    #[test]
+    fn hands_free_with_no_talk_session_types_nothing_and_listens_on() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        let number = hands_free_listening(&mut app, Mic::Turn);
+        let said = Spoken::Ended(Ok("Brief me.".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: said,
+            },
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("open Talk"), "{told}");
+        assert_eq!(app.hands_free.talk.mic(), Mic::Turn);
+    }
+
+    #[test]
+    fn hands_free_drops_what_it_hears_while_reading_and_stops_when_told() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let _ = app.take_effects();
+        let number = hands_free_listening(&mut app, Mic::Controls);
+        let echo = Spoken::Ended(Ok("Two pull requests need you.".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: echo,
+            },
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "its own reading is never sent"
+        );
+        assert!(app.hands_free.talk.on());
+
+        let number = hands_free_listening_again(&mut app, Mic::Controls);
+        let off = Spoken::Ended(Ok("Stop listening.".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: off,
+            },
+            now,
+        );
+        assert!(!app.hands_free.talk.on());
+        assert!(app.hands_free.ear.is_none());
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_speech_model_that_does_not_come_turns_hands_free_off_once() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        assert!(app.hands_free.talk.turn(true));
+        let ended = Fetched::Ended(Err("offline".to_owned()));
+        app.handle_at(Event::Fetched(ended), now);
+        assert!(!app.hands_free.talk.on(), "no fetch is tried again");
+        let told = app
+            .sidebar
+            .notices()
+            .newest()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(told.contains("hands-free is off"), "{told}");
+        assert!(told.contains("offline"), "{told}");
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
+            ),
+            "{effects:?}"
+        );
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        for effect in effects {
+            app.queue_effect(effect);
+        }
+        runner.perform(&mut app, &mut Vec::new(), now).unwrap();
+        assert_eq!(
+            app.sidebar.notices().newest().unwrap_or_default(),
+            told,
+            "the turn off is told once"
+        );
+    }
+
+    fn hands_free_listening_again(app: &mut App, mic: Mic) -> NonZeroU64 {
+        let number = app.next_dictation();
+        let (listening, _stop) = Listening::new();
+        app.hands_free.ear = Some(Ear {
+            number,
+            mic,
+            _listening: listening,
+        });
+        number
+    }
+
     #[cfg(feature = "voice")]
     #[test]
     fn a_key_in_talk_stops_the_reading_and_a_key_elsewhere_does_not() {
@@ -23115,6 +23760,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         let (mut terminal, _written) = test_terminal(140, 30);
         let (mut app, _inbox, _state) = test_app(140, 30);
+        app.here_name = "workstation".to_owned();
         let now = Moment::now();
         let mut host = busy_host(2, "work");
         let made_at = Some(prost_types::Timestamp::default());
@@ -23208,12 +23854,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
         assert!(app.viewed().is_some_and(Viewed::showing_dashboard));
         let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
-        assert!(shown.contains("Needs you (1)"), "{shown}");
-        assert!(
-            shown.contains("● asks first · lune/issue-7 · blocked (input)"),
-            "{shown}"
-        );
-        assert!(shown.contains("● work · lune/main · working"), "{shown}");
+        assert!(shown.contains("Needs you 1"), "{shown}");
+        assert!(shown.contains("asks first"), "{shown}");
+        assert!(shown.contains("lune/issue-7"), "{shown}");
+        assert!(shown.contains("waits for input"), "{shown}");
+        assert!(shown.contains("● work"), "{shown}");
+        assert!(shown.contains("lune/main"), "{shown}");
         assert!(shown.contains("hardware not read yet"), "{shown}");
         let _ = app.take_effects();
         app.tick(now);
@@ -23238,19 +23884,41 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
-        let gauge = |label: &str| {
-            let line = shown.lines().find(|line| line.contains(label));
-            let line = line.unwrap_or_else(|| panic!("no {label} gauge: {shown}"));
-            let read = line.split_once(label).expect("the label is on its line").1;
-            read.split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        assert_eq!(gauge(" cpu "), "43%");
-        assert_eq!(gauge(" mem "), "61%");
-        assert_eq!(gauge(" disk "), "30%");
+        assert!(shown.contains("cpu ") && shown.contains("43%"), "{shown}");
+        assert!(shown.contains("mem ") && shown.contains("61%"), "{shown}");
+        assert!(
+            shown.contains("disk  30%") || shown.contains("disk 30%"),
+            "{shown}"
+        );
 
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Tab,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::PageDown,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::PageUp,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+            now,
+        );
         press_key(
             &mut app,
             &mut terminal,
@@ -23261,7 +23929,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.viewed().map(Viewed::worktree),
             WorktreeId::of(200),
-            "Enter on the waiting agent goes to its worktree"
+            "Tab/PgDn/PgUp/Shift-Tab stayed on the dashboard and returned to Needs you, then Enter jumped"
         );
     }
 

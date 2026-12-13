@@ -524,6 +524,54 @@ fn path(word: &str) -> bool {
     named && (home || nested)
 }
 
+pub const REST_ON_SCREEN: &str = "The rest is on screen.";
+
+pub fn heard_first(written: &str, bytes_max: usize) -> String {
+    assert!(
+        bytes_max > REST_ON_SCREEN.len() + ". ".len(),
+        "the first part and its end fit"
+    );
+    let whole = heard(written, usize::MAX);
+    if whole.len() <= bytes_max {
+        return whole;
+    }
+    let room = bytes_max - REST_ON_SCREEN.len() - ". ".len();
+    let first = first_part(&whole, room);
+    assert!(first.len() <= room);
+    assert!(whole.starts_with(first), "the first part is read as it is");
+    let mut spoken = first.to_owned();
+    if !spoken.is_empty() {
+        end_sentence(&mut spoken);
+        spoken.push(' ');
+    }
+    spoken.push_str(REST_ON_SCREEN);
+    assert!(spoken.len() <= bytes_max);
+    spoken
+}
+
+fn first_part(whole: &str, bytes_max: usize) -> &str {
+    assert!(whole.len() > bytes_max, "only what does not fit is parted");
+    assert!(
+        !whole.contains("  "),
+        "{whole:?} parts words with one space"
+    );
+    let mut word_end = 0;
+    let mut sentence_end = None;
+    for (at, _) in whole.match_indices(' ') {
+        if at > bytes_max {
+            break;
+        }
+        word_end = at;
+        if whole[..at].ends_with(['.', '!', '?']) {
+            sentence_end = Some(at);
+        }
+    }
+    match sentence_end {
+        Some(end) => &whole[..end],
+        None => whole[..word_end].trim_end_matches([',', ';', ':', ' ']),
+    }
+}
+
 fn within(spoken: &str, bytes_max: usize) -> &str {
     if spoken.len() <= bytes_max {
         return spoken;
@@ -1432,6 +1480,35 @@ mod tests {
         assert_eq!(heard(long, 40), "One sentence here. Another one there.");
         assert_eq!(heard(long, 10), "One senten");
         assert_eq!(heard("ééé", 3), "é");
+    }
+
+    #[test]
+    fn a_long_answer_is_heard_up_to_a_sentence_and_the_rest_is_left_on_screen() {
+        let short = "## Done\n- [#1154](https://x.y/1183) merged.\n";
+        assert_eq!(heard_first(short, 64), heard(short, 64));
+        let long = "One sentence here. Another one there. A third one.";
+        assert_eq!(
+            heard_first(long, long.len() - 1),
+            format!("One sentence here. {REST_ON_SCREEN}")
+        );
+        assert_eq!(heard_first(long, long.len()), long);
+        let unbroken = "words without an end ".repeat(4);
+        assert_eq!(
+            heard_first(&unbroken, 48),
+            format!("words without an end. {REST_ON_SCREEN}"),
+            "a sentence too long to fit is cut between words"
+        );
+        assert_eq!(
+            heard_first(&"x".repeat(80), 30),
+            REST_ON_SCREEN,
+            "a first word too long to fit leaves only the pointer"
+        );
+        let dotted = "It took 1.5 hours to read lune.log and more after that, then a good while longer than we thought.";
+        assert_eq!(
+            heard_first(dotted, 79),
+            format!("It took 1.5 hours to read lune.log and more after that. {REST_ON_SCREEN}"),
+            "a dot inside a word ends no sentence, and a comma before the cut gives way to a stop"
+        );
     }
 
     #[cfg(feature = "voice")]

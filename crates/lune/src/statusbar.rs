@@ -21,6 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::actions;
 use crate::agents;
 use crate::cadence::Cadence;
+use crate::hands_free;
 use crate::icons;
 use crate::menu;
 use crate::moonlight;
@@ -296,6 +297,7 @@ pub struct Snapshot {
     pub hardware: Option<Use>,
     pub forwards: Vec<Port>,
     pub update: Option<update::Mark>,
+    pub talk: Option<hands_free::Mark>,
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
@@ -730,6 +732,9 @@ fn build(
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(talk) = build_talk(snapshot, policy) {
+        push_segment(&mut right, talk);
+    }
     if let Some(update) = build_update(snapshot, policy) {
         push_segment(&mut right, update);
     }
@@ -1019,7 +1024,7 @@ fn build_taken_over_flow(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<S
     }
     let flow = snapshot.taken_over_flow.as_ref()?;
     let style = Style::new()
-        .fg(moonlight::colour_of(FlowBadgeKind::Paused.hue()))
+        .fg(moonlight::hue(FlowBadgeKind::Paused.hue()))
         .add_modifier(Modifier::BOLD);
     let mut spans = Vec::with_capacity(3);
     spans.push(Span::styled(
@@ -1105,6 +1110,19 @@ fn build_view(
         return None;
     }
     Some(ViewRendered { spans, age_since })
+}
+
+fn build_talk(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
+    let mark = snapshot.talk?;
+    let shown = if policy.tier().show_forwards() {
+        format!("{} {}", mark.icon(), mark.word())
+    } else {
+        mark.icon().to_owned()
+    };
+    Some(vec![Span::styled(
+        shown,
+        Style::new().fg(moonlight::ACCENT),
+    )])
 }
 
 fn build_update(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
@@ -1502,6 +1520,7 @@ mod tests {
             hardware: None,
             forwards: Vec::new(),
             update: None,
+            talk: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::BLUE,
@@ -1849,6 +1868,7 @@ mod tests {
             hardware: None,
             forwards: Vec::new(),
             update: None,
+            talk: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::MAUVE,
@@ -2468,6 +2488,69 @@ mod tests {
             draw(&mut buf, wide, &other, SpinnerFrame::REST, wall);
             let row = row_text(&buf, wide);
             assert!(!row.contains(&hint), "{mode:?}: {row}");
+        }
+    }
+
+    #[test]
+    fn hands_free_talk_shows_what_it_does_on_the_bar() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 80, 1);
+        for mark in [
+            hands_free::Mark::Listening,
+            hands_free::Mark::Thinking,
+            hands_free::Mark::Speaking,
+        ] {
+            let snapshot = Snapshot {
+                talk: Some(mark),
+                ..Snapshot::default()
+            };
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            let shown = format!("{} {}", mark.icon(), mark.word());
+            assert!(row.contains(&shown), "{row}");
+        }
+        let mut buffer = Buffer::empty(area);
+        draw(
+            &mut buffer,
+            area,
+            &Snapshot::default(),
+            SpinnerFrame::REST,
+            wall,
+        );
+        assert!(!row_text(&buffer, area).contains("listening"));
+    }
+
+    #[test]
+    fn a_narrow_bar_sheds_the_hands_free_word_before_its_mark() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mark = hands_free::Mark::Listening;
+        let snapshot = Snapshot {
+            talk: Some(mark),
+            ..Snapshot::default()
+        };
+        let rows: Vec<String> = (1..=40)
+            .map(|width| {
+                let area = Rect::new(0, 0, width, 1);
+                let mut buffer = Buffer::empty(area);
+                draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+                row_text(&buffer, area)
+            })
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(mark.icon()) && !row.contains(mark.word())),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains(mark.word())),
+            "{rows:#?}"
+        );
+        for row in &rows {
+            assert!(
+                !row.contains("listenin") || row.contains(mark.word()),
+                "{row}"
+            );
         }
     }
 

@@ -35,7 +35,21 @@ const LAST_TALK: &str = "last-talk";
 
 const SPEAKS: &str = "speaks";
 
+const HANDS_FREE: &str = "hands-free";
+
 const ANSWERED_BYTES_MAX: u64 = 4 * 1024 * 1024;
+
+const HEARD_CHARS_PER_SEC: usize = 15;
+
+const HEARD_SECS_MAX: usize = 55;
+
+pub const HEARD_BYTES_MAX: usize = HEARD_CHARS_PER_SEC * HEARD_SECS_MAX;
+
+pub const HEARD: &str = "\
+Talk speaks this answer aloud, and the user hears it rather than reads it. \
+Answer for listening, as the lune-talk skill says under \"When heard\": the most \
+important thing first, one item per sentence, no tables, lists of links or ids, \
+things named the way they sound, and at most one question, at the end.";
 
 const KEPT_BYTES_MAX: u64 = 128;
 
@@ -78,6 +92,16 @@ const SETTINGS: &str = r#"{
     ]
   },
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lune talk --asked || true"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
@@ -96,7 +120,30 @@ const _: () = assert!(AWAY.as_secs() > 0);
 const _: () = assert!(KEPT_BYTES_MAX as usize > UUID_BYTES);
 const _: () = assert!(PROJECTS_LOOKED_MAX > 0);
 const _: () = assert!(ANSWERED_BYTES_MAX as usize > BYTES_MAX);
+const _: () = assert!(HEARD_BYTES_MAX <= BYTES_MAX);
+const _: () = assert!(HEARD_BYTES_MAX > 2 * aloud::REST_ON_SCREEN.len());
 const _: () = assert!(SKILL.len() > "---\nname: lune-talk\n".len());
+
+fn marked(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn mark(root: &Path, name: &str, marked: bool) -> io::Result<()> {
+    let path = root.join(name);
+    if marked {
+        fs::create_dir_all(root)?;
+        return fs::write(path, "");
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 pub fn folder() -> Result<PathBuf, String> {
     let folder =
@@ -300,30 +347,39 @@ impl Folder {
     }
 
     pub fn speaks(&self) -> io::Result<bool> {
-        match fs::metadata(self.root.join(SPEAKS)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+        marked(&self.root.join(SPEAKS))
     }
 
     pub fn speak(&self, speaks: bool) -> io::Result<()> {
-        let path = self.root.join(SPEAKS);
-        if speaks {
-            fs::create_dir_all(&self.root)?;
-            return fs::write(path, "");
-        }
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        mark(&self.root, SPEAKS, speaks)
     }
 
     pub fn speak_otherwise(&self) -> io::Result<bool> {
         let speaks = !self.speaks()?;
         self.speak(speaks)?;
         Ok(speaks)
+    }
+
+    pub fn hands_free(&self) -> io::Result<bool> {
+        marked(&self.root.join(HANDS_FREE))
+    }
+
+    pub fn free_hands(&self, free: bool) -> io::Result<()> {
+        if free {
+            self.speak(true)?;
+        }
+        mark(&self.root, HANDS_FREE, free)?;
+        assert!(
+            !free || self.speaks()?,
+            "hands-free Talk speaks its answers"
+        );
+        Ok(())
+    }
+
+    pub fn free_hands_otherwise(&self) -> io::Result<bool> {
+        let free = !self.hands_free()?;
+        self.free_hands(free)?;
+        Ok(free)
     }
 
     pub fn away(&self, now: SystemTime) -> io::Result<bool> {
@@ -511,11 +567,13 @@ pub enum Said {
     Last,
     Briefed,
     Opened(Asked),
+    Asked,
     Answered,
 }
 
 pub fn run(said: Said, path: &Path) -> ExitCode {
     let went = match said {
+        Said::Asked => return asked(),
         Said::Answered => return answered(path),
         Said::Last | Said::Briefed => Ok(true),
         Said::Opened(asked) => cli_opened(asked, path),
@@ -561,12 +619,51 @@ fn answered(path: &Path) -> ExitCode {
         let answer = stopped.last_assistant_message.ok_or_else(|| {
             "the Stop hook's JSON holds no last_assistant_message: claude may be too old".to_owned()
         })?;
-        Ok(Some(aloud::heard(&answer, BYTES_MAX)))
+        Ok(Some(spoken(&answer)))
     });
     match spoken {
         Ok(None) => ExitCode::SUCCESS,
         Ok(Some(spoken)) if spoken.is_empty() => ExitCode::SUCCESS,
         Ok(Some(spoken)) => crate::commands::say(Some(&spoken), false, false, path),
+        Err(why) => {
+            eprintln!("lune: talk: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[must_use]
+pub fn spoken(answer: &str) -> String {
+    aloud::heard_first(answer, HEARD_BYTES_MAX)
+}
+
+#[must_use]
+pub fn hint(speaks: bool) -> Option<String> {
+    if !speaks {
+        return None;
+    }
+    let told = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": HEARD,
+        }
+    });
+    Some(told.to_string())
+}
+
+fn asked() -> ExitCode {
+    let speaks = folder().and_then(|root| {
+        let folder = Folder::at(root);
+        let speaks = folder.speaks();
+        speaks.map_err(|error| format!("{}: {error}", folder.root().display()))
+    });
+    match speaks {
+        Ok(speaks) => {
+            if let Some(hint) = hint(speaks) {
+                println!("{hint}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(why) => {
             eprintln!("lune: talk: {why}");
             ExitCode::FAILURE
@@ -605,19 +702,20 @@ fn lines(briefed: bool) -> Result<String, String> {
     };
     let session = folder.session().map_err(failed)?;
     let session = session.map_or_else(|| "none yet".to_owned(), |it| it.to_string());
-    let speaks = if folder.speaks().map_err(failed)? {
-        "yes"
-    } else {
-        "no"
-    };
+    let said = |yes: bool| if yes { "yes" } else { "no" };
+    let speaks = said(folder.speaks().map_err(failed)?);
+    let hands_free = said(folder.hands_free().map_err(failed)?);
     Ok(format!(
-        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nfolder: {}",
+        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nhands-free: \
+         {hands_free}\nfolder: {}",
         folder.root().display()
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     fn scratch() -> tempfile::TempDir {
@@ -743,6 +841,12 @@ mod tests {
             settings["hooks"]["Stop"][0]["hooks"][0]["command"], "lune talk --answered",
             "every finished answer goes to lune, which reads it where Talk speaks"
         );
+        assert_eq!(
+            settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+            "lune talk --asked || true",
+            "every turn asks lune whether its answer will be heard, and a lune too old to know \
+             --asked, whose usage error exits 2, does not block the prompt"
+        );
         assert!(read("CLAUDE.md").contains("lune-talk"));
         assert!(SKILL.starts_with("---\nname: lune-talk\n"));
         assert_eq!(folder.last_talk().unwrap(), None);
@@ -765,6 +869,73 @@ mod tests {
         assert!(!folder.speaks().unwrap());
         folder.speak(false).unwrap();
         assert!(!folder.speaks().unwrap());
+    }
+
+    #[test]
+    fn the_agent_is_told_to_answer_for_listening_only_where_talk_speaks() {
+        assert_eq!(hint(false), None, "a quiet Talk's turns are unchanged");
+        let told: serde_json::Value = serde_json::from_str(&hint(true).unwrap()).unwrap();
+        let output = &told["hookSpecificOutput"];
+        assert_eq!(output["hookEventName"], "UserPromptSubmit");
+        assert_eq!(output["additionalContext"], HEARD);
+        assert!(
+            SKILL.contains("## When heard"),
+            "the hint points at a part of the skill that is there"
+        );
+    }
+
+    #[test]
+    fn a_long_night_s_brief_is_heard_in_under_a_minute() {
+        let mut brief = String::from("## Done\n77 pull requests merged across 4 repositories.\n");
+        for number in 1100..1177 {
+            writeln!(
+                brief,
+                "- [#{number}](https://github.com/o/lune/pull/{number}) makes the sidebar \
+                 show one more thing the user asked for, merged as f3ba9a55."
+            )
+            .unwrap();
+        }
+        brief.push_str("\n## Needs you\n");
+        for project in ["elo", "lune", "site"] {
+            writeln!(
+                brief,
+                "- **{project}** is paused: run `gh auth refresh -s workflow`, then say resume."
+            )
+            .unwrap();
+        }
+        brief.push_str("\n## Next\n- Start #1176 on agy.\n");
+        let said = spoken(&brief);
+        assert!(said.len() <= HEARD_BYTES_MAX, "{said}");
+        let secs = said.chars().count() / HEARD_CHARS_PER_SEC;
+        assert!(secs < 60, "{secs}s aloud: {said}");
+        assert!(said.starts_with("Done. 77 pull requests merged"), "{said}");
+        assert!(said.ends_with(aloud::REST_ON_SCREEN), "{said}");
+        let quick = "## Done\nNothing merged.\n## Needs you\nNothing.\n";
+        assert_eq!(spoken(quick), "Done. Nothing merged. Needs you. Nothing.");
+    }
+
+    #[test]
+    fn hands_free_talk_speaks_and_keeps_both_choices() {
+        let root = scratch();
+        let folder = Folder::at(root.path().join("Talk"));
+        assert!(!folder.hands_free().unwrap(), "a new Talk waits on keys");
+        assert!(folder.free_hands_otherwise().unwrap());
+        let again = Folder::at(root.path().join("Talk"));
+        assert!(again.hands_free().unwrap());
+        assert!(again.speaks().unwrap(), "hands-free turns on Speak answers");
+        folder.prepare().unwrap();
+        assert!(
+            folder.hands_free().unwrap(),
+            "opening Talk keeps the choice"
+        );
+        assert!(!folder.free_hands_otherwise().unwrap());
+        assert!(!folder.hands_free().unwrap());
+        assert!(
+            folder.speaks().unwrap(),
+            "turning it off leaves Speak answers be"
+        );
+        folder.free_hands(false).unwrap();
+        assert!(!folder.hands_free().unwrap());
     }
 
     #[test]
