@@ -1635,6 +1635,7 @@ enum ReviewSyncFlight {
         generation: NonZeroU64,
         target: Box<ReviewSyncTarget>,
         resync: Option<bool>,
+        saved_since: bool,
     },
 }
 
@@ -1663,8 +1664,18 @@ impl ReviewSyncState {
     }
 }
 
+const REVIEW_MUTATIONS_QUEUED_MAX: usize = 64;
+
+const REVIEW_MUTATIONS_FULL: &str = "too many review saves are waiting; try again once they finish";
+
 type QueuedReviewMutation = (NonZeroU64, Box<ReviewMutation>);
 type CompletedReviewMutation = (Box<ReviewMutation>, Option<QueuedReviewMutation>);
+
+enum Enqueued {
+    Run(NonZeroU64, Box<ReviewMutation>),
+    Waits,
+    Full(Box<ReviewMutation>),
+}
 
 struct ReviewMutationDirQueue {
     in_flight: Option<QueuedReviewMutation>,
@@ -1689,10 +1700,14 @@ impl ReviewMutationQueues {
         next
     }
 
-    fn enqueue(
-        &mut self,
-        mutation: Box<ReviewMutation>,
-    ) -> Option<(NonZeroU64, Box<ReviewMutation>)> {
+    fn enqueue(&mut self, mutation: Box<ReviewMutation>) -> Enqueued {
+        if self
+            .by_dir
+            .get(&mutation.dir)
+            .is_some_and(|queue| queue.queued.len() >= REVIEW_MUTATIONS_QUEUED_MAX)
+        {
+            return Enqueued::Full(mutation);
+        }
         let id = self.next_id();
         let entry =
             self.by_dir
@@ -1702,11 +1717,13 @@ impl ReviewMutationQueues {
                     queued: VecDeque::new(),
                 });
         if entry.in_flight.is_none() {
+            assert!(entry.queued.is_empty());
             entry.in_flight = Some((id, mutation.clone()));
-            Some((id, mutation))
+            Enqueued::Run(id, mutation)
         } else {
             entry.queued.push_back((id, mutation));
-            None
+            assert!(entry.queued.len() <= REVIEW_MUTATIONS_QUEUED_MAX);
+            Enqueued::Waits
         }
     }
 
@@ -5997,6 +6014,11 @@ impl App {
                 if let Some((completed, next)) =
                     self.review_mutations.complete(&dir, id, saved_revision)
                 {
+                    if let ReviewSyncFlight::InFlight { saved_since, .. } =
+                        &mut self.review_sync.flight
+                    {
+                        *saved_since = true;
+                    }
                     let mut dirty = false;
                     let mut notice = None;
                     let _ = self.pane.with_viewed_mut(|right| {
@@ -6005,6 +6027,11 @@ impl App {
                         dirty |= pane_dirty;
                         notice = pane_notice;
                     });
+                    if notice.is_none()
+                        && let Err(why) = &result
+                    {
+                        notice = Some(completed.error_kind.format_notice(why));
+                    }
                     if let Some(msg) = notice {
                         self.sidebar.notify(Level::Error, msg);
                         dirty = true;
@@ -8303,8 +8330,21 @@ impl App {
                 true
             }
             ReviewAction::MutateFindings(mutation) => {
-                if let Some((id, mutation)) = self.review_mutations.enqueue(mutation) {
-                    self.queue_effect(Effect::MutateReview { id, mutation });
+                match self.review_mutations.enqueue(mutation) {
+                    Enqueued::Run(id, mutation) => {
+                        self.queue_effect(Effect::MutateReview { id, mutation });
+                    }
+                    Enqueued::Waits => {}
+                    Enqueued::Full(mutation) => {
+                        let refused = Err(REVIEW_MUTATIONS_FULL.to_owned());
+                        let _ = self.pane.with_viewed_mut(|right| {
+                            right.apply_review_mutation_result(&mutation, &refused)
+                        });
+                        self.sidebar.notify(
+                            Level::Error,
+                            mutation.error_kind.format_notice(REVIEW_MUTATIONS_FULL),
+                        );
+                    }
                 }
                 true
             }
@@ -10317,13 +10357,14 @@ impl App {
         review: Option<ReviewSyncOutcome>,
         findings: Option<FindingsSyncOutcome>,
     ) -> bool {
-        let resync = match &self.review_sync.flight {
+        let (resync, saved_since) = match &self.review_sync.flight {
             ReviewSyncFlight::InFlight {
                 generation: inflight_gen,
                 resync,
+                saved_since,
                 ..
             } if *inflight_gen == generation => {
-                let queued = *resync;
+                let queued = (*resync, *saved_since);
                 self.review_sync.flight = ReviewSyncFlight::Idle;
                 queued
             }
@@ -10332,10 +10373,23 @@ impl App {
             }
         };
         let mut dirty = false;
+        let mut stale_for_a_save = false;
+        let mut pinned = None;
         let pending_select = self.pending_findings_select.take();
         let pending_jump = self.pending_diff_jump.take();
         let mut keep_select = None;
         let mut keep_jump = None;
+        let mutations = &self.review_mutations;
+        let mut fresh = |dir: &Path| {
+            if mutations.has_pending_for(dir) {
+                return false;
+            }
+            if saved_since {
+                stale_for_a_save = true;
+                return false;
+            }
+            true
+        };
         let _ = self.pane.with_viewed_mut(|right| {
             let current_machine = right.machine().clone();
             let current_worktree = right.worktree();
@@ -10351,7 +10405,7 @@ impl App {
                         head_oid,
                         outcome,
                     } => {
-                        if !self.review_mutations.has_pending_for(&dir) {
+                        if fresh(&dir) {
                             dirty |=
                                 right.apply_review_findings_sync(&dir, &head_oid, &outcome, force);
                         }
@@ -10370,7 +10424,7 @@ impl App {
                         pin,
                         outcome,
                     } => {
-                        if !self.review_mutations.has_pending_for(&dir) {
+                        if fresh(&dir) {
                             let worktree_head = right.review_head_oid().cloned();
                             if pin {
                                 dirty |= right.apply_pinned_findings(
@@ -10378,6 +10432,7 @@ impl App {
                                     worktree_head.as_ref(),
                                     &outcome,
                                 );
+                                pinned = Some((dir, head_sha));
                             } else {
                                 dirty |= right.apply_pinned_findings_refresh(
                                     &dir,
@@ -10392,12 +10447,11 @@ impl App {
                         target: sync_target,
                         outcome,
                     } => {
-                        let blocked_by_mutation = matches!(
-                            &sync_target,
-                            FindingsSyncTarget::Available { dir, .. }
-                                if self.review_mutations.has_pending_for(dir)
-                        );
-                        if !blocked_by_mutation {
+                        let applies = match &sync_target {
+                            FindingsSyncTarget::Available { dir, .. } => fresh(dir),
+                            FindingsSyncTarget::Unavailable(_) => true,
+                        };
+                        if applies {
                             dirty |=
                                 right.apply_findings_sync(&sync_target, outcome.as_ref(), force);
                         }
@@ -10427,6 +10481,19 @@ impl App {
         });
         self.pending_findings_select = keep_select;
         self.pending_diff_jump = keep_jump;
+        if let Some((dir, head_sha)) = pinned
+            && self
+                .pending_pinned_review
+                .as_ref()
+                .is_some_and(|(_, _, _, pin_dir, pin_sha)| *pin_dir == dir && *pin_sha == head_sha)
+        {
+            self.pending_pinned_review = None;
+        }
+        let resync = if stale_for_a_save {
+            Some(resync.unwrap_or(false) || force)
+        } else {
+            resync
+        };
         if let Some(queued_force) = resync {
             dirty |= self.sync_review_findings(queued_force);
         }
@@ -10461,25 +10528,23 @@ impl App {
         }
 
         let mut dirty = false;
-        let pending_pin = self.pending_pinned_review.take();
-        let mut keep_pin = None;
         let mut pinned_findings = None;
-        if let Some((pin_on, pin_wt, pr, dir, head_sha)) = pending_pin
-            && pin_on == current_machine
-            && pin_wt == current_worktree
-        {
-            if has_findings {
-                pinned_findings = Some(PinnedFindingsLoad {
-                    pr,
-                    dir,
-                    head_sha,
-                    pin: true,
-                });
-            } else {
-                keep_pin = Some((pin_on, pin_wt, pr, dir, head_sha));
+        match &self.pending_pinned_review {
+            Some((pin_on, pin_wt, pr, dir, head_sha))
+                if *pin_on == current_machine && *pin_wt == current_worktree =>
+            {
+                if has_findings {
+                    pinned_findings = Some(PinnedFindingsLoad {
+                        pr: pr.clone(),
+                        dir: dir.clone(),
+                        head_sha: head_sha.clone(),
+                        pin: true,
+                    });
+                }
             }
+            Some(_) => self.pending_pinned_review = None,
+            None => {}
         }
-        self.pending_pinned_review = keep_pin;
 
         let mut immediate_review_unavailable = None;
         let mut immediate_findings_unavailable = None;
@@ -10664,6 +10729,7 @@ impl App {
                     generation,
                     target: Box::new(target.clone()),
                     resync: None,
+                    saved_since: false,
                 };
                 self.queue_effect(Effect::SyncReviewFindings {
                     generation,
@@ -26048,6 +26114,238 @@ diff --git a/src/lib.rs b/src/lib.rs
             }
             other => panic!("expected PostAck, got {other:?}"),
         }
+    }
+
+    const ON_A_REVIEW_PR: &str = "https://github.com/lorenzolfm/lune/pull/42";
+
+    fn review_json(head_sha: &str) -> String {
+        format!(
+            r#"{{"head_sha":"{head_sha}","summary":"Summary.","findings":[{{"id":"f1","tag":"comment","skill":"s","path":"src/lib.rs","line":2,"side":"RIGHT","summary":"Check","body":"initial body"}}]}}"#
+        )
+    }
+
+    fn save_review_at(state: &Path, head_sha: &str) -> PathBuf {
+        let review_dir = state.join("reviews/lorenzolfm/lune/42").join(head_sha);
+        std::fs::create_dir_all(&review_dir).unwrap();
+        std::fs::write(review_dir.join("review.json"), review_json(head_sha)).unwrap();
+        review_dir
+    }
+
+    fn app_on_a_review(
+        head_sha: &str,
+        found: luned::api::show_response::view::Found,
+    ) -> (App, Inbox, tempfile::TempDir, PathBuf) {
+        let (mut app, inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let review_dir = save_review_at(state.path(), head_sha);
+
+        let mut host = busy_host(2, "work");
+        let pr = lune_protocol::github::PullRequest {
+            page: lune_protocol::github::PullPage::parse(ON_A_REVIEW_PR).unwrap(),
+            state: lune_protocol::github::State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        host.pull_requests.push(pr.to_api("/w/lune"));
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: worktree.get(),
+                size: Some(show_request::Size {
+                    columns: 88,
+                    rows: 26,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 88,
+                        rows: 26,
+                    }),
+                    found: Some(found),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    let x = 1;\n+    let x = 2;\n }\n";
+        let diff = lune_protocol::diff::ReadDiff::new(
+            lune_protocol::said::Said::new("main".to_owned()).unwrap(),
+            lune_protocol::said::Said::new("pr-42".to_owned()).unwrap(),
+            patch.as_bytes().to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_head_oid(Some(lune_domain::flows::GitOid::parse(head_sha).unwrap()));
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: NonZeroU64::new(1).unwrap(),
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&diff))),
+            },
+            now,
+        );
+        drain_review_effects(&mut app, now);
+        (app, inbox, state, review_dir)
+    }
+
+    fn take_review_mutations(app: &mut App) -> Vec<(NonZeroU64, Box<ReviewMutation>)> {
+        app.take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::MutateReview { id, mutation } => Some((id, mutation)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sync_that_read_before_a_save_finished_does_not_undo_it() {
+        let head_sha = "0123456789abcdef0123456789abcdef01234567";
+        let (mut app, _inbox, _state, review_dir) =
+            app_on_a_review(head_sha, luned::api::show_response::view::Found::Review(()));
+        let now = Moment::now();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char(')'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        let _ = app.take_effects();
+
+        let _ = app.sync_review_findings(true);
+        let (generation, target, state_dir, force) = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SyncReviewFindings {
+                    generation,
+                    target,
+                    state_dir,
+                    force,
+                } => Some((generation, target, state_dir, force)),
+                _ => None,
+            })
+            .expect("a forced sync goes to a worker");
+        let (read_before, findings_before) = run_review_findings_sync(&state_dir, &target);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('x')))),
+            now,
+        );
+        let mut saves = take_review_mutations(&mut app);
+        assert_eq!(saves.len(), 1);
+        let (id, save) = saves.remove(0);
+        let read_revision = save.expected_revision;
+        let written = crate::review_findings::execute_review_mutation(&save);
+        assert!(matches!(
+            written,
+            Ok(luned::flows::review_store::UpdateOutcome::Saved { .. })
+        ));
+        app.handle_at(
+            Event::ReviewMutated {
+                id,
+                dir: review_dir.clone(),
+                result: written,
+            },
+            now,
+        );
+
+        app.handle_at(
+            Event::ReviewFindingsSynced {
+                generation,
+                target: Box::new(target),
+                force,
+                review: read_before.map(Box::new),
+                findings: findings_before.map(Box::new),
+            },
+            now,
+        );
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SyncReviewFindings { .. })),
+            "a sync held back by a save reads the review again"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('x')))),
+            now,
+        );
+        let mut saves = take_review_mutations(&mut app);
+        assert_eq!(saves.len(), 1);
+        let (_, next) = saves.remove(0);
+        assert_eq!(
+            next.expected_revision,
+            read_revision + 1,
+            "the pane keeps the revision the save wrote, not the one the sync read"
+        );
+        assert!(matches!(
+            crate::review_findings::execute_review_mutation(&next),
+            Ok(luned::flows::review_store::UpdateOutcome::Saved { .. })
+        ));
+    }
+
+    #[test]
+    fn a_pinned_review_survives_a_sync_that_replaces_its_load() {
+        let latest_sha = "0123456789abcdef0123456789abcdef01234567";
+        let older_sha = "89abcdef0123456789abcdef0123456789abcdef";
+        let (mut app, _inbox, state, _) = app_on_a_review(
+            latest_sha,
+            luned::api::show_response::view::Found::Findings(()),
+        );
+        let now = Moment::now();
+        let older_dir = save_review_at(state.path(), older_sha);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.pending_pinned_review = Some((
+            Machine::Local,
+            worktree,
+            GitHubPullPage::of(PullPage::parse(ON_A_REVIEW_PR).unwrap()).unwrap(),
+            older_dir,
+            lune_domain::flows::GitOid::parse(older_sha).unwrap(),
+        ));
+
+        let _ = app.sync_review_findings(true);
+        let _ = app.sync_review_findings(true);
+        drain_review_effects(&mut app, now);
+
+        let shown = app
+            .viewed()
+            .and_then(|right| right.findings_pinned_refresh_source(true))
+            .map(|(_, _, head_sha)| head_sha);
+        assert_eq!(
+            shown,
+            Some(lune_domain::flows::GitOid::parse(older_sha).unwrap()),
+            "the findings view pins the review that was opened"
+        );
+        assert!(app.pending_pinned_review.is_none());
     }
 
     #[test]

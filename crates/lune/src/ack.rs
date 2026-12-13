@@ -199,14 +199,10 @@ pub fn inspect(
                     inspected
                         .and_then(InspectedAck::into_checked)
                         .map(|checked| {
-                            let prefill = match (&checked, state_dir.as_deref()) {
-                                (CheckedWorktree::Matched(_), Some(dir))
-                                    if on == Machine::Local =>
-                                {
-                                    load_prefill(dir, inspection.page())
-                                }
-                                _ => None,
-                            };
+                            let prefill = state_dir
+                                .as_deref()
+                                .filter(|_| on == Machine::Local)
+                                .and_then(|dir| load_prefill(dir, inspection.page()));
                             (checked, prefill)
                         })
                 }

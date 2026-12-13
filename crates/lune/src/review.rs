@@ -525,14 +525,14 @@ impl ReviewPane {
                     {
                         state.selected_finding = None;
                     }
-                    if let Some(mut editor) = mutation.recovery_editor.clone() {
+                    if let Some(mut editor) = mutation.recovery_editor.clone()
+                        && state.editor.is_none()
+                    {
                         editor.error = Some(
                             "review.json changed on disk and was reloaded; press Ctrl+S again to apply your draft"
                                 .to_owned(),
                         );
                         state.editor = Some(*editor);
-                    } else {
-                        state.editor = None;
                     }
                 }
                 self.invalidate_plan();
@@ -548,6 +548,7 @@ impl ReviewPane {
             Err(why) => {
                 if let Some(mut editor) = mutation.recovery_editor.clone()
                     && let FindingsState::Loaded(state) = &mut self.findings
+                    && state.editor.is_none()
                 {
                     editor.error = Some(format!("save failed: {why}"));
                     state.editor = Some(*editor);
@@ -4192,6 +4193,51 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         assert_eq!(
             saved.findings()[0].body_str(),
             Some("initial plus my careful edit")
+        );
+    }
+
+    #[test]
+    fn a_pick_that_conflicts_leaves_a_draft_opened_since_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"d".repeat(40)).unwrap();
+        let make_json = |revision: u64, body: &str| {
+            format!(
+                r#"{{"head_sha":"{sha}","revision":{revision},"summary":"S","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":2,"side":"RIGHT","summary":"Check x","body":{body:?}}}]}}"#
+            )
+        };
+        std::fs::write(dir.path().join("review.json"), make_json(1, "initial")).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        assert!(sync_findings_from_disk(&mut pane, dir.path(), &sha, false));
+        pane.key(&KeyEvent::from(KeyCode::Char(')')));
+        let ReviewAction::MutateFindings(pick) = pane.key(&KeyEvent::from(KeyCode::Char('x')))
+        else {
+            panic!("x on a finding asks for a save");
+        };
+        pane.key(&KeyEvent::from(KeyCode::Char('i')));
+        assert!(pane.paste(" typed while the pick was saving"));
+
+        std::fs::write(dir.path().join("review.json"), make_json(2, "external")).unwrap();
+        let conflict = crate::review_findings::execute_review_mutation(&pick);
+        assert!(matches!(conflict, Ok(UpdateOutcome::Conflict { .. })));
+        let (_, notice) = pane.apply_mutation_result(&pick, conflict);
+        assert!(notice.is_some_and(|msg| msg.contains("reloaded")));
+        assert!(
+            pane.has_modal(),
+            "a conflict on an earlier pick must not close the draft typed since"
+        );
+        let save = key_and_apply_mutation(
+            &mut pane,
+            &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(save, ReviewAction::MutateFindings(_)));
+        let saved =
+            ReviewReport::parse(&std::fs::read_to_string(dir.path().join("review.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved.findings()[0].body_str(),
+            Some("initial typed while the pick was saving")
         );
     }
 
