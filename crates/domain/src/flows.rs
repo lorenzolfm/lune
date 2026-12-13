@@ -2980,7 +2980,7 @@ impl RebaseResume {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LandState {
     Pushing {
         turn: PushTurn,
@@ -2990,7 +2990,9 @@ pub enum LandState {
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
+        #[serde(default)]
         unknown_streak: Option<UnknownStreak>,
+        #[serde(default)]
         turn: WaitTurn,
     },
     WaitingTurn {
@@ -3018,18 +3020,21 @@ pub enum LandState {
     FetchingChecks {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
+        #[serde(default)]
         place: Option<TurnTicket>,
     },
     FixingChecks {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: RunningStep,
+        #[serde(default)]
         place: Option<TurnTicket>,
     },
     CheckingFixChecks {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
+        #[serde(default)]
         place: Option<TurnTicket>,
     },
     Merging {
@@ -4177,10 +4182,6 @@ enum PauseTakeOverOnDisk {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is its own on-disk field, checked against the rest in try_from"
-)]
 struct PauseStateOnDisk {
     reason: PauseReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4195,12 +4196,6 @@ struct PauseStateOnDisk {
     resumes: ResumesOnDisk,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     take_over: Option<PauseTakeOverOnDisk>,
-    #[serde(
-        rename = "taken_over",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    legacy_taken_over: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notice_dismissed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4221,14 +4216,11 @@ impl TryFrom<PauseStateOnDisk> for PauseState {
                 return Err("a pause must carry either detail or took_over_here".to_owned());
             }
         };
-        let (holds_paused_view, taken_over_agent) = match (said.take_over, said.legacy_taken_over) {
-            (None, false) => (false, false),
-            (None, true) | (Some(PauseTakeOverOnDisk::PausedView), false) => (true, false),
-            (Some(PauseTakeOverOnDisk::Agent), false) => (false, true),
-            (Some(PauseTakeOverOnDisk::PausedViewAndAgent), false) => (true, true),
-            (Some(_), true) => {
-                return Err("a pause cannot carry both take_over and legacy taken_over".to_owned());
-            }
+        let (holds_paused_view, taken_over_agent) = match said.take_over {
+            None => (false, false),
+            Some(PauseTakeOverOnDisk::PausedView) => (true, false),
+            Some(PauseTakeOverOnDisk::Agent) => (false, true),
+            Some(PauseTakeOverOnDisk::PausedViewAndAgent) => (true, true),
         };
         if said.took_over_here && !holds_paused_view && !taken_over_agent {
             return Err("a pause marked took_over_here is not taken over".to_owned());
@@ -4418,7 +4410,6 @@ impl From<PauseState> for PauseStateOnDisk {
                     }
                 },
                 take_over: None,
-                legacy_taken_over: false,
                 notice_dismissed: paused.notice_dismissed,
                 repeated: paused.repeated,
             },
@@ -4481,7 +4472,6 @@ impl From<PauseState> for PauseStateOnDisk {
                     view_name,
                     resumes,
                     take_over,
-                    legacy_taken_over: false,
                     notice_dismissed: paused.notice_dismissed,
                     repeated: paused.repeated,
                 }
@@ -4497,7 +4487,8 @@ pub enum FlowDone {
     Reviewed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FlowPhase {
     Queued {
         order: u64,
@@ -5071,347 +5062,6 @@ pub struct FlowRun {
 }
 
 #[derive(Deserialize)]
-enum LegacyLandUnit {
-    Pushing,
-    Rebasing,
-}
-
-#[derive(Deserialize)]
-enum StructuredLandStateOnDisk {
-    Pushing {
-        turn: PushTurn,
-    },
-    WaitingPr {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        pushed_at_secs: u64,
-        settle_skipped: bool,
-        #[serde(default)]
-        unknown_streak: Option<UnknownStreak>,
-        #[serde(default)]
-        turn: WaitTurn,
-    },
-    WaitingTurn {
-        resumes: RebaseResume,
-        turn: TurnTicket,
-    },
-    Rebasing {
-        turn: TurnTicket,
-    },
-    ResolvingRebase {
-        onto: String,
-        step: RunningStep,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-    CheckingRebase {
-        onto: String,
-        step: ActiveStep,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-    PushingRebase {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-    FetchingChecks {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        #[serde(default)]
-        place: Option<TurnTicket>,
-    },
-    FixingChecks {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        step: RunningStep,
-        #[serde(default)]
-        place: Option<TurnTicket>,
-    },
-    CheckingFixChecks {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        step: ActiveStep,
-        #[serde(default)]
-        place: Option<TurnTicket>,
-    },
-    Merging {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LandStateOnDisk {
-    Unit(LegacyLandUnit),
-    Structured(Box<StructuredLandStateOnDisk>),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfirmingMergeOnDisk {
-    #[serde(default)]
-    turn: Option<TurnTicket>,
-    #[serde(default, with = "opt_pull_page")]
-    pr_url: Option<PullPage>,
-    #[serde(with = "git_oid")]
-    expected_head: GitOid,
-}
-
-#[derive(Deserialize)]
-enum FlowPhaseOnDisk {
-    Queued {
-        order: u64,
-    },
-    OpeningInteractive {
-        view_name: FlowLabel,
-    },
-    RunningStage(RunningStep),
-    CheckingStage(ActiveStep),
-    StoppingForTakeOver {
-        step: ActiveStep,
-        target: TakeOverTarget,
-    },
-    WaitingInteractive {
-        #[serde(with = "view_id")]
-        view: ViewId,
-        session_id: Option<SessionId>,
-    },
-    Landing(LandStateOnDisk),
-    ConfirmingMerge(ConfirmingMergeOnDisk),
-    Paused(PauseState),
-    Done(FlowDone),
-}
-
-impl FlowPhaseOnDisk {
-    fn into_phase(
-        self,
-        mode: FlowMode,
-        last_pr_url: &mut Option<PullPage>,
-    ) -> Result<(FlowPhase, bool), String> {
-        let legacy_ticket = |last_pr_url: &Option<PullPage>, state: &str| {
-            last_pr_url
-                .clone()
-                .map(|pr| TurnTicket { pr, since_secs: 0 })
-                .ok_or_else(|| format!("a {state} flow knows no pull request"))
-        };
-        let resolve =
-            |turn: Option<TurnTicket>, last_pr_url: &Option<PullPage>, state: &str| match turn {
-                Some(turn) => Ok((turn, false)),
-                None => legacy_ticket(last_pr_url, state).map(|turn| (turn, true)),
-            };
-        match self {
-            FlowPhaseOnDisk::Queued { order } => Ok((FlowPhase::Queued { order }, false)),
-            FlowPhaseOnDisk::OpeningInteractive { view_name } => {
-                Ok((FlowPhase::OpeningInteractive { view_name }, false))
-            }
-            FlowPhaseOnDisk::RunningStage(step) if mode == FlowMode::Interactive => {
-                if step.view.is_some() {
-                    return Err(
-                        "an interactive stage with an open view waits in WaitingInteractive"
-                            .to_owned(),
-                    );
-                }
-                if step.reported().is_some() {
-                    return Err(
-                        "an interactive stage cannot carry an unattended step report".to_owned(),
-                    );
-                }
-                if step.session_id.is_some() {
-                    return Err(
-                        "an opening interactive stage cannot carry a captured session".to_owned(),
-                    );
-                }
-                Ok((
-                    FlowPhase::OpeningInteractive {
-                        view_name: step.view_name,
-                    },
-                    false,
-                ))
-            }
-            FlowPhaseOnDisk::RunningStage(step) => Ok((FlowPhase::RunningStage(step), false)),
-            FlowPhaseOnDisk::CheckingStage(step) => Ok((FlowPhase::CheckingStage(step), false)),
-            FlowPhaseOnDisk::StoppingForTakeOver { step, target } => {
-                Ok((FlowPhase::StoppingForTakeOver { step, target }, false))
-            }
-            FlowPhaseOnDisk::WaitingInteractive { view, session_id } => {
-                Ok((FlowPhase::WaitingInteractive { view, session_id }, false))
-            }
-            FlowPhaseOnDisk::Paused(paused) => Ok((FlowPhase::Paused(paused), false)),
-            FlowPhaseOnDisk::Done(done) => Ok((FlowPhase::Done(done), false)),
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: Some(turn),
-                pr_url: None,
-                expected_head,
-            }) => Ok((
-                FlowPhase::ConfirmingMerge {
-                    turn,
-                    expected_head,
-                },
-                false,
-            )),
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: None,
-                pr_url: Some(pr_url),
-                expected_head,
-            }) => {
-                if let Some(last) = last_pr_url.as_ref()
-                    && *last != pr_url
-                {
-                    return Err(
-                        "confirming merge pull request disagrees with flow pull request".to_owned(),
-                    );
-                }
-                if last_pr_url.is_none() {
-                    *last_pr_url = Some(pr_url.clone());
-                }
-                Ok((
-                    FlowPhase::ConfirmingMerge {
-                        turn: TurnTicket {
-                            pr: pr_url,
-                            since_secs: 0,
-                        },
-                        expected_head,
-                    },
-                    true,
-                ))
-            }
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: Some(_),
-                pr_url: Some(_),
-                ..
-            }) => Err("confirming merge cannot carry both turn and legacy pr_url".to_owned()),
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: None,
-                pr_url: None,
-                ..
-            }) => Err("confirming merge knows no pull request".to_owned()),
-            FlowPhaseOnDisk::Landing(LandStateOnDisk::Unit(LegacyLandUnit::Pushing)) => Ok((
-                FlowPhase::Landing(LandState::Pushing {
-                    turn: PushTurn::Unasked,
-                }),
-                false,
-            )),
-            FlowPhaseOnDisk::Landing(LandStateOnDisk::Unit(LegacyLandUnit::Rebasing)) => {
-                let turn = legacy_ticket(last_pr_url, "rebasing")?;
-                Ok((FlowPhase::Landing(LandState::Rebasing { turn }), true))
-            }
-            FlowPhaseOnDisk::Landing(LandStateOnDisk::Structured(land)) => match *land {
-                StructuredLandStateOnDisk::Pushing { turn } => {
-                    Ok((FlowPhase::Landing(LandState::Pushing { turn }), false))
-                }
-                StructuredLandStateOnDisk::WaitingPr {
-                    expected_head,
-                    pushed_at_secs,
-                    settle_skipped,
-                    unknown_streak,
-                    turn,
-                } => Ok((
-                    FlowPhase::Landing(LandState::WaitingPr {
-                        expected_head,
-                        pushed_at_secs,
-                        settle_skipped,
-                        unknown_streak,
-                        turn,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::WaitingTurn { resumes, turn } => Ok((
-                    FlowPhase::Landing(LandState::WaitingTurn { resumes, turn }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::Rebasing { turn } => {
-                    Ok((FlowPhase::Landing(LandState::Rebasing { turn }), false))
-                }
-                StructuredLandStateOnDisk::ResolvingRebase { onto, step, turn } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "rebase resolution")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::ResolvingRebase { onto, step, turn }),
-                        legacy,
-                    ))
-                }
-                StructuredLandStateOnDisk::CheckingRebase { onto, step, turn } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "rebase check")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::CheckingRebase { onto, step, turn }),
-                        legacy,
-                    ))
-                }
-                StructuredLandStateOnDisk::PushingRebase {
-                    expected_head,
-                    turn,
-                } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "rebase push")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::PushingRebase {
-                            expected_head,
-                            turn,
-                        }),
-                        legacy,
-                    ))
-                }
-                StructuredLandStateOnDisk::FetchingChecks {
-                    expected_head,
-                    place,
-                } => Ok((
-                    FlowPhase::Landing(LandState::FetchingChecks {
-                        expected_head,
-                        place,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::FixingChecks {
-                    expected_head,
-                    step,
-                    place,
-                } => Ok((
-                    FlowPhase::Landing(LandState::FixingChecks {
-                        expected_head,
-                        step,
-                        place,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::CheckingFixChecks {
-                    expected_head,
-                    step,
-                    place,
-                } => Ok((
-                    FlowPhase::Landing(LandState::CheckingFixChecks {
-                        expected_head,
-                        step,
-                        place,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::Merging {
-                    expected_head,
-                    turn,
-                } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "merging")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::Merging {
-                            expected_head,
-                            turn,
-                        }),
-                        legacy,
-                    ))
-                }
-            },
-        }
-    }
-}
-
-struct LoadedRun {
-    run: FlowRun,
-    legacy_unturned_exclusive: bool,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FlowRunOnDisk {
     #[serde(with = "worktree_id")]
@@ -5423,7 +5073,7 @@ struct FlowRunOnDisk {
     mode: FlowMode,
     #[serde(with = "harness_serde")]
     harness: FlowHarness,
-    phase: FlowPhaseOnDisk,
+    phase: FlowPhase,
     rebase_attempts: u32,
     fix_checks_attempts: u32,
     merge_race_repolls: u32,
@@ -5441,20 +5091,44 @@ struct FlowRunOnDisk {
     resumed: Option<Resumed>,
 }
 
-impl FlowRunOnDisk {
-    fn into_loaded(mut self) -> Result<LoadedRun, String> {
-        let offset = usize::try_from(self.stage_index)
-            .map_err(|_| format!("flow stage_index {} out of range", self.stage_index))?;
-        if offset >= self.stages.len() {
+impl TryFrom<FlowRunOnDisk> for FlowRun {
+    type Error = String;
+
+    fn try_from(said: FlowRunOnDisk) -> Result<FlowRun, String> {
+        let offset = usize::try_from(said.stage_index)
+            .map_err(|_| format!("flow stage_index {} out of range", said.stage_index))?;
+        if offset >= said.stages.len() {
             return Err(format!(
                 "flow stage_index {} out of bounds for {} stages",
-                self.stage_index,
-                self.stages.len()
+                said.stage_index,
+                said.stages.len()
             ));
         }
-        let (phase, legacy_unturned_exclusive) =
-            self.phase.into_phase(self.mode, &mut self.last_pr_url)?;
-        let context = match (self.review, self.review_fix) {
+        let phase = match said.phase {
+            FlowPhase::RunningStage(step) if said.mode == FlowMode::Interactive => {
+                if step.view.is_some() {
+                    return Err(
+                        "an interactive stage with an open view waits in WaitingInteractive"
+                            .to_owned(),
+                    );
+                }
+                if step.reported().is_some() {
+                    return Err(
+                        "an interactive stage cannot carry an unattended step report".to_owned(),
+                    );
+                }
+                if step.session_id.is_some() {
+                    return Err(
+                        "an opening interactive stage cannot carry a captured session".to_owned(),
+                    );
+                }
+                FlowPhase::OpeningInteractive {
+                    view_name: step.view_name,
+                }
+            }
+            other => other,
+        };
+        let context = match (said.review, said.review_fix) {
             (Some(_), Some(_)) => {
                 return Err("a flow cannot carry both review and review_fix contexts".to_owned());
             }
@@ -5463,37 +5137,26 @@ impl FlowRunOnDisk {
             (None, None) => FlowContext::Ship,
         };
         let mut run = FlowRun {
-            worktree: self.worktree,
-            flow_name: self.flow_name,
-            policy: self.policy,
-            stages: self.stages,
-            stage_index: self.stage_index,
-            mode: self.mode,
-            harness: self.harness,
+            worktree: said.worktree,
+            flow_name: said.flow_name,
+            policy: said.policy,
+            stages: said.stages,
+            stage_index: said.stage_index,
+            mode: said.mode,
+            harness: said.harness,
             phase,
-            rebase_attempts: self.rebase_attempts,
-            fix_checks_attempts: self.fix_checks_attempts,
-            merge_race_repolls: self.merge_race_repolls,
-            last_pr_url: self.last_pr_url,
+            rebase_attempts: said.rebase_attempts,
+            fix_checks_attempts: said.fix_checks_attempts,
+            merge_race_repolls: said.merge_race_repolls,
+            last_pr_url: said.last_pr_url,
             context,
-            past_steps: self.past_steps,
-            heals: self.heals,
-            resumed: self.resumed,
+            past_steps: said.past_steps,
+            heals: said.heals,
+            resumed: said.resumed,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
-        Ok(LoadedRun {
-            run,
-            legacy_unturned_exclusive,
-        })
-    }
-}
-
-impl TryFrom<FlowRunOnDisk> for FlowRun {
-    type Error = String;
-
-    fn try_from(said: FlowRunOnDisk) -> Result<FlowRun, String> {
-        said.into_loaded().map(|loaded| loaded.run)
+        Ok(run)
     }
 }
 
@@ -8896,63 +8559,12 @@ impl TryFrom<FlowRegistryOnDisk> for FlowRegistry {
                 said.flows.len()
             ));
         }
-        let mut loaded = Vec::with_capacity(said.flows.len());
-        let mut seen = BTreeMap::new();
+        let mut flows = BTreeMap::new();
         for entry in said.flows {
-            let item = entry.into_loaded()?;
-            if seen.insert(item.run.worktree, ()).is_some() {
+            let run = FlowRun::try_from(entry)?;
+            if flows.insert(run.worktree, run).is_some() {
                 return Err("duplicate flow for the same worktree".to_owned());
             }
-            loaded.push(item);
-        }
-        let mut holders: BTreeMap<String, WorktreeId> = BTreeMap::new();
-        for item in &loaded {
-            if item.legacy_unturned_exclusive {
-                continue;
-            }
-            if let Some(ticket) = item.run.phase.held_turn() {
-                let repository = ticket.pr.repository_key();
-                if let Some(other) = holders.insert(repository.clone(), item.run.worktree) {
-                    return Err(format!(
-                        "flows {other} and {} both hold the turn to land in {repository}",
-                        item.run.worktree
-                    ));
-                }
-            }
-        }
-        for item in &mut loaded {
-            if item.legacy_unturned_exclusive
-                && matches!(item.run.phase, FlowPhase::ConfirmingMerge { .. })
-                && let Some(ticket) = item.run.phase.held_turn()
-            {
-                let repository = ticket.pr.repository_key();
-                if let std::collections::btree_map::Entry::Vacant(slot) = holders.entry(repository)
-                {
-                    slot.insert(item.run.worktree);
-                } else {
-                    let paused = PauseState::bare_restart(
-                        PauseReason::DaemonRestarted,
-                        "luned restarted while another flow held this repository's turn".to_owned(),
-                    );
-                    item.run.pause(paused, &mut Vec::new(), false);
-                }
-            }
-        }
-        let mut flows = BTreeMap::new();
-        for mut item in loaded {
-            if item.legacy_unturned_exclusive
-                && !matches!(item.run.phase, FlowPhase::ConfirmingMerge { .. })
-                && let Some(ticket) = item.run.phase.held_turn()
-            {
-                let repository = ticket.pr.repository_key();
-                if let std::collections::btree_map::Entry::Vacant(slot) = holders.entry(repository)
-                {
-                    slot.insert(item.run.worktree);
-                } else {
-                    let _ = item.run.handle(FlowEvent::DaemonRestarted);
-                }
-            }
-            flows.insert(item.run.worktree, item.run);
         }
         assert!(flows.len() <= FLOWS_MAX);
         let registry = FlowRegistry {
@@ -12965,123 +12577,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_flow_saved_before_landing_took_turns_still_loads() {
-        let mut registry = FlowRegistry::default();
-        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
-        let run = registry.get(wt(1)).unwrap().clone();
-        let mut saved = serde_json::to_value(&run).unwrap();
-        saved["phase"]["Landing"]["WaitingPr"]
-            .as_object_mut()
-            .unwrap()
-            .remove("turn");
-        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
-        assert_eq!(loaded, run);
-
-        let mut pushing = serde_json::to_value(&run).unwrap();
-        pushing["phase"] = serde_json::json!({ "Landing": "Pushing" });
-        let loaded_pushing: FlowRun = serde_json::from_value(pushing).unwrap();
-        assert_eq!(
-            loaded_pushing.phase,
-            FlowPhase::Landing(LandState::Pushing {
-                turn: PushTurn::Unasked,
-            })
-        );
-
-        let mut confirming_reg = FlowRegistry::default();
-        landing_in(&mut confirming_reg, 1, FlowMode::Interactive, 'a');
-        landing_in(&mut confirming_reg, 2, FlowMode::Interactive, 'b');
-        polled(
-            &mut confirming_reg,
-            1,
-            green('a', MergeStateStatus::Clean),
-            1100,
-        );
-        let mut legacy_reg = serde_json::to_value(&confirming_reg).unwrap();
-        for (index, head) in [(0, 'a'), (1, 'b')] {
-            legacy_reg["flows"][index]["last_pr_url"] =
-                serde_json::json!("https://github.com/owner/repo/pull/42");
-            legacy_reg["flows"][index]["phase"] = serde_json::json!({
-                "ConfirmingMerge": {
-                    "pr_url": "https://github.com/owner/repo/pull/42",
-                    "expected_head": oid(head).as_str(),
-                }
-            });
-        }
-        let mut upgraded: FlowRegistry = serde_json::from_value(legacy_reg.clone()).unwrap();
-        assert!(upgraded.get(wt(1)).unwrap().holds_turn());
-        assert!(matches!(
-            upgraded.get(wt(1)).unwrap().phase,
-            FlowPhase::ConfirmingMerge { .. }
-        ));
-        assert!(
-            matches!(
-                upgraded.get(wt(2)).unwrap().phase,
-                FlowPhase::Paused(PauseState {
-                    reason: PauseReason::DaemonRestarted,
-                    body: PauseBody::Stopped {
-                        resumes: StoppedResumes::Restart { .. },
-                        ..
-                    },
-                    ..
-                })
-            ),
-            "a second pre-turn ConfirmingMerge in the same repo pauses cleanly"
-        );
-        upgraded.on_daemon_restarted();
-        assert!(matches!(
-            upgraded.get(wt(1)).unwrap().phase,
-            FlowPhase::ConfirmingMerge { .. }
-        ));
-
-        let mut mixed_legacy = legacy_reg.clone();
-        mixed_legacy["flows"][0]["mode"] = serde_json::json!("Unattended");
-        mixed_legacy["flows"][0]["rebase_attempts"] = serde_json::json!(1);
-        mixed_legacy["flows"][0]["phase"] = serde_json::json!({ "Landing": "Rebasing" });
-        let mut upgraded_mixed: FlowRegistry = serde_json::from_value(mixed_legacy).unwrap();
-        upgraded_mixed.on_daemon_restarted();
-        assert!(matches!(
-            upgraded_mixed.get(wt(1)).unwrap().phase,
-            FlowPhase::Paused(PauseState {
-                reason: PauseReason::DaemonRestarted,
-                body: PauseBody::Stopped {
-                    resumes: StoppedResumes::Rebase,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(matches!(
-            upgraded_mixed.get(wt(2)).unwrap().phase,
-            FlowPhase::ConfirmingMerge { .. }
-        ));
-        assert!(upgraded_mixed.get(wt(2)).unwrap().holds_turn());
-
-        let mut mismatched = legacy_reg["flows"][0].clone();
-        mismatched["last_pr_url"] = serde_json::json!("https://github.com/owner/other/pull/9");
-        assert!(serde_json::from_value::<FlowRun>(mismatched).is_err());
-
-        let mut legacy_rebasing = legacy_reg;
-        for index in [0, 1] {
-            legacy_rebasing["flows"][index]["mode"] = serde_json::json!("Unattended");
-            legacy_rebasing["flows"][index]["rebase_attempts"] = serde_json::json!(1);
-            legacy_rebasing["flows"][index]["phase"] = serde_json::json!({ "Landing": "Rebasing" });
-        }
-        let upgraded_rebases: FlowRegistry = serde_json::from_value(legacy_rebasing).unwrap();
-        assert!(upgraded_rebases.get(wt(1)).unwrap().holds_turn());
-        assert!(matches!(
-            upgraded_rebases.get(wt(2)).unwrap().phase,
-            FlowPhase::Paused(PauseState {
-                reason: PauseReason::DaemonRestarted,
-                body: PauseBody::Stopped {
-                    resumes: StoppedResumes::Rebase,
-                    ..
-                },
-                ..
-            })
-        ));
-    }
-
     fn said(text: &str) -> Said {
         Said::new(text.to_owned()).unwrap()
     }
@@ -13992,21 +13487,6 @@ mod tests {
         };
         *taken_over_agent = false;
         assert!(broken.validate().is_err());
-
-        let mut legacy = serde_json::json!({
-            "reason": "UserPaused",
-            "detail": "you paused it at illegal-states",
-            "resume_session": null,
-            "view": 11,
-            "view_name": "illegal-states",
-            "resumes": "Restart",
-            "taken_over": true,
-        });
-        let loaded_legacy: PauseState = serde_json::from_value(legacy.clone()).unwrap();
-        assert!(loaded_legacy.holds_paused_view());
-        assert!(loaded_legacy.is_taken_over());
-        legacy["view"] = serde_json::Value::Null;
-        assert!(serde_json::from_value::<PauseState>(legacy).is_err());
 
         run.handle(FlowEvent::TerminalExited {
             view: view(11),
