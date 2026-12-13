@@ -1,0 +1,407 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            system: x86_64-linux
+            ggml_cpu: -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+            ggml_cpu: -DGGML_NATIVE=OFF
+          - runner: macos-latest
+            system: aarch64-darwin
+            ggml_cpu: -DGGML_NATIVE=OFF
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+
+    steps:
+      - name: actions/checkout v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tag must match vX.Y.Z, got ${TAG}" >&2
+            exit 1
+          fi
+          crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          expected_tag="v${crate_version}"
+          if [[ $TAG != "$expected_tag" ]]; then
+            echo "::error::tag ${TAG} does not match Cargo.toml version ${crate_version} (expected ${expected_tag})" >&2
+            exit 1
+          fi
+
+      - name: actions/cache/restore v6.1.0, Nix flake inputs cache
+        id: cache-inputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-inputs
+          key: nix-inputs-v1-shared-${{ hashFiles('flake.lock') }}
+
+      - name: actions/cache/restore v6.1.0, Nix toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/nix-cache-toolchain
+          key: nix-toolchain-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+
+      - name: Collect restored local Nix binary caches
+        id: nix-caches
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          runner_temp="${RUNNER_TEMP%/}"
+          urls=()
+          priority=1
+          for dir in "$runner_temp"/nix-cache-*; do
+            if [[ -f $dir/nix-cache-info ]]; then
+              urls+=("file://$dir?trusted=1&priority=$priority")
+              priority=$((priority + 1))
+            fi
+          done
+          extra_substituters="$(IFS=' '; echo "${urls[*]-}")"
+          echo "extra_substituters=$extra_substituters" >> "$GITHUB_OUTPUT"
+
+      - name: cachix/install-nix-action v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            extra-substituters = ${{ steps.nix-caches.outputs.extra_substituters }}
+            accept-flake-config = false
+
+      - name: Build and stage pinned libghostty-vt static archive
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          ghostty_dev="$(nix build --no-link --print-out-paths ".#packages.${SYSTEM}.libghostty-vt")"
+          stage="${RUNNER_TEMP}/libghostty-vt"
+          rm -rf "$stage"
+          mkdir -p "$stage/lib/pkgconfig" "$stage/include"
+          cp "${ghostty_dev}/lib/libghostty-vt.a" "${stage}/lib/libghostty-vt.a"
+          cp -R "${ghostty_dev}/include/." "${stage}/include/"
+          python3 - "$ghostty_dev" "$stage" "${ghostty_dev}/lib/pkgconfig/libghostty-vt.pc" "${stage}/lib/pkgconfig/libghostty-vt.pc" <<'PY'
+          import sys
+          old_prefix, new_prefix, src_path, dst_path = sys.argv[1:5]
+          with open(src_path, "r", encoding="utf-8") as fh:
+              content = fh.read()
+          rewritten = content.replace(old_prefix, new_prefix)
+          if "/nix/store" in rewritten:
+              sys.stderr.write(f"libghostty-vt.pc still references /nix/store:\n{rewritten}\n")
+              sys.exit(1)
+          with open(dst_path, "w", encoding="utf-8") as fh:
+              fh.write(rewritten)
+          PY
+
+      - name: Install Linux host build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            build-essential \
+            cmake \
+            libasound2-dev \
+            pkg-config \
+            protobuf-compiler
+
+      - name: Install macOS host build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          brew install cmake pkg-config protobuf
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          if [[ ! $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::unexpected rust-toolchain.toml channel: ${channel}" >&2
+            exit 1
+          fi
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup default "$channel"
+          rustc --version
+          cargo --version
+
+      - name: Build portable release binaries
+        env:
+          TRANSCRIBE_CMAKE_ARGS: ${{ matrix.ggml_cpu }}
+          PKG_CONFIG_PATH: ${{ runner.temp }}/libghostty-vt/lib/pkgconfig
+        run: |
+          set -euo pipefail
+          for tool in cc cmake pkg-config protoc cargo rustc; do
+            resolved="$(command -v "$tool")"
+            echo "${tool}: ${resolved}"
+            if [[ $resolved == /nix/store/* ]]; then
+              echo "::error::${tool} resolved inside /nix/store: ${resolved}" >&2
+              exit 1
+            fi
+          done
+          export LUNE_BUILT
+          LUNE_BUILT="$(git show -s --format=%ct HEAD)"
+          cargo build --release --locked -p lune -p luned -p lune-mux
+
+      - name: Verify Linux binary portability
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for bin in target/release/lune target/release/luned target/release/lune-mux; do
+            echo "Checking ${bin}"
+            interp="$(readelf -l "$bin")"
+            if grep -q '/nix/store' <<<"$interp"; then
+              echo "::error::${bin} interpreter references /nix/store" >&2
+              echo "$interp" >&2
+              exit 1
+            fi
+            dynamic="$(readelf -d "$bin")"
+            if grep -q '/nix/store' <<<"$dynamic"; then
+              echo "::error::${bin} dynamic section (RUNPATH/RPATH) references /nix/store" >&2
+              echo "$dynamic" >&2
+              exit 1
+            fi
+            deps="$(ldd "$bin")"
+            echo "$deps"
+            if grep -q '/nix/store' <<<"$deps"; then
+              echo "::error::${bin} links against /nix/store" >&2
+              exit 1
+            fi
+            if grep -q 'not found' <<<"$deps"; then
+              echo "::error::${bin} has unresolved shared libraries" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify macOS binary portability
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          for bin in target/release/lune target/release/luned target/release/lune-mux; do
+            echo "Checking ${bin}"
+            libs="$(otool -L "$bin")"
+            echo "$libs"
+            if grep -Eq '(/nix/store|/opt/homebrew|/usr/local)' <<<"$libs"; then
+              echo "::error::${bin} links against non-system dylibs" >&2
+              exit 1
+            fi
+            load_cmds="$(otool -l "$bin")"
+            if grep -q '/nix/store' <<<"$load_cmds"; then
+              echo "::error::${bin} load commands reference /nix/store" >&2
+              exit 1
+            fi
+          done
+
+      - name: Smoke test release binaries and package archive
+        env:
+          TAG: ${{ github.ref_name }}
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          for bin in target/release/lune target/release/luned target/release/lune-mux; do
+            "$bin" --version
+          done
+          pkg_name="lune-${TAG}-${SYSTEM}"
+          stage="${RUNNER_TEMP}/pkg/${pkg_name}"
+          rm -rf "${RUNNER_TEMP}/pkg"
+          mkdir -p "$stage"
+          cp target/release/lune target/release/luned target/release/lune-mux LICENSE README.md "$stage/"
+          chmod 0755 "$stage/lune" "$stage/luned" "$stage/lune-mux"
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -C "${RUNNER_TEMP}/pkg" -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
+          ls -lh "dist/${pkg_name}.tar.gz"
+
+      - name: actions/upload-artifact v7, platform release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lune-${{ matrix.system }}
+          path: dist/lune-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+
+    steps:
+      - name: Download build artifacts and generate SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --dir dist
+          mkdir -p release-assets
+          for system in aarch64-darwin aarch64-linux x86_64-linux; do
+            archive="lune-${TAG}-${system}.tar.gz"
+            src="dist/lune-${system}/${archive}"
+            if [[ ! -f $src ]]; then
+              echo "::error::missing expected archive ${src}" >&2
+              exit 1
+            fi
+            cp "$src" "release-assets/${archive}"
+          done
+          (
+            cd release-assets
+            LC_ALL=C sha256sum lune-*.tar.gz > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes \
+            release-assets/*.tar.gz \
+            release-assets/SHA256SUMS
+
+  homebrew:
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Verify Homebrew tap token is configured
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z ${HOMEBREW_TAP_TOKEN:-} ]]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set" >&2
+            exit 1
+          fi
+
+      - name: Download published SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --pattern SHA256SUMS --output SHA256SUMS
+          cat SHA256SUMS
+
+      - name: actions/checkout v7 (homebrew-tap)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update and push Homebrew formula
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          sha_for() {
+            local target="$1"
+            local archive="lune-${TAG}-${target}.tar.gz"
+            local digest
+            digest="$(awk -v name="$archive" '$2 == name || $2 == "*" name { print $1; exit }' SHA256SUMS)"
+            if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid or missing SHA256 for ${archive}: ${digest}" >&2
+              exit 1
+            fi
+            printf '%s\n' "$digest"
+          }
+          darwin_arm64_sha="$(sha_for aarch64-darwin)"
+          linux_x86_64_sha="$(sha_for x86_64-linux)"
+          linux_arm64_sha="$(sha_for aarch64-linux)"
+
+          cd homebrew-tap
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+
+          attempts_max=3
+          for (( attempt = 1; attempt <= attempts_max; attempt++ )); do
+            mkdir -p Formula
+            cat > Formula/lune.rb <<EOF
+          class Lune < Formula
+            desc "The terminals of a worktree beside a sidebar of every project"
+            homepage "https://lune.lorenzo.sh"
+            version "${version}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/lorenzolfm/lune/releases/download/${TAG}/lune-${TAG}-aarch64-darwin.tar.gz"
+                sha256 "${darwin_arm64_sha}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/lorenzolfm/lune/releases/download/${TAG}/lune-${TAG}-x86_64-linux.tar.gz"
+                sha256 "${linux_x86_64_sha}"
+              end
+
+              on_arm do
+                url "https://github.com/lorenzolfm/lune/releases/download/${TAG}/lune-${TAG}-aarch64-linux.tar.gz"
+                sha256 "${linux_arm64_sha}"
+              end
+            end
+
+            def install
+              bin.install "lune", "luned", "lune-mux"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/lune --version")
+              assert_match version.to_s, shell_output("#{bin}/luned --version")
+              assert_match version.to_s, shell_output("#{bin}/lune-mux --version")
+            end
+          end
+          EOF
+            if git diff --quiet -- Formula/lune.rb && [[ -n "$(git ls-files Formula/lune.rb)" ]]; then
+              echo "Formula/lune.rb already up to date"
+              exit 0
+            fi
+            git add -- Formula/lune.rb
+            git commit -m "lune ${version}"
+            if git push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            if (( attempt == attempts_max )); then
+              echo "::error::failed to push Formula/lune.rb update after ${attempts_max} attempts" >&2
+              exit 1
+            fi
+            git fetch --depth=1 origin main
+            git reset --hard FETCH_HEAD
+          done
