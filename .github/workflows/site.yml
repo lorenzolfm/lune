@@ -56,67 +56,13 @@ jobs:
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
 
-      - name: Update and push image pin to homelab
+      - name: Deploy through a homelab pull request
         working-directory: homelab
         env:
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
           SHA: ${{ github.sha }}
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          if [[ ! $SHA =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::invalid commit sha: ${SHA}" >&2
-            exit 1
-          fi
-          if [[ ! $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::invalid image digest: ${DIGEST}" >&2
-            exit 1
-          fi
-          manifest=apps/lune-site/app.yaml
-          pattern='^[[:space:]]*image: docker\.io/lorenzolfm/lune-site:[^[:space:]#]+$'
-          target="docker.io/lorenzolfm/lune-site:${SHA}@${DIGEST}"
-          expected="^[[:space:]]*image: docker\\.io/lorenzolfm/lune-site:${SHA}@${DIGEST}$"
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-          attempts_max=3
-          for (( attempt = 1; attempt <= attempts_max; attempt++ )); do
-            if [[ ! -f $manifest ]]; then
-              echo "::error::missing homelab manifest: ${manifest}" >&2
-              exit 1
-            fi
-            status=0
-            matches="$(grep -cE -- "$pattern" "$manifest")" || status=$?
-            case "$status" in
-              0 | 1) ;;
-              *) exit "$status" ;;
-            esac
-            if (( matches != 1 )); then
-              echo "::error::expected 1 lune-site image line in ${manifest}, found ${matches}" >&2
-              exit 1
-            fi
-            sed -E -i "s|^([[:space:]]*image: )docker\\.io/lorenzolfm/lune-site:[^[:space:]#]+$|\\1${target}|" "$manifest"
-            status=0
-            updated="$(grep -cE -- "$expected" "$manifest")" || status=$?
-            case "$status" in
-              0 | 1) ;;
-              *) exit "$status" ;;
-            esac
-            if (( updated != 1 )); then
-              echo "::error::expected 1 updated lune-site image line in ${manifest}, found ${updated}" >&2
-              exit 1
-            fi
-            if git diff --quiet -- "$manifest"; then
-              echo "image pin already up to date"
-              exit 0
-            fi
-            git add -- "$manifest"
-            git commit -m "Update lune-site image to ${SHA}"
-            if git push origin HEAD:refs/heads/main; then
-              exit 0
-            fi
-            if (( attempt == attempts_max )); then
-              echo "::error::failed to push ${manifest} update after ${attempts_max} attempts" >&2
-              exit 1
-            fi
-            git fetch --depth=1 origin main
-            git reset --hard FETCH_HEAD
-          done
+        run: >-
+          python3 .github/scripts/image_deploy.py
+          --app lune-site --source lorenzolfm/lune --sha "$SHA"
+          --pin "apps/lune-site/app.yaml=docker.io/lorenzolfm/lune-site@${DIGEST}"
