@@ -38,7 +38,7 @@ use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
 use crate::sayings::{Sayings, ToSay};
-use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, RungUpdate, Statuses, Subagent};
+use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, Statuses, Subagent};
 use crate::titles::{self, Titled};
 use crate::topics::TopicKey;
 use crate::transcripts::{SessionId, TranscriptHarness};
@@ -1574,17 +1574,10 @@ impl Known {
             .map(|report| report.agent().clone())
             .collect();
         for (id, thread) in &self.codex {
-            if let Some((status, at)) = &thread.status
+            if let Some(report) = thread.report(id.clone())
                 && reported_transcript_ids.insert(id.clone())
             {
-                transcript_reports.push(Report::new(
-                    codex::READS,
-                    id.clone(),
-                    RungUpdate::Active {
-                        status: status.clone(),
-                        at: *at,
-                    },
-                ));
+                transcript_reports.push(report);
             }
         }
         self.agent_statuses
@@ -1710,21 +1703,20 @@ impl Known {
             if !seen_pids.insert(custom.id.pid().get()) {
                 continue;
             }
-            let (legacy, waiting_for, reported) = ActiveStatus::Idle.to_api();
             agents.push(api::Agent {
                 pid: custom.id.pid().get(),
                 harness: Some(api::Harness::Custom.into()),
                 session_id: None,
                 cwd: custom.cwd.clone().into(),
-                status: Some(legacy),
+                status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
                 status_since: custom.started_at.map(Into::into),
                 started_at: custom.started_at.map(Into::into),
                 name: None,
                 entrypoint: custom.entrypoint.clone().map(String::from),
-                waiting_for,
+                waiting_for: None,
                 terminal: custom.terminal.map(Into::into),
                 topic: None,
-                reported_status: Some(reported),
+                reported_status: Some(api::agent::ReportedStatus::Idle(())),
                 status_rung: None,
                 subagents: Vec::new(),
                 telemetry: None,

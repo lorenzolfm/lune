@@ -2623,11 +2623,11 @@ mod tests {
         assert_eq!(
             parse_line(
                 StepHarness::Codex,
-                r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"git diff"}}"#
+                r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test"}}"#
             ),
             vec![StreamEvent::ToolUse {
                 name: "bash".to_owned(),
-                detail: Some("git diff".to_owned()),
+                detail: Some("cargo test".to_owned()),
             }]
         );
         assert_eq!(

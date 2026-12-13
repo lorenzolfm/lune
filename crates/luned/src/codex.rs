@@ -21,7 +21,7 @@ use crate::core::{self, Command};
 use crate::mux;
 use crate::process::{self, AgentId, AgentPid};
 use crate::resume::trust;
-use crate::statuses::{ActiveStatus, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX};
+use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX};
 use crate::transcripts::{Folder, SessionId};
 use crate::watch::Troubles;
 
@@ -63,6 +63,21 @@ pub struct Thread {
     pub name: Option<Name>,
     pub telemetry: Option<AgentTelemetry>,
     pub status: Option<(ActiveStatus, Option<SystemTime>)>,
+}
+
+impl Thread {
+    #[must_use]
+    pub fn report(&self, id: AgentId) -> Option<Report> {
+        let (status, at) = self.status.as_ref()?;
+        Some(Report::new(
+            READS,
+            id,
+            RungUpdate::Active {
+                status: status.clone(),
+                at: *at,
+            },
+        ))
+    }
 }
 
 pub type Held = HashMap<AgentId, Thread>;

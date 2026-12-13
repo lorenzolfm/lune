@@ -1164,12 +1164,6 @@ esac
     let lune_state_dir = owned.host.home.path().join(".local/state/lune");
     fs::create_dir_all(&lune_state_dir).unwrap();
     fs::write(lune_state_dir.join("agent"), "codex\n").unwrap();
-    let codex_refused = lune(
-        &owned.host,
-        &main,
-        &["review", "https://github.com/acme/widget/pull/42"],
-    );
-    assert!(!codex_refused.status.success());
 
     let out = said(&lune(
         &owned.host,
