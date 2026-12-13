@@ -946,6 +946,26 @@
                   find . -name '*.ts' -print0 | ${pkgs.findutils}/bin/xargs -0 -r ${pkgs.lib.getExe typescript}
                   touch "$out"
                 '';
+            workflows =
+              let
+                workflows = import ./nix/workflows.nix { inherit pkgs; };
+              in
+              markerCheck "lune-workflows"
+                {
+                  src = pkgs.lib.fileset.toSource {
+                    root = ./.;
+                    fileset = pkgs.lib.fileset.unions [
+                      ./.github/workflows
+                      ./.github/actionlint.yaml
+                    ];
+                  };
+                }
+                ''
+                  cd "$src"
+                  find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0 |
+                    ${pkgs.findutils}/bin/xargs -0 -r ${pkgs.lib.getExe workflows}
+                  touch "$out"
+                '';
           };
 
           crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (
