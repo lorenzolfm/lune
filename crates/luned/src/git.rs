@@ -75,6 +75,8 @@ const STATUS_WORKERS_MAX: usize = 16;
 
 const STATUS_CACHE_MAX: usize = 4096;
 
+const SWEEP_REF_TTL: Duration = Duration::from_secs(5);
+
 const BRANCH_REFS_MAX: usize = 3;
 
 const DEFAULTS_CONSULTED_MAX: usize = DEFAULTS_COUNT + 1;
@@ -6439,6 +6441,7 @@ struct Follow {
     flown: u64,
     sweep_gen: u64,
     sweep_gen_at: Instant,
+    sweep_pending: bool,
 }
 
 impl Follow {
@@ -6456,6 +6459,7 @@ impl Follow {
             flown: 0,
             sweep_gen: 1,
             sweep_gen_at: Instant::now(),
+            sweep_pending: false,
         })
     }
 
@@ -6506,6 +6510,7 @@ impl Follow {
         let now = Instant::now();
         self.sweep_gen = self.sweep_gen.wrapping_add(1);
         self.sweep_gen_at = now;
+        self.sweep_pending = false;
         for was in self.asked.values_mut() {
             let notified = match &was.placed {
                 Placed::In(top) => {
@@ -6724,6 +6729,7 @@ impl Follow {
         let begun = Instant::now();
         self.sweep_gen = self.sweep_gen.wrapping_add(1);
         self.sweep_gen_at = begun;
+        self.sweep_pending = false;
         let (plans, forced) = self.plan_refreshes(dirs, pending);
         assert_eq!(plans.len(), pending.len());
         for dir in &forced {
@@ -6785,8 +6791,8 @@ impl Follow {
             .collect();
         due.sort();
         if !due.is_empty()
-            && (self.flights.is_empty()
-                || now.duration_since(self.sweep_gen_at) >= Duration::from_secs(1))
+            && ((self.flights.is_empty() && !self.sweep_pending)
+                || now.duration_since(self.sweep_gen_at) >= SWEEP_REF_TTL)
         {
             self.sweep_gen = self.sweep_gen.wrapping_add(1);
             self.sweep_gen_at = now;
@@ -6866,11 +6872,13 @@ impl Follow {
             self.asked.insert(dir, was);
             assert!(self.flights.len() <= self.pool.workers);
             if woken.try_recv().is_ok() {
+                self.sweep_pending = true;
                 assert_watches_consistent(&self.asked, &self.trees, &self.watches);
                 self.assert_flights_consistent();
                 return None;
             }
         }
+        self.sweep_pending = !blocked.is_empty();
         assert_watches_consistent(&self.asked, &self.trees, &self.watches);
         self.assert_flights_consistent();
         Some(blocked)
@@ -10976,6 +10984,36 @@ mod tests {
         assert_eq!(cached.uncounted, uncached.uncounted);
     }
 
+    fn due_for_single_sweep(
+        follow: &mut super::Follow,
+    ) -> (Duration, BTreeMap<Dir, std::time::Instant>) {
+        let min_ended = follow
+            .asked
+            .values()
+            .map(|was| was.last.as_ref().unwrap().ended)
+            .min()
+            .unwrap();
+        let sweep = [
+            Duration::from_hours(1),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ]
+        .into_iter()
+        .find(|&candidate| min_ended.checked_sub(candidate).is_some())
+        .expect("monotonic clock has at least 10s of headroom");
+        for was in follow.asked.values_mut() {
+            let last = was.last.as_mut().unwrap();
+            last.ended = last.ended.checked_sub(sweep).unwrap();
+            last.took = Duration::ZERO;
+        }
+        let previous_ends = follow
+            .asked
+            .iter()
+            .map(|(dir, was)| (dir.clone(), was.last.as_ref().unwrap().ended))
+            .collect();
+        (sweep, previous_ends)
+    }
+
     #[test]
     fn steady_state_sweep_runs_no_git_on_coordinator_and_deduplicates_subprocesses() {
         let dir = tempfile::tempdir().unwrap();
@@ -11006,16 +11044,9 @@ mod tests {
                 });
 
                 guard.reset();
-                for was in follow.asked.values_mut() {
-                    was.last.as_mut().unwrap().took = Duration::ZERO;
-                }
-                let previous_ends: BTreeMap<Dir, std::time::Instant> = follow
-                    .asked
-                    .iter()
-                    .map(|(dir, was)| (dir.clone(), was.last.as_ref().unwrap().ended))
-                    .collect();
+                let (sweep, previous_ends) = due_for_single_sweep(&mut follow);
                 lune_waits::eventually("steady-state sweep completes", || {
-                    let _ = follow.dispatch(&quiet, Duration::ZERO);
+                    let _ = follow.dispatch(&quiet, sweep);
                     assert!(follow.land(&core));
                     (follow.flights.is_empty()
                         && follow.verifying.is_empty()
@@ -11091,17 +11122,10 @@ mod tests {
                 });
 
                 guard.reset();
-                for was in follow.asked.values_mut() {
-                    was.last.as_mut().unwrap().took = Duration::ZERO;
-                }
-                let previous_ends: BTreeMap<Dir, std::time::Instant> = follow
-                    .asked
-                    .iter()
-                    .map(|(dir, was)| (dir.clone(), was.last.as_ref().unwrap().ended))
-                    .collect();
+                let (sweep, previous_ends) = due_for_single_sweep(&mut follow);
                 let ((), sweep_duration) = measure_span(|| {
                     lune_waits::eventually("steady-state 32-worktree sweep lands", || {
-                        let _ = follow.dispatch(&quiet, Duration::ZERO);
+                        let _ = follow.dispatch(&quiet, sweep);
                         assert!(follow.land(&core_for_sweep));
                         (follow.flights.is_empty()
                             && follow.verifying.is_empty()
