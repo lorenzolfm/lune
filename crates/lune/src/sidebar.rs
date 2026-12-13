@@ -94,6 +94,7 @@ use crate::pull::{
     Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, WorkFrom, Worked,
 };
 use crate::review::ReviewCommand;
+use crate::sections::{self, FlowEntry, ReviewEntry, Section, Sheet, Showing};
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
@@ -158,6 +159,8 @@ const BEING_MADE: &str = " · being made";
 
 const NOT_MADE: &str = " · not made";
 const NO_PROJECTS: &str = "no projects";
+const NO_FLOWS: &str = "no flow runs";
+const NO_REVIEWS: &str = "no reviews yet";
 const COMPUTER: &str = "\u{f108}";
 const EDGE: &str = "│";
 const INDENT: &str = " ";
@@ -1883,6 +1886,25 @@ impl KnownWorktree {
     fn view_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
         self.views.iter().map(KnownView::id)
     }
+
+    fn place_of_view(&self, view: ViewId) -> Option<Place> {
+        let place = match self.views.iter().find(|it| it.id() == view)? {
+            KnownView::Terminal(KnownTerminal::Found(found)) => {
+                Place::View(ViewPlace::of(&self.place, ViewKey::of(found.key)))
+            }
+            KnownView::Terminal(KnownTerminal::Sleeping(_)) => Place::Sleeping(SleepingPlace {
+                worktree: self.place.clone(),
+                view,
+            }),
+            KnownView::NonTerminal { id, kind } => Place::NonTerminal(NonTerminalPlace {
+                worktree: self.place.clone(),
+                view: *id,
+                kind: *kind,
+            }),
+            KnownView::Terminal(KnownTerminal::Unfound(_)) => return None,
+        };
+        Some(place)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2812,6 +2834,8 @@ pub enum Asked {
         fallback: Option<(Machine, WorktreeId)>,
     },
     PastReviews,
+    OpenReview(Box<luned::flows::review_store::SavedReview>),
+    Section(Showing),
     Ssh(Destination),
     Forget(Destination),
     Move {
@@ -3602,6 +3626,16 @@ pub struct ExpandedView {
     flash: Option<flash::View>,
     title: Option<String>,
     notes: Vec<Line<'static>>,
+    section: SectionShown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SectionShown {
+    showing: Showing,
+    counts: sections::Counts,
+    top: usize,
+    lit: Option<usize>,
+    lines: Vec<String>,
 }
 
 mod sealed {
@@ -3886,6 +3920,9 @@ pub struct SidebarState {
     filing: BTreeMap<u64, String>,
     due: Option<SystemTime>,
     anomalies: Troubles,
+    showing: Showing,
+    flows: Sheet<FlowEntry>,
+    reviews: Sheet<ReviewEntry>,
 }
 
 #[derive(Debug)]
@@ -4723,6 +4760,19 @@ impl Sidebar {
         self.state().tray(wall)
     }
 
+    pub fn reviews_listed(&mut self, saved: Vec<luned::flows::review_store::SavedReview>) {
+        self.edit(|state| state.listed_reviews(saved));
+    }
+
+    #[must_use]
+    pub fn showing(&self) -> Showing {
+        self.state().showing()
+    }
+
+    pub fn show_section(&mut self, showing: Showing, wall: SystemTime) {
+        self.edit(|state| state.show_section(showing, wall));
+    }
+
     #[must_use]
     pub fn watched_reviews_ready(&self) -> Vec<(Machine, Option<WorktreeId>, WatchedReviewRow)> {
         self.state().watched_reviews_ready()
@@ -5138,6 +5188,9 @@ impl SidebarState {
             filing: BTreeMap::new(),
             due: None,
             anomalies: Troubles::default(),
+            showing: Showing::Work,
+            flows: Sheet::default(),
+            reviews: Sheet::default(),
         };
         state.place_rows(framed_rows(framed));
         state
@@ -5782,24 +5835,7 @@ impl SidebarState {
         let Some(view) = going.view else {
             return Some(Place::Worktree(worktree.place.clone()));
         };
-        if let Some(shown) = worktree.found().find(|shown| shown.id == view) {
-            return Some(Place::View(ViewPlace::of(
-                &worktree.place,
-                ViewKey::of(shown.key),
-            )));
-        }
-        if let Some(sleeping) = worktree.sleeping().find(|shown| shown.id == view) {
-            return Some(Place::Sleeping(SleepingPlace {
-                worktree: worktree.place.clone(),
-                view: sleeping.id,
-            }));
-        }
-        let kind = worktree.non_terminal(view)?;
-        Some(Place::NonTerminal(NonTerminalPlace {
-            worktree: worktree.place.clone(),
-            view,
-            kind,
-        }))
+        worktree.place_of_view(view)
     }
 
     fn listed_of(&self, project: ProjectId) -> Option<Listed> {
@@ -6565,7 +6601,27 @@ impl SidebarState {
             flash: self.flash().map(flash::Session::view),
             title: self.seat_name.clone(),
             notes: note_lines,
+            section: self.section_shown(width),
         }))
+    }
+
+    fn section_shown(&self, width: usize) -> SectionShown {
+        let sheet = self.sheet_laid(width, SystemTime::UNIX_EPOCH);
+        let (top, lit, lines) = match sheet {
+            Some((laid, top, lit)) => (
+                top,
+                lit,
+                laid.lines.iter().map(ToString::to_string).collect(),
+            ),
+            None => (0, None, Vec::new()),
+        };
+        SectionShown {
+            showing: self.showing,
+            counts: self.section_counts(),
+            top,
+            lit,
+            lines,
+        }
     }
 
     fn rebuild(&mut self, wall: SystemTime) {
@@ -6575,6 +6631,236 @@ impl SidebarState {
                 rebuilt == Rebuilt::Done,
                 "a search forgiving typos rebuilds even unfound"
             );
+        }
+        self.reflow(wall);
+    }
+
+    fn reflow(&mut self, wall: SystemTime) {
+        let Some(host) = self.host.as_ref() else {
+            self.flows.set(Vec::new());
+            return;
+        };
+        let mut flows = Vec::new();
+        for (machine, seen) in machines(host, &self.shelves).each() {
+            let Ok(seen) = seen else {
+                continue;
+            };
+            let named = machine.destination().map(ToString::to_string);
+            for known in seen.projects {
+                for worktree in known.worktrees() {
+                    let Some(flow) = worktree.flow.as_deref() else {
+                        continue;
+                    };
+                    let go = flow
+                        .active_view
+                        .and_then(|view| worktree.place_of_view(view))
+                        .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
+                    flows.push(FlowEntry {
+                        on: machine.clone(),
+                        machine: named.clone(),
+                        at: worktree.place.clone(),
+                        go,
+                        project: known.project.listed().name().to_string(),
+                        name: worktree.name.as_str().to_owned(),
+                        step: flow.step.to_string(),
+                        stage: flow.stage_label.to_string(),
+                        badge: flow_line_text(flow),
+                        status: flow.status,
+                        landing: flow.landing,
+                        since: flow.since,
+                    });
+                }
+            }
+        }
+        self.flows.set(sections::sorted_flows(flows, wall));
+    }
+
+    fn listed_reviews(&mut self, saved: Vec<luned::flows::review_store::SavedReview>) {
+        self.reviews.set(sections::sorted_reviews(saved));
+    }
+
+    fn showing(&self) -> Showing {
+        self.showing
+    }
+
+    fn section_counts(&self) -> sections::Counts {
+        sections::Counts {
+            work: self.counts.waiting,
+            flows: self.flows.entries().iter().filter(|it| it.waits()).count(),
+            reviews: self
+                .reviews
+                .entries()
+                .iter()
+                .filter(|it| it.waits())
+                .count(),
+        }
+    }
+
+    fn show_section(&mut self, showing: Showing, wall: SystemTime) {
+        if showing != Showing::Work {
+            let _ = self.close_flash();
+            let _ = self.unselect();
+            self.close_search(wall);
+            self.unpend();
+        }
+        self.showing = showing;
+    }
+
+    fn switch(&mut self, section: Section, wall: SystemTime) -> Asked {
+        match section.showing() {
+            Some(showing) => {
+                self.show_section(showing, wall);
+                Asked::Section(showing)
+            }
+            None => Asked::Dashboard {
+                on: self.lit_machine().unwrap_or_else(|| self.on().clone()),
+                worktree: None,
+            },
+        }
+    }
+
+    fn sheet_room(&self) -> Option<(usize, usize)> {
+        let area = self.viewport.expanded_area()?;
+        let width = usize::from(area.width.saturating_sub(1));
+        let height = usize::from(area.height);
+        let NotesAt { notes, .. } = self.notes_at(width, height, SpinnerFrame::REST);
+        Some((
+            width.saturating_sub(TRAILING),
+            notes_geometry(area, notes.len()).room,
+        ))
+    }
+
+    fn section_step(&mut self, by: isize) {
+        match self.showing {
+            Showing::Work => self.step(by),
+            Showing::Flows => self.flows.step(by),
+            Showing::Reviews => self.reviews.step(by),
+        }
+    }
+
+    fn section_end(&mut self, last: bool) {
+        match self.showing {
+            Showing::Work => self.end(last),
+            Showing::Flows => self.flows.end(last),
+            Showing::Reviews => self.reviews.end(last),
+        }
+    }
+
+    fn enter_section(&mut self) -> Asked {
+        match self.showing {
+            Showing::Work => Asked::Nothing,
+            Showing::Flows => match self.flows.lit() {
+                Some(flow) => Asked::Go {
+                    on: flow.on.clone(),
+                    place: flow.go.clone(),
+                },
+                None => Asked::Nothing,
+            },
+            Showing::Reviews => match self.reviews.lit() {
+                Some(review) => Asked::OpenReview(Box::new(review.saved.clone())),
+                None => Asked::Nothing,
+            },
+        }
+    }
+
+    fn section_context(&self) -> Option<Context> {
+        match self.showing {
+            Showing::Work | Showing::Reviews => None,
+            Showing::Flows => {
+                let flow = self.flows.lit()?;
+                self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
+            }
+        }
+    }
+
+    fn reveal_section(&mut self) {
+        let Some((width, room)) = self.sheet_room() else {
+            return;
+        };
+        let held = self.keys.held();
+        match self.showing {
+            Showing::Work => {}
+            Showing::Flows => self.flows.reveal(width, room, held),
+            Showing::Reviews => self.reviews.reveal(width, room, held),
+        }
+    }
+
+    fn sheet_laid(
+        &self,
+        width: usize,
+        wall: SystemTime,
+    ) -> Option<(sections::Laid, usize, Option<usize>)> {
+        let width = width.saturating_sub(TRAILING);
+        match self.showing {
+            Showing::Work => None,
+            Showing::Flows => Some((
+                self.flows.laid(width, wall, NO_FLOWS),
+                self.flows.top(),
+                self.flows.lit_index(),
+            )),
+            Showing::Reviews => Some((
+                self.reviews.laid(width, wall, NO_REVIEWS),
+                self.reviews.top(),
+                self.reviews.lit_index(),
+            )),
+        }
+    }
+
+    fn section_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Asked {
+        let Some((width, room)) = self.sheet_room() else {
+            return Asked::Nothing;
+        };
+        match mouse.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let by = if mouse.kind == MouseEventKind::ScrollDown {
+                    3
+                } else {
+                    -3
+                };
+                match self.showing {
+                    Showing::Work => {}
+                    Showing::Flows => self.flows.scroll(by, width, room),
+                    Showing::Reviews => self.reviews.scroll(by, width, room),
+                }
+                Asked::Nothing
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let _ = self.close_menu();
+                let Some(shown) = usize::from(mouse.row.saturating_sub(area.y))
+                    .checked_sub(HEADER)
+                    .filter(|line| *line < room)
+                else {
+                    return Asked::Take;
+                };
+                let picked = match self.showing {
+                    Showing::Work => None,
+                    Showing::Flows => {
+                        let line = self.flows.top() + shown;
+                        self.flows
+                            .entry_at(line, width)
+                            .inspect(|at| self.flows.light(*at))
+                    }
+                    Showing::Reviews => {
+                        let line = self.reviews.top() + shown;
+                        self.reviews
+                            .entry_at(line, width)
+                            .inspect(|at| self.reviews.light(*at))
+                    }
+                };
+                match (picked, self.showing) {
+                    (Some(_), Showing::Flows) => match self.flows.lit() {
+                        Some(flow) => Asked::Show {
+                            on: flow.on.clone(),
+                            place: flow.go.clone(),
+                        },
+                        None => Asked::Take,
+                    },
+                    (Some(_), Showing::Work | Showing::Reviews) => self.enter_section(),
+                    (None, _) => Asked::Take,
+                }
+            }
+            MouseEventKind::Down(_) => Asked::Take,
+            _ => Asked::Nothing,
         }
     }
 
@@ -7802,7 +8088,7 @@ impl SidebarState {
                     return Asked::Nothing;
                 }
                 Lead::Go => {
-                    self.end(false);
+                    self.section_end(false);
                     return Asked::Nothing;
                 }
                 Lead::Close(armed) => {
@@ -7832,6 +8118,9 @@ impl SidebarState {
         wait: ChordWait,
     ) -> Asked {
         self.modes.assert_idle(idle);
+        if let Some(asked) = self.section_key(key, wall, wait) {
+            return asked;
+        }
         match key.code() {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
@@ -7873,11 +8162,96 @@ impl SidebarState {
                     };
                 }
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
-                Some(Top::Shift(_)) | None => {}
+                Some(Top::Shift(_) | Top::Section(_)) | None => {}
             },
             _ => {}
         }
         Asked::Nothing
+    }
+
+    fn section_key(&mut self, key: BareKey, wall: SystemTime, wait: ChordWait) -> Option<Asked> {
+        let switched = match key.code() {
+            KeyCode::Tab => Some(self.showing.next().section()),
+            KeyCode::BackTab => Some(self.showing.before().section()),
+            KeyCode::Char(c) => match Top::of(c) {
+                Some(Top::Section(section)) => Some(section),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(section) = switched {
+            if key.is_repeat() {
+                return Some(Asked::Nothing);
+            }
+            return Some(self.switch(section, wall));
+        }
+        if self.showing == Showing::Work {
+            return None;
+        }
+        let asked = match key.code() {
+            KeyCode::Down => {
+                self.section_step(1);
+                Asked::Nothing
+            }
+            KeyCode::Up => {
+                self.section_step(-1);
+                Asked::Nothing
+            }
+            KeyCode::Home => {
+                self.section_end(false);
+                Asked::Nothing
+            }
+            KeyCode::End => {
+                self.section_end(true);
+                Asked::Nothing
+            }
+            KeyCode::Enter if key.is_repeat() => Asked::Nothing,
+            KeyCode::Enter => self.enter_section(),
+            KeyCode::Char(c) => match Top::of(c) {
+                Some(Top::Move(by)) => {
+                    self.section_step(by);
+                    Asked::Nothing
+                }
+                Some(Top::Last) => {
+                    self.section_end(true);
+                    Asked::Nothing
+                }
+                Some(Top::Chord(SidebarChord::Go)) => {
+                    self.pend(Pending::Chord(Lead::Go, wait));
+                    Asked::Nothing
+                }
+                Some(Top::Insert) if key.is_repeat() => Asked::Nothing,
+                Some(Top::Insert) => self.enter_section(),
+                Some(Top::AllKeys) => {
+                    self.pend(Pending::AllKeys(AllKeys::default()));
+                    Asked::Nothing
+                }
+                Some(Top::Menu) => self.open_menu(),
+                Some(Top::Command(Command::Dismiss)) => {
+                    self.dismiss_notice();
+                    Asked::Nothing
+                }
+                Some(Top::Command(Command::Quit)) => Asked::Quit,
+                Some(
+                    Top::Chord(SidebarChord::Fold | SidebarChord::Close)
+                    | Top::Flash
+                    | Top::Shift(_)
+                    | Top::Fold(_)
+                    | Top::Section(_)
+                    | Top::Command(
+                        Command::Search
+                        | Command::Unread
+                        | Command::NeedsYou
+                        | Command::Reorder
+                        | Command::DiffPanel
+                        | Command::OpenFindings,
+                    ),
+                )
+                | None => Asked::Nothing,
+            },
+            _ => Asked::Nothing,
+        };
+        Some(asked)
     }
 
     fn due(&self, now: Moment) -> Option<Instant> {
@@ -8338,6 +8712,9 @@ impl SidebarState {
     }
 
     fn row_context(&self) -> Context {
+        if let Some(context) = self.section_context() {
+            return context;
+        }
         let context = self.lit_spot().cloned().and_then(|spot| {
             self.row_of(&spot)?;
             match spot {
@@ -9261,6 +9638,10 @@ impl SidebarState {
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
+            Done::Section(showing) => {
+                self.showing = showing;
+                Asked::Section(showing)
+            }
             Done::Arrange {
                 on,
                 worktree,
@@ -10332,6 +10713,30 @@ impl SidebarState {
     }
 
     fn mouse_in(&mut self, mouse: MouseEvent, area: Rect, wall: SystemTime) -> Asked {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && mouse.row.checked_sub(area.y) == Some(1)
+            && !self.pressed()
+        {
+            self.unpend();
+            self.unsweep();
+            let _ = self.close_menu();
+            let width = usize::from(area.width.saturating_sub(1));
+            let column = usize::from(mouse.column.saturating_sub(area.x));
+            return match self.tab_at(column, width) {
+                Some(section) => self.switch(section, wall),
+                None => Asked::Take,
+            };
+        }
+        if self.showing != Showing::Work && !self.pressed() {
+            if matches!(
+                mouse.kind,
+                MouseEventKind::Down(_) | MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+            ) {
+                self.unpend();
+                self.unsweep();
+            }
+            return self.section_mouse(mouse, area);
+        }
         if matches!(
             mouse.kind,
             MouseEventKind::Down(_) | MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
@@ -10684,6 +11089,7 @@ impl SidebarState {
         if let Some(area) = self.viewport.expanded_area() {
             self.relayout_at(area);
         }
+        self.reveal_section();
     }
 
     fn relayout_at(&mut self, area: Rect) {
@@ -10941,6 +11347,44 @@ impl SidebarState {
             !matches!(moving, Moving::Swept(sweep, under) if !under.keeps(*sweep, laid)),
             "a stale sweep is cleared before drawing"
         );
+        let sheet = self.host.as_ref().and(self.sheet_laid(width, wall));
+        let shown = match sheet {
+            Some((sheet, sheet_top, lit_at)) => {
+                numbers.clear();
+                cuts.clear();
+                let background = if self.keys.held() { LIT } else { RESTING };
+                let lit_lines = lit_at.map(|at| sheet.entries[at].clone());
+                drawn = sheet
+                    .lines
+                    .into_iter()
+                    .enumerate()
+                    .skip(sheet_top)
+                    .take(room)
+                    .map(|(line, mut drawn_line)| {
+                        if !lit_lines.as_ref().is_some_and(|lit| lit.contains(&line)) {
+                            return drawn_line;
+                        }
+                        let filled = width.saturating_sub(TRAILING);
+                        let pad = filled.saturating_sub(drawn_line.width());
+                        if pad > 0 {
+                            drawn_line.spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        drawn_line.patch_style(Style::new().bg(background))
+                    })
+                    .collect();
+                marks = sheet
+                    .sinces
+                    .into_iter()
+                    .map(|(line, since)| RowMark {
+                        line,
+                        spinning: false,
+                        since: Some(since),
+                    })
+                    .collect();
+                sheet_top..sheet_top + room
+            }
+            None => shown,
+        };
         let notes_visible = height - geometry.notes_from;
         let cadence = if width == 0 {
             Cadence::default()
@@ -10971,7 +11415,7 @@ impl SidebarState {
                 format!(" {waiting}"),
                 Style::new().add_modifier(Modifier::DIM),
             ));
-        } else if self.rows.is_empty() {
+        } else if self.rows.is_empty() && self.showing == Showing::Work {
             assert!(self.typed(), "only a search hides this machine's row");
             lines.push(Line::styled(
                 " no match",
@@ -11076,7 +11520,17 @@ impl SidebarState {
     }
 
     fn top(&self, width: usize, spinner_frame: SpinnerFrame) -> [Line<'static>; HEADER] {
-        [self.title(width, spinner_frame), Line::default()]
+        let strip = sections::strip(width, self.showing, self.section_counts(), self.has_keys());
+        [self.title(width, spinner_frame), strip.line]
+    }
+
+    fn tab_at(&self, column: usize, width: usize) -> Option<Section> {
+        let strip = sections::strip(width, self.showing, self.section_counts(), self.has_keys());
+        strip
+            .tabs
+            .into_iter()
+            .find(|(span, _)| span.contains(&column))
+            .map(|(_, section)| section)
     }
 
     fn frame(&self, buffer: &mut Buffer, framed: Rect) {
@@ -12989,7 +13443,7 @@ fn checkout_line(
     (Line::from(spans), numbers, room)
 }
 
-fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
+pub(crate) fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
     match kind {
         FlowBadgeKind::Running => ("▸ ", false),
         FlowBadgeKind::WaitingInteractive => ("◈ ", false),
@@ -14625,7 +15079,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 11),
             [
                 " ☾ lune  2 projects         ●1",
-                "",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC                    ●1",
                 "",
                 " ● older                    ●1",
@@ -16163,7 +16617,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 15),
             [
                 " ☾ lune  1 project  ●1  •3  ⠋1",
-                "",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC                    ●1",
                 "",
                 " ● s                        ●1",
@@ -16249,7 +16703,7 @@ mod tests {
             lines(&mut sidebar, moment(160_000)),
             [
                 " ☾ lune  1 project          •2",
-                "",
+                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC",
                 "",
                 " ● s",
@@ -16292,7 +16746,7 @@ mod tests {
             lines(&mut sidebar, moment(162_000))[..8],
             [
                 " ☾ lune  1 project          •1",
-                "",
+                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC",
                 "",
                 " ● s",
@@ -19276,7 +19730,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 180);
+        let every = screen(&mut sidebar, true, 56, 200);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -19292,6 +19746,7 @@ mod tests {
             [
                 " Modes",
                 " Move",
+                " Sections",
                 " Sidebar",
                 " Visual",
                 " Review",
@@ -19318,6 +19773,8 @@ mod tests {
             " z a    Fold or unfold",
             " Space  Commands",
             " ?      All keys",
+            " 2          Flows",
+            " Shift Tab  Section before",
             " t s  Terminal: Split",
             " t t  Terminal: Tab",
             " g t     Next tab (Normal)",
@@ -20193,6 +20650,8 @@ mod tests {
             resume_session: None,
             controls,
             step_limits: None,
+            landing: false,
+            since: None,
         };
         let mut sidebar = own_two_sessions();
         sidebar.edit(|state| {
@@ -20338,6 +20797,8 @@ mod tests {
             resume_session: None,
             controls: vec![FlowControl::Resume, FlowControl::Abort],
             step_limits: None,
+            landing: false,
+            since: None,
         };
         assert_eq!(
             flow_line_text(&taken),
@@ -22900,7 +23361,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 17),
             [
                 " ☾ lune  2 projects         ●1",
-                "",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
                 " ▾ \u{f108} MAC",
                 "",
                 " ● main",
@@ -27516,5 +27977,287 @@ mod tests {
         assert_eq!(tray[0].waiting, 1);
         assert!(tray[0].needs_you);
         assert_eq!(tray[0].flow.as_deref(), Some("● 3 replies"));
+    }
+
+    fn flow_in(
+        projects: Option<&mut api::Projects>,
+        project: u64,
+        tab: u32,
+        kind: api::FlowBadgeKind,
+        badge: &str,
+    ) {
+        let Some(api::projects::Held::Kept(kept)) =
+            projects.and_then(|projects| projects.held.as_mut())
+        else {
+            panic!("kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone");
+        };
+        let flowing = tab_of(project, tab).get();
+        let worktree = clone.worktrees.iter_mut().find(|it| it.id == flowing);
+        worktree.expect("the flowing worktree").flow = Some(api::FlowSummary {
+            worktree: flowing,
+            flow_name: "pr".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            harness: Harness::ClaudeCode.into(),
+            step_number: 2,
+            step_total: 3,
+            stage_label: "review".to_owned(),
+            badge: badge.to_owned(),
+            badge_kind: kind.into(),
+            since_secs: Some(100),
+            ..api::FlowSummary::default()
+        });
+    }
+
+    fn flowing() -> Sidebar {
+        let mut sidebar = fresh();
+        let views = vec![
+            view(1, 0, "/w/a", "fish"),
+            view(2, 1, "/w/b", "fish"),
+            view(3, 2, "/w/c", "fish"),
+        ];
+        let mut host = host(vec![own_session("s", 1, views)], Vec::new());
+        merge_waits_in(host.projects.as_mut(), 1, 1);
+        flow_in(
+            host.projects.as_mut(),
+            1,
+            2,
+            api::FlowBadgeKind::Running,
+            "2/3 review",
+        );
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar
+    }
+
+    fn saved_review(
+        number: u64,
+        stage: lune_domain::reviews::ReviewStage,
+    ) -> luned::flows::review_store::SavedReview {
+        let pr = format!("https://github.com/o/r/pull/{number}");
+        luned::flows::review_store::SavedReview {
+            pr: GitHubPullPage::parse(&pr).unwrap(),
+            head_sha: lune_domain::flows::GitOid::parse("0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            dir: std::path::PathBuf::from("/state/reviews/o/r"),
+            mode: lune_domain::reviews::ReviewMode::OthersPr,
+            summary: None,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(number),
+            counts: luned::flows::review_store::SavedReviewCounts::default(),
+            stage,
+        }
+    }
+
+    fn pressed(sidebar: &mut Sidebar, code: KeyCode) -> Asked {
+        sidebar.key(&KeyEvent::from(code), moment(160_000))
+    }
+
+    #[test]
+    fn number_keys_and_tab_switch_sections_and_the_strip_counts_what_needs_you() {
+        let mut sidebar = flowing();
+        let shown = drawn_whole(&mut sidebar, 60, 24);
+        let strip = shown.lines().nth(1).expect("a strip under the title");
+        for name in ["Work", "Flows 1", "Reviews", "Dashboard"] {
+            assert!(strip.contains(name), "{shown}");
+        }
+        let shown = drawn_whole(&mut sidebar, COLUMNS, 24);
+        let strip = shown.lines().nth(1).expect("a strip under the title");
+        assert!(
+            strip.contains("Work") && strip.contains("Flows 1"),
+            "{shown}"
+        );
+        assert!(
+            !strip.contains("Reviews") && !strip.contains('…'),
+            "{shown}"
+        );
+        assert_eq!(sidebar.showing(), Showing::Work);
+
+        let asked = pressed(&mut sidebar, KeyCode::Char('2'));
+        assert_eq!(asked, Asked::Section(Showing::Flows));
+        let shown = drawn_whole(&mut sidebar, 40, 24);
+        for told in ["Needs you 1", "4/4 merge", "Running 1", "2/3 review"] {
+            assert!(shown.contains(told), "{shown}");
+        }
+        assert!(!shown.contains('…'), "{shown}");
+
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Tab),
+            Asked::Section(Showing::Reviews)
+        );
+        assert!(drawn_whole(&mut sidebar, 40, 24).contains(NO_REVIEWS));
+        sidebar.reviews_listed(vec![
+            saved_review(7, lune_domain::reviews::ReviewStage::ReadyToPost),
+            saved_review(8, lune_domain::reviews::ReviewStage::Acked),
+        ]);
+        let shown = drawn_whole(&mut sidebar, 40, 24);
+        let strip = shown.lines().nth(1).expect("a strip under the title");
+        assert!(strip.contains("Reviews 1"), "{shown}");
+        assert!(shown.contains("Ready to post 1"), "{shown}");
+        assert!(shown.contains("o/r #7"), "{shown}");
+
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::BackTab),
+            Asked::Section(Showing::Flows)
+        );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('1')),
+            Asked::Section(Showing::Work)
+        );
+        let shown = drawn_whole(&mut sidebar, 40, 24);
+        assert!(
+            shown.contains("Tab #1") && !shown.contains("Needs you"),
+            "{shown}"
+        );
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('4')),
+            Asked::Dashboard {
+                on: Machine::Local,
+                worktree: None,
+            }
+        );
+        assert_eq!(sidebar.showing(), Showing::Work);
+    }
+
+    #[test]
+    fn enter_on_a_flow_goes_to_its_worktree_and_on_a_review_opens_its_findings() {
+        let mut sidebar = flowing();
+        let _ = pressed(&mut sidebar, KeyCode::Char('2'));
+        let Asked::Go { on, place } = pressed(&mut sidebar, KeyCode::Enter) else {
+            panic!("Enter on a flow goes to it");
+        };
+        assert_eq!(on, Machine::Local);
+        let Place::Worktree(worktree) = place else {
+            panic!("a flow with no view of its own goes to its worktree");
+        };
+        assert_eq!(worktree.worktree, tab_of(1, 1));
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        let Asked::Go { place, .. } = pressed(&mut sidebar, KeyCode::Char('i')) else {
+            panic!("i on a flow goes to it");
+        };
+        let Place::Worktree(worktree) = place else {
+            panic!("the running flow's worktree");
+        };
+        assert_eq!(worktree.worktree, tab_of(1, 2));
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('3'));
+        let review = saved_review(9, lune_domain::reviews::ReviewStage::Findings);
+        sidebar.reviews_listed(vec![review.clone()]);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Enter),
+            Asked::OpenReview(Box::new(review))
+        );
+    }
+
+    #[test]
+    fn each_section_keeps_its_own_cursor_and_scroll() {
+        let mut sidebar = flowing();
+        sidebar.light(Spot::Local(tab_view_of("s", 1, 2, 3)));
+        let _ = pressed(&mut sidebar, KeyCode::Char('2'));
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(
+            sidebar.flows.lit().map(|it| it.at.worktree),
+            Some(tab_of(1, 2))
+        );
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('3'));
+        let reviews = (1..=20)
+            .map(|number| saved_review(number, lune_domain::reviews::ReviewStage::Posted))
+            .collect();
+        sidebar.reviews_listed(reviews);
+        drawn_whole(&mut sidebar, 40, 12);
+        let _ = pressed(&mut sidebar, KeyCode::Char('G'));
+        let shown = drawn_whole(&mut sidebar, 40, 12);
+        assert!(
+            shown.contains("o/r #1"),
+            "the last review, oldest, shows: {shown}"
+        );
+        let scrolled = sidebar.reviews.top();
+        assert!(scrolled > 0);
+
+        let _ = pressed(&mut sidebar, KeyCode::Char('1'));
+        assert_eq!(lit_place(&sidebar), Some(tab_view_of("s", 1, 2, 3)));
+        let _ = pressed(&mut sidebar, KeyCode::Char('2'));
+        assert_eq!(
+            sidebar.flows.lit().map(|it| it.at.worktree),
+            Some(tab_of(1, 2))
+        );
+        let _ = pressed(&mut sidebar, KeyCode::Char('3'));
+        assert_eq!(sidebar.reviews.top(), scrolled);
+        let _ = pressed(&mut sidebar, KeyCode::Char('g'));
+        let _ = pressed(&mut sidebar, KeyCode::Char('g'));
+        drawn_whole(&mut sidebar, 40, 12);
+        assert_eq!(sidebar.reviews.top(), 0);
+        assert_eq!(sidebar.reviews.lit_index(), Some(0));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_section_whose_keys_are_elsewhere() {
+        let mut sidebar = flowing();
+        let _ = pressed(&mut sidebar, KeyCode::Char('3'));
+        let reviews = (1..=20)
+            .map(|number| saved_review(number, lune_domain::reviews::ReviewStage::Posted))
+            .collect();
+        sidebar.reviews_listed(reviews);
+        let area = Rect::new(0, 0, 40, 12);
+        let _ = screen(&mut sidebar, false, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 0);
+        let wheel = mouse(MouseEventKind::ScrollDown, 5, 6);
+        assert_eq!(sidebar.mouse_rows(wheel, area, test_wall()), Asked::Nothing);
+        let shown = screen(&mut sidebar, false, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 3, "{shown:#?}");
+        assert_eq!(sidebar.reviews.lit_index(), Some(0));
+
+        let _ = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 0, "the held cursor shows again");
+    }
+
+    #[test]
+    fn a_click_on_a_tab_switches_and_a_click_on_a_flow_shows_it() {
+        let mut sidebar = flowing();
+        let area = Rect::new(0, 0, 40, 24);
+        let shown = screen(&mut sidebar, true, area.width, area.height);
+        let column = shown[1].find("Flows").expect("the Flows tab");
+        let column = u16::try_from(shown[1][..column].chars().count()).unwrap();
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), column, 1);
+        assert_eq!(
+            sidebar.mouse_rows(down, area, test_wall()),
+            Asked::Section(Showing::Flows)
+        );
+        let shown = screen(&mut sidebar, true, area.width, area.height);
+        let row = shown
+            .iter()
+            .position(|line| line.contains("2/3 review"))
+            .expect("the running flow is listed");
+        let row = u16::try_from(row).unwrap();
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), 5, row);
+        let Asked::Show { place, .. } = sidebar.mouse_rows(down, area, test_wall()) else {
+            panic!("a click on a flow shows it");
+        };
+        let Place::Worktree(worktree) = place else {
+            panic!("the running flow's worktree");
+        };
+        assert_eq!(worktree.worktree, tab_of(1, 2));
+    }
+
+    #[test]
+    fn the_menu_switches_sections_and_acts_on_the_flow_under_the_cursor() {
+        let mut sidebar = flowing();
+        let context = sidebar.row_context();
+        let agent = sidebar.agent_for(&context);
+        assert_eq!(
+            sidebar.act_in_menu(&context, Action::FlowsSection, agent, test_wall()),
+            Asked::Section(Showing::Flows)
+        );
+        assert_eq!(sidebar.showing(), Showing::Flows);
+        let context = sidebar.row_context();
+        assert_eq!(context.worktree_id(), Some(tab_of(1, 1)));
+        let agent = sidebar.agent_for(&context);
+        assert_eq!(
+            sidebar.act_in_menu(&context, Action::WorkSection, agent, test_wall()),
+            Asked::Section(Showing::Work)
+        );
+        assert_eq!(sidebar.showing(), Showing::Work);
     }
 }

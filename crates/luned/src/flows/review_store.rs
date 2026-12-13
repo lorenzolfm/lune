@@ -11,8 +11,8 @@ use lune_domain::reviews::{
     FINDINGS_FILE, FINDINGS_INCOMING_FILE, FIX_OUTCOMES_INCOMING_FILE, FindingId, FixOutcome,
     FixOutcomesReport, IssueLink, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
     REVIEW_JSON_BYTES_MAX, REVIEW_JSON_FILE, REVIEW_LOCK_FILE, REVIEWS_DIR, ReviewFinding,
-    ReviewMode, ReviewReport, extract_findings_summary, pr_reviews_dir, preserve_edited_findings,
-    render_findings_markdown,
+    ReviewMode, ReviewReport, ReviewStage, extract_findings_summary, pr_reviews_dir,
+    preserve_edited_findings, render_findings_markdown,
 };
 use lune_protocol::github::GitHubPullPage;
 
@@ -249,6 +249,7 @@ pub struct SavedReview {
     pub summary: Option<String>,
     pub modified: SystemTime,
     pub counts: SavedReviewCounts,
+    pub stage: ReviewStage,
 }
 
 pub fn list_reviews(state_dir: &Path) -> Result<Vec<SavedReview>, String> {
@@ -337,6 +338,7 @@ fn collect_pull_reviews(
             summary: pr_summary.or_else(|| report.summary_str().map(str::to_owned)),
             modified,
             counts: SavedReviewCounts::of(&report),
+            stage: report.stage(),
         });
     }
     Ok(())

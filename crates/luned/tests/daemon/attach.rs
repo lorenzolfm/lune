@@ -44,7 +44,7 @@ const ESC: &str = "\x1b[27u";
 
 const MENU_SHOWS: &str = "t  Terminal ▸";
 
-const LEGEND: &str = " /  Search";
+const LEGEND: &str = "─ All keys ─";
 
 const WELCOMES: &str = "d d  close it";
 

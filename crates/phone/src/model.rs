@@ -1206,6 +1206,8 @@ mod tests {
             status: None,
             step_limits: None,
             stopping_for_take_over: false,
+            landing: false,
+            since_secs: None,
         }
     }
 
@@ -2020,6 +2022,8 @@ mod tests {
             status: None,
             step_limits: None,
             stopping_for_take_over: false,
+            landing: false,
+            since_secs: None,
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);

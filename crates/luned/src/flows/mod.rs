@@ -481,6 +481,7 @@ impl Actor {
             pr_poll_in_flight: BTreeMap::new(),
             last_pr_poll: BTreeMap::new(),
             told_summaries: None,
+            badges_since: BTreeMap::new(),
             stages_said: BTreeMap::new(),
             held_alerts: Vec::new(),
             workers_active: Arc::new(AtomicUsize::new(0)),
@@ -647,6 +648,7 @@ struct Actor {
     pr_poll_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
+    badges_since: BTreeMap<WorktreeId, BadgeSince>,
     stages_said: BTreeMap<WorktreeId, String>,
     held_alerts: Vec<AlertSaid>,
     workers_active: Arc<AtomicUsize>,
@@ -655,6 +657,27 @@ struct Actor {
     persist_blocked: bool,
     persist_failure: Option<String>,
     control_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BadgeSince {
+    badge: String,
+    badge_kind: i32,
+    secs: u64,
+}
+
+impl BadgeSince {
+    fn of(said: &api::FlowSummary, now: u64) -> BadgeSince {
+        BadgeSince {
+            badge: said.badge.clone(),
+            badge_kind: said.badge_kind,
+            secs: now,
+        }
+    }
+
+    fn same(&self, other: &BadgeSince) -> bool {
+        self.badge == other.badge && self.badge_kind == other.badge_kind
+    }
 }
 
 struct StepOpening {
@@ -1713,10 +1736,29 @@ impl Actor {
     }
 
     fn tell_core(&mut self, summaries: &BTreeMap<WorktreeId, FlowSummary>) {
+        let now = unix_now_secs();
+        self.badges_since
+            .retain(|worktree, _| summaries.contains_key(worktree));
         let summaries: BTreeMap<WorktreeId, api::FlowSummary> = summaries
             .iter()
-            .map(|(id, summary)| (*id, summary_to_api(summary)))
+            .map(|(id, summary)| {
+                let mut said = summary_to_api(summary);
+                let since = BadgeSince::of(&said, now);
+                let since = match self.badges_since.get(id) {
+                    Some(kept) if kept.same(&since) => kept.secs,
+                    Some(_) | None => {
+                        self.badges_since.insert(*id, since.clone());
+                        since.secs
+                    }
+                };
+                said.since_secs = Some(since);
+                (*id, said)
+            })
             .collect();
+        assert!(
+            self.badges_since.len() == summaries.len(),
+            "each flow told keeps when its badge last changed"
+        );
         if self.told_summaries.as_ref() == Some(&summaries) {
             return;
         }
@@ -3441,6 +3483,8 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         status: Some(summary.status.to_api_status()),
         step_limits: Some(summary.step_limits.to_api()),
         stopping_for_take_over: summary.status.is_stopping_for_take_over(),
+        landing: summary.landing,
+        since_secs: None,
     }
 }
 
@@ -3917,6 +3961,47 @@ mod tests {
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
             .unwrap();
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn a_flow_s_since_moves_only_when_its_badge_changes() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.open_the_step();
+        let told = |h: &mut Harnessed| {
+            let summaries = h.actor.registry.summaries();
+            h.actor.tell_core(&summaries);
+            h.actor.told_summaries.as_ref().unwrap()[&wt(1)].clone()
+        };
+        let first = told(&mut h);
+        assert!(first.since_secs.is_some(), "a told flow says since when");
+        h.actor.badges_since.get_mut(&wt(1)).unwrap().secs = 1;
+        assert_eq!(
+            told(&mut h).since_secs,
+            Some(1),
+            "the same badge keeps its since"
+        );
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        let paused = told(&mut h);
+        assert_ne!(paused.badge, first.badge);
+        assert!(
+            paused.since_secs.unwrap() > 1,
+            "a new badge starts its since again"
+        );
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        let summaries = h.actor.registry.summaries();
+        h.actor.tell_core(&summaries);
+        assert!(
+            h.actor.badges_since.is_empty(),
+            "a gone flow keeps no since"
+        );
     }
 
     #[test]

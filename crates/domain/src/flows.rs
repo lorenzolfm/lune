@@ -4972,6 +4972,7 @@ pub struct FlowSummary {
     pub controls: Vec<FlowControl>,
     pub past_steps: Vec<PastStep>,
     pub step_limits: StepLimits,
+    pub landing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6448,6 +6449,7 @@ impl FlowRun {
             controls: self.available_controls(),
             past_steps: self.past_steps.clone(),
             step_limits: self.policy.step_limits(),
+            landing: matches!(self.phase, FlowPhase::Landing(_)),
         }
     }
 

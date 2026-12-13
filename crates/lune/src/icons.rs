@@ -25,6 +25,12 @@ pub const GIT: &str = "\u{e702}";
 
 pub const DASHBOARD: &str = "\u{f0e4}";
 
+pub const WORK: &str = "\u{f07c}";
+
+pub const FLOWS: &str = "\u{f0e8}";
+
+pub const REVIEWS: &str = "\u{f06e}";
+
 const ICONS: [(&str, &str); 14] = [
     ("claude", CLAUDE),
     ("pi", PI),

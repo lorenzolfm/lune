@@ -43,6 +43,7 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
+use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -189,6 +190,7 @@ impl std::fmt::Display for Label {
             KeyCode::Enter => f.write_str("Enter"),
             KeyCode::Esc => f.write_str("Esc"),
             KeyCode::Tab => f.write_str("Tab"),
+            KeyCode::BackTab => f.write_str("Shift Tab"),
             KeyCode::Backspace => f.write_str("BS"),
             other => write!(f, "{other:?}"),
         }
@@ -212,6 +214,15 @@ pub(crate) const MOVES: [(Label, &str); 13] = [
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
     (Label::code(KeyCode::Esc), "Cancel pending"),
+];
+
+pub(crate) const SECTION_KEYS: [(Label, &str); 6] = [
+    (Label::char(Section::Work.key()), "Work"),
+    (Label::char(Section::Flows.key()), "Flows"),
+    (Label::char(Section::Reviews.key()), "Reviews"),
+    (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::code(KeyCode::Tab), "Next section"),
+    (Label::code(KeyCode::BackTab), "Section before"),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -310,11 +321,15 @@ pub enum Top {
     Insert,
     Menu,
     AllKeys,
+    Section(Section),
     Command(Command),
 }
 
 impl Top {
     const fn moves(key: char) -> Option<Top> {
+        if let Some(section) = Section::keyed(key) {
+            return Some(Top::Section(section));
+        }
         match key {
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
@@ -1831,6 +1846,7 @@ impl Chain {
             | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
             | Offer::Dashboard(_)
+            | Offer::Section(_)
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -2191,6 +2207,7 @@ enum Offer<'t> {
     ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
     Dashboard(Option<WorktreeId>),
+    Section(Showing),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2891,6 +2908,9 @@ impl Context {
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
+            Action::WorkSection => Offer::Section(Showing::Work),
+            Action::FlowsSection => Offer::Section(Showing::Flows),
+            Action::ReviewsSection => Offer::Section(Showing::Reviews),
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3495,6 +3515,7 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    Section(Showing),
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -4027,6 +4048,7 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
             }),
+            Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
@@ -6038,7 +6060,7 @@ const _: () = {
 };
 
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 8] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 9] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -6117,6 +6139,7 @@ impl AllKeys {
         [
             ("Modes", modes),
             ("Move", named(&MOVES)),
+            ("Sections", named(&SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -6898,6 +6921,7 @@ mod tests {
         let mut chords = Vec::new();
         let named: Vec<char> = MOVES
             .iter()
+            .chain(SECTION_KEYS.iter())
             .flat_map(|(label, _)| match *label {
                 Label::Key(KeyCode::Char(c), _) => vec![c],
                 Label::Two(first, second) => vec![first.get(), second.get()],
@@ -7234,6 +7258,8 @@ mod tests {
                 FlowControl::Abort,
             ],
             step_limits: None,
+            landing: false,
+            since: None,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -10007,6 +10033,8 @@ mod tests {
                 FlowControl::Abort,
             ],
             step_limits: None,
+            landing: false,
+            since: None,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));

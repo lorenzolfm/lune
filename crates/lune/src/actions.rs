@@ -423,6 +423,9 @@ actions! {
     Grow,
     Shrink,
     Dashboard,
+    WorkSection,
+    FlowsSection,
+    ReviewsSection,
     Quit,
     Search,
     NeedsYou,
@@ -1042,6 +1045,26 @@ impl Action {
                 &[
                     "work", "hardware", "tokens", "usage", "cost", "cpu", "memory", "machines",
                     "overview",
+                ],
+            ),
+            Action::WorkSection => sub(
+                Domain::Layout,
+                'w',
+                "Work section",
+                &["sidebar", "tab", "projects", "worktrees", "tree"],
+            ),
+            Action::FlowsSection => sub(
+                Domain::Layout,
+                'f',
+                "Flows section",
+                &["sidebar", "tab", "running", "paused", "ship", "tackle"],
+            ),
+            Action::ReviewsSection => sub(
+                Domain::Layout,
+                'r',
+                "Reviews section",
+                &[
+                    "sidebar", "tab", "findings", "post", "ack", "pull", "requests",
                 ],
             ),
             Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),

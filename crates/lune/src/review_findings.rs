@@ -2776,6 +2776,7 @@ mod tests {
                 posted: 0,
                 filed: 0,
             },
+            stage: lune_domain::reviews::ReviewStage::Findings,
         };
         let saved_current = review_store::SavedReview {
             pr: pr_current.clone(),
@@ -2791,6 +2792,7 @@ mod tests {
                 posted: 0,
                 filed: 0,
             },
+            stage: lune_domain::reviews::ReviewStage::Findings,
         };
         let mut picker =
             PastReviewsPicker::open(vec![saved_other, saved_current.clone()], Some(&pr_current));
@@ -2862,6 +2864,7 @@ mod tests {
                     posted: 0,
                     filed: 1,
                 },
+                stage: lune_domain::reviews::ReviewStage::Findings,
             }],
             None,
         );

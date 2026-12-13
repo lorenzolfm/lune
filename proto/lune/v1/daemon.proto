@@ -1790,6 +1790,8 @@ message FlowSummary {
   optional FlowStepLimits step_limits = 25;
   bool stopping_for_take_over = 26;
   repeated string stage_skills = 29;
+  bool landing = 30;
+  optional uint64 since_secs = 31;
 }
 
 message FlowPastStep {

@@ -32,6 +32,8 @@ pub struct FlowRow {
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
     pub step_limits: Option<StepLimits>,
+    pub landing: bool,
+    pub since: Option<SystemTime>,
 }
 
 impl FlowRow {
@@ -98,6 +100,14 @@ impl FlowRow {
             .as_ref()
             .map(StepLimits::of_api)
             .transpose()?;
+        let since = match said.since_secs {
+            None => None,
+            Some(secs) => Some(
+                SystemTime::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(secs))
+                    .ok_or_else(|| format!("flow since {secs}s is past what a clock reads"))?,
+            ),
+        };
         let row = FlowRow {
             flow_name,
             mode,
@@ -111,6 +121,8 @@ impl FlowRow {
             resume_session,
             controls,
             step_limits,
+            landing: said.landing,
+            since,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         Ok(row)
@@ -1210,6 +1222,8 @@ mod tests {
             status: None,
             step_limits: None,
             stopping_for_take_over: false,
+            landing: false,
+            since_secs: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
