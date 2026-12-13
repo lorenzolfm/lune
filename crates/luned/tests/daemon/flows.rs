@@ -1682,9 +1682,20 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     said(&lune(&owned.host, &def, &["flow", "abort"]));
 
     let log = fs::read_to_string(&calls).unwrap();
+    let nudge = "Your run ended without an open pull request.";
+    let one_nudged = log
+        .lines()
+        .filter(|line| line.contains("ship-one") && line.contains(nudge))
+        .count();
+    assert_eq!(
+        one_nudged, 1,
+        "ship-one resumes its session once before pausing for no PR:\n{log}"
+    );
     let one_review = log
         .lines()
-        .find(|line| line.contains("ship-one") && !line.contains("implement one"))
+        .find(|line| {
+            line.contains("ship-one") && !line.contains("implement one") && !line.contains(nudge)
+        })
         .unwrap_or_else(|| panic!("missing review call for ship-one:\n{log}"));
     assert!(one_review.contains("tigerstyle"), "{one_review}");
     assert!(

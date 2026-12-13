@@ -23,8 +23,8 @@ use lune_protocol::process::{EXEC_STRINGS_BYTES_MAX, arguments, entries};
 use lune_protocol::program_resume::{ARGV_BYTES_MAX, ProcessArgv};
 
 use super::{
-    Found, Id, Mine, OPEN_FILES_MAX, ProcessMeta, SPURIOUS_WAKES_MAX, Start, Unended, Unread,
-    Unreadable, open_files_over, program_named, readable_fd,
+    CpuSpent, Found, Id, Mine, OPEN_FILES_MAX, ProcessMeta, SPURIOUS_WAKES_MAX, Start, Unended,
+    Unread, Unreadable, open_files_over, program_named, readable_fd,
 };
 
 const META_ARGV_BYTES_MAX: usize = ARGV_BYTES_MAX;
@@ -154,6 +154,30 @@ pub fn started(pid: u32) -> Option<SystemTime> {
     let secs = u64::try_from(since_boot.tv_sec).ok()?;
     let nanos = u32::try_from(since_boot.tv_nsec).ok()?;
     now.checked_sub(Duration::new(secs, nanos).saturating_sub(after_boot))
+}
+
+#[must_use]
+pub fn cpu_spent(pid: AgentPid) -> Option<CpuSpent> {
+    let stat = fs::read_to_string(proc(pid.get(), "stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let mut fields = stat[close + 1..]
+        .split_whitespace()
+        .skip(STAT_UTIME_AFTER_NAME);
+    let mut tick = || fields.next()?.parse::<u64>().ok();
+    let (user, system, reaped_user, reaped_system) = (tick()?, tick()?, tick()?, tick()?);
+    let per_second = rustix::param::clock_ticks_per_second();
+    assert!(
+        per_second > 0,
+        "the kernel counts some clock ticks a second"
+    );
+    let spent = |ticks: u64| {
+        Duration::from_secs(ticks / per_second)
+            + Duration::from_nanos((ticks % per_second * 1_000_000_000) / per_second)
+    };
+    Some(CpuSpent {
+        own: spent(user.saturating_add(system)),
+        reaped: spent(reaped_user.saturating_add(reaped_system)),
+    })
 }
 
 pub fn environ(pid: u32) -> Result<Vec<OsString>, Unread> {
@@ -450,6 +474,8 @@ impl Domain {
 pub const PROCESS_CHILDREN_MAX: usize = 256;
 
 const TASKS_MAX: usize = 256;
+
+const STAT_UTIME_AFTER_NAME: usize = 11;
 
 const TCP_LISTEN_STATE: &str = "0A";
 
