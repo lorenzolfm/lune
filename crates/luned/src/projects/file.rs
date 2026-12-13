@@ -9,12 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::{
-    Change, Closing, Dir, Made, MoveTo, Parsed, ProjectId, Projects, ReviveWorktree, parse, written,
+    Change, Closing, Made, MoveTo, ProjectId, Projects, ReviveWorktree, parse, written,
 };
 use lune_domain::projects::{FILE_BYTES_MAX, PATH_BYTES_MAX};
-use lune_domain::projects::{Refused, Relaid, Size, Spot, TerminalViewId, ViewId, WorktreeId};
+use lune_domain::projects::{Refused, Relaid, Size, TerminalViewId, ViewId, WorktreeId};
 
-use super::{SPOT_LOOK, gone, random_id, spot};
+use super::random_id;
 use crate::api;
 use crate::core::Command;
 use crate::state::{self, Unset};
@@ -525,10 +525,7 @@ impl Store {
 impl Keeping {
     fn of(file: PathBuf) -> Keeping {
         match read(&file) {
-            Ok(Parsed {
-                projects,
-                migrated: false,
-            }) => {
+            Ok(projects) => {
                 let written = projects.clone();
                 Keeping::Kept {
                     file,
@@ -536,22 +533,6 @@ impl Keeping {
                     written,
                 }
             }
-            Ok(Parsed {
-                projects,
-                migrated: true,
-            }) => match write(&file, &projects) {
-                Ok(()) => {
-                    let written = projects.clone();
-                    Keeping::Kept {
-                        file,
-                        projects,
-                        written,
-                    }
-                }
-                Err(error) => {
-                    Keeping::Unkept(left(&file, &format!("migrated, it is unwritten: {error}")))
-                }
-            },
             Err(why) => Keeping::Unkept(left(&file, &why)),
         }
     }
@@ -608,8 +589,7 @@ fn held(lock: &File) -> io::Result<bool> {
 
 pub fn kept() -> Result<Projects, String> {
     let file = state::path(FILE).map_err(|unset| unset.to_string())?;
-    let read = read(&file).map_err(|why| format!("{}: {why}", file.display()))?;
-    Ok(read.projects)
+    read(&file).map_err(|why| format!("{}: {why}", file.display()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -647,7 +627,7 @@ fn forget_at(file: &Path) -> Result<Forgotten, String> {
         ));
     }
     let held = match read(file) {
-        Ok(Parsed { projects, .. }) => Forgotten::Read(projects),
+        Ok(projects) => Forgotten::Read(projects),
         Err(why) => Forgotten::Unread(why),
     };
     match fs::remove_file(file) {
@@ -664,10 +644,7 @@ fn forget_at(file: &Path) -> Result<Forgotten, String> {
 
 fn unchanged(file: &Path, projects: &Projects) -> Result<(), String> {
     match read(file) {
-        Ok(Parsed {
-            projects: now,
-            migrated: false,
-        }) if now == *projects => Ok(()),
+        Ok(now) if now == *projects => Ok(()),
         Ok(_) => Err(left(file, "it changed since luned read it")),
         Err(why) => Err(left(file, &why)),
     }
@@ -677,15 +654,12 @@ fn left(file: &Path, why: &str) -> String {
     format!("{}: {why}, and so it is left as it is", file.display())
 }
 
-fn read(file: &Path) -> Result<Parsed, String> {
+fn read(file: &Path) -> Result<Projects, String> {
     let mut text = String::new();
     let opened = match File::open(file) {
         Ok(opened) => opened,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(Parsed {
-                projects: Projects::default(),
-                migrated: false,
-            });
+            return Ok(Projects::default());
         }
         Err(error) => return Err(error.to_string()),
     };
@@ -697,15 +671,7 @@ fn read(file: &Path) -> Result<Parsed, String> {
     if text.len() > FILE_BYTES_MAX {
         return Err(format!("it is over {FILE_BYTES_MAX} bytes"));
     }
-    parse(&text, &mut spot_of_kept, &mut random_id)
-}
-
-fn spot_of_kept(dir: &Dir) -> Result<Option<Spot>, String> {
-    match gone(dir) {
-        Ok(true) => Ok(None),
-        Ok(false) => spot::of(dir, SPOT_LOOK).map(Some),
-        Err(error) => Err(format!("{}: {error}", dir.as_str())),
-    }
+    parse(&text)
 }
 
 fn write(file: &Path, projects: &Projects) -> io::Result<()> {
@@ -741,9 +707,9 @@ pub(crate) mod tests {
     use lune_domain::projects::Runs;
     use lune_domain::projects::layout::Towards;
     use lune_domain::projects::{
-        Arranged, Grouped, Id, Listed, Name, Opens, Placed, ProjectId, ProjectName,
+        Arranged, Dir, Grouped, Id, Listed, Name, Opens, Placed, ProjectId, ProjectName,
     };
-    use lune_domain::projects::{Size, Subfolder, Terminal, USED_MILLIS_MAX, Used, View};
+    use lune_domain::projects::{Size, Spot, Subfolder, Terminal, USED_MILLIS_MAX, Used, View};
     use lune_waits::{Gap, apart};
 
     use super::*;
@@ -791,29 +757,12 @@ pub(crate) mod tests {
     }
 
     fn laid_row(id: u64, at: &str, terminal: u64) -> String {
+        let focus = format!(r#"{{"last": "{terminal:016x}"}}"#);
         let terminal = format!(r#"{{"id": "{terminal:016x}", "folder": "/a", "runs": "shell"}}"#);
-        let layout = format!(r#""layout": {{"tree": [{{"terminal": {terminal}}}]}}"#);
+        let layout = format!(
+            r#""layout": {{"tabs": [{{"focus": {focus}, "tree": [{{"terminal": {terminal}}}]}}]}}"#
+        );
         format!(r#"{{"id": "{id:016x}", "worktree": "{at}", {layout}}}"#)
-    }
-
-    fn counting(from: u64) -> impl FnMut() -> io::Result<Id> {
-        let mut next = from;
-        move || {
-            next += 1;
-            Ok(Id::of(next).unwrap())
-        }
-    }
-
-    fn rooted_as(
-        text: &str,
-        mut root: impl FnMut(&Dir) -> Result<Option<Spot>, String>,
-    ) -> Result<Parsed, String> {
-        lune_domain::projects::parse(text, &mut root, &mut counting(100))
-    }
-
-    fn parse(text: &str) -> Result<Projects, String> {
-        let alone = |dir: &Dir| Ok(Some(Spot::in_folder(dir.clone(), None)));
-        rooted_as(text, alone).map(|read| read.projects)
     }
 
     fn channel() -> (SyncSender<Command>, Receiver<Command>) {
@@ -933,40 +882,46 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_it_cannot_read_is_never_written_over() {
-        let project = r#"{"id": "0000000000000001", "name": "a", "dir": "/a"}"#;
         let refused = [
             ("{", "EOF"),
             (
-                r#"{"version": 18, "projects": []}"#,
-                "version 18, and this luned reads only 1 to 17",
+                r#"{"version": 14, "projects": []}"#,
+                "version 14, and this luned reads only 15 to 17",
             ),
             (
-                r#"{"version": 2, "projects": [], "views": []}"#,
+                r#"{"version": 18, "projects": []}"#,
+                "version 18, and this luned reads only 15 to 17",
+            ),
+            (
+                r#"{"version": 17, "projects": [], "views": []}"#,
                 "unknown field `views`",
             ),
-            (r#"{"version": 1}"#, "missing field `projects`"),
+            (r#"{"version": 17}"#, "missing field `projects`"),
             (
-                r#"{"version": 1, "projects": [
-                {"id": "0000000000000001", "name": "a/b", "dir": "/a"}]}"#,
+                r#"{"version": 17, "projects": [
+                {"id": "0000000000000001", "name": "a/b", "dir": "/a", "holds": {"clone": []}}]}"#,
                 "\"a/b\" names no project: name cannot contain '/'",
             ),
             (
-                r#"{"version": 10, "projects": [{"id": "0000000000000001", "name": "..",
+                r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "..",
                 "dir": "/a", "holds": {"clone": []}}]}"#,
                 "\"..\" names no project: name cannot be '.' or '..'",
             ),
             (
-                r#"{"version": 1, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a"},
-                {"id": "0000000000000002", "name": "b", "dir": "/a/b"}]}"#,
+                r#"{"version": 17, "projects": [
+                {"id": "0000000000000001", "name": "a", "dir": "/a", "holds": {"clone": []}},
+                {"id": "0000000000000002", "name": "b", "dir": "/a/b", "holds": {"clone": []}}]}"#,
                 "/a/b is inside /a",
             ),
             (
-                &format!(r#"{{"version": 1, "projects": [{project}, {project}]}}"#),
+                r#"{"version": 17, "projects": [
+                {"id": "0000000000000001", "name": "a", "dir": "/a", "holds": {"clone": []}},
+                {"id": "0000000000000001", "name": "b", "dir": "/b", "holds": {"clone": []}}]}"#,
                 "comes twice",
             ),
             (
                 &format!(
-                    r#"{{"version": 9, "projects": [{{"id": "0000000000000001", "name": "a",
+                    r#"{{"version": 17, "projects": [{{"id": "0000000000000001", "name": "a",
                     "dir": "/a", "holds": {{"clone": [{}, {}]}}}}]}}"#,
                     laid_row(2, "b", 4),
                     laid_row(3, "b", 5),
@@ -975,58 +930,63 @@ pub(crate) mod tests {
             ),
             (
                 &format!(
-                    r#"{{"version": 9, "projects": [{{"id": "0000000000000001", "name": "a",
+                    r#"{{"version": 17, "projects": [{{"id": "0000000000000001", "name": "a",
                     "dir": "/a", "holds": {{"clone": [{}]}}}}]}}"#,
                     laid_row(2, "", 4),
                 ),
                 "worktree 0000000000000002: a worktree is below its clone's root",
             ),
             (
-                r#"{"version": 9, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
+                r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
                 "holds": {"clone": [{"id": "0000000000000002", "worktree": "b"}]}}]}"#,
                 "missing field `layout`",
             ),
             (
-                r#"{"version": 6, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
+                r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
                 "holds": {"folder": {"id": "0000000000000002", "worktree": "b"}}}]}"#,
                 "unknown field `worktree`",
             ),
             (
-                r#"{"version": 6, "projects": [{"id": "0000000000000001", "name": "a",
+                r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "a",
                 "dir": "/a"}]}"#,
                 "missing field `holds`",
             ),
             (
-                r#"{"version": 1, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
-                "workstreams": [{"id": "0000000000000002", "below": "../b"}]}]}"#,
+                &format!(
+                    r#"{{"version": 17, "projects": [{{"id": "0000000000000001", "name": "a",
+                    "dir": "/a", "holds": {{"clone": [{}]}}}}]}}"#,
+                    laid_row(2, "../b", 4),
+                ),
                 "`..`",
             ),
             (
-                r#"{"version": 2, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
-                "workstreams": [{"id": "0000000000000002", "below": "b",
-                "view": {"tree": [{"terminal": {
-                "id": "0000000000000001", "folder": "/a", "runs": "shell"}}]}}]}]}"#,
+                &format!(
+                    r#"{{"version": 17, "projects": [{{"id": "0000000000000001", "name": "a",
+                    "dir": "/a", "holds": {{"clone": [{}]}}}}]}}"#,
+                    laid_row(2, "b", 1),
+                ),
                 "comes twice",
             ),
             (
-                r#"{"version": 2, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
-                "workstreams": [{"id": "0000000000000002", "below": "b",
-                "view": {"full": "0000000000000003",
+                r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
+                "holds": {"clone": [{"id": "0000000000000002", "worktree": "b",
+                "layout": {"tabs": [{"focus": {"full": "0000000000000003"},
                 "tree": [{"terminal": {"id": "0000000000000003", "folder": "/a",
-                "runs": "shell"}}]}}]}]}"#,
+                "runs": "shell"}}]}]}}]}}]}"#,
                 "a tab of one view shows it whole already",
             ),
             (
-                r#"{"version": 2, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
-                "workstreams": [{"id": "0000000000000002", "below": "b",
-                "view": {"tree": []}}]}]}"#,
-                "worktree 0000000000000002's layout: a layout holds no view",
+                r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
+                "holds": {"clone": [{"id": "0000000000000002", "worktree": "b",
+                "layout": {"tabs": []}}]}}]}"#,
+                "worktree 0000000000000002's layout: a layout holds no tab",
             ),
             (
-                r#"{"version": 2, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
-                "workstreams": [{"id": "0000000000000002", "below": "b",
-                "view": {"tree": [{"terminal": {
-                "id": "0000000000000003", "folder": "/a", "runs": {"command": "a\u0007"}}}]}}]}]}"#,
+                r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
+                "holds": {"clone": [{"id": "0000000000000002", "worktree": "b",
+                "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+                "tree": [{"terminal": {"id": "0000000000000003", "folder": "/a",
+                "runs": {"command": "a\u0007"}}}]}]}}]}}]}"#,
                 "terminal 0000000000000003: a command line holds a control character",
             ),
         ];

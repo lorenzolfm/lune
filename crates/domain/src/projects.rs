@@ -19,7 +19,7 @@ pub mod layout;
 mod spot;
 mod view;
 
-pub use kept::{FILE_BYTES_MAX, Parsed, parse, written};
+pub use kept::{FILE_BYTES_MAX, parse, written};
 pub use layout::{FRAME_CELLS, LAYOUT_VIEWS_MAX, Side, Size};
 pub use spot::CLONE_WORKTREES_MAX;
 pub use spot::{BARE, Bareness, CloneRoot, Listed, Spot, clone_root, porcelain};
