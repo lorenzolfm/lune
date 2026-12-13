@@ -17,7 +17,7 @@ use lune_protocol::said::Said;
 use luned::api::{BuildsRequest, BuildsResponse, InfoResponse};
 use luned::builds::Installed;
 use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
-use luned::release::{self, Build, Other};
+use luned::release::{self, Build, Side};
 use luned::terminate::LUNED;
 use luned::{
     FolderMark, FolderNames, FolderWatch, LISTENING, PeerPid, ProcessExit, ReadyLine, Shared, log,
@@ -114,7 +114,9 @@ pub async fn running(path: &Path) -> Result<Shared, Unreached> {
     let folder = folder.ok_or_else(|| Unreached::NoneRuns(path.to_owned()))?;
     match luned::reach(&folder).await {
         Ok(luned::Reached::Matched(daemon)) => Ok(daemon),
-        Ok(luned::Reached::Unmatched(unmatched)) => Err(Unreached::Failed(unmatched.to_string())),
+        Ok(luned::Reached::Incompatible(incompatible)) => {
+            Err(Unreached::Failed(incompatible.to_string()))
+        }
         Err(luned::Unreached::Busy) => Err(Unreached::Failed(luned::Unreached::Busy.to_string())),
         Err(luned::Unreached::Changed) => {
             if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
@@ -235,24 +237,25 @@ async fn probe(
 ) -> Result<Probe, String> {
     let why = match luned::reach(folder).await {
         Ok(luned::Reached::Matched(daemon)) => return Ok(Probe::Reached(daemon)),
-        Ok(luned::Reached::Unmatched(unmatched)) => {
-            let (other, pid) = (unmatched.other(), unmatched.pid());
+        Ok(luned::Reached::Incompatible(incompatible)) => {
+            let (other, pid) = (incompatible.build().peer(), incompatible.pid());
             if let Some(pid) = pid
                 && stopped.as_ref().is_some_and(|stopped| stopped.pid == pid)
             {
                 format!("luned {other} (pid {pid}) was stopped, and has not ended")
-            } else if !makes_way(other.build(), release::own(), || {
-                *starting.get_or_init(build)
-            }) {
-                return Err(kept(other, pid, starting.get().copied().flatten()));
+            } else if incompatible.build().side() == Side::Ahead
+                || !makes_way(other.build(), release::own(), || {
+                    *starting.get_or_init(build)
+                })
+            {
+                return Err(kept(&incompatible, starting.get().copied().flatten()));
             } else if let Some(pid) = pid {
                 match listener(folder, pid).await {
                     Listener::Other if *doubted == Some(pid) => {
                         return Err(format!(
-                            "luned {other} (pid {pid}) is older than this lune, {}, \
-                             but the kernel says another process listens on its socket, \
+                            "{}, but the kernel says another process listens on its socket, \
                              so lune stops none",
-                            release::said()
+                            incompatible.said()
                         ));
                     }
                     Listener::Other => {
@@ -273,15 +276,14 @@ async fn probe(
                         StopOutcome::Stopping(stopping) => {
                             *stopped = Some(stopping);
                             let older = format!("luned {other} (pid {pid})");
-                            format!("{older} is older than lune, and ends")
+                            format!("{older} is too old for this lune, and ends")
                         }
                     },
                 }
             } else {
                 return Err(format!(
-                    "luned {other} is older than this lune, {}, but says no valid pid, so \
-                     lune stops none",
-                    release::said()
+                    "{}, but says no valid pid, so lune stops none",
+                    incompatible.said()
                 ));
             }
         }
@@ -515,25 +517,20 @@ async fn wait_for_event(
         .unwrap_or(Woke::TimedOut)
 }
 
-pub fn unmatched(other: &Other, pid: Option<PeerPid>) -> String {
-    luned::Unmatched::of(other.clone(), pid).to_string()
-}
-
-fn kept(other: &Other, pid: Option<PeerPid>, starting: Option<Build>) -> String {
-    if other.is_newer() {
-        let unmatched = unmatched(other, pid);
+fn kept(incompatible: &luned::Incompatible, starting: Option<Build>) -> String {
+    let pid = incompatible.pid();
+    if incompatible.build().side() == Side::Ahead {
         let end = pid.map_or_else(
             || "end it".to_owned(),
             |pid| format!("end it (`kill {pid}`)"),
         );
-        return format!("{unmatched}, or {end} for this one to start its own");
+        return format!("{incompatible}, or {end} for this one to start its own");
     }
-    let (own, program) = (release::said(), luned());
-    let pid = pid.map_or_default(|pid| format!(" (pid {pid})"));
+    let program = luned();
     let says = starting.map_or_else(|| "says no build".to_owned(), |it| format!("is {it}"));
     format!(
-        "luned {other}{pid} is another build than this lune, {own}, but {} {says}, \
-         no newer, so lune leaves it be",
+        "{}, but {} {says}, no newer, so lune leaves it be",
+        incompatible.said(),
         program.display()
     )
 }
@@ -828,12 +825,13 @@ mod tests {
     #[test]
     fn a_newer_daemon_with_no_valid_pid_suggests_no_kill_command() {
         lune_protocol::stamp!();
-        let release::Of::Other(newer) = release::of("99.0.0", None) else {
-            panic!("99.0.0 is another build");
+        let ahead = Some(lune_protocol::PROTOCOL + 1);
+        let release::Of::Incompatible(newer) = release::of("99.0.0", None, ahead, ahead) else {
+            panic!("a build of a newer protocol is incompatible");
         };
-        let without_pid = kept(&newer, None, None);
+        let without_pid = kept(&luned::Incompatible::of(newer.clone(), None), None);
         assert!(!without_pid.contains("kill "), "{without_pid}");
-        let with_pid = kept(&newer, PeerPid::new(4242), None);
+        let with_pid = kept(&luned::Incompatible::of(newer, PeerPid::new(4242)), None);
         assert!(with_pid.contains("`kill 4242`"), "{with_pid}");
     }
 }

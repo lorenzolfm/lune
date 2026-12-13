@@ -147,9 +147,9 @@ lune update [--mux]
   `--reload`.
 - `terminate` ends lune on every machine and forgets every project: see
   [Reset lune](#reset-lune).
-- `info` says which luned runs, for how long, and whether it is another build
-  than this lune, which lune-mux runs, and which of them runs older than the
-  build installed on PATH.
+- `info` says which luned, lune-mux and lune run, each one's build and
+  protocol level, whether luned is too old or too new for this lune, and which
+  of them runs older than the build installed on PATH.
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts

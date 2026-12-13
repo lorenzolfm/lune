@@ -824,7 +824,9 @@ async fn stream(
 ) -> Result<Heard, Dropped> {
     let daemon = match crate::reach(folder).await {
         Ok(crate::Reached::Matched(daemon)) => daemon,
-        Ok(crate::Reached::Unmatched(unmatched)) => return Ok(Heard::Lost(unmatched.to_string())),
+        Ok(crate::Reached::Incompatible(incompatible)) => {
+            return Ok(Heard::Lost(incompatible.to_string()));
+        }
         Err(error) => return Ok(Heard::Lost(format!("luned is not reached: {error}"))),
     };
     let (sending, sent) = mpsc::channel(SAID_MAX);

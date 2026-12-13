@@ -448,6 +448,8 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
     let info_bytes = api::InfoResponse {
         version: "0.3.0".to_owned(),
         built: Some(1_793_301_121),
+        protocol: Some(3),
+        protocol_min: Some(2),
     }
     .encode_to_vec();
     let decoded_info = api::InfoResponse::decode(info_bytes.as_slice()).unwrap();
@@ -690,7 +692,12 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
         };
         if let Ok(response) = api::InfoResponse::decode(bytes) {
             assert!(response.version.len() <= wire_len);
-            let _ = release::of(&response.version, response.built);
+            let _ = release::of(
+                &response.version,
+                response.built,
+                response.protocol,
+                response.protocol_min,
+            );
         }
     }
     {

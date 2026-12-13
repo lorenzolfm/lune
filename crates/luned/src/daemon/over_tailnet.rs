@@ -1126,7 +1126,7 @@ mod tests {
             StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
             WaitingResponse,
         };
-        use crate::client::Within;
+        use crate::client::{Older, Within};
         use crate::mux::own::api::{self as mux, ToViewer, to_viewer};
         use crate::remote::{Bridges, Destination, TestBridge};
 
@@ -1532,10 +1532,11 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let upstream = DaemonClient::new(Within::new(
-                upstream_channel,
-                Duration::from_secs(5),
-                |_| Status::deadline_exceeded("upstream timed out"),
+            let upstream = DaemonClient::new(Older::new(
+                Within::new(upstream_channel, Duration::from_secs(5), |_| {
+                    Status::deadline_exceeded("upstream timed out")
+                }),
+                "luned",
             ));
 
             let bridges = Arc::new(Bridges::default());

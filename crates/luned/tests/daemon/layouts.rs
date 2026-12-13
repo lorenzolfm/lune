@@ -37,6 +37,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status, Streaming};
 
 use crate::agents::file_of_pid;
+use crate::demand::{ahead, compatible};
 use crate::host::{
     Host, LUNE, LUNED, PATIENT, Slot, Waits, answered, folder_in, script, shared_script,
     side_by_side, start,
@@ -2752,8 +2753,11 @@ fn luned_stops_a_lune_mux_of_an_older_build_and_names_both() {
         stopped.signal(),
         Some(rustix::process::Signal::TERM.as_raw())
     );
-    let own = release::said();
-    let said = format!("lune-mux {theirs} (pid {pid}) is another build than {own}, and is stopped");
+    let own = release::own_named("luned");
+    let said = format!(
+        "lune-mux {theirs} (pid {pid}; no protocol level, as builds before levels) can't talk with \
+         this {own}, and is stopped"
+    );
     eventually("luned says why it stopped it", || {
         logged(&owned).contains(&said).then_some(())
     });
@@ -2769,11 +2773,15 @@ fn luned_leaves_a_newer_lune_mux_be_and_restores_its_terminals_once_it_ends() {
     owned.stop_daemon();
     owned.kill_mux();
     let theirs = newer_build();
-    let pid = owned.stand_in_mux(Some(&theirs));
+    let pid = owned.stand_in_mux(Some(&ahead(&theirs)));
     owned.start_daemon();
-    let own = release::said();
-    let said = format!("lune-mux {theirs} (pid {pid}) is newer than {own}");
-    let left = format!("{said}, so luned leaves it be: open a lune of its build, or end it");
+    let own = release::own_named("luned");
+    let next = lune_protocol::PROTOCOL + 1;
+    let said = format!(
+        "lune-mux {theirs} (pid {pid}; protocol {next}, talks to {next} and up) can't talk with \
+         this {own}"
+    );
+    let left = format!("{said}, so luned leaves it be: update this luned, or end it");
     eventually("luned says why it leaves it be", || {
         logged(&owned).contains(&left).then_some(())
     });
@@ -2793,6 +2801,30 @@ fn luned_leaves_a_newer_lune_mux_be_and_restores_its_terminals_once_it_ends() {
 }
 
 #[test]
+fn luned_keeps_a_lune_mux_of_another_build_at_a_compatible_level() {
+    let mut owned = Owned::new();
+    owned.stop_daemon();
+    owned.kill_mux();
+    let theirs = newer_build();
+    let pid = owned.stand_in_mux(Some(&compatible(&theirs)));
+    owned.start_daemon();
+    let lacks = "lune-mux is older and can't do Watch yet: update it";
+    eventually("luned says what the older lune-mux can't do", || {
+        logged(&owned).contains(lacks).then_some(())
+    });
+    let levels = lune_protocol::level::Levels::OWN;
+    let listed = format!("\nlune-mux {theirs} (pid {pid}), {levels}\n");
+    eventually("lune info lists the lune-mux luned reached", || {
+        crate::host::info(owned.host.vars())
+            .contains(&listed)
+            .then_some(())
+    });
+    owned.mux_runs_on("luned stops a lune-mux of a compatible level");
+    let log = logged(&owned);
+    assert!(!log.contains("and is stopped"), "{log}");
+}
+
+#[test]
 fn luned_stops_no_lune_mux_it_started_of_another_build_and_names_its_path() {
     let mut owned = Owned::new();
     let worktree = worktree_in_home(&owned);
@@ -2803,17 +2835,16 @@ fn luned_stops_no_lune_mux_it_started_of_another_build_and_names_its_path() {
     owned.kill_mux();
     let beside = own::beside_a_stand_in_mux(&older_build());
     owned.start_daemon_from(&beside.path().join("luned"));
-    let own = release::said();
+    let own = release::own_named("luned");
     let from = fs::canonicalize(beside.path()).unwrap().join("lune-mux");
     let from = from.display();
-    let refused = format!("is another build than {own}, though luned started it from {from}");
-    eventually(
-        "luned says the lune-mux it started is another build",
-        || logged(&owned).contains(&refused).then_some(()),
-    );
+    let refused = format!("can't talk with this {own}, though luned started it from {from}");
+    eventually("luned says the lune-mux it started is incompatible", || {
+        logged(&owned).contains(&refused).then_some(())
+    });
     let log = logged(&owned);
     assert!(
-        !log.contains(&format!("is another build than {own}, and is stopped")),
+        !log.contains(&format!("can't talk with this {own}, and is stopped")),
         "{log}"
     );
     assert!(

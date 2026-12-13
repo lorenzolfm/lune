@@ -7,7 +7,7 @@ in
 {
   name = "lint";
   usage = "[--breaking]";
-  help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, swift-format and swiftlint over the app, typescript over extensions, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking; --breaking runs that one alone";
+  help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, swift-format and swiftlint over the app, typescript over extensions, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
   tools = [
     pkgs.buf
     pkgs.coreutils
@@ -21,6 +21,8 @@ in
     typescript
   ];
   text = ''
+    levels=crates/protocol/src/level.rs
+
     comments() {
       local bin_rules status=0
       bin_rules="$(mktemp -d)"
@@ -60,8 +62,15 @@ in
       }
     }
 
+    protocol_min() {
+      local said
+      said="$(cat)" || return 1
+      [[ $said =~ pub\ const\ PROTOCOL_MIN:\ u32\ =\ ([0-9]+)\; ]] || return 1
+      printf '%s\n' "''${BASH_REMATCH[1]}"
+    }
+
     breaking() {
-      local base
+      local base was now status=0
       base="$(git merge-base HEAD origin/main)" || {
         echo "dev lint: HEAD has no merge base with origin/main" >&2
         return 1
@@ -71,7 +80,19 @@ in
           buf breaking \
             --against "../.git#ref=$base,subdir=proto" \
             --config '{"version":"v2","breaking":{"use":["WIRE","RPC_NO_DELETE","PACKAGE_SERVICE_NO_DELETE"]}}'
-      )
+      ) || status=$?
+      [ "$status" -eq 100 ] || return "$status"
+      now="$(protocol_min <"$levels")" || {
+        echo "dev lint: $levels says no PROTOCOL_MIN" >&2
+        return 1
+      }
+      was="$(git show "$base:$levels" 2>/dev/null | protocol_min)" || was=""
+      if [ -n "$was" ] && [ "$now" -gt "$was" ]; then
+        echo "dev lint: buf breaking finds a break, and PROTOCOL_MIN rises from $was to $now, so builds before it are refused" >&2
+        return 0
+      fi
+      echo "dev lint: buf breaking finds a break, but PROTOCOL_MIN stays ''${was:-unset}: raise PROTOCOL and PROTOCOL_MIN in $levels, as builds before it can't read the change" >&2
+      return 1
     }
 
     case "$#:$*" in

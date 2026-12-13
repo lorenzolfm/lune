@@ -865,6 +865,9 @@ impl Daemon for Host {
                 .as_ref()
                 .map(|it| it.as_os_str().as_bytes().to_vec()),
             built: release::built(),
+            protocol: Some(lune_protocol::PROTOCOL),
+            protocol_min: Some(lune_protocol::PROTOCOL_MIN),
+            mux: crate::mux::own::server::running(),
             agy_folder: self
                 .folders
                 .agy

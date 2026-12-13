@@ -39,7 +39,7 @@ use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
 
-use crate::demand::{Detached, bridged_stand_in, stop};
+use crate::demand::{Detached, ahead, bridged_stand_in, compatible, stop};
 use crate::host::{
     Host, LUNE, LUNED, PATIENT, Slot, Vars, answered, folder_in, script, shared_script, start,
     start_as,
@@ -351,17 +351,17 @@ fn a_hosts_file_line_that_names_this_machine_says_so_and_runs_no_ssh() {
 }
 
 #[test]
-fn a_machine_whose_luned_is_another_build_is_unreached_and_says_both() {
+fn a_machine_whose_luned_is_of_a_newer_protocol_is_unreached_and_says_both() {
     let here = Host::new();
     let built = release::built().map_or(1, |built| built + 1);
     let other = release::spelled(release::VERSION, Some(built));
-    FakeSsh::new(here.bin()).reaches_a_stand_in("far", &other);
+    FakeSsh::new(here.bin()).reaches_a_stand_in("far", &ahead(&other));
     hosts(&here, "far\n");
     let _here = start(here.vars()).unwrap();
     let unreached = unreached(&here, "far");
     assert_eq!(
         unreached.stopped,
-        Some(Stopped::Unmatched(())),
+        Some(Stopped::Incompatible(())),
         "{}",
         unreached.why
     );
@@ -369,11 +369,22 @@ fn a_machine_whose_luned_is_another_build_is_unreached_and_says_both() {
     assert!(why.starts_with(&format!("luned {other} (pid ")), "{why}");
     assert!(
         why.ends_with(&format!(
-            "is another build than this one, {}",
-            release::said()
+            "can't talk with this {}: update this luned",
+            release::own_named("luned")
         )),
         "{why}"
     );
+}
+
+#[test]
+fn a_machine_whose_luned_is_another_build_at_a_compatible_level_is_reached() {
+    let here = Host::new();
+    let built = release::built().map_or(1, |built| built + 1);
+    let other = release::spelled(release::VERSION, Some(built));
+    FakeSsh::new(here.bin()).reaches_a_stand_in("far", &compatible(&other));
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
 }
 
 #[test]
@@ -566,7 +577,7 @@ fn a_question_while_a_machine_is_reached_again_is_asked_of_no_other_build() {
     let unreached = unreached(&here, "far");
     assert_eq!(
         unreached.stopped,
-        Some(Stopped::Unmatched(())),
+        Some(Stopped::Incompatible(())),
         "{}",
         unreached.why
     );

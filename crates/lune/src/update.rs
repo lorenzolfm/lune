@@ -927,7 +927,7 @@ pub fn remote_refused(remotes: &[luned::api::Remote]) -> BTreeMap<Destination, S
             continue;
         };
         if let Some(Reached::Unreached(unreached)) = &remote.reached
-            && matches!(unreached.stopped, Some(Stopped::Unmatched(())))
+            && matches!(unreached.stopped, Some(Stopped::Incompatible(())))
         {
             refused.insert(destination.clone(), unreached.why.clone());
         }
