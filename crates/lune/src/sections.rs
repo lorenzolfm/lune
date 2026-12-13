@@ -518,32 +518,57 @@ impl<E: Entry> Sheet<E> {
         }
     }
 
+    fn revealed(&self, laid: &Laid, at: usize) -> Range<usize> {
+        let shown = &laid.entries[at];
+        let headed = at == 0 || self.entries[at - 1].group() != self.entries[at].group();
+        let start = if headed {
+            laid.entries
+                .get(at.wrapping_sub(1))
+                .map_or(0, |before| before.end + 1)
+        } else {
+            shown.start
+        };
+        start..shown.end
+    }
+
     pub fn reveal(&mut self, width: usize, room: usize, held: bool) {
         let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
         let lines = laid.lines.len();
         if held && let Some(at) = self.lit_index() {
-            let shown = &laid.entries[at];
-            let headed = at == 0 || self.entries[at - 1].group() != self.entries[at].group();
-            let start = if headed {
-                laid.entries
-                    .get(at.wrapping_sub(1))
-                    .map_or(0, |before| before.end + 1)
-            } else {
-                shown.start
-            };
-            if start < self.top {
-                self.top = start;
-            } else if shown.end > self.top + room {
-                self.top = shown.end.saturating_sub(room).min(start);
+            let revealed = self.revealed(&laid, at);
+            if revealed.start < self.top {
+                self.top = revealed.start;
+            } else if revealed.end > self.top + room {
+                self.top = revealed.end.saturating_sub(room).min(revealed.start);
             }
         }
         self.top = self.top.min(lines.saturating_sub(room.max(1)));
     }
 
-    pub fn scroll(&mut self, by: isize, width: usize, room: usize) {
-        let lines = self.laid(width, SystemTime::UNIX_EPOCH, "").lines.len();
-        let most = lines.saturating_sub(room.max(1));
+    pub fn scroll(&mut self, by: isize, width: usize, room: usize, held: bool) {
+        let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
+        let most = laid.lines.len().saturating_sub(room.max(1));
         self.top = self.top.saturating_add_signed(by).min(most);
+        let Some(at) = self.lit_index().filter(|_| held) else {
+            return;
+        };
+        let shown = self.top..self.top + room;
+        let inside = |at: usize| {
+            let revealed = self.revealed(&laid, at);
+            shown.start <= revealed.start && revealed.end <= shown.end
+        };
+        if inside(at) {
+            return;
+        }
+        let mut entries = 0..self.entries.len();
+        let follow = if self.revealed(&laid, at).start < shown.start {
+            let below = entries.find(|at| shown.start <= self.revealed(&laid, *at).start);
+            below.unwrap_or(self.entries.len() - 1)
+        } else {
+            let above = entries.rfind(|at| self.revealed(&laid, *at).end <= shown.end);
+            above.unwrap_or(0)
+        };
+        self.light(follow);
     }
 
     #[must_use]
@@ -1140,7 +1165,7 @@ mod tests {
         sheet.end(false);
         sheet.reveal(32, 6, true);
         assert_eq!(sheet.top(), 0);
-        sheet.scroll(100, 32, 6);
+        sheet.scroll(100, 32, 6, false);
         assert_eq!(sheet.top(), laid.lines.len() - 6);
         sheet.reveal(32, 6, false);
         assert_eq!(
@@ -1150,6 +1175,28 @@ mod tests {
         );
         sheet.reveal(32, 60, false);
         assert_eq!(sheet.top(), 0, "the sheet never scrolls past its end");
+    }
+
+    #[test]
+    fn a_held_wheel_moves_the_cursor_on_with_no_room_for_a_whole_entry() {
+        let mut sheet = Sheet::default();
+        let flows = (1..=10)
+            .map(|at| flow(at, &format!("flow-{at}"), FlowStatus::Running, at))
+            .collect();
+        sheet.set(flows);
+        sheet.reveal(32, 1, true);
+        assert_eq!(sheet.lit_index(), Some(0));
+        for (by, end) in [(3, 9), (-3, 0)] {
+            let mut lit = sheet.lit_index();
+            for _ in 0..10 {
+                sheet.scroll(by, 32, 1, true);
+                sheet.reveal(32, 1, true);
+                let now = sheet.lit_index();
+                assert!(now == Some(end) || now != lit, "each wheel step moves on");
+                lit = now;
+            }
+            assert_eq!(lit, Some(end), "the wheel by {by} reaches the far entry");
+        }
     }
 
     #[test]

@@ -6850,10 +6850,11 @@ impl SidebarState {
                 } else {
                     -3
                 };
+                let held = self.keys.held();
                 match self.showing {
                     Showing::Work => {}
-                    Showing::Flows => self.flows.scroll(by, width, room),
-                    Showing::Reviews => self.reviews.scroll(by, width, room),
+                    Showing::Flows => self.flows.scroll(by, width, room, held),
+                    Showing::Reviews => self.reviews.scroll(by, width, room, held),
                 }
                 Asked::Nothing
             }
@@ -10783,16 +10784,11 @@ impl SidebarState {
         }
         match mouse.kind {
             MouseEventKind::ScrollDown => {
-                let max = self.lines().saturating_sub(1);
-                if let Viewport::Expanded { laid, .. } = &mut self.viewport {
-                    laid.top = (laid.top + 3).min(max);
-                }
+                self.wheel(3);
                 Asked::Nothing
             }
             MouseEventKind::ScrollUp => {
-                if let Viewport::Expanded { laid, .. } = &mut self.viewport {
-                    laid.top = laid.top.saturating_sub(3);
-                }
+                self.wheel(-3);
                 Asked::Nothing
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -11057,6 +11053,47 @@ impl SidebarState {
 
     fn lines(&self) -> usize {
         self.rows.total_lines()
+    }
+
+    fn wheel(&mut self, by: isize) {
+        let max = self.lines().saturating_sub(1);
+        let Viewport::Expanded { laid, .. } = &mut self.viewport else {
+            return;
+        };
+        laid.top = laid.top.saturating_add_signed(by).min(max);
+        let shown = laid.top..laid.top + laid.room;
+        let reordering = matches!(self.modes.mode(), Mode::Reorder(_));
+        if self.keys.held() && !reordering {
+            self.light_within(&shown);
+        }
+    }
+
+    fn light_within(&mut self, shown: &Range<usize>) {
+        let Some(at) = self.lit_index() else {
+            return;
+        };
+        let lines = |at: usize| {
+            let start = self.rows.line_of(at);
+            start..start + self.rows.height_at(at)
+        };
+        let inside = |at: usize| {
+            let lines = lines(at);
+            shown.start <= lines.start && lines.end <= shown.end
+        };
+        if inside(at) {
+            return;
+        }
+        let stops: Vec<usize> = (0..self.rows.len()).filter(|at| self.stops(*at)).collect();
+        let stop = if lines(at).start < shown.start {
+            let below = stops.iter().find(|at| shown.start <= lines(**at).start);
+            below.or(stops.last())
+        } else {
+            let above = stops.iter().rev().find(|at| lines(**at).end <= shown.end);
+            above.or(stops.first())
+        };
+        if let Some(&stop) = stop {
+            self.light(self.rows[stop].spot());
+        }
     }
 
     fn row_at(&self, line: usize) -> Option<usize> {
@@ -15951,6 +15988,133 @@ mod tests {
         assert_eq!(
             shown(&mut sidebar),
             ["     \u{e6ae} nvim src/main.rs", "", " \u{f07c} newer"]
+        );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_rows_the_sidebar_holds_and_a_relayout_keeps_them() {
+        let mut sidebar = two_sessions();
+        let area = Rect::new(0, 0, 32, 6);
+        let wheel = |sidebar: &mut Sidebar, kind| {
+            let asked = sidebar.mouse_rows(mouse(kind, 5, 3), area, test_wall());
+            assert_eq!(asked, Asked::Nothing);
+        };
+        let top = |sidebar: &Sidebar| sidebar.state().viewport.top();
+        let cursor = |sidebar: &Sidebar| {
+            let state = sidebar.state();
+            state.lit_index().map(|at| state.rows.first_line_of(at))
+        };
+        let shown = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(
+            (top(&sidebar), cursor(&sidebar)),
+            (0, Some(2)),
+            "{shown:#?}"
+        );
+
+        wheel(&mut sidebar, MouseEventKind::ScrollDown);
+        let scrolled = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(
+            (top(&sidebar), cursor(&sidebar)),
+            (3, Some(4)),
+            "the cursor follows the rows to the first it can stop on: {scrolled:#?}"
+        );
+
+        sidebar.hear(with_nvim());
+        assert_eq!(
+            screen(&mut sidebar, true, area.width, area.height),
+            scrolled,
+            "an update keeps the rows where the wheel left them"
+        );
+
+        wheel(&mut sidebar, MouseEventKind::ScrollDown);
+        let further = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(top(&sidebar), 6, "{further:#?}");
+        assert_eq!(cursor(&sidebar), Some(6), "{further:#?}");
+
+        wheel(&mut sidebar, MouseEventKind::ScrollUp);
+        let back = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(top(&sidebar), 3, "{back:#?}");
+        assert_eq!(
+            cursor(&sidebar),
+            Some(4),
+            "scrolled up, the cursor comes back to the last row it can stop on: {back:#?}"
+        );
+    }
+
+    #[test]
+    fn the_wheel_moves_a_held_sidebar_with_no_room_for_a_whole_row() {
+        let mut sidebar = two_sessions();
+        let area = Rect::new(0, 0, 32, 4);
+        let _ = screen(&mut sidebar, true, area.width, area.height);
+        let stops = |sidebar: &Sidebar| {
+            let state = sidebar.state();
+            (0..state.rows.len())
+                .filter(|at| state.stops(*at))
+                .collect::<Vec<_>>()
+        };
+        let (first, last) = {
+            let stops = stops(&sidebar);
+            (stops[0], stops[stops.len() - 1])
+        };
+        assert_eq!(sidebar.state().lit_index(), Some(first));
+        for (kind, end) in [
+            (MouseEventKind::ScrollDown, last),
+            (MouseEventKind::ScrollUp, first),
+        ] {
+            let mut lit = sidebar.state().lit_index();
+            for _ in 0..stops(&sidebar).len() {
+                let asked = sidebar.mouse_rows(mouse(kind, 5, 3), area, test_wall());
+                assert_eq!(asked, Asked::Nothing);
+                let shown = screen(&mut sidebar, true, area.width, area.height);
+                let now = sidebar.state().lit_index();
+                assert!(
+                    now == Some(end) || now != lit,
+                    "each wheel step moves the cursor on: {shown:#?}"
+                );
+                lit = now;
+            }
+            assert_eq!(lit, Some(end), "{kind:?} reaches the far row");
+        }
+    }
+
+    #[test]
+    fn the_wheel_leaves_the_row_being_reordered_lit() {
+        let mut sidebar = two_sessions();
+        let area = Rect::new(0, 0, 32, 13);
+        let _ = screen(&mut sidebar, true, area.width, area.height);
+        type_in(&mut sidebar, "v");
+        assert_eq!(sidebar.holding(), Holding::Reorder);
+        let held = sidebar.lit_spot().cloned();
+        for _ in 0..3 {
+            let down = mouse(MouseEventKind::ScrollDown, 5, 3);
+            assert_eq!(sidebar.mouse_rows(down, area, test_wall()), Asked::Nothing);
+        }
+        let _ = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(sidebar.holding(), Holding::Reorder);
+        assert_eq!(sidebar.lit_spot().cloned(), held);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_rows_while_a_terminal_holds_the_keys() {
+        let mut sidebar = two_sessions();
+        let area = Rect::new(0, 0, 32, 6);
+        let top = |sidebar: &Sidebar| sidebar.state().viewport.top();
+        let _ = screen(&mut sidebar, false, area.width, area.height);
+        let lit = sidebar.lit_spot().cloned();
+        let down = mouse(MouseEventKind::ScrollDown, 5, 3);
+        assert_eq!(sidebar.mouse_rows(down, area, test_wall()), Asked::Nothing);
+        let scrolled = screen(&mut sidebar, false, area.width, area.height);
+        assert_eq!(top(&sidebar), 3, "{scrolled:#?}");
+        assert_eq!(
+            sidebar.lit_spot().cloned(),
+            lit,
+            "the cursor waits for the keys"
+        );
+        sidebar.hear(with_nvim());
+        assert_eq!(
+            screen(&mut sidebar, false, area.width, area.height),
+            scrolled,
+            "an update keeps the rows where the wheel left them"
         );
     }
 
@@ -28386,6 +28550,39 @@ mod tests {
 
         let _ = screen(&mut sidebar, true, area.width, area.height);
         assert_eq!(sidebar.reviews.top(), 0, "the held cursor shows again");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_held_section_and_its_cursor_follows() {
+        let mut sidebar = flowing();
+        let _ = pressed(&mut sidebar, KeyCode::Char('3'));
+        let reviews = (1..=20)
+            .map(|number| saved_review(number, lune_domain::reviews::ReviewStage::Posted))
+            .collect();
+        sidebar.reviews_listed(reviews);
+        let area = Rect::new(0, 0, 40, 12);
+        let _ = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 0);
+        let down = mouse(MouseEventKind::ScrollDown, 5, 6);
+        assert_eq!(sidebar.mouse_rows(down, area, test_wall()), Asked::Nothing);
+        let shown = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 3, "{shown:#?}");
+        let lit = sidebar.reviews.lit_index();
+        assert_ne!(lit, Some(0), "the cursor leaves the rows scrolled away");
+
+        sidebar.reviews_listed(
+            (1..=20)
+                .map(|number| saved_review(number, lune_domain::reviews::ReviewStage::Posted))
+                .collect(),
+        );
+        let again = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(again, shown, "a relayout keeps the scrolled rows");
+        assert_eq!(sidebar.reviews.lit_index(), lit);
+
+        let up = mouse(MouseEventKind::ScrollUp, 5, 6);
+        assert_eq!(sidebar.mouse_rows(up, area, test_wall()), Asked::Nothing);
+        let back = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 0, "{back:#?}");
     }
 
     #[test]
