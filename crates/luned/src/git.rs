@@ -7664,9 +7664,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::ffi::OsStr;
     use std::fs::{self, File};
+    use std::mem;
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::{Duration, SystemTime};
 
     use lune_domain::projects::Dir;
@@ -7677,10 +7678,10 @@ mod tests {
         AbsPath, AddOutcome, BARE_UNREAD, Changed, Common, DIR_EVENTS_MAX, DefaultBranch,
         DirEvents, Dirs, EVENT_PATHS_MAX, FoldersOnly, Git, Ground, LIMIT, NonEmptyPathBuf,
         ParsedEvent, Placed, PlacedKind, RECURSIVE_ADD_RETRIES, REPOSITORY_VARS, RemoteName,
-        ShortBranch, Symbolic, TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches,
-        Watching, add_one, assert_watches_consistent, branch, checked_out_branch, config_count,
-        handle_event, head_changed, head_oid, is_ancestor, is_clean, locate, locked,
-        map_fetch_refspec, place, pointed, push_answer, push_failure,
+        Routing, ShortBranch, Symbolic, TrackedDirs, Tree, TreeId, TreeTarget, TreeWatch, Troubles,
+        WatchEngine, WatchKey, Watches, Watching, add_one, assert_watches_consistent, branch,
+        checked_out_branch, config_count, handle_event, head_changed, head_oid, is_ancestor,
+        is_clean, locate, locked, map_fetch_refspec, place, pointed, push_answer, push_failure,
         push_force_with_lease as push_branch_force_with_lease,
         push_if_ahead as push_branch_if_ahead, rebase_in_progress, rebasing, reconcile,
         reconcile_with, scratch, stamp, status, upstream_oid, watched, watched_with,
@@ -8796,25 +8797,23 @@ mod tests {
 
     #[test]
     fn handle_event_records_exact_remove_any_and_caps_oversized_event_batches() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = AbsPath::canonical(dir.path()).unwrap();
+        let root = AbsPath::from_absolute(PathBuf::from("/repo")).unwrap();
         let src = root.join("src");
-        fs::create_dir(src.as_path()).unwrap();
         let (wake, woken) = mpsc::sync_channel(1);
-        let id = super::TreeId(0);
-        let key = super::WatchKey::Tree(id);
-        let mut routing = super::Routing::default();
-        routing.trees.insert(
+        let id = TreeId(0);
+        let key = WatchKey::Tree(id);
+        let mut initial = Routing::default();
+        initial.trees.insert(
             id,
-            super::TreeTarget {
+            TreeTarget {
                 heard: false,
                 dirs: Dirs::None,
                 refs: None,
             },
         );
-        routing.add_path(key, &root, RecursiveMode::NonRecursive);
-        routing.add_path(key, &src, RecursiveMode::NonRecursive);
-        let routing = std::sync::Mutex::new(routing);
+        initial.add_path(key, &root, RecursiveMode::NonRecursive);
+        initial.add_path(key, &src, RecursiveMode::NonRecursive);
+        let routing = Mutex::new(initial);
 
         let self_deleted =
             Event::new(EventKind::Remove(RemoveKind::Any)).add_path(src.as_path().to_path_buf());
@@ -8823,7 +8822,7 @@ mod tests {
         {
             let mut routing = locked(&routing);
             let target = routing.trees.get_mut(&id).unwrap();
-            assert!(std::mem::take(&mut target.heard));
+            assert!(mem::take(&mut target.heard));
             let Dirs::Under(recorded) = target.dirs.take() else {
                 panic!("exact Remove(Any) on a watched directory must be recorded");
             };
@@ -8839,10 +8838,12 @@ mod tests {
         }
         handle_event(Ok(oversized), &routing, &wake);
         assert!(woken.try_recv().is_ok());
-        assert!(matches!(
-            locked(&routing).trees.get_mut(&id).unwrap().dirs.take(),
-            Dirs::All
-        ));
+        {
+            let mut routing = locked(&routing);
+            let target = routing.trees.get_mut(&id).unwrap();
+            assert!(mem::take(&mut target.heard));
+            assert!(matches!(target.dirs.take(), Dirs::All));
+        }
     }
 
     #[test]
