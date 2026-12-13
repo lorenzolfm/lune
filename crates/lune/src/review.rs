@@ -10,7 +10,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::highlight::{SyntaxRole, TokenSpan};
-use lune_diff::layout::{LeftRow, RightRow, SplitLine, UnifiedRow};
+use lune_diff::layout::{LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
 use lune_diff::patch::{FilePath, PATCH_BYTES_MAX, Patch};
 use lune_diff::ribbon::{
     GUTTER_COLS, Rgb, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
@@ -2473,6 +2473,76 @@ impl SplitColumns {
     }
 }
 
+struct RibbonBatch {
+    first_row: usize,
+    rows: Vec<Vec<RibbonCell>>,
+}
+
+impl RibbonBatch {
+    fn rasterize(
+        ribbons: &[Ribbon],
+        visible_plan_rows: &[DisplayRow],
+        visible_rows: usize,
+    ) -> Option<RibbonBatch> {
+        assert!(
+            visible_plan_rows.len() <= visible_rows,
+            "visible display rows fit viewport height"
+        );
+        let mut diff_span: Option<(usize, usize)> = None;
+        for &disp_row in visible_plan_rows {
+            if let DisplayRow::Diff(row_index) = disp_row {
+                diff_span = Some(match diff_span {
+                    None => (row_index, row_index),
+                    Some((first, last)) => {
+                        assert_eq!(
+                            last.checked_add(1),
+                            Some(row_index),
+                            "display plan diff rows are consecutive"
+                        );
+                        (first, row_index)
+                    }
+                });
+            }
+        }
+        let (first_row, last_row) = diff_span?;
+        let span_rows = last_row - first_row + 1;
+        assert!(
+            span_rows <= visible_rows,
+            "visible diff rows fit in viewport"
+        );
+        let rows = rasterize_cells(ribbons, first_row, span_rows, GUTTER_COLS, RIBBON_PALETTE);
+        assert_eq!(
+            rows.len(),
+            span_rows,
+            "rasterized ribbon grid matches diff row span"
+        );
+        Some(RibbonBatch { first_row, rows })
+    }
+
+    fn row(&self, row_index: usize) -> &[RibbonCell] {
+        assert!(
+            row_index >= self.first_row,
+            "diff row precedes rasterized ribbon batch"
+        );
+        let offset = row_index - self.first_row;
+        assert!(
+            offset < self.rows.len(),
+            "diff row exceeds rasterized ribbon batch"
+        );
+        &self.rows[offset]
+    }
+}
+
+enum CommentDiffLayout {
+    Unified,
+    SplitTooNarrow,
+    SplitCommentOnly,
+    Split {
+        columns: SplitColumns,
+        ribbons: RibbonBatch,
+    },
+}
+
 fn draw_with_comment_boxes(
     buffer: &mut Buffer,
     area: Rect,
@@ -2487,47 +2557,33 @@ fn draw_with_comment_boxes(
         return;
     }
     let visible_rows = usize::from(area.height);
+    let end = display_scroll
+        .saturating_add(visible_rows)
+        .min(plan.rows.len());
+    let Some(visible_plan_rows) = plan.rows.get(display_scroll..end) else {
+        return;
+    };
+    assert!(
+        visible_plan_rows.len() <= visible_rows,
+        "visible display rows fit viewport height"
+    );
     let selection = viewer.selection_range();
     let search_query = viewer.active_search_query();
-    let split_columns = match viewer.active_layout() {
-        ActiveLayout::Split if area.width >= SPLIT_HARD_MIN_WIDTH => Some(SplitColumns::of(area)),
-        ActiveLayout::Split | ActiveLayout::Unified => None,
-    };
-    let ribbon_batch = split_columns.and_then(|_| {
-        let end = display_scroll
-            .saturating_add(visible_rows)
-            .min(plan.rows.len());
-        let visible_plan_rows = plan.rows.get(display_scroll..end)?;
-        let mut diff_span: Option<(usize, usize)> = None;
-        for &disp_row in visible_plan_rows {
-            if let DisplayRow::Diff(row_index) = disp_row {
-                diff_span = Some(match diff_span {
-                    None => (row_index, row_index),
-                    Some((first, last)) => (first.min(row_index), last.max(row_index)),
-                });
+    let diff_layout = match viewer.active_layout() {
+        ActiveLayout::Unified => CommentDiffLayout::Unified,
+        ActiveLayout::Split if area.width < SPLIT_HARD_MIN_WIDTH => {
+            CommentDiffLayout::SplitTooNarrow
+        }
+        ActiveLayout::Split => {
+            let columns = SplitColumns::of(area);
+            match RibbonBatch::rasterize(&viewer.split().ribbons, visible_plan_rows, visible_rows) {
+                Some(ribbons) => CommentDiffLayout::Split { columns, ribbons },
+                None => CommentDiffLayout::SplitCommentOnly,
             }
         }
-        let (first_row, last_row) = diff_span?;
-        let span_rows = last_row - first_row + 1;
-        assert!(
-            span_rows <= visible_rows,
-            "visible diff rows fit in viewport"
-        );
-        let grid = rasterize_cells(
-            &viewer.split().ribbons,
-            first_row,
-            span_rows,
-            GUTTER_COLS,
-            RIBBON_PALETTE,
-        );
-        Some((first_row, grid))
-    });
+    };
 
-    for offset in 0..visible_rows {
-        let disp_index = display_scroll.saturating_add(offset);
-        let Some(&disp_row) = plan.rows.get(disp_index) else {
-            break;
-        };
+    for (offset, &disp_row) in visible_plan_rows.iter().enumerate() {
         let y_offset = u16::try_from(offset).expect("visible row offset fits u16");
         let y = area.y + y_offset;
         match disp_row {
@@ -2537,32 +2593,26 @@ fn draw_with_comment_boxes(
                 let is_selected = selection
                     .as_ref()
                     .is_some_and(|range| range.contains(&row_index));
-                match viewer.active_layout() {
-                    ActiveLayout::Split => {
-                        if let Some(columns) = split_columns {
-                            let ribbon_cells = ribbon_batch
-                                .as_ref()
-                                .and_then(|(first_row, grid)| {
-                                    row_index
-                                        .checked_sub(*first_row)
-                                        .and_then(|idx| grid.get(idx))
-                                })
-                                .map(Vec::as_slice);
-                            draw_split_single_row(
-                                buffer,
-                                area,
-                                columns,
-                                y,
-                                viewer,
-                                row_index,
-                                is_cursor,
-                                is_selected,
-                                search_query,
-                                ribbon_cells,
-                            );
-                        }
+                match &diff_layout {
+                    CommentDiffLayout::Split { columns, ribbons } => {
+                        draw_split_single_row(
+                            buffer,
+                            area,
+                            *columns,
+                            y,
+                            viewer,
+                            row_index,
+                            is_cursor,
+                            is_selected,
+                            search_query,
+                            Some(ribbons.row(row_index)),
+                        );
                     }
-                    ActiveLayout::Unified => draw_unified_single_row(
+                    CommentDiffLayout::SplitTooNarrow => {}
+                    CommentDiffLayout::SplitCommentOnly => {
+                        unreachable!("visible diff row has a rasterized ribbon batch");
+                    }
+                    CommentDiffLayout::Unified => draw_unified_single_row(
                         buffer,
                         area,
                         y,

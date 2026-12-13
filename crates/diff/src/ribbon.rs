@@ -303,10 +303,30 @@ fn blend_over(target: &mut [u8], source: Rgb, source_alpha: f32) {
     target[3] = (output_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-const MIN_CELL_SPAN: f32 = 0.24;
+const CELL_SPAN_MIN: f32 = 0.24;
 const ROW_BOUND_PAD: f32 = 0.13;
 
-const _: () = assert!(ROW_BOUND_PAD >= MIN_CELL_SPAN * 0.5);
+const _: () = assert!(CELL_SPAN_MIN > 0.0);
+const _: () = assert!(ROW_BOUND_PAD >= CELL_SPAN_MIN * 0.5);
+const _: () = assert!(ROW_BOUND_PAD < 0.25);
+
+#[derive(Clone, Copy)]
+struct RowSample {
+    top_y: f32,
+    bottom_y: f32,
+}
+
+impl RowSample {
+    fn for_row(row: usize) -> RowSample {
+        let base = row as f32;
+        let top_y = base + 0.25;
+        let bottom_y = base + 0.75;
+        assert!(top_y.is_finite(), "row top sample is finite");
+        assert!(bottom_y.is_finite(), "row bottom sample is finite");
+        assert!(top_y <= bottom_y, "row sample bounds are ordered");
+        RowSample { top_y, bottom_y }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ActiveRibbon {
@@ -314,8 +334,8 @@ struct ActiveRibbon {
     left_end: f32,
     right_start: f32,
     right_end: f32,
-    min_y: f32,
-    max_y: f32,
+    y_min: f32,
+    y_max: f32,
     kind: RibbonKind,
 }
 
@@ -323,21 +343,34 @@ impl ActiveRibbon {
     fn from_visible(ribbon: &Ribbon, scroll: usize, visible_rows: usize) -> Option<ActiveRibbon> {
         let (left_start, left_end, right_start, right_end) =
             visible_ribbon(ribbon, scroll, visible_rows)?;
-        let min_y = left_start.min(left_end).min(right_start).min(right_end) - ROW_BOUND_PAD;
-        let max_y = left_start.max(left_end).max(right_start).max(right_end) + ROW_BOUND_PAD;
+        assert!(left_start <= left_end, "ribbon left span is ordered");
+        assert!(right_start <= right_end, "ribbon right span is ordered");
+        let y_min = left_start.min(right_start) - ROW_BOUND_PAD;
+        let y_max = left_end.max(right_end) + ROW_BOUND_PAD;
+        assert!(y_min.is_finite(), "active ribbon y_min is finite");
+        assert!(y_max.is_finite(), "active ribbon y_max is finite");
+        assert!(y_min <= y_max, "active ribbon y bounds are ordered");
         Some(ActiveRibbon {
             left_start,
             left_end,
             right_start,
             right_end,
-            min_y,
-            max_y,
+            y_min,
+            y_max,
             kind: ribbon.shape.kind(),
         })
     }
 
-    fn overlaps_row(self, top_y: f32, bottom_y: f32) -> bool {
-        bottom_y >= self.min_y && top_y <= self.max_y
+    fn overlaps_row(self, sample: RowSample) -> bool {
+        assert!(
+            sample.top_y <= sample.bottom_y,
+            "row sample bounds are ordered"
+        );
+        assert!(
+            self.y_min <= self.y_max,
+            "active ribbon y bounds are ordered"
+        );
+        sample.bottom_y >= self.y_min && sample.top_y <= self.y_max
     }
 }
 
@@ -358,17 +391,17 @@ pub fn rasterize_cells(
         .iter()
         .filter_map(|ribbon| ActiveRibbon::from_visible(ribbon, scroll, visible_rows))
         .collect();
+    assert!(
+        active.len() <= ribbons.len(),
+        "active ribbons cannot exceed input ribbons"
+    );
     if active.is_empty() {
         return grid;
     }
     let denom = if cols > 1 { (cols - 1) as f32 } else { 1.0 };
     for (row, grid_row) in grid.iter_mut().enumerate() {
-        let top_y = row as f32 + 0.25;
-        let bottom_y = row as f32 + 0.75;
-        if !active
-            .iter()
-            .any(|ribbon| ribbon.overlaps_row(top_y, bottom_y))
-        {
+        let sample = RowSample::for_row(row);
+        if !active.iter().any(|ribbon| ribbon.overlaps_row(sample)) {
             continue;
         }
         for (col, cell) in grid_row.iter_mut().enumerate() {
@@ -377,7 +410,7 @@ pub fn rasterize_cells(
             let mut top_color = None;
             let mut bottom_color = None;
             for &ribbon in &active {
-                if !ribbon.overlaps_row(top_y, bottom_y) {
+                if !ribbon.overlaps_row(sample) {
                     continue;
                 }
                 let y_start = ribbon.left_start + (ribbon.right_start - ribbon.left_start) * curve;
@@ -387,12 +420,12 @@ pub fn rasterize_cells(
                 } else {
                     (y_end, y_start)
                 };
-                let span = (hi - lo).max(MIN_CELL_SPAN);
+                let span = (hi - lo).max(CELL_SPAN_MIN);
                 let midpoint = f32::midpoint(lo, hi);
                 let lo = midpoint - 0.5 * span;
                 let hi = midpoint + 0.5 * span;
-                let hit_top = top_y >= lo && top_y <= hi;
-                let hit_bottom = bottom_y >= lo && bottom_y <= hi;
+                let hit_top = sample.top_y >= lo && sample.top_y <= hi;
+                let hit_bottom = sample.bottom_y >= lo && sample.bottom_y <= hi;
                 if hit_top || hit_bottom {
                     let color = ribbon_color(ribbon.kind, ratio, palette);
                     if hit_top {
