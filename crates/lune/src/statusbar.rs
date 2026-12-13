@@ -732,7 +732,7 @@ fn build(
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    if let Some(talk) = build_talk(snapshot) {
+    if let Some(talk) = build_talk(snapshot, policy) {
         push_segment(&mut right, talk);
     }
     if let Some(update) = build_update(snapshot, policy) {
@@ -1112,10 +1112,15 @@ fn build_view(
     Some(ViewRendered { spans, age_since })
 }
 
-fn build_talk(snapshot: &Snapshot) -> Option<Vec<Span<'static>>> {
+fn build_talk(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
     let mark = snapshot.talk?;
+    let shown = if policy.tier().show_forwards() {
+        format!("{} {}", mark.icon(), mark.word())
+    } else {
+        mark.icon().to_owned()
+    };
     Some(vec![Span::styled(
-        format!("{} {}", mark.icon(), mark.word()),
+        shown,
         Style::new().fg(moonlight::ACCENT),
     )])
 }
@@ -2514,6 +2519,39 @@ mod tests {
             wall,
         );
         assert!(!row_text(&buffer, area).contains("listening"));
+    }
+
+    #[test]
+    fn a_narrow_bar_sheds_the_hands_free_word_before_its_mark() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mark = hands_free::Mark::Listening;
+        let snapshot = Snapshot {
+            talk: Some(mark),
+            ..Snapshot::default()
+        };
+        let rows: Vec<String> = (1..=40)
+            .map(|width| {
+                let area = Rect::new(0, 0, width, 1);
+                let mut buffer = Buffer::empty(area);
+                draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+                row_text(&buffer, area)
+            })
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(mark.icon()) && !row.contains(mark.word())),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains(mark.word())),
+            "{rows:#?}"
+        );
+        for row in &rows {
+            assert!(
+                !row.contains("listenin") || row.contains(mark.word()),
+                "{row}"
+            );
+        }
     }
 
     #[test]

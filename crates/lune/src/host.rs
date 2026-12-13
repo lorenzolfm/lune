@@ -1275,6 +1275,12 @@ struct Ear {
     _listening: Listening,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandsTurn {
+    Over,
+    Off,
+}
+
 #[derive(Debug, Default)]
 struct HandsFree {
     talk: hands_free::Loop,
@@ -2476,7 +2482,7 @@ enum Effect {
     TalkSpeaks(PathBuf),
     TalkHandsFree {
         root: PathBuf,
-        free: Option<bool>,
+        turn: HandsTurn,
     },
     TalkSend {
         key: TerminalKey,
@@ -4072,13 +4078,13 @@ impl Runner {
                 let (level, said) = talk_speaks(&talk::Folder::at(root));
                 app.notice_at(level, said, now);
             }
-            Effect::TalkHandsFree { root, free } => {
+            Effect::TalkHandsFree { root, turn } => {
                 let folder = talk::Folder::at(root);
-                let freed = match free {
-                    Some(free) => folder.free_hands(free).map(|()| free),
-                    None => folder.free_hands_otherwise(),
+                let freed = match turn {
+                    HandsTurn::Over => folder.free_hands_otherwise(),
+                    HandsTurn::Off => folder.free_hands(false).map(|()| false),
                 };
-                app.hands_free_turned(&folder, freed, now);
+                app.hands_free_turned(&folder, turn, freed, now);
             }
             Effect::TalkSend { key, said } => {
                 let sent = self
@@ -9708,7 +9714,8 @@ impl App {
             Asked::TalkHandsFree => match self.sidebar.talk() {
                 Ok(at) => {
                     let root = PathBuf::from(at.as_str());
-                    self.queue_effect(Effect::TalkHandsFree { root, free: None });
+                    let turn = HandsTurn::Over;
+                    self.queue_effect(Effect::TalkHandsFree { root, turn });
                 }
                 Err(why) => {
                     let why = format!("talk: {why}");
@@ -12008,7 +12015,13 @@ impl App {
         }
     }
 
-    fn hands_free_turned(&mut self, folder: &talk::Folder, freed: io::Result<bool>, now: Moment) {
+    fn hands_free_turned(
+        &mut self,
+        folder: &talk::Folder,
+        turn: HandsTurn,
+        freed: io::Result<bool>,
+        now: Moment,
+    ) {
         let (level, said) = match freed {
             Ok(true) => {
                 let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
@@ -12032,6 +12045,9 @@ impl App {
                 let _ = self.hands_free.talk.turn(false);
                 self.hands_free.ear = None;
                 self.hands_free.looked = Some(now.steady);
+                if turn == HandsTurn::Off {
+                    return;
+                }
                 (Level::Info, "talk: hands-free is off".to_owned())
             }
             Err(error) => (
@@ -12079,6 +12095,7 @@ impl App {
             }
             hands_free::Heard::Off => {
                 self.hands_free_off();
+                self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
                 true
             }
             hands_free::Heard::Send(said) => {
@@ -12101,7 +12118,7 @@ impl App {
             let root = PathBuf::from(at.as_str());
             self.queue_effect(Effect::TalkHandsFree {
                 root,
-                free: Some(false),
+                turn: HandsTurn::Off,
             });
         }
     }
@@ -12161,7 +12178,10 @@ impl App {
                         self.sidebar.notify(Level::Info, said.to_owned());
                     }
                     Err(busy) => {
-                        let why = format!("talk: the speech model did not come: {busy}");
+                        self.hands_free_off();
+                        let why = format!(
+                            "talk: hands-free is off: the speech model did not come: {busy}"
+                        );
                         self.sidebar.notify(Level::Error, why);
                     }
                 }
@@ -12287,12 +12307,23 @@ impl App {
             Fetched::Ended(ended) => {
                 self.fetching = None;
                 let shown = matches!(self.over, Some(Over::Dictation(..)));
-                if let (Err(why), false) = (ended, shown) {
-                    self.sidebar.notify(
-                        Level::Error,
-                        format!("the speech model did not come: {why}"),
-                    );
-                    dirty = true;
+                if let Err(why) = ended {
+                    if self.hands_free.talk.on() {
+                        self.hands_free_off();
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!(
+                                "talk: hands-free is off: the speech model did not come: {why}"
+                            ),
+                        );
+                        dirty = true;
+                    } else if !shown {
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!("the speech model did not come: {why}"),
+                        );
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -23569,9 +23600,49 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::TalkHandsFree { root: off, free: Some(false) }] if *off == root
+                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
             ),
             "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_speech_model_that_does_not_come_turns_hands_free_off_once() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        assert!(app.hands_free.talk.turn(true));
+        let ended = Fetched::Ended(Err("offline".to_owned()));
+        app.handle_at(Event::Fetched(ended), now);
+        assert!(!app.hands_free.talk.on(), "no fetch is tried again");
+        let told = app
+            .sidebar
+            .notices()
+            .newest()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(told.contains("hands-free is off"), "{told}");
+        assert!(told.contains("offline"), "{told}");
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
+            ),
+            "{effects:?}"
+        );
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        for effect in effects {
+            app.queue_effect(effect);
+        }
+        runner.perform(&mut app, &mut Vec::new(), now).unwrap();
+        assert_eq!(
+            app.sidebar.notices().newest().unwrap_or_default(),
+            told,
+            "the turn off is told once"
         );
     }
 

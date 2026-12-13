@@ -83,7 +83,8 @@ pub enum Heard {
 enum Stage {
     Listening,
     Sending,
-    Thinking { worked: bool, since: Instant },
+    Asked { since: Instant },
+    Working,
     Settling { until: Instant },
     Speaking,
 }
@@ -112,31 +113,28 @@ impl Loop {
         match self.stage {
             Some(Stage::Listening) => Mic::Turn,
             Some(Stage::Speaking) => Mic::Controls,
-            Some(Stage::Sending | Stage::Thinking { .. } | Stage::Settling { .. }) | None => {
-                Mic::Closed
-            }
+            Some(
+                Stage::Sending | Stage::Asked { .. } | Stage::Working | Stage::Settling { .. },
+            )
+            | None => Mic::Closed,
         }
     }
 
     pub fn mark(&self) -> Option<Mark> {
         Some(match self.stage? {
             Stage::Listening => Mark::Listening,
-            Stage::Sending | Stage::Thinking { .. } | Stage::Settling { .. } => Mark::Thinking,
+            Stage::Sending | Stage::Asked { .. } | Stage::Working | Stage::Settling { .. } => {
+                Mark::Thinking
+            }
             Stage::Speaking => Mark::Speaking,
         })
     }
 
     pub fn due(&self) -> Option<Instant> {
         match self.stage? {
-            Stage::Thinking {
-                worked: false,
-                since,
-            } => Some(since + UNSTARTED),
+            Stage::Asked { since } => Some(since + UNSTARTED),
             Stage::Settling { until } => Some(until),
-            Stage::Listening
-            | Stage::Sending
-            | Stage::Thinking { worked: true, .. }
-            | Stage::Speaking => None,
+            Stage::Listening | Stage::Sending | Stage::Working | Stage::Speaking => None,
         }
     }
 
@@ -147,24 +145,22 @@ impl Loop {
         };
         let next = match stage {
             Stage::Sending => stage,
-            Stage::Listening | Stage::Thinking { .. } | Stage::Settling { .. } if reading => {
+            Stage::Listening | Stage::Asked { .. } | Stage::Working | Stage::Settling { .. }
+                if reading =>
+            {
                 Stage::Speaking
             }
             Stage::Speaking if !reading => Stage::Listening,
             Stage::Listening | Stage::Speaking => stage,
-            Stage::Thinking { .. } if talking == Talking::Gone => Stage::Listening,
-            Stage::Thinking { since, .. } if talking == Talking::Working => Stage::Thinking {
-                worked: true,
-                since,
-            },
-            Stage::Thinking { worked: true, .. } if talking == Talking::Ended => Stage::Settling {
+            Stage::Asked { .. } | Stage::Working if talking == Talking::Gone => Stage::Listening,
+            Stage::Asked { .. } if talking == Talking::Working => Stage::Working,
+            Stage::Working if talking == Talking::Ended => Stage::Settling {
                 until: now + SETTLE,
             },
-            Stage::Thinking {
-                worked: false,
-                since,
-            } if now.saturating_duration_since(since) >= UNSTARTED => Stage::Listening,
-            Stage::Thinking { .. } => stage,
+            Stage::Asked { since } if now.saturating_duration_since(since) >= UNSTARTED => {
+                Stage::Listening
+            }
+            Stage::Asked { .. } | Stage::Working => stage,
             Stage::Settling { until } if now >= until => Stage::Listening,
             Stage::Settling { .. } => stage,
         };
@@ -198,10 +194,7 @@ impl Loop {
             return;
         }
         self.stage = Some(if sent {
-            Stage::Thinking {
-                worked: false,
-                since: now,
-            }
+            Stage::Asked { since: now }
         } else {
             Stage::Listening
         });
