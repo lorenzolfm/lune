@@ -2951,7 +2951,7 @@ fn hint_top(dir: &Dir) -> Option<AbsPath> {
         if current.file_name() == Some(OsStr::new(".git")) {
             return None;
         }
-        if let Ok(meta) = fs::symlink_metadata(current.join(".git"))
+        if let Ok(meta) = fs::metadata(current.join(".git"))
             && (meta.file_type().is_dir() || meta.file_type().is_file())
         {
             return AbsPath::canonical(current).ok();
@@ -6134,6 +6134,7 @@ struct Member {
 struct Flight {
     id: FlightId,
     started: Instant,
+    refs_gen: Option<u64>,
     members: BTreeMap<Dir, Member>,
 }
 
@@ -6141,7 +6142,7 @@ impl Flight {
     fn joinable(&self, next: Next) -> bool {
         match next {
             Next::Swept => true,
-            Next::After { since, .. } => self.started >= since,
+            Next::After { since, .. } => self.refs_gen.is_none() && self.started >= since,
         }
     }
 }
@@ -6205,7 +6206,7 @@ struct Asking {
     ask: Ask,
     placing: Placing,
     fallback: Option<Place>,
-    recheck: bool,
+    recheck: Vec<Dir>,
 }
 
 enum Read {
@@ -6431,7 +6432,7 @@ fn site(ask: Ask, siting: Siting) -> Sited {
             ask,
             placing,
             fallback,
-            recheck: false,
+            recheck: Vec::new(),
         },
         listing,
     }
@@ -6445,7 +6446,8 @@ fn answer_status(asking: Asking, cache: &StatusCache) -> Answered {
         fallback,
         recheck,
     } = asking;
-    if recheck && placing.moved(&place(&ask.dir)) {
+    assert!(recheck.len() <= FOLLOW_DIRS_MAX);
+    if recheck.iter().any(|dir| placing.moved(&place(dir))) {
         let ended = Instant::now();
         return Answered {
             target: ask.target,
@@ -6673,18 +6675,22 @@ impl Follow {
                         continue;
                     }
                     let sited_at = Instant::now();
-                    for (dir, why) in members {
+                    let mut armed = false;
+                    for (dir, why) in &members {
                         let (_, anew) = self.locate_member(
-                            &dir,
+                            dir,
                             asking.placing.clone(),
                             listing.take(),
-                            why,
+                            *why,
                             sited_at,
                             Recheck::InStatus,
                         );
-                        asking.recheck |= anew;
+                        armed |= anew;
                     }
                     assert!(listing.is_none());
+                    if armed {
+                        asking.recheck = members.into_iter().map(|(dir, _)| dir).collect();
+                    }
                     self.pool.submit_flight(FlightJob::Status(asking));
                 }
                 PoolAnswer::Status(answered) => {
@@ -7022,15 +7028,16 @@ impl Follow {
                         .is_some_and(|tree| !tree.needs_relist(&self.watches)),
                     None => false,
                 };
+                let refs_gen = match next {
+                    Next::Swept => Some(self.sweep_gen),
+                    Next::After { .. } => None,
+                };
                 let ask = Ask {
                     dir: target.read_in(&dir),
                     target: target.clone(),
                     id,
                     kind: was.placed.kind(),
-                    refs_gen: match next {
-                        Next::Swept => Some(self.sweep_gen),
-                        Next::After { .. } => None,
-                    },
+                    refs_gen,
                 };
                 let job = match cached_place {
                     Some((place, stamp)) if listed => FlightJob::Status(Asking {
@@ -7040,7 +7047,7 @@ impl Follow {
                             stamp: Some(stamp),
                         },
                         fallback: None,
-                        recheck: false,
+                        recheck: Vec::new(),
                     }),
                     Some((place, stamp)) => FlightJob::Site {
                         ask,
@@ -7061,6 +7068,7 @@ impl Follow {
                 let flight = Flight {
                     id,
                     started,
+                    refs_gen,
                     members: BTreeMap::from([(dir.clone(), member)]),
                 };
                 assert!(self.flights.insert(target.clone(), flight).is_none());
@@ -8367,6 +8375,82 @@ mod tests {
         let overflow = NonEmptyPathBuf::new(PathBuf::from("/repo/dir-overflow")).unwrap();
         dirs.record(&overflow);
         assert!(matches!(dirs, Dirs::All));
+    }
+
+    #[test]
+    fn a_heard_ask_waits_out_a_flight_that_reads_the_sweeps_shared_refs() {
+        let started = std::time::Instant::now();
+        let flight = |refs_gen| super::Flight {
+            id: super::FlightId(0),
+            started,
+            refs_gen,
+            members: BTreeMap::new(),
+        };
+        let heard = super::Next::After {
+            cause: super::Cause::Heard,
+            since: started,
+        };
+        assert!(flight(None).joinable(heard));
+        assert!(!flight(Some(1)).joinable(heard));
+        assert!(flight(Some(1)).joinable(super::Next::Swept));
+    }
+
+    #[test]
+    fn a_status_after_arming_places_each_member_again_and_not_only_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        assert!(git(root.as_path(), &["init", "-q", "-b", "main"]));
+        let src = root.join("src");
+        fs::create_dir_all(src.as_path()).unwrap();
+        let top = place(root.to_str().unwrap()).unwrap_in();
+        assert!(git(src.as_path(), &["init", "-q", "-b", "inner"]));
+        let top_dir = Dir::parse(root.to_str().unwrap()).unwrap();
+        let src_dir = Dir::parse(src.to_str().unwrap()).unwrap();
+        let cache = super::StatusCache::default();
+        let read = |recheck| {
+            super::answer_status(
+                super::Asking {
+                    ask: super::Ask {
+                        target: super::Target::Tree(top.top.clone()),
+                        id: super::FlightId(0),
+                        dir: top_dir.clone(),
+                        kind: PlacedKind::In,
+                        refs_gen: None,
+                    },
+                    placing: super::Placing::In {
+                        place: top.clone(),
+                        stamp: top.stamp(),
+                    },
+                    fallback: None,
+                    recheck,
+                },
+                &cache,
+            )
+            .read
+        };
+        assert!(matches!(read(vec![top_dir.clone()]), super::Read::Said(_)));
+        assert!(matches!(
+            read(vec![top_dir.clone(), src_dir]),
+            super::Read::Moved
+        ));
+    }
+
+    #[test]
+    fn a_folder_hints_at_the_checkout_whose_dot_git_is_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let outer = root.join("outer");
+        fs::create_dir_all(outer.as_path()).unwrap();
+        assert!(git(outer.as_path(), &["init", "-q", "-b", "main"]));
+        let inner = outer.join("inner");
+        fs::create_dir_all(inner.join("src").as_path()).unwrap();
+        assert!(git(inner.as_path(), &["init", "-q", "-b", "inner"]));
+        let stored = root.join("inner.git");
+        fs::rename(inner.join(".git").as_path(), stored.as_path()).unwrap();
+        std::os::unix::fs::symlink(stored.as_path(), inner.join(".git").as_path()).unwrap();
+        let src = Dir::parse(inner.join("src").to_str().unwrap()).unwrap();
+        assert_eq!(place(src.as_str()).unwrap_in().top, inner);
+        assert_eq!(super::hint_top(&src), Some(inner));
     }
 
     #[test]
