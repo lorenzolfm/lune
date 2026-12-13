@@ -16,7 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::icons;
 use crate::machines::Machine;
 use crate::moonlight;
-use crate::sidebar::{self, Place};
+use crate::sidebar::{self, Place, WorktreePlace};
 use crate::state;
 use crate::sweep::cells;
 
@@ -518,10 +518,10 @@ impl<E: Entry> Sheet<E> {
         }
     }
 
-    pub fn reveal(&mut self, width: usize, room: usize) {
+    pub fn reveal(&mut self, width: usize, room: usize, held: bool) {
         let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
         let lines = laid.lines.len();
-        if let Some(at) = self.lit_index() {
+        if held && let Some(at) = self.lit_index() {
             let shown = &laid.entries[at];
             let headed = at == 0 || self.entries[at - 1].group() != self.entries[at].group();
             let start = if headed {
@@ -710,8 +710,8 @@ pub enum FlowGroup {
 pub struct FlowEntry {
     pub on: Machine,
     pub machine: Option<String>,
+    pub at: WorktreePlace,
     pub go: Place,
-    pub worktree: WorktreeId,
     pub project: String,
     pub name: String,
     pub step: String,
@@ -751,7 +751,7 @@ impl Entry for FlowEntry {
     type Group = FlowGroup;
 
     fn key(&self) -> (Machine, WorktreeId) {
-        (self.on.clone(), self.worktree)
+        (self.on.clone(), self.at.worktree)
     }
 
     fn group(&self) -> FlowGroup {
@@ -930,18 +930,17 @@ mod tests {
     use luned::flows::review_store::SavedReviewCounts;
 
     use super::*;
-    use crate::sidebar::WorktreePlace;
 
     fn flow(worktree: u64, name: &str, status: FlowStatus, since: u64) -> FlowEntry {
-        let id = WorktreeId::of(worktree).unwrap();
+        let at = WorktreePlace {
+            project: sidebar::ProjectRow::new("lune", 1),
+            worktree: WorktreeId::of(worktree).unwrap(),
+        };
         FlowEntry {
             on: Machine::Local,
             machine: None,
-            go: Place::Worktree(WorktreePlace {
-                project: sidebar::ProjectRow::new("lune", 1),
-                worktree: id,
-            }),
-            worktree: id,
+            go: Place::Worktree(at.clone()),
+            at,
             project: "lune".to_owned(),
             name: name.to_owned(),
             step: "2/3".to_owned(),
@@ -1133,16 +1132,24 @@ mod tests {
             .collect();
         sheet.set(flows);
         sheet.end(true);
-        sheet.reveal(32, 6);
+        sheet.reveal(32, 6, true);
         let laid = sheet.laid(32, SystemTime::UNIX_EPOCH, "");
         let lit = &laid.entries[9];
         assert!(lit.start >= sheet.top() && lit.end <= sheet.top() + 6);
         assert_eq!(sheet.entry_at(lit.start, 32), Some(9));
         sheet.end(false);
-        sheet.reveal(32, 6);
+        sheet.reveal(32, 6, true);
         assert_eq!(sheet.top(), 0);
         sheet.scroll(100, 32, 6);
         assert_eq!(sheet.top(), laid.lines.len() - 6);
+        sheet.reveal(32, 6, false);
+        assert_eq!(
+            sheet.top(),
+            laid.lines.len() - 6,
+            "a cursor the keys are not on stays where the wheel left it"
+        );
+        sheet.reveal(32, 60, false);
+        assert_eq!(sheet.top(), 0, "the sheet never scrolls past its end");
     }
 
     #[test]

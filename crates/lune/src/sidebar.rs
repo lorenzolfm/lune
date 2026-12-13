@@ -1887,26 +1887,23 @@ impl KnownWorktree {
         self.views.iter().map(KnownView::id)
     }
 
-    fn place_of_view(&self, view: ViewId) -> Place {
-        match self.views.iter().find(|it| it.id() == view) {
-            Some(KnownView::Terminal(KnownTerminal::Found(found))) => {
+    fn place_of_view(&self, view: ViewId) -> Option<Place> {
+        let place = match self.views.iter().find(|it| it.id() == view)? {
+            KnownView::Terminal(KnownTerminal::Found(found)) => {
                 Place::View(ViewPlace::of(&self.place, ViewKey::of(found.key)))
             }
-            Some(KnownView::Terminal(KnownTerminal::Sleeping(_))) => {
-                Place::Sleeping(SleepingPlace {
-                    worktree: self.place.clone(),
-                    view,
-                })
-            }
-            Some(KnownView::NonTerminal { id, kind }) => Place::NonTerminal(NonTerminalPlace {
+            KnownView::Terminal(KnownTerminal::Sleeping(_)) => Place::Sleeping(SleepingPlace {
+                worktree: self.place.clone(),
+                view,
+            }),
+            KnownView::NonTerminal { id, kind } => Place::NonTerminal(NonTerminalPlace {
                 worktree: self.place.clone(),
                 view: *id,
                 kind: *kind,
             }),
-            Some(KnownView::Terminal(KnownTerminal::Unfound(_))) | None => {
-                Place::Worktree(self.place.clone())
-            }
-        }
+            KnownView::Terminal(KnownTerminal::Unfound(_)) => return None,
+        };
+        Some(place)
     }
 }
 
@@ -5838,24 +5835,7 @@ impl SidebarState {
         let Some(view) = going.view else {
             return Some(Place::Worktree(worktree.place.clone()));
         };
-        if let Some(shown) = worktree.found().find(|shown| shown.id == view) {
-            return Some(Place::View(ViewPlace::of(
-                &worktree.place,
-                ViewKey::of(shown.key),
-            )));
-        }
-        if let Some(sleeping) = worktree.sleeping().find(|shown| shown.id == view) {
-            return Some(Place::Sleeping(SleepingPlace {
-                worktree: worktree.place.clone(),
-                view: sleeping.id,
-            }));
-        }
-        let kind = worktree.non_terminal(view)?;
-        Some(Place::NonTerminal(NonTerminalPlace {
-            worktree: worktree.place.clone(),
-            view,
-            kind,
-        }))
+        worktree.place_of_view(view)
     }
 
     fn listed_of(&self, project: ProjectId) -> Option<Listed> {
@@ -6671,15 +6651,15 @@ impl SidebarState {
                     let Some(flow) = worktree.flow.as_deref() else {
                         continue;
                     };
-                    let go = flow.active_view.map_or_else(
-                        || Place::Worktree(worktree.place.clone()),
-                        |view| worktree.place_of_view(view),
-                    );
+                    let go = flow
+                        .active_view
+                        .and_then(|view| worktree.place_of_view(view))
+                        .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
                     flows.push(FlowEntry {
                         on: machine.clone(),
                         machine: named.clone(),
+                        at: worktree.place.clone(),
                         go,
-                        worktree: worktree.place.worktree,
                         project: known.project.listed().name().to_string(),
                         name: worktree.name.as_str().to_owned(),
                         step: flow.step.to_string(),
@@ -6788,14 +6768,7 @@ impl SidebarState {
             Showing::Work | Showing::Reviews => None,
             Showing::Flows => {
                 let flow = self.flows.lit()?;
-                let worktree = match &flow.go {
-                    Place::Worktree(place) => place.clone(),
-                    Place::View(place) => place.worktree().clone(),
-                    Place::Sleeping(place) => place.worktree.clone(),
-                    Place::NonTerminal(place) => place.worktree.clone(),
-                    Place::Session(_) => return None,
-                };
-                self.context_at(&flow.on, Place::Worktree(worktree), Origin::Sidebar)
+                self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
             }
         }
     }
@@ -6804,10 +6777,11 @@ impl SidebarState {
         let Some((width, room)) = self.sheet_room() else {
             return;
         };
+        let held = self.keys.held();
         match self.showing {
             Showing::Work => {}
-            Showing::Flows => self.flows.reveal(width, room),
-            Showing::Reviews => self.reviews.reveal(width, room),
+            Showing::Flows => self.flows.reveal(width, room, held),
+            Showing::Reviews => self.reviews.reveal(width, room, held),
         }
     }
 
@@ -28183,7 +28157,7 @@ mod tests {
         let _ = pressed(&mut sidebar, KeyCode::Char('2'));
         let _ = pressed(&mut sidebar, KeyCode::Char('j'));
         assert_eq!(
-            sidebar.flows.lit().map(|it| it.worktree),
+            sidebar.flows.lit().map(|it| it.at.worktree),
             Some(tab_of(1, 2))
         );
 
@@ -28206,7 +28180,7 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(tab_view_of("s", 1, 2, 3)));
         let _ = pressed(&mut sidebar, KeyCode::Char('2'));
         assert_eq!(
-            sidebar.flows.lit().map(|it| it.worktree),
+            sidebar.flows.lit().map(|it| it.at.worktree),
             Some(tab_of(1, 2))
         );
         let _ = pressed(&mut sidebar, KeyCode::Char('3'));
@@ -28216,6 +28190,27 @@ mod tests {
         drawn_whole(&mut sidebar, 40, 12);
         assert_eq!(sidebar.reviews.top(), 0);
         assert_eq!(sidebar.reviews.lit_index(), Some(0));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_section_whose_keys_are_elsewhere() {
+        let mut sidebar = flowing();
+        let _ = pressed(&mut sidebar, KeyCode::Char('3'));
+        let reviews = (1..=20)
+            .map(|number| saved_review(number, lune_domain::reviews::ReviewStage::Posted))
+            .collect();
+        sidebar.reviews_listed(reviews);
+        let area = Rect::new(0, 0, 40, 12);
+        let _ = screen(&mut sidebar, false, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 0);
+        let wheel = mouse(MouseEventKind::ScrollDown, 5, 6);
+        assert_eq!(sidebar.mouse_rows(wheel, area, test_wall()), Asked::Nothing);
+        let shown = screen(&mut sidebar, false, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 3, "{shown:#?}");
+        assert_eq!(sidebar.reviews.lit_index(), Some(0));
+
+        let _ = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(sidebar.reviews.top(), 0, "the held cursor shows again");
     }
 
     #[test]

@@ -6760,6 +6760,8 @@ impl App {
 
     fn heard_reviews(&mut self, listed: Result<Vec<SavedReview>, String>) -> bool {
         let listing = &mut self.reviews_listing;
+        assert!(listing.in_flight, "only an asked listing is heard");
+        assert!(listing.asked.is_some(), "a listing in flight was asked");
         listing.in_flight = false;
         match listed {
             Ok(saved) => {
