@@ -1,0 +1,7 @@
+id: no-css-comments
+valid:
+  - '.a::before { content: "/* a */"; }'
+  - ".a { color: #e2e0ef; }"
+invalid:
+  - "/* a */\n.a { color: red; }"
+  - ".a { /* a */ color: red; }"

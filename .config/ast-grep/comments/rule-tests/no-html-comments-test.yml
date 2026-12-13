@@ -1,0 +1,7 @@
+id: no-html-comments
+valid:
+  - '<p>&lt;!-- a --&gt;</p>'
+  - '<a href="https://example.com">link</a>'
+invalid:
+  - "<!-- a -->\n<div>hi</div>"
+  - "<div><!-- a --></div>"
