@@ -16,6 +16,7 @@ concurrency:
 jobs:
   code:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       plan: ${{ steps.diff.outputs.plan }}
 
@@ -153,6 +154,7 @@ jobs:
       ${{ !cancelled() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -309,6 +311,7 @@ jobs:
         id: tailscale
         if: ${{ !github.event.pull_request.head.repo.fork }}
         continue-on-error: true
+        timeout-minutes: 5
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
         with:
           oauth-client-id: T7sitKkkpw11CNTRL-k51C6FNh5P11CNTRL
@@ -420,6 +423,7 @@ jobs:
       - &attic-push
         name: Push what this job built to the attic cache
         if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
+        timeout-minutes: 10
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -463,6 +467,7 @@ jobs:
       ${{ !cancelled() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -550,6 +555,7 @@ jobs:
       ${{ !cancelled() && always() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Require Linux and cross lint jobs to pass
@@ -571,6 +577,7 @@ jobs:
       && fromJSON(needs.code.outputs.plan).kind == 'code'
       && fromJSON(needs.code.outputs.plan).breaking != false }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
 
@@ -599,6 +606,7 @@ jobs:
   tested:
     if: ${{ !github.event.pull_request.head.repo.fork }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -743,6 +751,7 @@ jobs:
           && '[{"runner":"ubuntu-latest","system":"x86_64-linux"},{"runner":"ubuntu-24.04-arm","system":"aarch64-linux"},{"runner":"macos-latest","system":"aarch64-darwin"}]'
           || needs.tested.outputs.untested) }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
