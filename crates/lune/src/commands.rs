@@ -10,6 +10,7 @@ use clap::Subcommand;
 use lune_domain::mux::TerminalKey;
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::PullPage;
+use lune_protocol::level::{Levels, Speaks};
 use lune_protocol::unread::Unread;
 use lune_protocol::watch::HostVersion;
 use luned::api::projects::Held;
@@ -28,6 +29,7 @@ use crate::daemon::{self, Unreached};
 use crate::flow;
 use crate::forward_cli;
 use crate::handoff;
+use crate::journal_cli;
 use crate::machines::{self, Added};
 use crate::prune;
 use crate::rebase;
@@ -40,8 +42,9 @@ use crate::terminate;
 #[derive(Subcommand)]
 pub enum Command {
     #[command(
-        about = "Say which luned runs, and for how long it has, and whether it is another build \
-                 than this lune. Where none runs, it says so and exits 5"
+        about = "Say which luned, lune-mux and lune run, each one's build and protocol level, \
+                 and whether luned is too old or too new for this lune. Where no luned runs, it \
+                 says so and exits 5"
     )]
     Info,
     #[command(
@@ -50,9 +53,24 @@ pub enum Command {
     )]
     Agents,
     #[command(
+        about = "Restart luned onto the build installed on PATH, where it runs an older one. \
+                 Terminals live in lune-mux, so they keep running; where the lune-mux that runs \
+                 cannot work with the installed luned, it refuses without --mux. luned is \
+                 started where none runs"
+    )]
+    Update {
+        #[arg(
+            long,
+            help = "Restart lune-mux onto the build installed too, which restarts every \
+                    terminal and resumes their agents"
+        )]
+        mux: bool,
+    },
+    #[command(
         about = "Wait for the host to change, and write it out as the protocol encodes it, for a \
-                 program to read. luned is started where none runs, and again where an older \
-                 one does. A luned of another build that it does not replace is refused"
+                 program to read. luned is started where none runs, and again where one too old \
+                 for this lune does. A luned this lune cannot talk with, and does not replace, \
+                 is refused"
     )]
     Watch {
         #[arg(
@@ -80,8 +98,9 @@ pub enum Command {
         hide = true,
         about = "Hand on what comes on stdin to luned's socket, and what comes on the socket to \
                  stdout, until either end hangs up, for a client on another host to ask it \
-                 through ssh. luned is started where none runs, and again where an older one \
-                 does, a luned of another build that it does not replace is refused, and once \
+                 through ssh. luned is started where none runs, and again where one too old for \
+                 this lune does, a luned it cannot talk with and does not replace is refused, \
+                 and once \
                  it answers, `luned` and a newline go to stdout before anything it says"
     )]
     Bridge,
@@ -407,6 +426,40 @@ pub enum Command {
         stop: bool,
     },
     #[command(
+        about = "Say when the user last had a brief in lune's Talk view, its Claude Code \
+                 session, whether it speaks its answers, and its folder, which lune keeps \
+                 under its state directory"
+    )]
+    Talk {
+        #[arg(
+            long,
+            conflicts_with_all = ["open", "new"],
+            help = "Keep now as the time of the last brief, and say it"
+        )]
+        briefed: bool,
+        #[arg(
+            long,
+            conflicts_with = "new",
+            help = "Open the Talk view, resuming its session, and take the lune on this \
+                    terminal there. luned is started where none runs"
+        )]
+        open: bool,
+        #[arg(
+            long,
+            help = "Open the Talk view on a fresh session, seeded with the last, and close the \
+                    view of the last"
+        )]
+        new: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["briefed", "open", "new"],
+            help = "Read Talk's last answer aloud where Talk speaks its answers (Talk › Speak \
+                    answers), with links and long ids left out. Claude Code's Stop hook in \
+                    Talk's folder runs it, with the hook's JSON on stdin"
+        )]
+        answered: bool,
+    },
+    #[command(
         about = "Inspect program resume rules and per-terminal OSC 7577 resume records, or \
                  reload resume settings from config.toml. Without `--rules`, asks luned and \
                  exits 5 where none runs"
@@ -441,6 +494,35 @@ pub enum Command {
         #[command(subcommand)]
         action: forward_cli::Action,
     },
+    #[command(
+        about = "Say what happened: the flows, pull requests, agents and reviews luned's \
+                 journal holds, oldest first, from this machine and every other one reached. \
+                 Exits 5 where no luned runs"
+    )]
+    Journal {
+        #[arg(
+            long,
+            value_name = "WHEN",
+            value_parser = journal_cli::since,
+            help = "Only what happened since then: a span back from now, as 30m, 2h, 1d or \
+                    1h30m, or a time, as 2026-12-13T01:00:00Z"
+        )]
+        since: Option<journal_cli::Since>,
+        #[arg(
+            long = "kind",
+            value_name = "KIND",
+            help = "Only events of this kind, as flow_paused or pr_merged; give it again for more"
+        )]
+        kinds: Vec<luned::journal::Kind>,
+        #[arg(long, help = "One JSON object a line, for a program to read")]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "MACHINE",
+            help = "Only the journal of this machine of the hosts file"
+        )]
+        on: Option<Destination>,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -449,7 +531,8 @@ fn version(spelled: &str) -> Result<HostVersion, String> {
 
 pub fn run(command: &Command, folder: &Path) -> ExitCode {
     match command {
-        Command::Info => ask(folder, daemon::info(folder), info),
+        Command::Info => ask(folder, daemon::info(folder), |said| info(said, folder)),
+        Command::Update { mux } => update(folder, *mux),
         Command::Agents => ask(folder, daemon::running(folder), agents),
         Command::Watch { after, changes } => {
             let current = async {
@@ -469,6 +552,21 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
         Command::Say { text, now, stop } => say(text.as_deref(), *now, *stop, folder),
+        Command::Talk {
+            briefed,
+            open,
+            new,
+            answered,
+        } => {
+            let said = match (*answered, *briefed, *open, *new) {
+                (true, _, _, _) => crate::talk::Said::Answered,
+                (false, true, _, _) => crate::talk::Said::Briefed,
+                (false, false, true, _) => crate::talk::Said::Opened(crate::talk::Asked::Open),
+                (false, false, false, true) => crate::talk::Said::Opened(crate::talk::Asked::Fresh),
+                (false, false, false, false) => crate::talk::Said::Last,
+            };
+            crate::talk::run(said, folder)
+        }
         Command::Resume {
             rules,
             reload,
@@ -572,6 +670,20 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Journal {
+            since,
+            kinds,
+            json,
+            on,
+        } => journal_cli::run(
+            &journal_cli::Args {
+                since: *since,
+                kinds: kinds.clone(),
+                json: *json,
+                on: on.clone(),
+            },
+            folder,
+        ),
     }
 }
 
@@ -600,7 +712,7 @@ where
     ExitCode::SUCCESS
 }
 
-fn say(text: Option<&str>, now: bool, stop: bool, folder: &Path) -> ExitCode {
+pub fn say(text: Option<&str>, now: bool, stop: bool, folder: &Path) -> ExitCode {
     let does = if stop {
         Does::Stop(())
     } else {
@@ -726,19 +838,144 @@ pub fn listed_agents(folder: &Path) -> Result<ListAgentsResponse, String> {
     })
 }
 
-async fn info(info: InfoResponse) -> Result<(), Box<dyn Error>> {
+fn update(folder: &Path, mux: bool) -> ExitCode {
+    match luned::tasks::shared().block_on(updated(folder, mux)) {
+        Ok(said) => {
+            for line in said {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("lune: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
+    let installed =
+        luned::builds::installed(luned::terminate::Program::Luned).ok_or_else(|| {
+            "no luned on PATH says its build, so there is none to update to".to_owned()
+        })?;
+    if !mux {
+        terminals_kept(folder, installed.build).await?;
+    }
+    let mut said = vec![daemon::update_luned(folder, &installed).await?];
+    let current = daemon::current(folder).await?;
+    if let Some(why) = daemon::not_installed(folder, installed.build).await {
+        eprintln!("lune: {why}");
+    }
+    if mux {
+        let request = luned::api::UpdateMuxRequest::default();
+        let updated = current
+            .daemon
+            .update_mux(luned::ANSWER, request)
+            .await
+            .map_err(|error| causes(&error))?;
+        said.push(crate::update::mux_said(&updated)?);
+    }
+    Ok(said)
+}
+
+async fn terminals_kept(folder: &Path, installed: release::Build) -> Result<(), String> {
+    let info = match daemon::info(folder).await {
+        Ok(info) => info,
+        Err(Unreached::NoneRuns(_)) => return Ok(()),
+        Err(Unreached::Failed(why)) => return Err(why),
+    };
+    let running = release::Build::of(&info.version, info.built);
+    if running.is_some_and(|running| running >= installed) {
+        return Ok(());
+    }
+    let spelled = release::spelled(&info.version, info.built);
+    let Some(said) = daemon::builds(folder).await? else {
+        return Err(format!(
+            "luned {spelled} says not which lune-mux runs, so its update may restart every \
+             terminal: pass --mux to restart lune-mux with it"
+        ));
+    };
+    let builds = crate::update::Builds::of_api(&said, None);
+    let mux = builds.of(crate::update::Program::Mux).build;
+    match mux {
+        Some(mux) if !release::talks(mux, installed) => Err(format!(
+            "lune-mux {mux} works with no luned {installed}, so luned's update restarts every \
+             terminal too: pass --mux to say so"
+        )),
+        Some(_) | None => Ok(()),
+    }
+}
+
+async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
     let started = info.started_at.and_then(|at| SystemTime::try_from(at).ok());
     let build = release::spelled(&info.version, info.built);
     let pid = PeerPid::new(info.pid);
     let pid_said = pid.map_or_default(|pid| format!(" (pid {pid})"));
+    let speaks = Speaks::said(info.protocol, info.protocol_min);
     match started.and_then(|at| at.elapsed().ok()) {
-        Some(up) => println!("luned {build}{pid_said}, up {}", span(up.as_secs())),
-        None => println!("luned {build}{pid_said}"),
+        Some(up) => println!(
+            "luned {build}{pid_said}, up {}, {speaks}",
+            span(up.as_secs())
+        ),
+        None => println!("luned {build}{pid_said}, {speaks}"),
     }
-    if let release::Of::Other(other) = release::of(&info.version, info.built) {
-        eprintln!("lune: {}", daemon::unmatched(&other, pid));
+    if let Some(mux) = &info.mux {
+        let build = release::spelled(&mux.version, mux.built);
+        let speaks = Speaks::said(mux.protocol, mux.protocol_min);
+        println!("lune-mux {build} (pid {}), {speaks}", mux.pid);
+    }
+    println!("lune {}, {}", release::said(), Levels::OWN);
+    if let release::Of::Incompatible(build) =
+        release::of(&info.version, info.built, info.protocol, info.protocol_min)
+    {
+        eprintln!("lune: {}", luned::Incompatible::of(build, pid));
+    }
+    match daemon::builds(folder).await {
+        Ok(Some(said)) => {
+            for line in behind(&said, info.mux.is_none()) {
+                println!("{line}");
+            }
+        }
+        Ok(None) => {}
+        Err(why) => eprintln!("lune: what runs behind is unread: {why}"),
     }
     Ok(())
+}
+
+fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {
+    use crate::update::{Builds, Program};
+
+    let builds = Builds::of_api(said, None);
+    let mut lines = Vec::new();
+    let mux = builds.of(Program::Mux);
+    if mux_unsaid && let Some(build) = mux.build {
+        let pid = mux.pid.map_or_default(|pid| format!(" (pid {pid})"));
+        lines.push(format!("lune-mux {build}{pid}"));
+    }
+    for program in builds.behind() {
+        let running = builds.of(program);
+        let (Some(build), Some(installed)) = (running.build, &running.installed) else {
+            continue;
+        };
+        let does = match program {
+            Program::Mux => "`lune update --mux` restarts it, and every terminal with it",
+            Program::Luned
+                if builds
+                    .plan(program)
+                    .is_some_and(|plan| plan.has(Program::Mux)) =>
+            {
+                "`lune update --mux` restarts it and lune-mux, and every terminal with it"
+            }
+            Program::Luned => "`lune update` restarts it, and terminals keep running",
+            Program::Lune => "it starts again from Space u",
+        };
+        lines.push(format!(
+            "{} {build} runs older than the {} installed: {does}",
+            program.name(),
+            installed.build
+        ));
+    }
+    lines
 }
 
 async fn agents(daemon: Shared) -> Result<(), Box<dyn Error>> {

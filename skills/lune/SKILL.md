@@ -53,11 +53,17 @@ lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
+lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
 lune say [--now] [<text>]
 lune say --stop
+lune talk [--briefed]
+lune talk --open
+lune talk --new
+lune talk --answered
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
+lune update [--mux]
 ```
 
 - `ask` hands a task to Claude Code in a view beside you, and prints its
@@ -89,11 +95,16 @@ lune info
   picked unposted findings as one `COMMENT` review, records each posted
   comment's URL in `review.json`, and prints the posted review link. In the TUI,
   open **Review => Findings** (`r f`, or `o` in the sidebar) to check off
-  findings, edit notes or drafts, jump to diff lines, and either start an
-  unattended fix agent on your own PR or confirm and post comments on someone
-  else's PR; use **Review => Past reviews…** (`r h`) to browse saved reviews,
-  or **Review => Post comments** (`r c`) directly on a worktree whose branch
-  has an open PR.
+  findings, edit notes or drafts, jump to diff lines, file `follow-up` findings
+  as GitHub issues (`f`, with confirmation before creating and the filed issue
+  URL saved in `review.json`), and either start an unattended fix agent on your
+  own PR or confirm and post comments on someone else's PR; use **Review => Past
+  reviews…** (`r h`) to browse saved reviews, or **Review => Post comments**
+  (`r c`) directly on a worktree whose branch has an open PR. After you post a
+  review on someone else's PR, luned watches it (stop with **Review => Unwatch**,
+  `r u`) and runs follow-up review cycles after author activity: it checks each
+  thread you started (`addressed`, `answered`, `ignored`, or `open`), drafts
+  `/my-voice` replies or an ACK, and surfaces them in the `Findings` view.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
@@ -135,14 +146,41 @@ lune info
   `lune forward ports [machine]` lists listening TCP ports detected inside remote
   terminals; `lune forward close <port|all>` stops forwards. In the TUI, `Forward`
   (`f`) opens the unified ports and forwards picker.
+- `journal` says what happened, oldest first, from luned's journal on this machine
+  and every other one reached (`--on` reads one): flows started, steps started,
+  paused (with why), resumed, retried, taken over, aborted, landed and done, step
+  reports, pull requests opened, merged and closed, checks failing and passing,
+  agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
+  and issues filed. `--kind` takes `flow_started`, `step_started`, `flow_paused`,
+  `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
+  `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
+  `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
+  `agent_ended`, `review_posted`, `ack_posted` or `issue_filed`, again for more.
+  `--json` prints one object a line. It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
+- `talk` says when the user last had a brief in lune's Talk view, its Claude
+  Code session, whether it speaks its answers, and its folder; `--briefed`
+  keeps now as the last brief, which
+  Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
+  view, resuming its one session, and takes the user there, as **Talk** =>
+  "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
+  last, and closes the last one's view. `--answered` is Talk's Stop hook: it
+  reads the answer in the hook's JSON on stdin aloud, without links and long
+  ids, where **Talk** => "Speak answers" (`k s`) is on, and does nothing where
+  it is off. Don't run it yourself.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
 - `terminate` ends lune on every machine and forgets every project: see
   [Reset lune](#reset-lune).
-- `info` says which luned runs, for how long, and whether it is another build
-  than this lune. `lune watch [--after <pid>:<seq>] [--changes]` is for
+- `info` says which luned, lune-mux and lune run, each one's build and
+  protocol level, whether luned is too old or too new for this lune, and which
+  of them runs older than the build installed on PATH.
+- `update` restarts luned onto the build installed on PATH where it runs an
+  older one; terminals live in lune-mux, so they keep running, and where the
+  lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
+  lune-mux too, which restarts every terminal and resumes their agents: ask the
+  user before you pass it. `lune watch [--after <pid>:<seq>] [--changes]` is for
   programs, not for you.
 
 In lune's ask box, only the commands its prompt lists run, and the others are
@@ -158,8 +196,8 @@ The user does those in lune, whose which-key menu (`Space` in the sidebar —
 where `Esc` from Insert lands, opening the sidebar if collapsed — or in Normal
 on a view, review, diff panel or log) and two-step command palette (`Super k`)
 share the same domain-first commands. `Esc` pressed twice quickly in Insert on a
-terminal view sends the program one `Esc` and stays in Insert there. `Ctrl g`
-locks or unlocks a terminal view so every key (including `Esc`) except `Ctrl g`
+terminal view sends the program one `Esc` and stays in Insert there. `Alt l`
+locks or unlocks a terminal view so every key (including `Esc`) except `Alt l`
 and Super chords reaches the program, and `Space l c` collapses the sidebar. In
 Normal on a terminal view, `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/`
 (`n`/`N`) and `S` (text flash) move through scrollback, `v`/`V` enter Visual to
@@ -170,8 +208,13 @@ shows the row on the right and keeps the focus in the sidebar in Normal, while
 labels: a plain label on a worktree or view row shows it on the right and keeps
 the focus in the sidebar in Normal (unfolding a folded project and stopping on
 it), a plain label on a tile on the right focuses that tile in Normal, and a
-Shift label jumps straight into Insert (or Locked). When they ask you for one,
-tell them which:
+Shift label jumps straight into Insert (or Locked). The sidebar's tab strip
+picks a section: Work (the tree), Flows (every flow, by needs you, running,
+landing and done today), Reviews (what `lune review` reviewed, by findings to
+act on, ready to post, posted and ACKed) and Dashboard. In Normal in the
+sidebar, `1`, `2`, `3` and `4` pick one, `Tab` and `Shift Tab` step through
+them, and so do a click on a tab and `Space l w`, `Space l f`, `Space l r`
+and `Space l d`. When they ask you for one, tell them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
   first, then the clones `wt clone` made that are no project yet, and takes a
@@ -189,6 +232,12 @@ tell them which:
   dot on the focused terminal; **Terminal** => "Close" (`t d`), **Worktree** =>
   "Close" (`w d`) and **Project** => "Close" (`p d`) end the shells and agents
   in them.
+- "Talk" (`k`) opens "Open" (`k o`), lune's Talk view: one lasting Claude Code
+  conversation with lune's own agent, which briefs the user on what the flows
+  and agents did, what needs them and what's next, and takes their orders. It
+  is the first project of this machine in the sidebar, and lune resumes its
+  one session each time it opens. "New" (`k n`) starts a fresh session, seeded
+  with the last one.
 - "Agent" (`c`) opens "New" (`c n`), a terminal running the picked agent with
   no prompt in a new tab, as "Tab" (`t t`) would open a shell, starts "/tigerstyle"
   (`c t`) or "/make-illegal-states-unrepresentable" (`c m`), searches any
@@ -213,6 +262,17 @@ tell them which:
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.
+- "Update" (`u`) lists what runs older than the build installed (this lune,
+  luned, lune-mux, and the luned of each watched machine), says what updating
+  each does, and updates the one picked: this lune starts again in place,
+  luned restarts while terminals keep running, and lune-mux, which restarts
+  every terminal, asks first and can wait until no agent works. The status bar
+  shows `⇡ update <count>` while anything is behind, red when two builds
+  cannot work together, and a toast says each new build found.
+- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view showing what
+  needs you, agents, flows and pull requests across every watched machine,
+  hardware gauges and sparklines, usage windows and session spend, with `Enter`
+  jumping to any view, worktree or machine.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
   a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
   pull request's link goes straight to its worktree when the sidebar has one row

@@ -31,6 +31,7 @@ use crate::claude;
 use crate::claude_status::ClaudeTelemetry;
 use crate::git;
 use crate::github::Found;
+use crate::journal::{self, Kind, Noted};
 use crate::mux::own::server::{self, Is};
 use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
@@ -833,6 +834,7 @@ struct Known {
     sayings: Sayings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
+    flows_owed: bool,
     watched_reviews: Vec<api::WatchedReview>,
     forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
     forwards_revision: Option<ForwardsRevision>,
@@ -888,6 +890,7 @@ impl Known {
             sayings: Sayings::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
+            flows_owed: false,
             watched_reviews: Vec::new(),
             forwards: Arc::new(Vec::new()),
             forwards_revision: None,
@@ -903,6 +906,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     let mut known = Known::new();
     for command in commands {
         match command {
+            Command::Agents(now) if now == known.found && !known.flows_owed => continue,
             Command::Agents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -918,6 +922,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.found = now;
                 known.settle_readers();
             }
+            Command::PiAgents(now) if now == known.pi && !known.flows_owed => continue,
             Command::PiAgents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -933,6 +938,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.pi = now;
                 known.settle_readers();
             }
+            Command::AgyAgents(now) if now == known.agy && !known.flows_owed => continue,
             Command::AgyAgents(now) => {
                 let pids: HashSet<AgentPid> =
                     now.iter().map(|agent| agent.seen().id.pid()).collect();
@@ -1000,6 +1006,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 }
                 continue;
             }
+            Command::OnGitHub(now) if now == known.on_github && !known.flows_owed => continue,
             Command::OnGitHub(now) => known.on_github = now,
             Command::Topics(now) => {
                 assert!(
@@ -1026,6 +1033,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 let before_projects = known.watched_projects();
                 known.projects = projects;
                 known.revision = revision;
+                journal::places(known.places());
                 if !known.dirs().is_subset(&before) {
                     wake(&wakes.git);
                 }
@@ -1909,6 +1917,19 @@ impl Known {
         self.publish_local(local);
     }
 
+    fn places(&self) -> BTreeMap<Dir, String> {
+        let Ok(projects) = self.projects.as_ref() else {
+            return BTreeMap::new();
+        };
+        let mut places = BTreeMap::new();
+        for project in projects.all() {
+            for (folder, _) in project.placed() {
+                places.insert(folder, project.name().as_str().to_owned());
+            }
+        }
+        places
+    }
+
     fn worktree_dirs(&self) -> Option<BTreeMap<WorktreeId, Dir>> {
         let projects = self.projects.as_ref().ok()?;
         let mut dirs = BTreeMap::new();
@@ -1940,27 +1961,30 @@ impl Known {
 
     fn notify_flows(&mut self) {
         let Some(sink) = &self.flows_sink else {
+            assert!(!self.flows_owed);
             return;
         };
+        let mut owed = false;
         if self.told_revision != Some(self.revision)
             && let Some(dirs) = self.worktree_dirs()
-            && sink
-                .try_send(crate::flows::Command::WorktreesKnown {
-                    dirs,
-                    revision: self.revision,
-                })
-                .is_ok()
         {
-            self.told_revision = Some(self.revision);
+            let known = crate::flows::Command::WorktreesKnown {
+                dirs,
+                revision: self.revision,
+            };
+            match sink.try_send(known) {
+                Ok(()) => self.told_revision = Some(self.revision),
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => owed = true,
+            }
         }
         let sessions = self.view_sessions();
-        if sessions != self.told_sessions
-            && sink
-                .try_send(crate::flows::Command::AgentSessions(sessions.clone()))
-                .is_ok()
-        {
-            self.told_sessions = sessions;
+        if sessions != self.told_sessions {
+            match sink.try_send(crate::flows::Command::AgentSessions(sessions.clone())) {
+                Ok(()) => self.told_sessions = sessions,
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => owed = true,
+            }
         }
+        self.flows_owed = owed;
     }
 
     fn refresh_sayings(&mut self) {
@@ -1983,6 +2007,9 @@ impl Known {
     }
 
     fn publish_local(&mut self, local: Local) {
+        for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
+            journal::say(&said, noted);
+        }
         self.versions.bump_local();
         self.local = Arc::new(local);
         let all = self.all_snapshot();
@@ -2280,6 +2307,104 @@ fn process_cwd_or_trouble(pid: AgentPid, troubles: &mut Troubles) -> Option<Cwd>
     }
 }
 
+fn still_runs(pid: u32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap_or(0)) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(error) => error != rustix::io::Errno::SRCH,
+    }
+}
+
+fn agent_waits(agent: &api::Agent) -> bool {
+    matches!(
+        lune_protocol::agent_status::AgentStatus::of_api(agent),
+        lune_protocol::agent_status::AgentStatus::Blocked { .. }
+    )
+}
+
+fn agent_named(agent: &api::Agent) -> String {
+    let named = agent
+        .name
+        .as_ref()
+        .map(|name| name.text.trim())
+        .filter(|text| !text.is_empty());
+    match named {
+        Some(name) => name.to_owned(),
+        None => format!("pid {}", agent.pid),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentChange {
+    Waits,
+    StopsWaiting,
+    Ends,
+}
+
+fn agent_change(agent: &api::Agent, change: AgentChange) -> (String, Noted) {
+    let named = agent_named(agent);
+    let (kind, said, detail) = match change {
+        AgentChange::Waits => {
+            let waits = lune_protocol::agent_status::BlockedReason::of_api_waiting_for(
+                agent.waiting_for.as_ref(),
+            );
+            let detail = match waits {
+                lune_protocol::agent_status::BlockedReason::Permission => "a permission prompt",
+                lune_protocol::agent_status::BlockedReason::Question => "an answer",
+                lune_protocol::agent_status::BlockedReason::Auth => "a sign-in",
+                lune_protocol::agent_status::BlockedReason::Dialog => "a dialog",
+                lune_protocol::agent_status::BlockedReason::Other(_)
+                | lune_protocol::agent_status::BlockedReason::Unspecified => "you",
+            };
+            (
+                Kind::AgentWaiting,
+                format!("waits on {detail}"),
+                Some(detail),
+            )
+        }
+        AgentChange::StopsWaiting => (
+            Kind::AgentStoppedWaiting,
+            "no longer waits".to_owned(),
+            None,
+        ),
+        AgentChange::Ends => (Kind::AgentEnded, "ended".to_owned(), None),
+    };
+    let line = format!("agent pid {} in {} {said}", agent.pid, agent.cwd);
+    let noted = Noted::of(kind).agent(&named).worktree(&agent.cwd);
+    let noted = match detail {
+        Some(detail) => noted.detail(detail),
+        None => noted,
+    };
+    (line, noted)
+}
+
+fn agent_changes(
+    was: &[api::Agent],
+    now: &[api::Agent],
+    runs: impl Fn(u32) -> bool,
+) -> Vec<(String, Noted)> {
+    let now_by_pid: HashMap<u32, &api::Agent> =
+        now.iter().map(|agent| (agent.pid, agent)).collect();
+    let mut changes = Vec::new();
+    for agent in was {
+        match now_by_pid.get(&agent.pid) {
+            Some(after) if !agent_waits(agent) && agent_waits(after) => {
+                changes.push(agent_change(after, AgentChange::Waits));
+            }
+            Some(after) if agent_waits(agent) && !agent_waits(after) => {
+                changes.push(agent_change(after, AgentChange::StopsWaiting));
+            }
+            Some(_) => {}
+            None if runs(agent.pid) => {}
+            None => changes.push(agent_change(agent, AgentChange::Ends)),
+        }
+    }
+    assert!(changes.len() <= was.len());
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
@@ -2297,6 +2422,67 @@ mod tests {
     use super::*;
     use crate::agent::Sighting;
     use crate::statuses::{ActiveStatus, RungUpdate};
+
+    #[test]
+    fn agents_are_journaled_as_they_wait_stop_waiting_and_end() {
+        let agent = |pid: u32, status: api::Status| api::Agent {
+            pid,
+            session_id: Some(format!("session-{pid}")),
+            cwd: format!("/w/{pid}"),
+            status: Some(api::agent::Status::KnownStatus(status.into())),
+            ..api::Agent::default()
+        };
+        let asks = api::Agent {
+            waiting_for: Some(api::agent::WaitingFor::KnownWaitingFor(
+                api::WaitingFor::PermissionPrompt.into(),
+            )),
+            name: Some(api::Name {
+                text: "fix the bug".to_owned(),
+                source: None,
+            }),
+            ..agent(1, api::Status::Waiting)
+        };
+        let was = [
+            agent(1, api::Status::Busy),
+            agent(2, api::Status::Waiting),
+            agent(3, api::Status::Busy),
+            agent(4, api::Status::Busy),
+            agent(5, api::Status::Idle),
+        ];
+        let now = [
+            asks,
+            agent(2, api::Status::Busy),
+            agent(5, api::Status::Waiting),
+            agent(6, api::Status::Waiting),
+        ];
+        let runs = |pid| pid == 4;
+        let changes = agent_changes(&was, &now, runs);
+        let told: Vec<(Kind, Option<&str>, Option<&str>)> = changes
+            .iter()
+            .map(|(_, noted)| (noted.kind, noted.agent.as_deref(), noted.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (
+                    Kind::AgentWaiting,
+                    Some("fix the bug"),
+                    Some("a permission prompt")
+                ),
+                (Kind::AgentStoppedWaiting, Some("pid 2"), None),
+                (Kind::AgentEnded, Some("pid 3"), None),
+                (Kind::AgentWaiting, Some("pid 5"), Some("you")),
+            ]
+        );
+        let (line, noted) = &changes[0];
+        assert_eq!(line, "agent pid 1 in /w/1 waits on a permission prompt");
+        for (line, noted) in &changes {
+            assert!(!line.contains("session-"), "{line}");
+            assert!(!format!("{noted:?}").contains("session-"), "{noted:?}");
+        }
+        assert_eq!(noted.worktree.as_deref(), Some("/w/1"));
+        assert_eq!(agent_changes(&[], &now, runs), Vec::new());
+    }
 
     fn key(id: u32) -> TerminalKey {
         TerminalKey {
@@ -3207,6 +3393,62 @@ mod tests {
             .collect();
         let held = vec![root];
         assert_eq!(told, vec![(first, held.clone()), (second, held)]);
+    }
+
+    #[test]
+    fn a_repeated_scan_still_tells_flows_a_revision_a_full_queue_dropped() {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (flows, heard) = mpsc::sync_channel(1);
+        core.send(Command::AttachFlows(flows)).unwrap();
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let (projects, _) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_folder(Dir::parse("/w/lune").unwrap(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let first = Revision::default().next();
+        let second = first.next();
+        for revision in [first, second] {
+            core.send(Command::Projects {
+                projects: Ok(projects.clone()),
+                revision,
+            })
+            .unwrap();
+        }
+        ask(&core, Command::HostAll).unwrap();
+        let told_revisions = |heard: &Receiver<crate::flows::Command>| -> Vec<Revision> {
+            heard
+                .try_iter()
+                .filter_map(|command| match command {
+                    crate::flows::Command::WorktreesKnown { revision, .. } => Some(revision),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(told_revisions(&heard), vec![first]);
+
+        core.send(Command::Agents(Scan {
+            agents: Vec::new(),
+            unread: Vec::new(),
+        }))
+        .unwrap();
+        ask(&core, Command::HostAll).unwrap();
+        assert_eq!(told_revisions(&heard), vec![second]);
     }
 
     #[test]

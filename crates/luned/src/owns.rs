@@ -73,8 +73,8 @@ pub fn follow(
                     Ok(Followed::Unreached { at }) => {
                         Some(layouts::Command::Unreached { since: at })
                     }
-                    Ok(Followed::Unmatched) => Some(layouts::Command::Crashed { since }),
-                    Ok(Followed::Newer(why)) => {
+                    Ok(Followed::Incompatible) => Some(layouts::Command::Crashed { since }),
+                    Ok(Followed::Ahead(why)) => {
                         troubles.say(why);
                         troubles.done();
                         None

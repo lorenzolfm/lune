@@ -212,6 +212,7 @@
             ./crates
             ./proto
             ./skills/lune/SKILL.md
+            ./skills/lune-talk/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];
@@ -482,7 +483,7 @@
 
               meta = {
                 description = "The lune daemon, its CLI, and lune's own multiplexer";
-                homepage = "https://github.com/lorenzolfm/lune";
+                homepage = "https://lune.lorenzo.sh";
                 license = pkgs.lib.licenses.mit;
                 mainProgram = "luned";
                 platforms = systems;

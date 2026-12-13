@@ -116,9 +116,16 @@ enum Stage {
     Wrong(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopping {
+    Writes,
+    Sends,
+}
+
 #[derive(Debug)]
 struct Hearing {
     key: Key,
+    stopping: Stopping,
     model: Model,
     levels: Vec<f32>,
     words: String,
@@ -157,6 +164,7 @@ impl Dictation {
         number: NonZeroU64,
         listening: Listening,
         skills: Skills,
+        stopping: Stopping,
         releases: bool,
         now: Instant,
     ) -> Self {
@@ -167,6 +175,7 @@ impl Dictation {
         };
         let hearing = Hearing {
             key,
+            stopping,
             model: Model::Opening,
             levels: Vec::new(),
             words: String::new(),
@@ -232,12 +241,12 @@ impl Dictation {
                 if now.saturating_duration_since(*down) < TAP {
                     hearing.key = Key::Tapped;
                 } else {
-                    hearing.finish(Ending::Writes);
+                    hearing.finish(hearing.stopped(hearing.words.trim()));
                 }
                 Keyed::Changed
             }
             (Key::Down(_) | Key::Tapped, KeyEventKind::Press) if chord == KEY => {
-                hearing.finish(Ending::Writes);
+                hearing.finish(hearing.stopped(hearing.words.trim()));
                 Keyed::Changed
             }
             (Key::Down(_) | Key::Tapped, KeyEventKind::Press)
@@ -279,7 +288,7 @@ impl Dictation {
             Spoken::Ended(Ok(text)) => {
                 let ending = match &hearing.key {
                     Key::Done(ending) => ending.clone(),
-                    Key::Down(_) | Key::Tapped => Ending::Writes,
+                    Key::Down(_) | Key::Tapped => hearing.stopped(text.trim()),
                 };
                 if hearing.skills == Skills::Finding && named::marked(&text) {
                     self.stage = Stage::Naming { said: text, ending };
@@ -394,6 +403,15 @@ impl Dictation {
 }
 
 impl Hearing {
+    fn stopped(&self, said: &str) -> Ending {
+        match self.stopping {
+            Stopping::Writes => Ending::Writes,
+            Stopping::Sends => Ending::Sends {
+                showed: written(said, &self.skills).command,
+            },
+        }
+    }
+
     fn finish(&mut self, ending: Ending) {
         self.key = Key::Done(ending);
         self.listening.finish();
@@ -435,14 +453,22 @@ impl Hearing {
                 spinner = Some(start);
             }
         }
-        let keys = match self.key {
-            Key::Down(_) => vec![(Hint::Alt('r'), "Let go to write"), (Hint::Esc, "Cancel")],
-            Key::Tapped => vec![
+        let keys = match (&self.key, self.stopping) {
+            (Key::Down(_), Stopping::Writes) => {
+                vec![(Hint::Alt('r'), "Let go to write"), (Hint::Esc, "Cancel")]
+            }
+            (Key::Down(_), Stopping::Sends) => {
+                vec![(Hint::Alt('r'), "Let go to send"), (Hint::Esc, "Cancel")]
+            }
+            (Key::Tapped, Stopping::Writes) => vec![
                 (Hint::Alt('r'), "Write"),
                 (Hint::Enter, "Write and send"),
                 (Hint::Esc, "Cancel"),
             ],
-            Key::Done(_) => vec![(Hint::Esc, "Cancel")],
+            (Key::Tapped, Stopping::Sends) => {
+                vec![(Hint::Alt('r'), "Send"), (Hint::Esc, "Cancel")]
+            }
+            (Key::Done(_), _) => vec![(Hint::Esc, "Cancel")],
         };
         let heard = match self.model {
             Model::Listening(since) => now.steady.saturating_duration_since(since),
@@ -533,9 +559,18 @@ mod tests {
     }
 
     fn hearing_of(skills: Skills, releases: bool, at: Instant) -> (Dictation, Receiver<()>) {
+        stopping_by(Stopping::Writes, skills, releases, at)
+    }
+
+    fn stopping_by(
+        stopping: Stopping,
+        skills: Skills,
+        releases: bool,
+        at: Instant,
+    ) -> (Dictation, Receiver<()>) {
         let (listening, stop) = Listening::new();
         (
-            Dictation::hearing(NonZeroU64::MIN, listening, skills, releases, at),
+            Dictation::hearing(NonZeroU64::MIN, listening, skills, stopping, releases, at),
             stop,
         )
     }
@@ -672,6 +707,53 @@ mod tests {
     }
 
     #[test]
+    fn a_dictation_that_sends_sends_what_you_said_however_it_stops() {
+        let at = Instant::now();
+        let found = || Skills::Found(Vec::new());
+        let held = at + Duration::from_secs(2);
+        let (mut let_go, _stop) = stopping_by(Stopping::Sends, found(), true, at);
+        let release = alt_r(KeyEventKind::Release);
+        assert_eq!(let_go.key(&release, held), Keyed::Changed);
+        assert_eq!(
+            ended(&mut let_go, "Brief me."),
+            Some(written("Brief me.", true)),
+            "letting go of a held key sends"
+        );
+        let (mut tapped, stop) = stopping_by(Stopping::Sends, found(), false, at);
+        assert_eq!(
+            tapped.key(&alt_r(KeyEventKind::Press), held),
+            Keyed::Changed
+        );
+        assert_eq!(stop.try_recv(), Ok(()));
+        assert_eq!(
+            ended(&mut tapped, "And the elo one?"),
+            Some(written("And the elo one?", true)),
+            "the key down again sends"
+        );
+        let (mut heard_out, _stop) = stopping_by(Stopping::Sends, found(), false, at);
+        assert_eq!(
+            ended(&mut heard_out, "What is next?"),
+            Some(written("What is next?", true)),
+            "what ends before the key sends too"
+        );
+        let (mut cancelled, _stop) = stopping_by(Stopping::Sends, found(), true, at);
+        let esc = pressed(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(cancelled.key(&esc, at), Keyed::Close);
+    }
+
+    #[test]
+    fn a_dictation_that_sends_says_so_on_its_keys() {
+        let at = Instant::now();
+        let (dictation, _stop) = stopping_by(Stopping::Sends, Skills::Found(Vec::new()), true, at);
+        let drawn = shown(&dictation, 60, 10, at).join("\n");
+        assert!(drawn.contains("Let go to send"), "{drawn}");
+        let (dictation, _stop) = stopping_by(Stopping::Sends, Skills::Found(Vec::new()), false, at);
+        let drawn = shown(&dictation, 60, 10, at).join("\n");
+        assert!(drawn.contains("Send"), "{drawn}");
+        assert!(!drawn.contains("Write"), "{drawn}");
+    }
+
+    #[test]
     fn esc_and_ctrl_c_give_the_dictation_up() {
         let at = Instant::now();
         for key in [KeyCode::Esc, KeyCode::Char('c')] {
@@ -779,11 +861,11 @@ mod tests {
                 Z,
                 Z,
                 Z,
-                "┌─ Dictate ─────────────────────────────────── ● 1:04 ▁▅█ ─┐",
+                "╭─ Dictate ─────────────────────────────────── ● 1:04 ▁▅█ ─╮",
                 "│ Open a new tab in the lune session and run the tests     │",
                 "│                                                          │",
                 "│ <Alt r> - Let go to write, <ESC> - Cancel                │",
-                "└──────────────────────────────────────────────────────────┘",
+                "╰──────────────────────────────────────────────────────────╯",
                 Z,
             ]
         );
@@ -938,7 +1020,7 @@ mod tests {
             [
                 Z,
                 Z,
-                "┌─ Dictate ────────────────────────────────────────── 25% ─┐",
+                "╭─ Dictate ────────────────────────────────────────── 25% ─╮",
                 "│ lune fetches its speech model, once: 182 of 731 MB, from │",
                 "│ Hugging Face. It goes on with this box closed. Dictate   │",
                 "│ once it is in.                                           │",
@@ -946,7 +1028,7 @@ mod tests {
                 "│ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ │",
                 "│                                                          │",
                 "│ <any key> - Close                                        │",
-                "└──────────────────────────────────────────────────────────┘",
+                "╰──────────────────────────────────────────────────────────╯",
                 Z,
             ]
         );

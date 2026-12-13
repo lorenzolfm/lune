@@ -71,7 +71,7 @@ impl PressedKey {
 
 pub const NORMAL: Chord = (KeyCode::Esc, KeyModifiers::NONE);
 
-pub const LOCK: Chord = (KeyCode::Char('g'), KeyModifiers::CONTROL);
+pub const LOCK: Chord = (KeyCode::Char('l'), KeyModifiers::ALT);
 
 pub const LEADER: Chord = (KeyCode::Char(' '), KeyModifiers::NONE);
 
@@ -121,11 +121,13 @@ pub enum Domain {
     Ship,
     Review,
     Ask,
+    Talk,
     Issue,
     Agent,
     Brief,
     Machine,
     Forward,
+    Update,
     Git,
     Voice,
     Layout,
@@ -149,18 +151,20 @@ pub struct DirectLeaf {
 }
 
 impl Domain {
-    pub const ALL: [Domain; 16] = [
+    pub const ALL: [Domain; 18] = [
         Domain::Terminal,
         Domain::Worktree,
         Domain::Project,
         Domain::Ship,
         Domain::Review,
         Domain::Ask,
+        Domain::Talk,
         Domain::Issue,
         Domain::Agent,
         Domain::Brief,
         Domain::Machine,
         Domain::Forward,
+        Domain::Update,
         Domain::Git,
         Domain::Voice,
         Domain::Layout,
@@ -171,6 +175,7 @@ impl Domain {
     #[must_use]
     pub const fn key(self) -> char {
         match self {
+            Domain::Talk => 'k',
             Domain::Terminal => 't',
             Domain::Worktree => 'w',
             Domain::Project => 'p',
@@ -182,6 +187,7 @@ impl Domain {
             Domain::Brief => 'b',
             Domain::Machine => 'm',
             Domain::Forward => 'f',
+            Domain::Update => 'u',
             Domain::Git => 'g',
             Domain::Voice => 'v',
             Domain::Layout => 'l',
@@ -193,6 +199,7 @@ impl Domain {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Domain::Talk => "Talk",
             Domain::Terminal => "Terminal",
             Domain::Worktree => "Worktree",
             Domain::Project => "Project",
@@ -204,6 +211,7 @@ impl Domain {
             Domain::Brief => "Brief",
             Domain::Machine => "Machine",
             Domain::Forward => "Forward",
+            Domain::Update => "Update",
             Domain::Git => "Git",
             Domain::Voice => "Voice",
             Domain::Layout => "Layout",
@@ -223,11 +231,16 @@ impl Domain {
                 action: Action::Forward,
                 summary: "forward remote ports",
             },
+            Domain::Update => DomainKind::Leaf {
+                action: Action::Update,
+                summary: "update what runs an older build",
+            },
             Domain::Quit => DomainKind::Leaf {
                 action: Action::Quit,
                 summary: "quit / detach lune",
             },
-            Domain::Terminal
+            Domain::Talk
+            | Domain::Terminal
             | Domain::Worktree
             | Domain::Project
             | Domain::Ship
@@ -378,6 +391,7 @@ actions! {
     ReviewEditFinding,
     ReviewPickFinding,
     ReviewActOnFindings,
+    ReviewFileFollowUp,
     PostReviewComments,
     UnwatchReview,
     Ask,
@@ -398,6 +412,7 @@ actions! {
     NewMachine,
     ForgetMachine,
     Forward,
+    Update,
     Rebase,
     OpenPull,
     YankPull,
@@ -413,6 +428,12 @@ actions! {
     Grow,
     Shrink,
     Dashboard,
+    WorkSection,
+    FlowsSection,
+    ReviewsSection,
+    TalkOpen,
+    TalkNew,
+    TalkSpeaks,
     Quit,
     Search,
     NeedsYou,
@@ -851,6 +872,12 @@ impl Action {
                 "Act on picked",
                 &["fix", "post", "run", "findings"],
             ),
+            Action::ReviewFileFollowUp => sub(
+                Domain::Review,
+                'i',
+                "File follow-up issue",
+                &["github", "finding", "bug", "track"],
+            ),
             Action::PostReviewComments => sub(
                 Domain::Review,
                 'c',
@@ -957,6 +984,13 @@ impl Action {
                 "Forward",
                 &["port", "ports", "tunnel", "localhost", "open"],
             ),
+            Action::Update => leaf(
+                Domain::Update,
+                "Update",
+                &[
+                    "upgrade", "build", "version", "restart", "luned", "mux", "install",
+                ],
+            ),
             Action::Rebase => sub(
                 Domain::Git,
                 'r',
@@ -1019,6 +1053,55 @@ impl Action {
                 &[
                     "work", "hardware", "tokens", "usage", "cost", "cpu", "memory", "machines",
                     "overview",
+                ],
+            ),
+            Action::WorkSection => sub(
+                Domain::Layout,
+                'w',
+                "Work section",
+                &["sidebar", "tab", "projects", "worktrees", "tree"],
+            ),
+            Action::FlowsSection => sub(
+                Domain::Layout,
+                'f',
+                "Flows section",
+                &["sidebar", "tab", "running", "paused", "ship", "tackle"],
+            ),
+            Action::ReviewsSection => sub(
+                Domain::Layout,
+                'r',
+                "Reviews section",
+                &[
+                    "sidebar", "tab", "findings", "post", "ack", "pull", "requests",
+                ],
+            ),
+            Action::TalkOpen => sub(
+                Domain::Talk,
+                'o',
+                "Open",
+                &[
+                    "talk",
+                    "brief",
+                    "chat",
+                    "conversation",
+                    "lune",
+                    "orders",
+                    "news",
+                    "since",
+                ],
+            ),
+            Action::TalkNew => sub(
+                Domain::Talk,
+                'n',
+                "New",
+                &["talk", "fresh", "session", "restart", "summary", "chat"],
+            ),
+            Action::TalkSpeaks => sub(
+                Domain::Talk,
+                's',
+                "Speak answers",
+                &[
+                    "talk", "voice", "read", "aloud", "spoken", "say", "toggle", "quiet",
                 ],
             ),
             Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
@@ -1481,12 +1564,13 @@ mod tests {
     }
 
     #[test]
-    fn sixteen_domain_commands_have_exact_root_keys() {
+    fn eighteen_domain_commands_have_exact_root_keys() {
         let keys: Vec<char> = Domain::ALL.into_iter().map(Domain::key).collect();
         assert_eq!(
             keys,
             [
-                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'b', 'm', 'f', 'g', 'v', 'l', 'n', 'q'
+                't', 'w', 'p', 's', 'r', 'a', 'k', 'i', 'c', 'b', 'm', 'f', 'u', 'g', 'v', 'l',
+                'n', 'q'
             ]
         );
     }

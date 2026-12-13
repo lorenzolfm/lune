@@ -5,6 +5,7 @@ use std::io;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::process::ChildStdout;
+use std::time::Duration;
 
 use lune_protocol::program_resume::{ProcessArgv, ProcessPlacement, is_shell_ancestor};
 use rustix::io::Errno;
@@ -28,9 +29,44 @@ compile_error!("luned reads processes on Linux and macOS, and on nothing else ye
 #[cfg(target_os = "macos")]
 pub use os::{ActiveState, ProcessState, ProcessStateError, StartTime, state};
 pub use os::{
-    Domain, ListeningSocket, children, cwd, environ, listening_tcp_by_pid, meta, open_files,
-    parent, process_comm, same_root, signalled, start, started,
+    Domain, ListeningSocket, children, cpu_spent, cwd, environ, listening_tcp_by_pid, meta,
+    open_files, parent, process_comm, same_root, signalled, start, started,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuSpent {
+    pub own: Duration,
+    pub reaped: Duration,
+}
+
+pub const TREE_PROCESSES_MAX: usize = 1024;
+
+const _: () = assert!(TREE_PROCESSES_MAX > 0);
+
+#[must_use]
+pub fn cpu_spent_below(root: AgentPid) -> Duration {
+    let mut spent = cpu_spent(root).map_or(Duration::ZERO, |root| root.reaped);
+    let mut seen = vec![root];
+    let mut next = 0;
+    while next < seen.len() {
+        let parent = seen[next];
+        next += 1;
+        for child in children(parent) {
+            if seen.len() == TREE_PROCESSES_MAX {
+                break;
+            }
+            if seen.contains(&child) {
+                continue;
+            }
+            seen.push(child);
+            if let Some(child_spent) = cpu_spent(child) {
+                spent = spent.saturating_add(child_spent.own.saturating_add(child_spent.reaped));
+            }
+        }
+    }
+    assert!(seen.len() <= TREE_PROCESSES_MAX);
+    spent
+}
 
 pub const OPEN_FILES_MAX: usize = 4096;
 

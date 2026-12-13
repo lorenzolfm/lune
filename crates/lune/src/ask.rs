@@ -1602,11 +1602,11 @@ mod tests {
         assert_eq!(
             shown(&mut ask, 50, 7)[1..6],
             [
-                "┌─ Ask ────────────────────────────── lune/main ─┐",
+                "╭─ Ask ────────────────────────────── lune/main ─╮",
                 "│ › close bipa and elo_                          │",
                 "│                                                │",
                 "│ <ENTER> Send  <Alt r> Dictate  <ESC> Close     │",
-                "└────────────────────────────────────────────────┘",
+                "╰────────────────────────────────────────────────╯",
             ]
         );
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Send);
@@ -1642,7 +1642,7 @@ mod tests {
         ask.paste("y");
         assert_eq!(ask.typed, "");
         let mut asked = [
-            "┌─ Ask ────────────────────────────── lune/main ─┐",
+            "╭─ Ask ────────────────────────────── lune/main ─╮",
             "│ › close bipa and elo                           │",
             "│   $ lune close bipa elo                        │",
             "│   $ touch elo                                  │",
@@ -1658,7 +1658,7 @@ mod tests {
                 "│ ⠋ Asking sonnet…                               │",
                 "│                                                │",
                 "│ <ESC> - Close                                  │",
-                "└────────────────────────────────────────────────┘",
+                "╰────────────────────────────────────────────────╯",
             ]
         );
         assert!(ask.turning());
@@ -1746,7 +1746,7 @@ mod tests {
         assert_eq!(
             shown(&mut ask, 40, 9),
             [
-                "┌─ Ask ──────────────────── lune/main ─┐",
+                "╭─ Ask ──────────────────── lune/main ─╮",
                 "│ …                                    │",
                 "│   $ lune open tab 6                  │",
                 "│ Opened six tabs.                     │",
@@ -1754,7 +1754,7 @@ mod tests {
                 "│ › _                                  │",
                 "│                                      │",
                 "│ <ENTER>/<Alt r>/<ESC>                │",
-                "└──────────────────────────────────────┘",
+                "╰──────────────────────────────────────╯",
             ]
         );
     }
@@ -1776,7 +1776,7 @@ mod tests {
             "{}",
             general_highlighted(&view)
         );
-        assert_eq!(top(&mut view), "┌─ Ask ──────────────────── lune/main ─┐");
+        assert_eq!(top(&mut view), "╭─ Ask ──────────────────── lune/main ─╮");
         let session = Ask::new(AskId::of(2), &project_on(Machine::Local), Path::new("/w"));
         assert_eq!(session.works, Works::Here(PathBuf::from("/w")));
         let session_row = "is project lune: \"this\"";
@@ -1800,12 +1800,12 @@ mod tests {
             "{}",
             general_highlighted(&view)
         );
-        assert_eq!(top(&mut view), "┌─ Ask ─────────── lune/main on nixos ─┐");
+        assert_eq!(top(&mut view), "╭─ Ask ─────────── lune/main on nixos ─╮");
         let mut session = Ask::new(AskId::of(4), &project_on(nixos()), Path::new("/w"));
         assert_eq!(session.works, there(None));
         assert_eq!(
             top(&mut session),
-            "┌─ Ask ─────────────────── ~ on nixos ─┐"
+            "╭─ Ask ─────────────────── ~ on nixos ─╮"
         );
         let header = Ask::new(
             AskId::of(5),

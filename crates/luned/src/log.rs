@@ -110,29 +110,22 @@ pub fn panicked(panic: &PanicHookInfo<'_>) {
 }
 
 struct Log {
-    path: PathBuf,
+    file: Rotated,
     who: String,
-    unmoved: AtomicBool,
 }
 
 impl Log {
     fn open(path: PathBuf, process: Process) -> io::Result<Log> {
-        if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        opened(&path)?;
+        let file = Rotated::open(path, MAX)?;
         let who = format!("{}[{}]", process.name(), std::process::id());
-        Ok(Log {
-            path,
-            who,
-            unmoved: AtomicBool::new(false),
-        })
+        Ok(Log { file, who })
     }
 
     fn write(&self, what: &str, now: SystemTime) -> io::Result<()> {
-        let mut file = opened(&self.path)?;
-        if file.metadata()?.len() >= MAX {
-            file = self.moved(file, now);
+        let (mut file, unmoved) = self.file.appended()?;
+        if let Some(error) = unmoved {
+            let why = format!("{NAME} does not move to {NAME}.1: {error}");
+            let _ = file.write_all(self.line(&why, now).as_bytes());
         }
         file.write_all(self.line(what, now).as_bytes())
     }
@@ -140,30 +133,58 @@ impl Log {
     fn line(&self, what: &str, now: SystemTime) -> String {
         format!("{} {} {}\n", utc(now), self.who, said(what))
     }
+}
 
-    fn moved(&self, full: File, now: SystemTime) -> File {
+pub(crate) struct Rotated {
+    path: PathBuf,
+    max: u64,
+    unmoved: AtomicBool,
+}
+
+impl Rotated {
+    pub(crate) fn open(path: PathBuf, max: u64) -> io::Result<Rotated> {
+        assert!(max > 0);
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        opened(&path)?;
+        Ok(Rotated {
+            path,
+            max,
+            unmoved: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn appended(&self) -> io::Result<(File, Option<io::Error>)> {
+        let file = opened(&self.path)?;
+        if file.metadata()?.len() < self.max {
+            return Ok((file, None));
+        }
+        Ok(self.moved(file))
+    }
+
+    fn moved(&self, full: File) -> (File, Option<io::Error>) {
         match full.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return full,
-            Err(TryLockError::Error(error)) => return self.unmoved(full, &error, now),
+            Err(TryLockError::WouldBlock) => return (full, None),
+            Err(TryLockError::Error(error)) => return self.unmoved(full, error),
         }
         let named = same_file(&full, &self.path).unwrap_or(false);
         if named && let Err(error) = fs::rename(&self.path, before(&self.path)) {
-            return self.unmoved(full, &error, now);
+            return self.unmoved(full, error);
         }
-        opened(&self.path).unwrap_or(full)
+        (opened(&self.path).unwrap_or(full), None)
     }
 
-    fn unmoved(&self, mut full: File, error: &io::Error, now: SystemTime) -> File {
-        if !self.unmoved.swap(true, Ordering::Relaxed) {
-            let why = format!("{NAME} does not move to {NAME}.1: {error}");
-            let _ = full.write_all(self.line(&why, now).as_bytes());
+    fn unmoved(&self, full: File, error: io::Error) -> (File, Option<io::Error>) {
+        if self.unmoved.swap(true, Ordering::Relaxed) {
+            return (full, None);
         }
-        full
+        (full, Some(error))
     }
 }
 
-fn opened(path: &Path) -> io::Result<File> {
+pub(crate) fn opened(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -171,7 +192,7 @@ fn opened(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     let open = file.metadata()?;
     match fs::metadata(path) {
         Ok(named) => Ok(open.dev() == named.dev() && open.ino() == named.ino()),
@@ -180,7 +201,7 @@ fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     }
 }
 
-fn before(path: &Path) -> PathBuf {
+pub(crate) fn before(path: &Path) -> PathBuf {
     let mut before = path.as_os_str().to_owned();
     before.push(".1");
     PathBuf::from(before)

@@ -7,6 +7,7 @@ use lune_waits::eventually;
 use serde_json::json;
 
 use crate::host::{Host, LUNE, script};
+use crate::journal::journal;
 use crate::own::Owned;
 use crate::worktree::{cloned_as_wt, git};
 
@@ -1317,6 +1318,34 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
         status.contains("status: reviewed").then_some(status)
     });
+    let kinds = ["flow_paused", "flow_resumed", "flow_done"].map(|kind| ["--kind", kind]);
+    let done = eventually("the review is journaled as done", || {
+        let events = journal(owned.host.vars(), kinds.as_flattened());
+        events
+            .iter()
+            .any(|event| event["kind"] == "flow_done")
+            .then_some(events)
+    });
+    let told: Vec<(&str, &str, &str)> = done
+        .iter()
+        .map(|event| {
+            (
+                event["kind"].as_str().unwrap(),
+                event["flow"].as_str().unwrap(),
+                event["pr"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let pr = "https://github.com/acme/widget/pull/42";
+    assert_eq!(
+        told,
+        [
+            ("flow_paused", "review", pr),
+            ("flow_resumed", "review", pr),
+            ("flow_done", "review", pr)
+        ]
+    );
+    assert_eq!(done[2]["detail"], "Findings ready", "{done:?}");
 }
 
 #[test]
@@ -1682,9 +1711,20 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     said(&lune(&owned.host, &def, &["flow", "abort"]));
 
     let log = fs::read_to_string(&calls).unwrap();
+    let nudge = "Your run ended without an open pull request.";
+    let one_nudged = log
+        .lines()
+        .filter(|line| line.contains("ship-one") && line.contains(nudge))
+        .count();
+    assert_eq!(
+        one_nudged, 1,
+        "ship-one resumes its session once before pausing for no PR:\n{log}"
+    );
     let one_review = log
         .lines()
-        .find(|line| line.contains("ship-one") && !line.contains("implement one"))
+        .find(|line| {
+            line.contains("ship-one") && !line.contains("implement one") && !line.contains(nudge)
+        })
         .unwrap_or_else(|| panic!("missing review call for ship-one:\n{log}"));
     assert!(one_review.contains("tigerstyle"), "{one_review}");
     assert!(
@@ -2273,4 +2313,97 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     let gh_calls = fs::read_to_string(&gh_log).unwrap();
     assert!(!gh_calls.contains("POST"), "{gh_calls}");
     assert!(!gh_calls.contains("pr review"), "{gh_calls}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn followup_finding_files_issue_via_fake_gh_records_url_and_blocks_duplicate() {
+    let host = Host::new();
+    let _running = crate::host::start(host.vars()).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let pr =
+        lune_protocol::github::GitHubPullPage::parse("https://github.com/o/n/pull/42").unwrap();
+    let head = lune_domain::flows::GitOid::parse(&"e".repeat(40)).unwrap();
+    let review_dir =
+        lune_domain::reviews::review_dir(&host.home.path().join(".local/state/lune"), &pr, &head)
+            .unwrap();
+    let report = lune_domain::reviews::ReviewReport::parse(&format!(
+        r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Adds retry backoff","findings":[
+            {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+            {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","start_line":10,"line":14,"side":"RIGHT","summary":"Add retry jitter","body":"Use bounded jitter between retry attempts."}}
+        ]}}"#
+    ))
+    .unwrap();
+    luned::flows::review_store::save_review_dir(&review_dir, &report, Some("Adds retry backoff"))
+        .unwrap();
+
+    let f2 = lune_domain::reviews::FindingId::parse("f2").unwrap();
+    let finding = report.finding(&f2).unwrap();
+    let body = lune_domain::reviews::format_followup_issue_body(&pr, &head, finding);
+    assert_eq!(host.gh.created(), None);
+
+    let folder = crate::host::folder_in(host.runtime.path()).unwrap();
+    let mut daemon = luned::connect(&folder, crate::host::PATIENT).await.unwrap();
+    let created = daemon
+        .create_issue(luned::api::CreateIssueRequest {
+            on: None,
+            dir: repo.path().display().to_string(),
+            repository: pr.repository().to_string(),
+            title: finding.summary().as_str().to_owned(),
+            body: body.clone(),
+            label: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap()
+        .unwrap();
+    let filed = luned::issues::Filed::of(created).unwrap();
+    let issue_url = filed.link().url();
+    assert_eq!(issue_url, "https://github.com/o/n/issues/360");
+
+    let gh_created = host
+        .gh
+        .created()
+        .expect("fake gh recorded issue create")
+        .join("\n");
+    assert!(
+        gh_created
+            .contains("issue create --title Add retry jitter --body-file - --repo github.com/o/n"),
+        "unexpected gh invocation: {gh_created}"
+    );
+    assert!(
+        gh_created.contains("Use bounded jitter between retry attempts."),
+        "{gh_created}"
+    );
+    assert!(gh_created.contains("src/client.rs:10-14"), "{gh_created}");
+    assert!(gh_created.contains(pr.url()), "{gh_created}");
+
+    let link = lune_domain::reviews::IssueLink::parse(&issue_url).unwrap();
+    let updated =
+        luned::flows::review_store::record_finding_issue(&review_dir, &head, &f2, link.clone())
+            .unwrap();
+    assert_eq!(updated.finding(&f2).unwrap().issue_url(), Some(&link));
+
+    let reloaded = lune_domain::reviews::ReviewReport::parse(
+        &fs::read_to_string(review_dir.join("review.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reloaded.finding(&f2).unwrap().issue_url(), Some(&link));
+
+    let markdown = fs::read_to_string(review_dir.join("findings.md")).unwrap();
+    assert!(markdown.contains("[filed: #360]"), "{markdown}");
+    assert!(markdown.contains(&issue_url), "{markdown}");
+
+    assert!(
+        luned::flows::review_store::record_finding_issue(
+            &review_dir,
+            &head,
+            &f2,
+            lune_domain::reviews::IssueLink::parse("https://github.com/o/n/issues/361").unwrap(),
+        )
+        .is_err(),
+        "already-filed finding cannot be filed a second time"
+    );
 }

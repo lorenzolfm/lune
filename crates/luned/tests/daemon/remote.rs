@@ -19,11 +19,12 @@ use luned::api::projects::Held;
 use luned::api::remote::unreached::{self, Stopped};
 use luned::api::remote::{self, Reached};
 use luned::api::{
-    self, AskRequest, AskReviewRequest, ClientWaiter, CloneRepositoryRequest, CreateIssueRequest,
-    DaemonStanding, DraftIssueRequest, FileIssueRequest, HardwareRequest, IssueRepositoriesRequest,
-    IssueRepository, KeepChecksRequest, KeepImageRequest, ListContentsRequest,
-    ListGithubRepositoriesRequest, ListRepositoriesRequest, ListSkillsRequest, On, PasteRequest,
-    PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest, WatchLocalChangesRequest,
+    self, AskRequest, AskReviewRequest, BuildsRequest, ClientWaiter, CloneRepositoryRequest,
+    CreateIssueRequest, DaemonStanding, DraftIssueRequest, FileIssueRequest, HardwareRequest,
+    IssueRepositoriesRequest, IssueRepository, KeepChecksRequest, KeepImageRequest,
+    ListContentsRequest, ListGithubRepositoriesRequest, ListRepositoriesRequest, ListSkillsRequest,
+    On, PasteRequest, PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest,
+    WatchLocalChangesRequest,
 };
 use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
@@ -38,7 +39,7 @@ use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
 
-use crate::demand::{Detached, bridged_stand_in, stop};
+use crate::demand::{Detached, ahead, bridged_stand_in, compatible, stop};
 use crate::host::{
     Host, LUNE, LUNED, PATIENT, Slot, Vars, answered, folder_in, script, shared_script, start,
     start_as,
@@ -350,17 +351,17 @@ fn a_hosts_file_line_that_names_this_machine_says_so_and_runs_no_ssh() {
 }
 
 #[test]
-fn a_machine_whose_luned_is_another_build_is_unreached_and_says_both() {
+fn a_machine_whose_luned_is_of_a_newer_protocol_is_unreached_and_says_both() {
     let here = Host::new();
     let built = release::built().map_or(1, |built| built + 1);
     let other = release::spelled(release::VERSION, Some(built));
-    FakeSsh::new(here.bin()).reaches_a_stand_in("far", &other);
+    FakeSsh::new(here.bin()).reaches_a_stand_in("far", &ahead(&other));
     hosts(&here, "far\n");
     let _here = start(here.vars()).unwrap();
     let unreached = unreached(&here, "far");
     assert_eq!(
         unreached.stopped,
-        Some(Stopped::Unmatched(())),
+        Some(Stopped::Incompatible(())),
         "{}",
         unreached.why
     );
@@ -368,11 +369,22 @@ fn a_machine_whose_luned_is_another_build_is_unreached_and_says_both() {
     assert!(why.starts_with(&format!("luned {other} (pid ")), "{why}");
     assert!(
         why.ends_with(&format!(
-            "is another build than this one, {}",
-            release::said()
+            "can't talk with this {}: update this luned",
+            release::own_named("luned")
         )),
         "{why}"
     );
+}
+
+#[test]
+fn a_machine_whose_luned_is_another_build_at_a_compatible_level_is_reached() {
+    let here = Host::new();
+    let built = release::built().map_or(1, |built| built + 1);
+    let other = release::spelled(release::VERSION, Some(built));
+    FakeSsh::new(here.bin()).reaches_a_stand_in("far", &compatible(&other));
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
 }
 
 #[test]
@@ -565,7 +577,7 @@ fn a_question_while_a_machine_is_reached_again_is_asked_of_no_other_build() {
     let unreached = unreached(&here, "far");
     assert_eq!(
         unreached.stopped,
-        Some(Stopped::Unmatched(())),
+        Some(Stopped::Incompatible(())),
         "{}",
         unreached.why
     );
@@ -2187,6 +2199,52 @@ fn another_machine_s_hardware_in_use_is_read_there() {
     });
 }
 
+#[test]
+fn the_builds_that_run_and_those_installed_are_named_here_and_on_another_machine() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    for (host, build) in [(&here, "0.0.1+1"), (&far, "0.0.2+2")] {
+        for name in ["luned", "lune-mux"] {
+            let says = format!("echo '{name} {build}'\n");
+            shared_script(&host.bin().join(name), &says);
+        }
+    }
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        let on = |destination: &str| {
+            Some(On {
+                destination: destination.to_owned(),
+            })
+        };
+        for (on, build) in [(None, "0.0.1+1"), (on("far"), "0.0.2+2")] {
+            let said = daemon.builds(BuildsRequest { on }).await.unwrap();
+            let said = said.into_inner();
+            let luned = said.luned.unwrap();
+            assert_eq!(luned.running.as_deref(), Some(release::said()));
+            assert!(luned.pid.is_some());
+            let installed = |program: Option<api::builds_response::Program>| {
+                program.and_then(|it| it.installed).map(|it| it.build)
+            };
+            assert_eq!(installed(Some(luned)).as_deref(), Some(build));
+            assert_eq!(installed(said.lune_mux).as_deref(), Some(build));
+        }
+        let nowhere = BuildsRequest { on: on("nowhere") };
+        let nowhere = daemon.builds(nowhere).await.unwrap_err();
+        assert_eq!(nowhere.code(), Code::Unavailable, "{nowhere:?}");
+    });
+}
+
 fn png(size: usize) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
     bytes.extend((bytes.len()..size).map(|at| (at % 251) as u8));
@@ -2544,6 +2602,8 @@ fn a_link_pasted_on_another_machine_s_row_is_found_and_made_there() {
 
 #[test]
 fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() {
+    const LOOKING: &str = "looking for a clone of o/n";
+    const ASKING: &str = "asking GitHub what #7 is";
     let here = Host::new();
     let far = Host::new();
     FakeSsh::new(here.bin()).reaches("far", far.vars());
@@ -2554,6 +2614,15 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
     hosts(&here, "far\n");
     let _here = start(here.vars()).unwrap();
     reached(&here, "far", |_| true);
+    let unlooked = scratch.join("unlooked");
+    fs::write(&unlooked, "").unwrap();
+    let main = clone.join("main").display().to_string();
+    let zoxide = format!(
+        "while [ -f '{}' ]; do sleep 0.05; done\necho '{main}'\n",
+        unlooked.display()
+    );
+    script(&far.bin().join("zoxide"), &zoxide);
+    far.gh.hang_issue(7);
 
     let folder = folder_in(here.runtime.path()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2561,16 +2630,26 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
         .build()
         .unwrap();
     let mut told: Vec<Progress> = Vec::new();
+    let mut unasked = true;
+    let mut heard = |now: Progress| {
+        let says = |said: &str| now.now().iter().any(|it| it.as_str() == said);
+        if says(LOOKING) && unlooked.exists() {
+            fs::remove_file(&unlooked).unwrap();
+        }
+        if says(ASKING) && unasked {
+            unasked = false;
+            far.gh.answer_issue(7);
+        }
+        told.push(now);
+    };
     let ready = runtime.block_on(async {
         let luned::Reached::Matched(daemon) = luned::reach(&folder).await.unwrap() else {
             panic!("the own build did not match");
         };
         let issue = Link::parse("https://github.com/o/n/issues/7").unwrap();
         let pasted = Pasted::new(Work::Link(issue), Vec::new());
-        let far = Some(&"far".parse().unwrap());
-        pasted
-            .ready_through(&daemon, far, PATIENT, |now| told.push(now))
-            .await
+        let on = Some(&"far".parse().unwrap());
+        pasted.ready_through(&daemon, on, PATIENT, &mut heard).await
     });
     let ready = ready.unwrap();
     assert_eq!(ready.at, At::Unopened);
@@ -2579,15 +2658,22 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
         told.iter()
             .position(|it| it.now().iter().any(|it| it.as_str() == said))
     };
-    let looking = begun("looking for a clone of o/n").expect("it looked for the clone");
-    let asking = begun("asking GitHub what #7 is").expect("it asked GitHub");
-    let making = begun("making the worktree").expect("it made the worktree");
-    assert!(looking < asking && asking < making, "{told:?}");
-    let branched = told
-        .iter()
-        .flat_map(Progress::now)
-        .any(|said| said.starts_with("making the branch issue-7 from "));
-    assert!(branched, "{told:?}");
+    let looking = begun(LOOKING).expect("it looked for the clone");
+    let asking = begun(ASKING).expect("it asked GitHub");
+    assert!(looking < asking, "{told:?}");
+    let branching = told.iter().position(|it| {
+        it.now()
+            .iter()
+            .any(|said| said.starts_with("making the branch issue-7 from "))
+    });
+    let later: Vec<usize> = [branching, begun("making the worktree")]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        later.iter().all(|at| asking < *at) && later.is_sorted(),
+        "{told:?}"
+    );
     assert_eq!(
         told.last(),
         Some(&Progress::default()),

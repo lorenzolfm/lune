@@ -22,6 +22,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError};
 use tokio::time::{Instant, timeout_at};
 use tokio_stream::Stream;
+use tonic::codegen::http;
 use tonic::transport::{Channel, Endpoint, Error, Uri};
 use tonic::{IntoStreamingRequest, Response, Status, Streaming};
 use tower::{BoxError, Service, service_fn};
@@ -213,7 +214,7 @@ impl RoundTrip {
 
 const SAID_MAX: u64 = 4096;
 
-pub type Daemon = DaemonClient<Within<Channel>>;
+pub type Daemon = DaemonClient<Older<Within<Channel>>>;
 
 #[derive(Debug, Default)]
 struct GoneInner {
@@ -277,17 +278,22 @@ impl Drop for MarkOnDrop {
     }
 }
 
-fn daemon(channel: Channel, gone: Option<Gone>, answer: Answer) -> Daemon {
+const HERE: &str = "luned on this machine";
+
+const THERE: &str = "luned";
+
+fn daemon(channel: Channel, gone: Option<Gone>, answer: Answer, peer: &'static str) -> Daemon {
     let within = match gone {
         Some(gone) => Within::watched(channel, answer.0, timed_out, gone),
         None => Within::new(channel, answer.0, timed_out),
     };
-    DaemonClient::new(within).max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX)
+    DaemonClient::new(Older::new(within, peer))
+        .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX)
 }
 
 #[cfg(test)]
 pub(crate) fn unwatched(channel: Channel, answer: Answer) -> Daemon {
-    daemon(channel, None, answer)
+    daemon(channel, None, answer, HERE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,7 +589,7 @@ impl Shared {
     }
 
     fn daemon(&self, answer: Answer) -> Daemon {
-        daemon(self.channel.clone(), Some(self.gone.clone()), answer)
+        daemon(self.channel.clone(), Some(self.gone.clone()), answer, HERE)
     }
 
     async fn ask_unary<T, F>(
@@ -812,6 +818,41 @@ impl Shared {
     ) -> Result<api::HardwareResponse, Unasked> {
         self.ask_unary(answer, |mut daemon| async move {
             daemon.hardware(request).await
+        })
+        .await
+    }
+
+    pub async fn builds(
+        &self,
+        answer: Answer,
+        request: api::BuildsRequest,
+    ) -> Result<api::BuildsResponse, Unasked> {
+        self.ask_unary(
+            answer,
+            |mut daemon| async move { daemon.builds(request).await },
+        )
+        .await
+    }
+
+    pub async fn journal(
+        &self,
+        answer: Answer,
+        request: api::JournalRequest,
+    ) -> Result<api::JournalResponse, Unasked> {
+        self.ask_unary(
+            answer,
+            |mut daemon| async move { daemon.journal(request).await },
+        )
+        .await
+    }
+
+    pub async fn update_mux(
+        &self,
+        answer: Answer,
+        request: api::UpdateMuxRequest,
+    ) -> Result<api::UpdateMuxResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.update_mux(request).await
         })
         .await
     }
@@ -1288,49 +1329,42 @@ impl fmt::Display for PeerPid {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unmatched {
-    other: release::Other,
+pub struct Incompatible {
+    build: release::Incompatible,
     pid: Option<PeerPid>,
 }
 
-impl Unmatched {
+impl Incompatible {
     #[must_use]
-    pub fn of(other: release::Other, pid: Option<PeerPid>) -> Unmatched {
-        Unmatched { other, pid }
+    pub fn of(build: release::Incompatible, pid: Option<PeerPid>) -> Incompatible {
+        Incompatible { build, pid }
     }
 
     #[must_use]
-    pub fn other(&self) -> &release::Other {
-        &self.other
+    pub fn build(&self) -> &release::Incompatible {
+        &self.build
     }
 
     #[must_use]
     pub fn pid(&self) -> Option<PeerPid> {
         self.pid
     }
+
+    #[must_use]
+    pub fn said(&self) -> String {
+        self.build.said("luned", self.pid, "lune")
+    }
 }
 
-impl fmt::Display for Unmatched {
+impl fmt::Display for Incompatible {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let pid = self.pid.map_or_default(|pid| format!(" (pid {pid})"));
-        let (daemon, own) = (format!("luned {}{pid}", self.other), release::said());
-        if self.other.is_newer() {
-            write!(
-                f,
-                "{daemon} is newer than this lune, {own}: run a lune of its build"
-            )
-        } else {
-            write!(
-                f,
-                "{daemon} is another build than this lune, {own}: open lune to have it replaced"
-            )
-        }
+        write!(f, "{}: {}", self.said(), self.build.update("luned", "lune"))
     }
 }
 
 pub enum Reached {
     Matched(Shared),
-    Unmatched(Unmatched),
+    Incompatible(Incompatible),
 }
 
 #[derive(Debug)]
@@ -1494,7 +1528,7 @@ enum Connected {
         gone: Gone,
         id: SocketId,
     },
-    Unmatched(Unmatched),
+    Incompatible(Incompatible),
     Changed,
 }
 
@@ -1532,7 +1566,9 @@ pub async fn reach(folder: &Folder) -> Result<Reached, Unreached> {
                     return Ok(Reached::Matched(shared));
                 }
             }
-            Connected::Unmatched(unmatched) => return Ok(Reached::Unmatched(unmatched)),
+            Connected::Incompatible(incompatible) => {
+                return Ok(Reached::Incompatible(incompatible));
+            }
             Connected::Changed => {}
         }
     }
@@ -1550,20 +1586,20 @@ async fn connect_matched(socket: PathBuf, verify: Answer) -> Result<Connected, U
         !wait.is_zero(),
         "build verification waits some time for its answer"
     );
-    let mut verified = daemon(channel.clone(), Some(gone.clone()), verify);
+    let mut verified = daemon(channel.clone(), Some(gone.clone()), verify, HERE);
     let Ok(answered) = tokio::time::timeout(wait, verified.info(())).await else {
         return Err(Unreached::Asked(Status::deadline_exceeded(unanswered(
             wait,
         ))));
     };
     let info = answered.map_err(Unreached::Asked)?.into_inner();
-    match release::of(&info.version, info.built) {
-        release::Of::Own => {
+    match release::of(&info.version, info.built, info.protocol, info.protocol_min) {
+        release::Of::Compatible(_) => {
             guard.disarm();
             Ok(Connected::Matched { channel, gone, id })
         }
-        release::Of::Other(other) => Ok(Connected::Unmatched(Unmatched {
-            other,
+        release::Of::Incompatible(build) => Ok(Connected::Incompatible(Incompatible {
+            build,
             pid: PeerPid::new(info.pid),
         })),
     }
@@ -1787,6 +1823,59 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Older<S> {
+    inner: S,
+    peer: &'static str,
+}
+
+impl<S> Older<S> {
+    pub(crate) fn new(inner: S, peer: &'static str) -> Self {
+        assert!(!peer.is_empty(), "an older peer is named");
+        Older { inner, peer }
+    }
+}
+
+impl<S, B, Answered> Service<http::Request<B>> for Older<S>
+where
+    S: Service<http::Request<B>, Response = http::Response<Answered>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let path = request.uri().path();
+        let asked = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let peer = self.peer;
+        let answering = self.inner.call(request);
+        Box::pin(async move {
+            let mut answered = answering.await?;
+            if lacks(answered.headers()) {
+                let said = Status::unimplemented(older(peer, &asked));
+                let _ = said.add_header(answered.headers_mut());
+            }
+            Ok(answered)
+        })
+    }
+}
+
+fn lacks(headers: &http::HeaderMap) -> bool {
+    Status::from_header_map(headers).is_some_and(|status| {
+        status.code() == tonic::Code::Unimplemented && status.message().is_empty()
+    })
+}
+
+#[must_use]
+pub fn older(peer: &str, asked: &str) -> String {
+    format!("{peer} is older and can't do {asked} yet: update it")
+}
+
 fn timed_out(within: Duration) -> Status {
     Status::deadline_exceeded(unanswered(within))
 }
@@ -1825,7 +1914,7 @@ pub async fn connect(folder: &Folder, answer: Answer) -> Result<Daemon, Error> {
             }
         }))
         .await?;
-    Ok(daemon(channel, None, answer))
+    Ok(daemon(channel, None, answer, HERE))
 }
 
 pub async fn through(
@@ -1845,7 +1934,7 @@ pub async fn through(
             }
         }))
         .await?;
-    Ok(daemon(channel, None, round_trip.answer))
+    Ok(daemon(channel, None, round_trip.answer, THERE))
 }
 
 fn went() -> io::Error {
@@ -1994,8 +2083,8 @@ mod tests {
 
     use super::{
         ANSWER, ASKED_MAX, ASKED_WAITING_MAX, Answer, CONNECTING, CONNECTING_MAX, Gone, HELD_MAX,
-        KEPT_MAX, Kept, LocalWatch, PeerPid, QUESTIONS_MAX, Reached, RoundTrip,
-        STREAM_WINDOW_BYTES, Shared, Tracked, Unasked, Unbridged, Unmatched, Unreached, Unsent,
+        HERE, Incompatible, KEPT_MAX, Kept, LocalWatch, Older, PeerPid, QUESTIONS_MAX, Reached,
+        RoundTrip, STREAM_WINDOW_BYTES, Shared, Tracked, Unasked, Unbridged, Unreached, Unsent,
         WatchError, Within, connect_matched, keep, kept, kept_at, lock_kept, reach, through,
         timed_out, unanswered,
     };
@@ -2038,6 +2127,8 @@ mod tests {
     struct Stub {
         version: String,
         built: Option<u64>,
+        protocol: Option<u32>,
+        protocol_min: Option<u32>,
         pid: u32,
         infos: Arc<AtomicUsize>,
         agents: Arc<Mutex<AgentsAnswer>>,
@@ -2055,6 +2146,8 @@ mod tests {
             Stub {
                 version: release::VERSION.to_owned(),
                 built: release::built(),
+                protocol: Some(lune_protocol::PROTOCOL),
+                protocol_min: Some(lune_protocol::PROTOCOL_MIN),
                 pid: std::process::id(),
                 infos: Arc::new(AtomicUsize::new(0)),
                 agents: Arc::new(Mutex::new(AgentsAnswer::Ok)),
@@ -2202,6 +2295,9 @@ mod tests {
                 claude_folder: None,
                 built: self.built,
                 agy_folder: None,
+                protocol: self.protocol,
+                protocol_min: self.protocol_min,
+                mux: None,
             }))
         }
 
@@ -2622,6 +2718,27 @@ mod tests {
             Err(unserved())
         }
 
+        async fn builds(
+            &self,
+            _: GrpcRequest<api::BuildsRequest>,
+        ) -> Result<GrpcResponse<api::BuildsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn update_mux(
+            &self,
+            _: GrpcRequest<api::UpdateMuxRequest>,
+        ) -> Result<GrpcResponse<api::UpdateMuxResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn journal(
+            &self,
+            _: GrpcRequest<api::JournalRequest>,
+        ) -> Result<GrpcResponse<api::JournalResponse>, Status> {
+            Err(unserved())
+        }
+
         async fn list_listening_ports(
             &self,
             _: GrpcRequest<api::ListListeningPortsRequest>,
@@ -2828,7 +2945,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_socket_rechecks_luned_s_build_and_never_caches_another_build() {
+    fn a_replaced_socket_rechecks_luned_s_build_and_never_caches_an_incompatible_one() {
         let (_dir, folder) = temp_folder();
         let own = Stub::own();
         let mut old = own.serve(&folder);
@@ -2842,11 +2959,13 @@ mod tests {
             first.list_agents(ANSWER).await.unwrap();
             assert!(kept(&folder).is_some());
 
-            let next_own = Stub::own();
+            let mut next_build = Stub::own();
+            next_build.version = "99.0.0".to_owned();
+            next_build.built = None;
             old.lets_go_of_its_folder();
-            let mut next_served = next_own.serve(&folder);
+            let mut next_served = next_build.serve(&folder);
             let Reached::Matched(second) = reach(&folder).await.unwrap() else {
-                panic!("a replaced own build did not match");
+                panic!("another build at a compatible level was refused");
             };
             let stale_gone = Gone::default();
             let stale = Kept {
@@ -2873,22 +2992,24 @@ mod tests {
             let mut newer = Stub::own();
             newer.version = "99.0.0".to_owned();
             newer.built = None;
+            newer.protocol = Some(lune_protocol::PROTOCOL + 1);
+            newer.protocol_min = Some(lune_protocol::PROTOCOL + 1);
             newer.pid = 4242;
             next_served.lets_go_of_its_folder();
             let replaced = newer.serve(&folder);
 
-            let Reached::Unmatched(unmatched) = reach(&folder).await.unwrap() else {
-                panic!("a replaced luned of a newer build was not refused");
+            let Reached::Incompatible(incompatible) = reach(&folder).await.unwrap() else {
+                panic!("a replaced luned of a newer protocol was not refused");
             };
-            assert!(unmatched.other().is_newer());
-            assert_eq!(unmatched.pid(), PeerPid::new(4242));
+            assert_eq!(incompatible.build().side(), release::Side::Ahead);
+            assert_eq!(incompatible.pid(), PeerPid::new(4242));
             assert!(
                 second.gone.is(),
                 "replacing the socket marks the old channel gone"
             );
             assert!(
                 kept(&folder).is_none(),
-                "another build is never kept in the cache"
+                "an incompatible build is never kept in the cache"
             );
             let stale_no_live = Kept {
                 shared: super::Shared::new(first.channel.clone(), Gone::default()),
@@ -2899,13 +3020,13 @@ mod tests {
                 "a stale keep with no live cached entry returns None rather than a gone channel"
             );
 
-            let Reached::Unmatched(_) = reach(&folder).await.unwrap() else {
-                panic!("a second reach to another build was not refused");
+            let Reached::Incompatible(_) = reach(&folder).await.unwrap() else {
+                panic!("a second reach to an incompatible build was not refused");
             };
             assert_eq!(
                 replaced.accepted(),
                 2,
-                "unmatched builds connect afresh each time"
+                "incompatible builds connect afresh each time"
             );
             assert_eq!(newer.infos.load(Ordering::Relaxed), 2);
         });
@@ -3340,13 +3461,46 @@ mod tests {
         let valid = PeerPid::new(4242).unwrap();
         assert_eq!(valid.get(), 4242);
 
-        let release::Of::Other(newer) = release::of("99.0.0", None) else {
-            panic!("99.0.0 is another build");
+        let release::Of::Incompatible(newer) = release::of("99.0.0", None, None, None) else {
+            panic!("a build of no level is incompatible");
         };
-        let without_pid = Unmatched::of(newer, None).to_string();
+        let without_pid = Incompatible::of(newer, None).to_string();
         assert!(
             !without_pid.contains("pid"),
             "an absent peer pid is omitted: {without_pid}"
+        );
+    }
+
+    #[test]
+    fn a_call_an_older_peer_lacks_says_what_it_cannot_do_and_whom_to_update() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let answering = |message: &'static str| {
+            let lacks = service_fn(move |_: Request<Body>| async move {
+                Ok::<_, BoxError>(Status::unimplemented(message).into_http::<Body>())
+            });
+            DaemonClient::new(Older::new(
+                Within::new(lacks, ANSWER.waits(), timed_out),
+                HERE,
+            ))
+        };
+        let lacked = runtime.block_on(answering("").list_agents(())).unwrap_err();
+        assert_eq!(
+            (lacked.code(), lacked.message()),
+            (
+                Code::Unimplemented,
+                "luned on this machine is older and can't do ListAgents yet: update it"
+            )
+        );
+        let refused = runtime
+            .block_on(answering("not here").list_agents(()))
+            .unwrap_err();
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (Code::Unimplemented, "not here"),
+            "an answer that says why is left as it is"
         );
     }
 

@@ -27,7 +27,7 @@ use tonic::service::Routes;
 use tonic::transport::{Channel, Endpoint, Server, Uri};
 use tonic_prost::ProstCodec;
 
-use crate::demand::build_of;
+use crate::demand::{self, says};
 use crate::host::{Daemon, Host, LUNED, Running, Slot, script, start, start_as};
 
 const STAND_IN_MUX: &str = "LUNE_TEST_STAND_IN_MUX_FOLDER";
@@ -38,7 +38,7 @@ const LOCK: &str = "mux.lock";
 
 const WAITS: [&str; 2] = ["sleep", "600"];
 
-fn built_server() -> PathBuf {
+pub fn built_server() -> PathBuf {
     let program = Path::new(LUNED).with_file_name("lune-mux");
     let shown = program.display();
     let rebuild = "dev test builds it, and so does cargo build -p lune-mux";
@@ -497,8 +497,20 @@ fn stand_in_mux() {
     let Some(folder) = env::var_os(STAND_IN_MUX).map(PathBuf::from) else {
         return;
     };
-    let says = env::var(STAND_IN_SAYS).ok().map(build_of);
-    let says = says.map(|(version, built)| InfoResponse { version, built });
+    let says = env::var(STAND_IN_SAYS).ok().map(|said| {
+        let demand::Says {
+            version,
+            built,
+            protocol,
+            protocol_min,
+        } = says(&said);
+        InfoResponse {
+            version,
+            built,
+            protocol,
+            protocol_min,
+        }
+    });
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -553,7 +565,7 @@ where
         let says = self.0.clone().filter(|_| info);
         Box::pin(async move {
             let Some(says) = says else {
-                return Ok(Status::unimplemented("a stand-in lune-mux").into_http());
+                return Ok(Status::unimplemented("").into_http());
             };
             Ok(Grpc::new(ProstCodec::default())
                 .unary(Says(says), request)

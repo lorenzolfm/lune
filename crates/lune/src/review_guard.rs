@@ -45,7 +45,7 @@ const _: () = {
     assert!(EXIT_CODE_NOT_FOUND != 0);
 };
 
-const CLAUDE_ALLOWED_TOOLS: [&str; 43] = [
+const CLAUDE_ALLOWED_TOOLS: [&str; 42] = [
     "Read",
     "Glob",
     "Grep",
@@ -76,7 +76,6 @@ const CLAUDE_ALLOWED_TOOLS: [&str; 43] = [
     "Bash(git status*)",
     "Bash(git tag -l*)",
     "Bash(git version*)",
-    "Bash(gh auth status*)",
     "Bash(gh issue list*)",
     "Bash(gh issue status*)",
     "Bash(gh issue view*)",
@@ -93,7 +92,7 @@ const CLAUDE_ALLOWED_TOOLS: [&str; 43] = [
 
 const CLAUDE_DISALLOWED_TOOLS: [&str; 3] = ["Edit", "NotebookEdit", "Write"];
 
-const AGY_ALLOWED_PERMISSIONS: [&str; 44] = [
+const AGY_ALLOWED_PERMISSIONS: [&str; 43] = [
     "read_file",
     "list_dir",
     "grep_search",
@@ -125,7 +124,6 @@ const AGY_ALLOWED_PERMISSIONS: [&str; 44] = [
     "command(git status)",
     "command(git tag -l)",
     "command(git version)",
-    "command(gh auth status)",
     "command(gh issue list)",
     "command(gh issue status)",
     "command(gh issue view)",
@@ -1947,6 +1945,8 @@ mod tests {
             &["repo", "-h", "https://example.com", "create", "acme/evil"],
             &["auth", "-h", "github.com", "logout"],
             &["auth", "-h", "github.com", "token"],
+            &["auth", "status"],
+            &["auth", "status", "--show-token"],
             &["config", "-h", "github.com", "set", "editor", "vim"],
             &["-v", "all", "secret", "set", "MY_SECRET"],
             &["-v", "all", "variable", "set", "MY_VAR"],
@@ -2045,6 +2045,7 @@ mod tests {
             claude_allowed.contains("Bash(gh pr diff*)"),
             "{claude_allowed}"
         );
+        assert!(!claude_allowed.contains("Bash(gh auth"), "{claude_allowed}");
         assert!(!claude_allowed.contains("Write"), "{claude_allowed}");
         assert!(!claude_allowed.contains("Edit"), "{claude_allowed}");
 
@@ -2069,6 +2070,12 @@ mod tests {
             allow
                 .iter()
                 .any(|rule| rule.as_str() == Some("command(gh pr diff)")),
+            "{agy_raw}"
+        );
+        assert!(
+            !allow.iter().any(|rule| rule
+                .as_str()
+                .is_some_and(|s| s.starts_with("command(gh auth"))),
             "{agy_raw}"
         );
         assert!(

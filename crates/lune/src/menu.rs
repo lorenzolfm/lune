@@ -21,7 +21,8 @@ use luned::prunes;
 use luned::rebases::{self, Came, Rebased, Unrebased};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -43,6 +44,7 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
+use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -52,6 +54,7 @@ use crate::sidebar::{
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
 use crate::sweep::Join;
+use crate::talk;
 use crate::viewed::Placing;
 
 pub const ALL_KEYS: char = '?';
@@ -189,6 +192,7 @@ impl std::fmt::Display for Label {
             KeyCode::Enter => f.write_str("Enter"),
             KeyCode::Esc => f.write_str("Esc"),
             KeyCode::Tab => f.write_str("Tab"),
+            KeyCode::BackTab => f.write_str("Shift Tab"),
             KeyCode::Backspace => f.write_str("BS"),
             other => write!(f, "{other:?}"),
         }
@@ -212,6 +216,15 @@ pub(crate) const MOVES: [(Label, &str); 13] = [
     (Label::char(SIDEBAR_MENU), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
     (Label::code(KeyCode::Esc), "Cancel pending"),
+];
+
+pub(crate) const SECTION_KEYS: [(Label, &str); 6] = [
+    (Label::char(Section::Work.key()), "Work"),
+    (Label::char(Section::Flows.key()), "Flows"),
+    (Label::char(Section::Reviews.key()), "Reviews"),
+    (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::code(KeyCode::Tab), "Next section"),
+    (Label::code(KeyCode::BackTab), "Section before"),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -310,11 +323,15 @@ pub enum Top {
     Insert,
     Menu,
     AllKeys,
+    Section(Section),
     Command(Command),
 }
 
 impl Top {
     const fn moves(key: char) -> Option<Top> {
+        if let Some(section) = Section::keyed(key) {
+            return Some(Top::Section(section));
+        }
         match key {
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
@@ -1831,6 +1848,9 @@ impl Chain {
             | Offer::ReviewCommand(_)
             | Offer::DiffPanel(_)
             | Offer::Dashboard(_)
+            | Offer::Section(_)
+            | Offer::Talk(_)
+            | Offer::TalkSpeaks
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -1845,6 +1865,7 @@ impl Chain {
             | Offer::Brief(_)
             | Offer::Ask
             | Offer::Forward
+            | Offer::Update
             | Offer::Log(_)
             | Offer::Unread(..)
             | Offer::Quit => ChainOffer::None,
@@ -2190,6 +2211,9 @@ enum Offer<'t> {
     ReviewCommand(ReviewCommand),
     DiffPanel(WorktreeId),
     Dashboard(Option<WorktreeId>),
+    Section(Showing),
+    Talk(talk::Asked),
+    TalkSpeaks,
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2219,6 +2243,7 @@ enum Offer<'t> {
     Shortcut(Shortcut),
     Ask,
     Forward,
+    Update,
     FileIssue,
     Log(LogCommand),
     Unread(ProjectId, ViewId),
@@ -2759,6 +2784,14 @@ impl Context {
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
+            Action::ReviewFileFollowUp => match self.review_findings {
+                ReviewFindingsContext::OnFinding => {
+                    Offer::ReviewCommand(ReviewCommand::FileFollowUp)
+                }
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
+            },
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
                 let page = GitHubPullPage::of(page.clone()).ok()?;
@@ -2829,6 +2862,7 @@ impl Context {
                 Machine::Local => return None,
             },
             Action::Forward => Offer::Forward,
+            Action::Update => Offer::Update,
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
             Action::OpenPull => {
                 self.worktree_row()?;
@@ -2880,6 +2914,12 @@ impl Context {
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
+            Action::WorkSection => Offer::Section(Showing::Work),
+            Action::FlowsSection => Offer::Section(Showing::Flows),
+            Action::ReviewsSection => Offer::Section(Showing::Reviews),
+            Action::TalkOpen => Offer::Talk(talk::Asked::Open),
+            Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
+            Action::TalkSpeaks => Offer::TalkSpeaks,
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3484,6 +3524,9 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    Section(Showing),
+    Talk(talk::Asked),
+    TalkSpeaks,
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -3515,6 +3558,7 @@ pub enum Done {
     WakeView(Machine, ViewId),
     Log(LogCommand),
     Forward,
+    Update,
     Quit,
 }
 
@@ -4015,6 +4059,9 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
             }),
+            Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
+            Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
+            Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
@@ -4151,6 +4198,7 @@ impl InteractiveMenu {
             Offer::Brief(briefed) => InteractiveDid::Closed(Done::Brief(briefed)),
             Offer::Ask => InteractiveDid::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::Forward => InteractiveDid::Closed(Done::Forward),
+            Offer::Update => InteractiveDid::Closed(Done::Update),
             Offer::FileIssue => InteractiveDid::Closed(Done::FileIssue(context.machine().clone())),
             Offer::Log(command) => InteractiveDid::Closed(Done::Log(command)),
             Offer::Unread(project, view) => {
@@ -5574,25 +5622,31 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
     else {
         return;
     };
-    let dim = Style::new().add_modifier(Modifier::DIM);
-    let plain = Style::reset().fg(moonlight::TEXT);
+    let edge = Style::new().fg(BOX_EDGE);
+    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::RAISED);
     for row in area.rows() {
         buffer.set_string(row.x, row.y, " ".repeat(usize::from(row.width)), plain);
     }
-    let mut top = vec![Span::styled("┌", dim)];
+    let set = border::ROUNDED;
+    let mut top = vec![Span::styled(set.top_left, edge)];
     top.extend(rule.spans.iter().cloned());
-    top.push(Span::styled("┐", dim));
+    top.push(Span::styled(set.top_right, edge));
     buffer.set_line(area.x, area.y, &Line::from(top), area.width);
     for (&line, y) in lines.iter().zip(area.y + 1..last) {
-        buffer.set_string(area.x, y, "│", dim);
+        buffer.set_string(area.x, y, set.vertical_left, edge);
         buffer.set_line(area.x + 1, y, line, inner);
-        buffer.set_string(area.right() - 1, y, "│", dim);
+        buffer.set_string(area.right() - 1, y, set.vertical_right, edge);
     }
     buffer.set_string(
         area.x,
         last,
-        format!("└{}┘", "─".repeat(usize::from(inner))),
-        dim,
+        format!(
+            "{}{}{}",
+            set.bottom_left,
+            set.horizontal_bottom.repeat(usize::from(inner)),
+            set.bottom_right
+        ),
+        edge,
     );
 }
 
@@ -6025,7 +6079,7 @@ const _: () = {
 };
 
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 8] {
+    fn groups() -> [(&'static str, Vec<KeysRow>); 9] {
         let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -6104,6 +6158,7 @@ impl AllKeys {
         [
             ("Modes", modes),
             ("Move", named(&MOVES)),
+            ("Sections", named(&SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -6182,8 +6237,10 @@ pub fn rule_fits(title: &str, right: &str, width: usize) -> bool {
     !right.is_empty() && head + title.width() + tail <= width
 }
 
+pub const BOX_EDGE: Color = moonlight::MUTE;
+
 pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
-    let dim = Style::new().fg(moonlight::LIFTED);
+    let dim = Style::new().fg(BOX_EDGE);
     let head = 2 + 1 + 1;
     let tail = right.width() + 3;
     let fits = rule_fits(title, right, width);
@@ -6885,6 +6942,7 @@ mod tests {
         let mut chords = Vec::new();
         let named: Vec<char> = MOVES
             .iter()
+            .chain(SECTION_KEYS.iter())
             .flat_map(|(label, _)| match *label {
                 Label::Key(KeyCode::Char(c), _) => vec![c],
                 Label::Two(first, second) => vec![first.get(), second.get()],
@@ -7049,10 +7107,10 @@ mod tests {
     }
 
     #[test]
-    fn the_first_group_has_all_sixteen_domains_and_backspace_goes_back_to_it() {
+    fn the_first_group_has_all_eighteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
-            text(&menu.lines(31, 18, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 20, SpinnerFrame::REST).0),
             [
                 "─ lune ──────────── lune/main ─",
                 " t  Terminal ▸",
@@ -7061,11 +7119,13 @@ mod tests {
                 " s  Ship ▸",
                 " r  Review ▸",
                 " a  Ask",
+                " k  Talk ▸",
                 " i  Issue ▸",
                 " c  Agent ▸",
                 " b  Brief ▸",
                 " m  Machine ▸",
                 " f  Forward",
+                " u  Update",
                 " g  Git ▸",
                 " v  Voice ▸",
                 " l  Layout ▸",
@@ -7220,6 +7280,8 @@ mod tests {
                 FlowControl::Abort,
             ],
             step_limits: None,
+            landing: false,
+            since: None,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -9100,28 +9162,29 @@ mod tests {
         let menu = InteractiveMenu::new(id(), view_row(), PICKED);
         let boxed = |inner: &str| format!("{}│{inner:<24}│", "z".repeat(24));
         assert_eq!(
-            floated(drawing(&menu), 50, 20),
+            floated(drawing(&menu), 50, 21),
             [
-                "z".repeat(50),
-                format!("{}┌─ lune ───── lune/main ─┐", "z".repeat(24)),
+                format!("{}╭─ lune ───── lune/main ─╮", "z".repeat(24)),
                 boxed(" t  Terminal ▸"),
                 boxed(" w  Worktree ▸"),
                 boxed(" p  Project ▸"),
                 boxed(" s  Ship ▸"),
                 boxed(" r  Review ▸"),
                 boxed(" a  Ask"),
+                boxed(" k  Talk ▸"),
                 boxed(" i  Issue ▸"),
                 boxed(" c  Agent ▸"),
                 boxed(" b  Brief ▸"),
                 boxed(" m  Machine ▸"),
                 boxed(" f  Forward"),
+                boxed(" u  Update"),
                 boxed(" g  Git ▸"),
                 boxed(" v  Voice ▸"),
                 boxed(" l  Layout ▸"),
                 boxed(" n  Log ▸"),
                 boxed(" q  Quit"),
                 boxed(" <ESC> - Close"),
-                format!("{}└{}┘", "z".repeat(24), "─".repeat(24)),
+                format!("{}╰{}╯", "z".repeat(24), "─".repeat(24)),
             ]
         );
 
@@ -9131,7 +9194,7 @@ mod tests {
         assert_eq!(
             floated(drawing(&menu), 50, 12)[1..],
             [
-                format!("{right}┌{rule}┐"),
+                format!("{right}╭{rule}╮"),
                 format!("{right}│{:<41}│", " n  New"),
                 format!("{right}│{:<41}│", " s  Switch"),
                 format!("{right}│{:<41}│", " /  Search skills…"),
@@ -9144,7 +9207,7 @@ mod tests {
                 format!("{right}│{:<41}│", " e  Explain last command"),
                 format!("{right}│{:<41}│", " \u{ec82} claude  <TAB> another agent"),
                 format!("{right}│{:<41}│", " <BS> - Back, <ESC> - Close"),
-                format!("{right}└{}┘", "─".repeat(41)),
+                format!("{right}╰{}╯", "─".repeat(41)),
             ]
         );
         let narrow = floated(drawing(&menu), 30, 12);
@@ -9992,6 +10055,8 @@ mod tests {
                 FlowControl::Abort,
             ],
             step_limits: None,
+            landing: false,
+            since: None,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));
@@ -10792,5 +10857,8 @@ mod tests {
         assert!(on_finding.fits(Action::ReviewEditFinding));
         assert!(on_finding.fits(Action::ReviewPickFinding));
         assert!(on_finding.fits(Action::ReviewActOnFindings));
+        assert!(on_finding.fits(Action::ReviewFileFollowUp));
+        assert!(!summary_only.fits(Action::ReviewFileFollowUp));
+        assert!(!with_list_only.fits(Action::ReviewFileFollowUp));
     }
 }

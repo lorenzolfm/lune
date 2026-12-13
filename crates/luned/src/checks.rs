@@ -263,8 +263,8 @@ fn parse_two_ascii_digits(tens: u8, ones: u8) -> Option<u64> {
     Some(value)
 }
 
-fn parse_rfc3339_offset(raw: &str) -> Option<SystemTime> {
-    assert_ne!(raw, "");
+#[must_use]
+pub fn parse_rfc3339_offset(raw: &str) -> Option<SystemTime> {
     let bytes = raw.as_bytes();
     if bytes.len() < 6 {
         return None;

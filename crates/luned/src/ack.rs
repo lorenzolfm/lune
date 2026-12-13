@@ -24,6 +24,7 @@ use crate::api::{
 };
 use crate::flows::store;
 use crate::git;
+use crate::journal::{Kind, Noted};
 use crate::links::{self, Link, Remotes};
 use crate::program::{self, Ran, Wanted};
 use crate::state;
@@ -697,6 +698,17 @@ impl Submission {
 
     pub fn post(&self) -> Result<ReviewLink, Unposted> {
         post_review(&self.page, &self.head, self.kind, self.note.as_ref())
+    }
+
+    #[must_use]
+    pub fn noted(&self, link: &ReviewLink) -> Noted {
+        Noted::of(Kind::AckPosted)
+            .pr(self.page.url())
+            .detail(&format!(
+                "{} at {}",
+                ack_line(self.kind, &self.head),
+                link.url()
+            ))
     }
 }
 

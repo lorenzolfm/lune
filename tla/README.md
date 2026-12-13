@@ -138,7 +138,7 @@ Two `lune-mux` instances, M1 (generation 1) and M2 (generation 2), and two views
 | `Mux1Empties` | `mux/src/mux.rs` `Model::close` → `Model::end_if_empty`; `mux/src/serve.rs` `serve` unbinds `mux.sock` and drops the claim |
 | `Mux1Crashes` | process death, or `mux/src/mux.rs` `Model::end_unreached` |
 | `OwnsHearsEmptied` | `luned/src/owns.rs` `follow` hears `Ending::Emptied`, sends `layouts::Command::Emptied { since }`, sleeps on `woken` |
-| `OwnsHearsCrashed` | `luned/src/owns.rs` `follow` hears Lost/Unmatched/an error, sends `layouts::Command::Crashed`, sleeps |
+| `OwnsHearsCrashed` | `luned/src/owns.rs` `follow` hears Lost/Incompatible/an error, sends `layouts::Command::Crashed`, sleeps |
 | `LayoutsAskV2` | `luned/src/layouts.rs` `Change::Open` into the store, then `Layouts::spawned` hands `Call::Make` to the `layouts mux` thread (`luned/src/layouts/calls.rs`) and awaits `OnMade::Open` in `Awaiting::making` |
 | `MuxMakesV2` | the `layouts mux` thread runs `luned/src/mux/own/server.rs` `Terminals::made` (`on_started`) and sends `Answer::Made` with the time it was answered |
 | `MuxTimesOutV2` | `luned/src/mux/own/server.rs` `matched` wraps the call in `Within(ANSWER)`; `mux/src/serve.rs` `new_terminal`'s `spawn_blocking` keeps running |
@@ -228,7 +228,7 @@ Where the model differs from the code at `34e4026`:
 - `DropClaimBeforeDrain` releases only `luned.lock`. A new luned also needs `projects.lock`, which `projects::take`
   retries for 2 s and the draining luned holds until it exits. The real #933 fix must deal with that too, so the passing
   config proves more than dropping the claim alone would deliver.
-- Not modelled: other exit codes, `Reached::Unmatched`, `START_SPAWNS_MAX` and `REACH_ATTEMPTS_MAX`, and SIGTERM to a
+- Not modelled: other exit codes, `Reached::Incompatible`, `START_SPAWNS_MAX` and `REACH_ATTEMPTS_MAX`, and SIGTERM to a
   luned that is still starting.
 - #926's model also checked `AtMostOneServingDaemon`. It was dropped here because nothing in this model can break it:
   `c1` reaches any serving luned before it would spawn one, so no single guard's removal produces two.

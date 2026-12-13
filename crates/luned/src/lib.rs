@@ -5,6 +5,7 @@ pub mod agy_auth;
 mod answers;
 pub mod api;
 pub mod asks;
+pub mod builds;
 pub mod changes;
 pub mod checks;
 pub mod choices;
@@ -28,6 +29,7 @@ pub mod headless;
 pub mod helper;
 pub mod images;
 pub mod issues;
+pub mod journal;
 mod keeps;
 mod layouts;
 pub mod links;
@@ -74,8 +76,8 @@ pub use agy::folder as agy_folder;
 pub use answers::ANSWER_BYTES_MAX;
 pub use claude::{TORN, folder as claude_folder};
 pub use client::{
-    ANSWER, ASKED_MAX, Answer, BRIDGED, Daemon, HELD_MAX, Held, LocalWatch, PeerPid, REACH,
-    Reached, RoundTrip, Shared, Unasked, Unbridged, Unmatched, Unreached, Unsent, WatchError,
+    ANSWER, ASKED_MAX, Answer, BRIDGED, Daemon, HELD_MAX, Held, Incompatible, LocalWatch, PeerPid,
+    REACH, Reached, RoundTrip, Shared, Unasked, Unbridged, Unreached, Unsent, WatchError,
     WatchedHost, Watching, connect, info_of_any_build, kept, listening, reach, stream, through,
     unanswered,
 };
@@ -98,7 +100,8 @@ pub use process::{
     state as macos_process_state,
 };
 pub use process::{
-    Exit as ProcessExit, READY_BYTES_MAX, ReadyLine, ReadyPrefix, read_ready_line, var,
+    AgentPid, Exit as ProcessExit, READY_BYTES_MAX, ReadyLine, ReadyPrefix, cpu_spent_below,
+    read_ready_line, var,
 };
 pub use remote::{
     Destination, FILE as HOSTS_FILE, HELD_MAX as BRIDGE_HELD_MAX, HOSTS_MAX, Line as HostsLine,

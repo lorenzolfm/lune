@@ -70,6 +70,9 @@ Sleep 500ms
 Screenshot docs/media/lune.png
 Sleep 200ms
 Hide
-Alt+a
+Escape
+Wait+Screen@5s / NORMAL /
+Space
+Wait+Screen@5s / q  Quit/
 Type "q"
 Wait+Screen@15s /demo-done/

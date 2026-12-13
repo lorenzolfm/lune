@@ -240,6 +240,24 @@ struct Held<'a> {
 
 impl Work {
     #[must_use]
+    pub fn context_of(
+        &self,
+        on: &Machine,
+        worktree: WorktreeId,
+        view: ViewId,
+    ) -> Option<UsedPermille> {
+        let wanted = Jump::View {
+            on: on.clone(),
+            worktree,
+            view,
+        };
+        let machine = self.machines.iter().find(|machine| machine.on == *on)?;
+        let mut agents = machine.agents.iter();
+        let agent = agents.find(|agent| agent.spot.as_ref().is_some_and(|it| it.jump == wanted))?;
+        agent.context
+    }
+
+    #[must_use]
     pub fn of(host: &Host, projected: &Projected, here: &str) -> Work {
         let mut machines = vec![machine_work(
             &Machine::Local,

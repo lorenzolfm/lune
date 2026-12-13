@@ -19,6 +19,7 @@ use crate::api::{
     IssueRepositoriesResponse, IssueRepository, On,
 };
 use crate::headless::{self, Harness, NonEmpty};
+use crate::journal::{self, Kind, Noted};
 use crate::links::{self, Link, Remotes};
 use crate::mux;
 use crate::program::{self, Ran, Wanted};
@@ -433,6 +434,11 @@ impl Creation {
 }
 
 impl OnGitHub {
+    #[must_use]
+    pub fn of(repository: NameWithOwner) -> OnGitHub {
+        OnGitHub(repository)
+    }
+
     pub fn parse(spelled: &str) -> Result<OnGitHub, String> {
         let unnamed = || format!("{spelled:?} is no repository's owner/name");
         let (owner, name) = spelled.split_once('/').ok_or_else(unnamed)?;
@@ -923,7 +929,16 @@ fn create_in(dir: &Dir, on: &OnGitHub, written: &DraftIssue) -> Result<Filed, Un
         .map(str::trim)
         .rfind(|line| !line.is_empty())
         .unwrap_or_default();
-    Filed::page(url, written.title.as_str()).map_err(Unfiled::InDoubt)
+    let filed = Filed::page(url, written.title.as_str()).map_err(Unfiled::InDoubt)?;
+    let link = filed.link().url();
+    journal::say(
+        &format!("issue {link} filed from {dir}: {}", filed.title()),
+        Noted::of(Kind::IssueFiled)
+            .worktree(dir.as_str())
+            .issue(&link)
+            .detail(filed.title()),
+    );
+    Ok(filed)
 }
 
 impl Filed {
@@ -943,6 +958,11 @@ impl Filed {
             number,
             title,
         })
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &NameWithOwner {
+        &self.repository
     }
 
     #[must_use]

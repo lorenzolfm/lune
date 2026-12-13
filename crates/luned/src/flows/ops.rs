@@ -11,9 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
-    MergeMethod, MergeOutcome, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome, ReviewContext,
-    ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
-    StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
+    MergeMethod, MergeOutcome, Nudge, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
+    ReviewContext, ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX,
+    SessionId, SkillName, StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout,
+    UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
 use lune_domain::projects::{Access, Argv, Dir};
@@ -174,28 +175,53 @@ const REVIEW_SUFFIX: &str = "Fix the findings you agree with cleanly, commit all
 const IMPLEMENT_SUFFIX: &str = "Implement this end-to-end in this worktree. Commit your changes \
     cleanly, push the branch, and open a pull request with `gh pr create`.";
 
-const CONTINUE_IMPLEMENT_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue from where you left off in this worktree, finish implementing the task, \
+const CONTINUE_IMPLEMENT_PROMPT: &str = "Continue from where you left off in this worktree, finish implementing the task, \
     commit your changes cleanly, push the branch, and ensure the pull request is open with \
     `gh pr create`.";
 
-const CONTINUE_REVIEW_PROMPT: &str = "Your previous run stopped because it hit a step time limit. \
-    Continue from where you left off: finish the review if you have not yet, fix the findings you \
+const CONTINUE_REVIEW_PROMPT: &str = "Continue from where you left off: finish the review if you have not yet, fix the findings you \
     agree with cleanly, commit all changes, and push to the branch. Report what you fixed and \
     what findings you left unaddressed and why. If there are no actionable findings, make no \
     changes and report that the review is clean.";
 
-const CONTINUE_AUDIT_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue from where you left off: finish auditing the pull request changes and write \
+const CONTINUE_AUDIT_PR_PROMPT: &str = "Continue from where you left off: finish auditing the pull request changes and write \
     your complete findings report to the target markdown file. The review is saved for the user \
     to read before anything reaches the PR, so leave repository files untouched and do not \
     commit, push, or post to GitHub.";
 
-const CONTINUE_TRIAGE_PR_PROMPT: &str = "Your previous run stopped because it hit a step time \
-    limit. Continue from where you left off: finish triaging the findings and write both \
+const CONTINUE_TRIAGE_PR_PROMPT: &str = "Continue from where you left off: finish triaging the findings and write both \
     `findings.incoming.md` and valid `review.incoming.json` in the review folder. The review is \
     saved for the user to read before anything reaches the PR, so leave repository files \
     untouched and do not commit, push, or post to GitHub.";
+
+const TRANSIENT_MARKERS: [&str; 20] = [
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "rate limit",
+    "something went wrong while executing your query",
+    "could not resolve host",
+    "connection reset",
+    "connection timed out",
+    "operation timed out",
+    "tls handshake timeout",
+    "i/o timeout",
+    "unexpected eof",
+    "the remote end hung up unexpectedly",
+    "early eof",
+    " but expected ",
+    ".lock': file exists",
+];
+
+const TRANSIENT_WAITS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(20),
+    Duration::from_secs(60),
+];
 
 const MERGE_RACE_MARKERS: [&str; 6] = [
     "base branch was modified",
@@ -1206,21 +1232,25 @@ fn render_triage_context(
         out.push_str(
             "\n## Hand-edited findings to preserve\n\
              The user already edited or marked the findings below by hand. \
-             Do NOT overwrite their `tag`, `body`, `skipped`, `posted_url`, or `edited: true` flag:\n",
+             Do NOT overwrite their `tag`, `body`, `skipped`, `posted_url`, `issue_url`, or `edited: true` flag:\n",
         );
         for finding in curated {
             let body_preview = finding.body_str().map_or("", |text| {
                 clamp_utf8(text.trim(), REVIEW_COMMENT_BODY_BYTES_MAX).0
             });
+            let issue_suffix = finding
+                .issue_url()
+                .map_or_else(String::new, |url| format!(" issue_url={:?}", url.url()));
             let _ = writeln!(
                 out,
-                "- id={} location={} [{}] tag={} edited={} skipped={} body={body_preview:?}",
+                "- id={} location={} [{}] tag={} edited={} skipped={}{} body={body_preview:?}",
                 finding.id(),
                 finding.location_label(),
                 finding.side(),
                 finding.tag(),
                 finding.is_edited(),
                 finding.is_skipped(),
+                issue_suffix,
             );
         }
     }
@@ -1414,7 +1444,7 @@ fn render_triage_prompt(
                  - `line` must be a positive integer (>= 1); optional `start_line` (if multi-line) must be `< line`.\n\
                  - `side` must be `\"RIGHT\"` (added/context line at head) or `\"LEFT\"` (removed line).\n\
                  - `body` is required and non-empty for every `comment` finding; for `follow-up` give a one-line suggestion, for `drop` give a one-line reason.\n\
-                 - Optional boolean fields `edited`, `picked`, and `skipped` and optional `posted_url` may be present on previously hand-edited findings; preserve them.\n\
+                 - Optional boolean fields `edited`, `picked`, and `skipped` and optional `posted_url` or `issue_url` may be present on previously hand-edited findings; preserve them.\n\
                  - If there are zero findings, write `\"findings\": []`.",
                 review.head_sha(),
                 review.head_sha()
@@ -2287,6 +2317,40 @@ pub fn merge_pr(
 }
 
 #[must_use]
+pub fn is_transient(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+pub fn retried_while_transient<T>(
+    mut attempt: impl FnMut() -> Result<T, String>,
+    mut wait: impl FnMut(Duration),
+) -> Result<T, String> {
+    for pause in TRANSIENT_WAITS {
+        match attempt() {
+            Err(why) if is_transient(&why) => wait(pause),
+            done => return done,
+        }
+    }
+    attempt()
+}
+
+pub fn merged_unless_lasting(
+    mut attempt: impl FnMut() -> MergeOutcome,
+    mut wait: impl FnMut(Duration),
+) -> MergeOutcome {
+    for pause in TRANSIENT_WAITS {
+        match attempt() {
+            MergeOutcome::Failed(why) if is_transient(&why) => wait(pause),
+            outcome => return outcome,
+        }
+    }
+    attempt()
+}
+
+#[must_use]
 pub fn is_merge_race(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     MERGE_RACE_MARKERS
@@ -2508,8 +2572,8 @@ pub fn with_step_limits(
         }
     };
     let notice = format!(
-        "{wall}; idle limit of {idle_spoken} (no output for {idle_spoken} stops the step—a long \
-         build or test run that prints nothing counts as idle)."
+        "{wall}; idle limit of {idle_spoken} (no output for {idle_spoken} stops the step, unless \
+         a command you started, such as a build or a test run, still uses CPU)."
     );
     assert!(
         notice.len() <= STEP_LIMITS_NOTICE_BYTES_MAX,
@@ -2533,8 +2597,12 @@ pub fn with_step_limits(
 }
 
 #[must_use]
-pub fn continue_stage_prompt(stage: &UnattendedStage, review_dir: Option<&Path>) -> String {
-    match stage {
+pub fn continue_stage_prompt(
+    stage: &UnattendedStage,
+    review_dir: Option<&Path>,
+    nudge: &Nudge,
+) -> String {
+    let rest = match stage {
         UnattendedStage::Ship(AgentStage::Implement { .. }) => CONTINUE_IMPLEMENT_PROMPT.to_owned(),
         UnattendedStage::Ship(AgentStage::ReviewSkill { .. }) => CONTINUE_REVIEW_PROMPT.to_owned(),
         UnattendedStage::Review {
@@ -2556,7 +2624,8 @@ pub fn continue_stage_prompt(stage: &UnattendedStage, review_dir: Option<&Path>)
              working tree clean, and write fix-outcomes.incoming.json as instructed."
                 .to_owned()
         }
-    }
+    };
+    format!("{} {rest}", nudge.lead())
 }
 
 pub fn interactive_stage_argv(
@@ -2724,6 +2793,90 @@ pub fn takeover_argv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_outages_and_ref_races_are_transient_and_refusals_are_not() {
+        for said in [
+            "gh: Bad Gateway (HTTP 502)",
+            "HTTP 503: Service Unavailable (https://api.github.com/graphql)",
+            "GraphQL: API rate limit exceeded for user ID 1.",
+            "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com",
+            "error: cannot lock ref 'refs/remotes/origin/main': is at a but expected b",
+            "fatal: the remote end hung up unexpectedly",
+        ] {
+            assert!(is_transient(said), "{said}");
+        }
+        for said in [
+            "gh pr merge: GraphQL: refusing to allow an OAuth App to create or update workflow \
+             `.github/workflows/ci.yaml` without `workflow` scope",
+            "gh pr merge: Pull request is not mergeable",
+            "! [rejected] issue-1 -> issue-1 (non-fast-forward)",
+            "no failing checks were found when fetching logs",
+        ] {
+            assert!(!is_transient(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_transient_failure_is_tried_again_after_each_wait_and_a_lasting_one_is_not() {
+        let mut waited = Vec::new();
+        let mut tries = 0;
+        let healed = retried_while_transient(
+            || {
+                tries += 1;
+                if tries < 3 {
+                    Err("gh: Gateway Timeout (HTTP 504)".to_owned())
+                } else {
+                    Ok(tries)
+                }
+            },
+            |pause| waited.push(pause),
+        );
+        assert_eq!(healed, Ok(3));
+        assert_eq!(waited, TRANSIENT_WAITS[..2]);
+
+        let mut waited = Vec::new();
+        let mut tries = 0;
+        let outage: Result<(), String> = retried_while_transient(
+            || {
+                tries += 1;
+                Err("gh: Bad Gateway (HTTP 502)".to_owned())
+            },
+            |pause| waited.push(pause),
+        );
+        assert_eq!(outage, Err("gh: Bad Gateway (HTTP 502)".to_owned()));
+        assert_eq!(tries, TRANSIENT_WAITS.len() + 1);
+        assert_eq!(waited, TRANSIENT_WAITS);
+
+        let mut tries = 0;
+        let lasting: Result<(), String> = retried_while_transient(
+            || {
+                tries += 1;
+                Err("Pull request is not mergeable".to_owned())
+            },
+            |_| unreachable!("a lasting failure is not waited on"),
+        );
+        assert!(lasting.is_err());
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn a_merge_github_fails_for_a_moment_is_tried_again_and_a_race_is_left_to_the_flow() {
+        let mut outcomes = vec![
+            MergeOutcome::Merged,
+            MergeOutcome::Failed("gh pr merge: HTTP 502: Bad Gateway".to_owned()),
+        ];
+        let mut waited = Vec::new();
+        let merged = merged_unless_lasting(|| outcomes.pop().unwrap(), |pause| waited.push(pause));
+        assert_eq!(merged, MergeOutcome::Merged);
+        assert_eq!(waited, TRANSIENT_WAITS[..1]);
+
+        let raced = merged_unless_lasting(
+            || MergeOutcome::BaseUpdatedRace,
+            |_| unreachable!("a race is not waited on"),
+        );
+        assert_eq!(raced, MergeOutcome::BaseUpdatedRace);
+    }
 
     #[test]
     fn unattended_step_argv_encodes_session_flags_by_runner_variant() {
@@ -3845,6 +3998,7 @@ mod tests {
                 audits: audits.clone(),
             },
             Some(&review_dir),
+            &Nudge::WentQuiet,
         );
         let continue_triage = continue_stage_prompt(
             &UnattendedStage::Review {
@@ -3853,6 +4007,7 @@ mod tests {
                 audits,
             },
             Some(&review_dir),
+            &Nudge::WentQuiet,
         );
 
         for (label, text) in [
@@ -4023,8 +4178,13 @@ mod tests {
         let implement_prompt =
             stage_prompt(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
         let review_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &review, None).unwrap();
-        let continue_implement = continue_stage_prompt(&UnattendedStage::Ship(implement), None);
-        let continue_review = continue_stage_prompt(&UnattendedStage::Ship(review), None);
+        let continue_implement = continue_stage_prompt(
+            &UnattendedStage::Ship(implement),
+            None,
+            &Nudge::NoPullRequest,
+        );
+        let continue_review =
+            continue_stage_prompt(&UnattendedStage::Ship(review), None, &Nudge::WentQuiet);
 
         for prompt in [
             implement_prompt.as_str(),
@@ -4088,7 +4248,11 @@ mod tests {
             pi.as_str()
         );
 
-        let continued = continue_stage_prompt(&UnattendedStage::Ship(stage), None);
+        let continued = continue_stage_prompt(
+            &UnattendedStage::Ship(stage),
+            None,
+            &Nudge::Stopped("tigerstyle ran past its 4h limit".to_owned()),
+        );
         assert!(
             continued.contains("fix the findings you agree with cleanly"),
             "{continued}"

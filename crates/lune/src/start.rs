@@ -556,7 +556,7 @@ fn started_review(
     )
 }
 
-fn went(path: &Path, worktree: WorktreeId) -> bool {
+pub fn went(path: &Path, worktree: WorktreeId) -> bool {
     let from = match terminal_here() {
         Ok(Some(from)) => from,
         Ok(None) => return true,

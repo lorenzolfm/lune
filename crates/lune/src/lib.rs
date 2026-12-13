@@ -38,6 +38,7 @@ mod images;
 mod input;
 mod issue;
 mod jobs;
+mod journal_cli;
 mod ledger;
 mod live;
 mod log_window;
@@ -65,6 +66,7 @@ pub mod review_guard;
 mod review_post;
 mod review_post_cli;
 mod screen;
+mod sections;
 mod sidebar;
 mod skills;
 mod speech;
@@ -74,10 +76,12 @@ mod state;
 mod statusbar;
 pub mod step;
 mod sweep;
+mod talk;
 mod terminate;
 mod toasts;
 mod told;
 mod tray;
+mod update;
 mod viewed;
 pub mod visual;
 mod voice;
@@ -486,6 +490,7 @@ mod tests {
         let moves = menu::MOVES
             .iter()
             .chain(&menu::MENU_MOVES)
+            .chain(&menu::SECTION_KEYS)
             .chain(&menu::VISUAL_KEYS)
             .map(|(label, _)| label.to_string());
         let bound: Vec<String> = spelled
@@ -593,12 +598,12 @@ mod tests {
     #[test]
     fn each_key_the_lune_skill_names_is_a_key_of_lune() {
         assert_eq!(unbound(SKILL), Vec::<String>::new());
-        let stale = "Press `Alt Z`, `q q q`, `Alt a`, `Space`, `Ctrl Space`, `Esc`, `Ctrl g`, `Ctrl w`, `Tab`, `m a`, or a pasted \
+        let stale = "Press `Alt Z`, `q q q`, `Alt a`, `Space`, `Ctrl Space`, `Esc`, `Alt l`, `Ctrl g`, `Ctrl w`, `Tab`, `m a`, or a pasted \
                      link's `w`, past `-` and `~`.\n";
         let why = "a chord and a path lune binds to nothing";
         assert_eq!(
             unbound(stale),
-            ["Alt Z", "q q q", "Alt a", "Ctrl Space"],
+            ["Alt Z", "q q q", "Alt a", "Ctrl Space", "Ctrl g"],
             "{why}"
         );
     }

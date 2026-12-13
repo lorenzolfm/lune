@@ -95,7 +95,7 @@ mod sealed {
         #[must_use]
         pub fn said(&self, status: &Status) -> String {
             match status.code() {
-                Code::Unimplemented => {
+                Code::Unimplemented if status.message().is_empty() => {
                     format!("{self}: its luned, or this one, is older than what lune asked of it")
                 }
                 _ if status.message().is_empty() => format!("{self}: luned: {}", status.code()),
@@ -311,6 +311,10 @@ struct Bridge {
     held: Arc<Semaphore>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one is kept per machine, and the client it holds is the point of it"
+)]
 enum Kept {
     None,
     Coming,
@@ -554,7 +558,7 @@ impl Failed {
 enum Stopped {
     Unbridged(Ssh, Option<SshSaid>),
     Lost,
-    Unmatched,
+    Incompatible,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,7 +591,7 @@ impl Stopped {
                 (ssh.to_api(), said.as_ref().map(|said| said.0.clone()))
             }
             Stopped::Lost => (unreached::Stopped::Lost(()), None),
-            Stopped::Unmatched => (unreached::Stopped::Unmatched(()), None),
+            Stopped::Incompatible => (unreached::Stopped::Incompatible(()), None),
         }
     }
 }
@@ -1115,6 +1119,10 @@ enum InitialSeen {
     },
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one is seen at a time per machine, and most carry its client"
+)]
 enum FollowingSeen {
     Answered {
         daemon: client::Daemon,
@@ -1304,19 +1312,18 @@ async fn matched(
         .await
         .map_err(|status| unreached(&status))?
         .into_inner();
-    match release::of(&info.version, info.built) {
-        release::Of::Own => Ok(daemon),
-        release::Of::Other(other) => {
+    match release::of(&info.version, info.built, info.protocol, info.protocol_min) {
+        release::Of::Compatible(_) => Ok(daemon),
+        release::Of::Incompatible(build) => {
             let pid = client::PeerPid::new(info.pid);
-            Err(Failed::of(unmatched(&other, pid), Stopped::Unmatched))
+            Err(Failed::of(incompatible(&build, pid), Stopped::Incompatible))
         }
     }
 }
 
-fn unmatched(other: &release::Other, pid: Option<client::PeerPid>) -> String {
-    let pid = pid.map_or_default(|pid| format!(" (pid {pid})"));
-    let own = release::said();
-    format!("luned {other}{pid} is another build than this one, {own}")
+fn incompatible(build: &release::Incompatible, pid: Option<client::PeerPid>) -> String {
+    let said = build.said("luned", pid, "luned");
+    format!("{said}: {}", build.update("its luned", "luned"))
 }
 
 fn ssh(

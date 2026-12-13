@@ -23,8 +23,8 @@ use lune_protocol::process::{EXEC_STRINGS_BYTES_MAX, laid_in_procargs};
 use lune_protocol::program_resume::ProcessArgv;
 
 use super::{
-    Found, Id, Mine, OPEN_FILES_MAX, ProcessMeta, SPURIOUS_WAKES_MAX, Start, Unended, Unread,
-    Unreadable, open_files_over, program_named, readable_fd,
+    CpuSpent, Found, Id, Mine, OPEN_FILES_MAX, ProcessMeta, SPURIOUS_WAKES_MAX, Start, Unended,
+    Unread, Unreadable, open_files_over, program_named, readable_fd,
 };
 
 fn with<T>(pid: u32, refresh: ProcessRefreshKind, read: impl FnOnce(&Process) -> T) -> Option<T> {
@@ -38,6 +38,19 @@ fn with<T>(pid: u32, refresh: ProcessRefreshKind, read: impl FnOnce(&Process) ->
 pub fn start(pid: u32) -> Option<Start> {
     let secs = with(pid, ProcessRefreshKind::nothing(), Process::start_time)?;
     Start::spelled(lstart(i64::try_from(secs).ok()?))
+}
+
+#[must_use]
+pub fn cpu_spent(pid: AgentPid) -> Option<CpuSpent> {
+    let millis = with(
+        pid.get(),
+        ProcessRefreshKind::nothing().with_cpu(),
+        Process::accumulated_cpu_time,
+    )?;
+    Some(CpuSpent {
+        own: Duration::from_millis(millis),
+        reaped: Duration::ZERO,
+    })
 }
 
 #[must_use]
