@@ -1596,7 +1596,6 @@ function checkSedScript(script: string): GuardDecision {
       continue;
     }
 
-    // Skip sed address prefixes (line numbers, $, ~, +, ranges, and /regex/ or \<d>regex<d>).
     while (index < script.length) {
       const ch = script[index];
       if (
