@@ -843,16 +843,19 @@ pub struct Says {
 }
 
 pub fn says(said: &str) -> Says {
-    let (build, levels) = match said.split_once('/') {
-        Some((build, levels)) => {
+    let (spelled, levels) = match said.split_once('/') {
+        Some((spelled, levels)) => {
             let (level, min) = levels.split_once('/').unwrap();
-            (build, Some((level.parse().unwrap(), min.parse().unwrap())))
+            (
+                spelled,
+                Some((level.parse().unwrap(), min.parse().unwrap())),
+            )
         }
         None => (said, None),
     };
-    let (version, built) = match build.split_once('+') {
-        Some((version, built)) => (version.to_owned(), Some(built.parse().unwrap())),
-        None => (build.to_owned(), None),
+    let (version, built) = match spelled.split_once('+') {
+        Some((version, stamp)) => (version.to_owned(), Some(stamp.parse().unwrap())),
+        None => (spelled.to_owned(), None),
     };
     Says {
         version,
