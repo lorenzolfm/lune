@@ -173,7 +173,11 @@ const STEPS_WAITING: usize = 64;
 pub(super) const UNTALKED: &str =
     "the turn ended with no answer, as the daemon's runner of it failed";
 
-const IN_FLIGHT: u32 = 128 * 1024;
+pub(crate) fn configure_server(server: Server) -> Server {
+    server
+        .max_concurrent_streams(QUESTIONS_MAX)
+        .http2_adaptive_window(Some(true))
+}
 
 pub const ALONE: Duration = Duration::from_secs(30);
 
@@ -467,12 +471,9 @@ pub async fn serve(
         }
     };
     let router = |server: Server| {
-        server
-            .max_concurrent_streams(QUESTIONS_MAX)
-            .initial_stream_window_size(IN_FLIGHT)
-            .layer(layer_fn(|routes| {
-                client::Within::new(routes, ANSWERING_MAX, status::answer_timed_out)
-            }))
+        configure_server(server).layer(layer_fn(|routes| {
+            client::Within::new(routes, ANSWERING_MAX, status::answer_timed_out)
+        }))
     };
     let mut tailnet_served = if let Some(devices_file) = devices_file {
         let mut closed = closed;
