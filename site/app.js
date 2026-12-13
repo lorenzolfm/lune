@@ -35,8 +35,11 @@
     document.body.appendChild(textarea);
     textarea.select();
     try {
-      document.execCommand("copy");
-      setCopiedState();
+      if (document.execCommand("copy")) {
+        setCopiedState();
+      } else if (copyStatus) {
+        copyStatus.textContent = "Select and copy the command manually.";
+      }
     } catch (_err) {
       if (copyStatus) {
         copyStatus.textContent = "Select and copy the command manually.";
@@ -62,12 +65,12 @@
   var modes = {
     Normal: {
       description:
-        "Lune holds the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.",
+        "lune has the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.",
       keys: ["Esc", "Space", "Super k", "s"]
     },
     Insert: {
       description:
-        "The focused terminal holds the keys. Lune takes only Esc, Ctrl g, image paste (Ctrl v), dictation (Alt r), read aloud (Alt u), and Super chords.",
+        "The focused terminal has the keys. lune takes only Esc, Ctrl g, image paste (Ctrl v), dictation (Alt r), read aloud (Alt u), and Super chords.",
       keys: ["Esc Esc", "Ctrl v", "Alt r", "Alt u"]
     },
     Locked: {

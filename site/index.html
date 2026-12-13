@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Lune — Worktree terminals and AI agents, always running</title>
+  <title>lune — Worktree terminals and AI agents, always running</title>
   <meta name="description" content="The terminals of a worktree beside a sidebar of every project, on this machine and on the others you watch, and what the agent in each terminal is doing.">
   <meta name="theme-color" content="#1c1b29">
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg">
@@ -14,13 +14,13 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="Lune home">
+      <a class="brand" href="#top" aria-label="lune home">
         <img class="brand-icon" src="assets/icon.svg" alt="" width="28" height="28">
-        <span class="brand-name">Lune</span>
+        <span class="brand-name">lune</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
-        <a href="#architecture">Architecture</a>
         <a href="#install">Install</a>
+        <a href="#features">Features</a>
         <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
@@ -49,7 +49,7 @@
       </p>
     </section>
 
-    <section class="preview-section" aria-label="Lune terminal interface preview">
+    <section class="preview-section" aria-label="lune terminal interface preview">
       <div class="terminal-frame">
         <div class="terminal-chrome" aria-hidden="true">
           <div class="chrome-dots">
@@ -63,7 +63,7 @@
         <figure class="terminal-figure">
           <img
             src="assets/lune.png"
-            alt="Lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
+            alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
             width="1400"
             height="760"
             decoding="async"
@@ -75,7 +75,7 @@
     <section class="modes-section" aria-labelledby="modes-heading">
       <h2 id="modes-heading" class="sr-only">Interaction modes</h2>
       <div class="modes-card">
-        <div class="mode-tabs" role="tablist" aria-label="Lune input modes">
+        <div class="mode-tabs" role="tablist" aria-label="lune input modes">
           <button
             class="mode-tab is-active"
             id="tab-normal"
@@ -120,7 +120,7 @@
 
         <div id="mode-panel" class="mode-panel" role="tabpanel" aria-labelledby="tab-normal">
           <p id="mode-description" class="mode-description">
-            Lune holds the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
+            lune has the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
           </p>
           <div id="mode-keys" class="mode-keys" aria-label="Keybindings for selected mode">
             <kbd>Esc</kbd>
@@ -132,34 +132,34 @@
       </div>
     </section>
 
-    <section class="capabilities-section" id="architecture" aria-labelledby="capabilities-heading">
-      <h2 id="capabilities-heading" class="sr-only">Capabilities</h2>
+    <section class="capabilities-section" id="features" aria-labelledby="features-heading">
+      <h2 id="features-heading" class="sr-only">Features</h2>
       <div class="capabilities-grid">
         <article class="capability-card">
-          <h3>Worktree Sidebar, luned &amp; lune-mux</h3>
+          <h3>Sidebar, luned &amp; lune-mux</h3>
           <p>
-            A persistent Rust daemon (<code>luned</code>) keeps projects, worktrees, and <code>lune-mux</code> terminals alive after you close <code>lune</code>. Each worktree holds shells, agents, and diff review views across tabs and split panes powered by <code>libghostty-vt</code>.
+            A persistent Rust daemon (<code>luned</code>) keeps projects, worktrees, and <code>lune-mux</code> terminals running after you close <code>lune</code>. Each worktree holds shells, agents, and review views across tabs and split panes backed by <code>libghostty-vt</code>.
           </p>
         </article>
 
         <article class="capability-card">
-          <h3>Multi-Agent Orchestration (claude, pi, agy, codex)</h3>
+          <h3>Agents (claude, pi, agy, codex)</h3>
           <p>
-            Run Claude Code, pi, Antigravity, or Codex side by side in isolated git worktrees. Lune tracks each agent's state in the sidebar, starts issue worktrees with <code>lune start</code>, and coordinates agent briefs with <code>lune ask</code>.
+            Run Claude Code, pi, Antigravity, or Codex side by side in git worktrees. <code>luned</code> watches each agent's state for the sidebar, <code>lune start</code> opens an issue worktree, and <code>lune ask</code> runs a task in another agent and returns its answer.
           </p>
         </article>
 
         <article class="capability-card">
-          <h3>Menu Bar &amp; Waybar System Tray (lune tray)</h3>
+          <h3>Menu bar &amp; system tray (lune tray)</h3>
           <p>
-            Places a moon and waiting-agent count in the macOS menu bar or Linux StatusNotifierItem tray (such as Waybar). Click any worktree or view in the menu to raise its Ghostty window or open a new <code>lune</code> session.
+            Puts a moon and waiting-agent count in the macOS menu bar or a Linux StatusNotifierItem tray (such as Waybar). Click any worktree or view in the menu to raise its Ghostty window or open a new <code>lune</code> session.
           </p>
         </article>
 
         <article class="capability-card">
           <h3>Remote SSH &amp; iPhone over Tailscale</h3>
           <p>
-            Watch <code>luned</code> on other machines over SSH alongside local projects in one unified sidebar. Connect from the companion iPhone app over Tailscale to monitor hosts, view terminals, and check on running agents.
+            Watch <code>luned</code> on other machines over SSH alongside local projects in one sidebar. Connect from the iPhone app over Tailscale to watch hosts, view terminals, and check on running agents.
           </p>
         </article>
       </div>
@@ -168,10 +168,11 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p>Lune &mdash; Open-source under the <a href="https://github.com/lorenzolfm/lune/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>.</p>
+      <p>lune &mdash; Open-source under the <a href="https://github.com/lorenzolfm/lune/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>.</p>
       <nav class="site-nav" aria-label="Footer">
-        <a href="#architecture">Architecture</a>
         <a href="#install">Install</a>
+        <a href="#features">Features</a>
+        <a href="https://github.com/lorenzolfm/lune/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
         <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
