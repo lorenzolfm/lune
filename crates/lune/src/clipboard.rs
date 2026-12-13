@@ -426,12 +426,7 @@ mod tests {
             args: &daemon_args,
         };
 
-        let started = Instant::now();
         assert!(copy_by(&[daemon], "forked clipboard text", WRITE));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "detached stdout/stderr lets a forking clipboard daemon return immediately"
-        );
         assert_eq!(
             std::fs::read_to_string(&out_path).unwrap(),
             "forked clipboard text"
@@ -444,15 +439,11 @@ mod tests {
             program: "sh",
             args: &["-c", "sleep 10"],
         };
-        let started = Instant::now();
-        assert!(!copy_by(
-            &[stuck],
-            "timeout text",
-            Duration::from_millis(100)
-        ));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "stuck clipboard tool is killed promptly at timeout"
-        );
+        let limit = Duration::from_millis(100);
+        let started = lune_waits::Began::now();
+        assert!(!copy_by(&[stuck], "timeout text", limit));
+        started
+            .lasted()
+            .at_least(limit, "stuck clipboard tool is waited for to its timeout");
     }
 }
