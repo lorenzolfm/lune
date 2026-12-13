@@ -15,7 +15,7 @@ use lune_protocol::project_colour;
 use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
 use crate::marks::{self, Mark, Spot, Stamp, Tally};
-use crate::terminal::Rgb;
+use crate::moonlight::MoonlightHue;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct At {
@@ -432,7 +432,7 @@ pub struct Agent {
 pub struct ProjectTag {
     pub id: u64,
     pub name: String,
-    pub colour: Rgb,
+    pub colour: MoonlightHue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
@@ -1496,18 +1496,8 @@ mod tests {
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept: {:?}", here(&model));
         };
-        let worn: Vec<Rgb> = projects.iter().map(|it| it.tag.colour).collect();
-        let yellow = Rgb {
-            red: 0xf7,
-            green: 0xd8,
-            blue: 0x8b,
-        };
-        let mauve = Rgb {
-            red: 0xc6,
-            green: 0xa7,
-            blue: 0xff,
-        };
-        assert_eq!(worn, [yellow, mauve]);
+        let worn: Vec<MoonlightHue> = projects.iter().map(|it| it.tag.colour).collect();
+        assert_eq!(worn, [MoonlightHue::Yellow, MoonlightHue::Mauve]);
     }
 
     #[test]

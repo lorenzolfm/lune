@@ -94,6 +94,7 @@ use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
 use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
+use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Level, NOTHING_TO_YANK, Standing};
@@ -2725,6 +2726,7 @@ pub struct App {
     title: Option<String>,
     pacing: Pacing,
     colours: Colours,
+    appearance: moonlight::Appearance,
     briefs: Option<BriefId>,
     asks: Option<AskId>,
     ask_turns: Option<ask::TurnId>,
@@ -2846,6 +2848,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             news,
             unkept,
             colours: answers.colours,
+            theme: luned::theme::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
             desktop: Desktop::start(&events, luned.clone()),
@@ -3057,6 +3060,7 @@ struct Arriving {
     news: News,
     unkept: Option<String>,
     colours: Colours,
+    theme: luned::theme::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -4861,6 +4865,7 @@ impl App {
             title: None,
             pacing: Pacing::default(),
             colours,
+            appearance: moonlight::Appearance::default(),
             briefs: None,
             asks: None,
             ask_turns: None,
@@ -4930,6 +4935,7 @@ impl App {
             news,
             unkept,
             colours,
+            theme,
             releases,
             graphics,
             desktop,
@@ -4977,6 +4983,10 @@ impl App {
                 Level::Warn,
                 format!("what goes wrong is kept in no log: {why}"),
             );
+        }
+        app.appearance = moonlight::Appearance::of_env(theme.chosen());
+        if let Some(why) = theme.warning() {
+            app.sidebar.notify(Level::Warn, why.to_owned());
         }
         let mut watching = Vec::new();
         match folds_watched {
@@ -12959,7 +12969,12 @@ impl App {
         dirty
     }
 
+    fn look(&self) -> moonlight::Look {
+        self.appearance.look(self.colours.background())
+    }
+
     fn answered(&mut self, answer: Answer) -> bool {
+        let before = self.look();
         let mut dirty = false;
         match answer {
             Answer::Foreground(_) | Answer::Background(_) => self.colours.hear(answer),
@@ -12972,7 +12987,7 @@ impl App {
             }
             Answer::Device | Answer::Kitty => {}
         }
-        dirty
+        dirty || self.look() != before
     }
 
     fn failure(&self) -> Option<String> {
@@ -13330,6 +13345,7 @@ impl App {
         )
         .then_some(cursor)
         .flatten();
+        self.look().recolour(buffer);
         if let Some(cursor) = cursor_position {
             frame.set_cursor_position(cursor);
         }
@@ -13862,6 +13878,7 @@ mod tests {
             news: News::within(dir.path()),
             unkept: None,
             colours: Colours::default(),
+            theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -18020,6 +18037,87 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    #[test]
+    fn a_light_terminal_paints_the_frame_in_light_moonlight() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let dark = painted_buffer(&mut app, 100, 24, now);
+        let worn = |buffer: &Buffer| -> HashSet<ratatui::style::Color> {
+            buffer
+                .content()
+                .iter()
+                .flat_map(|cell| [cell.fg, cell.bg])
+                .filter(|colour| matches!(colour, ratatui::style::Color::Rgb(..)))
+                .collect()
+        };
+        let dark_worn = worn(&dark);
+        assert!(dark_worn.contains(&moonlight::TEXT));
+        assert!(
+            dark_worn
+                .iter()
+                .all(|colour| moonlight::all().contains(colour))
+        );
+
+        let white = answers::Rgb {
+            r: 0xff,
+            g: 0xff,
+            b: 0xff,
+        };
+        assert!(
+            app.answered(Answer::Background(white)),
+            "a light background repaints the frame"
+        );
+        assert!(!app.answered(Answer::Background(white)));
+        let light = painted_buffer(&mut app, 100, 24, now);
+        let light_colours = lune_protocol::moonlight::LIGHT
+            .all()
+            .map(moonlight::colour_of);
+        let light_worn = worn(&light);
+        assert!(light_worn.contains(&moonlight::colour_of(lune_protocol::moonlight::LIGHT.text)));
+        assert!(
+            light_worn
+                .iter()
+                .all(|colour| light_colours.contains(colour)),
+            "{light_worn:?}"
+        );
+        for (dark_cell, light_cell) in dark.content().iter().zip(light.content()) {
+            assert_eq!(dark_cell.symbol(), light_cell.symbol());
+            assert_eq!(dark_cell.modifier, light_cell.modifier);
+        }
+
+        assert!(app.answered(Answer::Background(answers::Rgb {
+            r: 0x1c,
+            g: 0x1b,
+            b: 0x29,
+        })));
+        assert_eq!(painted_buffer(&mut app, 100, 24, now), dark);
+    }
+
+    #[test]
+    fn no_color_paints_no_moonlight_colour() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.appearance = moonlight::Appearance::Colourless;
+        let buffer = painted_buffer(&mut app, 100, 24, now);
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .all(|cell| !matches!(cell.fg, ratatui::style::Color::Rgb(..))
+                    && !matches!(cell.bg, ratatui::style::Color::Rgb(..))),
+            "NO_COLOR leaves lune's own colours off"
+        );
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::REVERSED)),
+            "NO_COLOR keeps the lit rows in reverse"
+        );
     }
 
     #[test]

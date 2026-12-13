@@ -1384,7 +1384,7 @@ mod tests {
         let row = FlowRow::of_api(&paused_dismissed).unwrap();
         assert!(row.status.is_notice_dismissed());
         assert!(!row.status.needs_you());
-        assert_eq!(row.status.hue(), lune_protocol::moonlight::MUTE);
+        assert_eq!(row.status.hue(), lune_protocol::moonlight::Hue::Mute);
 
         let mut structured = valid();
         structured.badge_kind = api::FlowBadgeKind::Unspecified.into();

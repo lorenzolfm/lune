@@ -1018,7 +1018,7 @@ fn agent_segs(agent: &AgentLine, on: Option<&str>, wall: SystemTime) -> Vec<Seg>
 }
 
 fn flow_segs(flow: &FlowLine, on: Option<&str>) -> Vec<Seg> {
-    let hue = moonlight::colour_of(flow.status.hue());
+    let hue = moonlight::hue(flow.status.hue());
     vec![
         kept("◆ ", Style::new().fg(hue)),
         kept(

@@ -46,10 +46,10 @@ const SKIP_DIRECTORIES: [&str; 9] = [
     "vendor",
 ];
 
-const ADDED_BACKGROUND: Color = Color::Rgb(0x21, 0x33, 0x2e);
-const DELETED_BACKGROUND: Color = Color::Rgb(0x36, 0x22, 0x30);
-const CURSOR_BACKGROUND: Color = Color::Rgb(0x2b, 0x29, 0x40);
-const HEADER_BACKGROUND: Color = Color::Rgb(0x23, 0x24, 0x34);
+const ADDED_BACKGROUND: Color = moonlight::ADDED;
+const DELETED_BACKGROUND: Color = moonlight::DELETED;
+const CURSOR_BACKGROUND: Color = moonlight::CURSOR;
+const HEADER_BACKGROUND: Color = moonlight::HEADER;
 
 const _: () = assert!(PANEL_WIDTH_MAX >= 20);
 const _: () = assert!(WATCH_DIRECTORIES_MAX > 0);

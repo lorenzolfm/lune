@@ -1019,7 +1019,7 @@ fn build_taken_over_flow(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<S
     }
     let flow = snapshot.taken_over_flow.as_ref()?;
     let style = Style::new()
-        .fg(moonlight::colour_of(FlowBadgeKind::Paused.hue()))
+        .fg(moonlight::hue(FlowBadgeKind::Paused.hue()))
         .add_modifier(Modifier::BOLD);
     let mut spans = Vec::with_capacity(3);
     spans.push(Span::styled(
