@@ -67,7 +67,7 @@ struct AgentView: View {
                 }
                 .disabled(answering || outbox.locked)
             } else if unread == nil {
-                ProgressView()
+                LabeledProgressView("Loading agent screen")
             }
         }
         .navigationTitle(agent?.name ?? "Agent")
@@ -110,10 +110,11 @@ struct AgentView: View {
                         Spacer()
                         if index == chosen {
                             Image(systemName: "arrowtriangle.left.fill")
-                                .accessibilityLabel("Chosen on the screen")
+                                .accessibilityHidden(true)
                         }
                     }
                 }
+                .accessibilitySelected(index == chosen)
             }
         case .words:
             TextField("Your words", text: $outbox.typed, axis: .vertical)

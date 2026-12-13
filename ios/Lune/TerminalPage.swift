@@ -320,13 +320,26 @@ struct TerminalPage: View {
     }
 }
 
+private struct KeySpec: Hashable {
+    let face: String
+    let accessibilityLabel: String
+}
+
 private struct KeyBar: View {
     @Binding var ctrl: Bool
     @Binding var typing: Bool
     let press: (KeyName) -> Void
     let type: (String) -> Void
 
-    private static let symbols = ["/", "-", "|", "~"]
+    private static let escapeKey = KeySpec(face: "esc", accessibilityLabel: "Escape")
+    private static let tabKey = KeySpec(face: "tab", accessibilityLabel: "Tab")
+    private static let controlKey = KeySpec(face: "ctrl", accessibilityLabel: "Control")
+    private static let symbols = [
+        KeySpec(face: "/", accessibilityLabel: "Slash"),
+        KeySpec(face: "-", accessibilityLabel: "Hyphen"),
+        KeySpec(face: "|", accessibilityLabel: "Pipe"),
+        KeySpec(face: "~", accessibilityLabel: "Tilde"),
+    ]
     private static let keyHeight: CGFloat = 36
     private static let keyWidthMin: CGFloat = 40
     private static let keyPadding: CGFloat = 10
@@ -337,24 +350,25 @@ private struct KeyBar: View {
         HStack(spacing: 0) {
             ScrollView(.horizontal) {
                 HStack(spacing: 0) {
-                    key("esc") { press(.escape) }
-                    key("tab") { press(.tab) }
+                    key(KeyBar.escapeKey) { press(.escape) }
+                    key(KeyBar.tabKey) { press(.tab) }
                     Button {
                         ctrl.toggle()
                     } label: {
-                        keyFace("ctrl")
+                        keyFace(KeyBar.controlKey.face)
                             .foregroundStyle(ctrl ? Palette.ink : Palette.accent)
                             .background(
                                 ctrl ? Palette.accent : .clear,
                                 in: RoundedRectangle(cornerRadius: 8))
                     }
-                    .accessibilityAddTraits(ctrl ? .isSelected : [])
+                    .accessibilityLabel(KeyBar.controlKey.accessibilityLabel)
+                    .accessibilitySelected(ctrl)
                     arrow("Left", "arrow.left", .left)
                     arrow("Up", "arrow.up", .up)
                     arrow("Down", "arrow.down", .down)
                     arrow("Right", "arrow.right", .right)
                     ForEach(KeyBar.symbols, id: \.self) { symbol in
-                        key(symbol) { type(symbol) }
+                        key(symbol) { type(symbol.face) }
                     }
                 }
                 .padding(.horizontal, 4)
@@ -378,8 +392,9 @@ private struct KeyBar: View {
         .background(Palette.surface)
     }
 
-    private func key(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { keyFace(label) }
+    private func key(_ spec: KeySpec, action: @escaping () -> Void) -> some View {
+        Button(action: action) { keyFace(spec.face) }
+            .accessibilityLabel(spec.accessibilityLabel)
     }
 
     private func arrow(_ label: String, _ systemImage: String, _ key: KeyName) -> some View {

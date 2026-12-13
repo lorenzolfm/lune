@@ -61,7 +61,7 @@ struct WorkView: View {
                     .foregroundStyle(Palette.mute)
             case nil:
                 if failed == nil {
-                    ProgressView()
+                    LabeledProgressView("Loading issues and pull requests")
                 }
             }
         }
@@ -158,16 +158,17 @@ private struct Marking<Number: WorkItemNumber>: View {
     @Binding var marked: Set<Number>
 
     var body: some View {
+        let isMarked = marked.contains(number)
         Button {
-            if marked.contains(number) {
+            if isMarked {
                 marked.remove(number)
             } else {
                 marked.insert(number)
             }
         } label: {
             HStack {
-                Image(systemName: marked.contains(number) ? "checkmark.circle.fill" : "circle")
-                    .accessibilityLabel(marked.contains(number) ? "Marked" : "Not marked")
+                Image(systemName: isMarked ? "checkmark.circle.fill" : "circle")
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading) {
                     Text("\(number.label()) \(title)")
                     if !detail.isEmpty {
@@ -176,6 +177,7 @@ private struct Marking<Number: WorkItemNumber>: View {
                 }
             }
         }
+        .accessibilitySelected(isMarked)
         .foregroundStyle(.primary)
     }
 }

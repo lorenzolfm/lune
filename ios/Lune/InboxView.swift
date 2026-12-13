@@ -37,6 +37,7 @@ struct InboxView: View {
                                     ? "line.3.horizontal.decrease.circle"
                                     : "line.3.horizontal.decrease.circle.fill")
                         }
+                        .accessibilityValue(shown(in: model) ?? "Every machine")
                     }
                     Button("Machines", systemImage: "desktopcomputer") { naming = true }
                 }
