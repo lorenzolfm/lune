@@ -27,13 +27,13 @@ struct TerminalControls: View {
                     Button("Page up", systemImage: "chevron.up") {
                         scroll(grid.halfPage)
                     }
-                    .disabled(grid.scrolledBack >= grid.scrollback)
+                    .disabled(grid.atOldest)
                     Button("Page down", systemImage: "chevron.down") {
                         scroll(-grid.halfPage)
                     }
                     .disabled(grid.scrolledBack == 0)
                     Button("Now", systemImage: "arrow.down.to.line") {
-                        scroll(-Int32(clamping: grid.scrolledBack))
+                        scroll(grid.toNow)
                     }
                     .disabled(grid.scrolledBack == 0)
                 }

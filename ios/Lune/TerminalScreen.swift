@@ -59,6 +59,14 @@ extension TerminalGrid {
     var halfPage: Int32 {
         Int32(clamping: max(rows.count / 2, 1))
     }
+
+    var toNow: Int32 {
+        -Int32(clamping: scrolledBack)
+    }
+
+    var atOldest: Bool {
+        scrolledBack >= scrollback
+    }
 }
 
 struct TerminalInput {
@@ -200,13 +208,13 @@ struct TerminalScreen: View {
                         input.scroll(grid.halfPage)
                     }
                     .labelStyle(.iconOnly)
-                    .disabled(grid.scrolledBack >= grid.scrollback)
+                    .disabled(grid.atOldest)
                     Button("Page down", systemImage: "chevron.down") {
                         input.scroll(-grid.halfPage)
                     }
                     .labelStyle(.iconOnly)
                     Button("Now") {
-                        input.scroll(-Int32(clamping: grid.scrolledBack))
+                        input.scroll(grid.toNow)
                     }
                     .font(.caption.bold())
                 }
