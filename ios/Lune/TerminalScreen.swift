@@ -137,6 +137,7 @@ struct TerminalScreen: View {
                         }
                     }
                     .onTapGesture { typing = input != nil }
+                    .accessibilityRepresentation { lines(cell) }
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
                 .background(Color(grid.background))
@@ -195,6 +196,34 @@ struct TerminalScreen: View {
                 }
             }
         }
+    }
+
+    private func lines(_ cell: CGSize) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(grid.rows.indices, id: \.self) { index in
+                Text(spoken(index))
+                    .frame(
+                        width: cell.width * CGFloat(grid.width), height: cell.height,
+                        alignment: .leading
+                    )
+                    .accessibilityActions {
+                        if input != nil {
+                            Button(typing ? "Hide keyboard" : "Show keyboard") {
+                                typing.toggle()
+                            }
+                        }
+                    }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Terminal")
+    }
+
+    private func spoken(_ index: Int) -> String {
+        let text = grid.rows[index].text
+        let line = text.isEmpty ? "Blank line" : text
+        guard let cursor = grid.cursor, Int(cursor.row) == index else { return line }
+        return "\(line), cursor at column \(Int(cursor.column) + 1)"
     }
 
     @ViewBuilder

@@ -104,6 +104,7 @@ pub struct Run {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Row {
     pub runs: Vec<Run>,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -428,6 +429,7 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
     let mut runs: Vec<Run> = Vec::new();
     let mut open: Option<Open> = None;
     let mut column: u16 = 0;
+    let mut said = String::new();
     for glyph in line.glyphs {
         let look = Look::of(glyph.style.as_ref())?;
         let (text, glyph_width) = match glyph.shows.ok_or("a glyph shows nothing")? {
@@ -449,6 +451,7 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
             .checked_add(glyph_width)
             .filter(|past| *past <= width);
         let past = past.ok_or_else(|| format!("a row of {width} columns has glyphs past it"))?;
+        said.push_str(&text);
         match &mut open {
             Some(held) if glyph_width == 1 && held.look == look => {
                 held.text.push_str(&text);
@@ -488,7 +491,8 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
         drawn_to <= width,
         "a row's runs end inside its {width} columns: {runs:?}"
     );
-    Ok(Row { runs })
+    let text = said.trim_end_matches(' ').to_owned();
+    Ok(Row { runs, text })
 }
 
 fn frame_size(size: Option<mux::Size>) -> Result<Size, String> {
@@ -1286,6 +1290,36 @@ mod tests {
         assert_eq!(
             (grid.foreground, grid.background),
             (MOONLIGHT.foreground, MOONLIGHT.background)
+        );
+    }
+
+    #[test]
+    fn a_row_reads_as_its_text_with_blanks_between_and_none_after() {
+        let mut screen = Screen::new();
+        let marked = mux::Style {
+            background: Some(palette_colour(4)),
+            ..mux::Style::default()
+        };
+        let glyphs = vec![
+            blank(),
+            narrow("l"),
+            narrow("s"),
+            blank(),
+            blank(),
+            wide("日"),
+            narrow("y"),
+            styled(blank(), marked),
+            blank(),
+        ];
+        let grid = screen
+            .apply(whole(10, vec![line(glyphs), line(vec![blank(); 10])]))
+            .unwrap();
+        let text: Vec<&str> = grid.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(text, vec![" ls  日y", ""]);
+        assert_eq!(
+            grid.rows[0].runs.last().map(|run| run.text.as_str()),
+            Some(" "),
+            "a marked blank is drawn, yet read as nothing at the row's end"
         );
     }
 
