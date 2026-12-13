@@ -1134,7 +1134,9 @@ fn head_changed_with_cache(
 
     let raw_listed;
     let listed: HashMap<&str, Listed<'_>> = if let Some(snap) = &snapshot {
-        snap.iter()
+        std::iter::once(&tip)
+            .chain(&bases)
+            .filter_map(|name| snap.get_key_value(name.as_str()))
             .map(|(name, item)| {
                 (
                     name.as_str(),
@@ -1173,54 +1175,57 @@ fn head_changed_with_cache(
         return Ok(Counted { lines: None, refs });
     }
 
-    let fork = if let (Some(common), Some(cache), Some(head_oid)) =
-        (ctx.common, ctx.cache, ctx.head_oid)
-    {
-        if let Cached::Hit(cached) = cache.merge_base(common, head_oid, base) {
-            let Some(fork) = cached else {
+    let keyed = match (ctx.common, ctx.cache, ctx.head_oid) {
+        (Some(common), Some(cache), Some(head)) => Some((common, cache, head)),
+        _ => None,
+    };
+    let fork = match keyed.map(|(common, cache, head)| cache.merge_base(common, head, base)) {
+        Some(Cached::Hit(Some(fork))) => fork,
+        Some(Cached::Hit(None)) => return Ok(Counted { lines: None, refs }),
+        Some(Cached::Miss) | None => {
+            let head = keyed.map_or("HEAD", |(_, _, head)| head);
+            let forked = match git("merge-base", &[], &[head, base])? {
+                Ran::Ended { status, .. } if status.code() == Some(1) => None,
+                ran => {
+                    let said = ran
+                        .answer()
+                        .map_err(|why| format!("git merge-base said {why}"))?;
+                    Some(one_line(said).ok_or("git merge-base named no commit")?)
+                }
+            };
+            if let Some((common, cache, head)) = keyed {
+                cache.remember_merge_base(common, head, base, forked.clone());
+            }
+            let Some(fork) = forked else {
                 return Ok(Counted { lines: None, refs });
             };
-            fork
-        } else {
-            let fork = match git("merge-base", &[], &["HEAD", base])? {
-                Ran::Ended { status, .. } if status.code() == Some(1) => {
-                    cache.remember_merge_base(common, head_oid, base, None);
-                    return Ok(Counted { lines: None, refs });
-                }
-                ran => ran
-                    .answer()
-                    .map_err(|why| format!("git merge-base said {why}"))?,
-            };
-            let fork = one_line(fork).ok_or("git merge-base named no commit")?;
-            cache.remember_merge_base(common, head_oid, base, Some(fork.clone()));
             fork
         }
-    } else {
-        let fork = match git("merge-base", &[], &["HEAD", base])? {
-            Ran::Ended { status, .. } if status.code() == Some(1) => {
-                return Ok(Counted { lines: None, refs });
-            }
-            ran => ran
-                .answer()
-                .map_err(|why| format!("git merge-base said {why}"))?,
-        };
-        one_line(fork).ok_or("git merge-base named no commit")?
     };
 
-    if ctx.clean
-        && let (Some(common), Some(cache), Some(head_oid)) = (ctx.common, ctx.cache, ctx.head_oid)
-        && let Cached::Hit(lines) = cache.clean_changed(common, head_oid, &fork)
+    let clean = keyed.filter(|_| ctx.clean);
+    if let Some((common, cache, head)) = clean
+        && let Cached::Hit(lines) = cache.clean_changed(common, head, &fork)
     {
         return Ok(Counted { lines, refs });
     }
 
-    let said = git(
-        "diff-index",
-        &["-M", "--numstat", "--no-textconv"],
-        &[&fork],
-    )?
-    .answer()
-    .map_err(|why| format!("git diff-index said {why}"))?;
+    let said = match clean {
+        Some((_, _, head)) => git(
+            "diff-tree",
+            &["-r", "-M", "--numstat", "--no-textconv"],
+            &[&fork, head],
+        )?
+        .answer()
+        .map_err(|why| format!("git diff-tree said {why}"))?,
+        None => git(
+            "diff-index",
+            &["-M", "--numstat", "--no-textconv"],
+            &[&fork],
+        )?
+        .answer()
+        .map_err(|why| format!("git diff-index said {why}"))?,
+    };
     let (mut added, mut deleted) = (0u32, 0u32);
     for line in String::from_utf8_lossy(&said).lines() {
         let mut fields = line.split('\t');
@@ -1230,15 +1235,13 @@ fn head_changed_with_cache(
         let Some(fewer) = fields.next().and_then(|count| count.parse::<u32>().ok()) else {
             continue;
         };
-        let room = "git diff-index said more lines than there is room to count";
+        let room = "git said more changed lines than there is room to count";
         added = added.checked_add(more).ok_or(room)?;
         deleted = deleted.checked_add(fewer).ok_or(room)?;
     }
     let lines = Changed::new(added, deleted);
-    if ctx.clean
-        && let (Some(common), Some(cache), Some(head_oid)) = (ctx.common, ctx.cache, ctx.head_oid)
-    {
-        cache.remember_clean_changed(common, head_oid, &fork, lines);
+    if let Some((common, cache, head)) = clean {
+        cache.remember_clean_changed(common, head, &fork, lines);
     }
     Ok(Counted { lines, refs })
 }
@@ -5164,7 +5167,7 @@ impl Tree {
                 why: FoldersOnly::Unlisted(_),
                 ..
             }
-            | Watching::Sweep { .. } => true,
+            | Watching::Sweep { .. } => false,
         }
     }
 }
@@ -5292,12 +5295,12 @@ impl Tree {
     fn watch(
         before: Option<Tree>,
         place: Place,
-        tracked: Option<Tracked>,
+        place_stamp: Option<PlaceStamp>,
+        listing: Option<Listing>,
         watches: &mut Watches,
         troubles: &mut Troubles,
     ) -> (Tree, bool, bool) {
         let index = stamp(place.own.join("index").as_path());
-        let place_stamp = place.stamp();
         let reuse = match before {
             Some(tree) => {
                 let dirs = tree
@@ -5355,8 +5358,8 @@ impl Tree {
             }
             None => None,
         };
-        let (tracked, effective_index, needs_relist) = match (&reuse, tracked) {
-            (_, Some(tracked)) => (tracked, index, false),
+        let (tracked, effective_index, needs_relist) = match (&reuse, listing) {
+            (_, Some(listing)) => (listing.tracked, listing.index, false),
             (
                 Some(TreeReuse {
                     previous: Tracked::Listed(old_tracked),
@@ -5789,16 +5792,19 @@ fn assert_watches_consistent(
 fn locate(
     dir: &Dir,
     before: Placed,
-    outcome: PlaceOutcome,
-    tracked: Option<Tracked>,
+    placing: Placing,
     asked: &BTreeMap<Dir, Asked>,
     trees: &mut HashMap<AbsPath, Tree>,
     watches: &mut Watches,
     troubles: &mut Troubles,
 ) -> (Placed, bool, bool) {
     assert!(!asked.contains_key(dir));
-    let (placed, anew, needs_relist) = match outcome {
-        PlaceOutcome::In(place) => {
+    let (placed, anew, needs_relist) = match placing {
+        Placing::In {
+            place,
+            stamp,
+            listing,
+        } => {
             match before {
                 Placed::Outside(outside) => {
                     if let Some(id) = outside.watching.into_id() {
@@ -5813,11 +5819,11 @@ fn locate(
             }
             let top = place.top.clone();
             let (tree, anew, needs_relist) =
-                Tree::watch(trees.remove(&top), place, tracked, watches, troubles);
+                Tree::watch(trees.remove(&top), place, stamp, listing, watches, troubles);
             trees.insert(top.clone(), tree);
             (Placed::In(top), anew, needs_relist)
         }
-        PlaceOutcome::Outside => {
+        Placing::Outside => {
             let before = match before {
                 Placed::Outside(outside) => Some(outside),
                 Placed::In(old_top) => {
@@ -5829,7 +5835,7 @@ fn locate(
             let (outside, anew) = Outside::watch(dir, before, watches, troubles);
             (Placed::Outside(outside), anew, false)
         }
-        PlaceOutcome::Unanswered => (before, false, false),
+        Placing::Unanswered => (before, false, false),
     };
     assert!(trees.len() <= WATCHES_MAX);
     (placed, anew, needs_relist)
@@ -6133,8 +6139,59 @@ impl Flight {
 }
 
 enum PlacementTask {
-    Cached(Place),
+    Cached { place: Place, stamp: PlaceStamp },
     Discover { prev: Option<Place> },
+}
+
+struct Listing {
+    index: Option<(u64, u64, SystemTime)>,
+    tracked: Tracked,
+}
+
+impl Listing {
+    fn of(place: &Place) -> Listing {
+        let index = stamp(place.own.join("index").as_path());
+        let tracked = list_tracked(place);
+        Listing { index, tracked }
+    }
+}
+
+enum Placing {
+    In {
+        place: Place,
+        stamp: Option<PlaceStamp>,
+        listing: Option<Listing>,
+    },
+    Outside,
+    Unanswered,
+}
+
+impl Placing {
+    fn found(place: Place, listed: bool) -> Placing {
+        let stamp = place.stamp();
+        let listing = listed.then(|| Listing::of(&place));
+        Placing::In {
+            place,
+            stamp,
+            listing,
+        }
+    }
+
+    fn for_member(&mut self) -> Placing {
+        match self {
+            Placing::In {
+                place,
+                stamp,
+                listing,
+            } => Placing::In {
+                place: place.clone(),
+                stamp: stamp.clone(),
+                listing: listing.take(),
+            },
+            Placing::Outside => Placing::Outside,
+            Placing::Unanswered => Placing::Unanswered,
+        }
+    }
 }
 
 struct Asking {
@@ -6150,8 +6207,7 @@ struct Asking {
 struct Answered {
     target: Target,
     id: FlightId,
-    placement: PlaceOutcome,
-    tracked: Option<Tracked>,
+    placing: Placing,
     said: Stood,
     ended: Instant,
     took: Duration,
@@ -6259,63 +6315,7 @@ impl Pool {
                         };
                         let reply = match job {
                             PoolJob::Status(asking) => {
-                                let started = Instant::now();
-                                let (placement, effective_place, kind, tracked) = match asking
-                                    .placement
-                                {
-                                    PlacementTask::Cached(place) => {
-                                        let tracked =
-                                            asking.need_tracked.then(|| list_tracked(&place));
-                                        (
-                                            PlaceOutcome::In(place.clone()),
-                                            Some(place),
-                                            PlacedKind::In,
-                                            tracked,
-                                        )
-                                    }
-                                    PlacementTask::Discover { prev } => match place(&asking.dir) {
-                                        PlaceOutcome::In(found) => {
-                                            let need = asking.need_tracked
-                                                || prev.as_ref() != Some(&found);
-                                            let tracked = need.then(|| list_tracked(&found));
-                                            (
-                                                PlaceOutcome::In(found.clone()),
-                                                Some(found),
-                                                PlacedKind::In,
-                                                tracked,
-                                            )
-                                        }
-                                        PlaceOutcome::Outside => {
-                                            (PlaceOutcome::Outside, None, PlacedKind::Outside, None)
-                                        }
-                                        PlaceOutcome::Unanswered => {
-                                            (PlaceOutcome::Unanswered, prev, asking.kind, None)
-                                        }
-                                    },
-                                };
-                                let status_dir = effective_place
-                                    .as_ref()
-                                    .and_then(|place| place.top.to_str())
-                                    .and_then(|top| Dir::parse(top).ok())
-                                    .unwrap_or_else(|| asking.dir.clone());
-                                let said = status_with_cache(
-                                    &status_dir,
-                                    kind,
-                                    effective_place.as_ref().map(|place| &place.common),
-                                    effective_place.as_ref().map(|place| &place.own),
-                                    Some(&cache),
-                                    asking.refs_gen,
-                                );
-                                let ended = Instant::now();
-                                PoolAnswer::Status(Box::new(Answered {
-                                    target: asking.target,
-                                    id: asking.id,
-                                    placement,
-                                    tracked,
-                                    said,
-                                    ended,
-                                    took: ended.duration_since(started),
-                                }))
+                                PoolAnswer::Status(Box::new(answer_status(asking, &cache)))
                             }
                             PoolJob::VerifyPlace {
                                 dir,
@@ -6352,6 +6352,7 @@ impl Pool {
     fn submit_status(&self, asking: Asking) {
         let (lock, ready) = &*self.queue;
         let mut guard = lock.lock().expect("git status queue mutex poisoned");
+        assert!(guard.statuses.len() < self.workers);
         guard.statuses.push_back(asking);
         ready.notify_one();
     }
@@ -6366,8 +6367,58 @@ impl Pool {
     fn submit_refresh_resolve(&self, key: RefreshKey) {
         let (lock, ready) = &*self.queue;
         let mut guard = lock.lock().expect("git status queue mutex poisoned");
+        assert!(guard.refreshes.len() < REFRESHES_MAX);
         guard.refreshes.push_back(key);
         ready.notify_one();
+    }
+}
+
+fn answer_status(asking: Asking, cache: &StatusCache) -> Answered {
+    let started = Instant::now();
+    let (placing, fallback) = match asking.placement {
+        PlacementTask::Cached { place, stamp } => {
+            let listing = asking.need_tracked.then(|| Listing::of(&place));
+            let placing = Placing::In {
+                place,
+                stamp: Some(stamp),
+                listing,
+            };
+            (placing, None)
+        }
+        PlacementTask::Discover { prev } => {
+            assert!(asking.need_tracked);
+            match place(&asking.dir) {
+                PlaceOutcome::In(found) => (Placing::found(found, true), None),
+                PlaceOutcome::Outside => (Placing::Outside, None),
+                PlaceOutcome::Unanswered => (Placing::Unanswered, prev),
+            }
+        }
+    };
+    let (status_place, kind) = match &placing {
+        Placing::In { place, .. } => (Some(place), PlacedKind::In),
+        Placing::Outside => (None, PlacedKind::Outside),
+        Placing::Unanswered => (fallback.as_ref(), asking.kind),
+    };
+    let status_dir = status_place
+        .and_then(|place| place.top.to_str())
+        .and_then(|top| Dir::parse(top).ok())
+        .unwrap_or_else(|| asking.dir.clone());
+    let said = status_with_cache(
+        &status_dir,
+        kind,
+        status_place.map(|place| &place.common),
+        status_place.map(|place| &place.own),
+        Some(cache),
+        asking.refs_gen,
+    );
+    let ended = Instant::now();
+    Answered {
+        target: asking.target,
+        id: asking.id,
+        placing,
+        said,
+        ended,
+        took: ended.duration_since(started),
     }
 }
 
@@ -6556,7 +6607,7 @@ impl Follow {
                     if let Some(trouble) = &trouble {
                         self.troubles.say(trouble.clone());
                     }
-                    let mut tracked = answered.tracked;
+                    let mut placing = answered.placing;
                     let mut landed_top: Option<AbsPath> = None;
                     let mut publish_members: Vec<(Dir, Option<Why>)> =
                         Vec::with_capacity(flight.members.len());
@@ -6575,15 +6626,10 @@ impl Follow {
                             took: answered.took,
                             trouble: trouble.clone(),
                         });
-                        let member_tracked = match &answered.placement {
-                            PlaceOutcome::In(_) => tracked.take(),
-                            PlaceOutcome::Outside | PlaceOutcome::Unanswered => None,
-                        };
                         let (placed, anew, needs_relist) = locate(
                             &dir,
                             was.placed,
-                            answered.placement.clone(),
-                            member_tracked,
+                            placing.for_member(),
                             &self.asked,
                             &mut self.trees,
                             &mut self.watches,
@@ -6806,11 +6852,11 @@ impl Follow {
                     .trees
                     .get(top)
                     .filter(|tree| placement_valid(&dir, was.canonical.as_ref(), tree))
-                    .map(|tree| tree.place.clone()),
+                    .and_then(|tree| Some((tree.place.clone(), tree.stamp.clone()?))),
                 _ => None,
             };
             let target = match &cached_place {
-                Some(place) => Target::Tree(place.top.clone()),
+                Some((place, _)) => Target::Tree(place.top.clone()),
                 None => hint_top(&dir).map_or_else(|| Target::Dir(dir.clone()), Target::Tree),
             };
             let room = self.flights.len() < self.pool.workers;
@@ -6831,14 +6877,14 @@ impl Follow {
             } else {
                 let (id, started) = (self.next_flight(), Instant::now());
                 let need_tracked = match &cached_place {
-                    Some(place) => self
+                    Some((place, _)) => self
                         .trees
                         .get(&place.top)
                         .is_none_or(|tree| tree.needs_relist(&self.watches)),
                     None => true,
                 };
                 let placement = match cached_place {
-                    Some(place) => PlacementTask::Cached(place),
+                    Some((place, stamp)) => PlacementTask::Cached { place, stamp },
                     None => PlacementTask::Discover {
                         prev: was
                             .placed
@@ -6979,10 +7025,23 @@ impl Follow {
             if resolved.contains_key(key) {
                 continue;
             }
-            let cached = self.resolve_cached_refresh_key(key);
-            if cached.is_none() && self.resolving_refreshes.insert(key.clone()) {
-                self.pool.submit_refresh_resolve(key.clone());
-            }
+            let cached = match self.resolve_cached_refresh_key(key) {
+                Some(target) => Some(target),
+                None if self.resolving_refreshes.contains(key) => None,
+                None if self.resolving_refreshes.len() < REFRESHES_MAX => {
+                    self.resolving_refreshes.insert(key.clone());
+                    self.pool.submit_refresh_resolve(key.clone());
+                    None
+                }
+                None => {
+                    self.troubles.say(format!(
+                        "git is placing {REFRESHES_MAX} folders already, so {} is not refreshed",
+                        key.display()
+                    ));
+                    Some(ResolvedTarget::Failed)
+                }
+            };
+            assert!(self.resolving_refreshes.len() <= REFRESHES_MAX);
             resolved.insert(key.clone(), cached);
         }
         assert!(resolved.len() <= REFRESHES_MAX);
@@ -7920,9 +7979,15 @@ mod tests {
         let mut troubles = Troubles::default();
         let at = root.to_str().unwrap();
         let first = place(at).unwrap_in();
-        let tracked = super::list_tracked(&first);
-        let (tree, anew, needs_relist) =
-            Tree::watch(None, first, Some(tracked), &mut watches, &mut troubles);
+        let (place_stamp, listing) = (first.stamp(), super::Listing::of(&first));
+        let (tree, anew, needs_relist) = Tree::watch(
+            None,
+            first,
+            place_stamp,
+            Some(listing),
+            &mut watches,
+            &mut troubles,
+        );
         assert!(anew);
         assert!(!needs_relist);
         let Watching::Whole { id, .. } = &tree.watching else {
@@ -7936,9 +8001,15 @@ mod tests {
         assert!(git(root.as_path(), &["commit", "-q", "-m", "edit"]));
         assert_ne!(stamp(tree.place.own.join("index").as_path()), tree.index);
         let next = place(at).unwrap_in();
-        let tracked = super::list_tracked(&next);
-        let (tree, anew, needs_relist) =
-            Tree::watch(Some(tree), next, Some(tracked), &mut watches, &mut troubles);
+        let (place_stamp, listing) = (next.stamp(), super::Listing::of(&next));
+        let (tree, anew, needs_relist) = Tree::watch(
+            Some(tree),
+            next,
+            place_stamp,
+            Some(listing),
+            &mut watches,
+            &mut troubles,
+        );
         assert!(!anew);
         assert!(!needs_relist);
         assert_eq!(tree.watching.id().map(TreeWatch::id), Some(id));
@@ -7949,9 +8020,15 @@ mod tests {
         assert!(git(root.as_path(), &["add", "extra/mod.rs"]));
         assert!(git(root.as_path(), &["commit", "-q", "-m", "extra"]));
         let next = place(at).unwrap_in();
-        let tracked = super::list_tracked(&next);
-        let (tree, anew, needs_relist) =
-            Tree::watch(Some(tree), next, Some(tracked), &mut watches, &mut troubles);
+        let (place_stamp, listing) = (next.stamp(), super::Listing::of(&next));
+        let (tree, anew, needs_relist) = Tree::watch(
+            Some(tree),
+            next,
+            place_stamp,
+            Some(listing),
+            &mut watches,
+            &mut troubles,
+        );
         assert!(anew);
         assert!(!needs_relist);
         assert_eq!(tree.watching.id().map(TreeWatch::id), Some(id));
@@ -7960,9 +8037,15 @@ mod tests {
         assert!(git(root.as_path(), &["rm", "-q", "-r", "extra"]));
         assert!(git(root.as_path(), &["commit", "-q", "-m", "drop"]));
         let next = place(at).unwrap_in();
-        let tracked = super::list_tracked(&next);
-        let (tree, anew, needs_relist) =
-            Tree::watch(Some(tree), next, Some(tracked), &mut watches, &mut troubles);
+        let (place_stamp, listing) = (next.stamp(), super::Listing::of(&next));
+        let (tree, anew, needs_relist) = Tree::watch(
+            Some(tree),
+            next,
+            place_stamp,
+            Some(listing),
+            &mut watches,
+            &mut troubles,
+        );
         assert!(anew);
         assert!(!needs_relist);
         assert_eq!(tree.watching.id().map(TreeWatch::id), Some(id));
@@ -8444,16 +8527,10 @@ mod tests {
         let mut watches = Watches::new(wake);
         let mut troubles = Troubles::default();
 
-        let outcome = place(followed.as_str());
-        let tracked = match &outcome {
-            super::PlaceOutcome::In(found) => Some(super::list_tracked(found)),
-            super::PlaceOutcome::Outside | super::PlaceOutcome::Unanswered => None,
-        };
         let (placed, _, _) = locate(
             &followed,
             Placed::Unsaid,
-            outcome,
-            tracked,
+            placing(followed.as_str()),
             &asked,
             &mut trees,
             &mut watches,
@@ -8465,12 +8542,10 @@ mod tests {
         assert_eq!(watches.outside_count(), 0);
 
         fs::remove_dir_all(root.join(".git").as_path()).unwrap();
-        let outcome = place(followed.as_str());
         let (placed, _, _) = locate(
             &followed,
             placed,
-            outcome,
-            None,
+            placing(followed.as_str()),
             &asked,
             &mut trees,
             &mut watches,
@@ -10758,6 +10833,14 @@ mod tests {
         assert!(!hears(&main, "/r/repo/.git/refs/heads/main"));
         let all = super::RefFilter::of(&place, super::WantedRefs::All);
         assert!(hears(&all, "/r/repo/.git/refs/heads/main"));
+    }
+
+    fn placing(dir: &str) -> super::Placing {
+        match place(dir) {
+            super::PlaceOutcome::In(found) => super::Placing::found(found, true),
+            super::PlaceOutcome::Outside => super::Placing::Outside,
+            super::PlaceOutcome::Unanswered => super::Placing::Unanswered,
+        }
     }
 
     struct SpawnGuard {
