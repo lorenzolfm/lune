@@ -1,6 +1,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 use crate::highlight::{Language, TokenSpan, highlight_line};
 use crate::words::{ByteSpan, pair_emphasis};
@@ -168,31 +169,113 @@ impl FileChange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ContextLine {
     pub old_line: u32,
     pub new_line: u32,
     pub text: String,
-    pub syntax: Vec<TokenSpan>,
+    syntax: OnceLock<Vec<TokenSpan>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl ContextLine {
+    #[must_use]
+    pub fn syntax(&self, language: Language) -> &[TokenSpan] {
+        self.syntax
+            .get_or_init(|| highlight_line(&self.text, language))
+            .as_slice()
+    }
+
+    #[must_use]
+    pub fn is_syntax_cached(&self) -> bool {
+        self.syntax.get().is_some()
+    }
+}
+
+impl PartialEq for ContextLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.old_line == other.old_line
+            && self.new_line == other.new_line
+            && self.text == other.text
+    }
+}
+
+impl Eq for ContextLine {}
+
+#[derive(Clone, Debug)]
 pub struct ChangedLine {
     pub line: u32,
     pub text: String,
-    pub syntax: Vec<TokenSpan>,
-    pub emphasis: Vec<ByteSpan>,
+    syntax: OnceLock<Vec<TokenSpan>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl ChangedLine {
+    #[must_use]
+    pub fn syntax(&self, language: Language) -> &[TokenSpan] {
+        self.syntax
+            .get_or_init(|| highlight_line(&self.text, language))
+            .as_slice()
+    }
+
+    #[must_use]
+    pub fn is_syntax_cached(&self) -> bool {
+        self.syntax.get().is_some()
+    }
+}
+
+impl PartialEq for ChangedLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line && self.text == other.text
+    }
+}
+
+impl Eq for ChangedLine {}
+
+type EmphasisPair = (Vec<Vec<ByteSpan>>, Vec<Vec<ByteSpan>>);
+
+#[derive(Clone, Debug, Default)]
+pub struct EmphasisCache(OnceLock<EmphasisPair>);
+
+impl EmphasisCache {
+    #[must_use]
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum ChangedBlock {
     Deleted(NonEmpty<ChangedLine>),
     Added(NonEmpty<ChangedLine>),
     Modified {
         deleted: NonEmpty<ChangedLine>,
         added: NonEmpty<ChangedLine>,
+        emphasis: EmphasisCache,
     },
 }
+
+impl PartialEq for ChangedBlock {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ChangedBlock::Deleted(left), ChangedBlock::Deleted(right))
+            | (ChangedBlock::Added(left), ChangedBlock::Added(right)) => left == right,
+            (
+                ChangedBlock::Modified {
+                    deleted: left_deleted,
+                    added: left_added,
+                    ..
+                },
+                ChangedBlock::Modified {
+                    deleted: right_deleted,
+                    added: right_added,
+                    ..
+                },
+            ) => left_deleted == right_deleted && left_added == right_added,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ChangedBlock {}
 
 impl ChangedBlock {
     #[must_use]
@@ -208,6 +291,55 @@ impl ChangedBlock {
         match self {
             ChangedBlock::Added(lines) | ChangedBlock::Modified { added: lines, .. } => lines,
             ChangedBlock::Deleted(_) => &[],
+        }
+    }
+
+    fn emphasis(&self) -> Option<&EmphasisPair> {
+        match self {
+            ChangedBlock::Deleted(_) | ChangedBlock::Added(_) => None,
+            ChangedBlock::Modified {
+                deleted,
+                added,
+                emphasis,
+            } => Some(emphasis.0.get_or_init(|| {
+                let deleted_refs: Vec<&str> =
+                    deleted.iter().map(|line| line.text.as_str()).collect();
+                let added_refs: Vec<&str> = added.iter().map(|line| line.text.as_str()).collect();
+                let (deleted_emphasis, added_emphasis) = pair_emphasis(&deleted_refs, &added_refs);
+                assert_eq!(
+                    deleted_emphasis.len(),
+                    deleted.len(),
+                    "deleted emphasis matches lines"
+                );
+                assert_eq!(
+                    added_emphasis.len(),
+                    added.len(),
+                    "added emphasis matches lines"
+                );
+                (deleted_emphasis, added_emphasis)
+            })),
+        }
+    }
+
+    #[must_use]
+    pub fn deleted_emphasis(&self, index: usize) -> &[ByteSpan] {
+        self.emphasis()
+            .and_then(|(deleted, _)| deleted.get(index))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn added_emphasis(&self, index: usize) -> &[ByteSpan] {
+        self.emphasis()
+            .and_then(|(_, added)| added.get(index))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn is_emphasis_cached(&self) -> bool {
+        match self {
+            ChangedBlock::Deleted(_) | ChangedBlock::Added(_) => false,
+            ChangedBlock::Modified { emphasis, .. } => emphasis.0.get().is_some(),
         }
     }
 
@@ -275,6 +407,7 @@ pub struct FilePatch {
     pub body: FileBody,
     pub added: u32,
     pub deleted: u32,
+    language: Language,
 }
 
 impl FilePatch {
@@ -299,8 +432,8 @@ impl FilePatch {
     }
 
     #[must_use]
-    pub fn language(&self) -> Language {
-        Language::from_path(self.path().as_str())
+    pub const fn language(&self) -> Language {
+        self.language
     }
 }
 
@@ -367,13 +500,11 @@ impl Patch {
                 break;
             }
             let text = bound_line(line);
-            let syntax = highlight_line(&text, language);
             let line_number = u32::try_from(index + 1).expect("bounded line index fits u32");
             added_lines.push(ChangedLine {
                 line: line_number,
                 text,
-                syntax,
-                emphasis: Vec::new(),
+                syntax: OnceLock::new(),
             });
         }
         assert!(
@@ -398,6 +529,7 @@ impl Patch {
             body: FileBody::Text(hunks),
             added: count,
             deleted: 0,
+            language,
         });
         assert!(
             self.files.len() <= FILES_MAX,
@@ -417,15 +549,6 @@ struct FileBuilder {
 }
 
 impl FileBuilder {
-    fn language(&self) -> Language {
-        let path = self
-            .new_path
-            .as_ref()
-            .or(self.old_path.as_ref())
-            .map_or("", FilePath::as_str);
-        Language::from_path(path)
-    }
-
     fn finish(self) -> Option<FilePatch> {
         let change = match self.status {
             FileStatus::Added => FileChange::Added(self.new_path.or(self.old_path)?),
@@ -437,6 +560,7 @@ impl FileBuilder {
             },
             FileStatus::Modified => FileChange::Modified(self.new_path.or(self.old_path)?),
         };
+        let language = Language::from_path(change.path().as_str());
         let (body, added, deleted) = if self.binary {
             (FileBody::Binary, 0, 0)
         } else {
@@ -447,6 +571,7 @@ impl FileBuilder {
             body,
             added,
             deleted,
+            language,
         })
     }
 }
@@ -501,29 +626,14 @@ impl HunkBuilder {
         if self.pending_deleted.is_empty() && self.pending_added.is_empty() {
             return;
         }
-        let mut deleted = std::mem::take(&mut self.pending_deleted);
-        let mut added = std::mem::take(&mut self.pending_added);
-        let deleted_refs: Vec<&str> = deleted.iter().map(|line| line.text.as_str()).collect();
-        let added_refs: Vec<&str> = added.iter().map(|line| line.text.as_str()).collect();
-        let (deleted_emphasis, added_emphasis) = pair_emphasis(&deleted_refs, &added_refs);
-        assert_eq!(
-            deleted_emphasis.len(),
-            deleted.len(),
-            "deleted emphasis matches lines"
-        );
-        assert_eq!(
-            added_emphasis.len(),
-            added.len(),
-            "added emphasis matches lines"
-        );
-        for (line, emphasis) in deleted.iter_mut().zip(deleted_emphasis) {
-            line.emphasis = emphasis;
-        }
-        for (line, emphasis) in added.iter_mut().zip(added_emphasis) {
-            line.emphasis = emphasis;
-        }
+        let deleted = std::mem::take(&mut self.pending_deleted);
+        let added = std::mem::take(&mut self.pending_added);
         let changed = match (NonEmpty::new(deleted), NonEmpty::new(added)) {
-            (Some(deleted), Some(added)) => ChangedBlock::Modified { deleted, added },
+            (Some(deleted), Some(added)) => ChangedBlock::Modified {
+                deleted,
+                added,
+                emphasis: EmphasisCache::new(),
+            },
             (Some(deleted), None) => ChangedBlock::Deleted(deleted),
             (None, Some(added)) => ChangedBlock::Added(added),
             (None, None) => return,
@@ -538,9 +648,8 @@ impl HunkBuilder {
         self.blocks.push(Block::Context(lines));
     }
 
-    fn push_context(&mut self, text: String, language: Language) {
+    fn push_context(&mut self, text: String) {
         self.flush_changed();
-        let syntax = highlight_line(&text, language);
         let old_line = self.old_next;
         let new_line = self.new_next;
         self.old_next = self.old_next.saturating_add(1);
@@ -549,33 +658,29 @@ impl HunkBuilder {
             old_line,
             new_line,
             text,
-            syntax,
+            syntax: OnceLock::new(),
         });
     }
 
-    fn push_deleted(&mut self, text: String, language: Language) {
+    fn push_deleted(&mut self, text: String) {
         self.flush_context();
-        let syntax = highlight_line(&text, language);
         let line = self.old_next;
         self.old_next = self.old_next.saturating_add(1);
         self.pending_deleted.push(ChangedLine {
             line,
             text,
-            syntax,
-            emphasis: Vec::new(),
+            syntax: OnceLock::new(),
         });
     }
 
-    fn push_added(&mut self, text: String, language: Language) {
+    fn push_added(&mut self, text: String) {
         self.flush_context();
-        let syntax = highlight_line(&text, language);
         let line = self.new_next;
         self.new_next = self.new_next.saturating_add(1);
         self.pending_added.push(ChangedLine {
             line,
             text,
-            syntax,
-            emphasis: Vec::new(),
+            syntax: OnceLock::new(),
         });
     }
 
@@ -661,27 +766,26 @@ impl Parser {
                 .current_file
                 .as_mut()
                 .expect("a hunk belongs to a file");
-            let language = file.language();
             if let Some(body) = line.strip_prefix('+') {
                 self.total_lines += 1;
                 file.added = file.added.saturating_add(1);
-                hunk.push_added(bound_line(body), language);
+                hunk.push_added(bound_line(body));
                 return true;
             }
             if let Some(body) = line.strip_prefix('-') {
                 self.total_lines += 1;
                 file.deleted = file.deleted.saturating_add(1);
-                hunk.push_deleted(bound_line(body), language);
+                hunk.push_deleted(bound_line(body));
                 return true;
             }
             if let Some(body) = line.strip_prefix(' ') {
                 self.total_lines += 1;
-                hunk.push_context(bound_line(body), language);
+                hunk.push_context(bound_line(body));
                 return true;
             }
             if line.is_empty() {
                 self.total_lines += 1;
-                hunk.push_context(String::new(), language);
+                hunk.push_context(String::new());
                 return true;
             }
             if line.starts_with("\\ No newline at end of file") {
@@ -939,20 +1043,24 @@ index 1234567..89abcdef 100644
 
         let hunk0 = &file.hunks()[0];
         assert_eq!(hunk0.blocks.len(), 3);
-        let Block::Changed(ChangedBlock::Modified { deleted, added }) = &hunk0.blocks[1] else {
+        let Block::Changed(changed0) = &hunk0.blocks[1] else {
+            panic!("expected modified changed block");
+        };
+        let ChangedBlock::Modified { deleted, added, .. } = changed0 else {
             panic!("expected modified changed block");
         };
         assert_eq!(deleted[0].line, 15);
         assert_eq!(added[0].line, 15);
-        assert_eq!(added[0].emphasis.len(), 1);
+        let added_emphasis = changed0.added_emphasis(0);
+        assert_eq!(added_emphasis.len(), 1);
         assert_eq!(
-            &added[0].text[added[0].emphasis[0].start..added[0].emphasis[0].end],
+            &added[0].text[added_emphasis[0].start..added_emphasis[0].end],
             "4 * "
         );
 
         let hunk1 = &file.hunks()[1];
         assert_eq!(hunk1.heading, "struct CommitMonth {");
-        let Block::Changed(ChangedBlock::Modified { deleted, added }) = &hunk1.blocks[1] else {
+        let Block::Changed(ChangedBlock::Modified { deleted, added, .. }) = &hunk1.blocks[1] else {
             panic!("expected modified changed block");
         };
         assert_eq!(deleted.len(), 3);
@@ -1036,5 +1144,114 @@ deleted file mode 100644
         assert!(patch.truncated);
         assert!(patch.line_count() <= LINES_MAX);
         assert_eq!(unquote_path("\"\\0—x\""), "0—x");
+    }
+
+    #[test]
+    fn lazy_decoration_populates_on_first_access_and_preserves_structural_equality() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Patch>();
+
+        let mut patch = Patch::parse(SAMPLE.as_bytes());
+        patch.push_untracked(
+            FilePath::parse("src/extra.rs").unwrap(),
+            "pub fn extra() -> usize { 42 }\n",
+        );
+        let unpopulated = patch.clone();
+
+        for file in &patch.files {
+            for hunk in file.hunks() {
+                for block in &hunk.blocks {
+                    match block {
+                        Block::Context(lines) => {
+                            for line in lines.as_slice() {
+                                assert!(
+                                    !line.is_syntax_cached(),
+                                    "context syntax must stay uninitialized after parse"
+                                );
+                            }
+                        }
+                        Block::Changed(changed) => {
+                            assert!(
+                                !changed.is_emphasis_cached(),
+                                "block emphasis must stay uninitialized after parse"
+                            );
+                            for line in changed.deleted() {
+                                assert!(
+                                    !line.is_syntax_cached(),
+                                    "deleted syntax must stay uninitialized after parse"
+                                );
+                            }
+                            for line in changed.added() {
+                                assert!(
+                                    !line.is_syntax_cached(),
+                                    "added syntax must stay uninitialized after parse"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let file0 = &patch.files[0];
+        assert_eq!(file0.language(), Language::Rust);
+        let hunk0 = &file0.hunks()[0];
+
+        let Block::Context(context_lines) = &hunk0.blocks[0] else {
+            panic!("expected leading context block");
+        };
+        assert_eq!(
+            context_lines[0].syntax(file0.language()),
+            highlight_line(&context_lines[0].text, file0.language()).as_slice()
+        );
+        assert!(context_lines[0].is_syntax_cached());
+
+        let Block::Changed(changed0) = &hunk0.blocks[1] else {
+            panic!("expected modified changed block");
+        };
+        let deleted_refs: Vec<&str> = changed0
+            .deleted()
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        let added_refs: Vec<&str> = changed0
+            .added()
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        let (expected_del_emph, expected_add_emph) = pair_emphasis(&deleted_refs, &added_refs);
+
+        assert_eq!(
+            changed0.deleted()[0].syntax(file0.language()),
+            highlight_line(&changed0.deleted()[0].text, file0.language()).as_slice()
+        );
+        assert!(changed0.deleted()[0].is_syntax_cached());
+        assert!(!changed0.is_emphasis_cached());
+
+        assert_eq!(
+            changed0.deleted_emphasis(0),
+            expected_del_emph[0].as_slice()
+        );
+        assert!(changed0.is_emphasis_cached());
+        assert_eq!(changed0.added_emphasis(0), expected_add_emph[0].as_slice());
+
+        // Untracked file is ChangedBlock::Added: emphasis stays empty and uncached.
+        let file1 = &patch.files[1];
+        assert_eq!(file1.language(), Language::Rust);
+        let Block::Changed(added_block) = &file1.hunks()[0].blocks[0] else {
+            panic!("expected added block for untracked file");
+        };
+        assert_eq!(added_block.added_emphasis(0), []);
+        assert_eq!(added_block.deleted_emphasis(0), []);
+        assert!(!added_block.is_emphasis_cached());
+        assert_eq!(
+            added_block.added()[0].syntax(file1.language()),
+            highlight_line(&added_block.added()[0].text, file1.language()).as_slice()
+        );
+        assert!(added_block.added()[0].is_syntax_cached());
+
+        // Structural equality ignores whether lazy OnceLock caches have been populated.
+        assert_eq!(patch, unpopulated);
+        assert_eq!(unpopulated, patch);
     }
 }

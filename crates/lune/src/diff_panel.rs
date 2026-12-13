@@ -2947,4 +2947,55 @@ new mode 100755\n";
         let (_, lines) = render_lines(&mut panel, 48, 10);
         assert!(lines[0].contains("issue-1013"), "{}", lines[0]);
     }
+
+    #[test]
+    fn diff_panel_load_reload_and_render_leave_lazy_decorations_uninitialized() {
+        let assert_patch_undecorated = |patch: &Patch| {
+            for file in &patch.files {
+                for hunk in file.hunks() {
+                    for block in &hunk.blocks {
+                        match block {
+                            Block::Context(lines) => {
+                                for line in lines.as_slice() {
+                                    assert!(
+                                        !line.is_syntax_cached(),
+                                        "DiffPanel must not compute context syntax spans"
+                                    );
+                                }
+                            }
+                            Block::Changed(changed) => {
+                                assert!(
+                                    !changed.is_emphasis_cached(),
+                                    "DiffPanel must not compute word emphasis spans"
+                                );
+                                for line in changed.deleted() {
+                                    assert!(
+                                        !line.is_syntax_cached(),
+                                        "DiffPanel must not compute deleted syntax spans"
+                                    );
+                                }
+                                for line in changed.added() {
+                                    assert!(
+                                        !line.is_syntax_cached(),
+                                        "DiffPanel must not compute added syntax spans"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let initial = loaded_from(sample_patch());
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(Arc::clone(&initial)), NonZeroU64::new(1).unwrap()));
+        let _ = render_lines(&mut panel, 64, 24);
+        assert_patch_undecorated(initial.patch());
+
+        let reloaded = loaded_from(sample_patch());
+        assert!(panel.loaded(Ok(Arc::clone(&reloaded)), NonZeroU64::new(2).unwrap()));
+        let _ = render_lines(&mut panel, 64, 24);
+        assert_patch_undecorated(reloaded.patch());
+    }
 }

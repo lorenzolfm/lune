@@ -19,27 +19,51 @@ impl Language {
     #[must_use]
     pub fn from_path(path: &str) -> Language {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let lower_name = name.to_ascii_lowercase();
-        if matches!(lower_name.as_str(), "makefile" | "dockerfile" | ".envrc") {
+        if name.eq_ignore_ascii_case("makefile")
+            || name.eq_ignore_ascii_case("dockerfile")
+            || name.eq_ignore_ascii_case(".envrc")
+        {
             return Language::Shell;
         }
         let Some((_, ext)) = name.rsplit_once('.') else {
             return Language::Plain;
         };
-        match ext.to_ascii_lowercase().as_str() {
-            "rs" => Language::Rust,
-            "nix" => Language::Nix,
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Language::TypeScript,
-            "py" | "pyi" => Language::Python,
-            "go" => Language::Go,
-            "swift" => Language::Swift,
-            "sh" | "bash" | "zsh" | "fish" => Language::Shell,
-            "proto" => Language::Proto,
-            "toml" => Language::Toml,
-            "json" | "jsonc" => Language::Json,
-            "yml" | "yaml" => Language::Yaml,
-            "md" | "markdown" => Language::Markdown,
-            _ => Language::Plain,
+        if ext.eq_ignore_ascii_case("rs") {
+            Language::Rust
+        } else if ext.eq_ignore_ascii_case("nix") {
+            Language::Nix
+        } else if ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("tsx")
+            || ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("jsx")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+        {
+            Language::TypeScript
+        } else if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi") {
+            Language::Python
+        } else if ext.eq_ignore_ascii_case("go") {
+            Language::Go
+        } else if ext.eq_ignore_ascii_case("swift") {
+            Language::Swift
+        } else if ext.eq_ignore_ascii_case("sh")
+            || ext.eq_ignore_ascii_case("bash")
+            || ext.eq_ignore_ascii_case("zsh")
+            || ext.eq_ignore_ascii_case("fish")
+        {
+            Language::Shell
+        } else if ext.eq_ignore_ascii_case("proto") {
+            Language::Proto
+        } else if ext.eq_ignore_ascii_case("toml") {
+            Language::Toml
+        } else if ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonc") {
+            Language::Json
+        } else if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") {
+            Language::Yaml
+        } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+            Language::Markdown
+        } else {
+            Language::Plain
         }
     }
 }
@@ -831,6 +855,14 @@ mod tests {
         assert_eq!(Language::from_path("README.md"), Language::Markdown);
         assert_eq!(Language::from_path("Cargo.toml"), Language::Toml);
         assert_eq!(Language::from_path("LICENSE"), Language::Plain);
+        assert_eq!(Language::from_path("Makefile"), Language::Shell);
+        assert_eq!(Language::from_path("dir/Dockerfile"), Language::Shell);
+        assert_eq!(Language::from_path(".ENVRC"), Language::Shell);
+        assert_eq!(Language::from_path("src/MAIN.RS"), Language::Rust);
+        assert_eq!(
+            Language::from_path("docs/GUIDE.MARKDOWN"),
+            Language::Markdown
+        );
     }
 
     #[test]

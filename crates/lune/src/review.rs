@@ -2801,7 +2801,8 @@ fn draw_unified_single_row(
                 new_line,
                 at,
             } => {
-                let line = at.get(viewer.patch());
+                let patch = viewer.patch();
+                let line = at.get(patch);
                 (
                     format_line_number(*old_line),
                     format_line_number(*new_line),
@@ -2810,12 +2811,13 @@ fn draw_unified_single_row(
                     row_bg(Color::Reset, is_cursor, is_selected),
                     None,
                     line.text.as_str(),
-                    line.syntax.as_slice(),
+                    at.syntax(patch),
                     &[][..],
                 )
             }
             UnifiedRow::Deleted { old_line, at } => {
-                let line = at.get(viewer.patch());
+                let patch = viewer.patch();
+                let line = at.get(patch);
                 (
                     format_line_number(*old_line),
                     blank_line_number(),
@@ -2824,12 +2826,13 @@ fn draw_unified_single_row(
                     row_bg(DEL_BG, is_cursor, is_selected),
                     Some(DEL_EMPH_BG),
                     line.text.as_str(),
-                    line.syntax.as_slice(),
-                    line.emphasis.as_slice(),
+                    at.syntax(patch),
+                    at.emphasis(patch),
                 )
             }
             UnifiedRow::Added { new_line, at } => {
-                let line = at.get(viewer.patch());
+                let patch = viewer.patch();
+                let line = at.get(patch);
                 (
                     blank_line_number(),
                     format_line_number(*new_line),
@@ -2838,8 +2841,8 @@ fn draw_unified_single_row(
                     row_bg(ADD_BG, is_cursor, is_selected),
                     Some(ADD_EMPH_BG),
                     line.text.as_str(),
-                    line.syntax.as_slice(),
-                    line.emphasis.as_slice(),
+                    at.syntax(patch),
+                    at.emphasis(patch),
                 )
             }
         };
@@ -3202,13 +3205,14 @@ fn draw_left_row(
                 Some(*line),
                 is_cursor,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
-                &entry.emphasis,
+                at.syntax(patch),
+                at.emphasis(patch),
                 base_bg,
                 Some(DEL_EMPH_BG),
                 search_query,
@@ -3225,12 +3229,13 @@ fn draw_left_row(
                 Some(*line),
                 is_cursor,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
+                at.syntax(patch),
                 &[],
                 base_bg,
                 None,
@@ -3282,13 +3287,14 @@ fn draw_right_row(
                 Some(*line),
                 is_cursor,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
-                &entry.emphasis,
+                at.syntax(patch),
+                at.emphasis(patch),
                 base_bg,
                 Some(ADD_EMPH_BG),
                 search_query,
@@ -3305,12 +3311,13 @@ fn draw_right_row(
                 Some(*line),
                 is_cursor,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
+                at.syntax(patch),
                 &[],
                 base_bg,
                 None,
