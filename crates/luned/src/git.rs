@@ -4128,6 +4128,7 @@ struct Readd {
 #[must_use]
 struct RemovedOutside {
     went: bool,
+    heard: bool,
     synced: notify::Result<()>,
 }
 
@@ -4446,16 +4447,16 @@ impl Watches {
     fn remove_outside(&mut self, watch: OutsideWatch) -> RemovedOutside {
         let (id, paths) = watch.disarm();
         let key = WatchKey::Outside(id);
-        let went = {
+        let (went, heard) = {
             let mut routing = locked(&self.routing);
             for (path, &mode) in &paths {
                 routing.remove_path(key, path, mode);
             }
-            routing
+            let target = routing
                 .outsides
                 .remove(&id)
-                .expect("outside watch id must have a target")
-                .went
+                .expect("outside watch id must have a target");
+            (target.went, target.heard)
         };
         let touched: BTreeSet<AbsPath> = paths.into_keys().collect();
         let synced = self.sync(SyncRequest {
@@ -4463,7 +4464,11 @@ impl Watches {
             touched: &touched,
             refresh: &BTreeSet::new(),
         });
-        RemovedOutside { went, synced }
+        RemovedOutside {
+            went,
+            heard,
+            synced,
+        }
     }
 
     fn rebuild(&mut self, caller: Option<WatchKey>) -> notify::Result<()> {
@@ -5359,7 +5364,10 @@ impl Tree {
             None => None,
         };
         let (tracked, effective_index, needs_relist) = match (&reuse, listing) {
-            (_, Some(listing)) => (listing.tracked, listing.index, false),
+            (_, Some(listing)) => {
+                let stale = listing.index != index;
+                (listing.tracked, listing.index, stale)
+            }
             (
                 Some(TreeReuse {
                     previous: Tracked::Listed(old_tracked),
@@ -5536,7 +5544,7 @@ impl Outside {
             Some(outside) if outside.watching.covers(&now, watches) => return (outside, false),
             Some(outside) => match outside.watching.into_id() {
                 Some(id) => {
-                    let RemovedOutside { went, synced } = watches.remove_outside(id);
+                    let RemovedOutside { went, synced, .. } = watches.remove_outside(id);
                     note_watch_trouble(watches, troubles, synced);
                     went
                 }
@@ -5793,6 +5801,7 @@ fn locate(
     dir: &Dir,
     before: Placed,
     placing: Placing,
+    listing: Option<Listing>,
     asked: &BTreeMap<Dir, Asked>,
     trees: &mut HashMap<AbsPath, Tree>,
     watches: &mut Watches,
@@ -5800,15 +5809,13 @@ fn locate(
 ) -> (Placed, bool, bool) {
     assert!(!asked.contains_key(dir));
     let (placed, anew, needs_relist) = match placing {
-        Placing::In {
-            place,
-            stamp,
-            listing,
-        } => {
+        Placing::In { place, stamp } => {
+            let mut heard_outside = false;
             match before {
                 Placed::Outside(outside) => {
                     if let Some(id) = outside.watching.into_id() {
-                        let RemovedOutside { synced, .. } = watches.remove_outside(id);
+                        let RemovedOutside { heard, synced, .. } = watches.remove_outside(id);
+                        heard_outside = heard;
                         note_watch_trouble(watches, troubles, synced);
                     }
                 }
@@ -5821,9 +5828,10 @@ fn locate(
             let (tree, anew, needs_relist) =
                 Tree::watch(trees.remove(&top), place, stamp, listing, watches, troubles);
             trees.insert(top.clone(), tree);
-            (Placed::In(top), anew, needs_relist)
+            (Placed::In(top), anew, needs_relist || heard_outside)
         }
         Placing::Outside => {
+            assert!(listing.is_none());
             let before = match before {
                 Placed::Outside(outside) => Some(outside),
                 Placed::In(old_top) => {
@@ -6138,8 +6146,14 @@ impl Flight {
     }
 }
 
-enum PlacementTask {
-    Cached { place: Place, stamp: PlaceStamp },
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recheck {
+    InStatus,
+    Apart,
+}
+
+enum Siting {
+    Relist { place: Place, stamp: PlaceStamp },
     Discover { prev: Option<Place> },
 }
 
@@ -6156,59 +6170,64 @@ impl Listing {
     }
 }
 
+#[derive(Clone)]
 enum Placing {
     In {
         place: Place,
         stamp: Option<PlaceStamp>,
-        listing: Option<Listing>,
     },
     Outside,
     Unanswered,
 }
 
 impl Placing {
-    fn found(place: Place, listed: bool) -> Placing {
-        let stamp = place.stamp();
-        let listing = listed.then(|| Listing::of(&place));
-        Placing::In {
-            place,
-            stamp,
-            listing,
-        }
-    }
-
-    fn for_member(&mut self) -> Placing {
-        match self {
-            Placing::In {
-                place,
-                stamp,
-                listing,
-            } => Placing::In {
-                place: place.clone(),
-                stamp: stamp.clone(),
-                listing: listing.take(),
-            },
-            Placing::Outside => Placing::Outside,
-            Placing::Unanswered => Placing::Unanswered,
+    fn moved(&self, now: &PlaceOutcome) -> bool {
+        match (self, now) {
+            (_, PlaceOutcome::Unanswered)
+            | (Placing::Unanswered, _)
+            | (Placing::Outside, PlaceOutcome::Outside) => false,
+            (Placing::In { place, .. }, PlaceOutcome::In(found)) => place.top != found.top,
+            (Placing::In { .. }, PlaceOutcome::Outside)
+            | (Placing::Outside, PlaceOutcome::In(_)) => true,
         }
     }
 }
 
-struct Asking {
+struct Ask {
     target: Target,
     id: FlightId,
     dir: Dir,
     kind: PlacedKind,
-    placement: PlacementTask,
-    need_tracked: bool,
     refs_gen: Option<u64>,
+}
+
+struct Asking {
+    ask: Ask,
+    placing: Placing,
+    fallback: Option<Place>,
+    recheck: bool,
+}
+
+enum Read {
+    Moved,
+    Said(Stood),
+}
+
+struct Sited {
+    asking: Asking,
+    listing: Option<Listing>,
+}
+
+enum FlightJob {
+    Site { ask: Ask, siting: Siting },
+    Status(Asking),
 }
 
 struct Answered {
     target: Target,
     id: FlightId,
     placing: Placing,
-    said: Stood,
+    read: Read,
     ended: Instant,
     took: Duration,
 }
@@ -6217,7 +6236,7 @@ enum PoolJob {
     ResolveRefresh {
         key: RefreshKey,
     },
-    Status(Asking),
+    Flight(Box<FlightJob>),
     VerifyPlace {
         dir: Dir,
         expected_top: Option<AbsPath>,
@@ -6226,6 +6245,7 @@ enum PoolJob {
 }
 
 enum PoolAnswer {
+    Sited(Box<Sited>),
     Status(Box<Answered>),
     Verified {
         dir: Dir,
@@ -6242,7 +6262,7 @@ enum PoolAnswer {
 #[derive(Default)]
 struct JobQueue {
     refreshes: VecDeque<RefreshKey>,
-    statuses: VecDeque<Asking>,
+    flights: VecDeque<FlightJob>,
     verifies: VecDeque<(Dir, Option<AbsPath>, Option<Why>)>,
     closed: bool,
 }
@@ -6252,8 +6272,8 @@ impl JobQueue {
         if let Some(key) = self.refreshes.pop_front() {
             return Some(PoolJob::ResolveRefresh { key });
         }
-        if let Some(asking) = self.statuses.pop_front() {
-            return Some(PoolJob::Status(asking));
+        if let Some(job) = self.flights.pop_front() {
+            return Some(PoolJob::Flight(Box::new(job)));
         }
         if let Some((dir, expected_top, why)) = self.verifies.pop_front() {
             return Some(PoolJob::VerifyPlace {
@@ -6314,9 +6334,14 @@ impl Pool {
                             return;
                         };
                         let reply = match job {
-                            PoolJob::Status(asking) => {
-                                PoolAnswer::Status(Box::new(answer_status(asking, &cache)))
-                            }
+                            PoolJob::Flight(job) => match *job {
+                                FlightJob::Site { ask, siting } => {
+                                    PoolAnswer::Sited(Box::new(site(ask, siting)))
+                                }
+                                FlightJob::Status(asking) => {
+                                    PoolAnswer::Status(Box::new(answer_status(asking, &cache)))
+                                }
+                            },
                             PoolJob::VerifyPlace {
                                 dir,
                                 expected_top,
@@ -6349,11 +6374,11 @@ impl Pool {
         })
     }
 
-    fn submit_status(&self, asking: Asking) {
+    fn submit_flight(&self, job: FlightJob) {
         let (lock, ready) = &*self.queue;
         let mut guard = lock.lock().expect("git status queue mutex poisoned");
-        assert!(guard.statuses.len() < self.workers);
-        guard.statuses.push_back(asking);
+        assert!(guard.flights.len() < self.workers);
+        guard.flights.push_back(job);
         ready.notify_one();
     }
 
@@ -6373,50 +6398,87 @@ impl Pool {
     }
 }
 
-fn answer_status(asking: Asking, cache: &StatusCache) -> Answered {
-    let started = Instant::now();
-    let (placing, fallback) = match asking.placement {
-        PlacementTask::Cached { place, stamp } => {
-            let listing = asking.need_tracked.then(|| Listing::of(&place));
-            let placing = Placing::In {
+fn site(ask: Ask, siting: Siting) -> Sited {
+    let (placing, fallback) = match siting {
+        Siting::Relist { place, stamp } => (
+            Placing::In {
                 place,
                 stamp: Some(stamp),
-                listing,
-            };
-            (placing, None)
-        }
-        PlacementTask::Discover { prev } => {
-            assert!(asking.need_tracked);
-            match place(&asking.dir) {
-                PlaceOutcome::In(found) => (Placing::found(found, true), None),
-                PlaceOutcome::Outside => (Placing::Outside, None),
-                PlaceOutcome::Unanswered => (Placing::Unanswered, prev),
+            },
+            None,
+        ),
+        Siting::Discover { prev } => match place(&ask.dir) {
+            PlaceOutcome::In(found) => {
+                let stamp = found.stamp();
+                (
+                    Placing::In {
+                        place: found,
+                        stamp,
+                    },
+                    None,
+                )
             }
-        }
+            PlaceOutcome::Outside => (Placing::Outside, None),
+            PlaceOutcome::Unanswered => (Placing::Unanswered, prev),
+        },
     };
+    let listing = match &placing {
+        Placing::In { place, .. } => Some(Listing::of(place)),
+        Placing::Outside | Placing::Unanswered => None,
+    };
+    Sited {
+        asking: Asking {
+            ask,
+            placing,
+            fallback,
+            recheck: false,
+        },
+        listing,
+    }
+}
+
+fn answer_status(asking: Asking, cache: &StatusCache) -> Answered {
+    let started = Instant::now();
+    let Asking {
+        ask,
+        placing,
+        fallback,
+        recheck,
+    } = asking;
+    if recheck && placing.moved(&place(&ask.dir)) {
+        let ended = Instant::now();
+        return Answered {
+            target: ask.target,
+            id: ask.id,
+            placing,
+            read: Read::Moved,
+            ended,
+            took: ended.duration_since(started),
+        };
+    }
     let (status_place, kind) = match &placing {
         Placing::In { place, .. } => (Some(place), PlacedKind::In),
         Placing::Outside => (None, PlacedKind::Outside),
-        Placing::Unanswered => (fallback.as_ref(), asking.kind),
+        Placing::Unanswered => (fallback.as_ref(), ask.kind),
     };
     let status_dir = status_place
         .and_then(|place| place.top.to_str())
         .and_then(|top| Dir::parse(top).ok())
-        .unwrap_or_else(|| asking.dir.clone());
+        .unwrap_or_else(|| ask.dir.clone());
     let said = status_with_cache(
         &status_dir,
         kind,
         status_place.map(|place| &place.common),
         status_place.map(|place| &place.own),
         Some(cache),
-        asking.refs_gen,
+        ask.refs_gen,
     );
     let ended = Instant::now();
     Answered {
-        target: asking.target,
-        id: asking.id,
+        target: ask.target,
+        id: ask.id,
         placing,
-        said,
+        read: Read::Said(said),
         ended,
         took: ended.duration_since(started),
     }
@@ -6588,6 +6650,43 @@ impl Follow {
         assert!(self.flights.len() <= self.pool.workers);
         while let Ok(answer) = self.pool.answers.try_recv() {
             match answer {
+                PoolAnswer::Sited(sited) => {
+                    let Sited {
+                        mut asking,
+                        mut listing,
+                    } = *sited;
+                    let target = asking.ask.target.clone();
+                    let flight = self
+                        .flights
+                        .get(&target)
+                        .expect("each sited answer has its flight");
+                    assert_eq!(flight.id, asking.ask.id);
+                    let members: Vec<(Dir, Option<Why>)> = flight
+                        .members
+                        .iter()
+                        .filter(|(dir, _)| self.flies_in(dir, asking.ask.id))
+                        .map(|(dir, member)| (dir.clone(), member.why))
+                        .collect();
+                    assert!(members.len() <= FOLLOW_DIRS_MAX);
+                    if members.is_empty() {
+                        self.flights.remove(&target);
+                        continue;
+                    }
+                    let sited_at = Instant::now();
+                    for (dir, why) in members {
+                        let (_, anew) = self.locate_member(
+                            &dir,
+                            asking.placing.clone(),
+                            listing.take(),
+                            why,
+                            sited_at,
+                            Recheck::InStatus,
+                        );
+                        asking.recheck |= anew;
+                    }
+                    assert!(listing.is_none());
+                    self.pool.submit_flight(FlightJob::Status(asking));
+                }
                 PoolAnswer::Status(answered) => {
                     let answered = *answered;
                     let flight = self
@@ -6599,7 +6698,13 @@ impl Follow {
                         answered.ended.duration_since(flight.started) >= answered.took,
                         "a flight's status began after the flight started"
                     );
-                    let said = answered.said;
+                    let said = match answered.read {
+                        Read::Said(said) => said,
+                        Read::Moved => {
+                            self.moved_under(flight, answered.ended);
+                            continue;
+                        }
+                    };
                     let (trouble, refs) = match &said {
                         Ok(stands) => (stands.uncounted.clone(), stands.refs.clone()),
                         Err(why) => (Some(why.clone()), WantedRefs::All),
@@ -6607,18 +6712,14 @@ impl Follow {
                     if let Some(trouble) = &trouble {
                         self.troubles.say(trouble.clone());
                     }
-                    let mut placing = answered.placing;
                     let mut landed_top: Option<AbsPath> = None;
                     let mut publish_members: Vec<(Dir, Option<Why>)> =
                         Vec::with_capacity(flight.members.len());
                     for (dir, member) in flight.members {
-                        let active = self.asked.get(&dir).is_some_and(|was| {
-                            was.flight.as_ref().map(|f| f.id) == Some(flight.id)
-                        });
-                        if !active {
+                        if !self.flies_in(&dir, flight.id) {
                             continue;
                         }
-                        let mut was = self.asked.remove(&dir).expect("active dir is asked");
+                        let was = self.asked.get_mut(&dir).expect("a flying dir is asked");
                         was.flight = None;
                         was.placement_stale = false;
                         was.last = Some(Last {
@@ -6626,31 +6727,17 @@ impl Follow {
                             took: answered.took,
                             trouble: trouble.clone(),
                         });
-                        let (placed, anew, needs_relist) = locate(
+                        let (top, _) = self.locate_member(
                             &dir,
-                            was.placed,
-                            placing.for_member(),
-                            &self.asked,
-                            &mut self.trees,
-                            &mut self.watches,
-                            &mut self.troubles,
+                            answered.placing.clone(),
+                            None,
+                            member.why,
+                            answered.ended,
+                            Recheck::Apart,
                         );
-                        was.placed = placed;
-                        was.canonical = AbsPath::canonical(dir.as_path()).ok();
-                        if let Some(top) = was.placed.top() {
-                            landed_top = Some(top.clone());
+                        if top.is_some() {
+                            landed_top = top;
                         }
-                        if anew && self.verifying.insert(dir.clone()) {
-                            self.pool.submit_verify(
-                                dir.clone(),
-                                was.placed.top().cloned(),
-                                member.why,
-                            );
-                        }
-                        if needs_relist {
-                            was.rerun(Cause::Heard, answered.ended);
-                        }
-                        self.asked.insert(dir.clone(), was);
                         publish_members.push((dir, member.why));
                     }
                     if let Some(top) = &landed_top
@@ -6743,6 +6830,58 @@ impl Follow {
         assert_watches_consistent(&self.asked, &self.trees, &self.watches);
         self.assert_flights_consistent();
         true
+    }
+
+    fn flies_in(&self, dir: &Dir, id: FlightId) -> bool {
+        self.asked
+            .get(dir)
+            .is_some_and(|was| was.flight.as_ref().map(|flight| flight.id) == Some(id))
+    }
+
+    fn locate_member(
+        &mut self,
+        dir: &Dir,
+        placing: Placing,
+        listing: Option<Listing>,
+        why: Option<Why>,
+        at: Instant,
+        recheck: Recheck,
+    ) -> (Option<AbsPath>, bool) {
+        let mut was = self.asked.remove(dir).expect("a member is asked");
+        let (placed, anew, needs_relist) = locate(
+            dir,
+            was.placed,
+            placing,
+            listing,
+            &self.asked,
+            &mut self.trees,
+            &mut self.watches,
+            &mut self.troubles,
+        );
+        was.placed = placed;
+        was.canonical = AbsPath::canonical(dir.as_path()).ok();
+        if anew && recheck == Recheck::Apart && self.verifying.insert(dir.clone()) {
+            self.pool
+                .submit_verify(dir.clone(), was.placed.top().cloned(), why);
+        }
+        if needs_relist {
+            was.rerun(Cause::Heard, at);
+        }
+        let top = was.placed.top().cloned();
+        self.asked.insert(dir.clone(), was);
+        (top, anew)
+    }
+
+    fn moved_under(&mut self, flight: Flight, at: Instant) {
+        for (dir, member) in flight.members {
+            if !self.flies_in(&dir, flight.id) {
+                continue;
+            }
+            let was = self.asked.get_mut(&dir).expect("a flying dir is asked");
+            was.flight = None;
+            was.placement_stale = true;
+            was.rerun(Cause::Moved(member.why), at);
+        }
     }
 
     fn assert_flights_consistent(&self) {
@@ -6876,37 +7015,49 @@ impl Follow {
                 was.fly(flight.id, target);
             } else {
                 let (id, started) = (self.next_flight(), Instant::now());
-                let need_tracked = match &cached_place {
+                let listed = match &cached_place {
                     Some((place, _)) => self
                         .trees
                         .get(&place.top)
-                        .is_none_or(|tree| tree.needs_relist(&self.watches)),
-                    None => true,
+                        .is_some_and(|tree| !tree.needs_relist(&self.watches)),
+                    None => false,
                 };
-                let placement = match cached_place {
-                    Some((place, stamp)) => PlacementTask::Cached { place, stamp },
-                    None => PlacementTask::Discover {
-                        prev: was
-                            .placed
-                            .top()
-                            .and_then(|top| self.trees.get(top))
-                            .map(|tree| tree.place.clone()),
-                    },
-                };
-                let refs_gen = match next {
-                    Next::Swept => Some(self.sweep_gen),
-                    Next::After { .. } => None,
-                };
-                let asking = Asking {
+                let ask = Ask {
                     dir: target.read_in(&dir),
                     target: target.clone(),
                     id,
                     kind: was.placed.kind(),
-                    placement,
-                    need_tracked,
-                    refs_gen,
+                    refs_gen: match next {
+                        Next::Swept => Some(self.sweep_gen),
+                        Next::After { .. } => None,
+                    },
                 };
-                self.pool.submit_status(asking);
+                let job = match cached_place {
+                    Some((place, stamp)) if listed => FlightJob::Status(Asking {
+                        ask,
+                        placing: Placing::In {
+                            place,
+                            stamp: Some(stamp),
+                        },
+                        fallback: None,
+                        recheck: false,
+                    }),
+                    Some((place, stamp)) => FlightJob::Site {
+                        ask,
+                        siting: Siting::Relist { place, stamp },
+                    },
+                    None => FlightJob::Site {
+                        ask,
+                        siting: Siting::Discover {
+                            prev: was
+                                .placed
+                                .top()
+                                .and_then(|top| self.trees.get(top))
+                                .map(|tree| tree.place.clone()),
+                        },
+                    },
+                };
+                self.pool.submit_flight(job);
                 let flight = Flight {
                     id,
                     started,
@@ -8530,10 +8681,12 @@ mod tests {
         let mut watches = Watches::new(wake);
         let mut troubles = Troubles::default();
 
+        let (placing, listing) = placing_of(followed.as_str());
         let (placed, _, _) = locate(
             &followed,
             Placed::Unsaid,
-            placing(followed.as_str()),
+            placing,
+            listing,
             &asked,
             &mut trees,
             &mut watches,
@@ -8545,10 +8698,12 @@ mod tests {
         assert_eq!(watches.outside_count(), 0);
 
         fs::remove_dir_all(root.join(".git").as_path()).unwrap();
+        let (placing, listing) = placing_of(followed.as_str());
         let (placed, _, _) = locate(
             &followed,
             placed,
-            placing(followed.as_str()),
+            placing,
+            listing,
             &asked,
             &mut trees,
             &mut watches,
@@ -10838,11 +10993,21 @@ mod tests {
         assert!(hears(&all, "/r/repo/.git/refs/heads/main"));
     }
 
-    fn placing(dir: &str) -> super::Placing {
+    fn placing_of(dir: &str) -> (super::Placing, Option<super::Listing>) {
         match place(dir) {
-            super::PlaceOutcome::In(found) => super::Placing::found(found, true),
-            super::PlaceOutcome::Outside => super::Placing::Outside,
-            super::PlaceOutcome::Unanswered => super::Placing::Unanswered,
+            super::PlaceOutcome::In(found) => {
+                let listing = super::Listing::of(&found);
+                let stamp = found.stamp();
+                (
+                    super::Placing::In {
+                        place: found,
+                        stamp,
+                    },
+                    Some(listing),
+                )
+            }
+            super::PlaceOutcome::Outside => (super::Placing::Outside, None),
+            super::PlaceOutcome::Unanswered => (super::Placing::Unanswered, None),
         }
     }
 
