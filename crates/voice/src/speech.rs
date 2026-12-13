@@ -306,18 +306,19 @@ mod tests {
     fn a_pause_after_words_ends_the_hearing_and_silence_alone_ends_it_later() {
         let started = Instant::now();
         let after = |past: Duration| started + past;
+        let short_of = |past: Duration| after(past.saturating_sub(TAIL));
         let mut pause = Pause::default();
-        assert!(!pause.over(Ends::Paused, started, after(UNSPOKEN - TAIL)));
+        assert!(!pause.over(Ends::Paused, started, short_of(UNSPOKEN)));
         assert!(pause.over(Ends::Paused, started, after(UNSPOKEN)));
         assert!(!pause.over(Ends::Asked, started, after(LONGEST)));
 
         pause.heard(" ", after(PAUSE));
         assert!(!pause.over(Ends::Paused, started, after(PAUSE)));
         pause.heard("What is", after(PAUSE));
-        assert!(!pause.over(Ends::Paused, started, after(PAUSE * 2 - TAIL)));
-        pause.heard("What is next?", after(PAUSE * 2 - TAIL));
+        assert!(!pause.over(Ends::Paused, started, short_of(PAUSE * 2)));
+        pause.heard("What is next?", short_of(PAUSE * 2));
         assert!(!pause.over(Ends::Paused, started, after(PAUSE * 2)));
-        assert!(pause.over(Ends::Paused, started, after(PAUSE * 3 - TAIL)));
+        assert!(pause.over(Ends::Paused, started, short_of(PAUSE * 3)));
         assert!(!pause.over(Ends::Asked, started, after(PAUSE * 3)));
     }
 

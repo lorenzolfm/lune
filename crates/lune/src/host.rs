@@ -12099,12 +12099,11 @@ impl App {
                 true
             }
             hands_free::Heard::Send(said) => {
-                match self.sidebar.talk_agent() {
-                    Some((key, _)) => self.queue_effect(Effect::TalkSend { key, said }),
-                    None => {
-                        self.hands_free.talk.sent(false, now.steady);
-                        self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
-                    }
+                if let Some((key, _)) = self.sidebar.talk_agent() {
+                    self.queue_effect(Effect::TalkSend { key, said });
+                } else {
+                    self.hands_free.talk.sent(false, now.steady);
+                    self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
                 }
                 true
             }
@@ -12133,7 +12132,7 @@ impl App {
             .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
         if look {
             self.hands_free.looked = Some(now.steady);
-            let free = self.sidebar.talk().ok().is_some_and(|at| {
+            let free = self.sidebar.talk().is_ok_and(|at| {
                 let folder = talk::Folder::at(PathBuf::from(at.as_str()));
                 folder.hands_free().unwrap_or(false)
             });

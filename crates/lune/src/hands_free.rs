@@ -144,14 +144,12 @@ impl Loop {
             return false;
         };
         let next = match stage {
-            Stage::Sending => stage,
             Stage::Listening | Stage::Asked { .. } | Stage::Working | Stage::Settling { .. }
                 if reading =>
             {
                 Stage::Speaking
             }
             Stage::Speaking if !reading => Stage::Listening,
-            Stage::Listening | Stage::Speaking => stage,
             Stage::Asked { .. } | Stage::Working if talking == Talking::Gone => Stage::Listening,
             Stage::Asked { .. } if talking == Talking::Working => Stage::Working,
             Stage::Working if talking == Talking::Ended => Stage::Settling {
@@ -160,9 +158,13 @@ impl Loop {
             Stage::Asked { since } if now.saturating_duration_since(since) >= UNSTARTED => {
                 Stage::Listening
             }
-            Stage::Asked { .. } | Stage::Working => stage,
             Stage::Settling { until } if now >= until => Stage::Listening,
-            Stage::Settling { .. } => stage,
+            Stage::Sending
+            | Stage::Listening
+            | Stage::Speaking
+            | Stage::Asked { .. }
+            | Stage::Working
+            | Stage::Settling { .. } => stage,
         };
         self.stage = Some(next);
         next != stage
@@ -210,7 +212,7 @@ fn control(said: &str) -> Option<Heard> {
     let words: Vec<&str> = lowered.split_whitespace().collect();
     match words.as_slice() {
         ["stop", "listening"] | ["hands", "free", "off"] | ["handsfree", "off"] => Some(Heard::Off),
-        ["stop"] | ["quiet"] => Some(Heard::Hush),
+        ["stop" | "quiet"] => Some(Heard::Hush),
         _ => None,
     }
 }
