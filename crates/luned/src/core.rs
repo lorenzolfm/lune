@@ -904,6 +904,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     let mut known = Known::new();
     for command in commands {
         match command {
+            Command::Agents(now) if now == known.found => continue,
             Command::Agents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -919,6 +920,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.found = now;
                 known.settle_readers();
             }
+            Command::PiAgents(now) if now == known.pi => continue,
             Command::PiAgents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -934,6 +936,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.pi = now;
                 known.settle_readers();
             }
+            Command::AgyAgents(now) if now == known.agy => continue,
             Command::AgyAgents(now) => {
                 let pids: HashSet<AgentPid> =
                     now.iter().map(|agent| agent.seen().id.pid()).collect();
@@ -1001,6 +1004,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 }
                 continue;
             }
+            Command::OnGitHub(now) if now == known.on_github => continue,
             Command::OnGitHub(now) => known.on_github = now,
             Command::Topics(now) => {
                 assert!(

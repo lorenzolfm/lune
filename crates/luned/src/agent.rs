@@ -179,6 +179,7 @@ pub struct Unread {
     pub terminal: Option<TerminalKey>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Scan {
     pub agents: Vec<ReportedAgent>,
     pub unread: Vec<Unread>,
