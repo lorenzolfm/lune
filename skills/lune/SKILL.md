@@ -60,6 +60,7 @@ lune talk [--briefed]
 lune talk --open
 lune talk --new
 lune talk --answered
+lune talk --asked
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -173,8 +174,10 @@ lune update [--mux]
   "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
   last, and closes the last one's view. `--answered` is Talk's Stop hook: it
   reads the answer in the hook's JSON on stdin aloud, without links and long
-  ids, where **Talk** => "Speak answers" (`k s`) is on, and does nothing where
-  it is off. Don't run it yourself.
+  ids and only up to about 55 seconds, then "the rest is on screen", where
+  **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
+  `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
+  Talk's agent to answer for listening. Don't run either yourself.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
