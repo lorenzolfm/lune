@@ -453,11 +453,20 @@ pub enum Command {
         #[arg(
             long,
             conflicts_with_all = ["briefed", "open", "new"],
-            help = "Read Talk's last answer aloud where Talk speaks its answers (Talk › Speak \
-                    answers), with links and long ids left out. Claude Code's Stop hook in \
-                    Talk's folder runs it, with the hook's JSON on stdin"
+            help = "Read the first part of Talk's last answer aloud where Talk speaks its \
+                    answers (Talk › Speak answers), with links and long ids left out, and say \
+                    the rest is on screen. Claude Code's Stop hook in Talk's folder runs it, \
+                    with the hook's JSON on stdin"
         )]
         answered: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["briefed", "open", "new", "answered"],
+            help = "Where Talk speaks its answers, print the hook JSON that tells Talk's agent \
+                    to answer for listening; print nothing where it does not. Claude Code's \
+                    UserPromptSubmit hook in Talk's folder runs it on every turn"
+        )]
+        asked: bool,
     },
     #[command(
         about = "Inspect program resume rules and per-terminal OSC 7577 resume records, or \
@@ -557,13 +566,19 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             open,
             new,
             answered,
+            asked,
         } => {
-            let said = match (*answered, *briefed, *open, *new) {
-                (true, _, _, _) => crate::talk::Said::Answered,
-                (false, true, _, _) => crate::talk::Said::Briefed,
-                (false, false, true, _) => crate::talk::Said::Opened(crate::talk::Asked::Open),
-                (false, false, false, true) => crate::talk::Said::Opened(crate::talk::Asked::Fresh),
-                (false, false, false, false) => crate::talk::Said::Last,
+            let said = match (*asked, *answered, *briefed, *open, *new) {
+                (true, _, _, _, _) => crate::talk::Said::Asked,
+                (false, true, _, _, _) => crate::talk::Said::Answered,
+                (false, false, true, _, _) => crate::talk::Said::Briefed,
+                (false, false, false, true, _) => {
+                    crate::talk::Said::Opened(crate::talk::Asked::Open)
+                }
+                (false, false, false, false, true) => {
+                    crate::talk::Said::Opened(crate::talk::Asked::Fresh)
+                }
+                (false, false, false, false, false) => crate::talk::Said::Last,
             };
             crate::talk::run(said, folder)
         }

@@ -31,8 +31,10 @@ and on the others you watch, and what the agent in each terminal is doing.
   `Talk` › `New` (`Space k n`) starts a fresh one seeded with the last.
   Talk by voice: in Talk, `Alt r` sends what you said when you stop, and with
   `Talk` › `Speak answers` (`Space k s`) on, each answer is read aloud as it
-  finishes, without its links and long ids. A key in Talk, or `Alt r`, stops
-  the reading.
+  finishes, without its links and long ids. Talk's agent is told so on every
+  turn and answers for listening: short, the most important thing first. A
+  long answer is read up to about 55 seconds, then "the rest is on screen". A
+  key in Talk, or `Alt r`, stops the reading.
 - **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
   Flows (every flow by needs you, running, landing and done today), Reviews
   (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
