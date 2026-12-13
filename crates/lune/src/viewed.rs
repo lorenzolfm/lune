@@ -1591,6 +1591,18 @@ impl Layout {
             }
             return Moused::Nothing;
         }
+        if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
+            && view.found == Found::Dashboard
+        {
+            let inner = screen_rect(view_rect(Rect::default(), placed));
+            if inner.contains(spot) {
+                let id = view.id;
+                if let Some(pane) = self.dashboards.get_mut(&id) {
+                    pane.mouse(mouse);
+                }
+            }
+            return Moused::Nothing;
+        }
         self.sent(mouse, spot)
     }
 
@@ -4524,6 +4536,74 @@ mod tests {
         assert_eq!(at(layout.moused(drag, spot(0, 15), 22)), Some((1, 0, 7)));
         assert_eq!(at(layout.moused(up, spot(4, 15), 22)), Some((1, 1, 7)));
         assert_eq!(layout.moused(up, spot(2, 3), 22), Moused::Nothing);
+    }
+
+    #[test]
+    fn mouse_wheel_over_a_focused_dashboard_scrolls_by_three_rows() {
+        let mut layout = Layout::new(worktree(1), None);
+        let dash = show_response::View {
+            id: 21,
+            rect: Some(show_response::Rect {
+                column: 0,
+                row: 0,
+                columns: 20,
+                rows: 4,
+            }),
+            found: Some(show_response::view::Found::Dashboard(())),
+            phone_size: None,
+        };
+        assert_eq!(layout.laid_out(laid(vec![dash], 21, false)), LaidOut::Shown);
+
+        let agents: Vec<dashboard::AgentLine> = (1..=14)
+            .map(|i| dashboard::AgentLine {
+                name: format!("agent-{i:02}"),
+                spot: None,
+                harness: Some(lune_domain::agent::Harness::ClaudeCode),
+                state: dashboard::State::Working,
+                reason: None,
+                since: None,
+                context: None,
+                cost: dashboard::Cost::Unreported,
+                usage: None,
+            })
+            .collect();
+        let board = Board::new(
+            dashboard::Work {
+                machines: vec![dashboard::MachineWork {
+                    on: crate::machines::Machine::Local,
+                    name: "box".to_owned(),
+                    reach: dashboard::Reach::Here,
+                    agents,
+                    flows: Vec::new(),
+                    pulls: Vec::new(),
+                    reviews: Vec::new(),
+                }],
+            },
+            &crate::hardware::Poll::default(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        layout
+            .dashboards
+            .get_mut(&terminal(21))
+            .expect("dashboard pane exists")
+            .show(board);
+
+        let scroll_down = mouse(MouseEventKind::ScrollDown);
+        let scroll_up = mouse(MouseEventKind::ScrollUp);
+
+        // Border cell (row 1, col 0) is outside the inner pane area and ignored.
+        assert_eq!(layout.moused(scroll_down, spot(1, 0), 40), Moused::Nothing);
+        assert_eq!(layout.dashboards[&terminal(21)].top(), 0);
+
+        // Inside the inner area (row 2, col 2) scrolls down/up by 3 rows per event.
+        assert_eq!(layout.moused(scroll_down, spot(2, 2), 40), Moused::Nothing);
+        assert_eq!(layout.dashboards[&terminal(21)].top(), 3);
+        assert_eq!(layout.moused(scroll_down, spot(2, 2), 40), Moused::Nothing);
+        assert_eq!(layout.dashboards[&terminal(21)].top(), 6);
+        assert_eq!(layout.moused(scroll_up, spot(2, 2), 40), Moused::Nothing);
+        assert_eq!(layout.dashboards[&terminal(21)].top(), 3);
+        assert_eq!(layout.moused(scroll_up, spot(2, 2), 40), Moused::Nothing);
+        assert_eq!(layout.dashboards[&terminal(21)].top(), 0);
     }
 
     #[test]

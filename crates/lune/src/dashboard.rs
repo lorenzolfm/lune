@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use lune_domain::agent::Harness;
 use lune_domain::flows::FlowStatus;
 use lune_domain::mux::TerminalKey;
@@ -32,6 +32,7 @@ pub const ENTRIES_MAX: usize = 2048;
 const GAUGE_CELLS: usize = 20;
 const SPARK_CELLS: usize = hardware::SAMPLES_MAX / 2;
 const STACK_CELLS: usize = 24;
+const MOUSE_SCROLL_ROWS: usize = 3;
 const INDENT: &str = "  ";
 const DOT: &str = " · ";
 const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
@@ -1308,10 +1309,19 @@ impl Chosen {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScrollMode {
+    #[default]
+    FollowCursor,
+    Manual,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DashboardPane {
     chosen: Option<Chosen>,
     top: usize,
+    scroll: ScrollMode,
+    body_height: usize,
     board: Option<Board>,
 }
 
@@ -1331,6 +1341,8 @@ impl DashboardPane {
         } else {
             assert!(jumps.is_empty(), "a board with jumps has one chosen");
         }
+        let max_top = board.entries().len().saturating_sub(self.body_height);
+        self.top = self.top.min(max_top);
         self.board = Some(board);
     }
 
@@ -1340,14 +1352,173 @@ impl DashboardPane {
         self.board.as_ref()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    fn max_top(&self) -> usize {
+        self.board.as_ref().map_or(0, |board| {
+            board.entries().len().saturating_sub(self.body_height)
+        })
+    }
+
+    fn viewport(&self) -> usize {
+        self.body_height.max(1)
+    }
+
+    fn scroll_down(&mut self, rows: usize) -> bool {
+        if self.board.is_none() {
+            return false;
+        }
+        let next = self.top.saturating_add(rows).min(self.max_top());
+        if next == self.top {
+            return false;
+        }
+        self.top = next;
+        self.scroll = ScrollMode::Manual;
+        true
+    }
+
+    fn scroll_up(&mut self, rows: usize) -> bool {
+        if self.board.is_none() {
+            return false;
+        }
+        let next = self.top.saturating_sub(rows);
+        if next == self.top {
+            return false;
+        }
+        self.top = next;
+        self.scroll = ScrollMode::Manual;
+        true
+    }
+
+    pub fn mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                let _ = self.scroll_down(MOUSE_SCROLL_ROWS);
+            }
+            MouseEventKind::ScrollUp => {
+                let _ = self.scroll_up(MOUSE_SCROLL_ROWS);
+            }
+            _ => {}
+        }
+    }
+
     #[must_use]
     pub fn key(&mut self, key: &KeyEvent) -> DashboardAction {
         if key.kind == KeyEventKind::Release {
             return DashboardAction::None;
         }
-        if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+        if self.board.is_none() {
             return DashboardAction::None;
         }
+        let bare = key.modifiers.is_empty();
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let viewport = self.viewport();
+        let half_page = viewport.div_ceil(2);
+
+        match key.code {
+            KeyCode::Char('d') if ctrl => {
+                if self.scroll_down(half_page) {
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                if self.scroll_up(half_page) {
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::PageDown if bare => {
+                if self.scroll_down(viewport) {
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::PageUp if bare => {
+                if self.scroll_up(viewport) {
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::Char('G') if shift || bare => self.jump_end(),
+            KeyCode::End if bare => self.jump_end(),
+            KeyCode::Char('g') | KeyCode::Home if bare => self.jump_start(),
+            KeyCode::Char('j') | KeyCode::Down if bare => self.step_chosen(1),
+            KeyCode::Char('k') | KeyCode::Up if bare => self.step_chosen(-1),
+            KeyCode::Enter if bare => self
+                .chosen
+                .as_ref()
+                .map_or(DashboardAction::None, |chosen| {
+                    DashboardAction::Jump(chosen.jump.clone())
+                }),
+            _ => DashboardAction::None,
+        }
+    }
+
+    fn jump_start(&mut self) -> DashboardAction {
+        let mut changed = self.top != 0 || self.scroll != ScrollMode::FollowCursor;
+        self.top = 0;
+        self.scroll = ScrollMode::FollowCursor;
+        if let (Some(board), Some(chosen)) = (&self.board, &mut self.chosen) {
+            let jumps = board.jumps();
+            assert_eq!(
+                jumps.get(chosen.at),
+                Some(&chosen.jump),
+                "the chosen jump is on the board shown"
+            );
+            if chosen.at != 0 {
+                *chosen = Chosen {
+                    jump: jumps[0].clone(),
+                    at: 0,
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            DashboardAction::Redraw
+        } else {
+            DashboardAction::None
+        }
+    }
+
+    fn jump_end(&mut self) -> DashboardAction {
+        let max_top = self.max_top();
+        let mut changed = self.top != max_top || self.scroll != ScrollMode::Manual;
+        self.top = max_top;
+        self.scroll = ScrollMode::Manual;
+        if let (Some(board), Some(chosen)) = (&self.board, &mut self.chosen) {
+            let jumps = board.jumps();
+            assert_eq!(
+                jumps.get(chosen.at),
+                Some(&chosen.jump),
+                "the chosen jump is on the board shown"
+            );
+            let last = jumps.len() - 1;
+            if chosen.at != last {
+                *chosen = Chosen {
+                    jump: jumps[last].clone(),
+                    at: last,
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            DashboardAction::Redraw
+        } else {
+            DashboardAction::None
+        }
+    }
+
+    fn step_chosen(&mut self, delta: isize) -> DashboardAction {
         let (Some(board), Some(chosen)) = (&self.board, &mut self.chosen) else {
             return DashboardAction::None;
         };
@@ -1358,28 +1529,38 @@ impl DashboardPane {
             "the chosen jump is on the board shown"
         );
         let last = jumps.len() - 1;
-        let at = match key.code {
-            KeyCode::Char('j') | KeyCode::Down => (chosen.at + 1).min(last),
-            KeyCode::Char('k') | KeyCode::Up => chosen.at.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => 0,
-            KeyCode::Char('G') | KeyCode::End => last,
-            KeyCode::Enter => return DashboardAction::Jump(chosen.jump.clone()),
-            _ => return DashboardAction::None,
+        let at = if delta >= 0 {
+            chosen.at.saturating_add(delta.unsigned_abs()).min(last)
+        } else {
+            chosen.at.saturating_sub(delta.unsigned_abs())
         };
-        if at == chosen.at {
-            return DashboardAction::None;
+        let scroll_changed = self.scroll != ScrollMode::FollowCursor;
+        self.scroll = ScrollMode::FollowCursor;
+        let moved = at != chosen.at;
+        if moved {
+            *chosen = Chosen {
+                jump: jumps[at].clone(),
+                at,
+            };
         }
-        *chosen = Chosen {
-            jump: jumps[at].clone(),
-            at,
-        };
-        DashboardAction::Redraw
+        if moved || scroll_changed {
+            DashboardAction::Redraw
+        } else {
+            DashboardAction::None
+        }
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, focused: bool) {
         if area.is_empty() {
             return;
         }
+        let has_footer = area.height >= 2;
+        let body_height = if has_footer {
+            usize::from(area.height - 1)
+        } else {
+            usize::from(area.height)
+        };
+        self.body_height = body_height;
         let Some(board) = &self.board else {
             let style = mute();
             buffer.set_stringn(area.x, area.y, "reading…", usize::from(area.width), style);
@@ -1391,16 +1572,17 @@ impl DashboardPane {
         let selected = lines
             .iter()
             .position(|line| line.item.is_some() && line.item == cursor);
-        let height = usize::from(area.height);
-        if let Some(selected) = selected {
+        if self.scroll == ScrollMode::FollowCursor
+            && let Some(selected) = selected
+        {
             if selected < self.top {
                 self.top = selected;
-            } else if selected >= self.top + height {
-                self.top = selected + 1 - height;
+            } else if selected >= self.top + body_height {
+                self.top = selected + 1 - body_height;
             }
         }
-        self.top = self.top.min(lines.len().saturating_sub(height));
-        for (row, line) in lines.iter().skip(self.top).take(height).enumerate() {
+        self.top = self.top.min(lines.len().saturating_sub(body_height));
+        for (row, line) in lines.iter().skip(self.top).take(body_height).enumerate() {
             let y = area.y + u16::try_from(row).expect("a row fits the area's height");
             let mine = line.item.is_some() && line.item == cursor;
             let marker = if mine {
@@ -1429,7 +1611,50 @@ impl DashboardPane {
             }
             buffer.set_line(area.x, y, &drawn, area.width);
         }
+        if has_footer {
+            let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            draw_footer(buffer, footer, self.top, body_height, lines.len());
+        }
     }
+}
+
+fn draw_footer(buffer: &mut Buffer, area: Rect, top: usize, body_height: usize, total: usize) {
+    let bg = moonlight::SURFACE;
+    buffer.set_style(area, Style::new().bg(bg));
+    let hints = " j/k select · Enter jump · PgDn/PgUp scroll · g/G top/end";
+    let hint_style = Style::new().fg(moonlight::MUTE).bg(bg);
+    let width = usize::from(area.width);
+    if total <= body_height {
+        buffer.set_stringn(area.x, area.y, hints, width, hint_style);
+        return;
+    }
+    let first = top + 1;
+    let last = top.saturating_add(body_height).min(total);
+    let arrow = match (top > 0, last < total) {
+        (true, true) => "↕",
+        (false, true) => "↓",
+        (true, false) => "↑",
+        (false, false) => "",
+    };
+    let indicator = format!(" {arrow} {first}-{last}/{total} ");
+    let indicator_width = indicator.width();
+    let indicator_style = Style::new().fg(moonlight::ACCENT).bg(bg);
+    if indicator_width >= width {
+        buffer.set_stringn(area.x, area.y, &indicator, width, indicator_style);
+        return;
+    }
+    let hint_room = width - indicator_width;
+    buffer.set_stringn(area.x, area.y, hints, hint_room, hint_style);
+    let indicator_x = area
+        .x
+        .saturating_add(u16::try_from(hint_room).unwrap_or(area.width));
+    buffer.set_stringn(
+        indicator_x,
+        area.y,
+        &indicator,
+        indicator_width,
+        indicator_style,
+    );
 }
 
 #[cfg(test)]
@@ -1698,5 +1923,260 @@ mod tests {
         };
         assert_eq!(needs_you(false), "Needs you (1)");
         assert_eq!(needs_you(true), "Needs you (0)");
+    }
+
+    fn tall_board() -> Board {
+        let agents: Vec<AgentLine> = (1..=14)
+            .map(|i| {
+                let mut line = agent_at(
+                    &format!("worker-{i:02}"),
+                    if i == 1 {
+                        State::Blocked
+                    } else {
+                        State::Working
+                    },
+                    i + 10,
+                );
+                line.cost = Cost::Reported(1_000_000);
+                line
+            })
+            .collect();
+        board(agents)
+    }
+
+    fn wheel(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn viewport_scrolling_reaches_tokens_and_money_and_persists_across_draws() {
+        let board = tall_board();
+        let total = board.entries().len();
+        assert!(total >= 25, "expected at least 25 lines, got {total}");
+
+        let mut pane = DashboardPane::default();
+        pane.show(board);
+        let initial = screen(&mut pane, 120, 10);
+        assert!(
+            !initial.iter().any(|line| line.contains("Tokens and money")),
+            "Tokens and money should be clipped initially on a 10-row viewport"
+        );
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+
+        // PageDown moves by body height (9) and persists across subsequent draws.
+        assert_eq!(pane.key(&press(KeyCode::PageDown)), DashboardAction::Redraw);
+        assert_eq!(pane.top(), 9);
+        let _ = screen(&mut pane, 120, 10);
+        assert_eq!(pane.top(), 9, "manual scroll persists across draw");
+
+        // Another PageDown reaches the bottom and reveals Tokens and money + spend.
+        assert_eq!(pane.key(&press(KeyCode::PageDown)), DashboardAction::Redraw);
+        let bottom = screen(&mut pane, 120, 10).join("\n");
+        assert!(bottom.contains("Tokens and money"), "{bottom}");
+        assert!(bottom.contains("$ running now"), "{bottom}");
+        let max_top = total - 9;
+        assert_eq!(pane.top(), max_top);
+        let _ = screen(&mut pane, 120, 10);
+        assert_eq!(pane.top(), max_top);
+
+        // PageUp scrolls back up by body height.
+        assert_eq!(pane.key(&press(KeyCode::PageUp)), DashboardAction::Redraw);
+        assert_eq!(pane.top(), max_top - 9);
+
+        // Reset to top and scroll down with Ctrl+d / Ctrl+u (half-page = 5).
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('g'))),
+            DashboardAction::Redraw
+        );
+        assert_eq!(pane.top(), 0);
+        assert_eq!(pane.key(&ctrl('d')), DashboardAction::Redraw);
+        assert_eq!(pane.top(), 5);
+        assert_eq!(pane.key(&ctrl('u')), DashboardAction::Redraw);
+        assert_eq!(pane.top(), 0);
+        while pane.key(&ctrl('d')) == DashboardAction::Redraw {}
+        let via_ctrl_d = screen(&mut pane, 120, 10).join("\n");
+        assert!(via_ctrl_d.contains("Tokens and money"), "{via_ctrl_d}");
+        assert!(via_ctrl_d.contains("$ running now"), "{via_ctrl_d}");
+
+        // G (with SHIFT) selects last jump and scrolls to the bottom of all lines.
+        assert_eq!(pane.key(&press(KeyCode::Home)), DashboardAction::Redraw);
+        assert_eq!(pane.top(), 0);
+        assert_eq!(
+            pane.key(&KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT)),
+            DashboardAction::Redraw
+        );
+        let at_end = screen(&mut pane, 120, 10).join("\n");
+        assert!(at_end.contains("Tokens and money"), "{at_end}");
+        assert!(at_end.contains("$ running now"), "{at_end}");
+        assert_eq!(pane.top(), max_top);
+        let _ = screen(&mut pane, 120, 10);
+        assert_eq!(pane.top(), max_top, "G scroll persists across draw");
+    }
+
+    #[test]
+    fn cursor_keys_re_enable_follow_mode_and_home_returns_to_top() {
+        let mut pane = DashboardPane::default();
+        pane.show(tall_board());
+        let _ = screen(&mut pane, 120, 10);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Scroll to the bottom via PageDown while cursor stays at index 0.
+        while pane.key(&press(KeyCode::PageDown)) == DashboardAction::Redraw {}
+        assert!(pane.top() > 0);
+
+        // Pressing k at index 0 while in Manual mode re-enables FollowCursor and snaps back.
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('k'))),
+            DashboardAction::Redraw
+        );
+        let shown = screen(&mut pane, 120, 10);
+        assert!(
+            shown.iter().any(|line| line.starts_with('▸')),
+            "selected item should be visible after k:\n{shown:#?}"
+        );
+
+        // Scroll away again, then press Down to snap back.
+        while pane.key(&press(KeyCode::PageDown)) == DashboardAction::Redraw {}
+        assert_eq!(pane.key(&press(KeyCode::Down)), DashboardAction::Redraw);
+        let shown = screen(&mut pane, 120, 10);
+        assert!(
+            shown.iter().any(|line| line.starts_with('▸')),
+            "selected item should be visible after Down:\n{shown:#?}"
+        );
+
+        // G jumps to bottom, then g returns to row 0 and first jump.
+        assert_eq!(pane.key(&press(KeyCode::End)), DashboardAction::Redraw);
+        assert!(pane.top() > 0);
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('g'))),
+            DashboardAction::Redraw
+        );
+        assert_eq!(pane.top(), 0);
+        let shown = screen(&mut pane, 120, 10);
+        assert_eq!(shown[0].trim_start(), "Needs you (1)");
+        assert!(shown[1].starts_with('▸'), "{shown:#?}");
+    }
+
+    #[test]
+    fn scrolling_works_when_no_jumpable_entries_exist() {
+        let empty_work = Work {
+            machines: Vec::new(),
+        };
+        let board = Board::new(empty_work, &hardware::Poll::default(), wall());
+        assert_eq!(board.jumps(), Vec::new());
+        assert!(board.entries().len() >= 5);
+
+        let mut pane = DashboardPane::default();
+        pane.show(board);
+        assert!(pane.chosen.is_none());
+
+        // 4-row viewport -> body height 3, footer 1.
+        let initial = screen(&mut pane, 80, 4);
+        assert!(
+            !initial[..3]
+                .iter()
+                .any(|line| line.contains("Tokens and money")),
+            "{initial:#?}"
+        );
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(pane.key(&press(KeyCode::PageDown)), DashboardAction::Redraw);
+        let scrolled = screen(&mut pane, 80, 4);
+        assert!(
+            scrolled[..3]
+                .iter()
+                .any(|line| line.contains("Tokens and money")),
+            "{scrolled:#?}"
+        );
+
+        // Mouse wheel also scrolls when chosen is None.
+        pane.mouse(wheel(MouseEventKind::ScrollUp));
+        assert_eq!(pane.top(), 0);
+        pane.mouse(wheel(MouseEventKind::ScrollDown));
+        assert!(pane.top() > 0);
+
+        // g returns to top; j/k/Enter are no-ops.
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('g'))),
+            DashboardAction::Redraw
+        );
+        assert_eq!(pane.top(), 0);
+        assert_eq!(pane.key(&press(KeyCode::Char('j'))), DashboardAction::None);
+        assert_eq!(pane.key(&press(KeyCode::Enter)), DashboardAction::None);
+    }
+
+    #[test]
+    fn unrelated_control_chords_are_ignored() {
+        let mut pane = DashboardPane::default();
+        pane.show(tall_board());
+        let _ = screen(&mut pane, 120, 10);
+        for ch in ['w', 'h', 'j', 'k', 'l', 'g', 'c'] {
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+            assert_eq!(
+                pane.key(&key),
+                DashboardAction::None,
+                "Ctrl+{ch} must remain unhandled"
+            );
+        }
+    }
+
+    #[test]
+    fn board_shrink_clamps_scroll_offset() {
+        let mut pane = DashboardPane::default();
+        pane.show(tall_board());
+        let _ = screen(&mut pane, 120, 10);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(pane.key(&press(KeyCode::End)), DashboardAction::Redraw);
+        assert!(pane.top() > 10);
+
+        // Replace with a small board whose entries fit in the 9-row body.
+        let small = board(vec![agent_at("only", State::Working, 3)]);
+        let expected_max = small.entries().len().saturating_sub(9);
+        pane.show(small);
+        assert_eq!(
+            pane.top(),
+            expected_max,
+            "show() must clamp top when the board shrinks"
+        );
+    }
+
+    #[test]
+    fn footer_shows_hints_and_overflow_indicator_and_omits_on_one_row() {
+        let mut pane = DashboardPane::default();
+        pane.show(tall_board());
+
+        // Tall board on 10-row viewport -> footer on row 9 has hints and ↓ indicator.
+        let top_view = screen(&mut pane, 100, 10);
+        assert!(top_view[9].contains("j/k select"), "{:?}", top_view[9]);
+        assert!(top_view[9].contains("↓ 1-9/"), "{:?}", top_view[9]);
+
+        // Middle of board -> ↕ indicator.
+        let _ = pane.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let mid_view = screen(&mut pane, 100, 10);
+        assert!(mid_view[9].contains("↕ 6-14/"), "{:?}", mid_view[9]);
+
+        // Bottom of board -> ↑ indicator.
+        let _ = pane.key(&KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let bot_view = screen(&mut pane, 100, 10);
+        assert!(bot_view[9].contains("↑ "), "{:?}", bot_view[9]);
+
+        // Viewport tall enough for all rows -> hints shown, no overflow arrows.
+        let fit_view = screen(&mut pane, 100, 40);
+        assert!(fit_view[39].contains("j/k select"), "{:?}", fit_view[39]);
+        assert!(!fit_view[39].contains('↓'), "{:?}", fit_view[39]);
+        assert!(!fit_view[39].contains('↑'), "{:?}", fit_view[39]);
+        assert!(!fit_view[39].contains('↕'), "{:?}", fit_view[39]);
+
+        // 1-row viewport -> omits footer without panicking.
+        let tiny_view = screen(&mut pane, 100, 1);
+        assert_eq!(tiny_view.len(), 1);
+        assert_eq!(tiny_view[0].trim_start(), "Needs you (1)");
     }
 }
