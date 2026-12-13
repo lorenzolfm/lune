@@ -102,9 +102,9 @@ const STOP_POLL: Duration = Duration::from_millis(STOP_POLL_MS);
 const STOP_POLLS_PER_STEP_MAX: usize =
     (TIMEOUT_SECS_MAX * 1000).div_ceil(STOP_POLL_MS) as usize + 1;
 
-const CHILDREN_LOOK_MS: u64 = 500;
+const CHILDREN_LOOKS_PER_IDLE: u32 = 4;
 
-const CHILDREN_LOOK: Duration = Duration::from_millis(CHILDREN_LOOK_MS);
+const CHILDREN_LOOK_MAX: Duration = Duration::from_secs(10);
 
 const CHILDREN_BUSY_SHARE_INVERSE: u32 = 100;
 
@@ -123,9 +123,10 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    CHILDREN_LOOK_MS < IDLE_SECS_MIN * 1000,
+    STOP_POLL_MS * CHILDREN_LOOKS_PER_IDLE as u64 <= IDLE_SECS_MIN * 1000,
     "an agent's busy commands are looked at more than once in its shortest idle limit"
 );
+const _: () = assert!(CHILDREN_LOOK_MAX.as_millis() >= STOP_POLL_MS as u128);
 const _: () = assert!(CHILDREN_BUSY_SHARE_INVERSE > 1);
 const _: () = assert!(TIMEOUT_SECS_MIN > 0);
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
@@ -1099,6 +1100,7 @@ fn run_turn(
     let child = agent.child();
     let mut children = ChildrenCpu::started(
         AgentPid::new(child.id()).expect("a spawned agent has a pid above init"),
+        step.idle_secs,
     );
     let stdout = child.stdout.take().expect("spawned child has piped stdout");
     let stderr = child.stderr.take().expect("spawned child has piped stderr");
@@ -1247,14 +1249,19 @@ fn run_turn(
 
 struct ChildrenCpu {
     agent: AgentPid,
+    every: Duration,
     spent: Duration,
     looked_at: Instant,
 }
 
 impl ChildrenCpu {
-    fn started(agent: AgentPid) -> ChildrenCpu {
+    fn started(agent: AgentPid, idle_secs: NonZeroU64) -> ChildrenCpu {
+        let every = (Duration::from_secs(idle_secs.get()) / CHILDREN_LOOKS_PER_IDLE)
+            .clamp(STOP_POLL, CHILDREN_LOOK_MAX);
+        assert!(every <= Duration::from_secs(idle_secs.get()));
         ChildrenCpu {
             agent,
+            every,
             spent: luned::cpu_spent_below(agent),
             looked_at: Instant::now(),
         }
@@ -1262,7 +1269,7 @@ impl ChildrenCpu {
 
     fn busy_since_last_look(&mut self, now: Instant) -> bool {
         let window = now.saturating_duration_since(self.looked_at);
-        if window < CHILDREN_LOOK {
+        if window < self.every {
             return false;
         }
         let spent = luned::cpu_spent_below(self.agent);

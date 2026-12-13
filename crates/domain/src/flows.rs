@@ -112,8 +112,9 @@ const CONTINUE_REBASE_PROMPT: &str = "Your previous run stopped before it finish
     verify, and complete the rebase with `git rebase --continue`. Leave the working tree clean \
     and do not push.";
 
-const CONTINUE_FIX_CHECKS_PROMPT: &str = "Continue fixing the failing CI checks in this worktree, verify locally with tests and \
-    linters, commit your changes cleanly, and push to the branch.";
+const CONTINUE_FIX_CHECKS_PROMPT: &str = "Continue fixing the failing CI checks in this \
+    worktree, verify locally with tests and linters, commit your changes cleanly, and push to \
+    the branch.";
 
 const _: () = assert!(STAGES_MAX >= 5);
 const _: () = assert!(STAGE_SKILLS_MAX >= 3);
@@ -10363,7 +10364,8 @@ mod tests {
             ),
             now_secs: 330,
         });
-        let said = "the pull request needs an approving review; resume once it can merge · \
+        let said = "the pull request needs an approving review; resume once it can merge; it \
+                    resumes itself then · \
                     https://github.com/owner/repo/pull/42";
         assert!(matches!(
             effects.as_slice(),
