@@ -8223,7 +8223,10 @@ mod tests {
         let landed = std::time::Instant::now();
         let first_ask_landed = || {
             let mut was = super::Asked::new();
-            was.fly(super::FlightId(0));
+            was.fly(
+                super::FlightId(0),
+                super::Target::Dir(Dir::parse("/r/src").unwrap()),
+            );
             was.flight = None;
             was.last = Some(super::Last {
                 ended: landed,
