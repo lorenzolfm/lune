@@ -2759,6 +2759,14 @@ impl Context {
                 }
                 ReviewFindingsContext::None | ReviewFindingsContext::SummaryOnly => return None,
             },
+            Action::ReviewFileFollowUp => match self.review_findings {
+                ReviewFindingsContext::OnFinding => {
+                    Offer::ReviewCommand(ReviewCommand::FileFollowUp)
+                }
+                ReviewFindingsContext::None
+                | ReviewFindingsContext::SummaryOnly
+                | ReviewFindingsContext::Findings => return None,
+            },
             Action::PostReviewComments => {
                 let (page, dir) = self.open_pull_target()?;
                 let page = GitHubPullPage::of(page.clone()).ok()?;
@@ -10792,5 +10800,8 @@ mod tests {
         assert!(on_finding.fits(Action::ReviewEditFinding));
         assert!(on_finding.fits(Action::ReviewPickFinding));
         assert!(on_finding.fits(Action::ReviewActOnFindings));
+        assert!(on_finding.fits(Action::ReviewFileFollowUp));
+        assert!(!summary_only.fits(Action::ReviewFileFollowUp));
+        assert!(!with_list_only.fits(Action::ReviewFileFollowUp));
     }
 }

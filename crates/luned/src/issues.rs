@@ -433,6 +433,11 @@ impl Creation {
 }
 
 impl OnGitHub {
+    #[must_use]
+    pub fn of(repository: NameWithOwner) -> OnGitHub {
+        OnGitHub(repository)
+    }
+
     pub fn parse(spelled: &str) -> Result<OnGitHub, String> {
         let unnamed = || format!("{spelled:?} is no repository's owner/name");
         let (owner, name) = spelled.split_once('/').ok_or_else(unnamed)?;
@@ -943,6 +948,11 @@ impl Filed {
             number,
             title,
         })
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &NameWithOwner {
+        &self.repository
     }
 
     #[must_use]

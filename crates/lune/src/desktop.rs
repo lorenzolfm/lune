@@ -55,7 +55,23 @@ impl Came {
 
 impl Told {
     pub fn issue(repository: &str, filed: &Result<Filed, Unfiled>) -> Told {
-        let unfiled = |title: String, why: &str, then: &str| Told {
+        Told::issue_with(repository, None, filed)
+    }
+
+    pub fn followup_issue(
+        repository: &str,
+        finding_id: &lune_domain::reviews::FindingId,
+        filed: &Result<Filed, Unfiled>,
+    ) -> Told {
+        Told::issue_with(repository, Some(finding_id), filed)
+    }
+
+    fn issue_with(
+        repository: &str,
+        followup: Option<&lune_domain::reviews::FindingId>,
+        filed: &Result<Filed, Unfiled>,
+    ) -> Told {
+        let unfiled = |title: String, why: &str, then: String| Told {
             title,
             body: format!("{why}; {then}"),
             came: Came::Unfiled,
@@ -69,12 +85,18 @@ impl Told {
             Err(Unfiled::Refused(why)) => unfiled(
                 format!("No issue filed in {repository}"),
                 why,
-                "i has your words again",
+                match followup {
+                    Some(id) => format!("press f on {id} to try again"),
+                    None => "i has your words again".to_owned(),
+                },
             ),
             Err(Unfiled::InDoubt(why)) => unfiled(
                 format!("An issue in {repository} may be filed"),
                 why,
-                "i has your words, look first",
+                match followup {
+                    Some(id) => format!("check GitHub before re-filing {id}"),
+                    None => "i has your words, look first".to_owned(),
+                },
             ),
         }
     }

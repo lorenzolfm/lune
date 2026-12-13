@@ -131,6 +131,7 @@ pub enum ReviewCommand {
     EditDraft,
     TogglePick,
     ActOnPicked,
+    FileFollowUp,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,6 +169,12 @@ pub enum ReviewAction {
     },
     AckPull {
         pr: Option<lune_protocol::github::GitHubPullPage>,
+    },
+    FileFollowUp {
+        pr: Option<lune_protocol::github::GitHubPullPage>,
+        review_dir: PathBuf,
+        head_sha: GitOid,
+        finding_id: FindingId,
     },
     Jump(crate::dashboard::Jump),
 }
@@ -693,6 +700,7 @@ impl ReviewPane {
             ReviewCommand::EditDraft => self.open_edit_for_current(),
             ReviewCommand::TogglePick => self.toggle_pick_for_current(),
             ReviewCommand::ActOnPicked => self.act_on_picked(),
+            ReviewCommand::FileFollowUp => self.file_followup_for_current(),
         }
     }
 
@@ -1025,6 +1033,13 @@ impl ReviewPane {
             if finding.is_fixed() {
                 return ReviewAction::Notice(format!("finding {} is already fixed", finding.id()));
             }
+            if let Some(url) = finding.issue_url() {
+                return ReviewAction::Notice(format!(
+                    "finding {} is already filed as {}",
+                    finding.id(),
+                    url.issue_number()
+                ));
+            }
             if finding.needs_draft_to_pick(state.loaded.report.mode()) {
                 state.editor = Some(DraftEditor::pick_with_draft(finding));
                 true
@@ -1099,8 +1114,34 @@ impl ReviewPane {
         if finding.is_fixed() {
             return ReviewAction::Notice("review: fixed findings cannot be edited".to_owned());
         }
+        if finding.is_filed() {
+            return ReviewAction::Notice("review: filed findings cannot be edited".to_owned());
+        }
         state.editor = Some(DraftEditor::edit(finding, mode));
         ReviewAction::None
+    }
+
+    fn file_followup_for_current(&mut self) -> ReviewAction {
+        let Some(id) = self.current_finding_id() else {
+            return ReviewAction::Notice(
+                "Select a follow-up finding to file as a GitHub issue".to_owned(),
+            );
+        };
+        let FindingsState::Loaded(state) = &mut self.findings else {
+            return ReviewAction::None;
+        };
+        state.selected_finding = Some(id.clone());
+        let finding = match state.loaded.report.check_finding_fileable(&id) {
+            Ok(finding) => finding,
+            Err(lune_domain::reviews::FollowUpBlocked::NotFound) => return ReviewAction::None,
+            Err(blocked) => return ReviewAction::Notice(blocked.message(&id)),
+        };
+        ReviewAction::FileFollowUp {
+            pr: None,
+            review_dir: state.loaded.dir.clone(),
+            head_sha: state.loaded.report.head_sha().clone(),
+            finding_id: finding.id().clone(),
+        }
     }
 
     fn ensure_display_plan(&mut self, diff_width: u16) -> Option<&DisplayPlan> {
@@ -1918,6 +1959,7 @@ fn shows_inline_box(finding: &ReviewFinding) -> bool {
         || finding.is_picked()
         || finding.is_fixed()
         || finding.is_posted()
+        || finding.is_filed()
         || finding.not_fixed_reason().is_some()
 }
 
@@ -2095,7 +2137,7 @@ fn draw_selected_finding_strip(
 ) {
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
-    let check = if finding.is_fixed() || finding.is_posted() {
+    let check = if finding.is_terminal() {
         "[✓]"
     } else if finding.is_picked() {
         "[x]"
@@ -2140,6 +2182,12 @@ fn draw_selected_finding_strip(
         spans.push(Span::styled(
             format!(" [not fixed: {}]", sidebar::cut(reason.as_str(), 28)),
             Style::new().fg(moonlight::YELLOW).bg(bg),
+        ));
+    }
+    if let Some(url) = finding.issue_url() {
+        spans.push(Span::styled(
+            format!(" [filed: {}]", url.issue_number()),
+            Style::new().fg(moonlight::GREEN).bg(bg),
         ));
     }
     let detail = finding.body_str().unwrap_or(finding.summary().as_str());
@@ -2771,7 +2819,7 @@ fn draw_comment_box_line(
         ACCENT
     } else if rendered.out_of_diff {
         moonlight::YELLOW
-    } else if finding.is_fixed() || finding.is_posted() {
+    } else if finding.is_terminal() {
         moonlight::GREEN
     } else if !finding.is_picked() {
         moonlight::MUTE
@@ -2791,7 +2839,7 @@ fn draw_comment_box_line(
     let last_line = rendered.height().saturating_sub(1);
 
     if line_index == 0 {
-        let checkbox = if finding.is_fixed() || finding.is_posted() {
+        let checkbox = if finding.is_terminal() {
             "[✓]"
         } else if finding.is_picked() {
             "[x]"
@@ -2825,6 +2873,12 @@ fn draw_comment_box_line(
         }
         if finding.is_posted() {
             badges.push((" [posted]".to_owned(), moonlight::GREEN));
+        }
+        if let Some(url) = finding.issue_url() {
+            badges.push((
+                format!(" [filed: {}]", url.issue_number()),
+                moonlight::GREEN,
+            ));
         }
         let badges_width: usize = badges.iter().map(|(text, _)| text.width()).sum();
         let title_room = inner_width.saturating_sub(badges_width + 3);

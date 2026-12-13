@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
+use lune_domain::reviews::FindingId;
 use lune_protocol::github::GitHubOwner;
 use lune_protocol::said::Said;
 use luned::headless::{self, Harness};
@@ -28,6 +30,15 @@ use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, ERROR, LIT};
 
 const TITLE: &str = "File issue";
+
+const FOLLOWUP_TITLE: &str = "File follow-up issue";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowUpTarget {
+    pub review_dir: PathBuf,
+    pub head_sha: GitOid,
+    pub finding_id: FindingId,
+}
 
 const LISTING: &str = "Finding the remotes on GitHub…";
 
@@ -163,6 +174,7 @@ pub struct Prepared {
     repository: Repository,
     creation: Creation,
     words: Said,
+    followup: Option<FollowUpTarget>,
 }
 
 impl Prepared {
@@ -174,6 +186,11 @@ impl Prepared {
     #[must_use]
     pub fn to(&self) -> &OnGitHub {
         self.creation.on()
+    }
+
+    #[must_use]
+    pub fn followup(&self) -> Option<&FollowUpTarget> {
+        self.followup.as_ref()
     }
 
     #[cfg(test)]
@@ -196,6 +213,7 @@ impl Prepared {
             repository: self.repository,
             to,
             words: self.words,
+            followup: self.followup,
             filed: Err(Unfiled::Refused(why)),
         }
     }
@@ -279,6 +297,7 @@ pub fn start(
         repository,
         creation,
         words,
+        followup,
     } = prepared;
     let on = repository.on.clone();
     let luned = luned.to_owned();
@@ -292,6 +311,7 @@ pub fn start(
                 repository,
                 to: sent_to,
                 words,
+                followup,
                 filed,
             }
         },
@@ -506,10 +526,19 @@ struct Found {
 }
 
 #[derive(Debug)]
+struct FollowUpModal {
+    target_repo: OnGitHub,
+    gh_user: Option<GitHubOwner>,
+    followup: FollowUpTarget,
+    review: ReviewState,
+}
+
+#[derive(Debug)]
 enum Stage {
     Listing { prefer: Option<OnGitHub> },
     Nowhere(String),
     Found(Box<Found>),
+    FollowUp(Box<FollowUpModal>),
 }
 
 #[derive(Debug)]
@@ -539,6 +568,31 @@ impl Issue {
     }
 
     #[must_use]
+    pub fn for_followup(
+        number: IssueId,
+        repository: Repository,
+        harness: Harness,
+        target_repo: OnGitHub,
+        draft: DraftIssue,
+        followup: FollowUpTarget,
+    ) -> Self {
+        let words = Said::new(draft.title().to_owned()).expect("DraftIssue title is non-empty");
+        Issue {
+            number,
+            repository,
+            harness,
+            typed: String::new(),
+            kept: None,
+            stage: Stage::FollowUp(Box::new(FollowUpModal {
+                target_repo,
+                gh_user: None,
+                followup,
+                review: ReviewState::new(draft, words),
+            })),
+        }
+    }
+
+    #[must_use]
     pub fn number(&self) -> IssueId {
         self.number
     }
@@ -549,7 +603,7 @@ impl Issue {
         match &self.stage {
             Stage::Listing { .. } => true,
             Stage::Found(found) => matches!(found.step, FoundStep::Writing { .. }),
-            Stage::Nowhere(_) => false,
+            Stage::Nowhere(_) | Stage::FollowUp(_) => false,
         }
     }
 
@@ -560,7 +614,7 @@ impl Issue {
                 FoundStep::Writing { attempt, .. } => Some(attempt),
                 FoundStep::Picking | FoundStep::Typing { .. } | FoundStep::Review(_) => None,
             },
-            Stage::Listing { .. } | Stage::Nowhere(_) => None,
+            Stage::Listing { .. } | Stage::Nowhere(_) | Stage::FollowUp(_) => None,
         }
     }
 
@@ -577,35 +631,42 @@ impl Issue {
             Stage::Found(found) => {
                 matches!(found.step, FoundStep::Picking | FoundStep::Typing { .. })
             }
-            Stage::Nowhere(_) => false,
+            Stage::Nowhere(_) | Stage::FollowUp(_) => false,
         }
     }
 
     pub fn listed(&mut self, remotes: Result<ListedRemotes, String>) {
-        let Stage::Listing { prefer } = &mut self.stage else {
-            return;
-        };
-        let prefer = prefer.take();
-        self.stage = match remotes {
-            Err(why) => Stage::Nowhere(why),
-            Ok(ListedRemotes::None) => {
-                Stage::Nowhere(format!("{} has no remote on GitHub.", self.repository.name))
+        match &mut self.stage {
+            Stage::FollowUp(modal) => {
+                if let Ok(ListedRemotes::Found { gh_user, .. }) = remotes {
+                    modal.gh_user = gh_user;
+                }
             }
-            Ok(ListedRemotes::Found { remotes, gh_user }) => {
-                let remotes = Remotes::new(remotes, prefer.as_ref());
-                let step = if remotes.multiple() {
-                    FoundStep::Picking
-                } else {
-                    FoundStep::Typing { error: None }
+            Stage::Listing { prefer } => {
+                let prefer = prefer.take();
+                self.stage = match remotes {
+                    Err(why) => Stage::Nowhere(why),
+                    Ok(ListedRemotes::None) => {
+                        Stage::Nowhere(format!("{} has no remote on GitHub.", self.repository.name))
+                    }
+                    Ok(ListedRemotes::Found { remotes, gh_user }) => {
+                        let remotes = Remotes::new(remotes, prefer.as_ref());
+                        let step = if remotes.multiple() {
+                            FoundStep::Picking
+                        } else {
+                            FoundStep::Typing { error: None }
+                        };
+                        Stage::Found(Box::new(Found {
+                            remotes,
+                            gh_user,
+                            drafts: None,
+                            step,
+                        }))
+                    }
                 };
-                Stage::Found(Box::new(Found {
-                    remotes,
-                    gh_user,
-                    drafts: None,
-                    step,
-                }))
             }
-        };
+            Stage::Nowhere(_) | Stage::Found(_) => {}
+        }
     }
 
     pub fn drafted(&mut self, attempt: DraftId, drafted: Result<DraftIssue, String>) -> bool {
@@ -640,6 +701,7 @@ impl Issue {
                 }
                 FoundStep::Picking => None,
             },
+            Stage::FollowUp(modal) => Some(&modal.target_repo),
             Stage::Listing { .. } | Stage::Nowhere(_) => None,
         }
     }
@@ -750,38 +812,34 @@ impl Issue {
                         if key.code == KeyCode::Enter && bare {
                             return Keyed::File;
                         }
-                        let half_page = review.half_page_lines();
-                        let page = review.page_lines();
-                        match key.code {
-                            KeyCode::Up | KeyCode::Char('k') if bare => review.scroll_up(1),
-                            KeyCode::Char('p') if control => review.scroll_up(1),
-                            KeyCode::Down | KeyCode::Char('j') if bare => review.scroll_down(1),
-                            KeyCode::Char('n') if control => review.scroll_down(1),
-                            KeyCode::PageUp if bare => review.scroll_up(page),
-                            KeyCode::PageDown if bare => review.scroll_down(page),
-                            KeyCode::Char('u') if control => review.scroll_up(half_page),
-                            KeyCode::Char('d') if control => review.scroll_down(half_page),
-                            KeyCode::Home | KeyCode::Char('g') if bare => {
-                                review.scroll = ReviewScroll::FromTop(0);
-                            }
-                            KeyCode::End | KeyCode::Char('G') if bare => {
-                                review.scroll = ReviewScroll::FromBottom(0);
-                            }
-                            _ => {}
-                        }
+                        handle_review_scroll_key(review, key, bare, control);
                         Keyed::Nothing
                     }
                 }
+            }
+            Stage::FollowUp(modal) => {
+                if key.code == KeyCode::Esc && bare {
+                    return Keyed::Close;
+                }
+                if key.code == KeyCode::Enter && bare {
+                    return Keyed::File;
+                }
+                handle_review_scroll_key(&mut modal.review, key, bare, control);
+                Keyed::Nothing
             }
         }
     }
 
     pub fn scroll(&mut self, delta: isize) {
-        let Stage::Found(found) = &mut self.stage else {
-            return;
-        };
-        let FoundStep::Review(review) = &mut found.step else {
-            return;
+        let review = match &mut self.stage {
+            Stage::Found(found) => match &mut found.step {
+                FoundStep::Review(review) => review,
+                FoundStep::Picking | FoundStep::Typing { .. } | FoundStep::Writing { .. } => {
+                    return;
+                }
+            },
+            Stage::FollowUp(modal) => &mut modal.review,
+            Stage::Listing { .. } | Stage::Nowhere(_) => return,
         };
         let lines = delta.unsigned_abs();
         if delta < 0 {
@@ -802,7 +860,7 @@ impl Issue {
                 }
                 FoundStep::Writing { .. } | FoundStep::Review(_) => {}
             },
-            Stage::Nowhere(_) => {}
+            Stage::Nowhere(_) | Stage::FollowUp(_) => {}
         }
     }
 
@@ -855,37 +913,58 @@ impl Issue {
     }
 
     pub fn prepare(self, kept: &mut Kept) -> Result<Prepared, Self> {
-        let Stage::Found(found) = self.stage else {
-            return Err(self);
-        };
-        let Found {
-            remotes,
-            gh_user,
-            drafts,
-            step,
-        } = *found;
-        let FoundStep::Review(review) = step else {
-            return Err(Issue {
-                stage: Stage::Found(Box::new(Found {
+        match self.stage {
+            Stage::FollowUp(modal) => {
+                let FollowUpModal {
+                    target_repo,
+                    followup,
+                    review,
+                    ..
+                } = *modal;
+                assert!(self.kept.is_none());
+                let creation =
+                    Creation::new(self.repository.dir.clone(), target_repo, review.draft);
+                Ok(Prepared {
+                    number: self.number,
+                    repository: self.repository,
+                    creation,
+                    words: review.words,
+                    followup: Some(followup),
+                })
+            }
+            Stage::Found(found) => {
+                let Found {
                     remotes,
                     gh_user,
                     drafts,
                     step,
-                })),
-                ..self
-            });
-        };
-        let to = remotes.selected().clone();
-        let creation = Creation::new(self.repository.dir.clone(), to, review.draft);
-        if let Some(number) = self.kept {
-            kept.0.remove(&number);
+                } = *found;
+                let FoundStep::Review(review) = step else {
+                    return Err(Issue {
+                        stage: Stage::Found(Box::new(Found {
+                            remotes,
+                            gh_user,
+                            drafts,
+                            step,
+                        })),
+                        ..self
+                    });
+                };
+                let to = remotes.selected().clone();
+                let creation = Creation::new(self.repository.dir.clone(), to, review.draft);
+                if let Some(number) = self.kept {
+                    kept.0.remove(&number);
+                }
+                Ok(Prepared {
+                    number: self.number,
+                    repository: self.repository,
+                    creation,
+                    words: review.words,
+                    followup: None,
+                })
+            }
+            Stage::Listing { .. } | Stage::Nowhere(_) => Err(self),
         }
-        Ok(Prepared {
-            number: self.number,
-            repository: self.repository,
-            creation,
-            words: review.words,
-        })
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
@@ -899,9 +978,22 @@ impl Issue {
         let content_room = room.saturating_sub(footer_lines);
         let mut lines = Vec::new();
         let mut spinner_visible = false;
-        let right = match self.picked() {
-            Some(on) => named_target(&self.repository.on, &on.to_string()),
-            None => named_target(&self.repository.on, &self.repository.name),
+        let (title, right) = match &self.stage {
+            Stage::FollowUp(modal) => (
+                FOLLOWUP_TITLE,
+                format!(
+                    "{} · {}",
+                    named_target(&self.repository.on, &modal.target_repo.to_string()),
+                    modal.followup.finding_id.as_str()
+                ),
+            ),
+            Stage::Listing { .. } | Stage::Nowhere(_) | Stage::Found(_) => {
+                let right = match self.picked() {
+                    Some(on) => named_target(&self.repository.on, &on.to_string()),
+                    None => named_target(&self.repository.on, &self.repository.name),
+                };
+                (TITLE, right)
+            }
         };
         let machine = &self.repository.on;
         let repository_name = &self.repository.name;
@@ -936,6 +1028,17 @@ impl Issue {
                 lines.extend(drawn_body);
                 vec![(Hint::Esc, "Close")]
             }
+            Stage::FollowUp(modal) => draw_review_confirmation(
+                &mut lines,
+                machine,
+                modal.gh_user.as_ref(),
+                &modal.target_repo,
+                &mut modal.review,
+                inner,
+                content_room,
+                dim,
+                "Cancel",
+            ),
             Stage::Found(found) => {
                 let Found {
                     remotes,
@@ -1015,48 +1118,87 @@ impl Issue {
                         lines.extend(drawn_body);
                         vec![(Hint::Esc, "Back")]
                     }
-                    FoundStep::Review(review) => {
-                        let on = remotes.selected();
-                        let mut header = target_header(machine, gh_user.as_ref(), on, inner);
-                        header.push(Line::default());
-                        let title_style = Style::new().add_modifier(Modifier::BOLD);
-                        let mut body = brief::paragraphs(review.draft.title(), inner, title_style);
-                        if let Some(label) = review.draft.label() {
-                            body.extend(menu::wrap(&format!("label: {label}"), inner, dim));
-                        }
-                        if !review.draft.body().is_empty() {
-                            body.push(Line::default());
-                            body.extend(brief::paragraphs(
-                                review.draft.body(),
-                                inner,
-                                Style::new(),
-                            ));
-                        }
-                        let header_room = header.len().min(content_room);
-                        header.truncate(header_room);
-                        let body_room = content_room.saturating_sub(header.len());
-                        let (start, end) = review.clamp_for_draw(body.len(), body_room);
-                        let scrollable = review.scrollable();
-                        lines.extend(header);
-                        lines.extend(body.drain(start..end));
-                        let mut keys = vec![(Hint::Enter, "File")];
-                        if scrollable {
-                            keys.push((Hint::Moves, "Scroll"));
-                        }
-                        keys.push((Hint::Esc, "Back"));
-                        keys
-                    }
+                    FoundStep::Review(review) => draw_review_confirmation(
+                        &mut lines,
+                        machine,
+                        gh_user.as_ref(),
+                        remotes.selected(),
+                        review,
+                        inner,
+                        content_room,
+                        dim,
+                        "Back",
+                    ),
                 }
             }
         };
         lines.push(Line::default());
         lines.push(menu::keys_line(inner, &keys));
-        brief::boxed(buffer, over, TITLE, &right, &lines);
+        brief::boxed(buffer, over, title, &right, &lines);
         if spinner_visible {
             cadence.spin();
         }
         cadence
     }
+}
+
+fn handle_review_scroll_key(review: &mut ReviewState, key: &KeyEvent, bare: bool, control: bool) {
+    let half_page = review.half_page_lines();
+    let page = review.page_lines();
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') if bare => review.scroll_up(1),
+        KeyCode::Char('p') if control => review.scroll_up(1),
+        KeyCode::Down | KeyCode::Char('j') if bare => review.scroll_down(1),
+        KeyCode::Char('n') if control => review.scroll_down(1),
+        KeyCode::PageUp if bare => review.scroll_up(page),
+        KeyCode::PageDown if bare => review.scroll_down(page),
+        KeyCode::Char('u') if control => review.scroll_up(half_page),
+        KeyCode::Char('d') if control => review.scroll_down(half_page),
+        KeyCode::Home | KeyCode::Char('g') if bare => {
+            review.scroll = ReviewScroll::FromTop(0);
+        }
+        KeyCode::End | KeyCode::Char('G') if bare => {
+            review.scroll = ReviewScroll::FromBottom(0);
+        }
+        _ => {}
+    }
+}
+
+fn draw_review_confirmation(
+    lines: &mut Vec<Line<'static>>,
+    machine: &Machine,
+    gh_user: Option<&GitHubOwner>,
+    on: &OnGitHub,
+    review: &mut ReviewState,
+    inner: usize,
+    content_room: usize,
+    dim: Style,
+    cancel_label: &'static str,
+) -> Vec<(Hint, &'static str)> {
+    let mut header = target_header(machine, gh_user, on, inner);
+    header.push(Line::default());
+    let title_style = Style::new().add_modifier(Modifier::BOLD);
+    let mut body = brief::paragraphs(review.draft.title(), inner, title_style);
+    if let Some(label) = review.draft.label() {
+        body.extend(menu::wrap(&format!("label: {label}"), inner, dim));
+    }
+    if !review.draft.body().is_empty() {
+        body.push(Line::default());
+        body.extend(brief::paragraphs(review.draft.body(), inner, Style::new()));
+    }
+    let header_room = header.len().min(content_room);
+    header.truncate(header_room);
+    let body_room = content_room.saturating_sub(header.len());
+    let (start, end) = review.clamp_for_draw(body.len(), body_room);
+    let scrollable = review.scrollable();
+    lines.extend(header);
+    lines.extend(body.drain(start..end));
+    let mut keys = vec![(Hint::Enter, "File")];
+    if scrollable {
+        keys.push((Hint::Moves, "Scroll"));
+    }
+    keys.push((Hint::Esc, cancel_label));
+    keys
 }
 
 fn named_target(on: &Machine, name: &str) -> String {
@@ -1798,5 +1940,70 @@ mod tests {
         assert!(issue.ready());
         let drafting = issue.start_draft().unwrap();
         assert_eq!(drafting.words(), "spoken while remotes loadedand pasted");
+    }
+
+    #[test]
+    fn followup_issue_modal_opens_in_confirmation_cancels_on_esc_and_updates_owner_warning() {
+        let draft = DraftIssue::new(
+            "Add retry jitter",
+            "Use bounded jitter.\n\n### Context\n- **Pull request**: https://github.com/cashubtc/lune/pull/42 (`1111111`)",
+            None,
+        )
+        .unwrap();
+        let target = FollowUpTarget {
+            review_dir: PathBuf::from(
+                "/tmp/reviews/cashubtc/lune/42/1111111111111111111111111111111111111111",
+            ),
+            head_sha: GitOid::parse(&"1".repeat(40)).unwrap(),
+            finding_id: FindingId::parse("f2").unwrap(),
+        };
+        let mut issue = Issue::for_followup(
+            IssueId::of(7),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            github("cashubtc/lune"),
+            draft.clone(),
+            target.clone(),
+        );
+        assert!(!issue.turning());
+        assert!(!issue.accepts_dictation());
+
+        let initial = shown(&mut issue, 72, 14);
+        let initial_text = initial.join("\n");
+        assert!(
+            initial_text.contains("File follow-up issue"),
+            "{initial_text}"
+        );
+        assert!(initial_text.contains("cashubtc/lune"), "{initial_text}");
+        assert!(initial_text.contains("Add retry jitter"), "{initial_text}");
+        assert!(initial_text.contains("File"), "{initial_text}");
+        assert!(initial_text.contains("Cancel"), "{initial_text}");
+        assert!(!initial_text.contains("Warning:"), "{initial_text}");
+
+        issue.listed(Ok(listed(fork(), Some("lorenzolfm"))));
+        let warned = shown(&mut issue, 72, 14).join("\n");
+        assert!(
+            warned.contains("Warning: owned by cashubtc, not lorenzolfm."),
+            "{warned}"
+        );
+
+        assert_eq!(issue.key(&key(KeyCode::Esc)), Keyed::Close);
+        let mut kept = Kept::default();
+        issue.close(&mut kept);
+        assert!(kept.0.is_empty());
+
+        let mut confirm = Issue::for_followup(
+            IssueId::of(8),
+            repository(Machine::Local),
+            Harness::ClaudeCode,
+            github("cashubtc/lune"),
+            draft.clone(),
+            target.clone(),
+        );
+        assert_eq!(confirm.key(&key(KeyCode::Enter)), Keyed::File);
+        let prepared = confirm.prepare(&mut kept).unwrap();
+        assert_eq!(prepared.followup(), Some(&target));
+        assert_eq!(prepared.to(), &github("cashubtc/lune"));
+        assert_eq!(prepared.draft(), &draft);
     }
 }

@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 
 use lune_protocol::git::GitOid;
-use lune_protocol::github::GitHubPullPage;
+use lune_protocol::github::{
+    GitHubIssuePage, GitHubPullPage, ISSUE_PAGE_BYTES_MAX, IssueNumber, NameWithOwner,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::flows::{NAME_BYTES_MAX, STAGE_SKILLS_MAX, SkillName, default_skill_label};
@@ -81,6 +84,7 @@ const _: () = assert!(FINDING_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(FINDING_BODY_BYTES_MAX > 0);
 const _: () = assert!(PR_SUMMARY_BYTES_MAX > 0);
 const _: () = assert!(POSTED_URL_BYTES_MAX > 0);
+const _: () = assert!(ISSUE_PAGE_BYTES_MAX <= POSTED_URL_BYTES_MAX);
 const _: () = assert!(REPORT_DIGEST_HEX_LEN == 64);
 const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX > 0);
 const _: () = assert!(REPORT_TEXT_BYTES_TOTAL_MAX * 4 <= REVIEW_JSON_BYTES_MAX);
@@ -786,6 +790,97 @@ impl fmt::Display for ReviewLink {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct IssueLink(GitHubIssuePage);
+
+impl IssueLink {
+    #[must_use]
+    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> IssueLink {
+        let page = GitHubIssuePage::on_github(repository, number);
+        assert!(page.is_on_github());
+        assert!(page.url().len() <= POSTED_URL_BYTES_MAX);
+        IssueLink(page)
+    }
+
+    pub fn parse(raw: &str) -> Result<IssueLink, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("issue URL must not be empty".to_owned());
+        }
+        if trimmed.len() > POSTED_URL_BYTES_MAX {
+            return Err(format!("issue URL exceeds {POSTED_URL_BYTES_MAX} bytes"));
+        }
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']'))
+        {
+            return Err(format!("issue URL {trimmed:?} contains invalid characters"));
+        }
+        let page = GitHubIssuePage::parse(trimmed)
+            .map_err(|_| format!("issue URL {trimmed:?} is not a valid GitHub issue URL"))?;
+        if !page.is_on_github() {
+            return Err(format!("issue URL {trimmed:?} must be on github.com"));
+        }
+        Ok(IssueLink::on_github(
+            page.repository().clone(),
+            page.number(),
+        ))
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.url()
+    }
+
+    #[must_use]
+    pub const fn issue_number(&self) -> IssueNumber {
+        self.0.number()
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &NameWithOwner {
+        self.0.repository()
+    }
+
+    #[must_use]
+    pub fn belongs_to_repository(&self, repository: &NameWithOwner) -> bool {
+        self.0.repository() == repository
+    }
+}
+
+impl Hash for IssueLink {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.repository().hash(state);
+        self.0.number().hash(state);
+    }
+}
+
+impl TryFrom<String> for IssueLink {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<IssueLink, String> {
+        IssueLink::parse(&raw)
+    }
+}
+
+impl From<IssueLink> for String {
+    fn from(link: IssueLink) -> String {
+        link.0.url().to_owned()
+    }
+}
+
+impl fmt::Display for IssueLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.url())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ReportDigest(String);
@@ -919,6 +1014,9 @@ pub enum FindingState {
         reason: FindingSummary,
         picked: bool,
     },
+    Filed {
+        url: IssueLink,
+    },
 }
 
 impl FindingState {
@@ -926,7 +1024,9 @@ impl FindingState {
     pub const fn is_picked(&self) -> bool {
         match self {
             FindingState::Pending { picked } | FindingState::NotFixed { picked, .. } => *picked,
-            FindingState::Posted { .. } | FindingState::Fixed { .. } => false,
+            FindingState::Posted { .. }
+            | FindingState::Fixed { .. }
+            | FindingState::Filed { .. } => false,
         }
     }
 
@@ -941,10 +1041,15 @@ impl FindingState {
     }
 
     #[must_use]
+    pub const fn is_filed(&self) -> bool {
+        matches!(self, FindingState::Filed { .. })
+    }
+
+    #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(
             self,
-            FindingState::Posted { .. } | FindingState::Fixed { .. }
+            FindingState::Posted { .. } | FindingState::Fixed { .. } | FindingState::Filed { .. }
         )
     }
 
@@ -954,7 +1059,8 @@ impl FindingState {
             FindingState::Posted { url } => Some(url),
             FindingState::Pending { .. }
             | FindingState::Fixed { .. }
-            | FindingState::NotFixed { .. } => None,
+            | FindingState::NotFixed { .. }
+            | FindingState::Filed { .. } => None,
         }
     }
 
@@ -964,7 +1070,8 @@ impl FindingState {
             FindingState::Fixed { sha } => Some(sha),
             FindingState::Pending { .. }
             | FindingState::Posted { .. }
-            | FindingState::NotFixed { .. } => None,
+            | FindingState::NotFixed { .. }
+            | FindingState::Filed { .. } => None,
         }
     }
 
@@ -974,7 +1081,19 @@ impl FindingState {
             FindingState::NotFixed { reason, .. } => Some(reason),
             FindingState::Pending { .. }
             | FindingState::Posted { .. }
-            | FindingState::Fixed { .. } => None,
+            | FindingState::Fixed { .. }
+            | FindingState::Filed { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn issue_url(&self) -> Option<&IssueLink> {
+        match self {
+            FindingState::Filed { url } => Some(url),
+            FindingState::Pending { .. }
+            | FindingState::Posted { .. }
+            | FindingState::Fixed { .. }
+            | FindingState::NotFixed { .. } => None,
         }
     }
 
@@ -1013,6 +1132,8 @@ struct ReviewFindingOnDisk {
     fixed_sha: Option<GitOid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     not_fixed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1057,6 +1178,12 @@ impl TryFrom<ReviewFindingOnDisk> for ReviewFinding {
             }
             None => None,
         };
+        let issue_url = match raw.issue_url {
+            Some(url) => {
+                Some(IssueLink::parse(&url).map_err(|why| format!("finding {id}: {why}"))?)
+            }
+            None => None,
+        };
         if raw.tag == FindingTag::Comment && body.is_none() {
             return Err(format!(
                 "finding {id}: comment finding must include a non-empty draft body"
@@ -1069,7 +1196,8 @@ impl TryFrom<ReviewFindingOnDisk> for ReviewFinding {
         }
         let outcome_count = usize::from(posted_url.is_some())
             + usize::from(raw.fixed_sha.is_some())
-            + usize::from(not_fixed_reason.is_some());
+            + usize::from(not_fixed_reason.is_some())
+            + usize::from(issue_url.is_some());
         if outcome_count > 1 {
             return Err(format!(
                 "finding {id}: finding cannot carry multiple outcomes"
@@ -1094,6 +1222,18 @@ impl TryFrom<ReviewFindingOnDisk> for ReviewFinding {
                 ));
             }
             FindingState::Fixed { sha }
+        } else if let Some(url) = issue_url {
+            if raw.tag != FindingTag::FollowUp {
+                return Err(format!(
+                    "finding {id}: only follow-up findings can carry an issue_url"
+                ));
+            }
+            if raw.skipped || raw.picked == Some(true) {
+                return Err(format!(
+                    "finding {id}: filed finding cannot also be marked picked or skipped"
+                ));
+            }
+            FindingState::Filed { url }
         } else if let Some(reason) = not_fixed_reason {
             let picked = raw.picked.unwrap_or_default();
             FindingState::NotFixed { reason, picked }
@@ -1122,11 +1262,14 @@ impl TryFrom<ReviewFindingOnDisk> for ReviewFinding {
 
 impl From<ReviewFinding> for ReviewFindingOnDisk {
     fn from(finding: ReviewFinding) -> ReviewFindingOnDisk {
-        let (picked, posted_url, fixed_sha, not_fixed_reason) = match finding.state {
-            FindingState::Pending { picked } => (Some(picked), None, None, None),
-            FindingState::Posted { url } => (None, Some(url.0), None, None),
-            FindingState::Fixed { sha } => (None, None, Some(sha), None),
-            FindingState::NotFixed { reason, picked } => (Some(picked), None, None, Some(reason.0)),
+        let (picked, posted_url, fixed_sha, not_fixed_reason, issue_url) = match finding.state {
+            FindingState::Pending { picked } => (Some(picked), None, None, None, None),
+            FindingState::Posted { url } => (None, Some(url.0), None, None, None),
+            FindingState::Fixed { sha } => (None, None, Some(sha), None, None),
+            FindingState::NotFixed { reason, picked } => {
+                (Some(picked), None, None, Some(reason.0), None)
+            }
+            FindingState::Filed { url } => (None, None, None, None, Some(url.url().to_owned())),
         };
         ReviewFindingOnDisk {
             id: finding.id,
@@ -1144,6 +1287,7 @@ impl From<ReviewFinding> for ReviewFindingOnDisk {
             posted_url,
             fixed_sha,
             not_fixed_reason,
+            issue_url,
         }
     }
 }
@@ -1169,6 +1313,11 @@ impl ReviewFinding {
         if state.is_posted() && body.is_none() {
             return Err(format!(
                 "finding {id}: posted finding must include a non-empty draft body"
+            ));
+        }
+        if state.is_filed() && tag != FindingTag::FollowUp {
+            return Err(format!(
+                "finding {id}: only follow-up findings can be marked filed"
             ));
         }
         Ok(ReviewFinding {
@@ -1286,6 +1435,11 @@ impl ReviewFinding {
     }
 
     #[must_use]
+    pub fn issue_url(&self) -> Option<&IssueLink> {
+        self.state.issue_url()
+    }
+
+    #[must_use]
     pub const fn is_posted(&self) -> bool {
         self.state.is_posted()
     }
@@ -1293,6 +1447,11 @@ impl ReviewFinding {
     #[must_use]
     pub const fn is_fixed(&self) -> bool {
         self.state.is_fixed()
+    }
+
+    #[must_use]
+    pub const fn is_filed(&self) -> bool {
+        self.state.is_filed()
     }
 
     #[must_use]
@@ -1304,6 +1463,7 @@ impl ReviewFinding {
     pub const fn is_user_curated(&self) -> bool {
         self.edited
             || self.state.is_posted()
+            || self.state.is_filed()
             || self.state.has_fix_outcome()
             || self.state.is_picked() != self.tag.default_picked()
     }
@@ -1347,6 +1507,12 @@ impl ReviewFinding {
                 self.id
             ));
         }
+        if self.is_filed() {
+            return Err(format!(
+                "finding {}: already filed as an issue and cannot be edited",
+                self.id
+            ));
+        }
         let requires_non_empty =
             self.tag == FindingTag::Comment || (mode == ReviewMode::OthersPr && self.is_picked());
         if requires_non_empty {
@@ -1378,6 +1544,10 @@ impl ReviewFinding {
                 "finding {}: already fixed and cannot change picked state",
                 self.id
             )),
+            FindingState::Filed { .. } => Err(format!(
+                "finding {}: already filed as an issue and cannot change picked state",
+                self.id
+            )),
             FindingState::Pending { picked } | FindingState::NotFixed { picked, .. } => {
                 if next_picked && mode == ReviewMode::OthersPr && self.body.is_none() {
                     return Err(format!(
@@ -1399,6 +1569,10 @@ impl ReviewFinding {
             )),
             FindingState::Fixed { .. } => Err(format!(
                 "finding {}: already fixed and cannot be edited",
+                self.id
+            )),
+            FindingState::Filed { .. } => Err(format!(
+                "finding {}: already filed as an issue and cannot be edited",
                 self.id
             )),
             FindingState::Pending { picked } | FindingState::NotFixed { picked, .. } => {
@@ -1440,6 +1614,12 @@ impl ReviewFinding {
                     self.id
                 ));
             }
+            FindingState::Filed { .. } => {
+                return Err(format!(
+                    "finding {}: already filed as an issue and cannot record a fix outcome",
+                    self.id
+                ));
+            }
             FindingState::Pending { .. } | FindingState::NotFixed { .. } => {}
         }
         self.state = match outcome {
@@ -1475,6 +1655,41 @@ impl ReviewFinding {
                 "finding {} has a fix outcome and cannot be marked posted",
                 self.id
             )),
+            FindingState::Filed { .. } => Err(format!(
+                "finding {} is already filed as an issue and cannot be marked posted",
+                self.id
+            )),
+        }
+    }
+
+    fn mark_filed(&mut self, link: IssueLink) -> Result<(), String> {
+        if self.tag != FindingTag::FollowUp {
+            return Err(format!(
+                "finding {} is tagged {} and cannot be marked filed",
+                self.id, self.tag
+            ));
+        }
+        match &self.state {
+            FindingState::Filed { url } => Err(format!(
+                "finding {} is already filed as {}",
+                self.id,
+                url.url()
+            )),
+            FindingState::Posted { .. } => Err(format!(
+                "finding {} is already posted to GitHub and cannot be marked filed",
+                self.id
+            )),
+            FindingState::Fixed { .. } => Err(format!(
+                "finding {} is already fixed and cannot be marked filed",
+                self.id
+            )),
+            FindingState::Pending { .. } | FindingState::NotFixed { .. } => {
+                self.state = FindingState::Filed { url: link };
+                assert!(self.is_filed());
+                assert!(!self.is_picked());
+                assert_eq!(self.tag, FindingTag::FollowUp);
+                Ok(())
+            }
         }
     }
 
@@ -1492,6 +1707,7 @@ impl ReviewFinding {
                 self.not_fixed_reason()
                     .map_or(0, |reason| reason.as_str().len()),
             )
+            .saturating_add(self.issue_url().map_or(0, |url| url.as_str().len()))
     }
 }
 
@@ -2517,6 +2733,38 @@ impl ReviewReport {
         self.pending_post.as_ref()
     }
 
+    #[must_use]
+    pub fn is_finding_pending_post(&self, id: &FindingId) -> bool {
+        self.is_in_pending_post(id)
+    }
+
+    pub fn check_finding_fileable(
+        &self,
+        id: &FindingId,
+    ) -> Result<&ReviewFinding, FollowUpBlocked> {
+        let Some(finding) = self.finding(id) else {
+            return Err(FollowUpBlocked::NotFound);
+        };
+        if let Some(url) = finding.issue_url() {
+            return Err(FollowUpBlocked::AlreadyFiled(url.clone()));
+        }
+        if finding.is_posted() {
+            return Err(FollowUpBlocked::AlreadyPosted);
+        }
+        if finding.is_fixed() {
+            return Err(FollowUpBlocked::AlreadyFixed);
+        }
+        if self.is_in_pending_post(id) {
+            return Err(FollowUpBlocked::PendingPost);
+        }
+        if finding.tag() != FindingTag::FollowUp {
+            return Err(FollowUpBlocked::WrongTag(finding.tag()));
+        }
+        assert_eq!(finding.tag(), FindingTag::FollowUp);
+        assert!(!finding.is_terminal());
+        Ok(finding)
+    }
+
     fn is_in_pending_post(&self, id: &FindingId) -> bool {
         self.pending_post.as_ref().is_some_and(|pending| {
             pending
@@ -2572,6 +2820,16 @@ impl ReviewReport {
                     finding.id(),
                     link.url(),
                     page.url()
+                ));
+            }
+            if let Some(link) = finding.issue_url()
+                && !link.belongs_to_repository(page.repository())
+            {
+                return Err(format!(
+                    "finding {}: issue_url {:?} does not belong to {}",
+                    finding.id(),
+                    link.url(),
+                    page.repository()
                 ));
             }
         }
@@ -2676,6 +2934,30 @@ impl ReviewReport {
         Ok(())
     }
 
+    pub fn validate_incoming_issue_urls(
+        &self,
+        previous: Option<&ReviewReport>,
+    ) -> Result<(), String> {
+        assert!(self.findings.len() <= FINDINGS_MAX);
+        for finding in &self.findings {
+            let Some(url) = finding.issue_url() else {
+                continue;
+            };
+            let matches_previous = previous.is_some_and(|prev| {
+                prev.findings.iter().any(|existing| {
+                    same_finding_location(existing, finding) && existing.issue_url() == Some(url)
+                })
+            });
+            if !matches_previous {
+                return Err(format!(
+                    "finding {}: triage output cannot mark unfiled finding with issue_url",
+                    finding.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn edit_finding_draft(&mut self, id: &FindingId, draft: &str) -> Result<(), String> {
         if self.is_in_pending_post(id) {
             return Err(format!(
@@ -2738,6 +3020,23 @@ impl ReviewReport {
             .position(|finding| finding.id == *id)
             .ok_or_else(|| format!("finding {id}: not found"))?;
         self.findings[index].set_picked(picked, self.mode)
+    }
+
+    pub fn mark_finding_filed(&mut self, id: &FindingId, link: IssueLink) -> Result<(), String> {
+        self.check_finding_fileable(id)
+            .map_err(|blocked| blocked.message(id))?;
+        let index = self
+            .findings
+            .iter()
+            .position(|finding| finding.id == *id)
+            .expect("check_finding_fileable confirmed finding exists");
+        let mut candidate = self.findings[index].clone();
+        candidate.mark_filed(link)?;
+        self.check_replacement_budget(index, &candidate)?;
+        self.findings[index] = candidate;
+        assert!(self.findings[index].is_filed());
+        assert_eq!(self.findings[index].tag(), FindingTag::FollowUp);
+        Ok(())
     }
 
     pub fn apply_fix_outcomes(
@@ -3213,6 +3512,38 @@ impl ReviewReport {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowUpBlocked {
+    NotFound,
+    AlreadyFiled(IssueLink),
+    AlreadyPosted,
+    AlreadyFixed,
+    PendingPost,
+    WrongTag(FindingTag),
+}
+
+impl FollowUpBlocked {
+    #[must_use]
+    pub fn message(&self, id: &FindingId) -> String {
+        match self {
+            FollowUpBlocked::NotFound => format!("finding {id} no longer exists in review.json"),
+            FollowUpBlocked::AlreadyFiled(url) => format!(
+                "finding {id} is already filed as {} ({})",
+                url.issue_number(),
+                url.url()
+            ),
+            FollowUpBlocked::AlreadyPosted => format!("finding {id} is already posted to GitHub"),
+            FollowUpBlocked::AlreadyFixed => format!("finding {id} is already fixed"),
+            FollowUpBlocked::PendingPost => {
+                format!("finding {id} cannot be filed while a review post is pending verification")
+            }
+            FollowUpBlocked::WrongTag(tag) => format!(
+                "finding {id} is tagged {tag} — select a follow-up finding to file as an issue"
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommentCounts {
     pub already_posted: u32,
@@ -3558,6 +3889,10 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
             if finding.not_fixed_reason().is_some() {
                 flags.push_str(" [not-fixed]");
             }
+            if let Some(url) = finding.issue_url() {
+                write!(flags, " [filed: {}]", url.issue_number())
+                    .expect("writing to String is infallible");
+            }
             writeln!(
                 markdown,
                 "- **`{}`** (`{}`, {}, `{}`){} — {}",
@@ -3587,6 +3922,9 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
             if let Some(reason) = finding.not_fixed_reason() {
                 writeln!(markdown, "  - Not fixed: {reason}")
                     .expect("writing to String is infallible");
+            }
+            if let Some(url) = finding.issue_url() {
+                writeln!(markdown, "  - Issue: {url}").expect("writing to String is infallible");
             }
         }
         if !wrote_any {
@@ -3668,6 +4006,49 @@ pub fn render_findings_markdown(report: &ReviewReport, pr_summary: Option<&str>)
     markdown
 }
 
+#[must_use]
+pub fn format_followup_issue_body(
+    pr: &GitHubPullPage,
+    head_sha: &GitOid,
+    finding: &ReviewFinding,
+) -> String {
+    let summary = finding.summary().as_str().trim();
+    assert_ne!(summary, "");
+    let note = finding
+        .body_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let short = &head_sha.as_str()[..head_sha.as_str().len().min(7)];
+    let mut out = String::with_capacity(256 + summary.len() + note.map_or(0, str::len));
+    out.push_str(summary);
+    if let Some(note) = note
+        && note != summary
+    {
+        out.push_str("\n\n");
+        out.push_str(note);
+    }
+    out.push_str("\n\n### Context\n");
+    writeln!(out, "- **Pull request**: {} (`{short}`)", pr.url())
+        .expect("writing to String is infallible");
+    writeln!(
+        out,
+        "- **Location**: `{}` (`{}`)",
+        finding.location_label(),
+        finding.side()
+    )
+    .expect("writing to String is infallible");
+    writeln!(
+        out,
+        "- **Finding**: `{}` (`{}`)",
+        finding.id(),
+        finding.skill()
+    )
+    .expect("writing to String is infallible");
+    assert!(out.contains(pr.url()));
+    assert!(out.contains(finding.path().as_str()));
+    out
+}
+
 pub fn preserve_edited_findings(
     previous: &ReviewReport,
     incoming: &mut ReviewReport,
@@ -3703,9 +4084,7 @@ pub fn preserve_edited_findings(
     }
 
     for (previous_index, previous_finding) in previous.findings.iter().enumerate() {
-        if matched_previous.contains(&previous_index)
-            || !(previous_finding.is_posted() || previous_finding.is_fixed())
-        {
+        if matched_previous.contains(&previous_index) || !previous_finding.is_terminal() {
             continue;
         }
         if let Some(target_index) = merged.iter().enumerate().find_map(|(idx, candidate)| {
@@ -4986,6 +5365,148 @@ mod tests {
         assert_eq!(
             same_commit_followup.thread_replies()[0].body_str(),
             Some("yes, please guard overflow")
+        );
+    }
+
+    #[test]
+    fn issue_link_and_filed_finding_lifecycle_and_markdown_rendering() {
+        let link = IssueLink::parse("https://github.com/acme/widget/issues/123").unwrap();
+        assert_eq!(link.url(), "https://github.com/acme/widget/issues/123");
+        assert_eq!(link.issue_number().to_string(), "#123");
+
+        assert!(IssueLink::parse("").is_err());
+        assert!(IssueLink::parse("https://github.com/acme/widget/pull/123").is_err());
+        assert!(IssueLink::parse("https://enterprise.example/acme/widget/issues/123").is_err());
+        assert!(IssueLink::parse("https://github.com/acme/widget/issues/123?x=1").is_err());
+        assert!(IssueLink::parse("https://github.com/acme/widget/issues/123 (bad)").is_err());
+
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(SHA_A).unwrap();
+        let f1 = FindingId::parse("f1").unwrap();
+        let f2 = FindingId::parse("f2").unwrap();
+
+        let mut report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","summary":"Adds retry backoff","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","start_line":10,"line":14,"side":"RIGHT","summary":"Add jitter to retry backoff","body":"Use bounded jitter between attempts."}}
+            ]}}"#
+        ))
+        .unwrap();
+
+        let body = format_followup_issue_body(&pr, &head, report.finding(&f2).unwrap());
+        assert!(body.contains("Add jitter to retry backoff"), "{body}");
+        assert!(
+            body.contains("Use bounded jitter between attempts."),
+            "{body}"
+        );
+        assert!(
+            body.contains("https://github.com/acme/widget/pull/42"),
+            "{body}"
+        );
+        assert!(body.contains("src/client.rs:10-14"), "{body}");
+        assert!(body.contains("`f2`"), "{body}");
+
+        report.mark_finding_filed(&f2, link.clone()).unwrap();
+        let filed = report.finding(&f2).unwrap();
+        assert!(filed.is_filed());
+        assert!(filed.is_terminal());
+        assert!(!filed.is_picked());
+        assert_eq!(filed.issue_url(), Some(&link));
+
+        let round_trip = ReviewReport::parse(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(round_trip.finding(&f2).unwrap().issue_url(), Some(&link));
+
+        assert!(report.mark_finding_filed(&f2, link.clone()).is_err());
+        assert!(report.edit_finding_draft(&f2, "new note").is_err());
+        assert!(report.toggle_finding_picked(&f2).is_err());
+        assert!(report.pick_finding_with_draft(&f2, "draft").is_err());
+
+        let md = render_findings_markdown(&report, None);
+        assert!(md.contains("[filed: #123]"), "{md}");
+        assert!(
+            md.contains("  - Issue: https://github.com/acme/widget/issues/123"),
+            "{md}"
+        );
+
+        let conflicting = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","findings":[
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"s","picked":true,"issue_url":"https://github.com/acme/widget/issues/123"}}
+            ]}}"#
+        ));
+        assert!(conflicting.is_err());
+
+        let wrong_tag_on_disk = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"s","issue_url":"https://github.com/acme/widget/issues/123"}}
+            ]}}"#
+        ));
+        assert!(wrong_tag_on_disk.is_err());
+        assert_eq!(
+            report.check_finding_fileable(&f1),
+            Err(FollowUpBlocked::WrongTag(FindingTag::Fix))
+        );
+        assert!(report.mark_finding_filed(&f1, link.clone()).is_err());
+
+        let other_repo_pr = GitHubPullPage::parse("https://github.com/other/repo/pull/42").unwrap();
+        assert!(report.validate_for_pull(&pr, &head).is_ok());
+        assert!(report.validate_for_pull(&other_repo_pr, &head).is_err());
+
+        let mut incoming_forged = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","findings":[
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"s","issue_url":"https://github.com/acme/widget/issues/999"}}
+            ]}}"#
+        ))
+        .unwrap();
+        assert!(incoming_forged.validate_incoming_issue_urls(None).is_err());
+        assert!(
+            incoming_forged
+                .validate_incoming_issue_urls(Some(&report))
+                .is_err()
+        );
+
+        let mut incoming_shifted = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":19,"side":"RIGHT","summary":"Add jitter to retry backoff","body":"new triage note"}}
+            ]}}"#
+        ))
+        .unwrap();
+        assert!(preserve_edited_findings(&report, &mut incoming_shifted).unwrap());
+        assert_eq!(
+            incoming_shifted.finding(&f2).unwrap().issue_url(),
+            Some(&link)
+        );
+        assert!(incoming_shifted.finding(&f1).unwrap().is_picked());
+
+        let mut others_report = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"others-pr","findings":[
+                {{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"please use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"tighten type","body":"consider NonZeroU32","picked":true}},
+                {{"id":"f3","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":20,"side":"RIGHT","summary":"add metric","body":"emit counter"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let f3 = FindingId::parse("f3").unwrap();
+        others_report.begin_post(vec![f2.clone()]).unwrap();
+        assert_eq!(
+            others_report.check_finding_fileable(&f2),
+            Err(FollowUpBlocked::PendingPost)
+        );
+        assert!(others_report.mark_finding_filed(&f2, link.clone()).is_err());
+        others_report.mark_finding_filed(&f3, link.clone()).unwrap();
+        assert_eq!(others_report.finding(&f3).unwrap().issue_url(), Some(&link));
+        assert!(others_report.validate_for_pull(&pr, &head).is_ok());
+
+        incoming_forged = ReviewReport::parse(&format!(
+            r#"{{"head_sha":"{SHA_A}","mode":"own-pr","findings":[
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":14,"side":"RIGHT","summary":"s","issue_url":"https://github.com/acme/widget/issues/123"}}
+            ]}}"#
+        ))
+        .unwrap();
+        assert!(
+            incoming_forged
+                .validate_incoming_issue_urls(Some(&report))
+                .is_ok()
         );
     }
 }

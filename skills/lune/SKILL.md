@@ -89,15 +89,16 @@ lune info
   picked unposted findings as one `COMMENT` review, records each posted
   comment's URL in `review.json`, and prints the posted review link. In the TUI,
   open **Review => Findings** (`r f`, or `o` in the sidebar) to check off
-  findings, edit notes or drafts, jump to diff lines, and either start an
-  unattended fix agent on your own PR or confirm and post comments on someone
-  else's PR; use **Review => Past reviews…** (`r h`) to browse saved reviews,
-  or **Review => Post comments** (`r c`) directly on a worktree whose branch
-  has an open PR. After you post a review on someone else's PR, luned watches it
-  (stop with **Review => Unwatch**, `r u`) and runs follow-up review cycles
-  after author activity: it checks each thread you started (`addressed`,
-  `answered`, `ignored`, or `open`), drafts `/my-voice` replies or an ACK, and
-  surfaces them in the `Findings` view.
+  findings, edit notes or drafts, jump to diff lines, file `follow-up` findings
+  as GitHub issues (`f`, with confirmation before creating and the filed issue
+  URL saved in `review.json`), and either start an unattended fix agent on your
+  own PR or confirm and post comments on someone else's PR; use **Review => Past
+  reviews…** (`r h`) to browse saved reviews, or **Review => Post comments**
+  (`r c`) directly on a worktree whose branch has an open PR. After you post a
+  review on someone else's PR, luned watches it (stop with **Review => Unwatch**,
+  `r u`) and runs follow-up review cycles after author activity: it checks each
+  thread you started (`addressed`, `answered`, `ignored`, or `open`), drafts
+  `/my-voice` replies or an ACK, and surfaces them in the `Findings` view.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only

@@ -378,6 +378,7 @@ actions! {
     ReviewEditFinding,
     ReviewPickFinding,
     ReviewActOnFindings,
+    ReviewFileFollowUp,
     PostReviewComments,
     UnwatchReview,
     Ask,
@@ -850,6 +851,12 @@ impl Action {
                 'g',
                 "Act on picked",
                 &["fix", "post", "run", "findings"],
+            ),
+            Action::ReviewFileFollowUp => sub(
+                Domain::Review,
+                'i',
+                "File follow-up issue",
+                &["github", "finding", "bug", "track"],
             ),
             Action::PostReviewComments => sub(
                 Domain::Review,

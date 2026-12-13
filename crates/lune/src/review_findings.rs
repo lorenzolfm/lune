@@ -36,6 +36,7 @@ pub struct FindingCounts {
     pub picked: usize,
     pub fixed: usize,
     pub posted: usize,
+    pub filed: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +76,9 @@ impl LoadedFindings {
             }
             if finding.is_posted() {
                 counts.posted += 1;
+            }
+            if finding.is_filed() {
+                counts.filed += 1;
             }
         }
         assert_eq!(
@@ -829,6 +833,12 @@ pub enum FindingsAction {
     AckPull {
         pr: GitHubPullPage,
     },
+    FileFollowUp {
+        pr: GitHubPullPage,
+        review_dir: PathBuf,
+        head_sha: GitOid,
+        finding_id: FindingId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1369,6 +1379,13 @@ impl FindingsPane {
                             finding.id()
                         ));
                     }
+                    if let Some(url) = finding.issue_url() {
+                        return FindingsAction::Notice(format!(
+                            "finding {} is already filed as {}",
+                            finding.id(),
+                            url.issue_number()
+                        ));
+                    }
                     if finding.needs_draft_to_pick(mode) {
                         view.editor = Some(DraftEditor::pick_with_draft(&finding));
                         return FindingsAction::Redraw;
@@ -1453,6 +1470,13 @@ impl FindingsPane {
                             finding.id()
                         ));
                     }
+                    if let Some(url) = finding.issue_url() {
+                        return FindingsAction::Notice(format!(
+                            "finding {} is already filed as {} and cannot be edited",
+                            finding.id(),
+                            url.issue_number()
+                        ));
+                    }
                     view.editor = Some(DraftEditor::edit(finding, mode));
                     FindingsAction::Redraw
                 }
@@ -1522,6 +1546,25 @@ impl FindingsPane {
                     )
                 }
             }
+            KeyCode::Char('f') if bare => match items.get(view.cursor) {
+                Some(SelectableItem::Finding(idx)) => {
+                    let finding_id = view.loaded.report.findings()[*idx].id().clone();
+                    if let Err(blocked) = view.loaded.report.check_finding_fileable(&finding_id) {
+                        return FindingsAction::Notice(blocked.message(&finding_id));
+                    }
+                    FindingsAction::FileFollowUp {
+                        pr: view.pr.clone(),
+                        review_dir: view.loaded.dir.clone(),
+                        head_sha: view.loaded.report.head_sha().clone(),
+                        finding_id,
+                    }
+                }
+                Some(SelectableItem::DraftAck | SelectableItem::ThreadReply(_)) | None => {
+                    FindingsAction::Notice(
+                        "Select a follow-up finding to file as a GitHub issue".to_owned(),
+                    )
+                }
+            },
             _ => FindingsAction::None,
         }
     }
@@ -1548,6 +1591,7 @@ impl FindingsPane {
             crate::review::ReviewCommand::EditDraft => KeyCode::Char('e'),
             crate::review::ReviewCommand::TogglePick => KeyCode::Char('x'),
             crate::review::ReviewCommand::ActOnPicked => KeyCode::Char('a'),
+            crate::review::ReviewCommand::FileFollowUp => KeyCode::Char('f'),
         };
         self.key(&KeyEvent::new(code, KeyModifiers::NONE))
     }
@@ -1655,16 +1699,21 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
             Style::new().fg(moonlight::MUTE).bg(moonlight::LIFTED),
         ),
     ];
+    let filed_segment = if counts.filed > 0 {
+        format!(" · {} filed", counts.filed)
+    } else {
+        String::new()
+    };
     let right_summary = if mode.is_own_pr() {
         format!(
-            "{} picked · {} fixed · {} total ",
+            "{} picked · {} fixed{filed_segment} · {} total ",
             counts.picked,
             counts.fixed,
             view.loaded.report.findings().len()
         )
     } else {
         format!(
-            "{} picked · {} posted · {} total ",
+            "{} picked · {} posted{filed_segment} · {} total ",
             counts.picked,
             counts.posted,
             view.loaded.report.findings().len()
@@ -1872,6 +1921,23 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
                         ]));
                     }
                 }
+                if let Some(url) = finding.issue_url() {
+                    let url_width = width.saturating_sub(9).max(1);
+                    let row_bg = if active {
+                        moonlight::LIFTED
+                    } else {
+                        moonlight::INK
+                    };
+                    for wrapped in wrap_box_text(&format!("Issue: {}", url.url()), url_width)
+                        .into_iter()
+                        .take(2)
+                    {
+                        rows.push(Line::from(vec![
+                            Span::styled("         ", Style::new().bg(row_bg)),
+                            Span::styled(wrapped, Style::new().fg(moonlight::GREEN).bg(row_bg)),
+                        ]));
+                    }
+                }
                 if active {
                     selected_end_row = rows.len().saturating_sub(1);
                 }
@@ -1926,15 +1992,22 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
     } else {
         "Post 0 picked".to_owned()
     };
-    let footer = menu::keys_line(
-        width,
-        &[
-            (Hint::Char('x'), "Pick"),
-            (Hint::Char('e'), "Edit"),
-            (Hint::Enter, "Diff"),
-            (Hint::Char('a'), &action_label),
-        ],
-    );
+    let has_unfiled_followups = view
+        .loaded
+        .report
+        .findings()
+        .iter()
+        .any(|finding| finding.tag() == FindingTag::FollowUp && !finding.is_terminal());
+    let mut footer_hints: Vec<(Hint, &str)> = vec![
+        (Hint::Char('x'), "Pick"),
+        (Hint::Char('e'), "Edit"),
+        (Hint::Enter, "Diff"),
+        (Hint::Char('a'), &action_label),
+    ];
+    if has_unfiled_followups {
+        footer_hints.push((Hint::Char('f'), "File issue"));
+    }
+    let footer = menu::keys_line(width, &footer_hints);
     let footer_y = area.bottom().saturating_sub(1);
     footer.render(Rect::new(area.x, footer_y, area.width, 1), buffer);
 }
@@ -2088,7 +2161,7 @@ fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize
         moonlight::INK
     };
     let marker = if active { " ▸ " } else { "   " };
-    let (checkbox, check_color) = if finding.is_fixed() || finding.is_posted() {
+    let (checkbox, check_color) = if finding.is_terminal() {
         ("[✓]", moonlight::GREEN)
     } else if finding.is_picked() {
         ("[x]", ACCENT)
@@ -2109,6 +2182,12 @@ fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize
     }
     if finding.is_posted() {
         outcome_badges.push((" [posted]".to_owned(), moonlight::GREEN));
+    }
+    if let Some(url) = finding.issue_url() {
+        outcome_badges.push((
+            format!(" [filed: {}]", url.issue_number()),
+            moonlight::GREEN,
+        ));
     }
     if finding.is_edited() {
         outcome_badges.push((" [edited]".to_owned(), moonlight::CYAN));
@@ -2316,14 +2395,19 @@ impl PastReviewsPicker {
                 let pr_label = format!("{}{}", review.pr.repository(), review.pr.number());
                 let sha = short_sha(&review.head_sha);
                 let mode_tag = if review.mode.is_own_pr() { "own" } else { "pr" };
+                let filed_stat = if review.counts.filed > 0 {
+                    format!("/{}filed", review.counts.filed)
+                } else {
+                    String::new()
+                };
                 let stats = if review.mode.is_own_pr() {
                     format!(
-                        "{}p/{}fix/{}t",
+                        "{}p/{}fix{filed_stat}/{}t",
                         review.counts.picked, review.counts.fixed, review.counts.total
                     )
                 } else {
                     format!(
-                        "{}p/{}post/{}t",
+                        "{}p/{}post{filed_stat}/{}t",
                         review.counts.picked, review.counts.posted, review.counts.total
                     )
                 };
@@ -2690,6 +2774,7 @@ mod tests {
                 picked: 1,
                 fixed: 0,
                 posted: 0,
+                filed: 0,
             },
         };
         let saved_current = review_store::SavedReview {
@@ -2704,6 +2789,7 @@ mod tests {
                 picked: 2,
                 fixed: 1,
                 posted: 0,
+                filed: 0,
             },
         };
         let mut picker =
@@ -2769,13 +2855,28 @@ mod tests {
                 mode: ReviewMode::OwnPr,
                 summary: Some("clean \x1b[31mred\x1b[0m text".to_owned()),
                 modified: std::time::SystemTime::UNIX_EPOCH,
-                counts: review_store::SavedReviewCounts::default(),
+                counts: review_store::SavedReviewCounts {
+                    total: 2,
+                    picked: 1,
+                    fixed: 0,
+                    posted: 0,
+                    filed: 1,
+                },
             }],
             None,
         );
         let area = Rect::new(0, 0, 100, 12);
         let mut buf = Buffer::empty(area);
         picker.draw(&mut buf, area);
+        let picker_text = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(picker_text.contains("1p/0fix/1filed/2t"), "{picker_text}");
         let screen: String = (0..area.height)
             .map(|y| {
                 (0..area.width)
@@ -2855,6 +2956,104 @@ mod tests {
         assert_eq!(
             ack_pane.key(&KeyEvent::from(KeyCode::Char('a'))),
             FindingsAction::AckPull { pr }
+        );
+    }
+
+    #[test]
+    fn findings_pane_files_followup_shows_filed_url_and_blocks_duplicate_or_wrong_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"d".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}},
+                {{"id":"f2","tag":"follow-up","skill":"illegal-states","path":"src/client.rs","line":9,"side":"RIGHT","summary":"add jitter","body":"use bounded jitter"}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
+
+        let target = FindingsSyncTarget::Available {
+            pr: pr.clone(),
+            dir: dir.path().to_path_buf(),
+            head_sha: head.clone(),
+            worktree_head: Some(head.clone()),
+        };
+        let mut pane = FindingsPane::empty();
+        assert!(pane.sync(target.clone(), false));
+
+        let draw_text = |pane: &mut FindingsPane| {
+            let area = Rect::new(0, 0, 110, 24);
+            let mut buf = Buffer::empty(area);
+            pane.draw(&mut buf, area);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let before = draw_text(&mut pane);
+        assert!(before.contains("File issue"), "{before}");
+
+        let wrong_tag = pane.key(&KeyEvent::from(KeyCode::Char('f')));
+        assert!(
+            matches!(wrong_tag, FindingsAction::Notice(ref msg) if msg.contains("follow-up")),
+            "pressing f on a fix finding should explain why: {wrong_tag:?}"
+        );
+
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('j'))),
+            FindingsAction::Redraw
+        );
+        let action = pane.key(&KeyEvent::from(KeyCode::Char('f')));
+        match action {
+            FindingsAction::FileFollowUp {
+                pr: act_pr,
+                review_dir,
+                head_sha,
+                finding_id,
+            } => {
+                assert_eq!(act_pr, pr);
+                assert_eq!(review_dir, dir.path());
+                assert_eq!(head_sha, head);
+                assert_eq!(finding_id.as_str(), "f2");
+            }
+            other => panic!("expected FileFollowUp, got {other:?}"),
+        }
+
+        let f2 = FindingId::parse("f2").unwrap();
+        let issue_url =
+            lune_domain::reviews::IssueLink::parse("https://github.com/acme/widget/issues/360")
+                .unwrap();
+        review_store::record_finding_issue(dir.path(), &head, &f2, issue_url).unwrap();
+        assert!(pane.sync(target, true));
+
+        let after = draw_text(&mut pane);
+        assert!(after.contains("[filed: #360]"), "{after}");
+        assert!(
+            after.contains("Issue: https://github.com/acme/widget/issues/360"),
+            "{after}"
+        );
+        assert!(after.contains("1 filed"), "{after}");
+
+        let duplicate = pane.key(&KeyEvent::from(KeyCode::Char('f')));
+        assert!(
+            matches!(duplicate, FindingsAction::Notice(ref msg) if msg.contains("already filed") && msg.contains("#360")),
+            "pressing f on an already-filed finding must refuse: {duplicate:?}"
+        );
+        let pick_filed = pane.key(&KeyEvent::from(KeyCode::Char('x')));
+        assert!(
+            matches!(pick_filed, FindingsAction::Notice(ref msg) if msg.contains("already filed")),
+            "{pick_filed:?}"
+        );
+        let edit_filed = pane.key(&KeyEvent::from(KeyCode::Char('e')));
+        assert!(
+            matches!(edit_filed, FindingsAction::Notice(ref msg) if msg.contains("already filed")),
+            "{edit_filed:?}"
         );
     }
 }

@@ -266,7 +266,6 @@ enum ReadPlan<'a> {
 
 enum VisualInput {
     Idle,
-    PendingGo,
     Searching(SingleLine<SEARCH_QUERY_BYTES_MAX>),
     Flashing(TextFlash),
 }
@@ -309,17 +308,12 @@ impl VisualSession {
         )
     }
 
-    fn is_pending_go(&self) -> bool {
-        matches!(self.input, VisualInput::PendingGo)
-    }
-
     fn cancel_input(&mut self) -> bool {
         if matches!(self.input, VisualInput::Idle) {
             return false;
         }
         self.input = VisualInput::Idle;
         assert!(!self.is_typing());
-        assert!(!self.is_pending_go());
         true
     }
 
@@ -409,7 +403,7 @@ impl VisualSession {
         self.cursor.selection()
     }
 
-    fn draw_overlay(&self, buffer: &mut Buffer, bounds: OverlayBounds) {
+    fn draw_overlay(&self, buffer: &mut Buffer, bounds: OverlayBounds, pending_go: bool) {
         assert_eq!(
             buffer.area.intersection(bounds.screen),
             bounds.screen,
@@ -420,6 +414,10 @@ impl VisualSession {
             bounds.views,
             "visual overlay views area lies inside the buffer"
         );
+        assert!(
+            !(pending_go && self.is_typing()),
+            "pending g never coexists with visual search or flash"
+        );
         visual::draw_cursor_cell(
             buffer,
             bounds.screen,
@@ -429,20 +427,25 @@ impl VisualSession {
         if let VisualInput::Flashing(flash) = &self.input {
             visual::draw_text_flash(buffer, bounds.screen, flash);
         }
-        let prompt: Option<Cow<'static, str>> = match &self.input {
-            VisualInput::Idle => None,
-            VisualInput::PendingGo => Some(Cow::Borrowed(" g… ")),
-            VisualInput::Searching(query) => Some(Cow::Owned(format!(" /{}_ ", query.as_str()))),
-            VisualInput::Flashing(flash) => {
-                let typed = flash.typed();
-                if typed.is_empty() {
-                    Some(Cow::Borrowed(" S: type 1-2 chars "))
-                } else if let Some(lead) = flash.lead() {
-                    Some(Cow::Owned(format!(" S:{typed} [{lead}] ")))
-                } else if !flash.has_matches() {
-                    Some(Cow::Owned(format!(" S:{typed} (no match) ")))
-                } else {
-                    Some(Cow::Owned(format!(" S:{typed} ")))
+        let prompt: Option<Cow<'static, str>> = if pending_go {
+            Some(Cow::Borrowed(" g… "))
+        } else {
+            match &self.input {
+                VisualInput::Idle => None,
+                VisualInput::Searching(query) => {
+                    Some(Cow::Owned(format!(" /{}_ ", query.as_str())))
+                }
+                VisualInput::Flashing(flash) => {
+                    let typed = flash.typed();
+                    if typed.is_empty() {
+                        Some(Cow::Borrowed(" S: type 1-2 chars "))
+                    } else if let Some(lead) = flash.lead() {
+                        Some(Cow::Owned(format!(" S:{typed} [{lead}] ")))
+                    } else if !flash.has_matches() {
+                        Some(Cow::Owned(format!(" S:{typed} (no match) ")))
+                    } else {
+                        Some(Cow::Owned(format!(" S:{typed} ")))
+                    }
                 }
             }
         };
@@ -476,6 +479,7 @@ struct Layout {
     dashboards: BTreeMap<ViewId, DashboardPane>,
     pointer: Pointer,
     visual: Option<VisualSession>,
+    pending_go: bool,
     worktree_tabs: Option<WorktreeTabs>,
     titles: BTreeMap<ViewId, String>,
     closing: Closing,
@@ -708,6 +712,7 @@ impl Layout {
             dashboards: BTreeMap::new(),
             pointer: Pointer::Free,
             visual: None,
+            pending_go: false,
             worktree_tabs: None,
             titles: BTreeMap::new(),
             closing: Closing::Unarmed,
@@ -950,6 +955,7 @@ impl Layout {
         }
         self.awaiting = Some(waiting);
         self.visual = None;
+        let _ = self.sync_pending_go();
         let aim = self.aim();
         self.unsent.aim_at(aim, now);
         assert_eq!(
@@ -961,6 +967,7 @@ impl Layout {
     fn heard_laid(&mut self, heard: Echoed, now: Instant) {
         if awaited_reached(self.awaiting, heard) {
             self.awaiting = None;
+            let _ = self.sync_pending_go();
             let aim = self.aim();
             self.unsent.aim_at(aim, now);
             assert!(self.awaiting.is_none(), "reached layout clears focus wait");
@@ -971,6 +978,7 @@ impl Layout {
     fn heard_refused(&mut self, heard: Echoed, now: Instant) {
         if awaited_reached(self.awaiting, heard) {
             self.awaiting = None;
+            let _ = self.sync_pending_go();
             self.drop_awaiting("luned refused the focus change", now);
         }
     }
@@ -1002,6 +1010,7 @@ impl Layout {
     fn stayed_at_edge(&mut self, now: Instant) {
         if matches!(self.awaiting, Some(WaitingFor::Step { .. })) {
             self.awaiting = None;
+            let _ = self.sync_pending_go();
             let aim = self.aim();
             self.unsent.aim_at(aim, now);
             assert_eq!(self.unsent.aim, aim, "staying edge syncs unsent aim");
@@ -1011,6 +1020,7 @@ impl Layout {
     fn crossed_edge(&mut self, now: Instant) {
         if matches!(self.awaiting, Some(WaitingFor::Step { .. })) {
             self.awaiting = None;
+            let _ = self.sync_pending_go();
             self.drop_awaiting("the focus step crossed out of the layout", now);
         }
     }
@@ -1018,12 +1028,14 @@ impl Layout {
     fn forget_step(&mut self, now: Instant) {
         if matches!(self.awaiting, Some(WaitingFor::Step { .. })) {
             self.awaiting = None;
+            let _ = self.sync_pending_go();
             self.drop_awaiting("focus left the terminal before the step answered", now);
         }
     }
 
     fn stream_lost(&mut self, now: Instant) {
         if self.awaiting.take().is_some() {
+            let _ = self.sync_pending_go();
             self.drop_awaiting("luned's layout stream was lost", now);
         }
     }
@@ -1074,6 +1086,7 @@ impl Layout {
         self.reviews.clear();
         self.pointer = Pointer::Free;
         self.visual = None;
+        self.pending_go = false;
         self.unsent
             .drop_kept(self.aim(), "lune left the worktree it typed into", now);
     }
@@ -1099,6 +1112,7 @@ impl Layout {
             self.reviews.clear();
             self.pointer = Pointer::Free;
             self.visual = None;
+            self.pending_go = false;
             self.unsent.drop_kept(
                 self.aim(),
                 "lune followed a terminal to another worktree",
@@ -1151,7 +1165,13 @@ impl Layout {
         for id in dashboard_ids {
             self.dashboards.entry(id).or_default();
         }
+        let terminal_focused = laid.focused().is_some_and(|view| {
+            matches!(view.found, Found::Key { .. } | Found::Lost | Found::Looking)
+        });
         self.laid = Some(laid);
+        if !terminal_focused {
+            self.pending_go = false;
+        }
         let wanted = self.wanted();
         self.screens.retain(|key, _| wanted.contains(key));
         if self.visual.as_ref().is_some_and(|visual| {
@@ -1220,29 +1240,54 @@ impl Layout {
         Some((visual, screen))
     }
 
+    fn allows_pending_go(&self) -> bool {
+        matches!(
+            self.focused_kind(),
+            FocusedKind::Terminal(_) | FocusedKind::AwaitingTerminal
+        )
+    }
+
+    fn sync_pending_go(&mut self) -> bool {
+        if self.pending_go && !self.allows_pending_go() {
+            self.pending_go = false;
+            return true;
+        }
+        false
+    }
+
     fn set_visual_active(&mut self, active: bool) -> bool {
         if !active {
-            let cleared = self.visual.take().is_some();
+            let cleared_visual = self.visual.take().is_some();
+            let cleared_go = std::mem::replace(&mut self.pending_go, false);
             assert!(self.visual.is_none());
-            return cleared;
+            assert!(!self.pending_go);
+            return cleared_visual || cleared_go;
         }
+        let cleared_go = self.sync_pending_go();
         let had = self.visual.as_ref().map(|visual| visual.terminal);
         if self.ensure_active_visual().is_none() {
             self.visual = None;
         }
-        self.visual.as_ref().map(|visual| visual.terminal) != had
+        cleared_go || self.visual.as_ref().map(|visual| visual.terminal) != had
     }
 
     fn cancel_visual_input(&mut self) -> bool {
-        self.visual
+        let cleared_go = std::mem::replace(&mut self.pending_go, false);
+        let cleared_visual = self
+            .visual
             .as_mut()
-            .is_some_and(VisualSession::cancel_input)
+            .is_some_and(VisualSession::cancel_input);
+        assert!(!self.visual_typing());
+        assert!(!self.visual_pending_go());
+        cleared_go || cleared_visual
     }
 
     fn exit_visual_to_bottom(&mut self, exit: VisualExit) -> VisualExitOutcome {
         let previous = self.visual.take();
+        let cleared_go = std::mem::replace(&mut self.pending_go, false);
         assert!(self.visual.is_none());
-        let cleared = previous.is_some();
+        assert!(!self.pending_go);
+        let cleared = previous.is_some() || cleared_go;
         if exit == VisualExit::KeepScroll {
             return VisualExitOutcome {
                 cleared,
@@ -1299,8 +1344,7 @@ impl Layout {
     }
 
     fn visual_pending_go(&self) -> bool {
-        self.active_visual()
-            .is_some_and(VisualSession::is_pending_go)
+        self.pending_go
     }
 
     fn drawn(&self) -> Vec<(&View, Placed)> {
@@ -1762,6 +1806,7 @@ impl Layout {
                         if mine_live {
                             cursor = drawn;
                         }
+                        let mut drew_pending_go = false;
                         if let Some(visual) = visual {
                             visual.draw_overlay(
                                 buffer,
@@ -1770,8 +1815,29 @@ impl Layout {
                                     views,
                                     outer,
                                 },
+                                self.pending_go,
+                            );
+                            drew_pending_go = self.pending_go;
+                        }
+                        if mine && self.pending_go && !drew_pending_go {
+                            visual::draw_border_status(
+                                buffer,
+                                BorderBounds { views, outer },
+                                BorderStatus {
+                                    left_prompt: Some(" g… "),
+                                    right_scroll: None,
+                                },
                             );
                         }
+                    } else if mine && self.pending_go {
+                        visual::draw_border_status(
+                            buffer,
+                            BorderBounds { views, outer },
+                            BorderStatus {
+                                left_prompt: Some(" g… "),
+                                right_scroll: None,
+                            },
+                        );
                     }
                     if let Some(phone_size) = *phone_size {
                         draw_phone_overlay(buffer, seen, phone_size, mine);
@@ -1823,6 +1889,16 @@ impl Layout {
             };
             let style = Style::new().fg(moonlight::MUTE);
             buffer.set_stringn(seen.x, seen.y, said, usize::from(seen.width), style);
+            if mine && self.pending_go {
+                visual::draw_border_status(
+                    buffer,
+                    BorderBounds { views, outer },
+                    BorderStatus {
+                        left_prompt: Some(" g… "),
+                        right_scroll: None,
+                    },
+                );
+            }
         }
         if let Some(at) = cursor {
             assert!(
@@ -2492,6 +2568,17 @@ impl Viewed {
                 },
                 FindingsAction::PostComments { pr } => ReviewAction::PostComments { pr: Some(pr) },
                 FindingsAction::AckPull { pr } => ReviewAction::AckPull { pr: Some(pr) },
+                FindingsAction::FileFollowUp {
+                    pr,
+                    review_dir,
+                    head_sha,
+                    finding_id,
+                } => ReviewAction::FileFollowUp {
+                    pr: Some(pr),
+                    review_dir,
+                    head_sha,
+                    finding_id,
+                },
             };
         }
         let (action, synced_target) = match self.layout.reviews.get_mut(&view) {
@@ -3140,6 +3227,20 @@ impl Viewed {
                 FindingsAction::AckPull { pr } => {
                     (Heeded::Changed, ReviewAction::AckPull { pr: Some(pr) })
                 }
+                FindingsAction::FileFollowUp {
+                    pr,
+                    review_dir,
+                    head_sha,
+                    finding_id,
+                } => (
+                    Heeded::Changed,
+                    ReviewAction::FileFollowUp {
+                        pr: Some(pr),
+                        review_dir,
+                        head_sha,
+                        finding_id,
+                    },
+                ),
             };
             return (heeded, action);
         }
@@ -3371,6 +3472,52 @@ impl Viewed {
             .watcher
             .as_ref()
             .and_then(|watcher| watcher.mux_socket.as_deref());
+        if self.layout.pending_go {
+            assert!(
+                !self.layout.visual_typing(),
+                "pending g never coexists with visual search or flash"
+            );
+            if matches!(key.code, KeyCode::Modifier(_)) {
+                return VisualKeyed::Ignored;
+            }
+            if key.kind == KeyEventKind::Repeat {
+                return VisualKeyed::Changed;
+            }
+            self.layout.pending_go = false;
+            let bare = key.modifiers.is_empty();
+            let bare_or_shift = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+            return match key.code {
+                KeyCode::Char('t') if bare => VisualKeyed::Tab(Order::Next),
+                KeyCode::Char('T') if bare_or_shift => VisualKeyed::Tab(Order::Previous),
+                KeyCode::Char('g') if bare => {
+                    let Some((session, screen)) = self.layout.ensure_active_visual() else {
+                        return VisualKeyed::Changed;
+                    };
+                    let mut active = ActiveVisual {
+                        session,
+                        screen,
+                        mux_socket,
+                    };
+                    let (keyed, scroll) = active.motion(Motion::Top);
+                    if let Some((terminal, scroll)) = scroll {
+                        self.type_in(terminal, typed::Event::Scroll(scroll));
+                    }
+                    keyed
+                }
+                _ => VisualKeyed::Changed,
+            };
+        }
+        if !self.layout.visual_typing()
+            && key.code == KeyCode::Char('g')
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+            && self.layout.allows_pending_go()
+        {
+            self.layout.pending_go = true;
+            let _ = self.layout.ensure_active_visual();
+            assert!(self.layout.visual_pending_go());
+            return VisualKeyed::Changed;
+        }
         let Some((session, screen)) = self.layout.ensure_active_visual() else {
             return VisualKeyed::Ignored;
         };
@@ -3444,25 +3591,6 @@ impl<'a> ActiveVisual<'a> {
                 }
                 (VisualKeyed::Changed, None)
             }
-            VisualInput::PendingGo => {
-                if matches!(key.code, KeyCode::Modifier(_)) {
-                    return (VisualKeyed::Ignored, None);
-                }
-                if key.kind == KeyEventKind::Repeat {
-                    return (VisualKeyed::Changed, None);
-                }
-                self.session.input = VisualInput::Idle;
-                let bare = key.modifiers.is_empty();
-                let bare_or_shift = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-                match key.code {
-                    KeyCode::Char('g') if bare => self.motion(Motion::Top),
-                    KeyCode::Char('t') if bare => (VisualKeyed::Tab(Order::Next), None),
-                    KeyCode::Char('T') if bare_or_shift => {
-                        (VisualKeyed::Tab(Order::Previous), None)
-                    }
-                    _ => (VisualKeyed::Changed, None),
-                }
-            }
             VisualInput::Idle => self.idle_key(key),
         }
     }
@@ -3485,10 +3613,6 @@ impl<'a> ActiveVisual<'a> {
             KeyCode::Char('G') if bare_or_shift && pressed => self.motion(Motion::Bottom),
             KeyCode::Char('n') if bare => self.search_step(true),
             KeyCode::Char('N') if bare_or_shift => self.search_step(false),
-            KeyCode::Char('g') if bare && pressed => {
-                self.session.input = VisualInput::PendingGo;
-                (VisualKeyed::Changed, None)
-            }
             KeyCode::Char('/') if bare_or_shift && pressed => {
                 self.session.input = VisualInput::Searching(SingleLine::new());
                 (VisualKeyed::Changed, None)
@@ -6450,5 +6574,208 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(session.pending_scroll, expected_pending);
         assert_eq!(session.cursor.pos(), expected_pos);
         assert_eq!(session.cursor.selection(), expected_selection);
+    }
+
+    #[test]
+    fn g_t_and_g_shift_t_step_tabs_before_new_tab_frame_arrives_and_while_awaiting_focus() {
+        use show_response::laid::Shown as Said;
+
+        let unserved = tempfile::tempdir().unwrap();
+        let (events, _heard) = crate::host::events();
+        let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
+        let greeting = Greeting {
+            foreground: None,
+            background: None,
+        };
+        let (mut viewed, _) = Viewed::start(
+            1,
+            RuntimeFolder::new(unserved.path().to_owned()),
+            Machine::Local,
+            worktree(1),
+            size,
+            greeting,
+            None,
+            &events,
+        );
+        let tabs_laid = |focused: u64, ask: AskNumber| {
+            let said = show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 20,
+                    rows: 4,
+                }),
+                views: vec![
+                    view(11, (0, 0, 20, 4), Some(1)),
+                    view(12, (0, 0, 20, 4), Some(2)),
+                ],
+                shown: Some(Said::Tiled(focused)),
+                version: None,
+                tabs: tab_each(&[11, 12]),
+            };
+            Heard::Laid {
+                laid: Laid::heard(said).unwrap(),
+                heard: Echoed::Through(ask),
+            }
+        };
+        let press = |code: KeyCode, modifiers: KeyModifiers| KeyEvent::new(code, modifiers);
+
+        assert!(matches!(
+            viewed.heard(tabs_laid(12, AskNumber::HELLO)),
+            Heeded::Changed
+        ));
+        assert_eq!(viewed.layout.framed(whole(2, &["own-42"], None)), Ok(true));
+        assert!(viewed.sync_visual(VisualSync::Active));
+
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.visual_pending_go());
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('T'), KeyModifiers::SHIFT)),
+            VisualKeyed::Tab(Order::Previous)
+        ));
+        assert!(!viewed.visual_pending_go());
+
+        let ask_prev = AskNumber::of(2).unwrap();
+        viewed
+            .layout
+            .await_focus(WaitingFor::Focus(ask_prev), Instant::now());
+        assert!(matches!(
+            viewed.heard(tabs_laid(11, ask_prev)),
+            Heeded::Changed
+        ));
+        assert!(
+            viewed.layout.screens.is_empty(),
+            "switching tabs evicts the hidden tab before lune-mux sends the new tab's frame"
+        );
+        let _ = viewed.sync_visual(VisualSync::Active);
+
+        assert!(
+            matches!(
+                viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+                VisualKeyed::Changed
+            ),
+            "g starts pending_go even before the newly focused tab's screen frame arrives"
+        );
+        assert!(viewed.visual_pending_go());
+        let area = Rect::new(0, 0, 20, 5);
+        let mut buffer = Buffer::empty(area);
+        let _ = viewed
+            .layout
+            .draw(Clean::of_empty(&mut buffer, area), None, None);
+        assert!(
+            row(&buffer, 4, 0, 20).contains(" g… "),
+            "pending_go draws its border prompt before a screen frame arrives: {:?}",
+            row(&buffer, 4, 0, 20)
+        );
+        assert!(
+            matches!(
+                viewed.visual_key(&press(KeyCode::Char('t'), KeyModifiers::NONE)),
+                VisualKeyed::Tab(Order::Next)
+            ),
+            "g t steps tabs even before the newly focused tab's screen frame arrives"
+        );
+        assert!(!viewed.visual_pending_go());
+
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.visual_pending_go());
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+            VisualKeyed::Changed
+        ));
+        assert!(
+            !viewed.visual_pending_go(),
+            "g g without a loaded screen clears pending_go cleanly"
+        );
+
+        let ask_next = AskNumber::of(3).unwrap();
+        viewed
+            .layout
+            .await_focus(WaitingFor::Focus(ask_next), Instant::now());
+        assert!(
+            matches!(
+                viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+                VisualKeyed::Changed
+            ),
+            "g starts pending_go even while a prior focus change is still awaiting Laid"
+        );
+        assert!(viewed.visual_pending_go());
+        assert!(matches!(
+            viewed.heard(tabs_laid(12, ask_next)),
+            Heeded::Changed
+        ));
+        assert!(
+            viewed.visual_pending_go(),
+            "a terminal Laid preserves pending_go typed across the tab switch"
+        );
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('T'), KeyModifiers::SHIFT)),
+            VisualKeyed::Tab(Order::Previous)
+        ));
+        assert!(!viewed.visual_pending_go());
+
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.visual_pending_go());
+        assert!(viewed.sync_visual(VisualSync::ActiveUnderOverlay));
+        assert!(
+            !viewed.visual_pending_go(),
+            "opening an overlay clears pending_go even without an active visual session"
+        );
+
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.visual_pending_go());
+        assert!(viewed.sync_visual(VisualSync::Inactive(VisualExit::KeepScroll)));
+        assert!(
+            !viewed.visual_pending_go(),
+            "leaving normal mode clears pending_go even without an active visual session"
+        );
+
+        let _ = viewed.sync_visual(VisualSync::Active);
+        assert!(matches!(
+            viewed.visual_key(&press(KeyCode::Char('g'), KeyModifiers::NONE)),
+            VisualKeyed::Changed
+        ));
+        assert!(viewed.visual_pending_go());
+        let review_view = show_response::View {
+            id: 13,
+            rect: Some(show_response::Rect {
+                column: 0,
+                row: 0,
+                columns: 20,
+                rows: 4,
+            }),
+            found: Some(show_response::view::Found::Review(())),
+            phone_size: None,
+        };
+        let review_laid = Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 20,
+                    rows: 4,
+                }),
+                views: vec![review_view],
+                shown: Some(Said::Tiled(13)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap(),
+            heard: Echoed::Through(AskNumber::of(4).unwrap()),
+        };
+        assert!(matches!(viewed.heard(review_laid), Heeded::Changed));
+        assert!(
+            !viewed.visual_pending_go(),
+            "switching focus to a non-terminal view clears pending_go"
+        );
     }
 }
