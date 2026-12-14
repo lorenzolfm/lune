@@ -582,6 +582,8 @@ impl Actor {
             registry,
             store,
             config,
+            config_stamp: config::stamp(),
+            config_path: None,
             core,
             layouts,
             wake_github,
@@ -762,6 +764,8 @@ struct Actor {
     registry: FlowRegistry,
     store: FlowStore,
     config: LoadedFlows,
+    config_stamp: Option<config::ConfigStamp>,
+    config_path: Option<PathBuf>,
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
@@ -1511,8 +1515,28 @@ impl Actor {
     }
 
     fn load_config(&mut self) {
-        self.config = config::load();
+        let path = self.config_path.clone().or_else(config::config_path);
+        self.config_stamp = path.as_deref().and_then(config::stamp_of);
+        self.config = path
+            .as_deref()
+            .map_or_else(LoadedFlows::default, config::load_from);
         self.registry.set_slots(self.config.slots);
+    }
+
+    fn reload_config_if_changed(&mut self) {
+        if self.registry.queued().is_empty() {
+            return;
+        }
+        let path = self.config_path.clone().or_else(config::config_path);
+        let stamp = path.as_deref().and_then(config::stamp_of);
+        if stamp == self.config_stamp {
+            return;
+        }
+        let previous = self.config.clone();
+        self.load_config();
+        if self.config != previous {
+            log_config_warnings(&self.config.warnings);
+        }
     }
 
     fn admit_queued(&mut self, worker_tx: &SyncSender<WorkerDone>) {
@@ -2896,6 +2920,7 @@ impl Actor {
     }
 
     fn sweep_at(&mut self, now: Instant, now_secs: u64, worker_tx: &SyncSender<WorkerDone>) {
+        self.reload_config_if_changed();
         self.dirty |= self.cleaning.collect(&mut self.registry, &self.worktrees);
         if self
             .registry
@@ -9240,5 +9265,92 @@ mod tests {
             h.actor.pr_poll_in_flight.is_empty(),
             "every worktree in batch PR poll must report WorkerDone and clear pr_poll_in_flight"
         );
+    }
+
+    #[test]
+    fn sweep_reloads_raised_limits_and_admits_queued_flows() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let config_file = h.folder.path().join("config.toml");
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 1\nproject_max = 1\n",
+        )
+        .unwrap();
+        h.actor.config_path = Some(config_file.clone());
+        h.actor.load_config();
+        let dirs: BTreeMap<WorktreeId, String> = (1..=2)
+            .map(|id| {
+                let dir = h.folder.path().join(format!("worktree-{id}"));
+                fs::create_dir(&dir).unwrap();
+                (wt(id), dir.to_string_lossy().into_owned())
+            })
+            .collect();
+        h.known(dirs.clone(), revision(1));
+        let start = |h: &mut Harnessed, id: u64| {
+            let rooted = Rooted {
+                dir: Dir::parse(&dirs[&wt(id)]).unwrap(),
+                project: project(1),
+                revision: revision(1),
+            };
+            let summary = h
+                .actor
+                .start_flow(
+                    wt(id),
+                    rooted,
+                    Some(&spec.name),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    &ShipReviewSkills::Default,
+                    &h.worker_tx,
+                )
+                .unwrap();
+            FlowStatus::of_api_summary(&summary).unwrap()
+        };
+
+        assert_eq!(start(&mut h, 1), FlowStatus::Running);
+        let (_, done) = h.next_view_opened();
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert_eq!(start(&mut h, 2), FlowStatus::Queued);
+
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.queued(), vec![wt(2)]);
+
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 10\nproject_max = 10\n",
+        )
+        .unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.queued(), Vec::new());
+        let (_, admitted_done) = h.next_view_opened();
+        assert_eq!(admitted_done.worktree, wt(2));
+        h.actor.handle_worker_done(admitted_done, &h.worker_tx);
+    }
+
+    #[test]
+    fn sweep_skips_config_reload_when_no_flows_are_queued() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        let config_file = h.folder.path().join("config.toml");
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 1\nproject_max = 1\n",
+        )
+        .unwrap();
+        h.actor.config_path = Some(config_file.clone());
+        h.actor.load_config();
+        assert_eq!(h.actor.config.slots, FlowSlots::of(1, 1).unwrap());
+
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 10\nproject_max = 10\n",
+        )
+        .unwrap();
+        h.actor.sweep(&h.worker_tx);
+        assert_eq!(h.actor.config.slots, FlowSlots::of(1, 1).unwrap());
     }
 }

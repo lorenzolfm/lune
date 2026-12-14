@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use lune_domain::flows::{
     CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
@@ -90,6 +91,26 @@ pub fn config_path() -> Option<PathBuf> {
     set("XDG_CONFIG_HOME")
         .map(|dir| dir.join("lune").join("config.toml"))
         .or_else(|| set("HOME").map(|home| home.join(".config").join("lune").join("config.toml")))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[must_use]
+pub fn stamp() -> Option<ConfigStamp> {
+    stamp_of(&config_path()?)
+}
+
+#[must_use]
+pub fn stamp_of(path: &Path) -> Option<ConfigStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(ConfigStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
 }
 
 #[must_use]
