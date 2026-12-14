@@ -273,6 +273,11 @@ struct TerminalPage: View {
             switch framed {
             case .shown(let grid):
                 seeing = .shown(grid, through: view)
+            case .changed(let delta):
+                if case .shown(var grid, let shownBy) = seeing, shownBy === view {
+                    grid.apply(delta)
+                    seeing = .shown(grid, through: view)
+                }
             case .closed:
                 seeing = .closed
                 return

@@ -183,28 +183,58 @@ fn texts(grid: &Grid) -> Vec<String> {
     grid.rows.iter().map(line).collect()
 }
 
-fn shows(phone: &Phone, view: &TerminalView, what: &str, shown: impl Fn(&Grid) -> bool) -> Grid {
+struct ShownView {
+    view: Arc<TerminalView>,
+    grid: Option<Grid>,
+}
+
+impl ShownView {
+    fn new(view: Arc<TerminalView>) -> ShownView {
+        ShownView { view, grid: None }
+    }
+
+    fn apply(&mut self, framed: Framed) -> Result<&Grid, Framed> {
+        match framed {
+            Framed::Shown { grid } => Ok(self.grid.insert(grid)),
+            Framed::Changed { delta } => {
+                let grid = self
+                    .grid
+                    .as_mut()
+                    .expect("a delta arrives after a shown grid");
+                for changed in delta.rows {
+                    grid.rows[usize::from(changed.index)] = changed.row;
+                }
+                grid.cursor = delta.cursor;
+                grid.scrolled_back = delta.scrolled_back;
+                grid.scrollback = delta.scrollback;
+                Ok(grid)
+            }
+            ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => Err(ended),
+        }
+    }
+}
+
+fn shows(phone: &Phone, view: &mut ShownView, what: &str, shown: impl Fn(&Grid) -> bool) -> Grid {
     found(phone, view, what, |grid| shown(grid).then(|| grid.clone()))
 }
 
 fn found<T>(
     phone: &Phone,
-    view: &TerminalView,
+    view: &mut ShownView,
     what: &str,
     find: impl Fn(&Grid) -> Option<T>,
 ) -> T {
     let patience = Patience::begun();
-    let mut last = None;
     loop {
-        let waited = format!("{what}, not only {:?}", last.as_ref().map(texts));
-        match phone.block_on(patience.awaited(waited, view.next())) {
-            Framed::Shown { grid } => match find(&grid) {
-                Some(found) => return found,
-                None => last = Some(grid),
-            },
-            ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => {
-                panic!("the terminal is not shown: {ended:?}")
+        let waited = format!("{what}, not only {:?}", view.grid.as_ref().map(texts));
+        let framed = phone.block_on(patience.awaited(waited, view.view.next()));
+        match view.apply(framed) {
+            Ok(grid) => {
+                if let Some(found) = find(grid) {
+                    return found;
+                }
             }
+            Err(ended) => panic!("the terminal is not shown: {ended:?}"),
         }
     }
 }
@@ -218,13 +248,13 @@ fn screen_of(grid: &Grid) -> shell::Screen {
         .unwrap_or_else(|why| panic!("the terminal's screen is broken: {why}"))
 }
 
-fn prompted(phone: &Phone, view: &TerminalView) -> (Grid, shell::Prompted) {
+fn prompted(phone: &Phone, view: &mut ShownView) -> (Grid, shell::Prompted) {
     found(phone, view, "the shell's prompt", |grid| {
         shell::prompted(&screen_of(grid)).map(|it| (grid.clone(), it))
     })
 }
 
-fn said(phone: &Phone, view: &TerminalView, typed: &shell::Typed) -> Vec<String> {
+fn said(phone: &Phone, view: &mut ShownView, typed: &shell::Typed) -> Vec<String> {
     let what = format!("what {:?} says, then the shell's next prompt", typed.line());
     found(phone, view, &what, |grid| {
         typed.said(&screen_of(grid)).map(<[String]>::to_vec)
@@ -235,7 +265,7 @@ fn ends(phone: &Phone, view: &TerminalView, what: &str) -> Framed {
     let patience = Patience::begun();
     loop {
         match phone.block_on(patience.awaited(what, view.next())) {
-            Framed::Shown { .. } => {}
+            Framed::Shown { .. } | Framed::Changed { .. } => {}
             ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => {
                 return ended;
             }
@@ -338,26 +368,26 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     else {
         panic!("the shell's view has its terminal");
     };
-    let view = phone.core.terminal(None, &shell);
-    let (first, at_the_prompt) = prompted(&phone, &view);
+    let mut shown = ShownView::new(phone.core.terminal(None, &shell));
+    let (first, at_the_prompt) = prompted(&phone, &mut shown);
     assert_eq!(first.scrolled_back, 0);
 
-    view.typed("echo wr''ong", false).unwrap();
-    view.typed("u", true).unwrap();
+    shown.view.typed("echo wr''ong", false).unwrap();
+    shown.view.typed("u", true).unwrap();
     let right = at_the_prompt.typed("echo right-$((40 + 2))");
-    view.typed(right.line(), false).unwrap();
-    view.pressed(KeyName::Enter, false).unwrap();
+    shown.view.typed(right.line(), false).unwrap();
+    shown.view.pressed(KeyName::Enter, false).unwrap();
     assert_eq!(
-        said(&phone, &view, &right),
+        said(&phone, &mut shown, &right),
         ["right-42"],
         "ctrl-u let the first line go"
     );
 
-    view.typed("seq 1 200", false).unwrap();
-    view.pressed(KeyName::Enter, false).unwrap();
+    shown.view.typed("seq 1 200", false).unwrap();
+    shown.view.pressed(KeyName::Enter, false).unwrap();
     shows(
         &phone,
-        &view,
+        &mut shown,
         "the shell counts to 200, then prompts",
         |grid| {
             let screen = screen_of(grid);
@@ -366,36 +396,42 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
                 && above.map(|row| screen.rows()[row].as_str()) == Some("200")
         },
     );
-    view.scroll(5).unwrap();
-    let back = shows(&phone, &view, "the screen five rows back", |grid| {
+    shown.view.scroll(5).unwrap();
+    let back = shows(&phone, &mut shown, "the screen five rows back", |grid| {
         grid.scrolled_back == 5
     });
     assert!(back.scrollback >= 5, "{back:?}");
-    view.pressed(KeyName::Left, false).unwrap();
+    shown.view.pressed(KeyName::Left, false).unwrap();
     shows(
         &phone,
-        &view,
+        &mut shown,
         "a key brings the screen back to now",
         |grid| grid.scrolled_back == 0,
     );
 
-    let again = phone.core.terminal(None, &shell);
-    shows(&phone, &again, "the terminal's screen shown twice", |_| {
-        true
-    });
-    again.close();
-    assert!(matches!(phone.block_on(again.next()), Framed::Lost { .. }));
-    let gone = again.typed("x", false);
+    let mut again = ShownView::new(phone.core.terminal(None, &shell));
+    shows(
+        &phone,
+        &mut again,
+        "the terminal's screen shown twice",
+        |_| true,
+    );
+    again.view.close();
+    assert!(matches!(
+        phone.block_on(again.view.next()),
+        Framed::Lost { .. }
+    ));
+    let gone = again.view.typed("x", false);
     assert!(matches!(gone, Err(Unanswered::Refused { .. })), "{gone:?}");
 
     phone
         .block_on(phone.core.close_view(None, shell.clone()))
         .unwrap();
     assert_eq!(
-        ends(&phone, &view, "the shown terminal closes"),
+        ends(&phone, &shown.view, "the shown terminal closes"),
         Framed::Closed
     );
-    let closed = view.typed("x", false);
+    let closed = shown.view.typed("x", false);
     assert!(
         matches!(closed, Err(Unanswered::Refused { .. })),
         "{closed:?}"
@@ -911,10 +947,10 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
     owned.stop_daemon();
     phone.loses("luned ended before terminal");
     owned.start_daemon();
-    let view = phone.core.terminal(None, &key);
-    shows(&phone, &view, "the terminal opens", |_| true);
+    let mut view = ShownView::new(phone.core.terminal(None, &key));
+    shows(&phone, &mut view, "the terminal opens", |_| true);
     back(&phone);
-    view.close();
+    view.view.close();
 
     phone.core.stop();
     eventually("the stopped watch drops its observer", || {

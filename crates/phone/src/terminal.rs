@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use lune_domain::projects::layout::SIDE_MAX;
@@ -133,9 +134,24 @@ pub struct Grid {
     pub background: Rgb,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ChangedRow {
+    pub index: u16,
+    pub row: Row,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GridDelta {
+    pub rows: Vec<ChangedRow>,
+    pub cursor: Option<Cursor>,
+    pub scrolled_back: u32,
+    pub scrollback: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Framed {
     Shown { grid: Grid },
+    Changed { delta: GridDelta },
     Closed,
     Lost { why: String },
     Refused { why: String },
@@ -433,21 +449,25 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
     let mut runs: Vec<Run> = Vec::new();
     let mut open: Option<Open> = None;
     let mut column: u16 = 0;
-    let mut said = String::new();
+    let mut said = String::with_capacity(usize::from(width));
     for glyph in line.glyphs {
         let look = Look::of(glyph.style.as_ref())?;
         let (text, glyph_width) = match glyph.shows.ok_or("a glyph shows nothing")? {
-            mux::glyph::Shows::Blank(mux::Blank {}) => (" ".to_owned(), 1),
+            mux::glyph::Shows::Blank(mux::Blank {}) => (Cow::Borrowed(" "), 1),
             mux::glyph::Shows::Narrow(mux::Narrow { grapheme: given }) => (
-                Grapheme::new(given)
-                    .map_err(|error| error.to_string())?
-                    .into_string(),
+                Cow::Owned(
+                    Grapheme::new(given)
+                        .map_err(|error| error.to_string())?
+                        .into_string(),
+                ),
                 1,
             ),
             mux::glyph::Shows::Wide(mux::Wide { grapheme: given }) => (
-                Grapheme::new(given)
-                    .map_err(|error| error.to_string())?
-                    .into_string(),
+                Cow::Owned(
+                    Grapheme::new(given)
+                        .map_err(|error| error.to_string())?
+                        .into_string(),
+                ),
                 2,
             ),
         };
@@ -466,7 +486,7 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
                 open = Some(Open {
                     look,
                     column,
-                    text,
+                    text: text.into_owned(),
                     width: glyph_width,
                 });
             }
@@ -495,7 +515,13 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
         drawn_to <= width,
         "a row's runs end inside its {width} columns: {runs:?}"
     );
-    let text = said.trim_end_matches(' ').to_owned();
+    let text = match said.trim_end_matches(' ').len() {
+        0 => String::new(),
+        trimmed => {
+            said.truncate(trimmed);
+            said
+        }
+    };
     Ok(Row { runs, text })
 }
 
@@ -513,9 +539,22 @@ fn shown_size(grid: &Grid) -> Size {
     Size::of(u32::from(grid.width), rows).expect("a shown grid has a valid size")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    None,
+    Whole,
+    Changed,
+}
+
+struct Shown {
+    grid: Grid,
+    dirty: Vec<bool>,
+    pending: Pending,
+}
+
 enum Seen {
     Opening,
-    Shown(Grid),
+    Shown(Shown),
     Ended(End),
 }
 
@@ -567,11 +606,15 @@ impl Painter {
                     foreground,
                     background,
                 };
-                *seen = Seen::Shown(grid);
+                *seen = Seen::Shown(Shown {
+                    grid,
+                    dirty: vec![false; usize::from(height)],
+                    pending: Pending::Whole,
+                });
             }
             mux::frame::Rows::Changed(mux::Changed { rows }) => {
-                let grid = match seen {
-                    Seen::Shown(grid) if shown_size(grid) == size => grid,
+                let shown = match seen {
+                    Seen::Shown(shown) if shown_size(&shown.grid) == size => shown,
                     Seen::Opening | Seen::Shown(_) | Seen::Ended(_) => {
                         return Err(format!(
                             "a frame changes rows of a {width}x{height} screen the phone has not seen whole"
@@ -590,10 +633,19 @@ impl Painter {
                         .push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
                 }
                 for (at, row) in rows_painted {
-                    grid.rows[at] = row;
+                    shown.grid.rows[at] = row;
+                    if shown.pending != Pending::Whole {
+                        shown.dirty[at] = true;
+                    }
                 }
-                (grid.cursor, grid.scrolled_back, grid.scrollback) =
-                    (cursor, scrolled_back, scrollback);
+                (
+                    shown.grid.cursor,
+                    shown.grid.scrolled_back,
+                    shown.grid.scrollback,
+                ) = (cursor, scrolled_back, scrollback);
+                if shown.pending != Pending::Whole {
+                    shown.pending = Pending::Changed;
+                }
             }
         }
         Ok(true)
@@ -834,24 +886,60 @@ impl TerminalView {
     }
 }
 
+fn take_framed(seen: &mut Seen) -> Option<Framed> {
+    match seen {
+        Seen::Opening => None,
+        Seen::Ended(end) => Some(end.framed()),
+        Seen::Shown(shown) => match shown.pending {
+            Pending::None => None,
+            Pending::Whole => {
+                shown.pending = Pending::None;
+                shown.dirty.fill(false);
+                Some(Framed::Shown {
+                    grid: shown.grid.clone(),
+                })
+            }
+            Pending::Changed => {
+                shown.pending = Pending::None;
+                let mut rows = Vec::new();
+                for (index, dirty) in shown.dirty.iter_mut().enumerate() {
+                    if std::mem::replace(dirty, false) {
+                        let row_index =
+                            u16::try_from(index).expect("a grid has at most SIDE_MAX rows");
+                        rows.push(ChangedRow {
+                            index: row_index,
+                            row: shown.grid.rows[index].clone(),
+                        });
+                    }
+                }
+                Some(Framed::Changed {
+                    delta: GridDelta {
+                        rows,
+                        cursor: shown.grid.cursor,
+                        scrolled_back: shown.grid.scrolled_back,
+                        scrollback: shown.grid.scrollback,
+                    },
+                })
+            }
+        },
+    }
+}
+
 #[uniffi::export]
 impl TerminalView {
     pub async fn next(&self) -> Framed {
         let mut seen = self.seen.lock().await;
-        let mut woken = false;
         loop {
-            {
-                let now = seen.borrow_and_update();
-                match &*now {
-                    Seen::Ended(end) => return end.framed(),
-                    Seen::Shown(grid) if woken || now.has_changed() => {
-                        return Framed::Shown { grid: grid.clone() };
-                    }
-                    Seen::Opening | Seen::Shown(_) => {}
-                }
+            seen.mark_unchanged();
+            let mut framed = None;
+            self.tell.send_if_modified(|current| {
+                framed = take_framed(current);
+                false
+            });
+            if let Some(framed) = framed {
+                return framed;
             }
             seen.changed().await.expect(HELD);
-            woken = true;
         }
     }
 
@@ -1168,7 +1256,7 @@ mod tests {
 
         fn grid(&self) -> Grid {
             match &self.seen {
-                Seen::Shown(grid) => grid.clone(),
+                Seen::Shown(shown) => shown.grid.clone(),
                 Seen::Opening | Seen::Ended(_) => panic!("the screen shows no grid"),
             }
         }
@@ -1774,5 +1862,383 @@ mod tests {
             }
         );
         assert_eq!(runtime.block_on(released.ended()), HoldEnd::Released);
+    }
+
+    fn test_view(
+        runtime: &tokio::runtime::Runtime,
+    ) -> (
+        Painter,
+        Arc<watch::Sender<Seen>>,
+        mpsc::Receiver<api::FramesRequest>,
+        TerminalView,
+    ) {
+        let painter = Painter::new(key_of());
+        let (tell, heard) = mpsc::channel(SAID_HELD);
+        let (tell_seen, seen) = watch::channel(Seen::Opening);
+        let tell_seen = Arc::new(tell_seen);
+        let view = TerminalView {
+            terminal: key_of(),
+            says: tell,
+            tell: Arc::clone(&tell_seen),
+            seen: tokio::sync::Mutex::new(seen),
+            reading: runtime.spawn(async {}),
+        };
+        (painter, tell_seen, heard, view)
+    }
+
+    #[test]
+    fn incremental_changed_frames_emit_only_modified_rows_and_coalesce_unread_updates() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        let initial = whole(
+            3,
+            vec![
+                line(vec![narrow("a"), blank(), blank()]),
+                line(vec![narrow("b"), blank(), blank()]),
+                line(vec![narrow("c"), blank(), blank()]),
+                line(vec![narrow("d"), blank(), blank()]),
+            ],
+        );
+        shown(&tell_seen, &painter, initial).unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("first frame must be Framed::Shown");
+        };
+        assert_eq!(grid.rows.len(), 4);
+
+        let single = mux::Frame {
+            cursor: Some(mux::Cursor {
+                row: 2,
+                column: 1,
+                shape: mux::CursorShape::Bar.into(),
+                blinking: false,
+            }),
+            scrolled_back: 1,
+            scrollback: 10,
+            ..changed(
+                3,
+                4,
+                vec![(2, line(vec![narrow("x"), narrow("y"), blank()]))],
+            )
+        };
+        shown(&tell_seen, &painter, single).unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("single-row Rows::Changed must emit Framed::Changed, not Framed::Shown");
+        };
+        assert_eq!(delta.rows.len(), 1);
+        assert_eq!(delta.rows[0].index, 2);
+        assert_eq!(delta.rows[0].row.text, "xy");
+        assert_eq!(
+            delta.cursor,
+            Some(Cursor {
+                row: 2,
+                column: 1,
+                shape: CursorShape::Bar,
+            })
+        );
+        assert_eq!((delta.scrolled_back, delta.scrollback), (1, 10));
+
+        shown(
+            &tell_seen,
+            &painter,
+            changed(3, 4, vec![(3, line(vec![narrow("1"), blank(), blank()]))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            changed(
+                3,
+                4,
+                vec![
+                    (0, line(vec![narrow("2"), blank(), blank()])),
+                    (3, line(vec![narrow("3"), blank(), blank()])),
+                ],
+            ),
+        )
+        .unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("coalesced Rows::Changed must emit Framed::Changed");
+        };
+        let indices: Vec<u16> = delta.rows.iter().map(|changed| changed.index).collect();
+        let row_texts: Vec<&str> = delta
+            .rows
+            .iter()
+            .map(|changed| changed.row.text.as_str())
+            .collect();
+        assert_eq!(indices, vec![0, 3]);
+        assert_eq!(row_texts, vec!["2", "3"]);
+
+        let cursor_only = mux::Frame {
+            cursor: Some(mux::Cursor {
+                row: 1,
+                column: 2,
+                shape: mux::CursorShape::Underline.into(),
+                blinking: false,
+            }),
+            scrolled_back: 0,
+            scrollback: 10,
+            ..changed(3, 4, vec![])
+        };
+        shown(&tell_seen, &painter, cursor_only).unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("cursor-only Rows::Changed must emit Framed::Changed");
+        };
+        assert_eq!(delta.rows, Vec::new());
+        assert_eq!(
+            delta.cursor,
+            Some(Cursor {
+                row: 1,
+                column: 2,
+                shape: CursorShape::Underline,
+            })
+        );
+        assert_eq!((delta.scrolled_back, delta.scrollback), (0, 10));
+    }
+
+    #[test]
+    fn whole_frame_or_resize_resets_dirty_tracking_to_full_snapshot() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        shown(
+            &tell_seen,
+            &painter,
+            whole(
+                2,
+                vec![
+                    line(vec![narrow("a"), blank()]),
+                    line(vec![narrow("b"), blank()]),
+                ],
+            ),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            changed(2, 2, vec![(1, line(vec![narrow("z"), blank()]))]),
+        )
+        .unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("unread Whole followed by Changed must emit Framed::Shown");
+        };
+        assert_eq!(texts(&grid), vec![vec![(0, "a ")], vec![(0, "z ")]]);
+
+        shown(
+            &tell_seen,
+            &painter,
+            changed(2, 2, vec![(0, line(vec![narrow("q"), blank()]))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            whole(
+                3,
+                vec![
+                    line(vec![narrow("r"), narrow("s"), blank()]),
+                    line(vec![blank(), blank(), blank()]),
+                    line(vec![narrow("t"), blank(), blank()]),
+                ],
+            ),
+        )
+        .unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("resize Whole after unread Changed must emit Framed::Shown");
+        };
+        assert_eq!(grid.width, 3);
+        assert_eq!(grid.rows.len(), 3);
+        assert_eq!(
+            grid.rows
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rs", "", "t"]
+        );
+
+        shown(
+            &tell_seen,
+            &painter,
+            changed(3, 3, vec![(1, line(vec![narrow("m"), blank(), blank()]))]),
+        )
+        .unwrap();
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("Changed after resized Shown must emit Framed::Changed");
+        };
+        assert_eq!(delta.rows.len(), 1);
+        assert_eq!(delta.rows[0].index, 1);
+        assert_eq!(delta.rows[0].row.text, "m");
+    }
+
+    #[test]
+    fn row_preserves_runs_and_text_for_blank_narrow_wide_and_styled_glyphs() {
+        let styled_bg = mux::Style {
+            background: Some(palette_colour(2)),
+            bold: true,
+            ..mux::Style::default()
+        };
+        let styled_ul = mux::Style {
+            underline: mux::Underline::Single.into(),
+            ..mux::Style::default()
+        };
+        let built = row(
+            line(vec![
+                blank(),
+                blank(),
+                narrow("h"),
+                narrow("i"),
+                blank(),
+                wide("漢"),
+                styled(blank(), styled_bg),
+                styled(blank(), styled_bg),
+                styled(narrow("z"), styled_ul),
+                blank(),
+                blank(),
+            ]),
+            12,
+        )
+        .unwrap();
+        assert_eq!(built.text, "  hi 漢  z");
+        let run_summary: Vec<_> = built
+            .runs
+            .iter()
+            .map(|run| {
+                (
+                    run.column,
+                    run.width,
+                    run.text.as_str(),
+                    run.background,
+                    run.bold,
+                    run.underlined,
+                )
+            })
+            .collect();
+        assert_eq!(
+            run_summary,
+            vec![
+                (0, 5, "  hi ", None, false, false),
+                (5, 2, "漢", None, false, false),
+                (7, 2, "  ", Some(MOONLIGHT.ansi[2]), true, false),
+                (9, 1, "z", None, false, true),
+            ]
+        );
+
+        let all_blank = row(line(vec![blank(); 8]), 8).unwrap();
+        assert_eq!(all_blank.runs, Vec::new());
+        assert_eq!(all_blank.text, "");
+    }
+
+    fn bench_line(columns: usize, seed: usize) -> mux::Line {
+        let mut glyphs = Vec::with_capacity(columns);
+        let text_len = 80.min(columns);
+        for col in 0..text_len {
+            let ch = char::from(b'a' + u8::try_from((col + seed) % 26).unwrap());
+            let mut buf = [0u8; 4];
+            glyphs.push(narrow(ch.encode_utf8(&mut buf)));
+        }
+        for _ in text_len..columns {
+            glyphs.push(blank());
+        }
+        line(glyphs)
+    }
+
+    fn row_bytes(row: &Row) -> usize {
+        let runs_bytes: usize = row
+            .runs
+            .iter()
+            .map(|run| std::mem::size_of::<Run>() + run.text.len())
+            .sum();
+        std::mem::size_of::<Row>() + row.text.len() + runs_bytes
+    }
+
+    #[test]
+    fn incremental_delta_harness_100x200_marshals_only_changed_rows() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+        let rows = 100u32;
+        let cols = 200u32;
+        let initial_lines: Vec<mux::Line> = (0..rows as usize)
+            .map(|i| bench_line(cols as usize, i))
+            .collect();
+        shown(&tell_seen, &painter, whole(cols, initial_lines)).unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("initial frame must be Framed::Shown");
+        };
+        assert_eq!(grid.rows.len(), rows as usize);
+
+        let iterations = 1000usize;
+        let single_frames: Vec<mux::Frame> = (0..iterations)
+            .map(|i| {
+                changed(
+                    cols,
+                    rows,
+                    vec![(
+                        u32::try_from(i).unwrap() % rows,
+                        bench_line(cols as usize, i),
+                    )],
+                )
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut single_rows = 0usize;
+        let mut single_bytes = 0usize;
+        for frame in single_frames {
+            shown(&tell_seen, &painter, frame).unwrap();
+            let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+                panic!("single-row update must emit Framed::Changed");
+            };
+            single_rows += delta.rows.len();
+            single_bytes += delta
+                .rows
+                .iter()
+                .map(|changed| row_bytes(&changed.row))
+                .sum::<usize>();
+        }
+        let single_elapsed = start.elapsed();
+        assert_eq!(single_rows, iterations);
+        println!(
+            "DELTA single-row 100x200 ({iterations} iters): rows_marshaled={single_rows}, bytes_cloned={single_bytes}, elapsed={single_elapsed:?}"
+        );
+
+        let multi_frames: Vec<mux::Frame> = (0..iterations)
+            .map(|i| {
+                let updates = (0..10u32)
+                    .map(|k| {
+                        (
+                            (u32::try_from(i).unwrap() + k) % rows,
+                            bench_line(cols as usize, i + k as usize),
+                        )
+                    })
+                    .collect();
+                changed(cols, rows, updates)
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut multi_rows = 0usize;
+        let mut multi_bytes = 0usize;
+        for frame in multi_frames {
+            shown(&tell_seen, &painter, frame).unwrap();
+            let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+                panic!("10-row update must emit Framed::Changed");
+            };
+            multi_rows += delta.rows.len();
+            multi_bytes += delta
+                .rows
+                .iter()
+                .map(|changed| row_bytes(&changed.row))
+                .sum::<usize>();
+        }
+        let multi_elapsed = start.elapsed();
+        assert_eq!(multi_rows, iterations * 10);
+        println!(
+            "DELTA 10-row 100x200 ({iterations} iters): rows_marshaled={multi_rows}, bytes_cloned={multi_bytes}, elapsed={multi_elapsed:?}"
+        );
     }
 }
