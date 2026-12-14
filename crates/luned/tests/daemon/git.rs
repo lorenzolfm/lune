@@ -525,6 +525,7 @@ fn says_at_once_as_a_checkout_changes(format: &str) {
         dirs.path(),
         &["clone", "-q", &spelled(&origin), "elsewhere"]
     ));
+    assert!(git(&origin, &["update-ref", "-d", "refs/heads/main"]));
     let mut daemon = start(host.vars()).unwrap();
     let (_, src) = watched(&host, &spelled(&tree.join("src")));
     assert_eq!(
@@ -577,8 +578,15 @@ fn says_at_once_as_a_checkout_changes(format: &str) {
     at_once.shows("an edit in the one made anew", edited, modified);
     let fetched = || {
         commit(&elsewhere, "README", "start\n");
-        assert!(git(&elsewhere, &["push", "-q"]));
-        assert!(git(&beside, &["fetch", "-q"]));
+        assert!(git(
+            &beside,
+            &[
+                "fetch",
+                "-q",
+                &spelled(&elsewhere),
+                "refs/heads/main:refs/remotes/origin/main",
+            ]
+        ));
     };
     let behind = |it: &Checkout| upstream(it) == Some((1, 1));
     at_once.shows("a fetch in another work tree", fetched, behind);
@@ -2707,6 +2715,7 @@ fn forgetting_one_worktree_leaves_another_of_the_same_repository_watched() {
         dirs.path(),
         &["clone", "-q", &spelled(&origin), "elsewhere"]
     ));
+    assert!(git(&origin, &["update-ref", "-d", "refs/heads/main"]));
 
     let mut daemon = start(host.vars()).unwrap();
     let (first_id, first_cwd) = watched(&host, &spelled(&first));
@@ -2727,8 +2736,15 @@ fn forgetting_one_worktree_leaves_another_of_the_same_repository_watched() {
 
     let fetched = || {
         commit(&elsewhere, "next", "pushed\n");
-        assert!(git(&elsewhere, &["push", "-q"]));
-        assert!(git(&beside, &["fetch", "-q"]));
+        assert!(git(
+            &beside,
+            &[
+                "fetch",
+                "-q",
+                &spelled(&elsewhere),
+                "refs/heads/main:refs/remotes/origin/main",
+            ]
+        ));
     };
     let behind = |it: &Checkout| match &it.head {
         Some(Head::Branch(branch)) => {

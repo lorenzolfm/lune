@@ -3,6 +3,9 @@ use std::sync::mpsc::Sender;
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStreamConfig};
 
+use crate::echo::Echo;
+use crate::over::Mode;
+
 pub const RATE: u32 = 16_000;
 
 const NO_MICROPHONE: &str =
@@ -14,7 +17,19 @@ const UNUSABLE_MICROPHONE: &str =
 pub type Samples = Result<Vec<f32>, String>;
 
 pub struct Mic {
-    _stream: Stream,
+    _inner: MicKind,
+}
+
+enum MicKind {
+    Cpal(#[expect(dead_code, reason = "held to keep the input stream open")] Stream),
+    #[cfg(target_os = "macos")]
+    Vpio(
+        #[expect(
+            dead_code,
+            reason = "held to keep the voice processing input lease open"
+        )]
+        crate::echo::InputLease,
+    ),
 }
 
 pub fn microphone_there() -> Result<(), String> {
@@ -25,7 +40,30 @@ pub fn microphone_there() -> Result<(), String> {
 }
 
 impl Mic {
-    pub fn open(heard: Sender<Samples>) -> Result<Mic, String> {
+    pub fn open_for(
+        heard: Sender<Samples>,
+        echo: &Echo,
+        over: bool,
+    ) -> Result<(Mic, Mode), String> {
+        #[cfg(target_os = "macos")]
+        if over
+            && echo.wants_cancel()
+            && !echo.cpal_playing()
+            && let Ok(lease) = echo.attach_vpio_input(heard.clone())
+        {
+            return Ok((
+                Mic {
+                    _inner: MicKind::Vpio(lease),
+                },
+                Mode::EchoCancelled,
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (echo, over);
+        Self::open_cpal(heard).map(|mic| (mic, Mode::Fallback))
+    }
+
+    fn open_cpal(heard: Sender<Samples>) -> Result<Mic, String> {
         let device = default_input()?;
         let config = chosen(&device)?;
         let stream = match config.sample_format() {
@@ -43,7 +81,9 @@ impl Mic {
         stream
             .play()
             .map_err(|error| format!("the microphone does not start: {error}"))?;
-        Ok(Mic { _stream: stream })
+        Ok(Mic {
+            _inner: MicKind::Cpal(stream),
+        })
     }
 }
 
@@ -102,7 +142,7 @@ where
 }
 
 #[derive(Debug)]
-struct Down {
+pub(crate) struct Down {
     channels: usize,
     step: f64,
     frames: u64,
@@ -113,7 +153,7 @@ struct Down {
 }
 
 impl Down {
-    fn new(channels: u16, rate: u32) -> Down {
+    pub(crate) fn new(channels: u16, rate: u32) -> Down {
         let channels = usize::from(channels.max(1));
         let step = f64::from(rate.max(1)) / f64::from(RATE);
         Down {
@@ -127,7 +167,7 @@ impl Down {
         }
     }
 
-    fn push(&mut self, samples: impl Iterator<Item = f32>, taken: &mut Vec<f32>) {
+    pub(crate) fn push(&mut self, samples: impl Iterator<Item = f32>, taken: &mut Vec<f32>) {
         for sample in samples {
             self.frame.push(sample);
             if self.frame.len() < self.channels {

@@ -309,7 +309,7 @@ impl Dictation {
         };
         match spoken {
             Spoken::Loading => hearing.model = Model::Loading,
-            Spoken::Listening => hearing.model = Model::Listening(now),
+            Spoken::Listening | Spoken::CutIn => hearing.model = Model::Listening(now),
             Spoken::Level(level) => {
                 if hearing.levels.len() == LEVELS {
                     hearing.levels.remove(0);

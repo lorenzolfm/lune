@@ -9,7 +9,7 @@ use crate::due::Due;
 use crate::host::{Event, Events, ToLoop};
 use crate::jobs;
 use crate::models::{self, Pin};
-use crate::voiced::{self, Ears, Ends, SpeechFile, Voiced};
+use crate::voiced::{self, Ears, Echo, Ends, SpeechFile, Voiced};
 
 const PINS: [Pin; 1] = [Pin {
     file: "parakeet-unified-en-0.6b-Q8_0.gguf",
@@ -25,6 +25,7 @@ pub const BYTES: u64 = models::bytes(&PINS);
 pub enum Spoken {
     Loading,
     Listening,
+    CutIn,
     Level(f32),
     Words(String),
     Ended(Result<String, String>),
@@ -43,6 +44,7 @@ pub fn fetch(voiced: Voiced, events: &Events) -> Result<Asking, jobs::Busy> {
 pub struct Speech {
     jobs: Sender<Job>,
     voiced: Voiced,
+    echo: Echo,
 }
 
 struct Job {
@@ -54,15 +56,16 @@ struct Job {
 }
 
 impl Speech {
-    pub fn start(voiced: Voiced) -> Speech {
+    pub fn start(voiced: Voiced, echo: Echo) -> Speech {
         let (jobs, taken) = mpsc::channel::<Job>();
+        let worker_echo = echo.clone();
         thread::spawn(move || {
             let mut ears: Option<Ears> = None;
             for job in taken {
-                listen(voiced, &mut ears, job);
+                listen(voiced, &worker_echo, &mut ears, job);
             }
         });
-        Speech { jobs, voiced }
+        Speech { jobs, voiced, echo }
     }
 
     pub fn listen(&mut self, number: NonZeroU64, ends: Ends, events: &Events) -> Listening {
@@ -80,7 +83,7 @@ impl Speech {
         };
         if let Err(SendError(job)) = self.jobs.send(job) {
             log::say("dictation's thread had ended: another listens");
-            *self = Speech::start(self.voiced);
+            *self = Speech::start(self.voiced, self.echo.clone());
             let sent = self
                 .jobs
                 .send(job)
@@ -110,7 +113,7 @@ impl Listening {
     }
 }
 
-fn listen(voiced: Voiced, ears: &mut Option<Ears>, job: Job) {
+fn listen(voiced: Voiced, echo: &Echo, ears: &mut Option<Ears>, job: Job) {
     let Job {
         number,
         ends,
@@ -125,7 +128,7 @@ fn listen(voiced: Voiced, ears: &mut Option<Ears>, job: Job) {
     let heard = match ears {
         Some(ears) => ears.hear(&stop, ends, &said),
         None => PINS[0].path().and_then(SpeechFile::new).and_then(|model| {
-            ears.insert(voiced::ears(voiced, model))
+            ears.insert(voiced::ears(voiced, model, echo.clone()))
                 .hear(&stop, ends, &said)
         }),
     };
