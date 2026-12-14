@@ -3427,7 +3427,7 @@ impl PauseReason {
             PauseReason::MergeFailed => (Remedy::Resume, "resume to try the merge again"),
             PauseReason::GitHubRateLimited => (
                 Remedy::Resume,
-                "it resumes itself once the limit resets, or resume to try now",
+                "resume to try now, or it resumes itself once the limit resets",
             ),
         }
     }
@@ -10665,9 +10665,14 @@ mod tests {
             offered.sort_by_key(|control| control.to_api() as i32);
             offered.dedup();
             assert_eq!(offered.len(), summary.controls.len(), "no control twice");
+            let stopped = if reason == PauseReason::GitHubRateLimited {
+                "waiting for GitHub's rate limit: it stopped"
+            } else {
+                "it stopped"
+            };
             assert_eq!(
                 summary.detail.as_deref(),
-                Some(format!("it stopped; {advice}").as_str())
+                Some(format!("{stopped}; {advice}").as_str())
             );
             run.control(remedy.control()).unwrap();
         }
