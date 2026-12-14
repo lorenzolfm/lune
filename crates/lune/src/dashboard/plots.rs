@@ -277,6 +277,7 @@ pub fn step_tracker(step: StepAt, status: FlowStatus) -> Vec<Seg> {
         status,
         FlowStatus::Running | FlowStatus::StoppingForTakeOver
     );
+    let queued = matches!(status, FlowStatus::Queued);
     let done = matches!(
         status,
         FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed
@@ -287,6 +288,8 @@ pub fn step_tracker(step: StepAt, status: FlowStatus) -> Vec<Seg> {
             std::cmp::Ordering::Equal => {
                 if running {
                     ("■", Style::new().fg(moonlight::BLUE))
+                } else if queued {
+                    ("◦", Style::new().fg(moonlight::YELLOW))
                 } else if done {
                     ("■", Style::new().fg(moonlight::GREEN))
                 } else {

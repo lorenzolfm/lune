@@ -1,10 +1,12 @@
 use std::time::SystemTime;
 
 use lune_domain::agent::Harness;
+use lune_domain::flows::FlowStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::statusbar;
@@ -1415,6 +1417,29 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
+        if item.flow.status == FlowStatus::Queued {
+            let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
+            let avail = inner.saturating_sub(used).saturating_sub(2);
+            if avail > 0 {
+                let label = clip_width("queued", avail);
+                let label_w = label.width();
+                if label_w > 0 {
+                    segs.push(Seg::new(
+                        format!("  {label}"),
+                        Style::new().fg(moonlight::YELLOW),
+                    ));
+                    let rest = avail.saturating_sub(label_w);
+                    if let Some(detail) = item.flow.detail.as_deref().filter(|d| !d.is_empty())
+                        && rest > 3
+                    {
+                        let clipped = clip_width(detail, rest - 3);
+                        if !clipped.is_empty() {
+                            segs.push(Seg::new(format!(" · {clipped}"), mute()));
+                        }
+                    }
+                }
+            }
+        }
         let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));
         row.harness = item.flow.harness;
         out.push(row);
@@ -2218,6 +2243,20 @@ fn pad_left(value: &str, width: usize) -> String {
     } else {
         format!("{}{value}", " ".repeat(pad))
     }
+}
+
+fn clip_width(text: &str, max_cells: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let width = grapheme.width();
+        if used + width > max_cells {
+            break;
+        }
+        out.push_str(grapheme);
+        used += width;
+    }
+    out
 }
 
 const fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {

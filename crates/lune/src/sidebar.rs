@@ -7078,6 +7078,7 @@ impl SidebarState {
                         step: flow.step.to_string(),
                         stage: flow.stage_label.to_string(),
                         badge: flow_line_text(flow),
+                        detail: flow.detail.clone(),
                         status: flow.status,
                         landing: flow.landing,
                         since: flow.since,

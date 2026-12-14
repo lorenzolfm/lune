@@ -1825,3 +1825,48 @@ fn a_key_that_cannot_move_the_cursor_still_brings_a_wheeled_board_back() {
     assert_eq!(screen(&mut pane, 80, 24), top);
     assert_eq!(pane.key(&press(KeyCode::Char('k'))), DashboardAction::None);
 }
+
+#[test]
+fn step_tracker_distinguishes_queued_from_paused() {
+    let step = StepAt::of(2, 4).unwrap();
+    let queued = super::plots::step_tracker(step, FlowStatus::Queued);
+    let paused = super::plots::step_tracker(
+        step,
+        FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+            notice_dismissed: false,
+        },
+    );
+    assert_ne!(queued[1], paused[1]);
+    assert_eq!(queued[1].text, "◦");
+    assert_eq!(queued[1].style.fg, Some(moonlight::YELLOW));
+}
+
+#[test]
+fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
+    let flow = FlowLine {
+        harness: None,
+        name: "ship".to_owned(),
+        place: place("lune", "fix-auth"),
+        step: StepAt::of(1, 3).unwrap(),
+        stage: "implement".to_owned(),
+        badge: "queued".to_owned(),
+        status: FlowStatus::Queued,
+        detail: Some("#1 in the queue: this machine runs 2 flows, at its limit of 2".to_owned()),
+        since: Some(wall() - Duration::from_secs(30)),
+        jump: wt_jump(Machine::Local, 1),
+    };
+    let board = board_single(Vec::new(), vec![flow], Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let wide = screen(&mut pane, 160, 32).join("\n");
+    assert!(wide.contains("◦"), "{wide}");
+    assert!(wide.contains("queued"), "{wide}");
+    assert!(wide.contains("#1 in the queue"), "{wide}");
+    assert!(!wide.contains('…'), "{wide}");
+
+    let narrow = screen(&mut pane, 80, 26).join("\n");
+    assert!(narrow.contains("queued"), "{narrow}");
+    assert!(!narrow.contains('…'), "{narrow}");
+}

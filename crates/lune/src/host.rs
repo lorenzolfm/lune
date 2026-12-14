@@ -2329,6 +2329,20 @@ fn queued_note(flow: &luned::api::FlowSummary) -> Option<Said> {
     Some(Said::new(format!("flow queued, {waits}")).expect("a queued flow says so"))
 }
 
+fn review_fix_notice(
+    flow: Option<&luned::api::FlowSummary>,
+    count: usize,
+    harness: FlowHarness,
+) -> Said {
+    flow.and_then(queued_note).unwrap_or_else(|| {
+        Said::new(format!(
+            "fix started for {count} finding(s) on {}",
+            harness.program()
+        ))
+        .expect("a fix start notice says what")
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FlowState {
     Queued,
@@ -4942,12 +4956,8 @@ impl Runner {
                 client.start_review_fix_flow(request)
             });
             match result {
-                Ok(_) => {
-                    let note = Said::new(format!(
-                        "fix started for {count} finding(s) on {}",
-                        harness.program()
-                    ))
-                    .expect("a fix start notice says what");
+                Ok(flow) => {
+                    let note = review_fix_notice(flow.as_ref(), count, harness);
                     events.deliver(Event::Notice(Level::Info, note));
                 }
                 Err(why) => {
@@ -30646,5 +30656,29 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         drain_copies(&mut app, &mut terminal, at(120));
         assert_eq!(osc52_texts(&written), ["docked reply"]);
+    }
+
+    #[test]
+    fn review_fix_notice_reports_queued_state_when_flow_is_queued() {
+        let queued = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Queued(())),
+            detail: Some("#1 in the queue: this machine runs 1 flow, at its limit of 1".to_owned()),
+            ..Default::default()
+        };
+        let queued_msg = review_fix_notice(Some(&queued), 2, FlowHarness::ClaudeCode);
+        assert_eq!(
+            queued_msg.as_str(),
+            "flow queued, #1 in the queue: this machine runs 1 flow, at its limit of 1"
+        );
+
+        let running = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Running(())),
+            ..Default::default()
+        };
+        let started_msg = review_fix_notice(Some(&running), 2, FlowHarness::ClaudeCode);
+        assert_eq!(
+            started_msg.as_str(),
+            "fix started for 2 finding(s) on claude"
+        );
     }
 }
