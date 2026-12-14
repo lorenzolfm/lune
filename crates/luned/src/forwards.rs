@@ -4452,7 +4452,6 @@ mod tests {
             Some("ssh transport reset")
         );
 
-        // Recording a proxy error while tunnel is still down does not clobber Disconnected.
         forwards.record_forward_error(opened.entry.id, "tunnel closed before remote connected");
         assert!(core_rx.try_recv().is_err());
         assert_eq!(forwards.list(None)[0].health, ForwardHealth::Disconnected);
@@ -4493,11 +4492,9 @@ mod tests {
             Some("connection refused")
         );
 
-        // Identical error does not publish a redundant revision.
         forwards.record_forward_error(opened.entry.id, "connection refused");
         assert!(core_rx.try_recv().is_err());
 
-        // Subsequent successful connection clears the error state.
         forwards.clear_forward_error(opened.entry.id);
         let CoreCommand::Forwards(recovered) = core_rx.recv().unwrap() else {
             panic!("expected recovered snapshot");
@@ -4507,7 +4504,6 @@ mod tests {
         assert_eq!(recovered_forwards[0].health, ForwardHealth::Healthy);
         assert_eq!(recovered_forwards[0].error, None);
 
-        // Clearing an already-healthy forward is a no-op.
         forwards.clear_forward_error(opened.entry.id);
         assert!(core_rx.try_recv().is_err());
     }

@@ -23771,7 +23771,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
             host
         };
 
-        // Initial healthy forward emits no forward toast.
         app.handle_at(
             Event::Daemon(Ok(host_with_forward(
                 luned::api::ForwardHealth::Healthy,
@@ -23789,7 +23788,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
         };
         assert_eq!(forward_notices(&app).len(), 0);
 
-        // Healthy -> Disconnected emits one warning toast.
         app.handle_at(
             Event::Daemon(Ok(host_with_forward(
                 luned::api::ForwardHealth::Disconnected,
@@ -23802,7 +23800,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(notices[0].0, Level::Warn);
         assert!(notices[0].1.contains("disconnected: ssh transport closed"));
 
-        // Repeated Disconnected snapshot does not duplicate the toast.
         app.handle_at(
             Event::Daemon(Ok(host_with_forward(
                 luned::api::ForwardHealth::Disconnected,
@@ -23812,7 +23809,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(forward_notices(&app).len(), 1);
 
-        // Recovery to Healthy clears dedup state without emitting a toast.
         app.handle_at(
             Event::Daemon(Ok(host_with_forward(
                 luned::api::ForwardHealth::Healthy,
@@ -23822,7 +23818,6 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(forward_notices(&app).len(), 1);
 
-        // Healthy -> Error emits one error toast, and repeated errors do not spam.
         app.handle_at(
             Event::Daemon(Ok(host_with_forward(
                 luned::api::ForwardHealth::Error,
