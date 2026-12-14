@@ -169,7 +169,9 @@ lune update [--mux]
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
   Code session, whether it speaks its answers, whether it is hands-free (**Talk**
   => "Hands-free", `k h`: lune listens, sends what was said when the user stops,
-  and listens again once the answer is read), and its folder; `--briefed`
+  and listens again once the answer is read), whether speaking over a reading
+  interrupts it (**Talk** => "Interrupt reading", `k i`: on by default where
+  echo cancellation is available), and its folder; `--briefed`
   keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>

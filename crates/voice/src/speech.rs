@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use transcribe_cpp::{Model, RunOptions, Session, SessionOptions, Stream, StreamOptions};
 
+use crate::echo::Echo;
 use crate::mic::{self, Mic};
+use crate::over::{self, Over};
 
 const TAIL: Duration = Duration::from_millis(200);
 
@@ -44,6 +46,7 @@ const UNHEARD: &str = "the microphone heard nothing: is it muted?";
 pub enum Hearing {
     Loading,
     Listening,
+    CutIn,
     Level(f32),
     Words(String),
 }
@@ -52,6 +55,7 @@ pub enum Hearing {
 pub enum Ends {
     Asked,
     Paused,
+    Over,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,14 +73,16 @@ impl SpeechFile {
 pub struct Ears {
     model: SpeechFile,
     loaded: Option<Session>,
+    echo: Echo,
 }
 
 impl Ears {
     #[must_use]
-    pub fn new(model: SpeechFile) -> Self {
+    pub fn new(model: SpeechFile, echo: Echo) -> Self {
         Self {
             model,
             loaded: None,
+            echo,
         }
     }
 
@@ -86,19 +92,20 @@ impl Ears {
         ends: Ends,
         said: &dyn Fn(Hearing),
     ) -> Result<String, String> {
-        heard(&self.model, &mut self.loaded, stop, ends, said)
+        heard(&self.model, &mut self.loaded, &self.echo, stop, ends, said)
     }
 }
 
 fn heard(
     model: &SpeechFile,
     loaded: &mut Option<Session>,
+    echo: &Echo,
     stop: &Receiver<()>,
     ends: Ends,
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
     let (sender, heard) = mpsc::channel();
-    let mic = Mic::open(sender)?;
+    let (mic, mode) = Mic::open_for(sender, echo, ends == Ends::Over)?;
     let session = if let Some(session) = loaded {
         session
     } else {
@@ -106,14 +113,20 @@ fn heard(
         loaded.insert(load(model)?)
     };
     said(Hearing::Listening);
-    let started = Instant::now();
+    let mut started = Instant::now();
     let (mut gate, mut batch) = (Gate::new(), Vec::new());
     let mut leveled: Option<Instant> = None;
     let mut off: Option<Instant> = None;
     let mut pause = Pause::default();
+    let mut waiting =
+        (ends == Ends::Over).then(|| (Over::new(mode), over::PreRoll::new(over::PREROLL)));
     loop {
         match stop.try_recv() {
             Ok(()) => {
+                if waiting.is_some() {
+                    drop(mic);
+                    return Ok(String::new());
+                }
                 off.get_or_insert_with(|| Instant::now() + TAIL);
             }
             Err(TryRecvError::Disconnected) => return Err("given up".to_owned()),
@@ -122,7 +135,7 @@ fn heard(
         let now = Instant::now();
         if off.is_some_and(|off| now >= off)
             || now - started >= LONGEST
-            || pause.over(ends, started, now)
+            || (waiting.is_none() && pause.over(ends, started, now))
         {
             break;
         }
@@ -135,7 +148,20 @@ fn heard(
             said(Hearing::Level(level(&samples)));
             leveled = Some(now);
         }
-        if gate.push(&samples, now, &mut batch) != GateStep::Opened {
+        let incoming = if let Some((detector, preroll)) = &mut waiting {
+            preroll.push(&samples);
+            let Some(onset) = detector.hear(&samples, echo.recent_playback_rms()) else {
+                continue;
+            };
+            let kept = preroll.take_recent(onset);
+            waiting = None;
+            started = now;
+            said(Hearing::CutIn);
+            kept
+        } else {
+            samples
+        };
+        if gate.push(&incoming, now, &mut batch) != GateStep::Opened {
             continue;
         }
         let mut stream = open_stream(session)?;
@@ -197,6 +223,9 @@ fn heard(
         }
     }
     drop(mic);
+    if waiting.is_some() {
+        return Ok(String::new());
+    }
     let ended = Instant::now();
     for samples in heard.try_iter().flatten() {
         gate.push(&samples, ended, &mut batch);
@@ -204,13 +233,13 @@ fn heard(
     if !gate.heard() {
         return match ends {
             Ends::Asked => Err(UNHEARD.to_owned()),
-            Ends::Paused => Ok(String::new()),
+            Ends::Paused | Ends::Over => Ok(String::new()),
         };
     }
     if !gate.active() {
         return match ends {
             Ends::Asked => Err("the speech model made out no words".to_owned()),
-            Ends::Paused => Ok(String::new()),
+            Ends::Paused | Ends::Over => Ok(String::new()),
         };
     }
     let mut stream = open_stream(session)?;
@@ -296,8 +325,10 @@ impl Pause {
     fn over(&self, ends: Ends, started: Instant, now: Instant) -> bool {
         match (ends, self.changed) {
             (Ends::Asked, _) => false,
-            (Ends::Paused, Some(changed)) => now.saturating_duration_since(changed) >= PAUSE,
-            (Ends::Paused, None) => now.saturating_duration_since(started) >= UNSPOKEN,
+            (Ends::Paused | Ends::Over, Some(changed)) => {
+                now.saturating_duration_since(changed) >= PAUSE
+            }
+            (Ends::Paused | Ends::Over, None) => now.saturating_duration_since(started) >= UNSPOKEN,
         }
     }
 }
@@ -536,6 +567,7 @@ mod tests {
         pause.heard("What is next?", short_of(PAUSE * 2));
         assert!(!pause.over(Ends::Paused, started, after(PAUSE * 2)));
         assert!(pause.over(Ends::Paused, started, short_of(PAUSE * 3)));
+        assert!(pause.over(Ends::Over, started, short_of(PAUSE * 3)));
         assert!(!pause.over(Ends::Asked, started, after(PAUSE * 3)));
     }
 
