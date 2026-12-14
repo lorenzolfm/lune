@@ -61,6 +61,10 @@ lune talk --open
 lune talk --new
 lune talk --answered
 lune talk --asked
+lune orchestrate <project> [--harness <claude|pi|agy|codex>]
+lune orchestrate --main [--harness <claude|pi|agy|codex>]
+lune orchestrate --list
+lune orchestrate --stop <project>|--main
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -182,6 +186,14 @@ lune update [--mux]
   **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
   `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
   Talk's agent to answer for listening. Don't run either yourself.
+- `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
+  in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
+  in its own state folder (`--harness` picks the harness; Claude Code by default). Its
+  brief comes from `~/.config/lune/orchestrators/common.md` and `<project>.md` or
+  `main.md`, and luned paces passes on `orchestrators.pass_secs` in `config.toml`
+  (600s by default) and sooner when a flow pauses, lands, or fails. `--list` lists
+  orchestrators with each one's last pass; `--stop <project>|--main` stops passes and
+  leaves the view open.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
