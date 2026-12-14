@@ -3775,14 +3775,14 @@ new mode 100755\n";
         let rev3 = NonZeroU64::new(3).unwrap();
 
         assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev1));
-        assert!(panel.loaded(Err("git diff timed out".to_owned()), rev2));
+        assert!(panel.loaded(Err("patch fetch timed out".to_owned()), rev2));
         assert!(panel.is_stale());
-        assert_eq!(panel.stale_reason(), Some("git diff timed out"));
+        assert_eq!(panel.stale_reason(), Some("patch fetch timed out"));
 
         let (_, lines) = render_lines(&mut panel, 60, 12);
         assert!(lines[0].contains("stale"), "{}", lines[0]);
         assert!(
-            lines[1].contains("stale: git diff timed out · r retry"),
+            lines[1].contains("stale: patch fetch timed out · r retry"),
             "stale banner should show error reason and retry hint: {}",
             lines[1]
         );
