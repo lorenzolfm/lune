@@ -107,7 +107,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `lune-protocol` | `protocol/` | The code generated from `proto/`, and what every side reads the same way: agent and program statuses, git's status, the ask box's turns, the limits on the wire. |
 | `lune-phone` | `phone/` | The phone's core: a luned client that keeps a model of the hosts it watches, called from Swift through UniFFI. |
 | `lune-phone-bindgen` | `phone-bindgen/` | UniFFI's Swift generator, pinned to the version lune-phone builds with. |
-| `lune-voice` | `voice/` | Dictation and reading aloud: the microphone and the speakers through cpal, words made out by a speech model through transcribe-cpp, and words read by a voice model through ptts, from the model files lune fetches. lune links it under its `voice` feature, on by default; a lune built without it says so on the keys that dictate or read aloud. |
+| `lune-voice` | `voice/` | Dictation and reading aloud: the microphone and the speakers through cpal (and macOS VoiceProcessingIO for echo-cancelled duplex barge-in), words made out by a speech model through transcribe-cpp, and words read by a voice model through ptts, from the model files lune fetches. lune links it under its `voice` feature, on by default; a lune built without it says so on the keys that dictate or read aloud. |
 | `lune-waits` | `waits/` | The one way the tests wait: on an event, never on the clock. |
 
 `skills/lune/SKILL.md` is built into luned, as what an agent in lune's ask box
@@ -124,8 +124,9 @@ the agent its answer will be heard, so it answers as the skill's "When heard"
 says. While the folder holds `hands-free`, the lune that holds the voice also
 runs the listen loop (`hands_free.rs`): it listens until the words pause, types
 what it heard into Talk's terminal through luned's Answer, keeps the mic closed
-while Talk's agent works, listens only for "stop" while it reads, and listens
-again once the reading ends.
+while Talk's agent works, listens for "stop" or (when `interrupt` is on, by
+default on macOS with echo cancellation) your voice cutting over the reading to
+stop it and take the next turn, and listens again once the reading ends.
 
 ## Inside luned
 

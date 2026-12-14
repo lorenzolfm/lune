@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{ActiveStatus, BlockedReason, Report, RungUpdate, Statuses};
 use crate::process::{AgentId, AgentPid, Start};
-use crate::{agy, claude, osc_7501, pi};
+use crate::{agy, claude, codex, codex_rollout, osc_7501, pi};
 
 const SCROLLBACK_BYTES: usize = 0;
 
@@ -32,7 +32,7 @@ const fn osc_7501(harness: Harness) -> Reading {
     }
 }
 
-const READINGS: [Reading; 7] = [
+const READINGS: [Reading; 8] = [
     osc_7501(Harness::ClaudeCode),
     Reading {
         reads: claude::READS,
@@ -49,6 +49,10 @@ const READINGS: [Reading; 7] = [
         heard: heard_agy_hook,
     },
     osc_7501(Harness::Codex),
+    Reading {
+        reads: codex::READS,
+        heard: heard_codex_transcript,
+    },
 ];
 
 const fn reads_each_declared_rung_once(readings: &[Reading]) -> bool {
@@ -381,6 +385,18 @@ fn heard_agy_hook(_: Declared, step: Step, value: &Value) -> Result<Heard, Strin
     agy::update_of_file(&bytes, SystemTime::UNIX_EPOCH)
         .map(Heard::Said)
         .map_err(|error| error.to_string())
+}
+
+fn heard_codex_transcript(_: Declared, _step: Step, value: &Value) -> Result<Heard, String> {
+    let Value::String(lines) = value else {
+        return Err(format!(
+            "a Codex rollout recording is JSONL text, not {value}"
+        ));
+    };
+    let Some((status, at)) = codex_rollout::status_of_rollout_bytes(lines.as_bytes()) else {
+        return Ok(Heard::Gone);
+    };
+    Ok(Heard::Said(RungUpdate::Active { status, at }))
 }
 
 fn heard_osc_7501(reads: Declared, step: Step, value: &Value) -> Result<Heard, String> {

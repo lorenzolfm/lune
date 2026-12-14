@@ -98,10 +98,10 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, builds, checks, claude, claude_status, client, codex, devices, eza, fetches, flows,
-    git, github, journal, keeps, log, machine, owns, pi, ports, printed, program, projects,
-    release, remote, repositories, review_watch, skills, state, tailnet, terminate, topics, watch,
-    work,
+    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
+    fetches, flows, git, github, journal, keeps, log, machine, owns, pi, ports, printed, program,
+    projects, release, remote, repositories, review_watch, skills, state, tailnet, terminate,
+    topics, watch, work,
 };
 
 mod over_tailnet;
@@ -306,10 +306,15 @@ pub async fn serve(
         pi: pi::folder(),
         codex: codex::folder(),
     };
+    let custom_registry = Arc::new(custom_agents::load());
+    for warning in &custom_registry.warnings {
+        log::say(&format!("config.toml: {warning}"));
+    }
     let watchers = Arc::new(Watchers::default());
     let owns = Arc::new(AtomicBool::new(false));
     let has_forwards = Arc::new(AtomicBool::new(false));
     follow(&core, claim.folder(), folders.clone())?;
+    custom_agents::follow(core.clone(), Arc::clone(&custom_registry), SWEEP)?;
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
@@ -322,13 +327,14 @@ pub async fn serve(
         layouts.clone(),
         (wake_owns, owns_woken),
         owns,
+        Arc::clone(&custom_registry),
         SWEEP,
     )?;
     let git_refresher = git::follow(core.clone(), wake_git, git_woken, GIT_STATUS_SWEEP)?;
     let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
     let wake_github_watch = wake_github.clone();
-    let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
+    let (flows, flows_wake) = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
     flows
@@ -340,6 +346,7 @@ pub async fn serve(
         PULL_REQUEST_RESTS,
         wake_fetches,
         Some(watch_wake),
+        Some(flows_wake),
     )?;
     core.send(Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("core stopped before attaching flows"))?;
@@ -2295,7 +2302,12 @@ impl Daemon for Host {
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
-            Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
+            Ok(api::Harness::Custom) => {
+                return Err(PreconditionFailed::new("custom agents do not run flows").into());
+            }
+            Err(_) => {
+                return Err(InvalidRequest::new("harness: unknown harness").into());
+            }
         };
         let parsed_entry = match &entry {
             Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
@@ -2374,6 +2386,9 @@ impl Daemon for Host {
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
+            Ok(api::Harness::Custom) => {
+                return Err(PreconditionFailed::new("custom agents do not run flows").into());
+            }
             Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
         };
         let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
@@ -2458,6 +2473,9 @@ impl Daemon for Host {
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
+            Ok(api::Harness::Custom) => {
+                return Err(PreconditionFailed::new("custom agents do not run flows").into());
+            }
             Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
         };
         let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
@@ -3449,41 +3467,58 @@ impl Host {
             return Runs::Unread(format!("terminal {id} runs no agent luned knows"));
         };
         match agent.runs_in() {
-            api::Harness::ClaudeCode => {}
+            api::Harness::ClaudeCode => {
+                let projects = self
+                    .folders
+                    .claude
+                    .as_ref()
+                    .map(|folder| folder.join("projects"));
+                let session = agent.session_id.as_deref().and_then(SessionId::parse);
+                let Some((projects, session)) = projects.zip(session) else {
+                    return Runs::Claude { transcript: None };
+                };
+                let found =
+                    task::spawn_blocking(move || transcripts::find(&projects, &session)).await;
+                let transcript = found.unwrap_or_else(|error| {
+                    log::say(&format!(
+                        "terminal {id}: no transcript is looked for: {error}"
+                    ));
+                    None
+                });
+                Runs::Claude { transcript }
+            }
+            api::Harness::Codex => {
+                let codex = self.folders.codex.clone();
+                let session = agent.session_id.as_deref().and_then(SessionId::parse);
+                let Some((codex, session)) = codex.zip(session) else {
+                    return Runs::Codex { transcript: None };
+                };
+                let found =
+                    task::spawn_blocking(move || transcripts::find_codex(&codex, &session)).await;
+                let transcript = found.unwrap_or_else(|error| {
+                    log::say(&format!("terminal {id}: no rollout is looked for: {error}"));
+                    None
+                });
+                Runs::Codex { transcript }
+            }
             api::Harness::Pi => {
                 let why = format!("terminal {id} runs Pi, whose menus luned does not read");
-                return Runs::Unread(why);
+                Runs::Unread(why)
             }
             api::Harness::Antigravity => {
                 let why =
                     format!("terminal {id} runs Antigravity, whose menus luned does not read");
-                return Runs::Unread(why);
+                Runs::Unread(why)
             }
-            api::Harness::Codex => {
-                let why = format!("terminal {id} runs Codex, whose menus luned does not read");
-                return Runs::Unread(why);
+            api::Harness::Custom => {
+                let name = agent.custom_harness_name().unwrap_or("a custom agent");
+                let why = format!("terminal {id} runs {name}, whose menus luned does not read");
+                Runs::Unread(why)
             }
             api::Harness::Unspecified => {
-                return Runs::Unread(format!("terminal {id} runs a harness luned does not know"));
+                Runs::Unread(format!("terminal {id} runs a harness luned does not know"))
             }
         }
-        let projects = self
-            .folders
-            .claude
-            .as_ref()
-            .map(|folder| folder.join("projects"));
-        let session = agent.session_id.as_deref().and_then(SessionId::parse);
-        let Some((projects, session)) = projects.zip(session) else {
-            return Runs::Claude { transcript: None };
-        };
-        let found = task::spawn_blocking(move || transcripts::find(&projects, &session)).await;
-        let transcript = found.unwrap_or_else(|error| {
-            log::say(&format!(
-                "terminal {id}: no transcript is looked for: {error}"
-            ));
-            None
-        });
-        Runs::Claude { transcript }
     }
 
     async fn bridged(&self, on: Option<api::On>) -> Result<Option<client::Daemon>, BridgeError> {

@@ -58,6 +58,8 @@ const READ_BYTES: usize = 64 * 1024;
 
 const READS_PER_TURN: usize = 16;
 
+const FRONT_SETTLE_PASSES_MAX: usize = 4;
+
 const MESSAGES_MAX: usize = 256;
 
 const MESSAGES_PER_TURN: usize = 64;
@@ -81,6 +83,7 @@ pub const CLIENT_COPIES_MAX: usize = 4;
 const FOR_WORDS: usize = 8;
 
 const _: () = assert!(INITIAL_LOOK_RETRIES_MAX > 0);
+const _: () = assert!(FRONT_SETTLE_PASSES_MAX > 0);
 const _: () = assert!(FOR_WORDS > 0);
 const _: () = assert!(FOR_WORDS < CLIENT_MESSAGES);
 const _: () = assert!(CLIENT_COPIES_MAX > 0);
@@ -1548,56 +1551,42 @@ impl Thread {
             shell,
             ..
         } = &mut **running;
-        let mut total = 0;
-        let mut marks: Vec<Mark> = Vec::new();
-        let mut resume_reports: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut copied: Option<ClipboardOp> = None;
-        let mut pushed = Pushed::Rows(0);
-        let mut any_resized = false;
-        let mut too_long = 0;
-        let mut oldest = Oldest::Kept;
-        while total < most {
-            match pty.near.read(&mut self.buffer) {
-                Ok(0) => break,
-                Ok(read) => {
-                    total += read;
-                    let written = self
-                        .screen
-                        .write(&self.buffer[..read])
-                        .map_err(io::Error::other)?;
-                    let kept = unread.answer(&written.answers);
-                    too_long += kept.too_long;
-                    if kept.oldest == Oldest::Lost {
-                        oldest = Oldest::Lost;
-                    }
-                    marks.extend(written.marks);
-                    for body in written.resume_reports {
-                        push_bounded_resume_report(&mut resume_reports, body);
-                    }
-                    if let Some(op) = written.copied {
-                        copied = Some(op);
-                    }
-                    any_resized |= written.resized;
-                    pushed = pushed.then(written.pushed);
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error)
-                    if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) =>
-                {
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        answers_lost(self.key.id, Kept { too_long, oldest });
-        if total == 0 {
+        let mut drained = Drained::new();
+        let first = drained.read_once(
+            &mut &pty.near,
+            &mut self.buffer,
+            &mut self.screen,
+            unread,
+            most,
+        )?;
+        let in_front = if drained.marks.is_empty() {
+            false
+        } else {
+            let own_group = Some(Group::of_process(*pid));
+            drained.settle_marks(
+                &mut &pty.near,
+                &mut self.buffer,
+                &mut self.screen,
+                unread,
+                most,
+                || pty.front_group() == own_group,
+            )?
+        };
+        answers_lost(
+            self.key.id,
+            Kept {
+                too_long: drained.too_long,
+                oldest: drained.oldest,
+            },
+        );
+        if first == 0 {
+            assert_eq!(drained.total, 0);
+            assert_eq!(drained.marks.len(), 0);
             return Ok(false);
         }
         looks.heard(Instant::now());
-        if !marks.is_empty() {
+        if !drained.marks.is_empty() {
             let now = Now::current();
-            let in_front = pty.front_group() == Some(Group::of_process(*pid));
             let job = |group: Group| {
                 let leader = process::process(group.leader())?;
                 Some(if leader.stopped {
@@ -1606,15 +1595,15 @@ impl Thread {
                     Job::Runs
                 })
             };
-            shell.read(marks, now, in_front, job);
+            shell.read(drained.marks, now, in_front, job);
         }
-        if !resume_reports.is_empty() {
-            assert!(resume_reports.len() <= RESUME_REPORTS_PER_TURN_MAX);
+        if !drained.resume_reports.is_empty() {
+            assert!(drained.resume_reports.len() <= RESUME_REPORTS_PER_TURN_MAX);
             let now_wall = SystemTime::now();
             let real_uid = rustix::process::getuid().as_raw();
             let effective_uid = rustix::process::geteuid().as_raw();
             self.resumes.held.apply_reports(
-                &resume_reports,
+                &drained.resume_reports,
                 now_wall,
                 real_uid,
                 effective_uid,
@@ -1622,7 +1611,7 @@ impl Thread {
             );
             self.resumes.tell(self.key.id, &self.mux);
         }
-        match copied {
+        match drained.copied {
             Some(ClipboardOp::Copy(text)) => {
                 let text = Arc::new(text);
                 for watcher in &mut self.watchers {
@@ -1637,7 +1626,7 @@ impl Thread {
             None => {}
         }
         self.dirty = true;
-        self.advance_watchers(pushed, any_resized);
+        self.advance_watchers(drained.pushed, drained.any_resized);
         self.synced = match (self.screen.syncs(), self.synced) {
             (true, None) => Some(Instant::now()),
             (true, since) => since,
@@ -1903,6 +1892,104 @@ impl Watcher {
             unreachable!("a look back that needs no frame was shown from back");
         };
         *fresh = true;
+    }
+}
+
+struct Drained {
+    total: usize,
+    marks: Vec<Mark>,
+    resume_reports: VecDeque<Vec<u8>>,
+    copied: Option<ClipboardOp>,
+    pushed: Pushed,
+    any_resized: bool,
+    too_long: usize,
+    oldest: Oldest,
+}
+
+impl Drained {
+    fn new() -> Drained {
+        Drained {
+            total: 0,
+            marks: Vec::new(),
+            resume_reports: VecDeque::new(),
+            copied: None,
+            pushed: Pushed::Rows(0),
+            any_resized: false,
+            too_long: 0,
+            oldest: Oldest::Kept,
+        }
+    }
+
+    fn read_once(
+        &mut self,
+        source: &mut impl io::Read,
+        buffer: &mut [u8],
+        screen: &mut Screen,
+        unread: &mut Unread,
+        most: usize,
+    ) -> io::Result<usize> {
+        assert!(most > 0);
+        assert_ne!(buffer.len(), 0);
+        let mut drained = 0;
+        while drained < most {
+            let cap = buffer.len().min(most - drained);
+            match source.read(&mut buffer[..cap]) {
+                Ok(0) => break,
+                Ok(read) => {
+                    drained += read;
+                    let written = screen.write(&buffer[..read]).map_err(io::Error::other)?;
+                    let kept = unread.answer(&written.answers);
+                    self.too_long += kept.too_long;
+                    if kept.oldest == Oldest::Lost {
+                        self.oldest = Oldest::Lost;
+                    }
+                    self.marks.extend(written.marks);
+                    for body in written.resume_reports {
+                        push_bounded_resume_report(&mut self.resume_reports, body);
+                    }
+                    if let Some(op) = written.copied {
+                        self.copied = Some(op);
+                    }
+                    self.any_resized |= written.resized;
+                    self.pushed = self.pushed.then(written.pushed);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        assert!(drained <= most);
+        self.total += drained;
+        Ok(drained)
+    }
+
+    fn settle_marks(
+        &mut self,
+        source: &mut impl io::Read,
+        buffer: &mut [u8],
+        screen: &mut Screen,
+        unread: &mut Unread,
+        most: usize,
+        mut is_in_front: impl FnMut() -> bool,
+    ) -> io::Result<bool> {
+        assert_ne!(self.marks.len(), 0);
+        let mut in_front = is_in_front();
+        for _ in 0..FRONT_SETTLE_PASSES_MAX {
+            if in_front || matches!(self.marks.last(), Some(Mark::Command(_))) {
+                break;
+            }
+            let extra = self.read_once(source, buffer, screen, unread, most)?;
+            if extra == 0 {
+                break;
+            }
+            in_front = is_in_front();
+        }
+        Ok(in_front)
     }
 }
 
@@ -2670,6 +2757,172 @@ mod tests {
         assert!(!thread.watchers[0].owed);
         assert!(fresh(&thread.watchers[0]));
         assert!(!Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
+    }
+
+    struct ChunkedReader(VecDeque<io::Result<Vec<u8>>>);
+
+    impl io::Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(next) = self.0.pop_front() else {
+                return Err(io::Error::from(ErrorKind::WouldBlock));
+            };
+            let chunk = next?;
+            let count = chunk.len().min(buf.len());
+            buf[..count].copy_from_slice(&chunk[..count]);
+            if count < chunk.len() {
+                self.0.push_front(Ok(chunk[count..].to_vec()));
+            }
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn settle_marks_drains_following_command_or_shell_return_across_front_change() {
+        let size = Size::new(40, 10).unwrap();
+        let mut screen = Screen::new(size, SCROLLBACK_BYTES).unwrap();
+        let mut unread = Unread::default();
+        let mut buffer = vec![0; 1024];
+        let mut shell = Shell::default();
+        let mut reader = ChunkedReader(VecDeque::from([
+            Ok(b"\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+            Ok(b"\x1b]133;C;cmdline_url=sleep%2030\x07".to_vec()),
+        ]));
+
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        assert_eq!(drained.marks, [Mark::Prompt]);
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert!(!in_front);
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert!(matches!(
+            shell.said(),
+            Some(Doing::Going { command, .. })
+                if command.as_ref().map(lune_protocol::said::Said::as_str) == Some("sleep 30")
+        ));
+
+        let mut reader = ChunkedReader(VecDeque::from([
+            Ok(b"\x1b]133;D;0\x07\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+            Ok(b"\x1b]133;C;cmdline_url=vim\x07".to_vec()),
+        ]));
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || false,
+            )
+            .unwrap();
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert!(matches!(
+            shell.said(),
+            Some(Doing::Going { command, .. })
+                if command.as_ref().map(lune_protocol::said::Said::as_str) == Some("vim")
+        ));
+
+        let mut reader = ChunkedReader(VecDeque::from([
+            Ok(b"\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+            Ok(b"\x1b]133;D;0\x07".to_vec()),
+        ]));
+        let mut checks = VecDeque::from([false, true]);
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || checks.pop_front().unwrap_or(true),
+            )
+            .unwrap();
+        assert!(in_front);
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert!(matches!(
+            shell.said(),
+            Some(Doing::Ended { command, .. })
+                if command.as_ref().map(lune_protocol::said::Said::as_str) == Some("vim")
+        ));
+    }
+
+    #[test]
+    fn settle_marks_ignores_child_prompt_and_bounds_passes() {
+        let size = Size::new(40, 10).unwrap();
+        let mut screen = Screen::new(size, SCROLLBACK_BYTES).unwrap();
+        let mut unread = Unread::default();
+        let mut buffer = vec![0; 1024];
+        let mut shell = Shell::default();
+        let mut reader = ChunkedReader(VecDeque::from([Ok(b"\x1b]133;A\x07".to_vec())]));
+
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert!(!in_front);
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert_eq!(shell.said(), None);
+
+        let mut chunks = VecDeque::from([
+            Ok(b"\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+        ]);
+        for _ in 0..(FRONT_SETTLE_PASSES_MAX + 3) {
+            chunks.push_back(Ok(b"x".to_vec()));
+            chunks.push_back(Err(io::Error::from(ErrorKind::WouldBlock)));
+        }
+        let mut reader = ChunkedReader(chunks);
+        let mut checks = 0;
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || {
+                    checks += 1;
+                    false
+                },
+            )
+            .unwrap();
+        assert!(!in_front);
+        assert_eq!(checks, FRONT_SETTLE_PASSES_MAX + 1);
     }
 }
 

@@ -391,6 +391,7 @@ message Host {
   repeated Issue issues = 12;
   repeated ActiveForward forwards = 13;
   repeated WatchedReview watched_reviews = 14;
+  optional GitHubBudget github_budget = 15;
 }
 
 message Say {
@@ -683,6 +684,7 @@ message Agent {
   optional StatusRung status_rung = 23;
   repeated Subagent subagents = 24;
   optional AgentTelemetry telemetry = 25;
+  optional string custom_harness = 26;
 }
 
 message AgentTelemetry {
@@ -715,6 +717,7 @@ enum Harness {
   HARNESS_PI = 2;
   HARNESS_ANTIGRAVITY = 3;
   HARNESS_CODEX = 4;
+  HARNESS_CUSTOM = 5;
 }
 
 enum Status {
@@ -1878,11 +1881,30 @@ message ListFlowsRequest {
   On on = 1;
 }
 
+message GitHubQuota {
+  uint32 limit = 1;
+  uint32 remaining = 2;
+  uint64 reset_secs = 3;
+}
+
+message GitHubBudget {
+  optional GitHubQuota rest = 1;
+  optional GitHubQuota graphql = 2;
+  uint32 in_flight = 3;
+  uint32 concurrent_max = 4;
+  optional uint64 backoff_until_secs = 5;
+  uint64 rate_limit_hits = 6;
+  uint64 requests_total = 7;
+  uint64 cache_hits = 8;
+  uint64 etag_304s = 9;
+}
+
 message ListFlowsResponse {
   repeated FlowSummary flows = 1;
   repeated string defined_flows = 2;
   repeated string config_warnings = 3;
   optional FlowDefaults flow_defaults = 4;
+  optional GitHubBudget github_budget = 5;
 }
 
 message HardwareRequest {

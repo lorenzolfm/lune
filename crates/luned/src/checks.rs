@@ -15,6 +15,7 @@ use lune_protocol::telemetry::parse_rfc3339_utc;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::github::{self, GitHubError, Resource};
 use crate::panics::{self, ContainedIn, Panicked};
 use crate::printed::Kept;
 use crate::{folder, git, keeps, log, program};
@@ -650,18 +651,15 @@ pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
     Ok(u32::try_from(unfinished).expect("the suites counted are bounded"))
 }
 
-pub(crate) fn asked_suites(page: &PullPage, head: &GitOid) -> Result<u32, String> {
+pub(crate) fn asked_suites_checked(page: &PullPage, head: &GitOid) -> Result<u32, GitHubError> {
     let path = format!(
         "repos/{}/commits/{head}/check-suites?per_page={SUITES_MAX}",
         page.repository()
     );
     let asked = format!("gh api --hostname {} {path}", page.host());
-    let mut gh = Command::new("gh");
-    gh.args(["api", "--hostname", page.host(), &path]);
-    let ran = program::run(git::local(&mut gh), ASKED)
-        .map_err(|error| format!("{asked} could not be run: {error}"))?;
-    let said = ran.answer().map_err(|why| format!("{asked}: {why}"))?;
-    unfinished_suites(&said).map_err(|why| format!("{asked} said what does not read: {why}"))
+    let said = github::client().rest_get(page.host(), &path, "checks::asked_suites", ASKED)?;
+    unfinished_suites(&said)
+        .map_err(|why| GitHubError::Failed(format!("{asked} said what does not read: {why}")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -780,21 +778,31 @@ struct Owner {
 }
 
 pub(crate) fn kept_failing(page: &PullPage) -> Result<Failing, String> {
+    kept_failing_checked(page).map_err(|error| error.to_string())
+}
+
+pub(crate) fn kept_failing_checked(page: &PullPage) -> Result<Failing, GitHubError> {
     let url = page.url();
+    let asked = format!("gh pr view {url}");
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", url, "--json", VIEWED]));
-    let ran = program::run(&mut gh, LIMIT)
-        .map_err(|error| format!("gh pr view {url} could not be run: {error}"))?;
-    let said = ran
-        .answer()
-        .map_err(|why| format!("gh pr view {url}: {why}"))?;
+    let said = github::client().run_gh(
+        Resource::GraphQl,
+        "checks::kept_failing",
+        &mut gh,
+        &asked,
+        LIMIT,
+    )?;
     let viewed: Viewed = serde_json::from_slice(&said)
-        .map_err(|why| format!("gh pr view {url} said what does not read: {why}"))?;
+        .map_err(|why| GitHubError::Failed(format!("{asked} said what does not read: {why}")))?;
     if viewed.state != "OPEN" {
-        return Err(format!("{url} is {} now", viewed.state.to_lowercase()));
+        return Err(GitHubError::Failed(format!(
+            "{url} is {} now",
+            viewed.state.to_lowercase()
+        )));
     }
     let checks = checks_of(viewed.status_check_rollup)
-        .ok_or_else(|| format!("gh pr view {url} said checks that do not read"))?;
+        .ok_or_else(|| GitHubError::Failed(format!("{asked} said checks that do not read")))?;
     let host = page.host();
     let head = match (viewed.head_repository_owner, viewed.head_repository) {
         (Some(Owner { login }), Some(Named { name })) => Some(format!("{host}/{login}/{name}")),
@@ -802,7 +810,8 @@ pub(crate) fn kept_failing(page: &PullPage) -> Result<Failing, String> {
     };
     let own = format!("{host}/{}", page.repository());
     let repositories: Vec<&str> = [own.as_str()].into_iter().chain(head.as_deref()).collect();
-    let runtime = folder::find().map_err(|unfound| format!("{unfound}, to keep it in"))?;
+    let runtime = folder::find()
+        .map_err(|unfound| GitHubError::Failed(format!("{unfound}, to keep it in")))?;
     Ok(keep(
         &runtime,
         viewed.head_ref_oid,
@@ -890,11 +899,9 @@ fn cut_at_char(mut said: String, bytes_max: usize) -> String {
 }
 
 fn asked(job: &Job, path: &str) -> Result<Vec<u8>, String> {
-    let mut gh = Command::new("gh");
-    gh.args(["api", "--hostname", &job.host, path]);
-    let ran = program::run(git::local(&mut gh), ASKED)
-        .map_err(|error| format!("gh api {path} could not be run: {error}"))?;
-    ran.answer().map_err(|why| format!("gh api {path}: {why}"))
+    github::client()
+        .rest_get(&job.host, path, "checks::job_info", ASKED)
+        .map_err(|error| error.to_string())
 }
 
 fn fetch_log(job: &Job) -> Result<(Vec<u8>, u64), String> {
@@ -905,20 +912,22 @@ fn fetch_log(job: &Job) -> Result<(Vec<u8>, u64), String> {
         gh.args(["api", "--hostname", &job.host])
             .args(flags)
             .arg(&logs);
-        program::run_tail(git::local(&mut gh), LIMIT, program::SAID_MAX)
-            .map_err(|error| format!("{asked} could not be run: {error}"))
+        github::client().run_gh_tail(
+            Resource::Rest,
+            "checks::fetch_log",
+            git::local(&mut gh),
+            &asked,
+            LIMIT,
+            program::SAID_MAX,
+        )
     };
     let unknown = format!("unknown flag: {AS_IT_IS}");
-    let (ran, before) = match ask(&[AS_IT_IS])? {
-        (program::Ran::Ended { stderr, .. }, _)
-            if String::from_utf8_lossy(&stderr).contains(&unknown) =>
-        {
-            ask(&[])?
+    match ask(&[AS_IT_IS]) {
+        Err(GitHubError::Failed(why)) if why.contains(&unknown) => {
+            ask(&[]).map_err(|error| error.to_string())
         }
-        ran => ran,
-    };
-    let log = ran.answer().map_err(|why| format!("{asked}: {why}"))?;
-    Ok((log, before))
+        other => other.map_err(|error| error.to_string()),
+    }
 }
 
 enum Plan {

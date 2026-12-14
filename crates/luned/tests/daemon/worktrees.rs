@@ -211,7 +211,7 @@ fn a_branch_starts_in_a_worktree_of_the_clone_wt_made_and_only_there() {
 }
 
 #[test]
-fn a_branch_shipped_on_an_agent_that_runs_no_flow_is_refused_before_its_worktree_is_made() {
+fn a_branch_shipped_on_codex_passes_harness_validation_and_starts_without_flow() {
     let owned = Owned::new();
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
@@ -226,11 +226,8 @@ fn a_branch_shipped_on_an_agent_that_runs_no_flow_is_refused_before_its_worktree
     luned::local_git(&mut shipped);
     shipped.current_dir(&main).args(["start", "feat", "--ship"]);
     let why = refused(&shipped.output().unwrap());
-    assert!(why.starts_with("lune: no flow runs on codex: "), "{why}");
-    assert!(
-        !feat.exists(),
-        "no worktree is made for a flow that starts on nothing"
-    );
+    assert!(why.contains("feat has no open pull request"), "{why}");
+    assert!(!why.contains("no flow runs on codex"), "{why}");
 
     assert_eq!(
         said(&started(&owned.host, &main, "feat", &[])),
@@ -494,12 +491,6 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
             "{args:?}: {why}"
         );
     }
-    let why = refused(&started_args(
-        host,
-        &main,
-        &["start", "feat", "--ship", "--harness", "codex"],
-    ));
-    assert!(why.starts_with("lune: no flow runs on codex: "), "{why}");
     assert!(!feat.exists(), "refused --harness starts make no worktree");
 
     host.gh.issue(11, "https://github.com/o/n/issues/11");

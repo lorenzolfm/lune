@@ -237,14 +237,22 @@ fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: no"), "{said}");
     assert!(said.contains("hands-free: no"), "{said}");
+    let default_interrupt = if cfg!(target_os = "macos") {
+        "interrupt reading: yes"
+    } else {
+        "interrupt reading: no"
+    };
+    assert!(said.contains(default_interrupt), "{said}");
 
     let talk_folder = folder(host.home.path());
     fs::create_dir_all(&talk_folder).unwrap();
     fs::write(talk_folder.join("speaks"), "").unwrap();
     fs::write(talk_folder.join("hands-free"), "").unwrap();
+    fs::write(talk_folder.join("interrupt"), "yes\n").unwrap();
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: yes"), "{said}");
     assert!(said.contains("hands-free: yes"), "{said}");
+    assert!(said.contains("interrupt reading: yes"), "{said}");
     stop_hook(&host, &stop);
     assert_eq!(
         sayings(&host),

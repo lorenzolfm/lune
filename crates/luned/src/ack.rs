@@ -24,6 +24,7 @@ use crate::api::{
 };
 use crate::flows::store;
 use crate::git;
+use crate::github::{self, Resource};
 use crate::journal::{Kind, Noted};
 use crate::links::{self, Link, Remotes};
 use crate::program::{self, Ran, Wanted};
@@ -874,18 +875,19 @@ struct ViewedPull {
 
 fn read_pull_head_while(page: &PullPage, wanted: &Wanted) -> Option<Result<GitOid, String>> {
     let url = gh_pull_url(page);
+    let asked = format!("gh pr view {url}");
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", &url, "--json", "state,headRefOid"]));
-    let ran = match program::run_while(&mut gh, GH, wanted) {
-        Ok(Some(ran)) => ran,
-        Ok(None) => return None,
-        Err(error) => {
-            return Some(Err(format!("gh pr view {url} could not be run: {error}")));
-        }
-    };
-    let said = match ran.answer() {
+    let said = match github::client().run_gh_while(
+        Resource::GraphQl,
+        "ack::read_pull_head",
+        &mut gh,
+        &asked,
+        GH,
+        wanted,
+    )? {
         Ok(said) => said,
-        Err(why) => return Some(Err(format!("gh pr view {url}: {why}"))),
+        Err(error) => return Some(Err(error.to_string())),
     };
     let viewed: ViewedPull = match serde_json::from_slice(&said) {
         Ok(viewed) => viewed,

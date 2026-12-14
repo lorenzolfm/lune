@@ -203,6 +203,7 @@ private struct WorktreeHeader: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .accessibilityLabel("Worktree actions")
+                    .touchTarget()
             }
         }
     }
