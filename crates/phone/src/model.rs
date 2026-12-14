@@ -949,7 +949,7 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
     }
 }
 
-fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
+pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
     let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name)?;
     let _stage_label = lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label)?;
     let _stage_skills =

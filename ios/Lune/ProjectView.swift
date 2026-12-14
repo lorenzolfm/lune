@@ -11,6 +11,7 @@ struct ProjectView: View {
     @State private var closings: Set<UInt64> = []
     @State private var flowBusy: Set<UInt64> = []
     @State private var failed: String?
+    @State private var queuedNotice: String?
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -49,9 +50,14 @@ struct ProjectView: View {
                                 precondition(inserted)
                                 Task {
                                     do {
-                                        try await luned.startFlow(
+                                        let flow = try await luned.startFlow(
                                             on: seat.machine, worktree: worktree.id,
                                             interactive: interactive)
+                                        if let flow, case .queued = flow.state {
+                                            queuedNotice =
+                                                flow.detail
+                                                ?? "Flow queued until a running flow ends."
+                                        }
                                     } catch {
                                         failed = reason(error)
                                     }
@@ -124,6 +130,11 @@ struct ProjectView: View {
         } message: { why in
             Text(why)
         }
+        .alert("Flow queued", isPresented: queuedShown, presenting: queuedNotice) { _ in
+            Button("OK") {}
+        } message: { detail in
+            Text(detail)
+        }
     }
 
     private var closingShown: Binding<Bool> {
@@ -132,6 +143,10 @@ struct ProjectView: View {
 
     private var failedShown: Binding<Bool> {
         Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
+    }
+
+    private var queuedShown: Binding<Bool> {
+        Binding(get: { queuedNotice != nil }, set: { if !$0 { queuedNotice = nil } })
     }
 }
 

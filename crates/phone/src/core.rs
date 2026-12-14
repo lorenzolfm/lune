@@ -22,7 +22,7 @@ use tower::service_fn;
 use crate::api::change_projects_request::{Change, CloseView, CloseWorktree};
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
-use crate::model::{FlowControl, Telling, TerminalKey};
+use crate::model::{Flow, FlowControl, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
 use crate::verbs::{Answer, Heard, Landed, Listed, Marked, Screen, Step, TalkBrief, Waiting};
@@ -752,7 +752,7 @@ impl Core {
         worktree: u64,
         interactive: bool,
         prompt: Option<String>,
-    ) -> Result<(), Unanswered> {
+    ) -> Result<Option<Flow>, Unanswered> {
         let rpc = self.rpc.clone();
         let mode = if interactive {
             api::FlowMode::Interactive
@@ -773,11 +773,17 @@ impl Core {
             review_skills: None,
         };
         self.on_runtime(async move {
-            rpc.unary(Refusals::Changes, |mut daemon| async move {
-                daemon.start_flow(request).await
-            })
-            .await
-            .map(drop)
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.start_flow(request).await
+                })
+                .await?;
+            reply
+                .flow
+                .as_ref()
+                .map(flow_of)
+                .transpose()
+                .map_err(Unanswered::unread)
         })
         .await
     }
