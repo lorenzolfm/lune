@@ -60,6 +60,25 @@ private struct StatusAnnouncement: ViewModifier {
     }
 }
 
+private struct ScrollbackAnnouncement<Count: BinaryInteger>: ViewModifier {
+    let scrolledBack: Count
+    let total: Count
+    let debounce: Duration
+    @State private var status: String?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: scrolledBack) { previous, current in
+                if current > 0 {
+                    status = "\(current) of \(total) lines back"
+                } else if previous > 0 {
+                    status = "Returned to live view"
+                }
+            }
+            .announceStatus(status, priority: .default, debounce: debounce)
+    }
+}
+
 extension View {
     func announceStatus(
         _ message: String?,
@@ -67,6 +86,18 @@ extension View {
         debounce: Duration = .zero
     ) -> some View {
         modifier(StatusAnnouncement(message: message, priority: priority, debounce: debounce))
+    }
+
+    func announceScrollback<Count: BinaryInteger>(
+        _ scrolledBack: Count,
+        of total: Count,
+        debounce: Duration = .milliseconds(400)
+    ) -> some View {
+        modifier(
+            ScrollbackAnnouncement(
+                scrolledBack: scrolledBack, total: total, debounce: debounce
+            )
+        )
     }
 }
 
