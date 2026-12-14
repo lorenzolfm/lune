@@ -622,7 +622,7 @@ fn domain_tree(context: &Context) -> Vec<RootEntry> {
                     .expect("every non-leaf domain action has a sub-key");
                 SubEntry {
                     key,
-                    label: action.name(),
+                    label: context.action_label(action),
                     action,
                 }
             })
@@ -2083,6 +2083,7 @@ pub struct Context {
     origin: Origin,
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
+    hands_free: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2357,6 +2358,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2368,6 +2370,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2387,6 +2390,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2408,6 +2412,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2429,6 +2434,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2452,6 +2458,28 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_hands_free(mut self, hands_free: bool) -> Context {
+        self.hands_free = hands_free;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn hands_free(&self) -> bool {
+        self.hands_free
+    }
+
+    #[must_use]
+    pub fn action_label(&self, action: Action) -> &'static str {
+        match action {
+            Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
+            Action::TalkHandsFree => "Hands-free (off)",
+            _ => action.name(),
         }
     }
 
@@ -11038,5 +11066,30 @@ mod tests {
         ];
         boxed(&mut buffer, area, &title, &lines);
         moonlight::assert_buffer_contrast(&buffer, "menu boxed_lines");
+    }
+
+    #[test]
+    fn talk_hands_free_menu_label_shows_toggle_state() {
+        for (on, expected) in [(false, "Hands-free (off)"), (true, "Hands-free (on)")] {
+            let context = Context::of_machine(Machine::Local, Origin::Views).with_hands_free(on);
+            assert_eq!(context.hands_free(), on);
+            let tree = domain_tree(&context);
+            let entries = tree
+                .iter()
+                .find_map(|entry| match entry {
+                    RootEntry::Group {
+                        domain: Domain::Talk,
+                        entries,
+                        ..
+                    } => Some(entries),
+                    _ => None,
+                })
+                .expect("Talk domain group present");
+            let entry = entries
+                .iter()
+                .find(|entry| entry.action == Action::TalkHandsFree)
+                .expect("TalkHandsFree entry present");
+            assert_eq!(entry.label, expected);
+        }
     }
 }
