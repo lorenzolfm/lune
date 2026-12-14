@@ -25,6 +25,10 @@ const TYPED_FIRST: &str = "printf 'own-%s\\n' 41\r";
 
 const PRINTED_FIRST: &str = "own-41";
 
+const SHORT_PROMPTED: &str = "exec env PS1=tab'> ' sh\r";
+
+const SHORT_PROMPT: &str = "tab> ";
+
 const HERE: &str = "lune runs here";
 
 const UNHOSTED: &str = "no remote on GitHub, so nothing is listed here";
@@ -262,6 +266,10 @@ fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back()
         "one tab fills the view: {:?}",
         window.screen()
     );
+    window.send(SHORT_PROMPTED);
+    eventually("the tab opened prompts too short to wrap in a pane", || {
+        window.shows(SHORT_PROMPT).then_some(())
+    });
     window.send(TYPED);
     eventually("the tab opened has the keys", || {
         window.shows(PRINTED).then_some(())
