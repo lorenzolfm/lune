@@ -23,9 +23,11 @@ use lune_domain::review_watch::WatchedReviewRow;
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
+#[cfg(test)]
+use lune_protocol::github::IssueState;
 use lune_protocol::github::{
-    self, GitHubPullPage, Issue, IssueKind, IssueState, Mergeability, ParsedIssues,
-    ParsedPullRequests, PullRequest, State, Verdict,
+    self, GitHubPullPage, Issue, IssueKind, Mergeability, ParsedIssues, ParsedPullRequests,
+    PullRequest, State, Verdict,
 };
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
@@ -71,6 +73,9 @@ use crate::flow::FlowStart;
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
+#[cfg(test)]
+use crate::indicators::LINEAR_ISSUE_COLOUR;
+use crate::indicators::{self, PullRequestState};
 use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
@@ -1563,16 +1568,6 @@ impl Attached<github::PullNumber> {
     }
 }
 
-pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
-
-#[must_use]
-pub const fn issue_colour(state: IssueState) -> Color {
-    match state {
-        IssueState::Open => moonlight::GREEN,
-        IssueState::Closed => moonlight::MAUVE,
-    }
-}
-
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         let source = match &issue.kind {
@@ -1594,7 +1589,7 @@ impl IssueNumbered {
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        let shown = Span::styled(self.0.label(), Style::new().fg(self.0.colour()));
+        let shown = self.0.span();
         let others = (self.0.others != github::Others::NONE).then(|| {
             let others = format!("+{}", self.0.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
@@ -1608,19 +1603,15 @@ impl Numbered {
         self.number.number
     }
 
-    fn shown(&self) -> String {
-        self.number.number.get().to_string()
-    }
-
     fn link(&self) -> Option<Link> {
         self.number.link()
     }
 
-    fn colour(&self) -> Color {
+    fn state(&self) -> PullRequestState {
         match self.state {
-            NumberedState::Open { draft: false, .. } => moonlight::GREEN,
-            NumberedState::Open { draft: true, .. } => moonlight::MUTE,
-            NumberedState::Merged => moonlight::MAUVE,
+            NumberedState::Open { draft: false, .. } => PullRequestState::Open,
+            NumberedState::Open { draft: true, .. } => PullRequestState::Draft,
+            NumberedState::Merged => PullRequestState::Merged,
         }
     }
 }
@@ -12304,7 +12295,7 @@ fn build_worktree_status(
             statusbar::PullRequestInfo {
                 number: pr.number(),
                 link: pr.link(),
-                colour: pr.colour(),
+                state: pr.state(),
                 verdict,
                 conflicting,
                 stale,
@@ -12731,32 +12722,6 @@ fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
     };
     let number = Attached::of_pull(&pull_request.page);
     Some(Numbered { number, state })
-}
-
-pub fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
-    if stale {
-        let shape = match verdict {
-            Verdict::Failing => "✗",
-            Verdict::Pending => STATUS_DOT,
-            Verdict::Passing => "✓",
-        };
-        return Span::styled(shape, Style::new().fg(SECONDARY));
-    }
-    let colour = match verdict {
-        Verdict::Failing => moonlight::RED,
-        Verdict::Pending => WORKING,
-        Verdict::Passing => moonlight::GREEN,
-    };
-    Span::styled(STATUS_DOT, Style::new().fg(colour))
-}
-
-fn conflict_mark(stale: bool) -> Span<'static> {
-    let colour = if stale {
-        moonlight::MUTE
-    } else {
-        moonlight::RED
-    };
-    Span::styled("≠", Style::new().fg(colour))
 }
 
 const REBASING: char = '↻';
@@ -13622,12 +13587,11 @@ impl Beside {
         if let Some(numbered) = checkout.pull_request.as_ref().filter(|_| keeps.pull()) {
             spans.push(Span::raw(" "));
             let start: usize = spans.iter().map(Span::width).sum();
-            let icon = Span::styled(icons::PULL_REQUEST, Style::new().fg(numbered.colour()));
-            let shown = Span::styled(numbered.shown(), Style::new().fg(SECONDARY));
-            let columns = start..start + icon.width() + shown.width();
+            let pr_spans = indicators::pull_request_spans(numbered.number(), numbered.state());
+            let pr_width: usize = pr_spans.iter().map(Span::width).sum();
+            let columns = start..start + pr_width;
             numbers.extend(numbered.link().map(|link| (columns, PageLink::from(link))));
-            spans.push(icon);
-            spans.push(shown);
+            spans.extend(pr_spans);
             if let NumberedState::Open {
                 checks,
                 conflicting,
@@ -13635,9 +13599,9 @@ impl Beside {
                 ..
             } = numbered.state
             {
-                spans.extend(checks.map(|checks| verdict_mark(checks, stale)));
+                spans.extend(checks.map(|checks| indicators::verdict_mark(checks, stale)));
                 if conflicting {
-                    spans.push(conflict_mark(stale));
+                    spans.push(indicators::conflict_mark(stale));
                 }
             }
         }
@@ -18142,8 +18106,8 @@ mod tests {
             branches,
             [
                 "       main \u{e728}126",
-                "       handoff-eng-11… \u{e728}4321 !",
-                "       fold \u{e728}7",
+                "       handoff-eng-1… \u{e728}4321✓ !",
+                "       fold \u{e728}7◌",
                 "       old",
             ]
         );
@@ -18206,7 +18170,7 @@ mod tests {
             branches,
             [
                 "       issue-299 \u{e728}328 #299+2",
-                "       issue-5 #5",
+                "       issue-5 #5✓",
                 "       main \u{e728}14",
             ]
         );
@@ -18250,7 +18214,7 @@ mod tests {
         };
         let both = [columns(6, "\u{e728}328"), columns(6, "#299")].concat();
         assert_eq!(number_spot(&drawn, 6), both, "the count takes no click");
-        assert_eq!(number_spot(&drawn, 9), columns(9, "#5"));
+        assert_eq!(number_spot(&drawn, 9), columns(9, "#5✓"));
         let issue = |number| {
             let url = format!("https://github.com/owner/repo/issues/{number}");
             PageLink::GitHub(Link::parse(&url).expect("a link"))
@@ -18599,13 +18563,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●",
-                "       fold \u{e728}7●",
-                "       handoff-eng-112… \u{e728}4321●",
+                "       main \u{e728}126✗",
+                "       fold \u{e728}7◌●",
+                "       handoff-eng-112… \u{e728}4321✓",
                 "       none \u{e728}8",
                 "       old \u{e728}9",
-                "       gone \u{e728}10",
-                "       late \u{e728}11●",
+                "       gone \u{e728}10✓",
+                "       late \u{e728}11●~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -18614,9 +18578,9 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::RED);
+        assert_eq!(mark(6, "✗"), moonlight::RED);
         assert_eq!(mark(9, "●"), WORKING);
-        assert_eq!(mark(12, "●"), moonlight::GREEN);
+        assert_eq!(mark(12, "✓"), moonlight::GREEN);
         assert_eq!(mark(24, "●"), moonlight::MUTE);
     }
 
@@ -18724,13 +18688,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●≠",
-                "       fail \u{e728}7●≠",
+                "       main \u{e728}126✓≠",
+                "       fail \u{e728}7✗≠",
                 "       wait \u{e728}4321●≠",
-                "       draft \u{e728}8≠",
-                "       clean \u{e728}9●",
-                "       gone \u{e728}10",
-                "       late \u{e728}11✓≠",
+                "       draft \u{e728}8◌≠",
+                "       clean \u{e728}9✓",
+                "       gone \u{e728}10✓",
+                "       late \u{e728}11✓~≠~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -18739,15 +18703,23 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::GREEN);
+        let modifier = |y: u16, mark: &str| {
+            let x = (0..32)
+                .find(|x| buffer[(*x, y)].symbol() == mark)
+                .expect("the mark");
+            buffer[(x, y)].modifier
+        };
+        assert_eq!(mark(6, "✓"), moonlight::GREEN);
         assert_eq!(mark(6, "≠"), moonlight::RED);
-        assert_eq!(mark(9, "●"), moonlight::RED);
+        assert_eq!(mark(9, "✗"), moonlight::RED);
         assert_eq!(mark(9, "≠"), moonlight::RED);
         assert_eq!(mark(12, "●"), WORKING);
         assert_eq!(mark(12, "≠"), moonlight::RED);
         assert_eq!(mark(15, "≠"), moonlight::RED);
         assert_eq!(mark(24, "✓"), moonlight::MUTE);
         assert_eq!(mark(24, "≠"), moonlight::MUTE);
+        assert!(modifier(24, "✓").contains(Modifier::DIM | Modifier::ITALIC));
+        assert!(modifier(24, "≠").contains(Modifier::DIM | Modifier::ITALIC));
     }
 
     #[test]
@@ -19998,7 +19970,7 @@ mod tests {
             ] {
                 assert!(number_spot(&drawn, y).is_empty(), "{why}");
             }
-            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}4321"));
+            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}4321✓"));
             assert!(
                 number_spot(&drawn, 21).is_empty(),
                 "a draft's number is shed so its long branch shows whole"
@@ -21579,7 +21551,7 @@ mod tests {
         let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(
-            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334● #1018+2 › ● "),
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334✓ #1018+2 › ● "),
             "{rendered}"
         );
         assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
@@ -29243,10 +29215,10 @@ mod tests {
 
     #[test]
     fn a_worktree_row_sheds_its_details_before_its_name_and_shows_checks_as_a_dot() {
-        for (checks, colour) in [
-            (Verdict::Passing, moonlight::GREEN),
-            (Verdict::Failing, moonlight::RED),
-            (Verdict::Pending, WORKING),
+        for (checks, shape, colour) in [
+            (Verdict::Passing, "✓", moonlight::GREEN),
+            (Verdict::Failing, "✗", moonlight::RED),
+            (Verdict::Pending, STATUS_DOT, WORKING),
         ] {
             for folded in [false, true] {
                 let row = shown_worktree(Some(checks), None, folded);
@@ -29262,12 +29234,12 @@ mod tests {
                 }
                 let wide_text = &texts(&wide)[0];
                 assert!(
-                    wide_text.contains(&format!("+12 -3 {}246{STATUS_DOT}", icons::PULL_REQUEST)),
+                    wide_text.contains(&format!("+12 -3 {}246{shape}", icons::PULL_REQUEST)),
                     "{wide_text:?}"
                 );
                 let dot = wide_text
                     .chars()
-                    .position(|it| it.to_string() == STATUS_DOT)
+                    .position(|it| it.to_string() == shape)
                     .unwrap();
                 let dot = wide_text.chars().take(dot).collect::<String>().width();
                 assert_eq!(cell_of(&wide[0], dot).1, Some(colour), "{checks:?}");

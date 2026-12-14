@@ -3489,6 +3489,9 @@ fn draw_styled_code(
         };
         let fg = role_color(role);
         let mut style = Style::new().fg(fg).bg(bg);
+        if in_emphasis {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
         if in_search {
             style = style.fg(moonlight::YELLOW).add_modifier(Modifier::BOLD);
         }
@@ -4412,5 +4415,52 @@ diff --git a/src/lib.rs b/src/lib.rs
             comment_screen.contains("╭─") && comment_screen.contains("f_off"),
             "comment-box-only viewport still draws the box:\n{comment_screen}"
         );
+    }
+
+    #[test]
+    fn word_level_diff_emphasis_underlines_tokens_without_bold_or_column_shift() {
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buffer = Buffer::empty(area);
+        let text = "let foo = bar;";
+        let emphasis = [ByteSpan { start: 4, end: 7 }];
+        draw_styled_code(
+            &mut buffer,
+            area,
+            text,
+            &[],
+            &emphasis,
+            ADD_BG,
+            Some(ADD_EMPH_BG),
+            Some("bar"),
+        );
+
+        let rendered: String = (0..text.len())
+            .map(|col| buffer[(u16::try_from(col).unwrap(), 0)].symbol())
+            .collect();
+        assert_eq!(rendered, text);
+
+        for col in 0u16..14 {
+            let cell = &buffer[(col, 0)];
+            if (4..7).contains(&col) {
+                assert!(cell.modifier.contains(Modifier::UNDERLINED), "col={col}");
+                assert!(!cell.modifier.contains(Modifier::BOLD), "col={col}");
+                assert_eq!(cell.bg, ADD_EMPH_BG, "col={col}");
+            } else if (10..13).contains(&col) {
+                assert!(cell.modifier.contains(Modifier::BOLD), "col={col}");
+                assert!(!cell.modifier.contains(Modifier::UNDERLINED), "col={col}");
+                assert_eq!(cell.bg, SEARCH_BG, "col={col}");
+            } else {
+                assert!(!cell.modifier.contains(Modifier::UNDERLINED), "col={col}");
+                assert!(!cell.modifier.contains(Modifier::BOLD), "col={col}");
+            }
+        }
+
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        for col in 4u16..7 {
+            assert!(
+                buffer[(col, 0)].modifier.contains(Modifier::UNDERLINED),
+                "underline survives Colourless mode at col={col}"
+            );
+        }
     }
 }

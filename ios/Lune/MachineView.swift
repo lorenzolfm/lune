@@ -37,7 +37,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    Text(refused).foregroundStyle(Palette.red)
+                    ErrorNotice(refused)
                 }
             } header: {
                 Text("Add a machine")
@@ -82,7 +82,7 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                Text(why).foregroundStyle(Palette.red)
+                ErrorNotice(why)
             }
         }
     }

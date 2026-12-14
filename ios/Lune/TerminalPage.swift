@@ -101,9 +101,8 @@ struct TerminalPage: View {
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 0) {
                     if let failed {
-                        Label(failed, systemImage: "exclamationmark.triangle")
+                        ErrorNotice(failed)
                             .font(.caption)
-                            .foregroundStyle(Palette.red)
                             .padding(.horizontal)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Palette.surface)
