@@ -806,16 +806,73 @@ mod freedesktop {
             .stderr(Stdio::null());
         let _ = play.spawn();
     }
+
+    pub async fn post_one_shot(title: &str, body: &str) -> zbus::Result<()> {
+        let connection = Builder::session().method_timeout(ANSWER).build().await?;
+        let proxy = Proxy::new(&connection, SERVER, PATH, SERVER).await?;
+        let hints = HashMap::from([("urgency", Variant::from(2_u8))]);
+        let icon = icon();
+        let body = escaped(body);
+        let actions: [&str; 0] = [];
+        let payload = (
+            "lune",
+            0_u32,
+            icon.as_str(),
+            title,
+            body.as_str(),
+            &actions[..],
+            hints,
+            -1_i32,
+        );
+        let _ = proxy.call_method("Notify", &payload).await?;
+        Ok(())
+    }
+}
+
+pub fn notify_tray_error(title: &str, body: &str) {
+    let title = title.to_owned();
+    let body = body.to_owned();
+    #[cfg(not(target_os = "macos"))]
+    {
+        luned::tasks::shared().spawn(async move {
+            if let Err(error) = freedesktop::post_one_shot(&title, &body).await {
+                luned::log::say(&format!("tray error notification failed: {error}"));
+            }
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let post = move || {
+            let bundle = crate::terminal::macos_bundle_id();
+            let args = notifier::error_notice(&title, &body, &bundle);
+            if let Err(why) = notifier::run(&args) {
+                luned::log::say(&format!("tray error notification failed: {why}"));
+            }
+        };
+        if let Ok(slot) = crate::jobs::try_slot() {
+            slot.run(post);
+        } else {
+            let _ = thread::Builder::new()
+                .name("lune-tray-notify".to_owned())
+                .spawn(post);
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub const TERMINAL: &str = "com.mitchellh.ghostty";
+pub const TERMINAL: &str = crate::terminal::DEFAULT_MACOS_BUNDLE_ID;
 
 #[cfg(not(target_os = "macos"))]
 pub const HYPRLAND_SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
 
 #[cfg(not(target_os = "macos"))]
 pub const WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
+
+#[cfg(not(target_os = "macos"))]
+pub const SWAY_SOCKET: &str = "SWAYSOCK";
+
+#[cfg(not(target_os = "macos"))]
+pub const NIRI_SOCKET: &str = "NIRI_SOCKET";
 
 #[cfg(not(target_os = "macos"))]
 const RUNTIME_ENTRIES_MAX: usize = 1024;
@@ -931,6 +988,84 @@ pub fn hypr_signature() -> Option<std::ffi::OsString> {
 pub fn wayland_display() -> Option<std::ffi::OsString> {
     let runtime = runtime_dir();
     resolve_wayland_display(std::env::var_os(WAYLAND_DISPLAY), runtime.as_deref())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sway_socket() -> Option<std::ffi::OsString> {
+    let runtime = runtime_dir();
+    resolve_ipc_socket(
+        std::env::var_os(SWAY_SOCKET),
+        runtime.as_deref(),
+        "sway-ipc.",
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn niri_socket() -> Option<std::ffi::OsString> {
+    let runtime = runtime_dir();
+    resolve_ipc_socket(std::env::var_os(NIRI_SOCKET), runtime.as_deref(), "niri.")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_ipc_socket(
+    env: Option<std::ffi::OsString>,
+    runtime: Option<&std::path::Path>,
+    prefix: &str,
+) -> Option<std::ffi::OsString> {
+    if let Some(socket) = env {
+        let path = std::path::Path::new(&socket);
+        if path.is_absolute() && is_live_socket(path) {
+            return Some(socket);
+        }
+    }
+    runtime.and_then(|dir| live_ipc_socket(dir, prefix))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live_ipc_socket(runtime: &std::path::Path, prefix: &str) -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    assert!(runtime.is_absolute(), "runtime folder must be absolute");
+    let entries = match fs::read_dir(runtime) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            luned::log::say(&format!("cannot read runtime folder for {prefix}: {error}"));
+            return None;
+        }
+    };
+
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut scanned = 0_usize;
+    for entry in entries.take(RUNTIME_ENTRIES_MAX) {
+        scanned += 1;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let named = name.to_string_lossy();
+        if !named.starts_with(prefix) || !named.ends_with(".sock") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if !file_type.is_socket() || !socket_listens(&path) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let is_newer = newest.as_ref().is_none_or(|(best_time, best_path)| {
+            (modified, path.as_path()) > (*best_time, best_path.as_path())
+        });
+        if is_newer {
+            newest = Some((modified, path));
+        }
+    }
+    assert!(scanned <= RUNTIME_ENTRIES_MAX);
+    newest.map(|(_, path)| path.into_os_string())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1112,15 +1247,424 @@ struct HyprClient {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn hypr_window_target(
+const SWAY_NODES_MAX: usize = 8192;
+
+#[cfg(not(target_os = "macos"))]
+const _: () = assert!(SWAY_NODES_MAX > 0);
+
+#[cfg(not(target_os = "macos"))]
+fn window_title_matches(candidate: &str, wanted: Option<&str>) -> bool {
+    match wanted {
+        Some(exact) => candidate == exact,
+        None => {
+            candidate == "lune"
+                || candidate.starts_with("lune ")
+                || candidate.starts_with("lune —")
+                || candidate.starts_with("lune-")
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hypr_window_target_matching(
     clients_json: &[u8],
-    title: &str,
+    title: Option<&str>,
 ) -> Result<Option<String>, serde_json::Error> {
     let clients: Vec<HyprClient> = serde_json::from_slice(clients_json)?;
     Ok(clients
         .iter()
-        .find(|client| client.title == title)
+        .find(|client| window_title_matches(&client.title, title))
         .map(|window| window.address.dispatch_target()))
+}
+
+#[cfg(all(not(target_os = "macos"), test))]
+fn hypr_window_target(
+    clients_json: &[u8],
+    title: &str,
+) -> Result<Option<String>, serde_json::Error> {
+    hypr_window_target_matching(clients_json, Some(title))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(serde::Deserialize)]
+struct SwayNode {
+    id: u64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    nodes: Vec<SwayNode>,
+    #[serde(default)]
+    floating_nodes: Vec<SwayNode>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sway_window_target(
+    tree_json: &[u8],
+    title: Option<&str>,
+) -> Result<Option<u64>, serde_json::Error> {
+    let root: SwayNode = serde_json::from_slice(tree_json)?;
+    let mut stack = vec![root];
+    let mut visited = 0_usize;
+    while let Some(node) = stack.pop() {
+        if visited >= SWAY_NODES_MAX {
+            break;
+        }
+        visited += 1;
+        if let Some(name) = node.name.as_deref()
+            && window_title_matches(name, title)
+        {
+            return Ok(Some(node.id));
+        }
+        for child in node.floating_nodes.into_iter().rev() {
+            stack.push(child);
+        }
+        for child in node.nodes.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    assert!(visited <= SWAY_NODES_MAX);
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(serde::Deserialize)]
+struct NiriWindow {
+    id: u64,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn niri_window_target(
+    windows_json: &[u8],
+    title: Option<&str>,
+) -> Result<Option<u64>, serde_json::Error> {
+    let windows: Vec<NiriWindow> = serde_json::from_slice(windows_json)?;
+    Ok(windows
+        .into_iter()
+        .find(|window| {
+            window
+                .title
+                .as_deref()
+                .is_some_and(|candidate| window_title_matches(candidate, title))
+        })
+        .map(|window| window.id))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wmctrl_window_target(stdout: &str, title: Option<&str>) -> Option<String> {
+    for line in stdout.lines().take(RUNTIME_ENTRIES_MAX) {
+        let mut parts = line.split_whitespace();
+        let Some(id) = parts.next() else {
+            continue;
+        };
+        let Some(hex) = id.strip_prefix("0x") else {
+            continue;
+        };
+        if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        // Skip desktop number and host columns to reach the window title.
+        let Some(_desktop) = parts.next() else {
+            continue;
+        };
+        let Some(host) = parts.next() else {
+            continue;
+        };
+        let Some(after_host) = line.find(host).map(|at| &line[at + host.len()..]) else {
+            continue;
+        };
+        let candidate = after_host.trim_start();
+        if window_title_matches(candidate, title) {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn xdotool_window_target(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .take(RUNTIME_ENTRIES_MAX)
+        .map(str::trim)
+        .find(|line| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinuxCompositor {
+    Hyprland(std::ffi::OsString),
+    Sway(std::ffi::OsString),
+    Niri(std::ffi::OsString),
+    X11Wmctrl,
+    X11Xdotool,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn select_linux_compositor(
+    hypr: Option<std::ffi::OsString>,
+    sway: Option<std::ffi::OsString>,
+    niri: Option<std::ffi::OsString>,
+    has_x11: bool,
+    has_wmctrl: bool,
+    has_xdotool: bool,
+) -> Option<LinuxCompositor> {
+    if let Some(sig) = hypr {
+        return Some(LinuxCompositor::Hyprland(sig));
+    }
+    if let Some(sock) = sway {
+        return Some(LinuxCompositor::Sway(sock));
+    }
+    if let Some(sock) = niri {
+        return Some(LinuxCompositor::Niri(sock));
+    }
+    if has_x11 {
+        if has_wmctrl {
+            return Some(LinuxCompositor::X11Wmctrl);
+        }
+        if has_xdotool {
+            return Some(LinuxCompositor::X11Xdotool);
+        }
+    }
+    None
+}
+
+fn run_focus_hook(hook: &str, title: Option<&str>) -> Result<(), String> {
+    let shell = std::env::var_os("SHELL")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let mut command = std::process::Command::new(&shell);
+    command.args(["-c", hook]);
+    if let Some(title) = title {
+        command.env("LUNE_WINDOW_TITLE", title);
+    }
+    let status = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("tray.focus_command failed to start: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("tray.focus_command exited with {status}"))
+    }
+}
+
+pub fn raise_window(title: Option<&str>) -> Result<(), String> {
+    let config = crate::terminal::load_config();
+    if let Some(hook) = config.focus_command.as_deref() {
+        return run_focus_hook(hook, title);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = title;
+        let bundle = crate::terminal::macos_bundle_id();
+        let status = std::process::Command::new("open")
+            .args(["-b", &bundle])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|error| {
+                format!(
+                    "could not activate {bundle} via open: {error}; check [tray].macos_bundle_id in config.toml"
+                )
+            })?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "could not activate {bundle} (open exited with {status}); check [tray].macos_bundle_id in config.toml"
+            ))
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+        let compositor = select_linux_compositor(
+            hypr_signature(),
+            sway_socket(),
+            niri_socket(),
+            has_x11,
+            crate::terminal::find_on_path("wmctrl").is_some(),
+            crate::terminal::find_on_path("xdotool").is_some(),
+        );
+        let Some(compositor) = compositor else {
+            return Err(
+                "could not focus lune: no supported window manager found (Hyprland, Sway, Niri, or X11 with wmctrl/xdotool); set [tray].focus_command in config.toml"
+                    .to_owned(),
+            );
+        };
+        match compositor {
+            LinuxCompositor::Hyprland(signature) => raise_hyprland(&signature, title),
+            LinuxCompositor::Sway(socket) => raise_sway(&socket, title),
+            LinuxCompositor::Niri(socket) => raise_niri(&socket, title),
+            LinuxCompositor::X11Wmctrl => raise_wmctrl(title),
+            LinuxCompositor::X11Xdotool => raise_xdotool(title),
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_hyprland(signature: &std::ffi::OsStr, title: Option<&str>) -> Result<(), String> {
+    let clients = std::process::Command::new("hyprctl")
+        .env(HYPRLAND_SIGNATURE, signature)
+        .args(["clients", "-j"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("hyprctl clients failed: {error}"))?;
+    if !clients.status.success() {
+        return Err(format!("hyprctl clients exited with {}", clients.status));
+    }
+    let at = hypr_window_target_matching(&clients.stdout, title)
+        .map_err(|error| format!("hyprctl clients json invalid: {error}"))?
+        .ok_or_else(|| {
+            "could not find an open lune window in Hyprland; set [tray].focus_command if your terminal overrides window titles"
+                .to_owned()
+        })?;
+    let status = std::process::Command::new("hyprctl")
+        .env(HYPRLAND_SIGNATURE, signature)
+        .args(["dispatch", "focuswindow", &at])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("hyprctl focuswindow failed: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("hyprctl focuswindow exited with {status}"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_sway(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), String> {
+    let tree = std::process::Command::new("swaymsg")
+        .env(SWAY_SOCKET, socket)
+        .args(["-t", "get_tree"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("swaymsg get_tree failed: {error}"))?;
+    if !tree.status.success() {
+        return Err(format!("swaymsg get_tree exited with {}", tree.status));
+    }
+    let id = sway_window_target(&tree.stdout, title)
+        .map_err(|error| format!("swaymsg get_tree json invalid: {error}"))?
+        .ok_or_else(|| {
+            "could not find an open lune window in Sway; set [tray].focus_command if your terminal overrides window titles"
+                .to_owned()
+        })?;
+    let criteria = format!("[con_id={id}] focus");
+    let status = std::process::Command::new("swaymsg")
+        .env(SWAY_SOCKET, socket)
+        .arg(&criteria)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("swaymsg focus failed: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("swaymsg focus exited with {status}"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_niri(socket: &std::ffi::OsStr, title: Option<&str>) -> Result<(), String> {
+    let windows = std::process::Command::new("niri")
+        .env(NIRI_SOCKET, socket)
+        .args(["msg", "--json", "windows"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("niri msg windows failed: {error}"))?;
+    if !windows.status.success() {
+        return Err(format!("niri msg windows exited with {}", windows.status));
+    }
+    let id = niri_window_target(&windows.stdout, title)
+        .map_err(|error| format!("niri msg windows json invalid: {error}"))?
+        .ok_or_else(|| {
+            "could not find an open lune window in Niri; set [tray].focus_command if your terminal overrides window titles"
+                .to_owned()
+        })?;
+    let id_str = id.to_string();
+    let status = std::process::Command::new("niri")
+        .env(NIRI_SOCKET, socket)
+        .args(["msg", "action", "focus-window", "--id", &id_str])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("niri msg focus-window failed: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("niri msg focus-window exited with {status}"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_wmctrl(title: Option<&str>) -> Result<(), String> {
+    let listed = std::process::Command::new("wmctrl")
+        .arg("-l")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("wmctrl -l failed: {error}"))?;
+    if !listed.status.success() {
+        return Err(format!("wmctrl -l exited with {}", listed.status));
+    }
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let id = wmctrl_window_target(&stdout, title).ok_or_else(|| {
+        "could not find an open lune window via wmctrl; set [tray].focus_command if your terminal overrides window titles"
+            .to_owned()
+    })?;
+    let status = std::process::Command::new("wmctrl")
+        .args(["-i", "-a", &id])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("wmctrl focus failed: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("wmctrl focus exited with {status}"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raise_xdotool(title: Option<&str>) -> Result<(), String> {
+    let pattern = title.unwrap_or("^lune");
+    let listed = std::process::Command::new("xdotool")
+        .args(["search", "--name", pattern])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("xdotool search failed: {error}"))?;
+    if !listed.status.success() {
+        return Err(format!("xdotool search exited with {}", listed.status));
+    }
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let id = xdotool_window_target(&stdout).ok_or_else(|| {
+        "could not find an open lune window via xdotool; set [tray].focus_command if your terminal overrides window titles"
+            .to_owned()
+    })?;
+    let status = std::process::Command::new("xdotool")
+        .args(["windowactivate", &id])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("xdotool windowactivate failed: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xdotool windowactivate exited with {status}"))
+    }
 }
 
 pub fn raise(title: Option<&str>) {
@@ -1141,48 +1685,8 @@ pub fn raise(title: Option<&str>) {
             }
         };
         slot.run(move || {
-            let Some(signature) = hypr_signature() else {
-                return;
-            };
-            let clients = match std::process::Command::new("hyprctl")
-                .env(HYPRLAND_SIGNATURE, &signature)
-                .args(["clients", "-j"])
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
-                Ok(clients) => clients,
-                Err(error) => {
-                    luned::log::say(&format!("hyprctl clients failed: {error}"));
-                    return;
-                }
-            };
-            if !clients.status.success() {
-                luned::log::say(&format!("hyprctl clients exited with {}", clients.status));
-                return;
-            }
-            let at = match hypr_window_target(&clients.stdout, &title) {
-                Ok(Some(at)) => at,
-                Ok(None) => return,
-                Err(error) => {
-                    luned::log::say(&format!("hyprctl clients json invalid: {error}"));
-                    return;
-                }
-            };
-            match std::process::Command::new("hyprctl")
-                .env(HYPRLAND_SIGNATURE, &signature)
-                .args(["dispatch", "focuswindow", &at])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => {
-                    luned::log::say(&format!("hyprctl focuswindow exited with {status}"));
-                }
-                Err(error) => {
-                    luned::log::say(&format!("hyprctl focuswindow failed: {error}"));
-                }
+            if let Err(why) = raise_window(Some(&title)) {
+                luned::log::say(&format!("lune did not raise its window: {why}"));
             }
         });
     }
@@ -1209,12 +1713,22 @@ mod notifier {
 
     use super::TERMINAL;
 
+    #[cfg(test)]
     pub fn posting(alert: &Alert, group: &str, clicked: Option<&str>) -> Vec<String> {
+        posting_for(alert, group, clicked, TERMINAL)
+    }
+
+    pub fn posting_for(
+        alert: &Alert,
+        group: &str,
+        clicked: Option<&str>,
+        terminal_bundle: &str,
+    ) -> Vec<String> {
         let mut args = vec![
             ("-group", group.to_owned()),
             ("-title", guarded(&alert.title)),
             ("-message", guarded(&alert.body)),
-            ("-activate", TERMINAL.to_owned()),
+            ("-activate", terminal_bundle.to_owned()),
         ];
         args.extend(
             alert
@@ -1227,14 +1741,19 @@ mod notifier {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn telling(told: &Told) -> Vec<String> {
+        telling_for(told, TERMINAL)
+    }
+
+    pub fn telling_for(told: &Told, terminal_bundle: &str) -> Vec<String> {
         let mut args = vec![
             ("-title", guarded(&told.title)),
             ("-message", guarded(&told.body)),
         ];
         args.push(match &told.came {
             Came::Filed(link) => ("-open", link.url()),
-            Came::Unfiled => ("-activate", TERMINAL.to_owned()),
+            Came::Unfiled => ("-activate", terminal_bundle.to_owned()),
         });
         args.extend(
             told.came
@@ -1244,6 +1763,20 @@ mod notifier {
         args.into_iter()
             .flat_map(|(flag, value)| [flag.to_owned(), value])
             .collect()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn error_notice(title: &str, body: &str, terminal_bundle: &str) -> Vec<String> {
+        vec![
+            "-group".to_owned(),
+            "lune-tray-error".to_owned(),
+            "-title".to_owned(),
+            guarded(title),
+            "-message".to_owned(),
+            guarded(body),
+            "-activate".to_owned(),
+            terminal_bundle.to_owned(),
+        ]
     }
 
     fn sounded(sound: Sound) -> &'static str {
@@ -1269,7 +1802,7 @@ mod notifier {
     }
 
     #[cfg(target_os = "macos")]
-    fn run(args: &[String]) -> Result<(), String> {
+    pub(super) fn run(args: &[String]) -> Result<(), String> {
         let mut notifier = Command::new("terminal-notifier");
         notifier.args(args).stdin(Stdio::null());
         match notifier.output() {
@@ -1319,12 +1852,15 @@ mod notifier {
                         (None, _) | (_, Err(_)) => None,
                     };
                     posted.insert(alert.key.clone());
-                    if let Err(why) = run(&posting(&alert, &group, clicked.as_deref())) {
+                    let bundle = crate::terminal::macos_bundle_id();
+                    if let Err(why) = run(&posting_for(&alert, &group, clicked.as_deref(), &bundle))
+                    {
                         say(events, &mut said, &why);
                     }
                 }
                 Order::Tell(told) => {
-                    if let Err(why) = run(&telling(&told)) {
+                    let bundle = crate::terminal::macos_bundle_id();
+                    if let Err(why) = run(&telling_for(&told, &bundle)) {
                         say(events, &mut said, &why);
                     }
                 }
@@ -1437,6 +1973,34 @@ mod notifier {
             };
             let said = [("-activate", TERMINAL), ("-sound", "Ping")];
             assert_eq!(pairs(&refused)[2..], owned(&said));
+
+            let custom_bundle = "com.googlecode.iterm2";
+            let custom_post = posting_for(
+                &alert(Kind::Done, "Ready", None),
+                "lune-99",
+                None,
+                custom_bundle,
+            );
+            assert!(
+                custom_post
+                    .windows(2)
+                    .any(|pair| pair == ["-activate", custom_bundle]),
+                "{custom_post:?}"
+            );
+            let custom_tell = telling_for(&refused, custom_bundle);
+            assert!(
+                custom_tell
+                    .windows(2)
+                    .any(|pair| pair == ["-activate", custom_bundle]),
+                "{custom_tell:?}"
+            );
+            let err_args = error_notice("lune tray", "launch failed", custom_bundle);
+            assert!(
+                err_args
+                    .windows(2)
+                    .any(|pair| pair == ["-activate", custom_bundle]),
+                "{err_args:?}"
+            );
         }
     }
 }
@@ -1922,5 +2486,112 @@ mod tests {
                 String::from_utf8_lossy(invalid)
             );
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn compositor_selection_prefers_hyprland_then_sway_then_niri_then_x11() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            select_linux_compositor(
+                Some(OsString::from("sig")),
+                Some(OsString::from("/run/sway.sock")),
+                Some(OsString::from("/run/niri.sock")),
+                true,
+                true,
+                true,
+            ),
+            Some(LinuxCompositor::Hyprland(OsString::from("sig")))
+        );
+        assert_eq!(
+            select_linux_compositor(
+                None,
+                Some(OsString::from("/run/sway.sock")),
+                Some(OsString::from("/run/niri.sock")),
+                true,
+                true,
+                true,
+            ),
+            Some(LinuxCompositor::Sway(OsString::from("/run/sway.sock")))
+        );
+        assert_eq!(
+            select_linux_compositor(
+                None,
+                None,
+                Some(OsString::from("/run/niri.sock")),
+                true,
+                true,
+                true,
+            ),
+            Some(LinuxCompositor::Niri(OsString::from("/run/niri.sock")))
+        );
+        assert_eq!(
+            select_linux_compositor(None, None, None, true, true, true),
+            Some(LinuxCompositor::X11Wmctrl)
+        );
+        assert_eq!(
+            select_linux_compositor(None, None, None, true, false, true),
+            Some(LinuxCompositor::X11Xdotool)
+        );
+        assert_eq!(
+            select_linux_compositor(None, None, None, false, true, true),
+            None
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn sway_niri_and_x11_window_parsers_locate_lune_windows() {
+        let sway_tree = r#"{
+            "id": 1,
+            "name": "root",
+            "nodes": [
+                {"id": 10, "name": "browser", "nodes": []},
+                {"id": 20, "name": "workspace", "floating_nodes": [
+                    {"id": 42, "name": "lune — main", "nodes": []}
+                ]}
+            ]
+        }"#
+        .as_bytes();
+        assert_eq!(
+            sway_window_target(sway_tree, Some("lune — main")).expect("valid sway tree"),
+            Some(42)
+        );
+        assert_eq!(
+            sway_window_target(sway_tree, None).expect("valid sway tree"),
+            Some(42)
+        );
+
+        let niri_windows = r#"[
+            {"id": 7, "title": "Firefox"},
+            {"id": 99, "title": "lune — feature"}
+        ]"#
+        .as_bytes();
+        assert_eq!(
+            niri_window_target(niri_windows, Some("lune — feature")).expect("valid niri json"),
+            Some(99)
+        );
+        assert_eq!(
+            niri_window_target(niri_windows, None).expect("valid niri json"),
+            Some(99)
+        );
+
+        let wmctrl_out = "\
+0x01200003  0 devbox Firefox\n\
+0x0240000a  0 devbox lune — main\n";
+        assert_eq!(
+            wmctrl_window_target(wmctrl_out, Some("lune — main")).as_deref(),
+            Some("0x0240000a")
+        );
+        assert_eq!(
+            wmctrl_window_target(wmctrl_out, None).as_deref(),
+            Some("0x0240000a")
+        );
+
+        assert_eq!(
+            xdotool_window_target("not-a-number\n37748739\n37748740\n").as_deref(),
+            Some("37748739")
+        );
     }
 }

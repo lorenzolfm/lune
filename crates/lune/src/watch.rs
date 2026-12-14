@@ -1,9 +1,11 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use luned::LocalWatch;
 use luned::tasks::AbortOnDrop;
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::commands::causes;
@@ -16,15 +18,46 @@ const MAKING_WAY: Duration = Duration::from_millis(50);
 
 const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 
+#[derive(Clone, Debug)]
+pub struct Reconnect(Arc<Notify>);
+
+impl Reconnect {
+    pub fn now(&self) {
+        self.0.notify_one();
+    }
+}
+
 pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) -> AbortOnDrop<()> {
+    start_with_retry(folder, events, waiter).0
+}
+
+pub fn start_with_retry(
+    folder: PathBuf,
+    events: ToLoop,
+    waiter: LocalWatch,
+) -> (AbortOnDrop<()>, Reconnect) {
     assert!(
         !folder.as_os_str().is_empty(),
         "watch starts with a daemon folder"
     );
-    AbortOnDrop::new(luned::tasks::shared().spawn(watch(folder, events, waiter)))
+    let notify = Arc::new(Notify::new());
+    let handle = AbortOnDrop::new(luned::tasks::shared().spawn(watch(
+        folder,
+        events,
+        waiter,
+        Arc::clone(&notify),
+    )));
+    (handle, Reconnect(notify))
 }
 
-async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
+async fn pace_or_retry(next_attempt: Instant, retry: &Notify) {
+    tokio::select! {
+        () = tokio::time::sleep_until(next_attempt) => {}
+        () = retry.notified() => {}
+    }
+}
+
+async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch, retry: Arc<Notify>) {
     assert_eq!(
         Handle::current().runtime_flavor(),
         RuntimeFlavor::MultiThread,
@@ -59,6 +92,31 @@ async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
             next_attempt >= reaching + AGAIN,
             "watch paces reconnect attempts by at least AGAIN"
         );
-        tokio::time::sleep_until(next_attempt).await;
+        pace_or_retry(next_attempt, &retry).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_now_wakes_pacing_sleep_immediately() {
+        luned::tasks::shared().block_on(async {
+            let notify = Arc::new(Notify::new());
+            let reconnect = Reconnect(Arc::clone(&notify));
+            let start = Instant::now();
+            let far_deadline = start + Duration::from_secs(30);
+            let waker = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                reconnect.now();
+            });
+            pace_or_retry(far_deadline, &notify).await;
+            waker.await.expect("waker completes");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "retry should wake well before the 30s deadline"
+            );
+        });
     }
 }
