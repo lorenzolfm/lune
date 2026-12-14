@@ -101,6 +101,7 @@ pub fn split_right(right: Rect, open: bool) -> (Rect, Rect) {
 pub enum DiffPanelAction {
     None,
     Close,
+    Reload,
     SendComments(CommentBatch),
     Notice(String),
 }
@@ -269,17 +270,19 @@ enum PanelRow {
         file_index: usize,
         kind: NoticeKind,
     },
+    Truncated,
 }
 
 impl PanelRow {
-    const fn file_index(self) -> usize {
+    const fn file_index(self) -> Option<usize> {
         match self {
             PanelRow::FileHeader { file_index }
             | PanelRow::HunkHeader { file_index, .. }
-            | PanelRow::Notice { file_index, .. } => file_index,
-            PanelRow::Context(address) => address.file(),
-            PanelRow::Deleted(address) => address.file(),
-            PanelRow::Added(address) => address.file(),
+            | PanelRow::Notice { file_index, .. } => Some(file_index),
+            PanelRow::Context(address) => Some(address.file()),
+            PanelRow::Deleted(address) => Some(address.file()),
+            PanelRow::Added(address) => Some(address.file()),
+            PanelRow::Truncated => None,
         }
     }
 }
@@ -355,6 +358,7 @@ enum RowAnchor {
         path: FilePath,
         line: LineAnchor,
     },
+    Truncated,
 }
 
 mod populated {
@@ -447,7 +451,7 @@ mod populated {
             let range = self.selection_range().unwrap_or(self.cursor..=self.cursor);
             let start = (*range.start()).min(self.entries.len() - 1);
             let end = (*range.end()).min(self.entries.len() - 1);
-            let file_index = self.entries[start].file_index();
+            let file_index = self.entries[start].file_index()?;
             let file = patch.files.get(file_index)?;
             let mut new_lines: Option<LineRange> = None;
             let mut old_lines: Option<LineRange> = None;
@@ -458,7 +462,7 @@ mod populated {
             };
             for row_index in start..=end {
                 let row = self.entries[row_index];
-                if row.file_index() != file_index {
+                if row.file_index() != Some(file_index) {
                     break;
                 }
                 let (prefix, text, lines, number) = match row {
@@ -476,7 +480,8 @@ mod populated {
                     }
                     PanelRow::FileHeader { .. }
                     | PanelRow::HunkHeader { .. }
-                    | PanelRow::Notice { .. } => continue,
+                    | PanelRow::Notice { .. }
+                    | PanelRow::Truncated => continue,
                 };
                 if !snippet.try_push_line(Some(prefix), text) {
                     break;
@@ -563,7 +568,9 @@ mod populated {
             body: Rect,
         ) {
             let row = self.current_row();
-            let file_index = row.file_index();
+            let Some(file_index) = row.file_index() else {
+                return;
+            };
             assert!(
                 file_index < patch.files.len(),
                 "panel row references an existing file"
@@ -609,21 +616,28 @@ mod populated {
             forward: bool,
             body: Rect,
         ) {
-            let file_index_current = self.current_row().file_index();
             let files_count = patch.files.len();
-            assert!(
-                file_index_current < files_count,
-                "current row references an existing file"
-            );
-            let file_index_target = if forward {
-                if file_index_current + 1 < files_count {
-                    file_index_current + 1
+            let file_index_target =
+                if let Some(file_index_current) = self.current_row().file_index() {
+                    assert!(
+                        file_index_current < files_count,
+                        "current row references an existing file"
+                    );
+                    if forward {
+                        if file_index_current + 1 < files_count {
+                            file_index_current + 1
+                        } else {
+                            return;
+                        }
+                    } else {
+                        file_index_current.saturating_sub(1)
+                    }
                 } else {
-                    return;
-                }
-            } else {
-                file_index_current.saturating_sub(1)
-            };
+                    if forward || files_count == 0 {
+                        return;
+                    }
+                    files_count - 1
+                };
             assert!(
                 file_index_target < files_count,
                 "target file index stays within files_count"
@@ -722,7 +736,7 @@ enum LoadedContent {
 struct LoadedState {
     diff: Arc<LoadedDiff>,
     revision: NonZeroU64,
-    stale: bool,
+    stale: Option<String>,
     content: LoadedContent,
 }
 
@@ -735,7 +749,7 @@ impl LoadedState {
         LoadedState {
             diff,
             revision,
-            stale: false,
+            stale: None,
             content,
         }
     }
@@ -759,7 +773,7 @@ impl LoadedState {
         };
         self.diff = diff;
         self.revision = revision;
-        self.stale = false;
+        self.stale = None;
     }
 
     fn keep_visible(&mut self, comments: &CommentBuffer, body: Rect) {
@@ -859,7 +873,7 @@ impl DiffPanel {
                 PanelState::Loaded(loaded) => {
                     log::say(&format!("diff panel reload failed: {why}"));
                     loaded.revision = revision;
-                    loaded.stale = true;
+                    loaded.stale = Some(why);
                 }
                 PanelState::Loading | PanelState::Failed { .. } => {
                     self.state = PanelState::Failed { why, revision };
@@ -906,6 +920,9 @@ impl DiffPanel {
             }
             return DiffPanelAction::Close;
         }
+        if key.code == KeyCode::Char('r') && bare {
+            return DiffPanelAction::Reload;
+        }
         if key.code == KeyCode::Char('C') && (bare || shift) {
             self.editor = CommentDialog::browse(&self.comments);
             return DiffPanelAction::None;
@@ -913,7 +930,7 @@ impl DiffPanel {
         if key.code == KeyCode::Char('S') && (shift || bare) && key.kind == KeyEventKind::Press {
             return self.send_comments();
         }
-        let body = body_rect(inner_rect(self.last_area));
+        let body = self.content_body();
         let page_rows = usize::from(body.height).max(1);
         let half_rows = page_rows.div_ceil(2);
         let page = isize::try_from(page_rows).expect("u16 body height fits in isize");
@@ -1040,8 +1057,7 @@ impl DiffPanel {
         if area.is_empty() || !area.contains(at) {
             return;
         }
-        let inner = inner_rect(area);
-        let body = body_rect(inner);
+        let body = self.content_body();
         let PanelState::Loaded(loaded) = &mut self.state else {
             return;
         };
@@ -1085,6 +1101,11 @@ impl DiffPanel {
             Rect::default()
         };
         let body = body_rect(inner);
+        let footer_mode = match &self.state {
+            PanelState::Failed { .. } => FooterMode::Failed,
+            PanelState::Loaded(loaded) if loaded.stale.is_some() => FooterMode::Stale,
+            PanelState::Loading | PanelState::Loaded(_) => FooterMode::Normal,
+        };
         let mut is_selecting = false;
         match &mut self.state {
             PanelState::Loading => {
@@ -1105,35 +1126,60 @@ impl DiffPanel {
                     header,
                     &self.label,
                     &loaded.diff,
-                    loaded.stale,
+                    loaded.stale.is_some(),
                     self.comments.len(),
                 );
+                let (banner, content_body) = split_stale_banner(body, loaded.stale.as_deref());
+                if let (Some(banner_area), Some(why)) = (banner, loaded.stale.as_deref()) {
+                    draw_stale_banner(buffer, banner_area, why);
+                }
                 match &mut loaded.content {
                     LoadedContent::Empty => {
-                        if !body.is_empty() {
-                            draw_empty_diff(buffer, body, &loaded.diff);
+                        if !content_body.is_empty() {
+                            draw_empty_diff(buffer, content_body, &loaded.diff);
                         }
                     }
                     LoadedContent::Populated(rows) => {
                         is_selecting = rows.is_selecting();
-                        rows.keep_visible(loaded.diff.patch(), &self.comments, body);
-                        if !body.is_empty() {
-                            draw_rows(buffer, body, loaded.diff.patch(), rows, &self.comments);
+                        rows.keep_visible(loaded.diff.patch(), &self.comments, content_body);
+                        if !content_body.is_empty() {
+                            draw_rows(
+                                buffer,
+                                content_body,
+                                loaded.diff.patch(),
+                                rows,
+                                &self.comments,
+                            );
                         }
                     }
                 }
             }
         }
         if has_footer {
-            draw_footer(buffer, footer, is_selecting, self.comments.len());
+            draw_footer(
+                buffer,
+                footer,
+                footer_mode,
+                is_selecting,
+                self.comments.len(),
+            );
         }
         if let Some(panel_editor) = &mut self.editor {
             panel_editor.draw(buffer, inner);
         }
     }
 
-    fn keep_visible(&mut self) {
+    fn content_body(&self) -> Rect {
         let body = body_rect(inner_rect(self.last_area));
+        let stale = match &self.state {
+            PanelState::Loaded(loaded) => loaded.stale.as_deref(),
+            PanelState::Loading | PanelState::Failed { .. } => None,
+        };
+        split_stale_banner(body, stale).1
+    }
+
+    fn keep_visible(&mut self) {
+        let body = self.content_body();
         if let PanelState::Loaded(loaded) = &mut self.state {
             loaded.keep_visible(&self.comments, body);
         }
@@ -1148,8 +1194,9 @@ impl DiffPanel {
             return None;
         };
         let row = rows.current_row();
+        let file_index = row.file_index()?;
         let diff_patch = loaded.diff.patch();
-        let file = &diff_patch.files[row.file_index()];
+        let file = &diff_patch.files[file_index];
         let file_path = file.path().as_str().to_owned();
         match row {
             PanelRow::Context(address) => {
@@ -1167,6 +1214,7 @@ impl DiffPanel {
             PanelRow::FileHeader { .. } | PanelRow::HunkHeader { .. } | PanelRow::Notice { .. } => {
                 Some((file_path, None, None))
             }
+            PanelRow::Truncated => None,
         }
     }
 
@@ -1205,7 +1253,15 @@ impl DiffPanel {
 
     #[cfg(test)]
     pub(crate) fn is_stale(&self) -> bool {
-        matches!(&self.state, PanelState::Loaded(loaded) if loaded.stale)
+        matches!(&self.state, PanelState::Loaded(loaded) if loaded.stale.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stale_reason(&self) -> Option<&str> {
+        match &self.state {
+            PanelState::Loaded(loaded) => loaded.stale.as_deref(),
+            PanelState::Loading | PanelState::Failed { .. } => None,
+        }
     }
 
     #[cfg(test)]
@@ -1269,6 +1325,19 @@ fn body_rect(inner: Rect) -> Rect {
     );
     assert_eq!(body.width, inner.width, "body spans full inner width");
     body
+}
+
+fn split_stale_banner(body: Rect, stale: Option<&str>) -> (Option<Rect>, Rect) {
+    if stale.is_none() || body.is_empty() {
+        return (None, body);
+    }
+    let banner = Rect::new(body.x, body.y, body.width, 1);
+    let rest = if body.height > 1 {
+        Rect::new(body.x, body.y + 1, body.width, body.height - 1)
+    } else {
+        Rect::default()
+    };
+    (Some(banner), rest)
 }
 
 fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
@@ -1337,6 +1406,9 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
             }
         }
     }
+    if !patch.files.is_empty() && patch.truncated {
+        rows.push(PanelRow::Truncated);
+    }
     assert_eq!(
         rows.is_empty(),
         patch.files.is_empty(),
@@ -1346,7 +1418,9 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
 }
 
 fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
-    let file_index = row.file_index();
+    let Some(file_index) = row.file_index() else {
+        return RowAnchor::Truncated;
+    };
     assert!(
         file_index < patch.files.len(),
         "panel row references an existing file"
@@ -1397,6 +1471,7 @@ fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
                 },
             }
         }
+        PanelRow::Truncated => RowAnchor::Truncated,
     }
 }
 
@@ -1410,6 +1485,11 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
         | RowAnchor::Line {
             path: file_path, ..
         } => file_path,
+        RowAnchor::Truncated => {
+            return rows
+                .iter()
+                .position(|row| matches!(row, PanelRow::Truncated));
+        }
     };
     let file_index = patch
         .files
@@ -1483,6 +1563,7 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
         RowAnchor::Line { line, .. } => {
             resolve_line_anchor(file_index, file, *line, rows).or(file_header)
         }
+        RowAnchor::Truncated => unreachable!("truncated anchor returns early above"),
     }
 }
 
@@ -1495,7 +1576,7 @@ fn resolve_line_anchor(
     let mut best_same_line: Option<usize> = None;
     let mut nearest: Option<(u32, usize)> = None;
     for (position, &row) in rows.iter().enumerate() {
-        if row.file_index() != file_index {
+        if row.file_index() != Some(file_index) {
             continue;
         }
         let candidate = match row {
@@ -1518,7 +1599,10 @@ fn resolve_line_anchor(
                     new_line: line.line,
                 }
             }
-            PanelRow::FileHeader { .. } | PanelRow::HunkHeader { .. } | PanelRow::Notice { .. } => {
+            PanelRow::FileHeader { .. }
+            | PanelRow::HunkHeader { .. }
+            | PanelRow::Notice { .. }
+            | PanelRow::Truncated => {
                 continue;
             }
         };
@@ -1547,7 +1631,9 @@ fn comments_for_row<'a>(
     if comments.is_empty() {
         return Vec::new();
     }
-    let file_index = row.file_index();
+    let Some(file_index) = row.file_index() else {
+        return Vec::new();
+    };
     let Some(file) = patch.files.get(file_index) else {
         return Vec::new();
     };
@@ -1578,7 +1664,8 @@ fn comments_for_row<'a>(
                 }
                 PanelRow::FileHeader { .. }
                 | PanelRow::HunkHeader { .. }
-                | PanelRow::Notice { .. } => false,
+                | PanelRow::Notice { .. }
+                | PanelRow::Truncated => false,
             }
         })
         .collect()
@@ -1694,6 +1781,26 @@ fn draw_failed_header(buffer: &mut Buffer, area: Rect, label: &Said) {
     );
 }
 
+#[derive(Clone, Copy)]
+enum FooterMode {
+    Normal,
+    Failed,
+    Stale,
+}
+
+fn status_tags(stale: bool, truncated: bool, compact: bool) -> Vec<(&'static str, Color)> {
+    let mut tags = Vec::new();
+    if stale {
+        let label = if compact { " stale" } else { " · stale" };
+        tags.push((label, moonlight::RED));
+    }
+    if truncated {
+        let label = if compact { " trunc" } else { " · truncated" };
+        tags.push((label, moonlight::YELLOW));
+    }
+    tags
+}
+
 fn draw_loaded_header(
     buffer: &mut Buffer,
     area: Rect,
@@ -1705,6 +1812,9 @@ fn draw_loaded_header(
     let background = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(background));
     let width = usize::from(area.width);
+    if width == 0 {
+        return;
+    }
     let patch = diff.patch();
     let title = label.as_str();
     let stats_text = if patch.added > 0 || patch.deleted > 0 {
@@ -1718,16 +1828,11 @@ fn draw_loaded_header(
         "files"
     };
     let count_text = format!(" · {} {files_word}", patch.files.len());
+    let full_tags = status_tags(stale, patch.truncated, false);
+    let compact_tags = status_tags(stale, patch.truncated, true);
     let notes_text = if comment_count > 0 {
         let word = if comment_count == 1 { "note" } else { "notes" };
         Some(format!(" · {comment_count} {word}"))
-    } else {
-        None
-    };
-    let extra_tag = if stale {
-        Some((" · stale", moonlight::RED))
-    } else if patch.truncated {
-        Some((" · truncated", moonlight::YELLOW))
     } else {
         None
     };
@@ -1738,24 +1843,50 @@ fn draw_loaded_header(
         2 + added.width() + 1 + deleted.width()
     });
     let count_width = count_text.width();
-    let extra_width = extra_tag.map_or(0, |(tag, _)| tag.width());
+    let notes_width = notes_text.as_ref().map_or(0, |text| text.width());
+    let full_tags_width: usize = full_tags.iter().map(|(tag, _)| tag.width()).sum();
+    let compact_tags_width: usize = compact_tags.iter().map(|(tag, _)| tag.width()).sum();
 
-    let (show_prefix, show_stats, show_count, show_extra) =
-        if prefix_width + title_width + stats_width + count_width + extra_width <= width {
-            (true, stats_text.is_some(), true, extra_tag.is_some())
-        } else if prefix_width + title_width + stats_width + extra_width <= width {
-            (true, stats_text.is_some(), false, extra_tag.is_some())
-        } else if prefix_width + title_width + extra_width <= width {
-            (true, false, false, extra_tag.is_some())
-        } else if prefix_width + title_width + stats_width <= width {
-            (true, stats_text.is_some(), false, false)
-        } else if prefix_width + title_width <= width {
-            (true, false, false, false)
+    let (show_prefix, show_stats, show_count, use_compact_tags, rendered_title) =
+        if prefix_width + title_width + stats_width + count_width + full_tags_width + notes_width
+            <= width
+        {
+            (true, stats_text.is_some(), true, false, title.to_owned())
+        } else if prefix_width + title_width + stats_width + full_tags_width + notes_width <= width
+        {
+            (true, stats_text.is_some(), false, false, title.to_owned())
+        } else if prefix_width + title_width + full_tags_width + notes_width <= width {
+            (true, false, false, false, title.to_owned())
+        } else if 1 + title_width + full_tags_width + notes_width <= width {
+            (false, false, false, false, title.to_owned())
+        } else if 1 + title_width + compact_tags_width + notes_width <= width {
+            (false, false, false, true, title.to_owned())
+        } else if compact_tags_width > 0 {
+            let remaining = width.saturating_sub(compact_tags_width);
+            let title_budget = remaining.saturating_sub(1);
+            let fitted = if title_budget > 0 {
+                truncate_with_ellipsis(title, title_budget)
+            } else {
+                String::new()
+            };
+            (false, false, false, true, fitted)
         } else {
-            (false, false, false, false)
+            let title_budget = width.saturating_sub(1).max(1);
+            (
+                false,
+                false,
+                false,
+                false,
+                truncate_with_ellipsis(title, title_budget),
+            )
         };
 
     let mut spans = Vec::new();
+    let chosen_tags = if use_compact_tags {
+        &compact_tags
+    } else {
+        &full_tags
+    };
     if show_prefix {
         spans.push(Span::styled(
             " diff: ",
@@ -1764,16 +1895,25 @@ fn draw_loaded_header(
                 .bg(background)
                 .add_modifier(Modifier::BOLD),
         ));
-    } else if title_width < width {
+    } else if !rendered_title.is_empty()
+        && 1 + rendered_title.width()
+            + chosen_tags
+                .iter()
+                .map(|(tag, _)| tag.width())
+                .sum::<usize>()
+            <= width
+    {
         spans.push(Span::styled(" ", Style::new().bg(background)));
     }
-    spans.push(Span::styled(
-        title.to_owned(),
-        Style::new()
-            .fg(moonlight::TEXT)
-            .bg(background)
-            .add_modifier(Modifier::BOLD),
-    ));
+    if !rendered_title.is_empty() {
+        spans.push(Span::styled(
+            rendered_title,
+            Style::new()
+                .fg(moonlight::TEXT)
+                .bg(background)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if show_stats && let Some((added, deleted)) = stats_text {
         spans.push(Span::styled("  ", Style::new().bg(background)));
         spans.push(Span::styled(
@@ -1798,8 +1938,16 @@ fn draw_loaded_header(
             Style::new().fg(moonlight::MUTE).bg(background),
         ));
     }
-    if show_extra && let Some((tag, color)) = extra_tag {
-        spans.push(Span::styled(tag, Style::new().fg(color).bg(background)));
+    for (index, &(tag, color)) in chosen_tags.iter().enumerate() {
+        let rendered = if spans.is_empty() && index == 0 {
+            tag.trim_start()
+        } else {
+            tag
+        };
+        spans.push(Span::styled(
+            rendered,
+            Style::new().fg(color).bg(background),
+        ));
     }
     if let Some(notes) = notes_text {
         spans.push(Span::styled(
@@ -1813,7 +1961,39 @@ fn draw_loaded_header(
     buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
 }
 
-fn draw_footer(buffer: &mut Buffer, area: Rect, is_selecting: bool, comment_count: usize) {
+fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str) {
+    let background = DELETED_BACKGROUND;
+    let style = Style::new().fg(moonlight::RED).bg(background);
+    fill_row(buffer, area, style);
+    let width = usize::from(area.width);
+    if width == 0 {
+        return;
+    }
+    let clean: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prefix = " stale: ";
+    let suffix = " · r retry";
+    let full = format!("{prefix}{clean}{suffix}");
+    let text = if full.width() <= width {
+        full
+    } else if prefix.width() + 1 + suffix.width() <= width {
+        let budget = width - prefix.width() - suffix.width();
+        let trimmed = truncate_with_ellipsis(&clean, budget);
+        format!("{prefix}{trimmed}{suffix}")
+    } else if " stale · r retry".width() <= width {
+        " stale · r retry".to_owned()
+    } else {
+        format!("{prefix}{clean}")
+    };
+    buffer.set_stringn(area.x, area.y, &text, width, style);
+}
+
+fn draw_footer(
+    buffer: &mut Buffer,
+    area: Rect,
+    mode: FooterMode,
+    is_selecting: bool,
+    comment_count: usize,
+) {
     let background = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(background));
     let width = usize::from(area.width);
@@ -1826,26 +2006,60 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, is_selecting: bool, comment_coun
             ],
             moonlight::MAUVE,
         )
-    } else if comment_count > 0 {
-        (
-            &[
-                " j/k move · v sel · c note · i edit · d del · C list · S send · Esc close",
-                " v sel · c note · i/d · C list · S send · Esc",
-                " C list · S send · Esc",
-                " Esc",
-            ],
-            moonlight::MUTE,
-        )
     } else {
-        (
-            &[
-                " j/k move · v sel · c note · Enter fold · n/N file · D/Esc close",
-                " j/k · v sel · c note · n/N · Esc",
-                " j/k · c note · Esc",
-                " Esc",
-            ],
-            moonlight::MUTE,
-        )
+        match mode {
+            FooterMode::Failed => (
+                &[
+                    " r retry · D/Esc close",
+                    " r retry · Esc",
+                    " r · Esc",
+                    " Esc",
+                ],
+                moonlight::MUTE,
+            ),
+            FooterMode::Stale if comment_count > 0 => (
+                &[
+                    " j/k move · v sel · c note · C list · S send · r retry · Esc close",
+                    " v sel · c note · C list · S send · r retry · Esc",
+                    " C list · S send · r retry · Esc",
+                    " r retry · Esc",
+                    " r · Esc",
+                    " Esc",
+                ],
+                moonlight::MUTE,
+            ),
+            FooterMode::Stale => (
+                &[
+                    " j/k move · v sel · c note · Enter fold · n/N file · r retry · D/Esc close",
+                    " j/k · Enter fold · n/N · r retry · Esc",
+                    " j/k · r retry · Esc",
+                    " r · Esc",
+                    " Esc",
+                ],
+                moonlight::MUTE,
+            ),
+            FooterMode::Normal if comment_count > 0 => (
+                &[
+                    " j/k move · v sel · c note · i edit · d del · C list · S send · r reload · Esc close",
+                    " v sel · c note · i/d · C list · S send · r reload · Esc",
+                    " C list · S send · r reload · Esc",
+                    " C list · S send · Esc",
+                    " Esc",
+                ],
+                moonlight::MUTE,
+            ),
+            FooterMode::Normal => (
+                &[
+                    " j/k move · v sel · c note · Enter fold · n/N file · r reload · D/Esc close",
+                    " j/k · v sel · c note · n/N · r reload · Esc",
+                    " j/k · c note · r reload · Esc",
+                    " j/k · r reload · Esc",
+                    " r · Esc",
+                    " Esc",
+                ],
+                moonlight::MUTE,
+            ),
+        }
     };
     let text = tiers
         .iter()
@@ -2085,6 +2299,27 @@ fn draw_rows(
                 );
                 y += 1;
             }
+            PanelRow::Truncated => {
+                let background = if active {
+                    CURSOR_BACKGROUND
+                } else {
+                    Color::Reset
+                };
+                fill_row(
+                    buffer,
+                    Rect::new(body.x, y, body.width, 1),
+                    Style::new().bg(background),
+                );
+                let message = truncated_row_text(width);
+                buffer.set_stringn(
+                    body.x,
+                    y,
+                    message,
+                    width,
+                    Style::new().fg(moonlight::YELLOW).bg(background),
+                );
+                y += 1;
+            }
         }
         let attached = comments_for_row(row, patch, comments);
         if !attached.is_empty() && y < body.bottom() {
@@ -2092,6 +2327,19 @@ fn draw_rows(
         }
     }
     assert!(y <= body.bottom(), "drawn rows never overflow body");
+}
+
+fn truncated_row_text(width: usize) -> &'static str {
+    let tiers = [
+        "  diff truncated (size or line limit reached)",
+        "  diff truncated (limit reached)",
+        " diff truncated",
+        " truncated",
+    ];
+    tiers
+        .into_iter()
+        .find(|tier| tier.width() <= width)
+        .unwrap_or("truncated")
 }
 
 fn draw_compact_comments(
@@ -2492,6 +2740,35 @@ fn format_hunk_header(hunk: &Hunk, width: usize) -> String {
     " @@".to_owned()
 }
 
+fn truncate_to_width(text: &str, max_width: usize) -> (String, usize) {
+    let mut output = String::new();
+    let mut used = 0usize;
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = grapheme.width();
+        if used + grapheme_width > max_width {
+            break;
+        }
+        output.push_str(grapheme);
+        used += grapheme_width;
+    }
+    (output, used)
+}
+
+fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let (mut prefix, _) = truncate_to_width(text, max_width - 1);
+    prefix.push('…');
+    prefix
+}
+
 fn draw_code_row(
     buffer: &mut Buffer,
     area: Rect,
@@ -2502,6 +2779,9 @@ fn draw_code_row(
 ) {
     fill_row(buffer, area, Style::new().bg(style.background));
     let width = usize::from(area.width);
+    if width == 0 {
+        return;
+    }
     let clean = sanitize_code(text);
     let (gutter, sign_text) = if width >= 16 {
         (format!(" {line_number:>4} "), format!("{sign} "))
@@ -2510,7 +2790,9 @@ fn draw_code_row(
     } else {
         (String::new(), format!("{sign}"))
     };
-    let line = Line::from(vec![
+    let prefix_width = gutter.width() + sign_text.width();
+    let code_budget = width.saturating_sub(prefix_width);
+    let mut spans = vec![
         Span::styled(gutter, Style::new().fg(style.gutter).bg(style.background)),
         Span::styled(
             sign_text,
@@ -2519,8 +2801,34 @@ fn draw_code_row(
                 .bg(style.background)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(clean, Style::new().fg(style.text).bg(style.background)),
-    ]);
+    ];
+    if clean.width() <= code_budget {
+        spans.push(Span::styled(
+            clean,
+            Style::new().fg(style.text).bg(style.background),
+        ));
+    } else if code_budget > 0 {
+        let visible_budget = code_budget - 1;
+        let (fitted, used) = truncate_to_width(&clean, visible_budget);
+        if !fitted.is_empty() {
+            spans.push(Span::styled(
+                fitted,
+                Style::new().fg(style.text).bg(style.background),
+            ));
+        }
+        let pad = visible_budget.saturating_sub(used);
+        if pad > 0 {
+            spans.push(Span::styled(
+                " ".repeat(pad),
+                Style::new().bg(style.background),
+            ));
+        }
+        spans.push(Span::styled(
+            "…",
+            Style::new().fg(moonlight::MUTE).bg(style.background),
+        ));
+    }
+    let line = Line::from(spans);
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
@@ -3414,6 +3722,261 @@ new mode 100755\n";
         assert_eq!(panel.label(), "issue-1013");
         let (_, lines) = render_lines(&mut panel, 48, 10);
         assert!(lines[0].contains("issue-1013"), "{}", lines[0]);
+    }
+
+    fn truncated_loaded_from(patch_bytes: &[u8]) -> Arc<LoadedDiff> {
+        let base = said("main");
+        let head = said("feat");
+        let read = ReadDiff::new(base, head, patch_bytes.to_vec(), true, Vec::new()).unwrap();
+        Arc::new(LoadedDiff::of_diff(&read))
+    }
+
+    #[test]
+    fn reload_key_works_in_loading_failed_empty_and_loaded_states() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 60, 12));
+        assert_eq!(panel.key(&key(KeyCode::Char('r'))), DiffPanelAction::Reload);
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('R'))),
+            DiffPanelAction::None
+        );
+
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+        let rev3 = NonZeroU64::new(3).unwrap();
+
+        assert!(panel.loaded(Err("git failed".to_owned()), rev1));
+        assert_eq!(panel.key(&key(KeyCode::Char('r'))), DiffPanelAction::Reload);
+        let (_, failed_lines) = render_lines(&mut panel, 60, 12);
+        assert!(
+            failed_lines[11].contains("r retry"),
+            "failed footer should hint r retry: {}",
+            failed_lines[11]
+        );
+
+        assert!(panel.loaded(Ok(loaded_from(b"")), rev2));
+        assert_eq!(panel.key(&key(KeyCode::Char('r'))), DiffPanelAction::Reload);
+        let (_, empty_lines) = render_lines(&mut panel, 60, 12);
+        assert!(
+            empty_lines[11].contains("r reload"),
+            "loaded footer should hint r reload: {}",
+            empty_lines[11]
+        );
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev3));
+        assert_eq!(panel.key(&key(KeyCode::Char('r'))), DiffPanelAction::Reload);
+    }
+
+    #[test]
+    fn stale_reload_shows_error_banner_and_retry_hint_and_clears_on_success() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+        let rev3 = NonZeroU64::new(3).unwrap();
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev1));
+        assert!(panel.loaded(Err("git diff timed out".to_owned()), rev2));
+        assert!(panel.is_stale());
+        assert_eq!(panel.stale_reason(), Some("git diff timed out"));
+
+        let (_, lines) = render_lines(&mut panel, 60, 12);
+        assert!(lines[0].contains("stale"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("stale: git diff timed out · r retry"),
+            "stale banner should show error reason and retry hint: {}",
+            lines[1]
+        );
+        assert!(
+            lines[11].contains("r retry"),
+            "stale footer should hint r retry: {}",
+            lines[11]
+        );
+
+        let (_, narrow_lines) = render_lines(&mut panel, 28, 12);
+        assert!(
+            narrow_lines[1].contains("stale:") && narrow_lines[1].contains("r retry"),
+            "narrow stale banner should keep retry hint: {}",
+            narrow_lines[1]
+        );
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev3));
+        assert!(!panel.is_stale());
+        assert_eq!(panel.stale_reason(), None);
+        let (_, recovered) = render_lines(&mut panel, 60, 12);
+        assert!(!recovered[1].contains("stale:"), "{}", recovered[1]);
+        assert!(recovered[11].contains("r reload"), "{}", recovered[11]);
+    }
+
+    #[test]
+    fn narrow_loaded_header_keeps_both_stale_and_truncated_badges() {
+        let mut panel = DiffPanel::loading(said("very-long-worktree-feature-branch"));
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+
+        assert!(panel.loaded(Ok(truncated_loaded_from(sample_patch())), rev1));
+        assert!(panel.loaded(Err("daemon busy".to_owned()), rev2));
+
+        let (_, wide_lines) = render_lines(&mut panel, 90, 10);
+        assert!(wide_lines[0].contains("stale"), "{}", wide_lines[0]);
+        assert!(wide_lines[0].contains("truncated"), "{}", wide_lines[0]);
+
+        for width in [28u16, 20u16] {
+            let (buf, lines) = render_lines(&mut panel, width, 10);
+            assert!(
+                lines[0].contains("stale"),
+                "width {width} header must keep stale badge: {}",
+                lines[0]
+            );
+            assert!(
+                lines[0].contains("trunc"),
+                "width {width} header must keep trunc badge: {}",
+                lines[0]
+            );
+            let mut saw_red = false;
+            let mut saw_yellow = false;
+            for x in 1..width {
+                let fg = buf[(x, 0)].fg;
+                if fg == moonlight::RED {
+                    saw_red = true;
+                }
+                if fg == moonlight::YELLOW {
+                    saw_yellow = true;
+                }
+            }
+            assert!(saw_red, "width {width} header should style stale in red");
+            assert!(
+                saw_yellow,
+                "width {width} header should style trunc in yellow"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_patch_appends_row_and_handles_navigation_fold_and_reload() {
+        let mut plain = DiffPanel::loading(said("feat"));
+        assert!(plain.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+        let plain_rows = plain.row_count();
+
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 56, 16));
+        assert!(panel.loaded(
+            Ok(truncated_loaded_from(sample_patch())),
+            NonZeroU64::new(1).unwrap()
+        ));
+        assert_eq!(panel.row_count(), plain_rows + 1);
+
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('G'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(panel.cursor(), panel.row_count() - 1);
+        assert_eq!(panel.cursor_location(), None);
+
+        assert_eq!(panel.key(&key(KeyCode::Enter)), DiffPanelAction::None);
+        assert_eq!(panel.cursor(), panel.row_count() - 1);
+
+        assert_eq!(panel.key(&key(KeyCode::Char('n'))), DiffPanelAction::None);
+        assert_eq!(panel.cursor(), panel.row_count() - 1);
+
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('N'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/beta/src/second.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('G'))),
+            DiffPanelAction::None
+        );
+        let (buf, lines) = render_lines(&mut panel, 56, 16);
+        let joined = lines[1..15].join("\n");
+        assert!(
+            joined.contains("diff truncated"),
+            "truncated body row should be rendered: {joined}"
+        );
+        let mut saw_yellow_body = false;
+        for y in 1..15 {
+            for x in 1..56 {
+                if buf[(x, y)].fg == moonlight::YELLOW {
+                    saw_yellow_body = true;
+                }
+            }
+        }
+        assert!(saw_yellow_body, "truncated row should be styled yellow");
+
+        assert!(panel.loaded(
+            Ok(truncated_loaded_from(sample_patch())),
+            NonZeroU64::new(2).unwrap()
+        ));
+        assert_eq!(panel.cursor(), panel.row_count() - 1);
+        assert_eq!(panel.cursor_location(), None);
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(3).unwrap()));
+        assert_eq!(panel.row_count(), plain_rows);
+        assert!(panel.cursor() < panel.row_count());
+    }
+
+    #[test]
+    fn wide_code_rows_show_right_edge_ellipsis_without_breaking_unicode() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " short\n",
+            "-let very_long_identifier_name = 1234567890_abcdef;\n",
+            "+let msg = \"日本語テスト文字列オーバーフロー\";\n",
+        );
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(
+            Ok(loaded_from(patch.as_bytes())),
+            NonZeroU64::new(1).unwrap()
+        ));
+
+        let width = 30u16;
+        let (buf, lines) = render_lines(&mut panel, width, 10);
+        let short_row = lines
+            .iter()
+            .position(|line| line.contains("short"))
+            .expect("short line rendered");
+        assert!(
+            !lines[short_row].contains('…'),
+            "short code row should not show overflow marker: {}",
+            lines[short_row]
+        );
+
+        let ascii_row = lines
+            .iter()
+            .position(|line| line.contains("let very_long"))
+            .expect("long ascii line rendered");
+        assert_eq!(
+            buf[(width - 1, u16::try_from(ascii_row).unwrap())].symbol(),
+            "…",
+            "overflowing ascii code row should end with ellipsis: {}",
+            lines[ascii_row]
+        );
+        assert_eq!(
+            buf[(width - 1, u16::try_from(ascii_row).unwrap())].fg,
+            moonlight::MUTE
+        );
+
+        let unicode_row = lines
+            .iter()
+            .position(|line| line.contains("let msg"))
+            .expect("long unicode line rendered");
+        assert_eq!(
+            buf[(width - 1, u16::try_from(unicode_row).unwrap())].symbol(),
+            "…",
+            "overflowing unicode code row should end with ellipsis: {}",
+            lines[unicode_row]
+        );
+        assert_eq!(
+            buf[(width - 1, u16::try_from(unicode_row).unwrap())].fg,
+            moonlight::MUTE
+        );
     }
 
     #[test]

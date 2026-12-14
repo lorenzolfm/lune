@@ -8509,6 +8509,9 @@ impl App {
                 match action {
                     DiffPanelAction::None => {}
                     DiffPanelAction::Close => self.close_diff_panel(now.system),
+                    DiffPanelAction::Reload => {
+                        let _ = self.fetch_diff_panel();
+                    }
                     DiffPanelAction::Notice(message) => {
                         self.sidebar.notify(Level::Warn, message);
                     }
@@ -21391,6 +21394,73 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 [Effect::WatchDiffPanel(PanelWatch::Unwatch)]
             ),
             "closing the panel stops its watch: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn diff_panel_reload_key_queues_fetch_and_coalesces_in_flight() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let on = Machine::Local;
+        let worktree = WorktreeId::of(100).unwrap();
+        let _ = app.take_effects();
+
+        app.toggle_diff_panel(on.clone(), worktree, now.system);
+        let first_revision = app.diff_panel_revision.expect("opening fetches a revision");
+        let _ = app.take_effects();
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "pressing r while fetch is in flight coalesces instead of duplicating effects"
+        );
+        assert!(
+            matches!(
+                app.diff_panel.as_ref().map(|open| &open.flight),
+                Some(PanelFlight::InFlight { refetch: true, .. })
+            ),
+            "pressing r while in flight marks refetch"
+        );
+
+        app.diff_panel_refused(on, worktree, first_revision, "rpc timeout".to_owned(), now);
+        let _ = app.take_effects();
+        assert_eq!(
+            app.diff_panel
+                .as_ref()
+                .and_then(|open| open.panel.failed_reason()),
+            Some("rpc timeout")
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let second_revision = app
+            .diff_panel_revision
+            .expect("retry advances diff panel revision");
+        assert!(second_revision > first_revision);
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::DiffPanel {
+                    worktree: asked_worktree,
+                    revision: asked_revision,
+                    ..
+                }] if *asked_worktree == worktree && *asked_revision == second_revision
+            ),
+            "pressing r from Failed state queues a fresh DiffPanel fetch: {effects:?}"
         );
     }
 
